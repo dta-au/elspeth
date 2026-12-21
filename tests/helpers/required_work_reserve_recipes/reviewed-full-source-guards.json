@@ -30,7 +30,7 @@
       "worker_lost_error",
       "project_composer_operation_error"
     ],
-    "sha256": "e3b26e0b1c2163df2d4f86a64f94d402c0dcd5dd1baa91cc744717ca0a790751"
+    "sha256": "e87d6d912d838589a4ac4da23b44fc17fd667bbefe846ea160732a137a7bb49f"
   },
   "src/elspeth/web/sessions/composer_operations.py": {
     "protected_exports": [
@@ -45,7 +45,7 @@
   },
   "src/elspeth/web/sessions/proposal_authority.py": {
     "protected_exports": [],
-    "sha256": "07c14d523726702b677fa17943cce8839a891d4ecb19052bedfff191d67138dc"
+    "sha256": "6ebd52b54fd0d47eb89b1aeefca3229d97fc7dd8ad8ab594b30348fafe6ce73b"
   },
   "src/elspeth/web/sessions/proposal_decoder.py": {
     "protected_exports": [
@@ -58,10 +58,10 @@
   },
   "src/elspeth/web/sessions/protocol.py": {
     "protected_exports": [],
-    "sha256": "b8ba92f622ba5e6dbe3359efdea2a7d4f51a34ef566d4307197ab537daf69659"
+    "sha256": "840d065578f99a7f6ec9868c8acbb848cacbbb3de2f573490103c8754ec5a8bc"
   },
   "src/elspeth/web/sessions/service.py": {
     "protected_exports": [],
-    "sha256": "2acb09c3d16899b2e7c6ae58b77c4dee091df6d7c7feb473f90e5a5f9923c82c"
+    "sha256": "195e63a8fc9de56e0de3954862747d696a8205ac16893f91e03038bd679fb578"
   }
 }

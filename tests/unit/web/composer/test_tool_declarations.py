@@ -672,7 +672,10 @@ class TestStep3MutationTierMigration:
     def test_clear_source(self) -> None:
         assert self._get("clear_source") == {
             "name": "clear_source",
-            "description": "Remove a named source from the pipeline composition state.",
+            "description": (
+                "Clear a source. Before clearing a named source, repoint its edges with upsert_edge or remove them with remove_edge. "
+                "Clearing the default 'source' leaves its edges in place for reconfiguration."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {

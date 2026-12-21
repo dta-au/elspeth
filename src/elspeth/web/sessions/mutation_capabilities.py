@@ -26,7 +26,7 @@ from elspeth.web.coordination.contracts import (
     SessionOperationKind,
 )
 from elspeth.web.coordination.database_clock import database_now
-from elspeth.web.sessions.converters import state_from_record
+from elspeth.web.sessions.converters import state_from_committed_record
 from elspeth.web.sessions.models import (
     blobs_table,
     composition_proposals_table,
@@ -226,7 +226,7 @@ class _SessionComposerMutations:
             if current_row is None or current_row.id != str(proposal.base.state_id):
                 raise StaleComposeStateError("pipeline proposal present base state changed before creation")
             current_record = service._row_to_state_record(current_row)
-            if composition_content_hash(state_from_record(current_record)) != proposal.base.composition_content_hash:
+            if composition_content_hash(state_from_committed_record(current_record)) != proposal.base.composition_content_hash:
                 raise StaleComposeStateError("pipeline proposal present base content changed before creation")
             base_state_id = str(proposal.base.state_id)
         else:

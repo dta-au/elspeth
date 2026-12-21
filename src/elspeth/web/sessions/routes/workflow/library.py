@@ -43,7 +43,7 @@ from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.coordination.repository import SessionOperationConflictError
 from elspeth.web.credential_guard import require_no_credential_material_in_state
 from elspeth.web.interpretation_state import refuse_unregistered_stored_decision_reviews
-from elspeth.web.sessions.converters import state_from_record
+from elspeth.web.sessions.converters import state_from_committed_record
 from elspeth.web.sessions.creation import create_session_with_cancellation_cleanup
 from elspeth.web.sessions.http_group_reduction import (
     http_route_template,
@@ -358,7 +358,7 @@ def create_library_router() -> APIRouter:
             state_record = await service.get_current_state(session.id)
             if state_record is None:
                 raise HTTPException(status_code=404, detail="No composition state exists")
-            state = state_from_record(state_record)
+            state = state_from_committed_record(state_record)
             # The public payload drops review rows. A head holding a decision
             # review this release does not register is an earlier release's
             # session; refuse it before the payload is built or stored.

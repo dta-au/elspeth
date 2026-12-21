@@ -36,7 +36,7 @@ async def test_adapter_forwards_exact_remaining_budget_and_owned_provider_pair(t
     state = CompositionState(nodes=(), edges=(), outputs=(), metadata=PipelineMetadata(), version=1)
     history = []
     calls = []
-    recovery = GraphRecoveryContext(None, 0, None, 0, False)
+    recovery = GraphRecoveryContext(None, 0, None, 0)
     advisor_history = AdvisorTranscriptHistory.from_records(
         session_id=harness.session_id,
         actor_user_id="proposal-prevalidation-user",

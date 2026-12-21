@@ -30,7 +30,7 @@ from elspeth.web.composer.error_codes import REGISTERED_ERROR_CODES
 from elspeth.web.composer.redaction import redact_arg_error_response, redact_tool_call_response
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.state import CompositionState, PipelineMetadata, SourceSpec
-from elspeth.web.composer.tools import _common, generation
+from elspeth.web.composer.tools import _common, generation, sessions
 from elspeth.web.composer.tools._common import _failure_result
 from elspeth.web.execution import _validation_diagnostics
 from elspeth.web.execution.schemas import ADVISOR_SIGNOFF_BLOCKED_CODE
@@ -118,6 +118,11 @@ _REFRAME_CODES = Vocabulary(
 )
 _FILE_TOO_LARGE_CODE = Vocabulary("PromptFileTooLargeError.error_code", lambda: (session_protocol.PromptFileTooLargeError.error_code,))
 _MUTATION_CODES = Vocabulary("_common._MUTATION_BLOCKING_INVARIANT_CODES", lambda: _common._MUTATION_BLOCKING_INVARIANT_CODES)
+_CHECKPOINT_SITE = (
+    "composer/tools/sessions.py",
+    "_build_set_pipeline_candidate",
+    "reason if reason in _CHECKPOINT_VALIDATION_CODES else 'checkpoint_ineligible'",
+)
 _ROW_UNION_CODES = Vocabulary("_common._ROW_UNION_INTRINSIC_ERROR_CODES", lambda: _common._ROW_UNION_INTRINSIC_ERROR_CODES)
 _BLOB_INLINE_CODES = Vocabulary(
     "blobs_inline.BlobInlineValidationCategory",
@@ -134,6 +139,9 @@ _BLOB_INLINE_SITE = (
 
 # Each key is (file under web, enclosing function, expression).
 _PASS_THROUGH_SOURCES: dict[SiteKey, tuple[Upstream, ...]] = {
+    _CHECKPOINT_SITE: (
+        Vocabulary("sessions._CHECKPOINT_VALIDATION_CODES", lambda: sessions._CHECKPOINT_VALIDATION_CODES | {"checkpoint_ineligible"}),
+    ),
     ("composer/composition_completion.py", "_source_proof_unavailable_validation", "diagnostic['code']"): (_PROOF_CODES,),
     ("composer/composition_completion.py", "_source_proof_unavailable_validation", "error.error_code"): (_ENTRY,),
     ("composer/pipeline_planner.py", "_allowlisted_argument_error_entry", "error.code or 'argument_error'"): (_ARGUMENT_CODES,),
@@ -498,6 +506,7 @@ def test_forwarders_check_planted_producer_codes(path: str, original: str, consu
     "plant",
     [
         pytest.param("argument-set", id="closed-set"),
+        pytest.param("checkpoint-set", id="checkpoint-codes"),
         pytest.param("guidance-index", id="catalogue-keys"),
         pytest.param("exact-guidance", id="exact-explanation-keys"),
         pytest.param("settings-table", id="table-values"),
@@ -511,6 +520,9 @@ def test_forwarders_check_planted_vocabularies(monkeypatch: pytest.MonkeyPatch, 
     if plant == "argument-set":
         key = ("composer/provider_discovery_response.py", "argument_error_response", "error.code or 'argument_error'")
         monkeypatch.setattr(composer_protocol, "_TOOL_ARGUMENT_ERROR_CODES", composer_protocol._TOOL_ARGUMENT_ERROR_CODES | {code})
+    elif plant == "checkpoint-set":
+        key = _CHECKPOINT_SITE
+        monkeypatch.setattr(sessions, "_CHECKPOINT_VALIDATION_CODES", sessions._CHECKPOINT_VALIDATION_CODES | {code})
     elif plant == "guidance-index":
         key = ("composer/tools/generation.py", "_execute_explain_validation_error", "matched_code")
         records = (generation.DirectValidationGuidance(code, "Fixture finding", "Inspect the fixture"),)

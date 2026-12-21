@@ -56,6 +56,7 @@ import { applySuggestionPrompt, askAboutBlockerDraft, repairGraphPrompt } from "
 import { dispatchArtifactViewIntent } from "@/lib/composer-events";
 import {
   COMPOSE_LOADING_SESSION_MESSAGE,
+  COMPOSE_RECOVERY_REQUIRED,
 } from "@/config/composer";
 import { InlineSourceCreatedTurn } from "./InlineSourceCreatedTurn";
 import { sortedSourceEntries } from "@/utils/compositionState";
@@ -307,7 +308,8 @@ export function ChatPanelContent({
     lastComposeChangedPipeline ?? true,
   );
   // Bootstrap-race gate shared with composer sends.
-  const composeTimeoutReady = useSessionStore((s) => s.compositionStateLoaded);
+  const needsRecovery = useSessionStore((s) => s.unavailableCompositionHead !== null);
+  const composeTimeoutReady = useSessionStore((s) => s.compositionStateLoaded) && !needsRecovery;
   // The same pending cards rendered by AcknowledgementStack feed the decision panel.
   const pendingAcknowledgementEvents = usePendingAcknowledgements(
     activeSessionId ?? "",
@@ -905,7 +907,7 @@ export function ChatPanelContent({
     [compositionState],
   );
   const decisionApplyDisabled = isComposing || !composeTimeoutReady;
-  const decisionApplyDisabledReason = COMPOSE_LOADING_SESSION_MESSAGE;
+  const decisionApplyDisabledReason = needsRecovery ? COMPOSE_RECOVERY_REQUIRED : COMPOSE_LOADING_SESSION_MESSAGE;
   const handleApplySuggestion = useCallback(
     (suggestion: ValidationEntryDTO) => {
       void sendMessage(applySuggestionPrompt(suggestion));
@@ -1209,6 +1211,7 @@ export function ChatPanelContent({
                     <MessageBubble
                       message={repr}
                       isComposing={isComposing}
+                      retryDisabled={!composeTimeoutReady}
                       onRetry={turn.kind === "user" ? retryMessage : undefined}
                       onFork={!scriptMode && allowFork && turn.kind === "user" ? handleFork : undefined}
                       proposalsByToolCallId={proposalsByToolCallId}

@@ -2260,6 +2260,16 @@ def _execute_clear_source(
             error_code="source_not_found",
             rejected_component=_source_component_id(source_name),
         )
+    if source_name != "source":
+        references = [edge.id for edge in state.edges if edge.from_node == source_name or edge.to_node == source_name]
+        if references:
+            return _saved_graph_rejection_result(
+                state,
+                f"Edges reference this source: {', '.join(references)}. "
+                "Repoint each with upsert_edge using the same ID or remove it with remove_edge, then retry clear_source.",
+                error_code="source_still_referenced",
+                rejected_component=_source_component_id(source_name),
+            )
     return _mutation_result(new_state, (_source_component_id(source_name),))
 
 
@@ -2267,7 +2277,10 @@ _CLEAR_SOURCE_DECLARATION = ToolDeclaration(
     name="clear_source",
     binding=bind_arguments(ClearSourceArgumentsModel, _execute_clear_source, label="clear_source arguments"),
     kind=ToolKind.MUTATION,
-    description="Remove a named source from the pipeline composition state.",
+    description=(
+        "Clear a source. Before clearing a named source, repoint its edges with upsert_edge or remove them with remove_edge. "
+        "Clearing the default 'source' leaves its edges in place for reconfiguration."
+    ),
     json_schema={
         "type": "object",
         "properties": {

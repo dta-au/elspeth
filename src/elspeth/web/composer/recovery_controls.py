@@ -104,7 +104,7 @@ def recovery_context_message(context: GraphRecoveryContext) -> str:
             "turn_start_version": context.turn_start_version,
             "current_state_id": context.current_state_id,
             "current_version": context.current_version,
-            "malformed_head": context.malformed_head,
+            "malformed_head": False,
             "parked_graphs": [
                 {"park_id": park.park_id, "state_id": park.state_id, "version": park.version} for park in context.parked_graphs
             ],

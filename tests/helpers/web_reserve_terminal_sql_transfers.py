@@ -18,12 +18,12 @@ TERMINAL = "_run_composer_terminal_sql"
 COMPLETE = "complete_composer_async_operation"
 FAIL = "fail_composer_async_operation"
 GRAMMARS = {
-    TERMINAL: "a10083507d0d46ac9dae642785ff99692edad99350d2917862c2f9ff045c4300",
+    TERMINAL: "4d6310fd50f9e4cd7604f330198ae271af46fa9ee003787ce5fd4b0261c9b57a",
     COMPLETE: "4947b18fec56b611b18c552727355de19b281da98f24f27f207e109f27cddd0a",
-    FAIL: "722ac4ab6f9aee7a02e7750b20ca7fe9ef5e2113799beb1891fbeac045dc2644",
+    FAIL: "2e35cdd2fb84d6663d9a376cdb46849f9e4838c5692c7c13b0ebc7a90237e1fc",
 }
 # Binds every SessionServiceImpl declaration header, with function bodies inert.
-NAMESPACE_GRAMMAR = "75b08396004ec3d2aa454854aca38341f4e6a48f340c8c061ae8a8125d7c28b1"
+NAMESPACE_GRAMMAR = "e22e707c68066e3e772013096afb27e4475e176d03bfc0171380d8b47d00a4b2"
 MASK = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR | inspect.CO_ITERABLE_COROUTINE
 SUPPLIERS = (
     ("RequiredWorkCoordinator", "elspeth.web.required_work", REQUIRED),
@@ -503,8 +503,8 @@ def terminal_sql_local_contracts(units):
             "fresh_writer_read_member": _id(loop.body[9].handlers[0].body[2].value.args[0].body.args[1]),
             "terminal_returns": [_id(n) for n in body_nodes(terminal) if isinstance(n, ast.Return)],
             "first_failure_store": _id(loop.body[9].handlers[0].body[0].body[0].targets[0]),
-            "closed_retry_guard": _id(loop.body[9].handlers[0].body[6]),
-            "unknown_writer_read_raise": _id(loop.body[9].handlers[0].body[4].handlers[0].body[0]),
+            "closed_retry_guard": _id(loop.body[9].handlers[0].body[11]),
+            "unknown_writer_read_raise": _id(loop.body[9].handlers[0].body[8].handlers[0].body[2]),
         }
     )
     for name, statement in ((COMPLETE, selected[COMPLETE].body[-1]), (FAIL, selected[FAIL].body[-1].body[0])):

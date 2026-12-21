@@ -11,10 +11,12 @@ from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.compartments import compartment_ingress_record
+from elspeth.web.composer.graph_recovery import qualify_editable_checkpoint
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
 from elspeth.web.composer.protocol import ComposerRuntimePreflightError, ToolArgumentError
 from elspeth.web.composer.required_controls import RequiredControlRefusal, required_control_refusal
 from elspeth.web.composer.tools import is_approval_required_blob_store_only_mutation_tool, is_blob_store_only_mutation_tool
+from elspeth.web.composer.tools._common import _candidate_rejection_result
 from elspeth.web.composer.tools.discovery import is_proposal_eligible_tool
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.required_work import (
@@ -704,6 +706,23 @@ async def accept_composition_proposal(
                         "tool_name": proposal.tool_name,
                     },
                 )
+
+            # Replay commits a standalone graph. A pending incremental edit
+            # cannot rely on a later tool batch to supply missing endpoints.
+            if result.success and result.updated_state.version > current_state.version:
+                qualification, was_cancelled = await _await_with_deferred_cancellation(
+                    run_sync_in_worker(qualify_editable_checkpoint, result.updated_state),
+                    state=legacy_cancellations,
+                )
+                cancellation_deferred = cancellation_deferred or was_cancelled
+                if not qualification.eligible:
+                    result = _candidate_rejection_result(
+                        current_state,
+                        f"The proposed graph cannot be edited ({', '.join(qualification.reason_codes)}). "
+                        "Check component names, IDs and edge endpoints.",
+                        error_code="checkpoint_ineligible",
+                        rejected_component=None,
+                    )
 
             accepted_state = None
             if result.updated_state.version == current_state.version:

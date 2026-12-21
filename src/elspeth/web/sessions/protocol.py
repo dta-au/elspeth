@@ -1215,6 +1215,18 @@ class CompositionStateRecord:
 
 @final
 @dataclass(frozen=True, slots=True)
+class UnavailableCompositionStateVersion:
+    """Historical identity retained when a graph cannot be opened."""
+
+    id: UUID
+    session_id: UUID
+    version: int
+    created_at: datetime
+    error_type: Literal["composition_state_unavailable", "session_conversation_earlier_release"]
+
+
+@final
+@dataclass(frozen=True, slots=True)
 class CompositionStateReviewProjection:
     """Explicit live review overlay; never another composition-state row."""
 
@@ -1835,6 +1847,14 @@ class ProposalEffectRequiresAcceptanceError(ValueError):
     The proposal is still pending and must complete acceptance, so this is
     never a lost race and must not be read as a terminal proposal.
     """
+
+
+class StoredGraphIntegrityError(AuditIntegrityError):
+    """A saved graph cannot safely be used for a Composer turn."""
+
+    public_detail = (
+        "This saved graph cannot be opened. Revert to a usable checkpoint or start an empty draft. Your session history will be kept."
+    )
 
 
 class StaleComposeStateError(RuntimeError):
@@ -2752,11 +2772,15 @@ class SessionServiceProtocol(Protocol):
         failure_diagnostics: tuple[str, ...] = (),
     ) -> OperationReceiptFailed: ...
 
+    async def has_revert_target(self, session_id: UUID) -> bool: ...
+
+    async def latest_revert_target(self, session_id: UUID, *, before_version: int) -> CompositionStateHead | None: ...
+
     async def revert_state_for_operation_receipt(
         self,
         fence: OperationReceiptFence,
         *,
-        state_id: UUID,
+        state_id: UUID | Literal["empty"],
         expected_current_state_id: UUID,
         expected_current_state_version: int,
         actor: str,
@@ -3506,6 +3530,10 @@ class SessionServiceProtocol(Protocol):
         limit: int = 50,
         offset: int = 0,
     ) -> list[CompositionStateRecord]: ...
+
+    async def get_state_history_page(
+        self, session_id: UUID, *, limit: int, offset: int
+    ) -> list[CompositionStateRecord | UnavailableCompositionStateVersion]: ...
 
     async def get_state_version_numbers(
         self,

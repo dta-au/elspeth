@@ -17,7 +17,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import sys
 import threading
 import time
 import traceback
@@ -4310,8 +4309,9 @@ class ExecutionServiceImpl:
         prompt_snapshots: tuple[PromptReviewSnapshot, ...] = ()
         outputs_finalized = False
         terminal_event_persisted = False
-        # The exception an inner arm already wrote the full operator diagnostic
-        # for, so the broad handler below does not write it a second time.
+        # Keep the diagnosed failure through settlement, including cancellation
+        # handlers that return normally. In finally, sys.exception() can instead
+        # be None or an unrelated exception handled by the caller.
         diagnosed_failure: BaseException | None = None
         transition_conflict_confirmed = False
         # Not reset: this thread runs pipelines only, the cleanup below still
@@ -5654,6 +5654,7 @@ class ExecutionServiceImpl:
                     session_operation_lease=session_operation_lease,
                 )
             terminal_event_persisted = True
+            diagnosed_failure = gse
             return _RUN_PIPELINE_GRACEFUL_SHUTDOWN_HANDLED
 
         except (SessionNotFoundError, CompositionStateNotFoundError, RunNotFoundError) as absence:
@@ -5859,6 +5860,10 @@ class ExecutionServiceImpl:
                                 session_operation_lease=session_operation_lease,
                             )
                     except IllegalRunTransitionError as irte:
+                        if irte is exc:
+                            # Drain restored the original transition error.
+                            # The failed-status write made no new observation.
+                            raise
                         # elspeth-879f6de6bd recovery branch 3 (probe-failed
                         # AND row-actually-terminal — see the comment block
                         # at the top of this BaseException handler).
@@ -5980,9 +5985,9 @@ class ExecutionServiceImpl:
                     if not disposed:
                         raise
                 terminal_event_persisted = True
+                diagnosed_failure = exc
             raise
         finally:
-            in_flight_exception = sys.exception()
             # Always clean up, regardless of success or failure
             with self._shutdown_events_lock:
                 # Idempotent cleanup of an internal bookkeeping key. Access it
@@ -6010,7 +6015,7 @@ class ExecutionServiceImpl:
                 # only after both and the terminal event have succeeded, under
                 # the owner's live fence. Missing events or unfinished outputs
                 # remain discoverable by peer recovery.
-                with _preserve_original_on_drain(in_flight_exception, run_id=run_id, step="recovery_output_settlement"):
+                with _preserve_original_on_drain(diagnosed_failure, run_id=run_id, step="recovery_output_settlement"):
                     session_operation_lease.guard_external_effect()
                     # The mutation rechecks terminal status inside its fenced
                     # transaction; a separate status read would add a race.

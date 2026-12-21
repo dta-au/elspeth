@@ -20,6 +20,7 @@ from elspeth.web.sessions.composer_turn import persist_cancelled_turn_audit
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.graph_recovery import empty_recovery_state
 from elspeth.web.sessions.models import chat_messages_table, composition_graph_parks_table, composition_states_table
+from elspeth.web.sessions.protocol import StoredGraphIntegrityError
 from elspeth.web.sessions.schemas import SendMessageRequest
 from elspeth.web.sessions.state_envelope import envelope_state_column
 from tests.unit.web.coordination.test_composer_operation_authority import admit
@@ -73,9 +74,7 @@ def _insert_unreadable_head(engine, session_id, *, corruption: str):
         ("wrong-sources-shape", ValueError),
     ],
 )
-async def test_malformed_head_recovery_keeps_exact_fence_and_ignores_unsaveable_candidate(
-    operation_store, corruption, decode_failure, monkeypatch
-):
+async def test_malformed_head_refuses_recovery_under_exact_fence(operation_store, corruption, decode_failure):
     engine, repository, authority, service, session_id = operation_store
     state_id = _insert_unreadable_head(engine, session_id, corruption=corruption)
     # Positive control: this fixture actually defeats ordinary head hydration.
@@ -95,13 +94,33 @@ async def test_malformed_head_recovery_keeps_exact_fence_and_ignores_unsaveable_
         assert running is not None and running.status == "running"
         assert running.session_operation_id == context.fence.operation_id
         assert running.session_operation_epoch == context.fence.operation_epoch
-        admission = await service.load_graph_recovery_context(session_id, turn_start_state_id=state_id, session_operation_context=context)
-        assert admission.record is None
-        assert admission.context.malformed_head
-        assert admission.context.current_state_id == str(state_id)
-        assert admission.context.current_version == 1
-        assert admission.context.turn_start_state_id == str(state_id)
-        assert admission.context.turn_start_version == 1
+        # Compare bytes without invoking JSON result processors on the damaged row.
+        with engine.connect() as conn:
+            before = conn.exec_driver_sql("SELECT * FROM composition_states").one()
+        with pytest.raises(StoredGraphIntegrityError) as refused:
+            await service.load_graph_recovery_context(session_id, turn_start_state_id=state_id, session_operation_context=context)
+        assert refused.value.__cause__ is not None
+        with pytest.raises(AuditIntegrityError, match="bound base"):
+            await service.load_graph_recovery_context(session_id, turn_start_state_id=uuid4(), session_operation_context=context)
+        with pytest.raises(SessionOperationFenceLost):
+            await service.load_graph_recovery_context(uuid4(), turn_start_state_id=None, session_operation_context=context)
+        with engine.connect() as conn:
+            assert conn.exec_driver_sql("SELECT * FROM composition_states").one() == before
+            assert conn.execute(select(composition_states_table.c.id)).scalar_one() == str(state_id)
+            assert conn.execute(select(composition_graph_parks_table)).first() is None
+            assert conn.execute(select(chat_messages_table)).first() is None
+    finally:
+        repository.release(context)
+    with pytest.raises(SessionOperationFenceLost):
+        await service.load_graph_recovery_context(session_id, turn_start_state_id=state_id, session_operation_context=context)
+
+
+@pytest.mark.asyncio
+async def test_eligible_recovery_ignores_unsaveable_candidate(operation_store, monkeypatch):
+    engine, repository, _authority, service, session_id = operation_store
+    running, admission = await begin(operation_store)
+    context = running.session_operation_context
+    try:
         abandoned_candidate = empty_recovery_state()
         original_to_dict = CompositionState.to_dict
 
@@ -124,19 +143,13 @@ async def test_malformed_head_recovery_keeps_exact_fence_and_ignores_unsaveable_
             candidate_state=abandoned_candidate,
         )
         assert recovery.empty_fallback
-        assert recovery.expected_state_id == state_id
+        assert recovery.expected_state_id is None
         assert recovery.target_state_id is None
         assert recovery.data is not None and not recovery.data.is_valid
-        with pytest.raises(AuditIntegrityError, match="bound base"):
-            await service.load_graph_recovery_context(session_id, turn_start_state_id=uuid4(), session_operation_context=context)
-        with pytest.raises(SessionOperationFenceLost):
-            await service.load_graph_recovery_context(uuid4(), turn_start_state_id=None, session_operation_context=context)
         with engine.connect() as conn:
-            assert conn.execute(select(composition_states_table.c.id)).scalars().all() == [str(state_id)]
+            assert conn.execute(select(composition_states_table.c.id)).first() is None
     finally:
         repository.release(context)
-    with pytest.raises(SessionOperationFenceLost):
-        await service.load_graph_recovery_context(session_id, turn_start_state_id=state_id, session_operation_context=context)
 
 
 @pytest.mark.asyncio

@@ -1101,6 +1101,13 @@ class AuditIntegrityError(Exception):
         self.failed_turn = failed_turn
 
 
+def carries_audit_integrity_failure(error: BaseException) -> bool:
+    """Detect an audit fault directly or among group members without splitting the original failure."""
+    return isinstance(error, AuditIntegrityError) or (
+        isinstance(error, BaseExceptionGroup) and error.subgroup(AuditIntegrityError) is not None
+    )
+
+
 # TIER-2: An earlier release could legitimately record this format. AuditIntegrityError still stops resume.
 class EarlierReleaseTransformVerdictError(AuditIntegrityError):
     """An earlier release recorded a transform verdict in its fallback format.

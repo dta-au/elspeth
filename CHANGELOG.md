@@ -49,6 +49,26 @@ or an image.
   fields. The planner rejects the entire response if a block contains
   unsupported fields, even when it includes a valid final proposal. The
   existing retry limits apply. A retry can incur another provider charge.
+- **Recover an unavailable Composer draft before editing.** If the current
+  saved graph cannot be opened, the turn stops before calling the planner.
+  Copy any unsent text from this tab before reloading. Choose **Recover
+  draft** to confirm the offered earlier version, or start an empty draft
+  when no editable version exists. Session history is retained. Unavailable
+  versions cannot be selected for restoration. Check the restored graph
+  before sending your message again.
+
+  API clients reading the current state can receive HTTP 409 with
+  `composition_state_unavailable`. Use its `revert_target` and send the
+  unavailable version's `state_id` as `expected_current_state_id` on revert.
+  Reload and confirm again if the current version has changed. A turn that
+  encounters this condition reports `stored_graph_unavailable` in its
+  integrity error.
+- **Recheck Textract runs used for replay.** After bucket verification,
+  `aws_textract_document_analysis` records connection failures and timeouts
+  during submission and polling with the attempt they belong to. Earlier
+  readers may refuse these records. If an archive lacks the association,
+  keep it for inspection and run the source pipeline again to produce
+  replayable evidence. Do not infer an association from call order.
 - **Review CSV inputs and finish interrupted source runs before upgrading.**
   Local and Azure CSV now accept up to 1,000,000 decoded characters per
   field and 10,000,000 per record. Very wide records can exceed the new

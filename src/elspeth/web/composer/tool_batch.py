@@ -29,7 +29,7 @@ from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.composer_messages import AssistantMessage, ComposerMessage, ToolCallRecord, ToolResultMessage
 from elspeth.contracts.composer_progress import ComposerProgressEvent, ComposerProgressSink
 from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
-from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata
+from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata, carries_audit_integrity_failure
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.contracts.prompt_guard import PromptGuardToolArgumentParts
@@ -114,6 +114,7 @@ from elspeth.web.composer.discovery_response import (
     preview_source_proof_stop,
     serialize_admitted_discovery_result,
 )
+from elspeth.web.composer.graph_recovery import qualify_editable_checkpoint
 from elspeth.web.composer.llm_response_parsing import attach_llm_calls
 from elspeth.web.composer.no_tool_policy import is_pending_interpretation_handoff
 from elspeth.web.composer.pipeline_custody import (
@@ -191,7 +192,7 @@ from elspeth.web.interpretation_state import (
     server_staged_review_preservation_error,
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
-from elspeth.web.sessions.converters import state_from_record
+from elspeth.web.sessions.converters import state_from_committed_record
 from elspeth.web.sessions.proposal_blob_refs import (
     PROPOSAL_RESOURCE_UNAVAILABLE_MESSAGE,
     MalformedProposalBlobReferenceError,
@@ -1024,6 +1025,20 @@ async def _await_started_tool_stage[T](awaitable: Awaitable[T], *, audit: Dispat
     except asyncio.CancelledError as cancellation:
         recorder.record(finish_cancelled(audit, exc=cancellation))
         raise
+
+
+def _interrupts_tool_drain(member: BaseException) -> bool:
+    """Only process control interrupts the drain. Let subgroup visit each nested group."""
+    return not isinstance(member, (BaseExceptionGroup, Exception, asyncio.CancelledError))
+
+
+def requires_tool_integrity_drain(failure: BaseException) -> bool:
+    """Keep cancellations beside audit faults, but never intercept process control."""
+    if not carries_audit_integrity_failure(failure):
+        return False
+    if not isinstance(failure, BaseExceptionGroup):
+        return True
+    return failure.subgroup(_interrupts_tool_drain) is None
 
 
 async def run_tool_batch(
@@ -2340,6 +2355,20 @@ async def run_tool_batch(
                         plugin_snapshot=ctx.plugin_snapshot,
                         policy_catalog=ctx.policy_catalog,
                     )
+                    # A proposal must stand alone against the committed base.
+                    # Unlike an in-loop edit, it cannot rely on a later batch.
+                    if preview_result.success and preview_result.updated_state.version > state.version:
+                        qualification = await run_sync_in_worker(qualify_editable_checkpoint, preview_result.updated_state)
+                        if not qualification.eligible:
+                            preview_result = _saved_graph_rejection_result(
+                                state,
+                                "This change would leave the graph uneditable ("
+                                + ", ".join(qualification.reason_codes)
+                                + "). Correct the change before proposing it. For an unresolved edge, "
+                                "use existing endpoints or propose the complete graph with set_pipeline.",
+                                error_code="checkpoint_ineligible",
+                                rejected_component=None,
+                            )
                     if not preview_result.success or composition_content_hash(preview_result.updated_state) == composition_content_hash(
                         state
                     ):
@@ -3141,6 +3170,10 @@ async def run_tool_batch(
                     tool_invocations=recorder.invocations,
                     llm_calls=recorder.llm_calls,
                 ) from preflight_exc.original_exc
+            except (AuditIntegrityError, BaseExceptionGroup) as integrity_failure:
+                if requires_tool_integrity_drain(integrity_failure):
+                    recorder.record(finish_plugin_crash(audit, exc=integrity_failure))
+                raise
 
             def _make_preflight_callback(
                 _result: ValidationResult = preview_preflight,
@@ -3191,6 +3224,10 @@ async def run_tool_batch(
                         tool_invocations=recorder.invocations,
                         llm_calls=recorder.llm_calls,
                     ) from preflight_exc.original_exc
+                except (AuditIntegrityError, BaseExceptionGroup) as integrity_failure:
+                    if requires_tool_integrity_drain(integrity_failure):
+                        recorder.record(finish_plugin_crash(audit, exc=integrity_failure))
+                    raise
 
                 def _make_structural_callback(
                     _result: ValidationResult = structural_preflight_result,
@@ -3320,7 +3357,7 @@ async def run_tool_batch(
                             turn_session_uuid, through_version=initial.version, exclude_version=initial.version
                         )
                 if candidate is not None:
-                    diff_baseline = state_from_record(candidate)
+                    diff_baseline = state_from_committed_record(candidate)
                     diff_baseline_kind = "last_validated"
                 diff_baseline_resolved = True
                 if ctx.turn_evidence is not None:

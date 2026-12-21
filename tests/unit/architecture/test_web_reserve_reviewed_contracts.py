@@ -545,51 +545,64 @@ def test_reviewed_terminal_namespace_matches_live_source_and_refuses_new_descrip
     assert "terminal SQL transfer: finite current service declaration namespace changed" in failures
 
 
-@pytest.mark.parametrize("branch_name", ("compose", "compose_recovery"))
-@pytest.mark.parametrize("fault", ("receiver", "owner", "work", "context", "await", "escape"))
-def test_both_composer_dispatch_branches_require_the_retained_authority(branch_name: str, fault: str) -> None:
+@pytest.mark.parametrize("fault", ("receiver", "owner", "work", "context", "await", "escape", "unawaited", "late_capture", "result"))
+def test_direct_composer_dispatch_requires_the_retained_authority(fault: str) -> None:
     units = _source_units((TURN, compose.SERVICE, compose.PROPOSALS, compose.SETTLEMENT))
     assert compose.compose_proposal_local_transfers(units)[0] == []
     assert compose._source3_local_transfers(units)[0] == []
     method = fencing._reserve_node_at(units[0], "_run_composer_turn")
     invoke = method.body[36].body[21]
     calls = receiver.composer_dispatch_calls(invoke)
-    assert calls is not None and {call.func.attr for call in calls} == {"compose", "compose_recovery"}
-    call = next(call for call in calls if call.func.attr == branch_name)
+    assert calls == (invoke.body[1].value.value,)
+    (call,) = calls
+    assert ast.unparse(call.func) == "composer.compose"
     if fault == "receiver":
         call.func.value = ast.Name(id="foreign_composer", ctx=ast.Load())
     elif fault in {"owner", "work", "context"}:
         keyword_name = {"owner": "provider_owner", "work": "required_work", "context": "session_operation_context"}[fault]
         keyword = next(item for item in call.keywords if item.arg == keyword_name)
         keyword.value = ast.Name(id="foreign_authority", ctx=ast.Load())
+    elif fault == "unawaited":
+        invoke.body[1].value = call
+    elif fault == "late_capture":
+        invoke.body.insert(2, ast.parse("await unreviewed_effect()").body[0])
+    elif fault == "result":
+        invoke.body[2].value = ast.Name(id="foreign_result", ctx=ast.Load())
     else:
-        branch = invoke.body[2]
-        statements = branch.body if branch_name == "compose_recovery" else branch.orelse
-        statements.insert(
-            len(statements) - 1,
-            ast.parse("await unreviewed_effect()" if fault == "await" else "unreviewed_effect(composer)").body[0],
-        )
+        invoke.body.insert(1, ast.parse("await unreviewed_effect()" if fault == "await" else "unreviewed_effect(composer)").body[0])
     assert receiver.composer_dispatch_calls(invoke) is None
     expected = (
         "composer turn compose call universe changed"
         if fault == "receiver"
-        else "composer turn exact paired call arguments or closed branches changed"
+        else "composer turn direct await, authority or result capture changed"
     )
     assert compose._source3_local_transfers(units)[0] == [expected]
     assert compose.compose_proposal_local_transfers(units)[0] == ["composer complete executed method grammar changed " + TURN]
 
 
-def test_recovery_callee_cannot_replace_its_nominal_owner_guard() -> None:
+def test_composer_receiver_binds_live_await_and_refuses_retired_entry() -> None:
+    units = _source_units((TURN, compose.SERVICE, receiver.APP, receiver.DTO))
+    failures, receipt = receiver.composer_receiver_local_contracts(units)
+    assert failures == []
+    turn = fencing._reserve_node_at(units[0], "_run_composer_turn")
+    statement = turn.body[36].body[21].body[1]
+    assert isinstance(statement, ast.Assign) and isinstance(statement.value, ast.Await)
+    assert receipt["receiver_dominance_path"]["await_statement"] == (TURN, id(statement))
+    assert receipt["compose_call"] == (TURN, id(statement.value.value))
+    service = fencing._reserve_node_at(units[1], "ComposerServiceImpl")
+    service.body.append(ast.parse("async def compose_recovery(self): pass").body[0])
+    assert "Composer receiver: retired recovery dispatch method" in receiver.composer_receiver_local_contracts(units)[0]
+
+
+@pytest.mark.parametrize("method_name", ("compose", "compose_recovery"))
+def test_second_composer_dispatch_is_rejected_even_after_result_capture(method_name: str) -> None:
     units = _source_units((TURN, compose.SERVICE, compose.PROPOSALS, compose.SETTLEMENT))
     assert compose.compose_proposal_local_transfers(units)[0] == []
-    method = fencing._reserve_node_at(units[1], "ComposerServiceImpl.compose_recovery")
-    guard = next(
-        node
-        for node in method.body
-        if isinstance(node, ast.If) and ast.unparse(node.test) == "type(provider_owner) is not ProviderInvocationOwner"
-    )
-    guard.test = ast.Constant(value=False)
-    assert compose.compose_proposal_local_transfers(units)[0] == ["composer recovery complete executed method grammar changed"]
+    method = fencing._reserve_node_at(units[0], "_run_composer_turn")
+    invoke = method.body[36].body[21]
+    invoke.body.insert(3, ast.parse(f"await composer.{method_name}()").body[0])
+    assert compose._source3_local_transfers(units)[0] == ["composer turn compose call universe changed"]
+    assert compose.compose_proposal_local_transfers(units)[0] == ["composer complete executed method grammar changed " + TURN]
 
 
 @pytest.mark.parametrize(
@@ -671,7 +684,7 @@ def test_guarded_title_interval_refuses_drift_even_with_rebound_grammar(fault: s
     assert receiver.composer_dispatch_calls(invoke) is None
     assert compose.compose_proposal_local_transfers(units)[0] == ["composer complete executed method grammar changed " + TURN]
     monkeypatch.setitem(compose._REVIEWED_METHOD_SHAPES, TURN, compose._method_shape(compose._strip_inert_annotations(method, TURN)))
-    assert compose.compose_proposal_local_transfers(units)[0] == ["composer turn exact paired call arguments or closed branches changed"]
+    assert compose.compose_proposal_local_transfers(units)[0] == ["composer turn direct await, authority or result capture changed"]
 
 
 def test_missing_shared_prerequisite_refuses_reserve_instead_of_granting_certificate() -> None:
@@ -723,9 +736,12 @@ def test_landscape_to_domain_cursor_codec_remains_a_sessions_dependency(codec: s
         "title_escape",
         "title_services_write",
         "title_mount_getter",
+        "empty_dispatch",
+        "extra_dispatch",
+        "foreign_dispatch",
     ),
 )
-def test_captured_composer_receiver_interval_is_closed_after_history(fault: str | None) -> None:
+def test_captured_composer_receiver_interval_is_closed_after_history(fault: str | None, monkeypatch: pytest.MonkeyPatch) -> None:
     paths = (
         TURN,
         "src/elspeth/web/sessions/routes/_helpers.py",
@@ -734,7 +750,7 @@ def test_captured_composer_receiver_interval_is_closed_after_history(fault: str 
         compose.SERVICE,
     )
     units = _source_units(paths)
-    if fault is not None:
+    if fault not in {None, "empty_dispatch", "extra_dispatch", "foreign_dispatch"}:
         original = units[0]
         source = original.source
         capture = "        composer = services.composer_service\n"
@@ -745,8 +761,8 @@ def test_captured_composer_receiver_interval_is_closed_after_history(fault: str 
             )
         elif fault == "deferred_default":
             source = source.replace(
-                "async def settle_post_provider(result: ComposerResult | GraphRecoveryResponse)",
-                "async def settle_post_provider(result: ComposerResult | GraphRecoveryResponse = mutate_receiver())",
+                "async def settle_post_provider(result: ComposerResult)",
+                "async def settle_post_provider(result: ComposerResult = mutate_receiver())",
             )
         elif fault == "pre_suspend":
             source = source.replace(capture, "        await foreign_effect()\n" + capture)
@@ -786,13 +802,19 @@ def test_captured_composer_receiver_interval_is_closed_after_history(fault: str 
             units = (fencing._parse_source(TURN, source), *units[1:])
     turn = fencing._reserve_node_at(units[0], "_run_composer_turn")
     dispatch = next(node for node in ast.walk(turn) if isinstance(node, ast.Call) and ast.unparse(node.func) == "composer.compose")
+    if fault in {"empty_dispatch", "extra_dispatch", "foreign_dispatch"}:
+        foreign = ast.parse("composer.compose()", mode="eval").body
+        selected = {"empty_dispatch": (), "extra_dispatch": (dispatch, foreign), "foreign_dispatch": (foreign,)}[fault]
+        monkeypatch.setattr(receiver, "composer_dispatch_calls", lambda _invoke: selected)
     dto = units[2]
     factory = fencing._reserve_node_at(dto, "composer_app_services")
     read = next(keyword.value for keyword in factory.body[-1].value.keywords if keyword.arg == "composer_service")
     failures, receipt = fencing._reserve_captured_composer_receiver(units, (dto.path, id(read)), (TURN, id(dispatch)))
     if fault is None:
         assert failures == []
-        assert receipt is not None
+        binding = turn.body[36].body[15]
+        assert ast.unparse(binding) == "composer = services.composer_service"
+        assert receipt == ((TURN, id(binding)), (TURN, id(dispatch)))
     else:
         assert failures
         assert receipt is None

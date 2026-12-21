@@ -1,4 +1,5 @@
 export const COMPOSE_LOADING_SESSION_MESSAGE = "Loading this session…";
+export const COMPOSE_RECOVERY_REQUIRED = "Select Recover draft in the header before sending a message.";
 export const COMPOSE_CLIENT_GRACE_MS = 25_000;
 
 /** The request may have taken effect; recovery must read before writing. */

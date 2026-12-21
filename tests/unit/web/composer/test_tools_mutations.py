@@ -75,27 +75,23 @@ def _duplicate_edge_args() -> dict[str, Any]:
     return args
 
 
-def test_new_node_id_leaves_duplicate_nodes_until_the_pipeline_is_restated() -> None:
+def test_duplicate_node_id_is_refused_until_the_pipeline_is_restated() -> None:
     catalog = _mock_catalog()
     args = _duplicate_node_args()
     original = execute_tool("set_pipeline", args, _empty_state(), catalog)
-    assert original.success
+    assert not original.success
+    assert original.updated_state == _empty_state()
     assert any(entry.error_code == "duplicate_node_id" for entry in original.validation.errors)
 
     first, second = args["nodes"]
     renamed = second | {"id": "t2"}
-    appended = execute_tool("upsert_node", renamed, original.updated_state, catalog)
-    assert appended.success
-    assert [node.id for node in appended.updated_state.nodes] == ["t1", "t1", "t2"]
-    assert any(entry.error_code == "duplicate_node_id" for entry in appended.validation.errors)
-
     rebuilt = execute_tool("set_pipeline", args | {"nodes": [first, renamed]}, original.updated_state, catalog)
     assert rebuilt.success
     assert rebuilt.validation.is_valid, rebuilt.validation.errors
 
-    removed = execute_tool("remove_node", {"id": "t1"}, original.updated_state, catalog)
+    removed = execute_tool("remove_node", {"id": "t1"}, rebuilt.updated_state, catalog)
     assert removed.success
-    assert removed.updated_state.nodes == ()
+    assert [node.id for node in removed.updated_state.nodes] == ["t2"]
     restored_first = execute_tool("upsert_node", first, removed.updated_state, catalog)
     assert restored_first.success
     restored_second = execute_tool("upsert_node", renamed, restored_first.updated_state, catalog)
@@ -105,27 +101,23 @@ def test_new_node_id_leaves_duplicate_nodes_until_the_pipeline_is_restated() -> 
     assert restored_edge.validation.is_valid, restored_edge.validation.errors
 
 
-def test_new_sink_name_leaves_duplicate_outputs_until_the_pipeline_is_restated() -> None:
+def test_duplicate_sink_name_is_refused_until_the_pipeline_is_restated() -> None:
     catalog = _mock_catalog()
     args = _duplicate_output_args()
     original = execute_tool("set_pipeline", args, _empty_state(), catalog)
-    assert original.success
+    assert not original.success
+    assert original.updated_state == _empty_state()
     assert any(entry.error_code == "duplicate_output_name" for entry in original.validation.errors)
 
     first, second = args["outputs"]
     renamed = second | {"sink_name": "secondary"}
-    appended = execute_tool("set_output", renamed, original.updated_state, catalog)
-    assert appended.success
-    assert [output.name for output in appended.updated_state.outputs] == ["main", "main", "secondary"]
-    assert any(entry.error_code == "duplicate_output_name" for entry in appended.validation.errors)
-
     rebuilt = execute_tool("set_pipeline", args | {"outputs": [first, renamed]}, original.updated_state, catalog)
     assert rebuilt.success
     assert rebuilt.validation.is_valid, rebuilt.validation.errors
 
-    removed = execute_tool("remove_output", {"sink_name": "main"}, original.updated_state, catalog)
+    removed = execute_tool("remove_output", {"sink_name": "main"}, rebuilt.updated_state, catalog)
     assert removed.success
-    assert removed.updated_state.outputs == ()
+    assert [output.name for output in removed.updated_state.outputs] == ["secondary"]
     restored_first = execute_tool("set_output", first, removed.updated_state, catalog)
     assert restored_first.success
     restored_second = execute_tool("set_output", renamed, restored_first.updated_state, catalog)
@@ -133,18 +125,13 @@ def test_new_sink_name_leaves_duplicate_outputs_until_the_pipeline_is_restated()
     assert restored_second.validation.is_valid, restored_second.validation.errors
 
 
-def test_removing_a_duplicate_edge_id_drops_both_edges_and_the_sink_route() -> None:
+def test_duplicate_edge_id_is_refused_until_the_pipeline_is_restated() -> None:
     catalog = _mock_catalog()
     args = _duplicate_edge_args()
     original = execute_tool("set_pipeline", args, _empty_state(), catalog)
-    assert original.success
+    assert not original.success
+    assert original.updated_state == _empty_state()
     assert any(entry.error_code == "duplicate_edge_id" for entry in original.validation.errors)
-
-    removed = execute_tool("remove_edge", {"id": "e1"}, original.updated_state, catalog)
-    assert removed.success
-    assert removed.updated_state.edges == ()
-    assert removed.updated_state.nodes[0].on_success is None
-    assert any(entry.error_code == "transform_missing_on_success" for entry in removed.validation.errors)
 
     sink_edge, source_edge = args["edges"]
     fixed_edges = [sink_edge | {"id": "sink_edge"}, source_edge]
@@ -153,6 +140,33 @@ def test_removing_a_duplicate_edge_id_drops_both_edges_and_the_sink_route() -> N
     assert rebuilt.validation.is_valid, rebuilt.validation.errors
     assert rebuilt.updated_state.nodes[0].on_success == "main"
     assert {edge.id for edge in rebuilt.updated_state.edges} == {"sink_edge", "e1"}
+    removed = execute_tool("remove_edge", {"id": "sink_edge"}, rebuilt.updated_state, catalog)
+    assert removed.success
+    assert [edge.id for edge in removed.updated_state.edges] == ["e1"]
+    assert removed.updated_state.nodes[0].on_success is None
+    assert any(entry.error_code == "transform_missing_on_success" for entry in removed.validation.errors)
+
+
+@pytest.mark.parametrize("field, value", [("from_node", "absent"), ("to_node", "absent"), ("id", " ")])
+def test_atomic_replacement_refuses_unusable_edges_and_preserves_a_real_draft(field: str, value: str) -> None:
+    catalog = _mock_catalog()
+    draft = execute_tool("set_pipeline", _valid_pipeline_args(), _empty_state(), catalog).updated_state
+    args = _valid_pipeline_args()
+    args["edges"][0][field] = value
+    result = execute_tool("set_pipeline", args, draft, catalog)
+    assert not result.success
+    assert result.updated_state == draft
+    assert ("edge_id_invalid" if field == "id" else "edge_unknown_node") in result.validation.errors[0].message
+
+
+def test_atomic_replacement_refuses_node_and_sink_sharing_an_identifier() -> None:
+    args = _valid_pipeline_args()
+    args["nodes"][0]["id"] = "main"
+    args["edges"][0]["to_node"] = "main"
+    result = execute_tool("set_pipeline", args, _empty_state(), _mock_catalog())
+    assert not result.success
+    assert result.updated_state == _empty_state()
+    assert "graph_namespace_collision" in result.validation.errors[0].message
 
 
 def _unreachable_input_args() -> dict[str, Any]:
@@ -4431,6 +4445,39 @@ class TestServiceMissingArgToolArgumentError:
 
 
 class TestClearSource:
+    def test_named_source_removal_lists_every_edge_before_retry(self) -> None:
+        catalog = _mock_catalog()
+        state = execute_tool("set_pipeline", _valid_pipeline_args(), _empty_state(), catalog).updated_state
+        state = state.with_named_source("second", SourceSpec("csv", "second_rows", {}, "discard"))
+        state = state.with_edge(EdgeSpec("left-branch", "second", "t1", "on_success", None))
+        state = state.with_edge(EdgeSpec("right-branch", "second", "main", "on_success", None))
+        refused = execute_tool("clear_source", {"source_name": "second"}, state, catalog)
+        assert not refused.success
+        assert refused.updated_state == state
+        refusal = refused.validation.errors[0]
+        assert refusal.error_code == "source_still_referenced"
+        assert "left-branch" in refusal.message and "right-branch" in refusal.message
+        assert "e1" not in refusal.message
+        assert "upsert_edge" in refusal.message and "remove_edge" in refusal.message
+        first = execute_tool("remove_edge", {"id": "left-branch"}, state, catalog)
+        second = execute_tool("remove_edge", {"id": "right-branch"}, first.updated_state, catalog)
+        retried = execute_tool("clear_source", {"source_name": "second"}, second.updated_state, catalog)
+        assert retried.success
+        assert set(retried.updated_state.sources) == {"source"}
+        assert [edge.id for edge in retried.updated_state.edges] == ["e1"]
+
+    def test_default_source_removal_keeps_the_edge_and_allows_reconfiguration(self) -> None:
+        catalog = _mock_catalog()
+        args = _valid_pipeline_args()
+        saved = execute_tool("set_pipeline", args, _empty_state(), catalog).updated_state
+        cleared = execute_tool("clear_source", {}, saved, catalog)
+        assert cleared.success and not cleared.updated_state.sources
+        assert cleared.updated_state.edges == saved.edges
+        assert "no_source_configured" in {entry.error_code for entry in cleared.validation.errors}
+        repaired = execute_tool("set_source", args["source"], cleared.updated_state, catalog)
+        assert repaired.success and repaired.validation.is_valid
+        assert repaired.updated_state.edges == saved.edges
+
     def test_clear_source_removes_source(self) -> None:
         state = _empty_state()
         catalog = _mock_catalog()

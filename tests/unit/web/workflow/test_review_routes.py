@@ -357,14 +357,18 @@ def test_cancel_only_requester_and_missing_request_returns_404(app: Any) -> None
     assert _attest(app, "missing").status_code == 404
 
 
-def test_attesting_an_earlier_release_checkpoint_answers_the_earlier_release_409(app: Any, tmp_path: Any) -> None:
+@pytest.mark.parametrize("damage", [None, "null_metadata", "malformed_edges"])
+def test_attesting_an_earlier_release_checkpoint_checks_integrity_first(app: Any, tmp_path: Any, damage: str | None) -> None:
     """The requested checkpoint holds a decision review an earlier release wrote, with a term this release does not register.
 
-    An attestation is a durable record over that checkpoint, so it is refused
-    with the earlier-release 409 before any attestation row or audit record.
+    Damage to that checkpoint outranks an earlier-release decision.
     """
     from elspeth.web.middleware.request_id import RequestIdMiddleware
-    from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_PUBLIC_DETAIL, earlier_release_state_dict
+    from tests.helpers.earlier_release_reviews import (
+        EARLIER_RELEASE_PUBLIC_DETAIL,
+        assert_checkpoint_integrity_body,
+        earlier_release_state_dict,
+    )
     from tests.unit.web.sessions.test_routes import _install_stored_review_handlers
 
     app.app.add_middleware(RequestIdMiddleware)
@@ -374,18 +378,38 @@ def test_attesting_an_earlier_release_checkpoint_answers_the_earlier_release_409
         conn.execute(
             composition_states_table.update()
             .where(composition_states_table.c.id == STATE)
-            .values(sources=envelope_state_column(data["sources"]), nodes=envelope_state_column(data["nodes"]))
+            .values(
+                sources=envelope_state_column(data["sources"]),
+                nodes=envelope_state_column(data["nodes"]),
+                edges=envelope_state_column(data["edges"]),
+                outputs=envelope_state_column(data["outputs"]),
+                metadata_=envelope_state_column(data["metadata"]),
+            )
         )
-    request_id = _request(app).json()["request_id"]
+        checkpoint = composition_states_table.update().where(composition_states_table.c.id == STATE)
+        if damage == "null_metadata":
+            conn.execute(checkpoint.values(metadata_=null()))
+        elif damage == "malformed_edges":
+            conn.execute(checkpoint.values(edges=envelope_state_column({})))
+    requested = _request(app)
+    assert requested.status_code == 201, requested.text
+    request_id = requested.json()["request_id"]
+    with app.app.state.phase3_engine.connect() as conn:
+        before = conn.execute(select(review_requests_table)).all()
 
     refused = _attest(app, request_id)
 
-    assert refused.status_code == 409, refused.text
-    detail = refused.json()["detail"]
-    assert type(detail.pop("request_id")) is str
-    assert detail == EARLIER_RELEASE_PUBLIC_DETAIL
+    if damage is None:
+        assert refused.status_code == 409, refused.text
+        detail = refused.json()["detail"]
+        assert type(detail.pop("request_id")) is str
+        assert detail == EARLIER_RELEASE_PUBLIC_DETAIL
+    else:
+        assert refused.status_code == 500, refused.text
+        assert_checkpoint_integrity_body(refused.json())
     assert [name for name, _ in app.app.state.auth_audit_recorder.calls] == ["requested"]
     with app.app.state.phase3_engine.connect() as conn:
+        assert conn.execute(select(review_requests_table)).all() == before
         assert conn.execute(select(review_attestations_table)).all() == []
 
 

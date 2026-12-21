@@ -8,7 +8,7 @@ import type {
   Session,
   ChatMessage,
   CompositionState,
-  CompositionStateVersion,
+  CompositionHistoryEntry,
   ComposerPreferences,
   ComposerProgressPhase,
   ComposerProgressSnapshot,
@@ -55,7 +55,7 @@ const LLM_UNAVAILABLE_MESSAGE =
 const LLM_AUTH_ERROR_MESSAGE =
   "The AI service configuration is invalid. Please contact your administrator.";
 const GRAPH_UNAVAILABLE_MESSAGE =
-  "The saved graph is unavailable. You can ask Composer to recover a saved draft.";
+  "The saved graph is unavailable. Select Recover draft in the header to review your options. Your session history will be kept.";
 
 function earlierReleaseConversationMessage(error: unknown): string | null {
   return typeof error === "object" && error !== null &&
@@ -64,7 +64,7 @@ function earlierReleaseConversationMessage(error: unknown): string | null {
     : null;
 }
 
-type UnavailableCompositionHead = { sessionId: string; state_id: string; version: number };
+type UnavailableCompositionHead = { sessionId: string } & NonNullable<ApiError["unavailable_state_head"]>;
 
 async function readCompositionSnapshot(sessionId: string, signal?: AbortSignal): Promise<{
   compositionState: CompositionState | null;
@@ -430,17 +430,31 @@ function formatLlmAuthError(apiErr: ApiError): string {
   return `${LLM_AUTH_ERROR_MESSAGE}${formatProviderDiagnostic(apiErr)}`;
 }
 
-/**
- * F-4b: the fail-closed audit-integrity 500 refuses to REPLY — it does not
- * mean the message was lost. Every send_message path inserts the user row
- * before any audit-guard raise site, so "your message was saved" is honest
- * for this error_type; claiming anything about pipeline state is not.
- */
-function formatAuditIntegrityError(apiErr: ApiError): string {
+const STORED_GRAPH_UNAVAILABLE = "stored_graph_unavailable";
+
+function graphRefusedBeforeIngress(error: ApiError | null): boolean {
+  return error?.status === 500 && error.error_type === "audit_integrity_error" && error.reason === STORED_GRAPH_UNAVAILABLE;
+}
+
+// These messages were refused before ingress. Keep the text only in this
+// session's local view, never replay it during refresh or rollback.
+function withUnsentMessages(messages: ChatMessage[], previous: ChatMessage[]): ChatMessage[] {
+  const unsent = previous.filter((row) => row.id.startsWith("local-") && row.local_status === "failed" &&
+    row.local_failure_code === STORED_GRAPH_UNAVAILABLE && row.operation_id != null &&
+    !messages.some((saved) => saved.role === "user" && saved.operation_id === row.operation_id));
+  return unsent.length ? [...messages, ...unsent] : messages;
+}
+
+function formatAuditIntegrityError(apiErr: ApiError, canRecover = false): string {
   const reference =
     apiErr.request_id === undefined
       ? " If this repeats, contact your administrator."
       : ` If this repeats, contact your administrator and reference request ID ${apiErr.request_id}.`;
+  if (canRecover) return GRAPH_UNAVAILABLE_MESSAGE + reference;
+  if (graphRefusedBeforeIngress(apiErr)) {
+    return "This saved graph cannot be opened. Reload this session to check for recovery options." + reference;
+  }
+  // The standard audit refusal follows the user message write (F-4b).
   return (
     "ELSPETH stopped before replying because it could not verify this session's audit trail. " +
     "Your message was saved. Reload the session to see exactly what was stored." +
@@ -544,6 +558,10 @@ async function runDurableComposerTurn(descriptor: OperationCustody, localMessage
     }
     messages = messages.map((row, index) => {
       if (!(row.id === localMessageId || (row.role === "user" && row.operation_id === descriptor.operationId))) return row;
+      if (graphRefusedBeforeIngress(error) && row.id.startsWith("local-")) {
+        return { ...row, local_status: "failed", local_failure_code: STORED_GRAPH_UNAVAILABLE,
+          local_error: "Message not sent. You can retry after recovering the draft." };
+      }
       if (error && error.error_type !== "audit_integrity_error" && (failure instanceof ComposerActiveAttachment || !hasGenuineReplyForUser(messages, index))) return { ...row, local_status: "failed", local_error: errorText ?? undefined, local_failure_code: localFailureCode };
       return { ...row, local_status: undefined, local_error: undefined, local_failure_code: undefined };
     });
@@ -563,7 +581,13 @@ async function runDurableComposerTurn(descriptor: OperationCustody, localMessage
     const nextProposals = proposals !== null ? proposalSnapshot.reconcile(state.compositionProposals, mergeCompositionProposals(proposals, result?.proposals ?? [])) : proposalSnapshot.isCurrent() ? mergeCompositionProposals(state.compositionProposals, result?.proposals ?? []) : state.compositionProposals;
     const head = { compositionState: nextState, unavailableCompositionHead: nextUnavailableHead, compositionStateLoaded: refreshed || confirmedRecovery, ...(state.selectedNodeId && componentOptionsById(nextState, state.selectedNodeId) === null ? { selectedNodeId: null } : {}) };
     if (surface === "messages") return { messages };
-    if (surface === "state") return { ...head, ...(nextUnavailableHead !== null && state.error === null ? { error: GRAPH_UNAVAILABLE_MESSAGE } : {}) };
+    if (surface === "state") {
+      if (nextUnavailableHead === null) return head;
+      if (error?.error_type === "audit_integrity_error" && state.error === errorText) {
+        return { ...head, error: formatAuditIntegrityError(error, true) };
+      }
+      return { ...head, ...(state.error === null ? { error: GRAPH_UNAVAILABLE_MESSAGE } : {}) };
+    }
     if (surface === "proposals") return { compositionProposals: nextProposals };
     return {
       messages,
@@ -745,7 +769,7 @@ interface SessionState {
   composerFailureHistoryError: string | null;
   loadComposerFailureOutcomes: (earlier?: boolean, options?: { quiet?: boolean }) => Promise<void>;
   compositionState: CompositionState | null;
-  /** Known scalar head when graph hydration failed; enables fenced recovery chat. */
+  /** Server-selected recovery target for an unavailable graph in this session. */
   unavailableCompositionHead: UnavailableCompositionHead | null;
   /**
    * Whether the LAST completed freeform compose turn changed the
@@ -805,7 +829,7 @@ interface SessionState {
    */
   composerAdvisorModel: string | null;
   setComposerAdvisorModel: (model: string | null) => void;
-  stateVersions: CompositionStateVersion[];
+  stateVersions: CompositionHistoryEntry[];
   error: string | null;
   earlierReleaseConversation: string | null;
   /**
@@ -902,7 +926,7 @@ interface SessionState {
   discardRecovery: () => void;
   loadStateVersions: () => Promise<void>;
   historyStatus: "idle" | "loading" | "settled" | "unsettled" | "failed";
-  revertToVersion: (stateId: string) => Promise<void>;
+  revertToVersion: (stateId: string, expectedCurrentStateId?: string) => Promise<void>;
   applyResolvedInterpretation: (newState: CompositionState | null) => void;
 
   clearError: () => void;
@@ -933,7 +957,7 @@ const initialState = {
   composeRequests: new Map<string, ComposeRequestOwner>(),
   composerModel: null as string | null,
   composerAdvisorModel: null as string | null,
-  stateVersions: [] as CompositionStateVersion[],
+  stateVersions: [] as CompositionHistoryEntry[],
   historyStatus: "idle" as const,
   error: null as string | null,
   earlierReleaseConversation: null as string | null,
@@ -981,7 +1005,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
 
   async composeRequest(kind, value) {
     const { activeSessionId, isComposing, composeRequests } = get();
-    if (!activeSessionId || isComposing || !get().compositionStateLoaded || composeRequests.has(activeSessionId)) return;
+    if (!activeSessionId || isComposing || !get().compositionStateLoaded || get().unavailableCompositionHead || composeRequests.has(activeSessionId)) return;
     const owner: ComposeRequestOwner = { current: null };
     set((state) => ({
       composeRequests: new Map(state.composeRequests).set(activeSessionId, owner),
@@ -1207,10 +1231,11 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     detachComposerObservers();
     const selectionGeneration = advanceSessionPublicationGeneration();
 
+    const unsent = get().activeSessionId === id ? withUnsentMessages([], get().messages) : [];
     useBlobStore.getState().activateSession(id);
     set({
       activeSessionId: id,
-      messages: [],
+      messages: unsent,
       compositionState: null,
       lastComposeChangedPipeline: null,
       exportedYamlBlobBinding: null,
@@ -1243,7 +1268,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         ]);
       if (!sessionPublicationIsCurrent(id, selectionGeneration)) return;
       set({
-        messages,
+        messages: withUnsentMessages(messages, unsent),
         ...snapshot,
         compositionStateLoaded: true,
         error: snapshot.unavailableCompositionHead === null ? null : GRAPH_UNAVAILABLE_MESSAGE,
@@ -1337,7 +1362,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
 
   async sendMessage(content: string, signal?: AbortSignal, retryLocalMessageId?: string) {
     const state = get();
-    if (!state.activeSessionId || state.isComposing || !state.compositionStateLoaded || state.earlierReleaseConversation !== null) return;
+    if (!state.activeSessionId || state.isComposing || !state.compositionStateLoaded || state.unavailableCompositionHead || state.earlierReleaseConversation !== null) return;
     const scope = composerCustodyScope();
     if (scope === null) { set({ error: "Authenticate before composing." }); return; }
     const operationId = crypto.randomUUID();
@@ -1346,7 +1371,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       ...(existing ?? { session_id: state.activeSessionId, role: "user", tool_calls: null, created_at: new Date().toISOString() }),
       id: existing?.id ?? `local-${operationId}`, content, operation_id: operationId, local_status: "pending", local_error: undefined, local_failure_code: undefined,
     };
-    const descriptor: SubmittedCustody = { mode: "submitted", scope, sessionId: state.activeSessionId, operationId, kind: "compose_message", createdAt: Date.now(), body: { operation_id: operationId, content, state_id: state.compositionState?.id ?? (state.unavailableCompositionHead?.sessionId === state.activeSessionId ? state.unavailableCompositionHead.state_id : null) } };
+    const descriptor: SubmittedCustody = { mode: "submitted", scope, sessionId: state.activeSessionId, operationId, kind: "compose_message", createdAt: Date.now(), body: { operation_id: operationId, content, state_id: state.compositionState?.id ?? null } };
     set((current) => ({ isComposing: true, error: null, composerProgress: null, lastComposeChangedPipeline: null, messages: existing ? current.messages.map((row) => row.id === existing.id ? optimistic : row) : [...current.messages, optimistic] }));
     await runDurableComposerTurn(descriptor, optimistic.id, signal, true);
   },
@@ -1810,7 +1835,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
 
   async retryMessage(messageId: string, signal?: AbortSignal) {
     const state = get();
-    if (!state.activeSessionId || state.isComposing || !state.compositionStateLoaded || state.earlierReleaseConversation !== null) return;
+    if (!state.activeSessionId || state.isComposing || !state.compositionStateLoaded || state.unavailableCompositionHead || state.earlierReleaseConversation !== null) return;
     const message = state.messages.find((row) => row.id === messageId);
     if (!message || message.role !== "user") return;
     if (isComposePermanentRefusal(message.local_failure_code)) return;
@@ -1825,7 +1850,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     const scope = composerCustodyScope();
     if (scope === null) return;
     const operationId = crypto.randomUUID();
-    const descriptor: SubmittedCustody = { mode: "submitted", scope, sessionId: state.activeSessionId, operationId, kind: "compose_recompose", createdAt: Date.now(), body: { operation_id: operationId, expected_user_message_id: message.id, state_id: state.compositionState?.id ?? (state.unavailableCompositionHead?.sessionId === state.activeSessionId ? state.unavailableCompositionHead.state_id : null) } };
+    const descriptor: SubmittedCustody = { mode: "submitted", scope, sessionId: state.activeSessionId, operationId, kind: "compose_recompose", createdAt: Date.now(), body: { operation_id: operationId, expected_user_message_id: message.id, state_id: state.compositionState?.id ?? null } };
     set((current) => ({ isComposing: true, error: null, composerProgress: null, lastComposeChangedPipeline: null, messages: current.messages.map((row) => row.id === message.id ? { ...row, local_status: "pending", local_error: undefined } : row) }));
     await runDurableComposerTurn(descriptor, message.id, signal, true);
   },
@@ -2049,19 +2074,30 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     }
   },
 
-  async revertToVersion(stateId: string) {
-    if (get().isComposing) return;
-    const { activeSessionId } = get();
-    if (!activeSessionId) return;
+  async revertToVersion(stateId: string, expectedCurrentStateId?: string) {
+    const { activeSessionId, unavailableCompositionHead: unavailable, compositionState: headAtDispatch } = get();
+    if (!activeSessionId || get().isComposing || get().earlierReleaseConversation !== null) return;
+    const targetUnavailable = () => get().stateVersions.some((row) => row.id === stateId && "error_type" in row);
+    if (targetUnavailable()) return;
+    if (unavailable !== null) {
+      const target = unavailable.revert_target;
+      if (!get().compositionStateLoaded || headAtDispatch !== null || unavailable.sessionId !== activeSessionId ||
+        unavailable.state_id !== expectedCurrentStateId || (target === "empty" ? "empty" : target.state_id) !== stateId) return;
+    } else if (expectedCurrentStateId !== undefined || stateId === "empty") return;
     const publicationGeneration = sessionPublicationGeneration;
     const authGeneration = currentAuthGeneration();
     const isCurrent = () => isCurrentAuthGeneration(authGeneration) && sessionPublicationIsCurrent(activeSessionId, publicationGeneration);
-    const headAtDispatch = get().compositionState;
-    let acquisition = acquireSessionOperationRetry("state_revert", activeSessionId, [stateId]);
+    const sameHead = () => isCurrent() && get().unavailableCompositionHead === unavailable;
+    const identity = unavailable ? [stateId, unavailable.state_id] : [stateId];
+    let acquisition = acquireSessionOperationRetry("state_revert", activeSessionId, identity);
     if (acquisition.status === "conflict") {
-      acquisition = await reconcileSessionOperationRetryConflict(acquisition.existing, "state_revert", activeSessionId, [stateId]);
+      const reconciled = await reconcileOrphanedSessionOperationRetry(acquisition.existing, activeSessionId);
+      // A refresh can supersede the confirmed head. Don't take custody of
+      // an operation that we can no longer dispatch.
+      if (!sameHead() || targetUnavailable() || get().isComposing || get().earlierReleaseConversation !== null ||
+        (unavailable && !get().compositionStateLoaded)) return;
+      if (reconciled) acquisition = acquireSessionOperationRetry("state_revert", activeSessionId, identity);
     }
-    if (!isCurrent()) return;
     if (acquisition.status === "conflict") {
       set(sessionOperationRetryConflictState(acquisition.existing.kind));
       return;
@@ -2073,13 +2109,14 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       // to prevent a frame where stale validation is visible with the new version
       getExecutionStore().clearValidation();
 
-      const compositionState = await api.revertToVersion(
-        activeSessionId,
-        stateId,
-        retry.operationId,
-      );
+      // A recovery replaces an unreadable head. Block another submission
+      // against it until the fenced operation settles.
+      if (unavailable) set({ compositionStateLoaded: false });
+      const compositionState = unavailable
+        ? await api.revertToVersion(activeSessionId, stateId, retry.operationId, unavailable.state_id)
+        : await api.revertToVersion(activeSessionId, stateId, retry.operationId);
       // Drop a result that settles after the user switches sessions.
-      if (!isCurrent()) {
+      if (!sameHead()) {
         clearSessionOperationRetry(retry);
         return;
       }
@@ -2087,7 +2124,10 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       set((state) => {
         const current = state.compositionState;
         if (current !== null && current.session_id === activeSessionId && (current.version > compositionState.version || (current !== headAtDispatch && current.version === compositionState.version))) return {};
-        return { compositionState, selectedNodeId: null };
+        return {
+          compositionState, selectedNodeId: null,
+          ...(unavailable ? { ...clearedRecoveryState(), compositionStateLoaded: true, error: null, errorDetails: null } : {}),
+        };
       });
       void get().loadCompositionProposals(activeSessionId);
       // Revert is a state-producing route: restoring an older pending
@@ -2096,11 +2136,36 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       // blocked behind an invisible card until a full session reload.
       void refreshInterpretationEventsForSession(activeSessionId);
       clearSessionOperationRetry(retry);
+      if (unavailable && get().compositionState === compositionState) {
+        const before = get().messages;
+        try {
+          const messages = await boundedComposerRead((signal) => api.fetchMessages(activeSessionId, signal));
+          if (isCurrent() && get().messages === before && get().compositionState === compositionState) {
+            set({ messages: withUnsentMessages(messages, before) });
+          }
+        } catch {
+          // A failed history read must not turn a committed revert into a retry.
+          if (isCurrent() && get().messages === before && get().compositionState === compositionState) {
+            set({ error: "Draft restored. Reload this session to refresh the conversation." });
+          }
+        }
+      }
     } catch (err) {
       if (!isAmbiguousSessionOperationRetryFailure(err)) {
         clearSessionOperationRetry(retry);
       }
-      if (isCurrent()) set({ error: "Failed to revert to version. Please try again." });
+      if (!sameHead()) return;
+      const earlierReleaseConversation = earlierReleaseConversationMessage(err);
+      if (earlierReleaseConversation !== null) {
+        set({ earlierReleaseConversation, error: null });
+      } else if (unavailable && isHttpConflict(err)) {
+        await get().selectSession(activeSessionId);
+      } else {
+        set({
+          ...(unavailable ? { compositionStateLoaded: true } : {}),
+          error: unavailable ? "Could not restore the draft. Select Recover draft to try again." : "Failed to revert to version. Please try again.",
+        });
+      }
     }
   },
 

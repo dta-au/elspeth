@@ -1002,6 +1002,21 @@ describe("ChatInput — compose timeout readiness gate (bootstrap race)", () => 
     expect(screen.getByLabelText(/send message/i)).toBeDisabled();
   });
 
+  it("blocks sending while the current graph needs recovery", () => {
+    useSessionStore.setState({ compositionStateLoaded: true, unavailableCompositionHead: {
+      sessionId: "session-1", state_id: "44444444-4444-4444-8444-444444444444", version: 1, revert_target: "empty",
+    } });
+    const onSend = vi.fn();
+    renderInput(onSend);
+    const input = screen.getByRole("textbox", { name: "Message input" });
+    expect(input).toHaveAccessibleDescription(/recover draft/i);
+    fireEvent.change(input, { target: { value: "Keep this text" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(screen.getByRole("button", { name: "Send message" })).toBeDisabled();
+    expect(onSend).not.toHaveBeenCalled();
+    expect(input).toHaveValue("Keep this text");
+  });
+
   it("disables composition with the earlier-release reason instead of the loading status", () => {
     const message = "This session was recorded by an earlier release. Start a new session to continue in this release.";
     useSessionStore.setState({ compositionStateLoaded: false, earlierReleaseConversation: message });

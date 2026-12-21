@@ -27,7 +27,6 @@ from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.composer import provider_gateway
 from elspeth.web.composer import service as service_module
 from elspeth.web.composer.audit import BufferingRecorder
-from elspeth.web.composer.graph_recovery import GraphRecoveryContext
 from elspeth.web.composer.prompt_guard import PromptGuardMount, PromptGuardRefused, enforce_prompt_guard, prompt_guard_user_scope
 from elspeth.web.composer.provider_quota import ProviderInvocationFamily
 from elspeth.web.composer.service import ComposerServiceImpl
@@ -186,23 +185,55 @@ async def test_composer_planner_entry_preserves_guard_identity_after_prior_calls
 
 
 @pytest.mark.asyncio
-async def test_recovery_fixed_instruction_does_not_hide_variable_context_from_guard(invocation, monkeypatch):
-    _engine, _sessions, owner, coordinator = invocation
+async def test_ordinary_recovery_context_reaches_credential_and_prompt_guards(invocation, monkeypatch):
+    engine, sessions, owner, coordinator = invocation
     client = _Client(PromptGuardDecision("blocked", "policy_blocked"))
     service = _guarded_service(invocation, monkeypatch, composer_client=client)
     context = owner.required_work.coordinator.authority.context
+    sid = UUID(context.fence.session_id)
+    saved = await sessions.save_composition_state(
+        sid,
+        CompositionStateData(metadata_={"name": "Unfinished draft", "description": ""}),
+        provenance="session_seed",
+        session_operation_context=context,
+    )
+    admission = await sessions.load_graph_recovery_context(sid, turn_start_state_id=saved.id, session_operation_context=context)
+    scanned = []
+    scan = provider_gateway.require_no_credential_material
+
+    def observe_scan(value, **kwargs):
+        scan(value, **kwargs)
+        if kwargs["surface"] == "composer_provider_request":
+            scanned.append(value)
+
+    monkeypatch.setattr(provider_gateway, "require_no_credential_material", observe_scan)
     with pytest.raises(PromptGuardRefused):
-        await service.compose_recovery(
+        await service.compose(
             message="Please restore an editable draft.",
-            recovery_context=GraphRecoveryContext(None, 0, None, 0, True),
+            messages=[],
+            state=_state_from_record(saved),
+            session_id=str(sid),
+            current_state_id=str(saved.id),
+            recovery_context=admission.context,
             session_operation_context=context,
             required_work=owner.required_work,
             provider_owner=owner,
         )
+    (recovery,) = [item for item in scanned if item["role"] == "system" and "turn_start_state_id" in item["content"]]
+    assert json.loads(recovery["content"]) == {
+        "turn_start_state_id": str(saved.id),
+        "turn_start_version": saved.version,
+        "current_state_id": str(saved.id),
+        "current_version": saved.version,
+        "malformed_head": False,
+        "parked_graphs": [],
+    }
     assert len(_check_requests(client.requests)) == 1
     documents = _inspected_documents(client.requests)
-    assert "malformed_head" in documents
-    assert "Choose exactly one terminal recovery control" not in documents
+    assert "turn_start_state_id" in documents and str(saved.id) in documents
+    assert service._composer_skill_text[:100] not in documents
+    with engine.connect() as connection:
+        assert connection.execute(select(quota_provider_attempts_table)).all() == []
     coordinator.assert_completed()
 
 

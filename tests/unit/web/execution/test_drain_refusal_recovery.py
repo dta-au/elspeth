@@ -8,6 +8,7 @@ import threading
 from collections.abc import MutableMapping
 from pathlib import Path
 from typing import Any, Never
+from unittest.mock import patch
 from uuid import UUID
 
 import pytest
@@ -18,6 +19,7 @@ from elspeth.contracts.session_operation import SessionOperationContext, Session
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.web import async_workers
 from elspeth.web.blobs.service import BlobServiceImpl
+from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.execution import service as execution_service
 from elspeth.web.execution.progress import ProgressBroadcaster
@@ -55,6 +57,15 @@ class _FaultingBlobService(BlobServiceImpl):
 
 @pytest.mark.asyncio
 async def test_refused_failure_record_is_settled_by_recovery(tmp_path: Path, execution_fixture: ExecutionTestCustody) -> None:
+    await _exercise_failure_during_drain(tmp_path, execution_fixture, release_before_guard=False)
+
+
+@pytest.mark.asyncio
+async def test_fence_loss_during_drain_stops_recording_until_recovery(tmp_path: Path, execution_fixture: ExecutionTestCustody) -> None:
+    await _exercise_failure_during_drain(tmp_path, execution_fixture, release_before_guard=True)
+
+
+async def _exercise_failure_during_drain(tmp_path: Path, execution_fixture: ExecutionTestCustody, *, release_before_guard: bool) -> None:
     loop = asyncio.get_running_loop()
     engine = create_session_engine(f"sqlite:///{tmp_path / 'sessions.db'}")
     initialize_session_schema(engine)
@@ -117,6 +128,15 @@ async def test_refused_failure_record_is_settled_by_recovery(tmp_path: Path, exe
         events: list[str] = []
         original: BaseException | None = None
         original_context: BaseException | None = None
+        lost: list[SessionOperationFenceLost] = []
+        guard = SessionOperationLease.guard_external_effect
+
+        def observe_guard(owner: SessionOperationLease) -> None:
+            try:
+                guard(owner)
+            except SessionOperationFenceLost as exc:
+                lost.append(exc)
+                raise
 
         def observe_and_drain(_logger: Any, _method: str, event: MutableMapping[str, Any]) -> MutableMapping[str, Any]:
             nonlocal original, original_context
@@ -125,6 +145,8 @@ async def test_refused_failure_record_is_settled_by_recovery(tmp_path: Path, exe
             if name == "run_pipeline_failed" and original is None:
                 original = sys.exception()
                 assert original is not None
+                assert event["exc_class"] == type(original).__name__
+                assert event["traceback_frames"]
                 original_context = original.__context__
                 original.__cause__ = root
                 original.__suppress_context__ = True
@@ -136,10 +158,21 @@ async def test_refused_failure_record_is_settled_by_recovery(tmp_path: Path, exe
 
                 loop.call_soon_threadsafe(begin_quarantine)
                 assert quarantined.wait(5)
+                if release_before_guard:
+                    sessions.session_operation_authority.release(execute)
+            if name == "run_recording_deferred_during_drain":
+                assert event["step"] == "failure_finalize"
+                assert event["refusal_class"] == "RequiredGenerationUnavailable"
             return event
 
         structlog.configure(processors=[observe_and_drain, structlog.processors.JSONRenderer()])
-        with pytest.raises(Exception) as raised:
+        with (
+            patch.object(SessionOperationLease, "guard_external_effect", observe_guard),
+            patch.object(blob_service, "finalize_run_output_blobs", wraps=blob_service.finalize_run_output_blobs) as finalize,
+            patch.object(sessions, "update_run_status", wraps=sessions.update_run_status) as update,
+            patch.object(sessions, "append_run_event", wraps=sessions.append_run_event) as append,
+            pytest.raises(Exception) as raised,
+        ):
             await asyncio.to_thread(
                 execution._run_pipeline,
                 str(run_id),
@@ -147,21 +180,45 @@ async def test_refused_failure_record_is_settled_by_recovery(tmp_path: Path, exe
                 threading.Event(),
                 session_operation_lease=lease,
             )
-        assert original is not None and raised.value is original
-        assert raised.value.__cause__ is root
-        assert raised.value.__context__ is original_context
-        assert raised.value.__suppress_context__ is True
-        assert _exception_class_chain(raised.value)[:2] == [type(original).__name__, "OSError"]
-        assert events.index("run_pipeline_failed") < events.index("run_recording_deferred_during_drain")
+        assert original is not None and events.count("run_pipeline_failed") == 1
+        assert original.__cause__ is root
+        assert original.__context__ is original_context
+        assert original.__suppress_context__ is True
+        assert _exception_class_chain(original)[:2] == [type(original).__name__, "OSError"]
+        update.assert_not_called()
+        append.assert_not_called()
+        if release_before_guard:
+            assert len(lost) == 1 and raised.value is lost[0]
+            assert lost[0].reason is FenceLossReason.RELEASED
+            assert lost[0].__context__ is original
+            assert "run_recording_deferred_during_drain" not in events
+            finalize.assert_not_called()
+        else:
+            assert raised.value is original and not lost
+            assert events.count("run_recording_deferred_during_drain") == 1
+            assert events.index("run_pipeline_failed") < events.index("run_recording_deferred_during_drain")
+            finalize.assert_awaited_once()
         hold_release.set()
         await held_work
         assert await asyncio.to_thread(generation.recovery_finished.wait, 5)
         assert (await sessions.get_run(run_id)).status == "running"
 
-        await lease.close()
+        assert await sessions.list_run_events(run_id) == []
+        if release_before_guard:
+            with pytest.raises(SessionOperationFenceLost) as close:
+                await lease.close()
+            assert close.value.reason is FenceLossReason.RELEASED
+        else:
+            await lease.close()
         lease = None
         coordinator = RunRecoveryCoordinator(sessions, execution, blob_service, landscape_url=landscape_url, create_tables=False)
-        await coordinator.recover()
+        with patch.object(blob_service, "finalize_run_output_blobs", wraps=blob_service.finalize_run_output_blobs) as recovered:
+            await coordinator.recover()
+        recovered.assert_awaited_once()
+        successor = recovered.await_args.kwargs["session_operation_context"]
+        assert successor.operation_kind is SessionOperationKind.EXECUTE
+        assert successor.fence.session_id == execute.fence.session_id
+        assert successor.fence.operation_epoch > execute.fence.operation_epoch
         settled = await sessions.get_run(run_id)
         assert settled.status == "failed"
         assert settled.saga_state.value == "terminal"
@@ -170,7 +227,7 @@ async def test_refused_failure_record_is_settled_by_recovery(tmp_path: Path, exe
         structlog.configure(**old_log_config)
         if hold_release is not None:
             hold_release.set()
-        if lease is not None:
+        if lease is not None and not lease.closed:
             await lease.close()
         engine.dispose()
 

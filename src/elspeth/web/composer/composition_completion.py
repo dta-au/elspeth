@@ -23,6 +23,7 @@ from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.core.canonical import canonical_json
+from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.composer import advisor_context as _advisor_context
 from elspeth.web.composer import advisor_policy as _advisor_policy
 from elspeth.web.composer._compose_loop_carriers import (
@@ -56,6 +57,7 @@ from elspeth.web.composer.control_messages import advisor_signoff_withheld_contr
 from elspeth.web.composer.discovery_cache import (
     RuntimePreflightCache as _RuntimePreflightCache,
 )
+from elspeth.web.composer.graph_recovery import qualify_editable_checkpoint
 from elspeth.web.composer.interpretation_surfacing import InterpretationSurfacing
 from elspeth.web.composer.no_tool_policy import (
     ADVISOR_REPAIR_REVIEW_PUBLIC_MESSAGE as _ADVISOR_REPAIR_REVIEW_PUBLIC_MESSAGE,
@@ -175,6 +177,44 @@ _PROOF_DIAGNOSTICS_CHECK_NAME: Final[ValidationCheckName] = CHECK_PROOF_DIAGNOST
 _MAX_REPAIR_TURNS: Final[int] = 2
 
 _CROSS_TURN_REPAIR_LEDGER_MAX: Final[int] = 512
+
+
+async def _attempt_checkpoint_repair(
+    *,
+    state: CompositionState,
+    initial_version: int,
+    llm_messages: list[ComposerMessage],
+    repair_turns_used: int,
+    allow_repair: bool,
+    turns_used: int,
+    recorder: BufferingRecorder,
+    persisted_tool_call_turn: bool,
+    failed_turn: FailedTurnMetadata | None,
+) -> bool:
+    """At a terminal boundary, request an editable graph or retain the failed turn."""
+    qualification = await run_sync_in_worker(qualify_editable_checkpoint, state)
+    if qualification.eligible:
+        return False
+    if not allow_repair or repair_turns_used >= _MAX_REPAIR_TURNS:
+        raise ComposerConvergenceError.capture(
+            max_turns=turns_used,
+            budget_exhausted="composition",
+            state=state,
+            initial_version=initial_version,
+            tool_invocations=() if persisted_tool_call_turn else recorder.invocations,
+            llm_calls=recorder.llm_calls,
+            failed_turn=failed_turn,
+        )
+    llm_messages.append(
+        UserMessage(
+            "[composer-system] This draft cannot be saved in the editor ("
+            + ", ".join(qualification.reason_codes)
+            + "). Within the user's request, repair the affected graph elements before finishing. "
+            "For an unresolved edge, add its missing endpoint or correct or remove the edge. "
+            "The draft may remain incomplete."
+        )
+    )
+    return True
 
 
 def _log_surfacing_skipped_for_runtime_findings(
@@ -987,7 +1027,7 @@ class CompositionCompletion:
         holds the round's original failure, re-raises that failure instead.
         """
         fallback = _usable_admitted_fallback(advisor_review_state or _AdvisorReviewState(), state)
-        if fallback is None or interpretation_sites(state):
+        if fallback is None or interpretation_sites(state) or not (await run_sync_in_worker(qualify_editable_checkpoint, state)).eligible:
             return None
         preflight = await runtime_preflight()
         if preflight is not None and _is_pending_interpretation_handoff(preflight):
@@ -1722,6 +1762,18 @@ class CompositionCompletion:
             session_id=session_id,
             session_operation_context=session_operation_context,
         )
+        if await _attempt_checkpoint_repair(
+            state=state,
+            initial_version=initial_version,
+            llm_messages=llm_messages,
+            repair_turns_used=repair_turns_used,
+            allow_repair=not confirmed_stop and type(proof) not in (ProofUnavailable, MalformedSourceProofClaim),
+            turns_used=composition_turns_used + discovery_turns_used,
+            recorder=recorder,
+            persisted_tool_call_turn=persisted_tool_call_turn,
+            failed_turn=failed_turn,
+        ):
+            return _TerminateOutcome(action="continue", repair_turns_delta=1)
         if type(proof) in (ProofUnavailable, MalformedSourceProofClaim):
             return await self._terminate_source_proof(
                 proof=cast(ProofUnavailable | MalformedSourceProofClaim, proof),

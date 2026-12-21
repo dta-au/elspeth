@@ -59,7 +59,7 @@ from elspeth.web.interpretation_state import UnregisteredStoredDecisionReviewErr
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions import composer_turn
 from elspeth.web.sessions.composer_app_services import composer_app_services
-from elspeth.web.sessions.composer_operation_errors import request_cancelled_error
+from elspeth.web.sessions.composer_operation_errors import project_composer_operation_error, request_cancelled_error
 from elspeth.web.sessions.composer_operations import (
     ComposerOperationCancelledDuringTurn,
     ComposerOperationKind,
@@ -74,7 +74,13 @@ from elspeth.web.sessions.routes._helpers import ComposerRequestLifecycle, compo
 from elspeth.web.sessions.routes.composer import pipeline_settlement
 from elspeth.web.sessions.schemas import MessageWithStateResponse, RecomposeRequest, SendMessageRequest
 from elspeth.web.sessions.service import SessionServiceImpl
-from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_NODE_ID, EARLIER_RELEASE_USER_TERM, earlier_release_state_dict
+from tests.helpers.earlier_release_reviews import (
+    EARLIER_RELEASE_NODE_ID,
+    EARLIER_RELEASE_PUBLIC_DETAIL,
+    EARLIER_RELEASE_USER_TERM,
+    assert_checkpoint_integrity_body,
+    earlier_release_state_dict,
+)
 from tests.helpers.session_fences import fenced_operation_context, make_compose_context
 from tests.helpers.stage_entry import require_stage_entry
 from tests.unit.web.sessions.test_routes import (
@@ -2297,11 +2303,10 @@ async def test_actual_early_failure_preserves_committed_checkpoint_and_owned_pro
     session = await sessions.create_session("alice", "Existing title", "local")
     baseline = await _seed_output_only_draft(app, sessions, session.id)
     async with _running_job(app, sessions, session.id, kind="compose_message", content="Change the pipeline name.") as job:
-        with pytest.raises(BaseExceptionGroup if mixed_group else ValueError) as caught:
+        with pytest.raises(BaseExceptionGroup if mixed_group or verification_fails else ValueError) as caught:
             await _run(app, job)
-        assert caught.value is original_failure
         if mixed_group:
-            assert caught.value.exceptions == original_leaves
+            assert original_failure.exceptions == original_leaves
         assert (await _row(job)).status == "running"
         assert len(calls) == 1
         assert len(persisted) == 1
@@ -2317,11 +2322,12 @@ async def test_actual_early_failure_preserves_committed_checkpoint_and_owned_pro
             assert isinstance(verification_error, AuditIntegrityError)
             assert verification_error.__cause__ is comparison_failure
             assert verification_error.failed_turn.assistant_message_id == persisted[0].assistant_id
-            assert isinstance(caught.value.__cause__, BaseExceptionGroup)
-            assert caught.value.__cause__.exceptions == (verification_error,)
+            assert isinstance(caught.value, BaseExceptionGroup)
+            assert caught.value.exceptions == (original_failure, verification_error)
             reduction = reduce_composer_failures(required_work.failure_receipts())
             assert reduction.winner.original_root is verification_error
         else:
+            assert caught.value is original_failure
             assert projection.errors == ()
             assert caught.value.__cause__ is None
         rows = await sessions.get_messages(session.id, limit=None)
@@ -2446,9 +2452,14 @@ async def test_turn_on_an_earlier_release_review_is_refused_before_any_provider_
             session_operation_context=context,
         )
     async with _running_job(app, service, session.id, kind="compose_message", content="Remove the shield.") as job:
+        before = _turn_storage(app)
         with pytest.raises(UnregisteredStoredDecisionReviewError) as raised:
             await _run(app, job)
         assert (await _row(job)).status == "running"
+        assert _turn_storage(app) == before
+        projected = project_composer_operation_error(raised.value, request_id="earlier-only")
+        assert projected.http_status == 409
+        assert projected.body == {"detail": {**EARLIER_RELEASE_PUBLIC_DETAIL, "request_id": "earlier-only"}}
 
     composer.compose.assert_not_awaited()
     assert (raised.value.component_id, raised.value.user_term) == (EARLIER_RELEASE_NODE_ID, EARLIER_RELEASE_USER_TERM)
@@ -2461,19 +2472,13 @@ async def test_turn_on_an_earlier_release_review_held_by_a_source_is_refused_bef
 
     No node carries a decision review, so the source is the only place the
     review can be found. The turn refuses the session before the user row is
-    written and before either the ordinary or the recovery provider call.
+    written and before the provider call.
     """
-    from unittest.mock import AsyncMock
-
-    from elspeth.web.composer.protocol import ComposerService
     from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, source_component_id
     from tests.helpers.earlier_release_reviews import earlier_release_row
 
     app, service = _make_app(tmp_path)
     composer = _make_composer_mock()
-    composer.compose_recovery = AsyncMock(
-        spec=ComposerService.compose_recovery, side_effect=AssertionError("the recovery provider call was reached")
-    )
     app.state.composer_service = composer
     session = await service.create_session("alice", "Earlier release", "local")
     data = earlier_release_state_dict()
@@ -2501,31 +2506,46 @@ async def test_turn_on_an_earlier_release_review_held_by_a_source_is_refused_bef
         assert (await _row(job)).status == "running"
 
     composer.compose.assert_not_awaited()
-    composer.compose_recovery.assert_not_awaited()
     assert (raised.value.component_id, raised.value.user_term) == (source_component_id("source"), EARLIER_RELEASE_USER_TERM)
     assert [message for message in await service.get_messages(session.id, limit=None) if message.role == "user"] == []
 
 
+def _turn_storage(app: FastAPI) -> tuple[object, ...]:
+    # Read SQLite bytes directly so even undecodable JSON participates in the comparison.
+    with app.state.session_engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT * FROM message_ingress_receipts").all() == []
+        return (
+            conn.exec_driver_sql("SELECT * FROM composition_states ORDER BY version").all(),
+            conn.exec_driver_sql("SELECT * FROM interpretation_events ORDER BY id").all(),
+            conn.exec_driver_sql("SELECT * FROM chat_messages ORDER BY id").all(),
+        )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "damage", ["malformed_sibling_node", "malformed_completion_gates", "unreadable_nodes_column", "undecodable_edges_column"]
+    "damage",
+    [
+        "malformed_sibling_node",
+        "malformed_completion_gates",
+        "unreadable_nodes_column",
+        "undecodable_edges_column",
+        "damaged_sources_envelope",
+        "null_metadata",
+        "damaged_sources_without_review",
+        "null_metadata_without_review",
+        "dangling_edge_without_review",
+    ],
 )
 async def test_turn_on_an_earlier_release_review_in_a_malformed_head_is_refused_before_recovery(tmp_path: Path, damage: str) -> None:
     """The head holds an earlier release's decision review and, elsewhere, graph content this release cannot read.
 
-    The turn is refused before the user row is written and before either the
-    ordinary or the recovery provider call. Which refusal answers (the
-    earlier-release refusal or the integrity failure) is not settled by this
-    test, so either is accepted.
+    A readable earlier-release review cannot hide damage elsewhere in the saved head.
 
     In the unreadable-nodes-column case the review sits on the source, so the
     sources column is the only place it can be read.
     """
-    from unittest.mock import AsyncMock
+    from sqlalchemy import null, update
 
-    from sqlalchemy import update
-
-    from elspeth.web.composer.protocol import ComposerService
     from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY
     from elspeth.web.sessions.models import composition_states_table
     from elspeth.web.sessions.state_envelope import envelope_state_column
@@ -2533,13 +2553,14 @@ async def test_turn_on_an_earlier_release_review_in_a_malformed_head_is_refused_
 
     app, service = _make_app(tmp_path)
     composer = _make_composer_mock()
-    recovery_reached = AssertionError("the recovery provider call was reached")
-    composer.compose_recovery = AsyncMock(spec=ComposerService.compose_recovery, side_effect=recovery_reached)
     app.state.composer_service = composer
     session = await service.create_session("alice", "Earlier release", "local")
     data = earlier_release_state_dict()
     if damage == "unreadable_nodes_column":
         data["sources"]["source"]["options"][INTERPRETATION_REQUIREMENTS_KEY] = [earlier_release_row()]
+    if damage.endswith("_without_review"):
+        for node in data["nodes"]:
+            node["options"].pop(INTERPRETATION_REQUIREMENTS_KEY, None)
     with fenced_operation_context(app.state.session_engine, str(session.id)) as context:
         head = await service.save_composition_state(
             session.id,
@@ -2558,6 +2579,15 @@ async def test_turn_on_an_earlier_release_review_in_a_malformed_head_is_refused_
         "malformed_sibling_node": {"nodes": envelope_state_column([*data["nodes"], {"id": "damaged", "options": "not a mapping"}])},
         "malformed_completion_gates": {"composer_meta": envelope_state_column({"completion_gates": {"schema_version": 999}})},
         "unreadable_nodes_column": {"nodes": {"_version": True, "data": []}},
+        "damaged_sources_envelope": {"sources": {"_version": True, "data": []}},
+        "null_metadata": {"metadata_": null()},
+        "damaged_sources_without_review": {"sources": {"_version": True, "data": []}},
+        "null_metadata_without_review": {"metadata_": null()},
+        "dangling_edge_without_review": {
+            "edges": envelope_state_column(
+                [{"id": "e", "from_node": "missing", "to_node": "other", "edge_type": "on_success", "label": None}]
+            ),
+        },
     }
     async with _running_job(app, service, session.id, kind="compose_message", content="Fix the graph.") as job:
         # Bind the scalar head before injecting damage the fixture's initial
@@ -2569,51 +2599,52 @@ async def test_turn_on_an_earlier_release_review_in_a_malformed_head_is_refused_
                 conn.execute(
                     update(composition_states_table).where(composition_states_table.c.id == str(head.id)).values(**damaged[damage])
                 )
-        # Either refusal; the recovery mock's own AssertionError is neither, so reaching recovery still fails.
-        with pytest.raises((UnregisteredStoredDecisionReviewError, AuditIntegrityError)):
+        before = _turn_storage(app)
+        with pytest.raises(AuditIntegrityError) as raised:
             await _run(app, job)
+        assert (await _row(job)).status == "running"
+        assert _turn_storage(app) == before
+        projected = project_composer_operation_error(raised.value, request_id="damaged-head")
+        assert projected.http_status == 500
+        assert_checkpoint_integrity_body(projected.body, graph=True)
 
     composer.compose.assert_not_awaited()
-    composer.compose_recovery.assert_not_awaited()
     assert await service.get_messages(session.id, limit=None) == []
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("pending_terms", "expected_error"),
+    ("pending_terms", "damage_head", "expected_error"),
     [
-        pytest.param((EARLIER_RELEASE_USER_TERM,), UnregisteredStoredDecisionReviewError, id="earlier_release_only"),
-        pytest.param((b"corrupt",), AuditIntegrityError, id="corrupt_only"),
+        pytest.param((EARLIER_RELEASE_USER_TERM,), False, UnregisteredStoredDecisionReviewError, id="earlier_release_only"),
+        pytest.param((EARLIER_RELEASE_USER_TERM,), True, AuditIntegrityError, id="earlier_pending_corrupt_head"),
+        pytest.param((EARLIER_RELEASE_USER_TERM, b"corrupt"), False, AuditIntegrityError, id="earlier_release_then_corrupt"),
+        pytest.param((b"corrupt", EARLIER_RELEASE_USER_TERM), False, AuditIntegrityError, id="corrupt_then_earlier_release"),
+        pytest.param((b"corrupt",), False, AuditIntegrityError, id="corrupt_only"),
     ],
 )
 async def test_turn_with_unreadable_pending_decision_events_is_refused_before_any_provider_call(
     tmp_path: Path,
     pending_terms: tuple[str | bytes, ...],
+    damage_head: bool,
     expected_error: type[UnregisteredStoredDecisionReviewError] | type[AuditIntegrityError],
 ) -> None:
     """A pending earlier-release event answers the 409, and a pending event whose term is not text fails closed as corrupt.
 
-    Both refuse before any provider call, even when the head has no decision
-    rows. A session holding both kinds of event is not covered here: which
-    answer it gets is not settled by this test.
+    A non-text term takes precedence over earlier-release events in either insertion order.
     """
     from datetime import UTC, datetime, timedelta
-    from unittest.mock import AsyncMock
     from uuid import uuid4
 
     from sqlalchemy import insert
 
     from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationKind, InterpretationSource
-    from elspeth.web.composer.protocol import ComposerService
     from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY
     from elspeth.web.sessions.models import interpretation_events_table
     from tests.helpers.earlier_release_reviews import earlier_release_row
 
     app, service = _make_app(tmp_path)
     composer = _make_composer_mock()
-    composer.compose_recovery = AsyncMock(
-        spec=ComposerService.compose_recovery, side_effect=AssertionError("the recovery provider call was reached")
-    )
     app.state.composer_service = composer
     session = await service.create_session("alice", "Earlier release", "local")
     data = earlier_release_state_dict()
@@ -2666,16 +2697,26 @@ async def test_turn_with_unreadable_pending_decision_events_is_refused_before_an
                 )
             )
     async with _running_job(app, service, session.id, kind="compose_message", content="Carry on.") as job:
+        if damage_head:
+            with app.state.session_engine.begin() as conn:
+                conn.exec_driver_sql("UPDATE composition_states SET edges = ? WHERE id = ?", ("{", str(head.id)))
+        before = _turn_storage(app)
         with pytest.raises(expected_error) as raised:
             await _run(app, job)
         assert (await _row(job)).status == "running"
+        assert _turn_storage(app) == before
 
     composer.compose.assert_not_awaited()
-    composer.compose_recovery.assert_not_awaited()
+    projected = project_composer_operation_error(raised.value, request_id="pending-review")
     if isinstance(raised.value, UnregisteredStoredDecisionReviewError):
+        assert projected.http_status == 409
+        assert projected.body == {"detail": {**EARLIER_RELEASE_PUBLIC_DETAIL, "request_id": "pending-review"}}
         assert (raised.value.component_id, raised.value.user_term) == (EARLIER_RELEASE_NODE_ID, EARLIER_RELEASE_USER_TERM)
     else:
-        assert str(raised.value) == "Saved pending decision event has no text user term"
+        assert projected.http_status == 500
+        assert_checkpoint_integrity_body(projected.body, graph=damage_head)
+        if not damage_head:
+            assert str(raised.value) == "Saved pending decision event has no text user term"
     assert [message for message in await service.get_messages(session.id, limit=None) if message.role == "user"] == []
 
 

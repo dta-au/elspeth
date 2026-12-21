@@ -1,4 +1,10 @@
-"""Guard typed absence against broad exception handling at stored reads."""
+"""Guard typed absence against broad exception handling at stored reads.
+
+For direct production parameter calls, even a Callable signature leaves the
+reader target unknown. Check these separately from unresolved reader names.
+The callback rule does not follow local or closure aliases, calls on expressions,
+unresolved method receivers (including fields), or test callbacks.
+"""
 
 from __future__ import annotations
 
@@ -65,10 +71,6 @@ _REVIEWED_UNRESOLVED: dict[tuple[str, str], str] = {
     ): "Schema probe SQL execute does not dispatch a session reader.",
     (
         "src/elspeth/web/sessions/service.py",
-        "elspeth.web.sessions.service.SessionServiceImpl._read_recovery_component",
-    ): "SQLAlchemy Connection.execute projects one JSON column. Decode damage is flagged explicitly for graph recovery.",
-    (
-        "src/elspeth/web/sessions/service.py",
         "elspeth.web.sessions.service.SessionServiceImpl.load_graph_recovery_context._sync",
     ): "Raw SQL execute has an unrelated receiver despite the shared method tail.",
     (
@@ -123,6 +125,188 @@ _REVIEWED_UNRESOLVED: dict[tuple[str, str], str] = {
         "tests/unit/web/sessions/test_run_composer_turn.py",
         "tests.unit.web.sessions.test_run_composer_turn.test_retained_history_registered_child_cancel_hands_original_after_actual_sql",
     ): "Task cancellation control is not an owned session reader.",
+}
+
+
+# Keep callback reviews independent of unresolved receivers. A function may
+# contain both, and removing either must make its own entry stale.
+_REVIEWED_CALLBACKS: dict[tuple[str, str], str] = {
+    (
+        "src/elspeth/cli.py",
+        "elspeth.cli._run_doctor_command",
+    ): "A deployment collector failure produces a redacted failed check and a nonzero CLI exit.",
+    (
+        "src/elspeth/core/checkpoint/serialization.py",
+        "elspeth.core.checkpoint.serialization._parse_string_envelope",
+    ): "InvalidOperation or ValueError parsing a checkpoint value becomes a chained AuditIntegrityError.",
+    (
+        "src/elspeth/core/landscape/execution/audit_export_snapshots.py",
+        "elspeth.core.landscape.execution.audit_export_snapshots._verify_snapshot_graph",
+    ): "Record or manifest verification failures reject the export snapshot with a chained AuditIntegrityError.",
+    (
+        "src/elspeth/core/payload_ledger/durability.py",
+        "elspeth.core.payload_ledger.durability._confirm",
+    ): "A failed connection or confirmation query leaves the commit unproven and raises PayloadCommitUnknown.",
+    (
+        "src/elspeth/core/payload_ledger/durability.py",
+        "elspeth.core.payload_ledger.durability._stable_write",
+    ): "Connection opening errors propagate. A lost connection after dispatch requires explicit commit confirmation.",
+    (
+        "src/elspeth/core/payload_ledger/provisioning.py",
+        "elspeth.core.payload_ledger.provisioning._root_state",
+    ): "A telemetry emission error stays chained to the refusal to provision a symlink root.",
+    (
+        "src/elspeth/engine/executors/sink.py",
+        "elspeth.engine.executors.sink.SinkExecutor._handle_discard_diversions",
+    ): "Checkpoint failure after recording a discard stops processing with a chained AuditIntegrityError.",
+    (
+        "src/elspeth/engine/executors/sink.py",
+        "elspeth.engine.executors.sink.SinkExecutor.write",
+    ): "Checkpoint failure after a durable sink effect becomes an AuditIntegrityError to prevent silent replay.",
+    (
+        "src/elspeth/engine/executors/sink_effects.py",
+        "elspeth.engine.executors.sink_effects.SinkEffectCoordinator._build_returned_record",
+    ): "Result construction errors propagate after recording refusal or loss. Missing refusal timing is a framework error.",
+    (
+        "src/elspeth/engine/orchestrator/audit_export_effects.py",
+        "elspeth.engine.orchestrator.audit_export_effects._contain_cleanup_failure",
+    ): "Export cleanup errors are logged to preserve the export outcome. Tier-1 failures propagate separately.",
+    (
+        "src/elspeth/engine/orchestrator/cleanup.py",
+        "elspeth.engine.orchestrator.cleanup.cleanup_plugins.run_hook",
+    ): "Plugin hook failures are collected so remaining hooks run. Tier-1 failures escape immediately.",
+    (
+        "src/elspeth/engine/orchestrator/idle_timeout_pump.py",
+        "elspeth.engine.orchestrator.idle_timeout_pump.IdleTimeoutPump.fetch",
+    ): "Source fetch errors wait for the pump to park and propagate unless a flush error takes priority.",
+    (
+        "src/elspeth/engine/orchestrator/resume.py",
+        "elspeth.engine.orchestrator.resume.ResumeCoordinator.process_resumed_rows",
+    ): "A coordination latch failure is chained to a failed run carrying the partial counters for cleanup.",
+    (
+        "src/elspeth/plugins/infrastructure/batching/mixin.py",
+        "elspeth.plugins.infrastructure.batching.mixin.BatchTransformMixin._process_and_complete",
+    ): "Processor exceptions complete the pending ticket with the exception and traceback for the consumer.",
+    (
+        "src/elspeth/plugins/infrastructure/clients/http.py",
+        "elspeth.plugins.infrastructure.clients.http.AuditedHTTPClient._run_before_send",
+    ): "Dispatch authority errors propagate or refuse the send with HTTPPolicyError under the restricted audit policy.",
+    (
+        "src/elspeth/plugins/infrastructure/power_automate.py",
+        "elspeth.plugins.infrastructure.power_automate._PowerAutomateOptions._safe_config_errors",
+    ): "Validator ValueErrors reject configuration with a fixed message to avoid disclosing supplied values.",
+    (
+        "src/elspeth/plugins/transforms/aws/textract_client.py",
+        "elspeth.plugins.transforms.aws.textract_client._classify",
+    ): "Response parser errors produce a nonretryable classifier failure retaining the original exception.",
+    (
+        "src/elspeth/telemetry/factory.py",
+        "elspeth.telemetry.factory._resolve_exporter_name",
+    ): "Exporter construction failures abort discovery with a chained TelemetryExporterError.",
+    (
+        "src/elspeth/web/_aws_ecs_acceptance/approvals.py",
+        "elspeth.web._aws_ecs_acceptance.approvals.approval_verify",
+    ): "Verifier errors refuse approval with a fixed signature check failure.",
+    (
+        "src/elspeth/web/_aws_ecs_acceptance/bedrock.py",
+        "elspeth.web._aws_ecs_acceptance.bedrock._fd_step_failure",
+    ): "Descriptor OSError or ValueError is reported by step and class so cleanup diagnostics omit private values.",
+    (
+        "src/elspeth/web/_aws_ecs_acceptance/bedrock.py",
+        "elspeth.web._aws_ecs_acceptance.bedrock.verify_bedrock",
+    ): "Completion errors fail the Bedrock provider check without emitting the provider response.",
+    (
+        "src/elspeth/web/_aws_ecs_acceptance/bedrock.py",
+        "elspeth.web._aws_ecs_acceptance.bedrock.verify_bedrock_guardrails",
+    ): "Settings, registry and live checker errors fail the corresponding guardrail acceptance step.",
+    (
+        "src/elspeth/web/_aws_ecs_acceptance/bedrock.py",
+        "elspeth.web._aws_ecs_acceptance.bedrock.run_bedrock_guardrails_live",
+    ): "Settings, policy or telemetry initialization failure prevents the live check from claiming readiness.",
+    (
+        "src/elspeth/web/_aws_ecs_acceptance/ecs_metadata.py",
+        "elspeth.web._aws_ecs_acceptance.ecs_metadata.fetch_task_identity",
+    ): "Metadata request decoding and type failures reject task identity with a fixed ECSMetadataError.",
+    (
+        "src/elspeth/web/_aws_ecs_acceptance/operator_telemetry.py",
+        "elspeth.web._aws_ecs_acceptance.operator_telemetry.AWSOperatorMetricEmitter.__init__",
+    ): "Cleanup owner startup errors propagate alone or grouped with failures during bootstrap teardown.",
+    (
+        "src/elspeth/web/_aws_ecs_acceptance/operator_telemetry.py",
+        "elspeth.web._aws_ecs_acceptance.operator_telemetry.verify_operator_telemetry_live",
+    ): "Settings, client, audit or emitter construction failures reject telemetry acceptance with a fixed phase.",
+    (
+        "src/elspeth/web/_aws_ecs_acceptance/operator_telemetry.py",
+        "elspeth.web._aws_ecs_acceptance.operator_telemetry.verify_connection_budget_live",
+    ): "Settings and max-connections query failures refuse database budget acceptance.",
+    (
+        "src/elspeth/web/_aws_ecs_acceptance/orphan_sweep.py",
+        "elspeth.web._aws_ecs_acceptance.orphan_sweep._orphan_call",
+    ): "Only explicit AWS missing-resource codes yield absence. Other client errors fail the sweep.",
+    (
+        "src/elspeth/web/_aws_ecs_acceptance/orphan_sweep.py",
+        "elspeth.web._aws_ecs_acceptance.orphan_sweep.orphan_sweep",
+    ): "Clock failure during sweep processing aborts acceptance instead of inferring resource age.",
+    (
+        "src/elspeth/web/_aws_ecs_acceptance/s3.py",
+        "elspeth.web._aws_ecs_acceptance.s3.verify_s3",
+    ): "Sink, source and client factory failures are recorded per S3 check so cleanup can still run.",
+    (
+        "src/elspeth/web/_aws_ecs_acceptance/textract.py",
+        "elspeth.web._aws_ecs_acceptance.textract._probe_invocable",
+    ): "Unexpected probe failures reject the action. Only specific client responses establish invocability.",
+    (
+        "src/elspeth/web/_aws_ecs_acceptance/textract.py",
+        "elspeth.web._aws_ecs_acceptance.textract.verify_textract",
+    ): "Plugin manager or SDK construction failure refuses Textract acceptance with the failing step.",
+    (
+        "src/elspeth/web/app.py",
+        "elspeth.web.app._run_session_engine_finalizer",
+    ): "Session engine teardown errors propagate alone or are logged to preserve an existing primary failure.",
+    (
+        "src/elspeth/web/app.py",
+        "elspeth.web.app._run_auth_audit_finalizer",
+    ): "Auth audit shutdown failure is logged only when a primary error already escapes. Otherwise it propagates.",
+    (
+        "src/elspeth/web/auth/local.py",
+        "elspeth.web.auth.local.LocalAuthProvider.register_open_user_with_audit",
+    ): "Token audit failure propagates after compensation. Failed compensation escalates to AuditIntegrityError.",
+    (
+        "src/elspeth/web/blobs/service.py",
+        "elspeth.web.blobs.service.BlobServiceImpl._stage_output_blob_error_and_remove_bytes",
+    ): "Metadata commit errors propagate after byte reconciliation. Impossible restoration raises an integrity error.",
+    (
+        "src/elspeth/web/composer/composer_preflight.py",
+        "elspeth.web.composer.composer_preflight._resolved_local_paths._record",
+    ): "Path resolution OS, type or value errors mark that path unresolvable for the preflight comparison.",
+    (
+        "src/elspeth/web/composer/pipeline_planner.py",
+        "elspeth.web.composer.pipeline_planner._build_valid_pipeline_plan",
+    ): "Candidate construction key, type or value failures reject the candidate with a chained planner error.",
+    (
+        "src/elspeth/web/doctor.py",
+        "elspeth.web.doctor._inspect_via_engine",
+    ): "Schema inspection failures yield a failed diagnostic check and no schema state.",
+    (
+        "src/elspeth/web/doctor.py",
+        "elspeth.web.doctor._initialize_via_engine",
+    ): "Schema initializer or verification errors yield a failed initialization check with sanitized detail.",
+    (
+        "src/elspeth/web/sessions/locking.py",
+        "elspeth.web.sessions.locking._run_lock_cleanup",
+    ): "Lock cleanup failure propagates alone or is attached to the primary error to preserve its priority.",
+    (
+        "src/elspeth/web/sessions/routes/_helpers.py",
+        "elspeth.web.sessions.routes._helpers._log_last_resort_diagnostic",
+    ): "Logging transport errors cannot displace the original route outcome. Tier-1 errors still escape.",
+    (
+        "src/elspeth/web/sessions/service.py",
+        "elspeth.web.sessions.service.SessionServiceImpl._run_required_preparation_read",
+    ): "Projection errors finish the work ticket and propagate alone or grouped with deferred cancellations.",
+    (
+        "src/elspeth/web/sessions/service.py",
+        "elspeth.web.sessions.service.SessionServiceImpl._run_sync_with_post_commit_projection",
+    ): "Post-commit projection errors propagate directly or as the cause of an already observed cancellation.",
 }
 
 
@@ -552,10 +736,15 @@ def _arm_exit(arm: ast.ExceptHandler) -> str:
     """
     if not _always_reraises(arm.body):
         return "swallow"
+    rebound = arm.name is not None and any(
+        (isinstance(node, ast.Name) and node.id == arm.name and isinstance(node.ctx, (ast.Store, ast.Del)))
+        or (isinstance(node, ast.ExceptHandler) and node.name == arm.name)
+        for node in _effects(arm.body)
+    )
     for node, inside_handler in _raises_in(arm.body):
         if node.exc is None and not inside_handler:
             continue
-        if isinstance(node.exc, ast.Name) and arm.name is not None and node.exc.id == arm.name:
+        if isinstance(node.exc, ast.Name) and node.exc.id == arm.name and node.cause is None and not rebound:
             continue
         return "replace"
     return "reraise"
@@ -604,12 +793,23 @@ class _Readers:
         return cls(set(index) | set(raising), raising, frozenset(name.rsplit(".", 1)[-1] for name in raising))
 
 
+def _callback_parameters(function: _Function) -> set[str]:
+    """A nominal receiver type is known, but a Callable signature does not identify the implementation."""
+    args = function.node.args
+    return {
+        arg.arg
+        for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs)
+        if arg.arg not in function.local_types and arg.arg not in {"self", "cls"}
+    }
+
+
 def _sites(
     path: Path, functions: Iterable[_Function], readers: _Readers, *, last_name_fallback: bool = False
 ) -> tuple[list[_Site], list[str]]:
     sites: list[_Site] = []
     unresolved: list[str] = []
     known, raising, raising_tails = readers.known, readers.raising, readers.tails
+    production = not _is_test_module(path)
     for function in functions:
         for node in _effects(function.node.body):
             if isinstance(node, (ast.Try, ast.TryStar)):
@@ -623,9 +823,14 @@ def _sites(
                 }
                 if named == _ERRORS:
                     continue
-                risky = [arm for arm in broad if "ValueError" in _caught(arm.type) or _arm_exit(arm) != "reraise"]
-                if risky:
+                exits = [(arm, _arm_exit(arm)) for arm in broad]
+                changes_error = any(exit_kind != "reraise" for _, exit_kind in exits)
+                if changes_error or any("ValueError" in _caught(arm.type) for arm in broad):
+                    callbacks = _callback_parameters(function) if production and changes_error else set()
                     for call in (child for child in _effects(node.body) if isinstance(child, ast.Call)):
+                        if isinstance(call.func, ast.Name) and call.func.id in callbacks:
+                            sites.append(_Site(str(path), function.name, call.lineno, "parameter_callback", frozenset()))
+                            continue
                         target = _call_target(call, function, known)
                         if target is None or target not in known:
                             spelling = ast.unparse(call.func)
@@ -639,8 +844,8 @@ def _sites(
                     last_name_fallback=last_name_fallback,
                     raising_tails=raising_tails,
                 ):
-                    for arm in broad:
-                        sites.append(_Site(str(path), function.name, arm.lineno, "except", _caught(arm.type), _arm_exit(arm)))
+                    for arm, exit_kind in exits:
+                        sites.append(_Site(str(path), function.name, arm.lineno, "except", _caught(arm.type), exit_kind))
                     for arm in node.handlers:
                         if any(
                             isinstance(child, ast.Call)
@@ -723,6 +928,7 @@ def _inventory(paths: tuple[Path, ...] | None = None, *, last_name_fallback: boo
 @dataclass(frozen=True)
 class _Findings:
     unsafe: list[tuple[str, str, int, str]]
+    stale_callbacks: set[tuple[str, str]]
     unexpected_unresolved: set[tuple[str, str]]
     stale_unresolved: set[tuple[str, str]]
     stale_replacements: set[tuple[str, str]]
@@ -734,6 +940,7 @@ def _gate_findings(
     unresolved: list[str],
     reviewed: dict[tuple[str, str], str],
     *,
+    callbacks: dict[tuple[str, str], str] | None = None,
     replacements: dict[tuple[str, str], str] | None = None,
     test_value_errors: dict[tuple[str, str], str] | None = None,
 ) -> _Findings:
@@ -741,19 +948,27 @@ def _gate_findings(
 
     Production: a ValueError catch around a reader always fails; a broad arm
     fails when it swallows, and when it raises anything but the caught object
-    unless its file and function are a reviewed replacement. Tests: a
+    unless its file and function are a reviewed replacement. An unresolved
+    parameter call under a swallowing or translating arm needs its own review. Tests: a
     ValueError catch around a reader fails unless reviewed as expecting an
     unrelated ValueError. Every list fails on an entry that no longer matches.
     """
+    reviewed_callbacks = callbacks or {}
     reviewed_replacements = replacements or {}
     reviewed_test_value_errors = test_value_errors or {}
-    for reasons in (reviewed, reviewed_replacements, reviewed_test_value_errors):
+    for reasons in (reviewed, reviewed_callbacks, reviewed_replacements, reviewed_test_value_errors):
         assert all(reason.strip() for reason in reasons.values())
     unsafe: list[tuple[str, str, int, str]] = []
+    callback_keys: set[tuple[str, str]] = set()
     replacing: set[tuple[str, str]] = set()
     test_value_error_keys: set[tuple[str, str]] = set()
     for site in sites:
         key = _review_key(Path(site.path), site.function)
+        if site.shape == "parameter_callback":
+            callback_keys.add(key)
+            if key not in reviewed_callbacks:
+                unsafe.append((site.path, site.function, site.line, site.shape))
+            continue
         if _is_test_module(Path(site.path)):
             if "ValueError" in site.caught:
                 test_value_error_keys.add(key)
@@ -772,6 +987,7 @@ def _gate_findings(
     observed = {_review_key(Path(site.split(":", 1)[0]), site.split(" ", 1)[1].split(": ", 1)[0]) for site in unresolved}
     return _Findings(
         unsafe=unsafe,
+        stale_callbacks=reviewed_callbacks.keys() - callback_keys,
         unexpected_unresolved=observed - reviewed.keys(),
         stale_unresolved=reviewed.keys() - observed,
         stale_replacements=reviewed_replacements.keys() - replacing,
@@ -876,6 +1092,83 @@ def test_gate_detects_swallowing_broad_arm_and_unresolved_receiver(tmp_path: Pat
     clean_findings = _gate_findings(clean, clean_unresolved, {planted_key: "reviewed receiver"})
     assert clean_findings.unsafe == []
     assert clean_findings.stale_unresolved == {planted_key}
+
+
+def test_gate_requires_a_live_review_for_a_parameter_callback(tmp_path: Path) -> None:
+    fixture = tmp_path / "src/elspeth/probe.py"
+    fixture.parent.mkdir(parents=True)
+    key = _review_key(fixture, "elspeth.probe.consume")
+    fixture.write_text("def consume(reader):\n    try:\n        return reader()\n    except Exception:\n        return None\n")
+    sites, unresolved = _inventory((fixture,))
+    assert _gate_findings(sites, unresolved, {}).unsafe == [(*key, 3, "parameter_callback")]
+    reviewed = {key: "The diagnostic reader may fail without invalidating the main operation."}
+    listed = _gate_findings(sites, unresolved, {}, callbacks=reviewed)
+    assert not listed.unsafe and not listed.stale_callbacks
+    fixture.write_text("def consume(reader):\n    return reader()\n")
+    clean = _gate_findings(*_inventory((fixture,)), {}, callbacks=reviewed)
+    assert not clean.unsafe and clean.stale_callbacks == {key}
+    # A separate receiver review for this same function cannot keep a removed callback review alive.
+    fixture.write_text(
+        "from elspeth.web.sessions.protocol import RunNotFoundError\n"
+        "def get_run(): raise RunNotFoundError()\n"
+        "def consume(service):\n    try: service.get_run()\n    except Exception: pass\n"
+    )
+    receiver = _gate_findings(*_inventory((fixture,)), {key: "Unrelated receiver."}, callbacks=reviewed)
+    assert not receiver.unexpected_unresolved and not receiver.stale_unresolved
+    assert receiver.stale_callbacks == {key}
+
+
+def test_gate_checks_parameter_callback_handlers_and_scope(tmp_path: Path) -> None:
+    fixture = tmp_path / "src/elspeth/probe.py"
+    fixture.parent.mkdir(parents=True)
+    fixture.write_text(
+        "from collections.abc import Callable\n"
+        "def reader(): pass\n"
+        "def shadowed(reader, /):\n    try: reader()\n    except: pass\n"
+        "def signature(callback: Callable[[], int]):\n    try: callback()\n    except ValueError: pass\n"
+        "def nominal(callback: KnownReader):\n    try: callback()\n    except Exception: pass\n"
+        "async def translated(*, reader):\n    try: await reader()\n    except (KeyError, BaseException): raise RuntimeError()\n"
+        "def grouped(reader):\n    try: reader()\n    except* Exception: pass\n"
+        "def partial(reader):\n    try: reader()\n    except Exception:\n        if done: return\n        raise\n"
+        "def exact(reader):\n    try: reader()\n    except Exception as exc:\n        if done: raise exc\n        else: raise\n"
+        "def unrelated(reader):\n    try: reader()\n    except KeyError: pass\n"
+        "def global_call():\n    try: reader()\n    except Exception: pass\n"
+        "def receiver(reader):\n    try: reader.read()\n    except Exception: pass\n"
+    )
+    test = tmp_path / "tests/test_probe.py"
+    test.parent.mkdir()
+    test.write_text("def test_read(reader):\n    try: reader()\n    except Exception: pass\n")
+    findings = _gate_findings(*_inventory((fixture, test)), {})
+    assert {name for _, name, _, _ in findings.unsafe} == {
+        "elspeth.probe.shadowed",
+        "elspeth.probe.signature",
+        "elspeth.probe.translated",
+        "elspeth.probe.grouped",
+        "elspeth.probe.partial",
+    }
+    assert not findings.unexpected_unresolved
+
+
+def test_gate_requires_exact_rethrow_of_the_original_reader_error(tmp_path: Path) -> None:
+    fixture = tmp_path / "src/elspeth/probe.py"
+    fixture.parent.mkdir(parents=True)
+    fixture.write_text(
+        "from elspeth.web.sessions.protocol import RunNotFoundError\n"
+        "def read(): raise RunNotFoundError()\n"
+        "def chained():\n    try: read()\n    except Exception as exc: raise exc from None\n"
+        "def rebound():\n    try: read()\n    except Exception as exc:\n        exc = RuntimeError()\n        raise exc\n"
+        "def nested():\n    try: read()\n    except Exception as exc:\n"
+        "        try: cleanup()\n        except Exception as exc: raise exc\n        raise\n"
+        "def partial():\n    try: read()\n    except Exception as exc:\n        if done: return\n        raise exc\n"
+        "def exact():\n    try: read()\n    except Exception as exc:\n        if done: raise\n        else: raise exc\n"
+    )
+    findings = _gate_findings(*_inventory((fixture,)), {})
+    assert {name for _, name, _, _ in findings.unsafe} == {
+        "elspeth.probe.chained",
+        "elspeth.probe.rebound",
+        "elspeth.probe.nested",
+        "elspeth.probe.partial",
+    }
 
 
 def test_gate_rejects_stale_reviewed_unresolved_entry() -> None:
@@ -1041,11 +1334,13 @@ def test_stored_read_handlers_do_not_catch_value_error() -> None:
         sites,
         unresolved,
         _REVIEWED_UNRESOLVED,
+        callbacks=_REVIEWED_CALLBACKS,
         replacements=_REVIEWED_REPLACEMENTS,
         test_value_errors=_REVIEWED_TEST_VALUE_ERRORS,
     )
     groups = {
         "unsafe": sorted(findings.unsafe),
+        "stale_callbacks": sorted(findings.stale_callbacks),
         "unexpected_unresolved": sorted(findings.unexpected_unresolved),
         "stale_unresolved": sorted(findings.stale_unresolved),
         "stale_replacements": sorted(findings.stale_replacements),

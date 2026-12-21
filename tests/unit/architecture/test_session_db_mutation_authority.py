@@ -1881,7 +1881,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl._settle_pipeline_composition_proposal._sync",
         table="proposal_events",
         operation="insert",
-        fingerprint="1fcffefbcf835ae2",
+        fingerprint="1cee5fc835f0f484",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
         connection_escape=False,
@@ -1891,7 +1891,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl._settle_pipeline_composition_proposal._sync",
         table="composition_proposals",
         operation="update",
-        fingerprint="1fcffefbcf835ae2",
+        fingerprint="1cee5fc835f0f484",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
         connection_escape=False,
@@ -4714,7 +4714,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl.revert_state_for_operation_receipt._sync",
         table="composition_proposals",
         operation="update",
-        fingerprint="e97f24bd90720ac3",
+        fingerprint="ffc3d9f7c34f3839",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
         connection_escape=False,
@@ -4724,7 +4724,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl.revert_state_for_operation_receipt._sync",
         table="proposal_events",
         operation="insert",
-        fingerprint="e97f24bd90720ac3",
+        fingerprint="ffc3d9f7c34f3839",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
         connection_escape=False,
@@ -5000,7 +5000,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "SessionServiceImpl.read_current_composition_graph._sync",
         "<sessions-write-connection>",
         "write_connection",
-        "66cfb9a36fb5dc5c",
+        "74d1bcadc5915e99",
         1,
         None,
     ),
@@ -5009,7 +5009,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "SessionServiceImpl.refuse_unregistered_pending_decision_events._sync",
         "<sessions-write-connection>",
         "write_connection",
-        "8be84d9d0bdeaf75",
+        "4869b89111b989fc",
         1,
         None,
     ),
@@ -5018,7 +5018,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "SessionServiceImpl.load_graph_recovery_context._sync",
         "<sessions-write-connection>",
         "write_connection",
-        "de3b3aebdfd537be",
+        "5681aab5af9269f5",
         1,
         None,
     ),
@@ -5027,7 +5027,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "SessionServiceImpl.prepare_graph_recovery._sync",
         "<sessions-write-connection>",
         "write_connection",
-        "ca17b9f3761cf09d",
+        "c337ab531b20144e",
         1,
         None,
     ),
@@ -5822,6 +5822,33 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         ordinal=1,
         authority=None,
         connection_escape=False,
+    ),
+    WriterIdentity(
+        path="src/elspeth/web/sessions/service.py",
+        symbol="SessionServiceImpl.get_state_history_page._sync",
+        table="<sessions-write-connection>",
+        operation="write_connection",
+        fingerprint="625b4b85d2ad1550",
+        ordinal=1,
+        authority=None,
+    ),
+    WriterIdentity(
+        path="src/elspeth/web/sessions/service.py",
+        symbol="SessionServiceImpl.has_revert_target._sync",
+        table="<sessions-write-connection>",
+        operation="write_connection",
+        fingerprint="4b97b556eaaed250",
+        ordinal=1,
+        authority=None,
+    ),
+    WriterIdentity(
+        path="src/elspeth/web/sessions/service.py",
+        symbol="SessionServiceImpl.latest_revert_target._sync",
+        table="<sessions-write-connection>",
+        operation="write_connection",
+        fingerprint="a616fd1f08b5869d",
+        ordinal=1,
+        authority=None,
     ),
     WriterIdentity(
         path="src/elspeth/web/sessions/service.py",
@@ -10832,6 +10859,18 @@ class _ProductionWriterCollector(ast.NodeVisitor):
         key = (id(callee), parameter)
         if key in active:
             return False
+        if (
+            owner is self
+            and self.path == "src/elspeth/web/sessions/service.py"
+            and _symbol(call) == "SessionServiceImpl._effective_state_record_on_connection"
+            and _symbol(callee) == "SessionServiceImpl._apply_graph_review_on_connection"
+            and parameter == "conn"
+        ):
+            # A revert candidate reaches the effective record at the depth
+            # limit. Prove the projection separately, retaining the cycle
+            # guard and requiring every downstream execution to be a read.
+            depth = 1
+            strict = True
         return owner._connection_uses_are_contained(callee, parameter, depth=depth, active=active | {key}, strict=strict)
 
     def _is_reviewed_storage_read_hop(self, call: ast.Call, argument: ast.Name) -> bool:
@@ -14516,6 +14555,50 @@ def test_receipt_bound_state_revert_and_fork_settlement_have_exact_authorities()
     assert inventory_drift(live, reviewed) == ([], [])
     assert authority_policy_violations(live, _TABLE_POLICIES) == ([], [])
     assert {site.authority for site in live} == set(expected.values())
+
+
+def test_checkpoint_authorities_reject_reader_side_effects_and_settlement_drift(tmp_path: Path) -> None:
+    """Mutate the real read boundaries and both pending proposal compare-and-set checks."""
+    relative = "src/elspeth/web/sessions/service.py"
+    source = (_repo_root() / relative).read_text(encoding="utf-8")
+    history = "for identity, row in "
+    review = 'if fact.identity.source != "model":'
+    for original, changed in (
+        (history, f"leak(conn)\n                {history}"),
+        (review, f"conn.execute(delete(composition_states_table))\n        {review}"),
+        ("if settled.rowcount != 1:", "if settled.rowcount > 1:"),
+        ("                    if rejected.rowcount != 1:", "                    if rejected.rowcount > 1:"),
+    ):
+        assert source.count(original) == 1
+        source = source.replace(original, changed)
+    injected = scan_production_writers([_s_module(tmp_path, relative, source)], anchor=tmp_path)
+    # The projection changed below the three-hop bound. Its four callers
+    # have unchanged statements but must lose their read admissions.
+    readers = {
+        "SessionServiceImpl.get_state_history_page._sync",
+        "SessionServiceImpl.has_revert_target._sync",
+        "SessionServiceImpl.latest_revert_target._sync",
+        "SessionServiceImpl.get_state._sync",
+        "SessionServiceImpl.get_current_state._sync",
+    }
+    reviewed = [site for site in _REVIEWED_READ_CONNECTIONS if site.path == relative and site.symbol in readers]
+    remaining, stale = subtract_reviewed_read_identities([site for site in injected if site.symbol in readers], reviewed)
+    assert len(stale) == len(readers) and stale == reviewed
+    assert {site.symbol for site in remaining if site.connection_escape} == readers
+    leaf = [site for site in injected if site.symbol == "SessionServiceImpl._assert_graph_review_receipt"]
+    mutations, mismatched = authority_policy_violations(leaf, _TABLE_POLICIES)
+    assert not mismatched
+    assert [(site.table, site.operation) for site in mutations] == [("composition_states", "delete")]
+
+    writers = {
+        "SessionServiceImpl.revert_state_for_operation_receipt._sync",
+        "SessionServiceImpl._settle_pipeline_composition_proposal._sync",
+    }
+    expected = [site for site in _REVIEWED_WRITERS if site.path == relative and site.symbol in writers]
+    unexpected, stale = inventory_drift([site for site in injected if site.symbol in writers], expected)
+    assert len(unexpected) == len(stale) == 4
+    assert stale == expected
+    assert {site.symbol for site in unexpected} == writers
 
 
 def test_operation_receipt_inventory_detects_settlement_mutation(

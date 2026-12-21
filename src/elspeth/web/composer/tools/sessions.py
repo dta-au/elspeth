@@ -31,6 +31,7 @@ from elspeth.core.blobs_inline import BLOB_INLINE_AGGREGATE_BYTE_CAP, BLOB_INLIN
 from elspeth.core.canonical import stable_hash
 from elspeth.web.blobs.protocol import BlobQuotaExceededError
 from elspeth.web.composer.authority_hashing import composer_authority_hash
+from elspeth.web.composer.graph_recovery import qualify_editable_checkpoint
 from elspeth.web.composer.inline_prompt_limit import inline_prompt_refusal_message, new_long_inline_prompt
 from elspeth.web.composer.path_canonicalization import canonical_sink_local_paths
 from elspeth.web.composer.pipeline_custody import finalize_pipeline_custody_sync, prepare_pipeline_custody, prompt_call_arguments_hash
@@ -697,6 +698,22 @@ def build_set_pipeline_candidate(
     """Admit raw planner arguments and construct a candidate without persisting it."""
     validated = _validate_mutation_arguments(SetPipelineArgumentsModel, dict(arguments), "set_pipeline arguments")
     return _build_set_pipeline_candidate(validated, state, context)
+
+
+# Only these editor reasons have the same public validation meaning.
+_CHECKPOINT_VALIDATION_CODES: Final = frozenset(
+    {
+        "duplicate_node_id",
+        "duplicate_output_name",
+        "duplicate_edge_id",
+        "edge_unknown_node",
+        "node_id_invalid",
+        "reserved_node_id",
+        "output_name_invalid",
+        "source_name_invalid",
+        "structural_node_plugin_forbidden",
+    }
+)
 
 
 def _build_set_pipeline_candidate(
@@ -2259,6 +2276,20 @@ def _build_set_pipeline_candidate(
             else "interpretation_review_contract_unsatisfied"
         )
         return _failure_result(state, review_contract_error, error_code=review_contract_code, rejected_component=None)
+
+    # A full replacement must be editable on its own. Incremental tools can
+    # still introduce an edge before its endpoint within a turn.
+    qualification = qualify_editable_checkpoint(new_state)
+    if not qualification.eligible:
+        reason = qualification.reason_codes[0]
+        return _failure_result(
+            state,
+            f"The replacement graph is not editable ({', '.join(qualification.reason_codes)}). "
+            "Use distinct component names, unique nonblank IDs and edges between existing components. "
+            "Correct the graph and resubmit set_pipeline.",
+            error_code=reason if reason in _CHECKPOINT_VALIDATION_CODES else "checkpoint_ineligible",
+            rejected_component=None,
+        )
 
     # 6. Report all nodes + sources + outputs as affected
     affected = (*(_source_component_id(name) for name in source_specs), *(n.id for n in node_specs), *(o.name for o in output_specs))

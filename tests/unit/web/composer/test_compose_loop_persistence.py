@@ -44,6 +44,7 @@ from elspeth.web.composer.tools.wire_projection import encode_semantic_arguments
 from elspeth.web.composer.visible_tool_event import VisibleToolEvent
 from elspeth.web.coordination.contracts import SessionOperationContext, SessionOperationFence, SessionOperationKind
 from elspeth.web.credential_guard import CredentialMaterialRefused
+from elspeth.web.required_work import required_failure_leaves
 from elspeth.web.sessions.models import (
     blobs_table,
     chat_messages_table,
@@ -276,7 +277,7 @@ async def test_committed_effect_comparison_failure_preserves_saved_rows_and_orig
     monkeypatch.setattr(sessions, "persist_compose_turn_async", persist)
     monkeypatch.setattr(TurnEvidence, "accept_checkpoint", accept)
     monkeypatch.setattr(tool_batch_module, "execute_tool", execute)
-    expected_error = ComposerPluginCrashError if plugin_failure else AuditIntegrityError
+    expected_error = ExceptionGroup if plugin_failure else AuditIntegrityError
     with pytest.raises(expected_error) as caught:
         await _run_one_turn(composer, llm=completion, session_id=result_session_id)
     assert provider_calls == 1
@@ -285,15 +286,18 @@ async def test_committed_effect_comparison_failure_preserves_saved_rows_and_orig
     assert persisted[0].checkpoint is not None
     assert evidence_owners[0].effects.saved_revision_count == 1
     assert evidence_owners[0].effects.verification == "unavailable"
-    assert caught.value.failed_turn.tool_responses_persisted == (2 if plugin_failure else 1)
     if plugin_failure:
-        assert caught.value.original_exc is original_failure
-        assert isinstance(caught.value.__cause__, BaseExceptionGroup)
-        assert caught.value.__cause__.exceptions[0] is original_failure
-        verification_failure = caught.value.__cause__.exceptions[1]
+        crash, verification_failure = caught.value.exceptions
+        assert isinstance(crash, ComposerPluginCrashError)
+        assert crash.original_exc is original_failure
+        assert crash.__cause__ is original_failure
+        assert crash.failed_turn.tool_responses_persisted == 2
         assert isinstance(verification_failure, AuditIntegrityError)
+        assert verification_failure.failed_turn is crash.failed_turn
         assert verification_failure.__cause__ is comparison_failure
+        assert required_failure_leaves(caught.value) == (crash, verification_failure)
     else:
+        assert caught.value.failed_turn.tool_responses_persisted == 1
         assert caught.value.__cause__ is comparison_failure
     messages = await sessions.get_messages(UUID(result_session_id), limit=None)
     assert len([row for row in messages if row.role == "assistant"]) == 1
@@ -379,29 +383,32 @@ async def test_pending_advisor_failure_retains_committed_effect_outcome(
     expected_error = (
         BaseExceptionGroup if failure_kind == "early_group" else ValueError if failure_kind == "early" else ComposerConvergenceError
     )
-    with pytest.raises(expected_error) as caught:
+    with pytest.raises(BaseExceptionGroup if verification_fails else expected_error) as caught:
         await _run_one_turn(composer, llm=completion, session_id=result_session_id)
-    if failure_kind in ("early", "early_group"):
-        assert caught.value is original_failure
-        if failure_kind == "early_group":
-            assert caught.value.exceptions == original_leaves
-    else:
-        assert caught.value.budget_exhausted == "timeout"
-        assert caught.value.partial_state.metadata.name == "Saved before failure"
-        assert caught.value.tool_invocations == ()
-        assert caught.value.failed_turn.assistant_message_id == persisted[0].assistant_id
-        assert caught.value.failed_turn.tool_responses_persisted == (2 if failure_kind.startswith("dispatch_deadline") else 1)
-    assert len(persisted) == 1
-    assert persisted[0].checkpoint_disposition == "committed"
-    assert owners[0].effects.saved_revision_count == 1
-    assert owners[0].effects.verification == ("unavailable" if verification_fails else "verified")
     if verification_fails:
-        cause = caught.value.__cause__
-        secondary = cause.exceptions[-1] if isinstance(cause, BaseExceptionGroup) else cause
+        primary, secondary = caught.value.exceptions
+        assert isinstance(primary, expected_error)
         assert isinstance(secondary, AuditIntegrityError)
         assert secondary.__cause__ is comparison_failure
         assert secondary.failed_turn.assistant_message_id == persisted[0].assistant_id
         assert secondary.failed_turn.tool_responses_persisted == (2 if failure_kind.startswith("dispatch_deadline") else 1)
+        assert required_failure_leaves(caught.value)[-1] is secondary
+    else:
+        primary = caught.value
+    if failure_kind in ("early", "early_group"):
+        assert primary is original_failure
+        if failure_kind == "early_group":
+            assert primary.exceptions == original_leaves
+    else:
+        assert primary.budget_exhausted == "timeout"
+        assert primary.partial_state.metadata.name == "Saved before failure"
+        assert primary.tool_invocations == ()
+        assert primary.failed_turn.assistant_message_id == persisted[0].assistant_id
+        assert primary.failed_turn.tool_responses_persisted == (2 if failure_kind.startswith("dispatch_deadline") else 1)
+    assert len(persisted) == 1
+    assert persisted[0].checkpoint_disposition == "committed"
+    assert owners[0].effects.saved_revision_count == 1
+    assert owners[0].effects.verification == ("unavailable" if verification_fails else "verified")
     rows = await sessions.get_messages(UUID(result_session_id), limit=None)
     assert len([row for row in rows if row.role == "assistant"]) == 1
     assert len([row for row in rows if row.role == "tool"]) == (2 if failure_kind.startswith("dispatch_deadline") else 1)
@@ -469,27 +476,39 @@ async def test_pending_cancel_and_plugin_retain_early_and_committed_effect_failu
     task.cancel("Synthetic caller cancellation")
     await asyncio.sleep(0)
     release.set()
-    with pytest.raises(ComposerPluginCrashError if plugin_fails else asyncio.CancelledError) as caught:
+    expected_error = ComposerPluginCrashError if plugin_fails else asyncio.CancelledError
+    with pytest.raises(BaseExceptionGroup if plugin_fails and verification_fails else expected_error) as caught:
         await task
     assert len(persisted) == 1
     assert persisted[0].checkpoint_disposition == "committed"
-    cause = caught.value.__cause__
-    assert isinstance(cause, BaseExceptionGroup)
     expected_originals = (plugin_failure, early_failure) if plugin_fails else (early_failure,)
-    assert cause.exceptions[: len(expected_originals)] == expected_originals
-    if plugin_fails:
-        assert caught.value.original_exc is plugin_failure
-        assert caught.value.tool_invocations == ()
-        assert caught.value.failed_turn.assistant_message_id == persisted[0].assistant_id
+    if plugin_fails and verification_fails:
+        primary, early_error, secondary, cancellation = caught.value.exceptions
+        assert isinstance(primary, ComposerPluginCrashError)
+        assert primary.__cause__ is plugin_failure
+        assert early_error is early_failure
+        assert isinstance(cancellation, asyncio.CancelledError)
+        assert cancellation.args == ("Synthetic caller cancellation",)
+        assert required_failure_leaves(caught.value) == (primary, early_error, secondary, cancellation)
     else:
-        assert caught.value.args == ("Synthetic caller cancellation",)
+        primary = caught.value
+        cause = primary.__cause__
+        assert isinstance(cause, BaseExceptionGroup)
+        assert cause.exceptions[: len(expected_originals)] == expected_originals
+        if verification_fails:
+            secondary = cause.exceptions[-1]
+        else:
+            assert len(cause.exceptions) == len(expected_originals)
+    if plugin_fails:
+        assert primary.original_exc is plugin_failure
+        assert primary.tool_invocations == ()
+        assert primary.failed_turn.assistant_message_id == persisted[0].assistant_id
+    else:
+        assert primary.args == ("Synthetic caller cancellation",)
     if verification_fails:
-        secondary = cause.exceptions[-1]
         assert isinstance(secondary, AuditIntegrityError)
         assert secondary.__cause__ is comparison_failure
         assert secondary.failed_turn.assistant_message_id == persisted[0].assistant_id
-    else:
-        assert len(cause.exceptions) == len(expected_originals)
     rows = await sessions.get_messages(UUID(result_session_id), limit=None)
     assert len([row for row in rows if row.role == "assistant"]) == 1
     assert len([row for row in rows if row.role == "tool"]) == (2 if plugin_fails else 1)

@@ -31,6 +31,7 @@ from sqlalchemy import select, update
 
 from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationKind, InterpretationSource
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.web.sessions.interpretation_rows import interpretation_event_record_from_row
 from elspeth.web.sessions.models import interpretation_events_table
 from elspeth.web.sessions.protocol import CompositionStateRecord, InterpretationResolveError
 
@@ -117,15 +118,15 @@ def supersede_dead_site_pending_interpretation_events(
 
     retired: list[RetiredDeadSiteReview] = []
     for pending_row in pending_rows:
-        kind_value = pending_row.kind
-        user_term = pending_row.user_term
-        affected_node_id = pending_row.affected_node_id
-        if type(kind_value) is not str or type(user_term) is not str or type(affected_node_id) is not str:
+        event = interpretation_event_record_from_row(pending_row)
+        kind = event.kind
+        user_term = event.user_term
+        affected_node_id = event.affected_node_id
+        if type(pending_row.kind) is not str or kind is None or type(user_term) is not str or type(affected_node_id) is not str:
             raise AuditIntegrityError(
                 "supersede_dead_site_pending_interpretation_events: pending user_approved row "
                 f"{pending_row.id!r} violates the row-shape contract"
             )
-        kind = InterpretationKind(kind_value)
         refuse_unregistered_stored_decision_review(kind=kind, user_term=user_term, component_id=affected_node_id)
         extinguished_reason = _extinguished_site_error(kind, affected_node_id, user_term)
         if extinguished_reason is None:
@@ -133,7 +134,7 @@ def supersede_dead_site_pending_interpretation_events(
         retired.append(
             RetiredDeadSiteReview(
                 event_id=pending_row.id,
-                kind=kind_value,
+                kind=kind.value,
                 affected_node_id=affected_node_id,
                 reason=extinguished_reason,
             )

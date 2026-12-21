@@ -53,6 +53,30 @@ def test_empty_authoring_seed_is_eligible_without_validation() -> None:
     assert result.reason_codes == ()
 
 
+@pytest.mark.parametrize("source_name", ["source", "input"])
+def test_clearing_a_source_leaves_only_the_default_slot_addressable(source_name: str) -> None:
+    edge = EdgeSpec("input-edge", source_name, "draft", "on_success", None)
+    state = replace(
+        _empty_state(),
+        sources={source_name: SourceSpec("csv", "unfinished_input", {}, "discard")},
+        nodes=(_draft_node(),),
+        edges=(edge,),
+    )
+    assert qualify_editable_checkpoint(state).eligible
+    draft = state.without_named_source(source_name)
+    assert draft is not None and draft.edges == (edge,)
+    errors = {entry.error_code for entry in draft.validate().errors}
+    assert {"no_source_configured", "node_input_not_reachable"} <= errors
+    qualification = qualify_editable_checkpoint(draft)
+    if source_name == "source":
+        assert "edge_unknown_node" not in errors
+        assert qualification.eligible
+    else:
+        assert "edge_unknown_node" in errors
+        assert qualification.reason_codes == ("edge_unknown_node",)
+        assert not qualification.eligible
+
+
 def test_missing_resources_credentials_reviews_and_topology_do_not_block_recovery() -> None:
     state = replace(
         _empty_state(),

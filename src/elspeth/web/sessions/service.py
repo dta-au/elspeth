@@ -24,8 +24,8 @@ from uuid import UUID
 import structlog
 from opentelemetry import metrics
 from pydantic import ValidationError
-from sqlalchemy import Column, ColumnElement, Connection, Engine, and_, case, delete, desc, exists, func, insert, or_, select, update
-from sqlalchemy.engine import RowMapping
+from sqlalchemy import ColumnElement, Connection, Engine, and_, case, delete, desc, exists, func, insert, or_, select, update
+from sqlalchemy.engine import Row, RowMapping
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 
 from elspeth.contracts import errors as contract_errors
@@ -60,7 +60,7 @@ from elspeth.web.async_workers import (
 )
 from elspeth.web.composer.advisor_audit import ADVISOR_GRAPH_REVIEW_AUDIT_KIND, AdvisorGraphReviewFact
 from elspeth.web.composer.authority_hashing import composer_authority_hash
-from elspeth.web.composer.graph_recovery import GraphRecoveryContext, GraphRecoveryIntent, GraphRecoveryPark, qualify_editable_checkpoint
+from elspeth.web.composer.graph_recovery import GraphRecoveryContext, GraphRecoveryIntent, GraphRecoveryPark
 from elspeth.web.composer.no_tool_policy import visible_message_segments
 from elspeth.web.composer.pipeline_commit import PipelineDispatchAuditBinding
 from elspeth.web.composer.pipeline_planner import PipelinePlanResult
@@ -144,7 +144,12 @@ from elspeth.web.coordination.run_cancellation_authority import RepositoryRunCan
 from elspeth.web.coordination.run_diagnostics_authority import RepositoryRunDiagnosticsAuditAuthority
 from elspeth.web.coordination.run_recovery_authority import RepositoryGlobalRunRecoveryAuthority
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
-from elspeth.web.interpretation_state import refuse_unregistered_stored_decision_pipeline, refuse_unregistered_stored_decision_review
+from elspeth.web.interpretation_state import (
+    EarlierReleaseStoredDataError,
+    StoredDecisionReviewRef,
+    refuse_unregistered_stored_decision_review,
+    refuse_unregistered_stored_decision_review_refs,
+)
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.required_sql_outcomes import RequiredSQLFinishOnce, RequiredSQLRaised, RequiredSQLReturned
 from elspeth.web.required_work import (
@@ -203,12 +208,16 @@ from elspeth.web.sessions.graph_recovery import (
     CompositionStateHead,
     GraphRecoveryAdmission,
     GraphRecoverySettlement,
+    GraphRecoveryTargetUnavailable,
     checkpoint_data,
     empty_recovery_state,
     read_editable_checkpoint,
     recovery_identity,
+    require_editable_stored_graph,
+    require_revert_completion_gates,
 )
 from elspeth.web.sessions.inline_blob_preflight import InlinePreflightState, SessionInlineBlobSnapshot, prepare_session_inline_blob_snapshot
+from elspeth.web.sessions.interpretation_rows import interpretation_event_record_from_row
 from elspeth.web.sessions.interpretation_validation import (
     SessionInterpretationValidationInputs,
     build_interpretation_validation_inputs,
@@ -421,9 +430,11 @@ from elspeth.web.sessions.protocol import (
     StagedForkSession,
     StaleComposeStateError,
     StateRevertReceiptResult,
+    StoredGraphIntegrityError,
     TransitionAssistantDraft,
     TransitionResponseSettlement,
     TrustModeAutoCommitRevokedError,
+    UnavailableCompositionStateVersion,
     decode_stored_composition_validation_errors,
     ordinary_proposal_rejected_payload,
     serialize_composition_validation_errors,
@@ -578,46 +589,6 @@ def _normalize_pre_adr019_session_counters(
     ):
         return rows_succeeded, rows_failed
     return rows_succeeded + rows_routed_success, rows_failed + rows_routed_failure + rows_quarantined
-
-
-def _interpretation_event_record_from_row(row: Any) -> InterpretationEventRecord:
-    """Convert a SQLAlchemy row to an InterpretationEventRecord.
-
-    Per the Tier-1 audit-trust contract
-    (docs/guides/data-trust-and-error-handling.md §The Three-Tier Trust Model),
-    this conversion crashes
-    loudly on any anomaly — the enum constructors raise ValueError on an
-    unrecognised string, and the UUID/datetime constructors raise on
-    malformed values. The schema CHECK constraints guarantee the closed-
-    enum values and source-conditional nullability invariants; this helper
-    relies on that guarantee.
-    """
-    return InterpretationEventRecord(
-        id=UUID(row.id),
-        session_id=UUID(row.session_id),
-        composition_state_id=UUID(row.composition_state_id) if row.composition_state_id is not None else None,
-        affected_node_id=row.affected_node_id,
-        tool_call_id=row.tool_call_id,
-        user_term=row.user_term,
-        kind=InterpretationKind(row.kind) if row.kind is not None else None,
-        llm_draft=row.llm_draft,
-        accepted_value=row.accepted_value,
-        choice=InterpretationChoice(row.choice),
-        created_at=restore_utc(row.created_at),
-        resolved_at=restore_utc(row.resolved_at) if row.resolved_at is not None else None,
-        actor=row.actor,
-        model_identifier=row.model_identifier,
-        model_version=row.model_version,
-        provider=row.provider,
-        composer_skill_hash=row.composer_skill_hash,
-        arguments_hash=row.arguments_hash,
-        hash_domain_version=row.hash_domain_version,
-        interpretation_source=InterpretationSource(row.interpretation_source),
-        surface_origin=InterpretationSurfaceOrigin(row.surface_origin) if row.surface_origin is not None else None,
-        runtime_model_identifier_at_resolve=row.runtime_model_identifier_at_resolve,
-        runtime_model_version_at_resolve=row.runtime_model_version_at_resolve,
-        approved_prompt_artifact_hash=row.approved_prompt_artifact_hash,
-    )
 
 
 class QuarantineCleanupError(AuditIntegrityError):
@@ -823,14 +794,6 @@ class _PendingInterpretationPublication:
         if type(validator) is not _SessionPendingInterpretationValidator or self._validator is not None:
             raise AuditIntegrityError("pending interpretation publication validator is prepared exactly once")
         self._validator = validator
-
-
-@dataclass(frozen=True, slots=True)
-class _RecoveryComponentRead:
-    """One component column read, distinguishing damage from a null payload."""
-
-    payload: object
-    damaged: bool
 
 
 class SessionServiceImpl:
@@ -3915,7 +3878,7 @@ class SessionServiceImpl:
                     if committed_row is None:
                         raise AuditIntegrityError("committed pipeline proposal state is missing")
                     committed_record = self._row_to_state_record(committed_row)
-                    committed_hash = composition_content_hash(state_from_record(committed_record))
+                    committed_hash = composition_content_hash(state_from_committed_record(committed_record))
                     if committed_hash != state_content_hash:
                         raise AuditIntegrityError("pipeline exact retry state content mismatch")
                     if deep_thaw(committed_record.composer_meta) != deep_thaw(final_composer_metadata):
@@ -4037,7 +4000,7 @@ class SessionServiceImpl:
                     if current_row is None or current_row.id != str(authority.proposal.base.state_id):
                         raise StaleComposeStateError("pipeline proposal present base state changed before settlement")
                     current_record = self._row_to_state_record(current_row)
-                    current_hash = composition_content_hash(state_from_record(current_record))
+                    current_hash = composition_content_hash(state_from_committed_record(current_record))
                     if current_hash != authority.proposal.base.composition_content_hash:
                         raise StaleComposeStateError("pipeline proposal present base content changed before settlement")
                     derived_from_state_id = str(authority.proposal.base.state_id)
@@ -4456,7 +4419,7 @@ class SessionServiceImpl:
             ).one_or_none()
             if event_row is None:
                 raise AuditIntegrityError("pipeline replay bound review event missing")
-            event = _interpretation_event_record_from_row(event_row)
+            event = interpretation_event_record_from_row(event_row)
             verify_review_event_material(member, event)
             events.append(event)
             if member.produced_state_id is not None:
@@ -4469,13 +4432,13 @@ class SessionServiceImpl:
                 if produced_row is None or produced_row.provenance != "interpretation_resolve":
                     raise AuditIntegrityError("pipeline replay bound derived state missing or misattributed")
                 produced = self._row_to_state_record(produced_row)
-                if composition_content_hash(state_from_record(produced)) != member.produced_state_content_hash:
+                if composition_content_hash(state_from_committed_record(produced)) != member.produced_state_content_hash:
                     raise AuditIntegrityError("pipeline replay derived content mismatch")
                 verify_opt_out_transformation(member, previous=previous, produced=produced)
                 previous = produced
         if (
             str(previous.id) != accepted.final_state_id
-            or composition_content_hash(state_from_record(previous)) != accepted.final_state_content_hash
+            or composition_content_hash(state_from_committed_record(previous)) != accepted.final_state_content_hash
         ):
             raise AuditIntegrityError("pipeline replay explicit final head mismatch")
         assistant = accepted.transition_assistant
@@ -4925,6 +4888,7 @@ class SessionServiceImpl:
                 raise AuditIntegrityError("proposal creation event escaped the constrained proposal query")
             by_proposal[event_row.proposal_id].append(event_row)
         enriched: list[CompositionProposalRecord] = []
+        pending_ordinary_ids: list[str] = []
         from elspeth.web.sessions.proposal_authority import PipelineDispatchEnvelopeIndex
 
         # Shared by every dispatch custody check below: one tool_calls history read per list.
@@ -4939,8 +4903,20 @@ class SessionServiceImpl:
             )
             if authority.pipeline is not None:
                 _verify_pipeline_lifecycle_authority(conn, service=self, authority=authority.pipeline, dispatch_index=dispatch_index)
+            elif record.status == "pending":
+                pending_ordinary_ids.append(str(record.id))
             metadata = authority.pipeline.row.pipeline_metadata if authority.pipeline is not None else None
             enriched.append(replace(record, pipeline_metadata=metadata))
+        if pending_ordinary_ids:
+            terminal = conn.execute(
+                select(proposal_events_table.c.id)
+                .where(proposal_events_table.c.session_id == sid)
+                .where(proposal_events_table.c.proposal_id.in_(pending_ordinary_ids))
+                .where(proposal_events_table.c.event_type.in_(("proposal.accepted", "proposal.rejected")))
+                .limit(1)
+            ).first()
+            if terminal is not None:
+                raise AuditIntegrityError("pending ordinary proposal already has a terminal event")
         return tuple(enriched)
 
     async def list_composition_proposals(
@@ -5636,11 +5612,7 @@ class SessionServiceImpl:
                 if live_state_row is None:
                     raise AuditIntegrityError(f"resolve_interpretation_event: session {sid!r} has no composition state to patch")
                 state_record = self._effective_state_record_on_connection(conn, live_state_row)
-                # The head this resolve would patch and carry forward is stored
-                # too; any review in it with an unregistered decision term
-                # refuses the session the same way. The raw components are
-                # read, so a malformed sibling this resolve leaves untouched
-                # stays its own reader's concern.
+                # Refuse earlier-release reviews before patching the stored head.
                 refuse_unregistered_stored_decision_record(state_record)
                 surfacing_state_record: CompositionStateRecord | None = None
                 if event_row.composition_state_id is not None:
@@ -5682,6 +5654,9 @@ class SessionServiceImpl:
                             current_fields=current_fields,
                         )
                 else:
+                    # Source contracts restore both checkpoints above. For other
+                    # reviews verify the stored graph separately from the new patch.
+                    state_from_committed_record(state_record)
                     surfacing_review_identity = _reviewed_content_identity(
                         surfacing_state_record,
                         kind=kind,
@@ -5821,8 +5796,6 @@ class SessionServiceImpl:
                 # event consumes that placeholder, so the new state row must
                 # carry validation for the patched state, not stale failure
                 # metadata copied from the pre-resolve live row.
-                from elspeth.web.sessions.converters import state_from_record
-
                 patched_state_record = replace(
                     state_record,
                     source=None,
@@ -5943,7 +5916,7 @@ class SessionServiceImpl:
                     select(composition_states_table).where(composition_states_table.c.id == new_state_id_str)
                 ).one()
                 return (
-                    _interpretation_event_record_from_row(resolved_event_row),
+                    interpretation_event_record_from_row(resolved_event_row),
                     self._row_to_state_record(new_state_row),
                 )
 
@@ -5990,7 +5963,7 @@ class SessionServiceImpl:
             )
             with self._engine.connect() as conn:
                 rows = conn.execute(stmt).fetchall()
-                return [_interpretation_event_record_from_row(row) for row in rows]
+                return [interpretation_event_record_from_row(row) for row in rows]
 
         return cast(list[InterpretationEventRecord], await self._run_sync(_sync))
 
@@ -7173,12 +7146,10 @@ class SessionServiceImpl:
                         )
                     ).one()
                     record = self._row_to_state_record(row)
-                    if not qualify_editable_checkpoint(state_from_record(record)).eligible:
-                        raise ValueError("Stored graph cannot be reconstructed as an editable draft")
-                    parse_completion_gates(record.composer_meta)
+                    require_editable_stored_graph(record)
                 except (ValueError, TypeError, KeyError, RecursionError, AuditIntegrityError) as exc:
                     return CompositionGraphRead(head, None, type(exc).__name__)
-                record = self._effective_state_record_on_connection(conn, row)
+                record = self._apply_graph_review_on_connection(conn, record)
                 return CompositionGraphRead(head, record, effective_completion_gates=parse_completion_gates(record.composer_meta))
 
         return (
@@ -7188,7 +7159,7 @@ class SessionServiceImpl:
         )
 
     @staticmethod
-    def _refuse_unregistered_pending_decision_events_on_connection(conn: Connection, session_id: str) -> None:
+    def _pending_decision_reviews_on_connection(conn: Connection, session_id: str) -> tuple[StoredDecisionReviewRef, ...]:
         # A head write can sweep pending events even after their review rows
         # disappear from the graph. Inspect the session-wide pending set.
         events = conn.execute(
@@ -7198,39 +7169,19 @@ class SessionServiceImpl:
                 interpretation_events_table.c.kind == InterpretationKind.PIPELINE_DECISION.value,
             )
         ).all()
-        # A readable earlier-release review takes precedence over a corrupt
-        # term, regardless of the order in which the database returns rows.
-        has_corrupt_term = False
-        for event in events:
-            if type(event.user_term) is not str:
-                has_corrupt_term = True
-                continue
-            refuse_unregistered_stored_decision_review(
-                kind=InterpretationKind.PIPELINE_DECISION, user_term=event.user_term, component_id=event.affected_node_id
-            )
-        if has_corrupt_term:
+        # Validate the whole set before classifying earlier-release terms.
+        if any(type(event.user_term) is not str for event in events):
             raise AuditIntegrityError("Saved pending decision event has no text user term")
+        return tuple(StoredDecisionReviewRef(component_id=event.affected_node_id, user_term=event.user_term) for event in events)
 
     async def refuse_unregistered_pending_decision_events(self, session_id: UUID) -> None:
         """Preflight pending decision events before reserving a state-write receipt."""
 
         def _sync() -> None:
             with self._engine.connect() as conn:
-                self._refuse_unregistered_pending_decision_events_on_connection(conn, str(session_id))
+                refuse_unregistered_stored_decision_review_refs(self._pending_decision_reviews_on_connection(conn, str(session_id)))
 
         await self._run_sync(_sync)
-
-    @staticmethod
-    def _read_recovery_component(conn: Connection, column: Column[object], head_filter: ColumnElement[bool]) -> _RecoveryComponentRead:
-        # Each projection has its own JSON result processor. Decoding a
-        # sibling or an unrelated column cannot prevent observing this one.
-        try:
-            value = conn.execute(select(column).where(head_filter)).scalar_one()
-            return _RecoveryComponentRead(payload=unwrap_state_column(value), damaged=False)
-        except (ValueError, TypeError, RecursionError, AuditIntegrityError):
-            # A column with invalid JSON or an invalid envelope is damaged.
-            # Its sibling still has to be checked for an earlier-release row.
-            return _RecoveryComponentRead(payload=None, damaged=True)
 
     async def load_graph_recovery_context(
         self,
@@ -7241,7 +7192,6 @@ class SessionServiceImpl:
     ) -> GraphRecoveryAdmission:
         """Admit the bound scalar head before decoding any graph/gate JSON."""
         from elspeth.web.execution.completion_gates import parse_completion_gates
-        from elspeth.web.sessions.converters import state_from_record
 
         sid = str(session_id)
 
@@ -7266,7 +7216,7 @@ class SessionServiceImpl:
                     raise AuditIntegrityError("Recovery admission head differs from the bound base verified under this COMPOSE lease")
                 if type(version) is not int or version < (1 if head is not None else 0):
                     raise AuditIntegrityError("Recovery admission has invalid head version")
-                self._refuse_unregistered_pending_decision_events_on_connection(conn, sid)
+                pending_reviews = self._pending_decision_reviews_on_connection(conn, sid)
                 parks = []
                 for row in conn.execute(
                     select(composition_graph_parks_table.c.id, composition_graph_parks_table.c.state_id, composition_states_table.c.version)
@@ -7287,44 +7237,30 @@ class SessionServiceImpl:
                         raise AuditIntegrityError("Parked graph version is invalid")
                     parks.append(GraphRecoveryPark(park_id=str(park_id), state_id=str(state_id), version=row.version))
                 record = None
-                malformed = False
+                effective_gates = None
                 if current_id is not None:
                     head_filter = and_(
                         composition_states_table.c.id == str(current_id),
                         composition_states_table.c.session_id == sid,
                     )
-                    for column in (composition_states_table.c.nodes, composition_states_table.c.sources):
-                        component = self._read_recovery_component(conn, column, head_filter)
-                        if component.damaged:
-                            malformed = True
-                        else:
-                            refuse_unregistered_stored_decision_pipeline({column.key: component.payload})
-                if current_id is not None and not malformed:
                     try:
                         row = conn.execute(select(composition_states_table).where(head_filter)).one()
                         record = self._row_to_state_record(row)
-                        if not qualify_editable_checkpoint(state_from_record(record)).eligible:
-                            raise ValueError("Stored graph cannot be reconstructed as an editable draft")
-                        parse_completion_gates(record.composer_meta)
-                    except (ValueError, TypeError, KeyError, RecursionError, AuditIntegrityError):
-                        # Scope is only graph decoding, after scalar custody was
-                        # established. The damaged payload is never sent to a model.
-                        record = None
-                        malformed = True
-                effective_gates = None
-                if record is not None:
-                    record = self._effective_state_record_on_connection(conn, row)
+                        require_editable_stored_graph(record)
+                    except (ValueError, TypeError, KeyError, RecursionError, AuditIntegrityError) as exc:
+                        raise StoredGraphIntegrityError("Saved composition checkpoint cannot be opened") from exc
+                    record = self._apply_graph_review_on_connection(conn, record)
                     effective_gates = parse_completion_gates(record.composer_meta)
-                elif current_id is None:
+                else:
                     review = self._graph_review_on_connection(conn, session_id=session_id, stored=None)
                     effective_gates = review.gates if review is not None else None
+                refuse_unregistered_stored_decision_review_refs(pending_reviews)
                 return GraphRecoveryAdmission(
                     context=GraphRecoveryContext(
                         turn_start_state_id=str(current_id) if current_id is not None else None,
                         turn_start_version=version,
                         current_state_id=str(current_id) if current_id is not None else None,
                         current_version=version,
-                        malformed_head=malformed,
                         parked_graphs=tuple(parks),
                     ),
                     record=record,
@@ -7383,12 +7319,11 @@ class SessionServiceImpl:
                         empty_fallback=False,
                         failure_reason="target_unavailable",
                         receipt_id=uuid.uuid4(),
-                        malformed_head=context.malformed_head,
                     )
 
                 target_id: UUID | None = None
                 state = None
-                park_changes_head = context.malformed_head
+                park_changes_head = False
                 if intent.action == "park":
                     target_id = expected_id
                     if candidate_state is not None:
@@ -7406,7 +7341,7 @@ class SessionServiceImpl:
                         except (ValueError, TypeError, KeyError, RecursionError, AuditIntegrityError):
                             park_changes_head = True
                         else:
-                            park_changes_head = park_changes_head or candidate_data != current_data
+                            park_changes_head = candidate_data != current_data
                 elif intent.action == "reset_to_turn_start":
                     target_id = UUID(context.turn_start_state_id) if context.turn_start_state_id is not None else None
                 elif intent.action == "restore_parked_graph":
@@ -7488,7 +7423,6 @@ class SessionServiceImpl:
                     park_id=uuid.uuid4() if intent.action == "park" else None,
                     empty_fallback=empty_fallback,
                     receipt_id=uuid.uuid4(),
-                    malformed_head=context.malformed_head,
                 )
 
         return cast(GraphRecoverySettlement, await self._run_sync(_sync))
@@ -7579,6 +7513,67 @@ class SessionServiceImpl:
 
         return [self._row_to_state_record(row) for row in rows]
 
+    def _state_history_rows_on_connection(
+        self, conn: Connection, session_id: UUID, *, limit: int, offset: int
+    ) -> Iterator[tuple[Row[Any], Row[Any] | None]]:
+        """Read the page together, isolating individual revisions only on JSON decode failure."""
+        table = composition_states_table
+        owned = table.c.session_id == str(session_id)
+        page = select(table).where(owned).order_by(table.c.version).limit(limit).offset(offset)
+        try:
+            rows = conn.execute(page).all()
+        except (json.JSONDecodeError, RecursionError):
+            # A SQLAlchemy JSON result processor can fail before any row is
+            # available. Read the same page of scalar identities first.
+            identities = conn.execute(
+                select(table.c.id, table.c.version, table.c.created_at).where(owned).order_by(table.c.version).limit(limit).offset(offset)
+            ).all()
+            for identity in identities:
+                try:
+                    row = conn.execute(select(table).where(owned, table.c.id == identity.id, table.c.version == identity.version)).one()
+                except (json.JSONDecodeError, RecursionError):
+                    yield identity, None
+                else:
+                    yield identity, row
+        else:
+            for row in rows:
+                yield row, row
+
+    async def get_state_history_page(
+        self, session_id: UUID, *, limit: int, offset: int
+    ) -> list[CompositionStateRecord | UnavailableCompositionStateVersion]:
+        """Project saved revisions without allowing one damaged graph to hide its siblings."""
+
+        def _sync() -> list[CompositionStateRecord | UnavailableCompositionStateVersion]:
+            result: list[CompositionStateRecord | UnavailableCompositionStateVersion] = []
+            with self._engine.connect() as conn:
+                for identity, row in self._state_history_rows_on_connection(conn, session_id, limit=limit, offset=offset):
+                    state_id = recovery_identity(identity.id)
+                    if type(identity.version) is not int or identity.version < 1:
+                        raise AuditIntegrityError("Saved composition history has an invalid version")
+                    reason: Literal["composition_state_unavailable", "session_conversation_earlier_release"] = (
+                        "composition_state_unavailable"
+                    )
+                    if row is not None:
+                        try:
+                            if row.derived_from_state_id is not None:
+                                recovery_identity(row.derived_from_state_id)
+                            record = self._row_to_state_record(row)
+                            require_editable_stored_graph(record)
+                        except EarlierReleaseStoredDataError:
+                            reason = "session_conversation_earlier_release"
+                        except (AuditIntegrityError, GraphRecoveryTargetUnavailable, RecursionError):
+                            reason = "composition_state_unavailable"
+                        else:
+                            result.append(record)
+                            continue
+                    result.append(
+                        UnavailableCompositionStateVersion(state_id, session_id, identity.version, restore_utc(identity.created_at), reason)
+                    )
+            return result
+
+        return cast(list[CompositionStateRecord | UnavailableCompositionStateVersion], await self._run_sync(_sync))
+
     @staticmethod
     def _unwrap_envelope(val: Any) -> Any:
         """Unwrap one composition_states JSON column through the single envelope rule."""
@@ -7615,8 +7610,6 @@ class SessionServiceImpl:
         stored: CompositionStateRecord | None,
     ) -> AdvisorGraphReviewFact | None:
         """Resolve effective facts on a normally hydrated immutable snapshot."""
-        from elspeth.web.execution.completion_gates import parse_completion_gates
-
         rebuilt: list[CompositionState] = []  # at most one rebuild per read, and none unless a fact row exists
 
         def read_state() -> CompositionState:
@@ -7628,7 +7621,7 @@ class SessionServiceImpl:
             conn, session_id=session_id, state_id=stored.id if stored is not None else None, read_state=read_state
         )
         if fact is not None:
-            fact.validate_for_state(read_state(), prior=parse_completion_gates(stored.composer_meta) if stored is not None else None)
+            fact.validate_for_state(read_state(), prior=require_revert_completion_gates(stored) if stored is not None else None)
             self._assert_graph_review_receipt(conn, fact)
         return fact
 
@@ -7726,12 +7719,15 @@ class SessionServiceImpl:
 
     def _effective_state_record_on_connection(self, conn: Connection, row: Any) -> CompositionStateRecord:
         """Hydrate an owned row; an unreadable row is an integrity failure, never absence."""
-        from elspeth.web.execution.completion_gates import project_committed_graph_review
-
         try:
             stored = self._row_to_state_record(row)
         except (ValueError, TypeError, KeyError, RecursionError) as exc:
             raise AuditIntegrityError("Saved composition state row cannot be hydrated") from exc
+        return self._apply_graph_review_on_connection(conn, stored)
+
+    def _apply_graph_review_on_connection(self, conn: Connection, stored: CompositionStateRecord) -> CompositionStateRecord:
+        from elspeth.web.execution.completion_gates import project_committed_graph_review
+
         review = self._graph_review_on_connection(conn, session_id=stored.session_id, stored=stored)
         return project_committed_graph_review(stored, review) if review is not None else stored
 
@@ -7775,7 +7771,7 @@ class SessionServiceImpl:
                 ).one_or_none()
                 actual_id = UUID(head.id) if head is not None else None
                 stored = self._row_to_state_record(head) if head is not None else None
-                state = state_from_record(stored) if stored is not None else empty_recovery_state()
+                state = state_from_committed_record(stored) if stored is not None else empty_recovery_state()
                 if (
                     actual_id != fact.state_id
                     or composition_content_hash(state) != fact.content_hash
@@ -8622,20 +8618,67 @@ class SessionServiceImpl:
             )
         return record
 
+    def _read_revert_target_on_connection(self, conn: Connection, session_id: UUID, state_id: UUID) -> CompositionStateRecord:
+        table = composition_states_table
+        try:
+            row = conn.execute(select(table).where(table.c.session_id == str(session_id), table.c.id == str(state_id))).one_or_none()
+        except (json.JSONDecodeError, RecursionError) as exc:
+            raise AuditIntegrityError("Saved composition state row cannot be hydrated") from exc
+        if row is None:
+            raise CompositionStateNotFoundError(state_id)
+        record = self._effective_state_record_on_connection(conn, row)
+        require_editable_stored_graph(record)
+        return record
+
+    def _latest_revert_target_on_connection(
+        self, conn: Connection, session_id: UUID, *, before_version: int | None = None
+    ) -> CompositionStateHead | None:
+        # Read candidates separately so a damaged JSON column cannot hide
+        # an older, still copyable checkpoint.
+        table = composition_states_table
+        candidates = select(table.c.id).where(table.c.session_id == str(session_id)).order_by(table.c.version.desc())
+        if before_version is not None:
+            candidates = candidates.where(table.c.version < before_version)
+        for candidate in conn.execute(candidates).scalars():
+            state_id = recovery_identity(candidate)
+            try:
+                record = self._read_revert_target_on_connection(conn, session_id, state_id)
+            except (AuditIntegrityError, EarlierReleaseStoredDataError, GraphRecoveryTargetUnavailable):
+                continue
+            return CompositionStateHead(record.id, record.version)
+        return None
+
+    async def latest_revert_target(self, session_id: UUID, *, before_version: int) -> CompositionStateHead | None:
+        """Find the latest copyable checkpoint strictly before the unavailable head."""
+
+        def _sync() -> CompositionStateHead | None:
+            with self._engine.begin() as conn:
+                return self._latest_revert_target_on_connection(conn, session_id, before_version=before_version)
+
+        return cast(CompositionStateHead | None, await self._run_sync(_sync))
+
+    async def has_revert_target(self, session_id: UUID) -> bool:
+        """Whether this session has a checkpoint the revert writer could copy."""
+
+        def _sync() -> bool:
+            with self._engine.begin() as conn:
+                return self._latest_revert_target_on_connection(conn, session_id) is not None
+
+        return cast(bool, await self._run_sync(_sync))
+
     async def revert_state_for_operation_receipt(
         self,
         fence: OperationReceiptFence,
         *,
-        state_id: UUID,
+        state_id: UUID | Literal["empty"],
         expected_current_state_id: UUID,
         expected_current_state_version: int,
         actor: str,
         response_hash_factory: Callable[[CompositionStateRecord], str],
         session_operation_context: SessionOperationContext,
     ) -> CompositionStateRecord:
-        """Copy one checkpoint and settle its receipt in the same fenced transaction."""
+        """Append the requested recovery and settle its receipt in the same fenced transaction."""
         sid = str(fence.session_id)
-        target_state_id = str(state_id)
         now = self._now()
 
         def _sync() -> CompositionStateRecord:
@@ -8649,21 +8692,26 @@ class SessionServiceImpl:
                     expected_state_id=expected_current_state_id,
                     expected_state_version=expected_current_state_version,
                 )
-                prior_row = conn.execute(
-                    select(composition_states_table).where(composition_states_table.c.id == target_state_id)
-                ).one_or_none()
-                if prior_row is None or prior_row.session_id != sid:
-                    raise CompositionStateNotFoundError(state_id)
-                prior_record = self._effective_state_record_on_connection(conn, prior_row)
-                require_copyable_state(prior_record)
-                current_row = conn.execute(
-                    select(composition_states_table)
-                    .where(composition_states_table.c.session_id == sid)
-                    .order_by(desc(composition_states_table.c.version))
-                    .limit(1)
-                ).one_or_none()
-                if current_row is None:
-                    raise AuditIntegrityError("state revert session unexpectedly has no current checkpoint")
+                if state_id == "empty":
+                    if self._latest_revert_target_on_connection(conn, fence.session_id) is not None:
+                        raise OperationReceiptSettlementConflictError()
+                    data = checkpoint_data(empty_recovery_state())
+                    target_state_id = None
+                    destination = "an empty draft"
+                else:
+                    prior = self._read_revert_target_on_connection(conn, fence.session_id, state_id)
+                    data = CompositionStateData(
+                        sources=prior.sources,
+                        nodes=prior.nodes,
+                        edges=prior.edges,
+                        outputs=prior.outputs,
+                        metadata_=prior.metadata_,
+                        is_valid=prior.is_valid,
+                        validation_errors=prior.validation_errors,
+                        composer_meta=prior.composer_meta,
+                    )
+                    target_state_id = str(prior.id)
+                    destination = f"version {prior.version}"
 
                 # Verify every pending pipeline authority before writing a new head.
                 pending_rows = conn.execute(
@@ -8719,19 +8767,7 @@ class SessionServiceImpl:
                 new_state_id = self._insert_composition_state(
                     conn,
                     session_id=sid,
-                    payload=StatePayload(
-                        data=CompositionStateData(
-                            sources=self._unwrap_envelope(prior_row.sources),
-                            nodes=self._unwrap_envelope(prior_row.nodes),
-                            edges=self._unwrap_envelope(prior_row.edges),
-                            outputs=self._unwrap_envelope(prior_row.outputs),
-                            metadata_=self._unwrap_envelope(prior_row.metadata_),
-                            is_valid=prior_row.is_valid,
-                            validation_errors=decode_stored_composition_validation_errors(prior_row.validation_errors),
-                            composer_meta=prior_record.composer_meta,
-                        ),
-                        derived_from_state_id=target_state_id,
-                    ),
+                    payload=StatePayload(data=data, derived_from_state_id=target_state_id),
                     provenance="session_seed",
                     created_at=now,
                     session_operation_context=session_operation_context,
@@ -8743,7 +8779,10 @@ class SessionServiceImpl:
                     conn,
                     session_id=sid,
                     role="system",
-                    content=f"Pipeline reverted to version {prior_row.version}.",
+                    content=(
+                        f"Pipeline reverted to {destination}. "
+                        f"Replaced version {expected_current_state_version} ({expected_current_state_id}) remains in history."
+                    ),
                     raw_content=None,
                     tool_calls=None,
                     sequence_no=sequence_no,
@@ -9771,10 +9810,28 @@ class SessionServiceImpl:
                         cancelled = exc
                     except BaseException:
                         break
+                # A fresh read resolves the write outcome. It cannot repair an
+                # integrity failure, even when a terminal row already exists.
+                integrity_failed = contract_errors.carries_audit_integrity_failure(original_failure)
+                failures = [first_failure]
+                if original_failure is not first_failure:
+                    failures.append(original_failure)
+                if cancelled is not None and cancelled is not original_failure:
+                    failures.append(cancelled)
                 try:
                     current, now = read_child.result()
                 except BaseException as read_failure:
-                    raise ComposerTerminalSQLCompletionUnknown("terminal writer read cannot prove committed outcome") from read_failure
+                    cause = read_failure
+                    if integrity_failed:
+                        if all(read_failure is not failure for failure in failures):
+                            failures.append(read_failure)
+                        if len(failures) > 1:
+                            cause = BaseExceptionGroup("Terminal SQL and readback failed", failures)
+                    raise ComposerTerminalSQLCompletionUnknown("terminal writer read cannot prove committed outcome") from cause
+                if integrity_failed:
+                    if len(failures) > 1:
+                        raise BaseExceptionGroup("Terminal SQL integrity failure", failures) from None
+                    raise
                 if current is not None and current.status in ("completed", "failed"):
                     return current
                 if (
@@ -9933,8 +9990,6 @@ class SessionServiceImpl:
                 "Execution readiness and approvals require current checks. "
                 "The abandoned working candidate was not captured. Uploads and history remain."
             )
-        if recovery.malformed_head:
-            notice += " The previous stored graph or its completion metadata could not be decoded; its historical row was preserved."
         self._insert_chat_message(
             conn,
             session_id=sid,
@@ -9965,7 +10020,7 @@ class SessionServiceImpl:
                     "park_id": str(recovery.park_id) if recovery.park_id is not None else None,
                     "displaced_candidate_captured": False,
                     "failure_reason": recovery.failure_reason,
-                    "malformed_head": recovery.malformed_head,
+                    "malformed_head": False,
                 }
             ),
             raw_content=None,
@@ -10314,7 +10369,7 @@ class SessionServiceImpl:
         except BaseException as exc:
             # A separately selected failed-terminal bundle owns one bounded
             # exact retry; it cannot spawn further changed-state settlements.
-            raise ComposerTerminalSQLCompletionUnknown("failed terminal attempts finished without a committed terminal") from exc
+            raise ComposerTerminalSQLCompletionUnknown("failed terminal publication did not return a verified outcome") from exc
 
     def _deduplicate_private_audit_drafts(
         self,
