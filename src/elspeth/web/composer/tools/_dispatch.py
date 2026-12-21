@@ -29,6 +29,7 @@ from sqlalchemy import Engine
 from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
 from elspeth.contracts.composer_effect_receipts import ComposerToolCall, ProposalAcceptance
 from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
+from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.freeze import deep_freeze, deep_thaw
 from elspeth.contracts.secrets import WebSecretResolver
 from elspeth.contracts.session_operation import SessionOperationContext
@@ -60,6 +61,7 @@ from elspeth.web.composer.tools._registry import (
     _BLOB_DISCOVERY_TOOLS,
     _BLOB_MUTATION_TOOL_NAMES,
     _BLOB_MUTATION_TOOLS,
+    _DECLARATIONS_BY_NAME,
     _DISCOVERY_TOOLS,
     _MUTATION_TOOL_NAMES,
     _MUTATION_TOOLS,
@@ -75,6 +77,7 @@ from elspeth.web.composer.tools.binding import ReceivedToolArguments
 from elspeth.web.composer.tools.declarations import EffectDomain, ToolDeclaration, ToolEffects
 from elspeth.web.composer.tools.discovery import _SESSION_AWARE_TOOL_NAMES
 from elspeth.web.composer.tools.generation import build_validation_guidance
+from elspeth.web.composer.tools.mutation_responses import MutationResponseContract
 from elspeth.web.composer.tools.sessions import (
     _SESSION_AWARE_TOOL_HANDLERS,
     ADVISOR_TRIGGER_VALUES,
@@ -759,6 +762,10 @@ def finalize_tool_result(
 ) -> ToolResult:
     """Apply canonical prior-validation, repair-schema, and profile enrichment."""
     if tool_name in _ALL_MUTATION_TOOL_NAMES:
+        contract = _DECLARATIONS_BY_NAME[tool_name].response_contract
+        if not isinstance(contract, MutationResponseContract):
+            raise FrameworkBugError(f"Missing mutation response contract for {tool_name}")
+        contract.admit(success=result.success, data=result.data)
         result = _inject_prior_validation(result, prior_validation)
     result = _augment_with_plugin_schemas(result, tool_name, catalog, context)
     result = normalize_tool_result_validation(result, catalog)

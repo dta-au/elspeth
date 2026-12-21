@@ -135,7 +135,6 @@ from elspeth.web.composer.tools._common import (
 from elspeth.web.composer.tools.binding import ReceivedToolArguments, bind_arguments, bind_arguments_with_received
 from elspeth.web.composer.tools.blobs import (
     PROMPT_UNCHANGED_NODE_IDS_KEY,
-    PROMPT_UNCHANGED_NOTE,
     PROMPT_UNCHANGED_NOTE_KEY,
     _blob_create_payload,
     _blob_creation_provenance,
@@ -158,6 +157,8 @@ from elspeth.web.composer.tools.declarations import (
     ToolEffects,
     ToolKind,
 )
+from elspeth.web.composer.tools.mutation_responses import PROMPT_UNCHANGED_NOTE
+from elspeth.web.composer.tools.pipeline_responses import SET_PIPELINE_RESPONSE
 from elspeth.web.composer.tools.sources import (
     _MIME_TO_SOURCE,
     _SOURCE_OPTIONS_OWNERSHIP_SCHEMA_NOTE,
@@ -2460,6 +2461,7 @@ def _set_pipeline_effects(validated: SetPipelineArgumentsModel) -> ToolEffects:
 
 _SET_PIPELINE_DECLARATION = ToolDeclaration(
     name="set_pipeline",
+    response_contract=SET_PIPELINE_RESPONSE,
     binding=bind_arguments_with_received(
         SetPipelineArgumentsModel, _execute_set_pipeline, label="set_pipeline arguments", effects=_set_pipeline_effects
     ),

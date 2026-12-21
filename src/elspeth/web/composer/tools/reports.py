@@ -48,6 +48,7 @@ from elspeth.web.composer.tools._common import (
     _failure_result,
 )
 from elspeth.web.composer.tools.binding import bind_arguments
+from elspeth.web.composer.tools.blob_mutation_responses import REPORT_COMPOSER_BUG_RESPONSE
 from elspeth.web.composer.tools.blobs import (
     _blob_creation_provenance,
     _persist_prepared_blob_create,
@@ -219,6 +220,7 @@ def _execute_report_composer_bug(
 
 _REPORT_COMPOSER_BUG_DECLARATION: Final = ToolDeclaration(
     name="report_composer_bug",
+    response_contract=REPORT_COMPOSER_BUG_RESPONSE,
     binding=bind_arguments(ReportComposerBugArgumentsModel, _execute_report_composer_bug, label="report_composer_bug arguments"),
     kind=ToolKind.BLOB_MUTATION,
     blob_store_only=True,

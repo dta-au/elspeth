@@ -85,6 +85,7 @@ from elspeth.web.composer.tools._common import (
     supplied_failure_route,
 )
 from elspeth.web.composer.tools.binding import bind_arguments
+from elspeth.web.composer.tools.blob_mutation_responses import SET_SOURCE_FROM_BLOB_RESPONSE, SET_SOURCE_FROM_BLOBS_RESPONSE
 from elspeth.web.composer.tools.blobs import (
     _BLOB_ID_UUID_ERROR,
     BlobToolRecord,
@@ -98,6 +99,7 @@ from elspeth.web.composer.tools.declarations import (
     ToolDeclaration,
     ToolKind,
 )
+from elspeth.web.composer.tools.graph_mutation_responses import CLEAR_SOURCE_RESPONSE, PATCH_SOURCE_OPTIONS_RESPONSE, SET_SOURCE_RESPONSE
 from elspeth.web.credential_guard import CREDENTIAL_REFUSAL_DETAIL, CredentialMaterialRefused, require_no_credential_material
 from elspeth.web.interpretation_state import (
     SOURCE_AUTHORING_KEY,
@@ -230,6 +232,7 @@ def _handle_set_source(
 
 _SET_SOURCE_DECLARATION = ToolDeclaration(
     name="set_source",
+    response_contract=SET_SOURCE_RESPONSE,
     binding=bind_arguments(SetSourceArgumentsModel, _handle_set_source, label="set_source arguments"),
     kind=ToolKind.MUTATION,
     description="Set or replace a named pipeline source.",
@@ -1578,6 +1581,7 @@ def _execute_set_source_from_blobs(
 
 _SET_SOURCE_FROM_BLOBS_DECLARATION = ToolDeclaration(
     name="set_source_from_blobs",
+    response_contract=SET_SOURCE_FROM_BLOBS_RESPONSE,
     binding=bind_arguments(SetSourceFromBlobsArgumentsModel, _execute_set_source_from_blobs, label="set_source_from_blobs arguments"),
     kind=ToolKind.BLOB_MUTATION,
     description=(
@@ -1629,6 +1633,7 @@ _SET_SOURCE_FROM_BLOBS_DECLARATION = ToolDeclaration(
 
 _SET_SOURCE_FROM_BLOB_DECLARATION = ToolDeclaration(
     name="set_source_from_blob",
+    response_contract=SET_SOURCE_FROM_BLOB_RESPONSE,
     binding=bind_arguments(SetSourceFromBlobArgumentsModel, _execute_set_source_from_blob, label="set_source_from_blob arguments"),
     kind=ToolKind.BLOB_MUTATION,
     description=(
@@ -2220,6 +2225,7 @@ def _handle_patch_source_options(
 
 _PATCH_SOURCE_OPTIONS_DECLARATION = ToolDeclaration(
     name="patch_source_options",
+    response_contract=PATCH_SOURCE_OPTIONS_RESPONSE,
     binding=bind_arguments(PatchSourceOptionsArgumentsModel, _handle_patch_source_options, label="patch_source_options arguments"),
     kind=ToolKind.MUTATION,
     description="Apply a shallow merge-patch to a named source's options. "
@@ -2265,6 +2271,7 @@ def _execute_clear_source(
 
 _CLEAR_SOURCE_DECLARATION = ToolDeclaration(
     name="clear_source",
+    response_contract=CLEAR_SOURCE_RESPONSE,
     binding=bind_arguments(ClearSourceArgumentsModel, _execute_clear_source, label="clear_source arguments"),
     kind=ToolKind.MUTATION,
     description="Remove a named source from the pipeline composition state.",

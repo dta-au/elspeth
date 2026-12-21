@@ -92,7 +92,6 @@ from elspeth.web.composer.tools._naming_disclosure import _disclose_node_name_co
 from elspeth.web.composer.tools.binding import bind_arguments
 from elspeth.web.composer.tools.blobs import (
     PROMPT_UNCHANGED_NODE_IDS_KEY,
-    PROMPT_UNCHANGED_NOTE,
     PROMPT_UNCHANGED_NOTE_KEY,
     _file_inject_node_option_error,
     _llm_authored_inline_prompt_surface_error,
@@ -108,6 +107,19 @@ from elspeth.web.composer.tools.declarations import (
     ToolEffects,
     ToolKind,
 )
+from elspeth.web.composer.tools.graph_mutation_responses import (
+    CHANGE_SUBSTRING_RESPONSE,
+    METADATA_UNCHANGED_MESSAGE,
+    PATCH_NODE_OPTIONS_RESPONSE,
+    REMOVE_EDGE_RESPONSE,
+    REMOVE_NODE_RESPONSE,
+    REOPENED_REVIEWS_LISTED_MAX,
+    SET_METADATA_RESPONSE,
+    SPLICE_TRANSFORM_RESPONSE,
+    UPSERT_EDGE_RESPONSE,
+    UPSERT_NODE_RESPONSE,
+)
+from elspeth.web.composer.tools.mutation_responses import PROMPT_UNCHANGED_NOTE
 from elspeth.web.composer.tools.prompt_target_responses import (
     PROMPT_TARGETS_RESPONSE_CONTRACT,
     PromptTargetMetadata,
@@ -511,6 +523,7 @@ def _handle_upsert_node(
 
 _UPSERT_NODE_DECLARATION = ToolDeclaration(
     name="upsert_node",
+    response_contract=UPSERT_NODE_RESPONSE,
     binding=bind_arguments(_UpsertNodeArgumentsModel, _handle_upsert_node, label="upsert_node arguments"),
     kind=ToolKind.MUTATION,
     description=(
@@ -562,6 +575,7 @@ def _handle_upsert_edge(
 
 _UPSERT_EDGE_DECLARATION = ToolDeclaration(
     name="upsert_edge",
+    response_contract=UPSERT_EDGE_RESPONSE,
     binding=bind_arguments(_UpsertEdgeArgumentsModel, _handle_upsert_edge, label="upsert_edge arguments"),
     kind=ToolKind.MUTATION,
     description=(
@@ -615,6 +629,7 @@ def _handle_remove_node(
 
 _REMOVE_NODE_DECLARATION = ToolDeclaration(
     name="remove_node",
+    response_contract=REMOVE_NODE_RESPONSE,
     binding=bind_arguments(_RemoveByIdArgumentsModel, _handle_remove_node, label="remove_node arguments"),
     kind=ToolKind.MUTATION,
     description="Remove a node and all its edges.",
@@ -639,6 +654,7 @@ def _handle_remove_edge(
 
 _REMOVE_EDGE_DECLARATION = ToolDeclaration(
     name="remove_edge",
+    response_contract=REMOVE_EDGE_RESPONSE,
     binding=bind_arguments(_RemoveByIdArgumentsModel, _handle_remove_edge, label="remove_edge arguments"),
     kind=ToolKind.MUTATION,
     description="Remove an edge by ID.",
@@ -663,6 +679,7 @@ def _handle_set_metadata(
 
 _SET_METADATA_DECLARATION = ToolDeclaration(
     name="set_metadata",
+    response_contract=SET_METADATA_RESPONSE,
     binding=bind_arguments(_SetMetadataArgumentsModel, _handle_set_metadata, label="set_metadata arguments"),
     kind=ToolKind.MUTATION,
     description=(
@@ -1135,7 +1152,6 @@ def _node_affected_ids(state: CompositionState, node_id: str) -> tuple[str, ...]
 
 
 _ROUTING_ONLY_ARGUMENT_FIELDS: Final[frozenset[str]] = frozenset({"id", "node_type", "input", "on_success", "on_error", "routing_only"})
-_REOPENED_REVIEWS_LISTED_MAX: Final[int] = 32
 # Options keys the server owns on a node: review rows, prompt parts and source
 # provenance (AUTHORING_METADATA_OPTION_KEYS), and the approval hash that every
 # tool write re-derives (None beside a file-held prompt). Everything else in
@@ -1170,7 +1186,7 @@ def _routing_update_payload(node: NodeSpec, reopened: Sequence[InterpretationRev
         "options_preserved": True,
         "reopened_reviews": [
             {"component_id": site.component_id, "kind": site.kind.value, "user_term": site.user_term}
-            for site in reopened[:_REOPENED_REVIEWS_LISTED_MAX]
+            for site in reopened[:REOPENED_REVIEWS_LISTED_MAX]
         ],
         "reopened_review_count": len(reopened),
     }
@@ -2139,9 +2155,7 @@ def _execute_set_metadata(
     changed_fields = [field for field in ("name", "description") if field in patch and patch[field] != current[field]]
     new_state = state.with_metadata(patch)
     if not changed_fields:
-        return _mutation_result(
-            new_state, (), data={"changed_fields": [], "message": "No field changed: the supplied values match the saved metadata."}
-        )
+        return _mutation_result(new_state, (), data={"changed_fields": [], "message": METADATA_UNCHANGED_MESSAGE})
     return _mutation_result(new_state, (), data={"changed_fields": changed_fields})
 
 
@@ -2745,6 +2759,7 @@ _INSPECT_PROMPT_TARGETS_DECLARATION = ToolDeclaration(
 
 _CHANGE_SUBSTRING_DECLARATION = ToolDeclaration(
     name="change_substring",
+    response_contract=CHANGE_SUBSTRING_RESPONSE,
     binding=bind_arguments(
         ChangeSubstringArgumentsModel,
         _execute_change_substring,
@@ -2845,6 +2860,7 @@ def _handle_patch_node_options(
 
 _PATCH_NODE_OPTIONS_DECLARATION = ToolDeclaration(
     name="patch_node_options",
+    response_contract=PATCH_NODE_OPTIONS_RESPONSE,
     binding=bind_arguments(PatchNodeOptionsArgumentsModel, _handle_patch_node_options, label="patch_node_options arguments"),
     kind=ToolKind.MUTATION,
     description="Apply a shallow merge-patch to a node's options. Use this for option-only edits. "
@@ -3110,6 +3126,7 @@ def _splice_inserted_node_id_schema() -> dict[str, object]:
 
 _SPLICE_TRANSFORM_DECLARATION = ToolDeclaration(
     name="splice_transform",
+    response_contract=SPLICE_TRANSFORM_RESPONSE,
     binding=bind_arguments(SpliceTransformArgumentsModel, _handle_splice_transform, label="splice_transform arguments"),
     kind=ToolKind.MUTATION,
     description=(

@@ -108,6 +108,12 @@ from elspeth.web.composer.tools._common import (
     review_reconciliation_failure_message,
 )
 from elspeth.web.composer.tools.binding import ReceivedToolArguments, bind_arguments
+from elspeth.web.composer.tools.blob_mutation_responses import (
+    CREATE_BLOB_RESPONSE,
+    DELETE_BLOB_RESPONSE,
+    UPDATE_BLOB_RESPONSE,
+    WIRE_BLOB_INLINE_REF_RESPONSE,
+)
 from elspeth.web.composer.tools.declarations import (
     ToolDeclaration,
     ToolKind,
@@ -1352,10 +1358,6 @@ def _written_options_for_prompt_replacement(
 # constant each, so the names and the sentence change in one place.
 PROMPT_UNCHANGED_NODE_IDS_KEY: Final = "prompt_unchanged_node_ids"
 PROMPT_UNCHANGED_NOTE_KEY: Final = "prompt_unchanged_note"
-PROMPT_UNCHANGED_NOTE: Final = (
-    "Each node in prompt_unchanged_node_ids was sent its existing prompt text: its prompt, term definitions and "
-    "approvals are unchanged. To replace it, send different text with prompt_template_parts: null."
-)
 
 
 def _texts_of_the_stored_prompt(stored_options: Mapping[str, JsonValue]) -> frozenset[str]:
@@ -1717,6 +1719,7 @@ def _execute_wire_blob_inline_ref(
 
 _WIRE_BLOB_INLINE_REF_DECLARATION = ToolDeclaration(
     name="wire_blob_inline_ref",
+    response_contract=WIRE_BLOB_INLINE_REF_RESPONSE,
     binding=bind_arguments(WireBlobInlineRefArgumentsModel, _execute_wire_blob_inline_ref, label="wire_blob_inline_ref arguments"),
     kind=ToolKind.BLOB_MUTATION,
     description=(
@@ -2273,6 +2276,7 @@ def _execute_create_blob(
 
 _CREATE_BLOB_DECLARATION = ToolDeclaration(
     name="create_blob",
+    response_contract=CREATE_BLOB_RESPONSE,
     binding=bind_arguments(
         CreateBlobArgumentsModel,
         _execute_create_blob,
@@ -2521,6 +2525,7 @@ def _execute_update_blob(
 
 _UPDATE_BLOB_DECLARATION = ToolDeclaration(
     name="update_blob",
+    response_contract=UPDATE_BLOB_RESPONSE,
     binding=bind_arguments(
         UpdateBlobArgumentsModel,
         _execute_update_blob,
@@ -2603,6 +2608,7 @@ def _execute_delete_blob(
 
 _DELETE_BLOB_DECLARATION = ToolDeclaration(
     name="delete_blob",
+    response_contract=DELETE_BLOB_RESPONSE,
     binding=bind_arguments(BlobIdArgumentsModel, _execute_delete_blob, label="delete_blob arguments"),
     kind=ToolKind.BLOB_MUTATION,
     description="Delete a blob (file) and its storage. Returns the deleted `blob_id` and `deleted`: true.",

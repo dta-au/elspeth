@@ -14,6 +14,7 @@ from pydantic import BaseModel
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.composer.pipeline_planner import _ParsedToolCall, _serialize_provider_discovery_result
+from elspeth.web.composer.response_contracts import ResponseContract
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.composer.tools import ToolContext, ToolResult
 from elspeth.web.composer.tools._registry import _REGISTERED_TOOLS
@@ -33,7 +34,7 @@ def _assert_discovery_response_closure(declarations: tuple[ToolDeclaration, ...]
     discovery_kinds = {ToolKind.DISCOVERY, ToolKind.BLOB_DISCOVERY, ToolKind.SECRET_DISCOVERY}
     assert declarations
     for declaration in declarations:
-        assert (declaration.response_contract is not None) == (declaration.kind in discovery_kinds), declaration.name
+        assert isinstance(declaration.response_contract, ResponseContract) == (declaration.kind in discovery_kinds), declaration.name
 
 
 def test_live_discovery_declarations_have_exact_response_contract_closure() -> None:
