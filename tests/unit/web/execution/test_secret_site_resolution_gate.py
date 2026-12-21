@@ -24,7 +24,8 @@ SCOPE
 An AST walk over the ``elspeth`` package, through the gate file-walk authority. A value-returning call is an
 attribute call named ``resolve_scoped``, or ``resolve`` with at least two
 arguments, positional or keyword (a principal and a name); ``Path.resolve()``
-takes none. Every pin counts calls, so a second call inside a reviewed
+takes none. The shared-import receipt check is pinned separately by its
+exact receiver and arguments. Every pin counts calls, so a second call inside a reviewed
 function fails too. A pinned name imported under another name is followed,
 and any use of ``resolve_secret_refs`` or ``replace_at_admitted_sites`` other
 than a direct call (passing it as a value, binding it to another name, a
@@ -124,6 +125,7 @@ class _Census(ast.NodeVisitor):
         self.walk_calls: list[tuple[str, str]] = []
         self.constructions: list[tuple[str, str, str]] = []
         self.value_calls: list[tuple[str, str, str]] = []
+        self.import_receipt_calls = 0
         self.admission_calls: list[tuple[str, str, str]] = []
         self.other_uses: list[tuple[str, str, str]] = []
 
@@ -183,7 +185,15 @@ class _Census(ast.NodeVisitor):
         if isinstance(func, ast.Attribute) and (
             func.attr == "resolve_scoped" or (func.attr == "resolve" and (unpacked or len(node.args) + len(node.keywords) >= 2))
         ):
-            self.value_calls.append((func.attr, self.relative, qualified))
+            # This repository method settles a share grant against its copy manifest.
+            if (
+                self.relative == "web/sessions/shared_imports.py"
+                and qualified == "SessionImportRepository.reconcile"
+                and ast.unparse(node) == "self.resolve(manifest, grants)"
+            ):
+                self.import_receipt_calls += 1
+            else:
+                self.value_calls.append((func.attr, self.relative, qualified))
         # A literal attribute lookup reaches the same callable without an
         # attribute call: refused outright, like any other indirect use.
         if (
@@ -242,8 +252,36 @@ def test_admitted_sites_are_built_only_by_admission() -> None:
 
 
 def test_value_returning_resolver_calls_are_exactly_the_reviewed_set() -> None:
-    found = Counter(call for census in _census(PACKAGE_ROOT) for call in census.value_calls)
+    censuses = _census(PACKAGE_ROOT)
+    found = Counter(call for census in censuses for call in census.value_calls)
     assert found == Counter(VALUE_RETURNING_RESOLVER_CALLS)
+    assert sum(census.import_receipt_calls for census in censuses) == 1
+
+
+def test_shared_import_receipt_pin_still_counts_value_lookups(tmp_path: Path) -> None:
+    relative = "web/sessions/shared_imports.py"
+    planted = tmp_path / relative
+    planted.parent.mkdir(parents=True)
+    planted.write_text(
+        "class SessionImportRepository:\n"
+        "    def reconcile(self, manifest, grants, resolver, user):\n"
+        "        self.resolve(manifest, grants)\n"
+        "        resolver.resolve(manifest, grants)\n"
+        "        self.resolve(user, 'NAME')\n"
+        "        resolver.resolve_scoped(user, 'NAME')\n"
+        "    def other(self, manifest, grants):\n"
+        "        self.resolve(manifest, grants)\n",
+        encoding="utf-8",
+    )
+    [census] = _census(tmp_path)
+    assert census.import_receipt_calls == 1
+    assert Counter(census.value_calls) == Counter(
+        {
+            ("resolve", relative, "SessionImportRepository.reconcile"): 2,
+            ("resolve_scoped", relative, "SessionImportRepository.reconcile"): 1,
+            ("resolve", relative, "SessionImportRepository.other"): 1,
+        }
+    )
 
 
 def test_admission_and_marker_callers_are_exactly_the_reviewed_sites() -> None:
