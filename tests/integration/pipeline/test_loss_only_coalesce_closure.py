@@ -203,7 +203,17 @@ def test_reentry_after_timeout_before_arrival(
             with pytest.raises(nested._ProcessFault, match="after staging" if staged else "after sweep"):
                 _resume(env)
             assert reasons == ["best_effort_timeout_no_arrivals"]
-            assert nested._escalated_losses(env) == ([None] if staged else [])
+            # The parent cannot settle while the deeper fork is still live. If
+            # both leaves were lost, that failure has already been adopted by
+            # merge_inner when we interrupt staging of the enclosing loss.
+            with env["db"].connection() as conn:
+                losses = group_losses_table.c
+                escalations = conn.execute(
+                    select(losses.closer_name, losses.member_key, losses.adopted_epoch).where(losses.reason == "group_failed")
+                ).all()
+            assert [epoch for closer, _, epoch in escalations if closer == parent] == ([None] if staged else [])
+            other = [(closer, member, epoch is not None) for closer, member, epoch in escalations if closer != parent]
+            assert other == ([("merge_inner", "inner_a1", True)] if lose_more else [])
             if staged:
                 _assert_enclosing_loss(env, parent)
     finally:
