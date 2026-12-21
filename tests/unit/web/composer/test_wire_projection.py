@@ -58,8 +58,6 @@ def test_strict_parameterless_marker_has_one_canonical_shape() -> None:
     definitions = get_tool_definitions()
     names = {definition["name"] for definition in definitions if definition["parameters"]["properties"] == {}}
     assert names == {
-        "list_blobs",
-        "list_composer_blobs",
         "list_sources",
         "get_expression_grammar",
         "get_audit_info",
@@ -148,9 +146,11 @@ _OPTION_TOOLS: frozenset[str] = frozenset(
     }
 )
 
-# The 23 promoted positions: S-optional properties of the 35.
+# The 25 promoted positions: S-optional properties of the 35.
 _PROMOTED: frozenset[tuple[str, tuple[str, ...]]] = frozenset(
     {
+        ("list_blobs", ("offset",)),
+        ("list_composer_blobs", ("offset",)),
         ("get_blob_content", ("offset_chars",)),
         ("get_blob_content", ("expected_content_hash",)),
         ("read_attachment", ("expected_content_hash",)),
@@ -358,11 +358,11 @@ def test_option_tools_keep_their_none_parameters_on_openai_strict() -> None:
 # ---------------------------------------------------------------- promotion
 
 
-def test_strip_null_paths_are_exactly_the_23_promoted_positions() -> None:
+def test_strip_null_paths_are_exactly_the_25_promoted_positions() -> None:
     strict = _WIRE_TOOL_DEFS[STRICT]
     got = {(name, node.path) for name, tool in strict.items() for node in tool.decode_plan if type(node) is StripNull}
     assert got == _PROMOTED
-    assert len(got) == 23
+    assert len(got) == 25
     for name, tool in strict.items():
         assert tool.promoted_paths == frozenset(path for tool_name, path in _PROMOTED if tool_name == name)
     for tool in _WIRE_TOOL_DEFS[NONE].values():
@@ -370,9 +370,9 @@ def test_strip_null_paths_are_exactly_the_23_promoted_positions() -> None:
         assert not any(type(node) is StripNull for node in tool.decode_plan)
 
 
-def test_flat_s_rejects_null_at_the_18_omission_only_positions() -> None:
+def test_flat_s_rejects_null_at_the_20_omission_only_positions() -> None:
     assert len(_ALREADY_NULLABLE) == 5
-    assert len(_PROMOTED - _ALREADY_NULLABLE) == 18
+    assert len(_PROMOTED - _ALREADY_NULLABLE) == 20
     definitions = {definition["name"]: definition["parameters"] for definition in _definitions()}
     for name, path in _PROMOTED:
         flat = _property_node(definitions[name], path)

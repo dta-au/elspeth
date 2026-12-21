@@ -93,6 +93,7 @@ const PLANNER_CODES = new Set([
 const PLANNER_INFORMATION_CLASSES = new Set([
   "pipeline.current",
   "pipeline.full",
+  "pipeline.authoring_document",
   "pipeline.source",
   "pipeline.component",
   "catalog.selection",

@@ -58,8 +58,10 @@ def test_registered_model_comes_from_binding_even_when_it_disagrees_with_shipped
     row = next(row for row in report["rows"] if row["tool"] == "list_blobs")
     assert row["MODEL"]["model"].endswith(".GetPluginSchemaArgumentsModel")
     assert row["MODEL"]["source"].startswith("binding:")
-    assert row["differences"]["MODEL"] == ["name", "plugin_type"]
-    assert "list_blobs: MODEL: name, plugin_type" in report["failures"]
+    assert row["MODEL"]["shipped_not_model"] == ["offset"]
+    assert row["MODEL"]["model_not_shipped"] == ["name", "plugin_type"]
+    assert row["differences"]["MODEL"] == ["name", "offset", "plugin_type"]
+    assert "list_blobs: MODEL: name, offset, plugin_type" in report["failures"]
 
 
 def test_registered_declaration_without_binding_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:

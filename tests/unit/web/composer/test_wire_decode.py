@@ -8,7 +8,7 @@ dialect's wire schema W back into the flat semantic arguments S admits:
 * the set_pipeline ``{"pipeline": ...}`` envelope is unwrapped, and a
   malformed envelope is the one rejection (``ToolArgumentError``,
   category ``wire_envelope``);
-* on ``openai_strict`` only, a ``null`` at one of the 23 promoted positions
+* on ``openai_strict`` only, a ``null`` at one of the 25 promoted positions
   becomes the omission S expects. Nothing else is touched.
 
 ``encode_semantic_arguments`` is the inverse of the envelope only in S1; the
@@ -52,8 +52,6 @@ NONE = ToolContractDialect.NONE
 STRICT = ToolContractDialect.OPENAI_STRICT
 
 _PARAMETERLESS_TOOLS = (
-    "list_blobs",
-    "list_composer_blobs",
     "list_sources",
     "get_expression_grammar",
     "get_audit_info",
@@ -176,9 +174,11 @@ _SEEDS: dict[str, dict[str, Any]] = {
     "wire_secret_ref": {"name": "OPENROUTER_API_KEY", "target": "node", "option_key": "api_key"},
 }
 
-# A valid (non-null) value for each of the 23 promoted positions, valid under
+# A valid (non-null) value for each of the 25 promoted positions, valid under
 # both S and the strict W.
 _PROMOTED_VALUES: dict[tuple[str, tuple[str, ...]], Any] = {
+    ("list_blobs", ("offset",)): 50,
+    ("list_composer_blobs", ("offset",)): 50,
     # Offset zero keeps every independent presence combination valid; actual
     # positive-offset continuation still requires the identity below.
     ("get_blob_content", ("offset_chars",)): 0,
@@ -254,12 +254,12 @@ def _semantic(decoded: DecodedArguments) -> dict[str, Any]:
 # ---------------------------------------------------------------- the seeds
 
 
-def test_the_seeds_cover_exactly_the_35_strict_capable_tools_and_23_promoted_positions() -> None:
+def test_the_seeds_cover_exactly_the_35_strict_capable_tools_and_25_promoted_positions() -> None:
     assert set(_SEEDS) == _strict_capable_names()
     assert len(_SEEDS) == 35
     promoted = {(name, path) for name in _SEEDS for path in _WIRE_TOOL_DEFS[STRICT][name].promoted_paths}
     assert set(_PROMOTED_VALUES) == promoted
-    assert len(promoted) == 23
+    assert len(promoted) == 25
 
 
 @pytest.mark.parametrize("tool", sorted(_SEEDS))

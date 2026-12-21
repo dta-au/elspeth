@@ -251,14 +251,14 @@ def test_actual_list_producers_preserve_legacy_roots_and_order(empty: bool) -> N
 
     with patch.object(blobs, "_sync_read_blob_list", autospec=True, return_value=listing(ready_only=False)) as read:
         result = call_declared_tool("list_blobs", {}, _empty_state(), context)
-        assert read.call_args.kwargs == {"ready_only": False}
+        assert read.call_args.kwargs == {"ready_only": False, "offset": 0}
     contract = blobs._LIST_BLOBS_DECLARATION.response_contract
     assert contract is blobs._BLOB_INVENTORY_RESPONSE
     assert json.dumps(contract.admit(result.data).to_wire()) == json.dumps(inventory)
     assert result.post_call_hints == ()
     with patch.object(blobs, "_sync_read_blob_list", autospec=True, return_value=listing(ready_only=True)) as read:
         result = call_declared_tool("list_composer_blobs", {}, _empty_state(), context)
-        assert read.call_args.kwargs == {"ready_only": True}
+        assert read.call_args.kwargs == {"ready_only": True, "offset": 0}
     assert result.post_call_hints == ()
     contract = blobs._LIST_COMPOSER_BLOBS_DECLARATION.response_contract
     assert contract is blobs._COMPOSER_BLOBS_RESPONSE

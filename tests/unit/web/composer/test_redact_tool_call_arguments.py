@@ -456,11 +456,20 @@ def test_inspect_source_encoding_argument_is_preserved(encoding_options: dict[st
     assert result == arguments
 
 
+@pytest.mark.parametrize("tool_name", ["list_blobs", "list_composer_blobs"])
+@pytest.mark.parametrize("offset", [None, False, True, -1, 2**53, 1.0, "50", ["raw"], {"value": "raw"}])
+def test_blob_listing_masks_malformed_offsets_even_for_failed_calls(tool_name: str, offset: object) -> None:
+    result = redact_tool_call_arguments(tool_name, {"offset": offset}, telemetry=NoopRedactionTelemetry())
+    assert result == {REDACTED_UNKNOWN_ARGUMENTS_FIELD: REDACTED_UNKNOWN_ARGUMENT_KEY}
+
+
 @pytest.mark.parametrize(
     ("tool_name", "arguments"),
     [
         ("list_blobs", {}),
         ("list_composer_blobs", {}),
+        ("list_blobs", {"offset": 0}),
+        ("list_composer_blobs", {"offset": 2**53 - 1}),
         ("get_blob_metadata", {"blob_id": "11111111-1111-4111-8111-111111111111"}),
         ("inspect_source", {"blob_id": "11111111-1111-4111-8111-111111111111"}),
         ("inspect_source", {"blob_id": "11111111-1111-4111-8111-111111111111", "encoding": "utf-8-sig"}),

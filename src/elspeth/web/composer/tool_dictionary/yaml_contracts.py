@@ -191,7 +191,7 @@ def _refuse_json_constant(token: str) -> JsonValue:
 _ENVELOPE_FIELDS = frozenset({"schema_version", "tool", "case_id", "observed_on", "variants"})
 _ENVELOPE_REQUIRED = frozenset({"schema_version", "tool", "case_id", "variants"})
 # The variant body (path ... steps) is decoded by the later observation-meaning records; identity needs variant_id.
-_VARIANT_FIELDS = frozenset({"variant_id", "path", "dialect", "admission", "lifecycle", "offer_profile", "steps"})
+_VARIANT_FIELDS = frozenset({"variant_id", "path", "carrier", "dialect", "admission", "lifecycle", "offer_profile", "steps"})
 
 
 def decode_witness_identities(raw: bytes, tool: ToolId, case_id: str) -> frozenset[ObservationRef]:

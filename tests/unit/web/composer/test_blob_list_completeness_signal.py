@@ -277,15 +277,20 @@ def test_files_created_in_the_same_instant_are_capped_in_one_fixed_order(tool: s
 
 
 @pytest.mark.parametrize("tool", _TOOLS)
-def test_both_tools_stay_zero_argument_and_teach_the_cap(tool: str) -> None:
+def test_both_tools_default_to_page_one_and_teach_the_cap(tool: str) -> None:
     from elspeth.web.composer.tools._dispatch import get_tool_definitions
 
     definition = next(item for item in get_tool_definitions() if item["name"] == tool)
 
-    assert definition["parameters"]["properties"] == {}
+    assert set(definition["parameters"]["properties"]) == {"offset"}
+    offset = definition["parameters"]["properties"]["offset"]
+    assert offset["type"] == "integer" and offset["minimum"] == 0 and offset["maximum"] == 2**53 - 1
+    assert not definition["parameters"]["required"]
+    assert definition["parameters"]["additionalProperties"] is False
     description = definition["description"]
-    assert "at most the 50 newest" in description
-    assert "a `post_call_hints` entry starting `Incomplete list:` says how many are not listed" in description
+    assert "At most 50 per page, newest first." in description
+    assert "`post_call_hints`" in description and "`Incomplete list:`" in description
+    assert "offset" in description and "End of list" in description
     assert "An unlisted file still works by its id; no tool finds a file by name." in description
 
 
@@ -380,7 +385,7 @@ def test_skill_wordings_that_identify_a_hint_match_what_the_producers_emit() -> 
 
 
 async def _run_planner_listing(
-    tool: str, files: int, tmp_path: Path, tool_context: Any, *, budget: int, recorder: Any = None
+    tool: str, files: int, tmp_path: Path, tool_context: Any, *, budget: int, recorder: Any = None, offset: int | None = None
 ) -> tuple[Any, str | None]:
     """Drive the real planner loop: it lists files on every turn, with the inventory key declared pending.
 
@@ -404,7 +409,8 @@ async def _run_planner_listing(
     try:
         _seed(engine, origin.session_id, files)
         with fenced_operation_context(engine, origin.session_id) as context:
-            completion = _ScriptedCompletion(*(_response((tool, {})) for _ in range(budget + 2)))
+            arguments = {} if offset is None else {"offset": offset}
+            completion = _ScriptedCompletion(*(_response((tool, arguments)) for _ in range(budget + 2)))
             custody = replace(
                 _custody(tmp_path),
                 session_engine=engine,
@@ -513,6 +519,25 @@ async def test_complete_listing_records_the_file_index_as_new_information(tool: 
     assert len(attempts) == 1
     assert len(attempts[0].requested_information) == 1
     assert attempts[0].new_information == attempts[0].requested_information
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", _TOOLS)
+@pytest.mark.parametrize("offset", [50, 51])
+async def test_final_page_alone_records_no_inventory_credit(tool: str, tmp_path: Path, tool_context: Any, offset: int) -> None:
+    from elspeth.contracts.composer_planner_audit import ComposerPlannerAttemptOutcome
+    from elspeth.web.composer.audit import BufferingRecorder
+
+    recorder = BufferingRecorder()
+    completion, _ = await _run_planner_listing(tool, 51, tmp_path, tool_context, budget=1, recorder=recorder, offset=offset)
+    (result,) = _tool_results(completion.requests[1])
+    rows = result["data"] if tool == "list_blobs" else result["data"]["blobs"]
+    assert result["success"] is True and len(rows) == 51 - offset
+    (hint,) = _hints(result)
+    assert hint.startswith("Incomplete list: ") and "End of list" in hint
+    assert _notices(completion.requests[1]) == 0
+    (attempt,) = [item for item in recorder.planner_attempts if item.outcome is ComposerPlannerAttemptOutcome.DISCOVERY_EXECUTED]
+    assert len(attempt.requested_information) == 1 and attempt.new_information == ()
 
 
 def test_planner_custody_rule_names_the_marker_the_producer_emits() -> None:

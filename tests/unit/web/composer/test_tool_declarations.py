@@ -943,11 +943,17 @@ class TestStep3BlobDiscoveryTierMigration:
             "name": "list_blobs",
             "description": (
                 "List uploaded/created files (blobs) in this session with metadata: each entry carries `id`, `filename`, "
-                "`mime_type`, `size_bytes`, `status`, `created_by`, and `creation_modality`. Lists at most the 50 newest "
-                "files; when more exist, a `post_call_hints` entry starting `Incomplete list:` says how many are not listed. "
+                "`mime_type`, `size_bytes`, `status`, `created_by`, and `creation_modality`. "
+                "At most 50 per page, newest first. Start at `offset` 0. In `post_call_hints`, "
+                "`Incomplete list:` gives this tool's next offset or End of list. "
                 "An unlisted file still works by its id; no tool finds a file by name."
             ),
-            "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
+            "parameters": {
+                "type": "object",
+                "properties": {"offset": {"type": "integer", "minimum": 0, "maximum": 2**53 - 1}},
+                "required": [],
+                "additionalProperties": False,
+            },
         }
 
     def test_list_composer_blobs(self) -> None:
@@ -956,11 +962,17 @@ class TestStep3BlobDiscoveryTierMigration:
             "description": (
                 "List ready blobs available for audited inline-content authoring. "
                 "Returns a `blobs` list whose entries carry only `blob_id`, `mime_type`, `size_bytes`, `content_hash`, "
-                "and `filename`; never content bytes. Lists at most the 50 newest ready files; when more exist, a "
-                "`post_call_hints` entry starting `Incomplete list:` says how many are not listed. An unlisted file still "
-                "works by its id; no tool finds a file by name."
+                "and `filename`; never content bytes. "
+                "At most 50 per page, newest first. Start at `offset` 0. In `post_call_hints`, "
+                "`Incomplete list:` gives this tool's next offset or End of list. "
+                "An unlisted file still works by its id; no tool finds a file by name."
             ),
-            "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
+            "parameters": {
+                "type": "object",
+                "properties": {"offset": {"type": "integer", "minimum": 0, "maximum": 2**53 - 1}},
+                "required": [],
+                "additionalProperties": False,
+            },
         }
 
     def test_list_composer_blobs_declaration_kind(self) -> None:

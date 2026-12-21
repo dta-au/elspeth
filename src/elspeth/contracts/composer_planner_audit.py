@@ -79,6 +79,7 @@ class ComposerPlannerCode(StrEnum):
 class ComposerPlannerInformationClass(StrEnum):
     PIPELINE_CURRENT = "pipeline.current"
     PIPELINE_FULL = "pipeline.full"
+    PIPELINE_AUTHORING_DOCUMENT = "pipeline.authoring_document"
     PIPELINE_SOURCE = "pipeline.source"
     PIPELINE_COMPONENT = "pipeline.component"
     CATALOG_SELECTION = "catalog.selection"

@@ -75,12 +75,12 @@
     "shape": "declarative"
   },
   "list_blobs": {
-    "hash": "29922708ff90433e0c82af00fe38e92f9eb3fc313304cc165701150568c1fc7c",
+    "hash": "8e4a17b042c66f7ba3c8c3faaefe74301b362580597ed38b395dc48217d4b0ea",
     "sensitive_path_count": 0,
     "shape": "declarative"
   },
   "list_composer_blobs": {
-    "hash": "b565c8bf2eac3aa743b8c95187ef0654300595906785aa53230ef1185a7b8591",
+    "hash": "7ce6a96c9484bae7a8e5d55158cf31349517df84e5c86be1299068a8493e1419",
     "sensitive_path_count": 0,
     "shape": "declarative"
   },

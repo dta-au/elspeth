@@ -28,7 +28,7 @@ from elspeth.web.composer.tools import secrets as tool_secrets
 from elspeth.web.composer.tools import sessions as tool_sessions
 from elspeth.web.composer.tools import sources as tool_sources
 from elspeth.web.composer.tools import transforms as tool_transforms
-from elspeth.web.composer.tools._common import ToolContext, ToolResult, _discovery_result, _failure_result
+from elspeth.web.composer.tools._common import ToolContext, ToolResult, _discovery_result, _failure_result, _mutation_result
 from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME, _REGISTERED_TOOLS
 from elspeth.web.composer.tools.declarations import (
     GRAPH_EFFECTS,
@@ -38,6 +38,7 @@ from elspeth.web.composer.tools.declarations import (
     ToolKind,
     derive_handler_map_for,
 )
+from elspeth.web.composer.tools.graph_mutation_responses import METADATA_UNCHANGED_MESSAGE
 from elspeth_lints.core.ast_walker import iter_python_files
 from tests.unit.web.composer.test_output_rejection_contracts import _context
 from tests.unit.web.composer.test_tool_path_parity import FIXTURE_PLANES, FIXTURES
@@ -71,7 +72,12 @@ def _read(arguments: _PositiveVersion, state: CompositionState, context: ToolCon
 
 
 def _write(arguments: _PositiveVersion, state: CompositionState, context: ToolContext) -> ToolResult:
-    return _discovery_result(replace(state, version=state.version + arguments.version), {})
+    # An empty metadata patch still writes a version and reports no changed fields.
+    return _mutation_result(
+        replace(state, version=state.version + arguments.version),
+        (),
+        data={"changed_fields": [], "message": METADATA_UNCHANGED_MESSAGE},
+    )
 
 
 def _declared(binding: binding_api.ToolArgumentBinding, *, name: str = "list_sources") -> ToolDeclaration:

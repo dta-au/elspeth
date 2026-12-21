@@ -34,7 +34,7 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from pydantic import ValidationError as PydanticValidationError
-from sqlalchemy import Engine, func, select
+from sqlalchemy import Engine, func, select, true
 
 from elspeth.contracts.blobs import ALLOWED_MIME_TYPES, BlobCreator, BlobStatus, names_same_blob
 from elspeth.contracts.blobs_inline import (
@@ -97,7 +97,6 @@ from elspeth.web.composer.tools._common import (
     _INTERPRETATION_REVIEW_FOLLOWUP,
     _RUNTIME_OWNED_LLM_OPTION_KEYS,
     _SERVER_OWNED_SOURCE_OPTION_KEYS,
-    EmptyToolArgumentsModel,
     ToolContext,
     ToolResult,
     _composition_canonical_interpretation_requirement_error,
@@ -553,26 +552,53 @@ _BLOB_ID_UUID_ERROR = (
 # uncapped listing has no ceiling on what it puts in front of the model. A
 # capped listing must say so: see ``_blob_list_incomplete_hint``.
 _BLOB_LIST_LIMIT: Final[int] = 50
+_MAX_BLOB_LIST_OFFSET: Final[int] = 2**53 - 1
+
+
+class BlobListArgumentsModel(BaseModel):
+    offset: int = Field(default=0, ge=0, le=_MAX_BLOB_LIST_OFFSET)
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+_BLOB_LIST_SCHEMA: Final = {
+    "type": "object",
+    "properties": {"offset": {"type": "integer", "minimum": 0, "maximum": _MAX_BLOB_LIST_OFFSET}},
+    "required": [],
+    "additionalProperties": False,
+}
+_BLOB_LIST_GUIDANCE: Final[str] = (
+    "At most 50 per page, newest first. Start at `offset` 0. In `post_call_hints`, "
+    "`Incomplete list:` gives this tool's next offset or End of list. "
+    "An unlisted file still works by its id; no tool finds a file by name."
+)
 
 # Fixed lead-in of the one hint that marks a listing as incomplete. It is the
 # marker: ``blob_list_is_incomplete`` and the planner recognise the hint by it
 # alone, so the wording after it can change without touching either.
 _BLOB_LIST_INCOMPLETE_PREFIX: Final[str] = "Incomplete list: "
+_BLOB_LIST_BY_ID: Final[str] = "A file that is not listed still exists and still works by its id. No tool finds a file by name."
 
 
-def _blob_list_incomplete_hint(*, total: int, ready_only: bool) -> ComposerHint:
-    """Say plainly what a capped listing left out and how to reach it.
-
-    Built from the server's own count only: no file name or other stored text.
-    """
+def _blob_list_incomplete_hint(*, total: int, ready_only: bool, offset: int = 0) -> ComposerHint:
+    """Describe a partial page using only the count and the validated offset."""
     kind = "ready files" if ready_only else "files"
+    if offset == 0:
+        return ComposerHint(
+            f"{_BLOB_LIST_INCOMPLETE_PREFIX}the {_BLOB_LIST_LIMIT} newest of {total} {kind} in this session are shown; "
+            f"{total - _BLOB_LIST_LIMIT} older {kind} are not listed. "
+            f'To see older files, call this same tool with `{{"offset": {_BLOB_LIST_LIMIT}}}`. {_BLOB_LIST_BY_ID}',
+            requires_tools=frozenset(),
+        )
+    if offset + _BLOB_LIST_LIMIT < total:
+        return ComposerHint(
+            f"{_BLOB_LIST_INCOMPLETE_PREFIX}showing {_BLOB_LIST_LIMIT} of {total} {kind} at offset {offset}. "
+            f'To see older files, call this same tool with `{{"offset": {offset + _BLOB_LIST_LIMIT}}}`. {_BLOB_LIST_BY_ID}',
+            requires_tools=frozenset(),
+        )
     return ComposerHint(
-        f"{_BLOB_LIST_INCOMPLETE_PREFIX}the {_BLOB_LIST_LIMIT} newest of {total} {kind} in this session are shown; "
-        f"{total - _BLOB_LIST_LIMIT} older {kind} are not listed. A file that is not listed still exists and still works "
-        "by its id. No tool finds a file by name. If you already have its id, use it. Otherwise do not conclude the "
-        "file is absent and do not create a replacement: tell the user it is outside the 50 newest files you can see "
-        "and ask for its id; a data file they can instead select as the pipeline input from their file list. Only if "
-        "neither is possible, ask them to upload it again.",
+        f"{_BLOB_LIST_INCOMPLETE_PREFIX}showing {max(0, total - offset)} of {total} {kind} at offset {offset}. "
+        f"End of list. {_BLOB_LIST_BY_ID}",
         requires_tools=frozenset(),
     )
 
@@ -593,31 +619,41 @@ class _BlobListRead:
     records: tuple[BlobToolRecord, ...]
     matching_total: int
     ready_only: bool
+    offset: int = 0
 
     @property
     def incomplete_hint(self) -> ComposerHint | None:
         """The hint to send with this page, or ``None`` when it shows every matching file."""
-        if self.matching_total <= len(self.records):
+        if self.offset == 0 and self.matching_total <= len(self.records):
             return None
-        return _blob_list_incomplete_hint(total=self.matching_total, ready_only=self.ready_only)
+        return _blob_list_incomplete_hint(total=self.matching_total, ready_only=self.ready_only, offset=self.offset)
 
 
-def _sync_read_blob_list(engine: Engine, session_id: str, *, ready_only: bool) -> _BlobListRead:
+def _sync_read_blob_list(engine: Engine, session_id: str, *, ready_only: bool, offset: int) -> _BlobListRead:
     """Read one capped listing, newest first, and the uncapped match count, in one statement.
 
-    The count is a window over the listing statement itself, so the page and
-    the number reported beside it come from one read and cannot disagree.
-    ``id`` breaks ``created_at`` ties, so which files fall inside the cap does
-    not depend on database row order.
+    Anchor the join on the count so even a past-end page returns its total.
+    Repeat the stable ordering outside the join to preserve page order.
     """
-    query = select(blobs_table, func.count().over().label("matching_total")).where(blobs_table.c.session_id == session_id)
+    matches = blobs_table.c.session_id == session_id
     if ready_only:
-        query = query.where(blobs_table.c.status == "ready")
+        matches = matches & (blobs_table.c.status == "ready")
+    total = select(func.count().label("matching_total")).select_from(blobs_table).where(matches).subquery()
+    page = (
+        select(blobs_table)
+        .where(matches)
+        .order_by(blobs_table.c.created_at.desc(), blobs_table.c.id.asc())
+        .limit(_BLOB_LIST_LIMIT)
+        .offset(offset)
+        .subquery()
+    )
+    query = (
+        select(page, total.c.matching_total).select_from(total.outerjoin(page, true())).order_by(page.c.created_at.desc(), page.c.id.asc())
+    )
     with engine.connect() as conn:
-        rows = conn.execute(query.order_by(blobs_table.c.created_at.desc(), blobs_table.c.id.asc()).limit(_BLOB_LIST_LIMIT)).fetchall()
-    records = tuple(_blob_row_to_tool_dict(row) for row in rows)
-    matching_total: int = rows[0].matching_total if rows else 0
-    return _BlobListRead(records=records, matching_total=matching_total, ready_only=ready_only)
+        rows = conn.execute(query).fetchall()
+    records = tuple(_blob_row_to_tool_dict(row) for row in rows if row.id is not None)
+    return _BlobListRead(records=records, matching_total=rows[0].matching_total, ready_only=ready_only, offset=offset)
 
 
 def _with_blob_list_completeness(result: ToolResult, listing: _BlobListRead) -> ToolResult:
@@ -683,7 +719,7 @@ def _blob_storage_precondition(state: CompositionState, context: ToolContext) ->
 
 
 def _handle_list_blobs(
-    _validated: EmptyToolArgumentsModel,
+    validated: BlobListArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
@@ -691,7 +727,7 @@ def _handle_list_blobs(
     session_id = context.session_id
     if session_engine is None or session_id is None:
         return _failure_result(state, "Blob tools require session context.")
-    listing = _sync_read_blob_list(session_engine, session_id, ready_only=False)
+    listing = _sync_read_blob_list(session_engine, session_id, ready_only=False, offset=validated.offset)
     blobs = _blob_inventory_entries(listing.records)
     refusal = _credential_safe_blob_discovery_result(state, blobs, surface="composer_blob_metadata")
     if refusal is not None:
@@ -701,21 +737,19 @@ def _handle_list_blobs(
 
 _LIST_BLOBS_DECLARATION = ToolDeclaration(
     name="list_blobs",
-    binding=bind_arguments(EmptyToolArgumentsModel, _handle_list_blobs, label="list_blobs arguments"),
+    binding=bind_arguments(BlobListArgumentsModel, _handle_list_blobs, label="list_blobs arguments"),
     kind=ToolKind.BLOB_DISCOVERY,
     response_contract=_BLOB_INVENTORY_RESPONSE,
     description=(
         "List uploaded/created files (blobs) in this session with metadata: each entry carries `id`, `filename`, "
-        "`mime_type`, `size_bytes`, `status`, `created_by`, and `creation_modality`. Lists at most the 50 newest "
-        "files; when more exist, a `post_call_hints` entry starting `Incomplete list:` says how many are not listed. "
-        "An unlisted file still works by its id; no tool finds a file by name."
+        "`mime_type`, `size_bytes`, `status`, `created_by`, and `creation_modality`. " + _BLOB_LIST_GUIDANCE
     ),
-    json_schema={"type": "object", "properties": {}, "required": [], "additionalProperties": False},
+    json_schema=_BLOB_LIST_SCHEMA,
 )
 
 
 def _handle_list_composer_blobs(
-    _validated: EmptyToolArgumentsModel,
+    validated: BlobListArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
@@ -729,7 +763,7 @@ def _handle_list_composer_blobs(
     session_id = context.session_id
     if session_engine is None or session_id is None:
         return _failure_result(state, "Blob tools require session context.")
-    listing = _sync_read_blob_list(session_engine, session_id, ready_only=True)
+    listing = _sync_read_blob_list(session_engine, session_id, ready_only=True, offset=validated.offset)
     payload = {"blobs": _blob_inline_descriptors(listing.records)}
     refusal = _credential_safe_blob_discovery_result(
         state,
@@ -743,17 +777,15 @@ def _handle_list_composer_blobs(
 
 _LIST_COMPOSER_BLOBS_DECLARATION = ToolDeclaration(
     name="list_composer_blobs",
-    binding=bind_arguments(EmptyToolArgumentsModel, _handle_list_composer_blobs, label="list_composer_blobs arguments"),
+    binding=bind_arguments(BlobListArgumentsModel, _handle_list_composer_blobs, label="list_composer_blobs arguments"),
     kind=ToolKind.BLOB_DISCOVERY,
     response_contract=_COMPOSER_BLOBS_RESPONSE,
     description=(
         "List ready blobs available for audited inline-content authoring. "
         "Returns a `blobs` list whose entries carry only `blob_id`, `mime_type`, `size_bytes`, `content_hash`, "
-        "and `filename`; never content bytes. Lists at most the 50 newest ready files; when more exist, a "
-        "`post_call_hints` entry starting `Incomplete list:` says how many are not listed. An unlisted file still "
-        "works by its id; no tool finds a file by name."
+        "and `filename`; never content bytes. " + _BLOB_LIST_GUIDANCE
     ),
-    json_schema={"type": "object", "properties": {}, "required": [], "additionalProperties": False},
+    json_schema=_BLOB_LIST_SCHEMA,
 )
 
 

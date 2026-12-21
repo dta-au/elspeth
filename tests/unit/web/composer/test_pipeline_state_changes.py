@@ -116,5 +116,5 @@ def test_full_state_aliases_are_classified_and_served(alias: str) -> None:
 
 
 def test_planner_keeps_authoring_document_and_unknown_components_distinct() -> None:
-    for component, expected in (("set_pipeline_arguments", "pipeline.full"), ("unlisted", "pipeline.component:unlisted")):
+    for component, expected in (("set_pipeline_arguments", "pipeline.authoring_document"), ("unlisted", "pipeline.component:unlisted")):
         assert _tool_information_keys("get_pipeline_state", {"component": component}) == (expected,)

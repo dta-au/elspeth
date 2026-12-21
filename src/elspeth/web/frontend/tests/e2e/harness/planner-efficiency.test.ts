@@ -111,6 +111,26 @@ describe("parsePlannerAuditMessages", () => {
     });
   });
 
+  it("counts new authoring evidence while retaining the tutorial's state-read restriction", () => {
+    const evidence = parsePlannerAuditMessages([
+      plannerCall(1),
+      plannerAttempt(1, "discovery", {
+        selected_tools: ["get_pipeline_state"],
+        requested_information: ["pipeline.authoring_document"],
+        new_information: ["pipeline.authoring_document"],
+      }),
+      plannerCall(2),
+      plannerAttempt(2, "candidate"),
+    ]);
+
+    expect(classifyPlannerEfficiency(evidence, true)).toMatchObject({
+      passed: false,
+      violations: ["planner selected redundant state/list tools: get_pipeline_state"],
+      useful_discovery_turns: 1,
+      no_gain_turns: 0,
+    });
+  });
+
   it("accepts a successful one-call terminal candidate", () => {
     const evidence = parsePlannerAuditMessages([
       plannerCall(1),

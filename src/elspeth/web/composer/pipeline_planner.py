@@ -22,7 +22,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from functools import partial
-from typing import Any, Final, Literal, NotRequired, Protocol, TypedDict, cast, final, get_args
+from typing import Any, Final, Literal, NotRequired, Protocol, TypedDict, assert_never, cast, final, get_args
 from uuid import UUID, uuid4
 
 import structlog
@@ -249,6 +249,16 @@ from elspeth.web.composer.tools.generation import (
 from elspeth.web.composer.tools.schema_contract import canonical_set_pipeline_schema, canonical_set_pipeline_validator
 from elspeth.web.composer.tools.sessions import build_set_pipeline_candidate, canonicalize_authored_node_review_requirements
 from elspeth.web.composer.tools.sources import InspectSourceArgumentsModel
+from elspeth.web.composer.tools.state_responses import (
+    AdmittedPipelineStateResponse,
+    AuthoringStateResponse,
+    FullStateResponse,
+    NodeStateResponse,
+    OutputStateResponse,
+    SourceStateResponse,
+    StateChangesResponse,
+    StateInspectionPage,
+)
 from elspeth.web.composer.tools.wire_projection import (
     _WIRE_TOOL_DEFS,
     decode_wire_arguments,
@@ -457,20 +467,29 @@ class PlannerDiscoveryPolicy:
         )
 
 
-def _tool_information_keys(name: str, arguments: Mapping[str, Any]) -> tuple[str, ...]:
+def _tool_information_keys(name: str, arguments: Mapping[str, Any], *, state: CompositionState | None = None) -> tuple[str, ...]:
     if name == "get_pipeline_state":
         if "field_path" in arguments and arguments["field_path"] is not None:
             return ("pipeline.field:" + canonical_json(dict(arguments)),)
         if "since_start" in arguments and arguments["since_start"] is True:
             return ("pipeline.diff",)
         component = arguments["component"] if "component" in arguments else None
-        normalized = component.strip().lower() if type(component) is str else ""
-        if normalized == "set_pipeline_arguments":
+        if component is None:
             return ("pipeline.full",)
-        if normalized in _FULL_STATE_COMPONENT_ALIAS_SET or component is None:
-            return ("pipeline.full",)
-        if normalized == "source":
+        if type(component) is not str:
+            return ()
+        if component == "set_pipeline_arguments":
+            return ("pipeline.authoring_document",)
+        if component == "source":
             return ("pipeline.source",)
+        # Only the full-state aliases are normalized. An exact node or output
+        # name wins over an alias in get_pipeline_state, even for "full".
+        if component.strip().lower() in _FULL_STATE_COMPONENT_ALIAS_SET:
+            if state is not None and (
+                any(node.id == component for node in state.nodes) or any(output.name == component for output in state.outputs)
+            ):
+                return (f"pipeline.component:{component}",)
+            return ("pipeline.full",)
         return (f"pipeline.component:{component}",)
     if name in _CATALOG_DETAIL_INFORMATION_BY_TOOL:
         return (_CATALOG_SELECTION_INFORMATION, _CATALOG_DETAIL_INFORMATION_BY_TOOL[name])
@@ -552,11 +571,11 @@ def _tool_information_keys(name: str, arguments: Mapping[str, Any]) -> tuple[str
     return ()
 
 
-def planner_discovery_information_keys(call: _ParsedToolCall) -> tuple[str, ...]:
+def planner_discovery_information_keys(call: _ParsedToolCall, *, state: CompositionState | None = None) -> tuple[str, ...]:
     """Map one admitted discovery call to its closed information identities."""
     if call.wire_error is not None:
         return ()
-    return _tool_information_keys(call.name, call.arguments)
+    return _tool_information_keys(call.name, call.arguments, state=state)
 
 
 def _model_catalog_information_covered(key: str, supplied: frozenset[str]) -> bool:
@@ -592,6 +611,32 @@ def _model_catalog_information_covered(key: str, supplied: frozenset[str]) -> bo
     return False
 
 
+def _resolved_pipeline_state_keys(response: AdmittedPipelineStateResponse, requested: tuple[str, ...]) -> tuple[str, ...]:
+    """Credit the admitted inspection product, including name collisions and bounded views."""
+    value = response.value
+    if isinstance(value, AuthoringStateResponse):
+        return ("pipeline.authoring_document",)
+    if isinstance(value, FullStateResponse):
+        return ("pipeline.full",)
+    if isinstance(value, SourceStateResponse):
+        return ("pipeline.source",)
+    if isinstance(value, NodeStateResponse):
+        return (f"pipeline.component:{value.node.id}",)
+    if isinstance(value, OutputStateResponse):
+        return (f"pipeline.component:{value.output.name}",)
+    if isinstance(value, StateChangesResponse):
+        return ("pipeline.diff",)
+    if isinstance(value, StateInspectionPage):
+        if value.offset_chars != 0 or value.next_offset_chars is not None:
+            return ()
+        if value.view == "structure":
+            return ("pipeline.structure",)
+        if value.view == "changes":
+            return ("pipeline.diff",)
+        return tuple(key for key in requested if key.startswith("pipeline.field:"))
+    assert_never(value)
+
+
 def _resolved_discovery_information_keys(call: _ParsedToolCall, discovery: AdmittedDiscoveryResult) -> tuple[str, ...]:
     """Claim coverage only for what the real listing covered.
 
@@ -599,16 +644,11 @@ def _resolved_discovery_information_keys(call: _ParsedToolCall, discovery: Admit
     listing that says older files were left out supplies nothing: its
     inventory key stays pending, so the gaps-closed notice cannot follow it.
     """
-    keys = planner_discovery_information_keys(call)
+    keys = planner_discovery_information_keys(call, state=discovery.result.updated_state)
     if call.name == "get_pipeline_state" and discovery.result.success:
-        assert discovery.response is not None
-        data = discovery.response.to_wire()
-        assert type(data) is dict
-        if "view" in data:
-            if data["offset_chars"] != 0 or data["next_offset_chars"] is not None:
-                return ()
-            if data["view"] == "structure":
-                return ("pipeline.structure",)
+        if not isinstance(discovery.response, AdmittedPipelineStateResponse):
+            raise AuditIntegrityError("planner received an invalid pipeline inspection response")
+        return _resolved_pipeline_state_keys(discovery.response, keys)
     if call.name in {"list_blobs", "list_composer_blobs"} and discovery.result.success:
         return () if blob_list_is_incomplete(discovery.result) else keys
     if call.name != "list_models" or not discovery.result.success:
@@ -4068,7 +4108,7 @@ async def _plan_pipeline_inner(
             requested_information = tuple(
                 information_class
                 for parsed_call in parsed_calls
-                for information_class in _planner_information_classes(planner_discovery_information_keys(parsed_call))
+                for information_class in _planner_information_classes(planner_discovery_information_keys(parsed_call, state=current_state))
             )
             candidate_shape_hash: str | None = None
             for parsed_call in parsed_calls:
@@ -5390,7 +5430,7 @@ async def _plan_pipeline_inner(
             last_argument_failure = None
             consecutive_argument_failures = 0
             argument_failure_repair_count = repair_count
-        information_keys = {call.call_id: planner_discovery_information_keys(call) for call in calls}
+        information_keys = {call.call_id: planner_discovery_information_keys(call, state=current_state) for call in calls}
         for call in calls:
             pending_information.update(information_keys[call.call_id])
         await emit_progress(lifecycle.progress, tool_batch_progress_event(tuple(call.name for call in calls)))

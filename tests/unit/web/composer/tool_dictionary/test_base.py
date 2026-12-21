@@ -608,6 +608,13 @@ def _assert_run_completes_outstanding(repo: Path, base: str, entry: EntryDocumen
 
 
 @pytest.mark.parametrize("reader", _READERS)
+def test_g4_witness_keeps_the_concrete_response_carrier(tmp_path: Path, reader: str) -> None:
+    witness = _envelope("direct.default").replace(b'"variant_id"', b'"carrier": "direct", "variant_id"')
+    repo, base, entry = _witness_entry(tmp_path, reader, witness, "direct.default")
+    _assert_run_completes_outstanding(repo, base, entry)
+
+
+@pytest.mark.parametrize("reader", _READERS)
 def test_g4_witness_requested_variant_present(tmp_path: Path, reader: str) -> None:
     repo, base, entry = _witness_entry(tmp_path, reader, _envelope("direct.default", "web.openai_strict"), "web.openai_strict")
     claim = entry.claims[0]
