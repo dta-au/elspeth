@@ -1,7 +1,7 @@
 """LiteLLM response-parsing helpers for the composer service.
 
 This module is the Tier 3 trust boundary between the composer service and
-the external LiteLLM response objects. Every public helper here treats its
+the external LiteLLM response objects. Response helpers here treat their
 input as untrusted external data: response shapes vary across providers,
 usage objects can be missing fields, and provider artefacts can be opaque
 SDK wrappers. The helpers:
@@ -34,7 +34,8 @@ import hashlib
 import math
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from datetime import datetime, timedelta
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, TypedDict, cast
@@ -50,6 +51,7 @@ from elspeth.contracts.composer_llm_audit import (
     ToolContractDialect,
     is_provider_served_name,
 )
+from elspeth.contracts.composer_messages import ComposerMessage, SystemMessage, UserMessage
 from elspeth.contracts.composer_provider_context import PrivateProviderContext
 from elspeth.contracts.credential_material import CONSERVATIVE_PATTERN_SPECS, find_credential_material
 from elspeth.contracts.errors import AuditIntegrityError
@@ -1013,11 +1015,11 @@ def supports_anthropic_prompt_cache_markers(model: str | None) -> bool:
 
 
 def apply_anthropic_cache_markers(
-    messages: list[dict[str, Any]],
+    messages: Sequence[ComposerMessage],
     tools: list[dict[str, Any]] | None,
     *,
     mark_history_tail: bool = False,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None]:
+) -> tuple[list[ComposerMessage], list[dict[str, Any]] | None]:
     """Return new messages/tools lists with Anthropic ``cache_control`` markers.
 
     Behavior (at most four breakpoints total — Anthropic's limit):
@@ -1052,42 +1054,21 @@ def apply_anthropic_cache_markers(
     # header contract is authored there next to the builders that emit it.
     from elspeth.web.composer.prompts import CATALOG_CONTEXT_PREFIX
 
-    new_messages: list[dict[str, Any]] = list(messages)
+    new_messages = list(messages)
     system_marked = False
     catalog_marked = False
     for index, message in enumerate(new_messages):
-        # ``messages`` is our outbound request payload built by
-        # ``build_messages()`` (prompts.py), not an external response object.
-        # Every message dict we construct carries a ``"role"`` key by
-        # contract; a missing role is a first-party bug, so access it
-        # directly and let ``KeyError`` surface it rather than masking it
-        # with ``.get()``. This is Tier-2 data we authored, not the Tier-3
-        # provider responses the rest of this module normalizes.
-        if not system_marked and message["role"] == "system":
-            new_messages[index] = {**message, "cache_control": {"type": "ephemeral"}}
+        if not system_marked and isinstance(message, SystemMessage):
+            new_messages[index] = replace(message, cache_control=True)
             system_marked = True
-        elif (
-            not catalog_marked
-            and message["role"] == "user"
-            # ``content`` is genuinely optional on a message we author (an
-            # assistant tool-call turn carries none), so its absence is a
-            # value fact, not the first-party bug a missing ``role`` would
-            # be. Presence is therefore asserted explicitly and the value
-            # then read in membership form, keeping the Tier-2 posture the
-            # ``role`` read above states.
-            and "content" in message
-            and type(message["content"]) is str
-            and message["content"].startswith(CATALOG_CONTEXT_PREFIX)
-        ):
-            new_messages[index] = {**message, "cache_control": {"type": "ephemeral"}}
+        elif not catalog_marked and isinstance(message, UserMessage) and message.content.startswith(CATALOG_CONTEXT_PREFIX):
+            new_messages[index] = replace(message, cache_control=True)
             catalog_marked = True
         if system_marked and catalog_marked:
             break
 
-    if mark_history_tail and new_messages:
-        last = new_messages[-1]
-        if "cache_control" not in last:
-            new_messages[-1] = {**last, "cache_control": {"type": "ephemeral"}}
+    if mark_history_tail and new_messages and not new_messages[-1].cache_control:
+        new_messages[-1] = replace(new_messages[-1], cache_control=True)
 
     new_tools: list[dict[str, Any]] | None = None
     if tools:

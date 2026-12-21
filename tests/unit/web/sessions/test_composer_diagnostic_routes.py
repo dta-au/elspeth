@@ -184,7 +184,7 @@ async def test_private_evidence_roundtrips_but_all_generic_views_and_history_exc
         assert [message["content"] for message in generic.json()] == ["Build the requested pipeline."]
     history = _composer_chat_history(await service.get_messages(session.id, limit=None))
     assert len(history) == 1
-    assert history[0]["content"] == "Build the requested pipeline."
+    assert history[0].content == "Build the requested pipeline."
 
 
 @pytest.mark.asyncio

@@ -15,11 +15,19 @@ import pytest_asyncio
 from pydantic import JsonValue
 
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
-from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
+from elspeth.contracts.composer_messages import (
+    AssistantMessage,
+    ComposerMessage,
+    ToolCallRecord,
+    ToolResultMessage,
+    UserMessage,
+    lower_for_provider,
+)
+from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.contracts.plugin_capabilities import WebConfigAuthority
-from elspeth.contracts.prompt_guard import PROMPT_GUARD_CONTENT_PARTS_KEY, PromptGuardTrust, detach_prompt_guard_evidence
+from elspeth.contracts.prompt_guard import PromptGuardTrust
 from elspeth.web.catalog.schemas import PluginKind, PluginSchemaInfo
 from elspeth.web.composer import hint_projection, planner_authoring_aids
 from elspeth.web.composer._compose_loop_carriers import _CallModelOutcome
@@ -37,11 +45,11 @@ from elspeth.web.composer.hint_projection import (
     project_wire_result,
 )
 from elspeth.web.composer.planner_authoring_aids import PlannerPluginContract, read_planner_plugin_contract_wire
+from elspeth.web.composer.prompt_guard_rendering import json_content_parts
 from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.composer.stored_tool_invocation import EarlierReleaseStoredToolInvocationError
-from elspeth.web.composer.tool_result_message import build_tool_result_message
 from elspeth.web.composer.tools._generation_schema_response import (
     PLUGIN_SCHEMA_RESPONSE_CONTRACT,
     SchemaSecretRequirement,
@@ -69,13 +77,9 @@ def _stored_csv_schema() -> Any:
     return PLUGIN_SCHEMA_RESPONSE_CONTRACT.admit(schema).to_wire()
 
 
-def _message(name: str, result: object, variant: ToolResultVariant = ToolResultVariant.COMPLETED) -> dict[str, object]:
-    return {
-        "role": "tool",
-        "tool_call_id": "call_1",
-        "content": json.dumps(result),
-        TOOL_RESULT_ORIGIN_KEY: _origin(name, variant),
-    }
+def _message(name: str, result: object, variant: ToolResultVariant = ToolResultVariant.COMPLETED) -> ToolResultMessage:
+    content = json.dumps(result)
+    return ToolResultMessage("call_1", content, json_content_parts(content), _origin(name, variant))
 
 
 def _transcript(name: str, result: object, variant: ToolResultVariant = ToolResultVariant.COMPLETED) -> AdvisorVisibleTranscript:
@@ -106,7 +110,7 @@ def test_post_call_hints_follow_each_offer_without_changing_nested_data(tool: st
     partial = frozenset({"inspect_source"})
     full = partial | {"preview_pipeline"}
     [delivered] = project_request_messages([message], partial)
-    assert json.loads(delivered["content"]) == {**result, "post_call_hints": ["Always"]}
+    assert json.loads(delivered.content) == {**result, "post_call_hints": ["Always"]}
     for projected, expected in (
         (project_advisor_transcript(transcript), ["Always"]),
         (project_hatch_transcript(transcript, full), ["Always", "Both"]),
@@ -144,7 +148,7 @@ def test_unknown_tool_requirement_is_invalid_even_when_hint_would_be_hidden(card
         if surface == "provider":
             message = _message(tool, result, variant)
             projected = project_request_messages([message], frozenset())[0]
-            content = projected["content"]
+            content = projected.content
             assert type(content) is str
         else:
             content = hint_projection._project_listed_content(json.dumps(result), tool, variant)
@@ -168,12 +172,17 @@ def test_non_discovery_results_keep_card_shaped_values_on_each_carrier(position:
     assert project_hatch_transcript(transcript, frozenset()).provider_json == transcript.provider_json
 
 
+def test_raw_user_mapping_is_not_an_owned_message() -> None:
+    with pytest.raises(CorruptDiscoveryResultError, match="owned Composer message"):
+        project_request_messages([cast(Any, {"role": "user", "content": "request"})], frozenset())
+
+
 def test_unattributed_rows_fail_closed_without_reclassifying_user_content() -> None:
     card = {"success": True, "data": {"plugin_type": "source", "name": "csv", "composer_hints": ["old text"]}}
     row = {"role": "tool", "tool_call_id": "call_1", "content": json.dumps(card)}
-    user = {"role": "user", "content": json.dumps(card), TOOL_RESULT_ORIGIN_KEY: _origin("get_plugin_schema")}
+    user = UserMessage(json.dumps(card))
     assert project_request_messages([user], frozenset()) == [user]
-    with pytest.raises(CorruptDiscoveryResultError, match="lacks its origin record"):
+    with pytest.raises(CorruptDiscoveryResultError, match="owned Composer message"):
         project_request_messages([row, user], frozenset())
 
 
@@ -181,7 +190,7 @@ def test_abandonment_review_refuses_tool_mapping_without_an_origin() -> None:
     row = UserDict({"role": "tool", "tool_call_id": "call_1", "content": json.dumps({"retained": "inventory"})})
     snapshot = PluginAvailabilitySnapshot.for_trained_operator(create_catalog_service())
     state = CompositionState(source=None, nodes=(), edges=(), outputs=(), metadata=PipelineMetadata(), version=1)
-    with pytest.raises(AuditIntegrityError, match="must be an exact dict"):
+    with pytest.raises(AuditIntegrityError, match="owned Composer message"):
         build_abandonment_review(
             request="Review the visible inventory.",
             state=state,
@@ -191,7 +200,7 @@ def test_abandonment_review_refuses_tool_mapping_without_an_origin() -> None:
             request_scope=(None, None, "review"),
             registration_revision=1,
         )
-    with pytest.raises(CorruptDiscoveryResultError, match="must be an exact dict"):
+    with pytest.raises(CorruptDiscoveryResultError, match="owned Composer message"):
         project_request_messages([row], frozenset())
 
 
@@ -215,16 +224,15 @@ def abandonment_review():
 
 
 def test_abandonment_projected_transcript_content_requires_exact_text(abandonment_review, monkeypatch):
-    from elspeth.web.composer.prompt_guard_rendering import json_content_parts
 
     schema = _stored_csv_schema()
     schema_content = json.dumps(_completed(success=True, data=schema))
     messages = [
-        build_tool_result_message("schema", schema_content, json_content_parts(schema_content), _origin("get_plugin_schema")),
-        build_tool_result_message("state", "{}", json_content_parts("{}"), _origin("get_pipeline_state")),
-        {"role": "assistant", "content": "These are the visible fields."},
+        ToolResultMessage("schema", schema_content, json_content_parts(schema_content), _origin("get_plugin_schema")),
+        ToolResultMessage("state", "{}", json_content_parts("{}"), _origin("get_pipeline_state")),
+        AssistantMessage("These are the visible fields."),
     ]
-    projected = detach_prompt_guard_evidence(project_request_messages(messages, frozenset())).messages
+    projected = lower_for_provider(project_request_messages(messages, frozenset())).messages
     contents = [row["content"] for row in projected]
     assert all(type(content) is str for content in contents)
     assert contents[0] != schema_content
@@ -238,12 +246,12 @@ def test_abandonment_projected_transcript_content_requires_exact_text(abandonmen
     assert visible == [hint["text"] for hint in schema["composer_hints"] if not hint["requires_tools"]]
     assert gated not in visible
     with_inspect = project_request_messages(messages, frozenset({"inspect_source"}))
-    assert gated in json.loads(with_inspect[0]["content"])["data"]["composer_hints"]
+    assert gated in json.loads(with_inspect[0].content)["data"]["composer_hints"]
 
     def with_malformed_projection(rows, offered):
         delivered = project_request_messages(rows, offered)
         # Only the delivery copy changes. The original stays eligible for review.
-        delivered[-1]["content"] = [{"type": "text", "text": "These are the visible fields."}]
+        delivered[-1] = AssistantMessage(("These are the visible fields.",))
         return delivered
 
     monkeypatch.setattr(hint_projection, "project_request_messages", with_malformed_projection)
@@ -252,7 +260,7 @@ def test_abandonment_projected_transcript_content_requires_exact_text(abandonmen
 
 
 @pytest_asyncio.fixture
-async def tool_call_replays(tmp_path: Path) -> list[dict[str, Any]]:
+async def tool_call_replays(tmp_path: Path) -> list[AssistantMessage]:
     from elspeth.web.composer.pipeline_planner import _assistant_tool_calls_message, _parse_response_tool_calls
     from tests.unit.web.composer.test_pipeline_planner import _response
 
@@ -265,7 +273,7 @@ async def tool_call_replays(tmp_path: Path) -> list[dict[str, Any]]:
     for blocks in (None, thinking):
         response = _make_llm_response(tool_calls=[{"id": "composer-state", "name": "get_pipeline_state", "arguments": {}}])
         response.choices[0].message.__dict__["thinking_blocks"] = blocks
-        messages: list[dict[str, Any]] = []
+        messages: list[ComposerMessage] = []
         await service._dispatch_tool_batch(
             call_model=_CallModelOutcome(_admit_composer_llm_completion(response)),
             state=state,
@@ -294,7 +302,8 @@ async def tool_call_replays(tmp_path: Path) -> list[dict[str, Any]]:
             discovery_turns_used=0,
             failed_turn=None,
         )
-        assert ("thinking_blocks" in messages[0]) == (blocks is not None)
+        assert isinstance(messages[0], AssistantMessage)
+        assert (messages[0].thinking is not None) == (blocks is not None)
         replays.append(messages[0])
 
     response = _response(("list_sources", {"_elspeth_no_arguments": True}), ("list_sinks", {}))
@@ -313,7 +322,7 @@ async def tool_call_replays(tmp_path: Path) -> list[dict[str, Any]]:
 
 @pytest.mark.asyncio
 async def test_abandonment_tool_call_and_function_require_exact_dicts(abandonment_review, tool_call_replays):
-    detached = detach_prompt_guard_evidence(tool_call_replays).messages
+    detached = lower_for_provider(tool_call_replays).messages
     for row in detached:
         calls = row["tool_calls"]
         assert type(calls) is list and calls
@@ -326,19 +335,29 @@ async def test_abandonment_tool_call_and_function_require_exact_dicts(abandonmen
     row = detached[0]
     (call,) = row["tool_calls"]
     function = call["function"]
-    for malformed in (UserDict(call), {"id": call["id"], "type": "function"}):
-        with pytest.raises(AuditIntegrityError, match=r"tool call lacks its admitted function$"):
-            abandonment_review([{**row, "tool_calls": [malformed]}])
-    for malformed in (UserDict(function), {"arguments": function["arguments"]}, {"name": function["name"]}):
-        with pytest.raises(AuditIntegrityError, match=r"tool call lacks its admitted function fields$"):
-            abandonment_review([{**row, "tool_calls": [{**call, "function": malformed}]}])
+    # Even a complete wire dictionary cannot stand in for an owned call.
+    for malformed in (
+        call,
+        UserDict(call),
+        {"id": call["id"], "type": "function"},
+        {**call, "function": UserDict(function)},
+        {**call, "function": {"arguments": function["arguments"]}},
+        {**call, "function": {"name": function["name"]}},
+    ):
+        with pytest.raises(AuditIntegrityError, match="Assistant requires owned tool calls"):
+            replace(tool_call_replays[0], tool_calls=(cast(Any, malformed),))
+    for missing in ("name", "arguments"):
+        fields = {"id": call["id"], **function}
+        del fields[missing]
+        with pytest.raises(TypeError, match=f"missing 1 required positional argument: '{missing}'"):
+            ToolCallRecord(**fields)
 
 
 @pytest.mark.asyncio
 async def test_abandonment_tool_name_and_arguments_require_exact_text(abandonment_review, tool_call_replays):
     from elspeth.web.composer.tool_error_payloads import INVALID_TOOL_ARGUMENTS_REDACTION_STATUS
 
-    detached = detach_prompt_guard_evidence(tool_call_replays).messages
+    detached = lower_for_provider(tool_call_replays).messages
     functions = [call["function"] for row in detached for call in row["tool_calls"]]
     assert all(type(function["name"]) is str and type(function["arguments"]) is str for function in functions)
     assert [function["name"] for function in functions] == [
@@ -359,24 +378,22 @@ async def test_abandonment_tool_name_and_arguments_require_exact_text(abandonmen
         function["arguments"] for function in functions
     ]
 
-    row = detached[0]
-    (call,) = row["tool_calls"]
+    class ForeignText(str):
+        pass
+
+    (original,) = tool_call_replays[0].tool_calls
+    assert type(original) is ToolCallRecord
     for field in ("name", "arguments"):
-        malformed = {**call, "function": {**call["function"], field: 7}}
-        with pytest.raises(AuditIntegrityError, match="tool function lacks its admitted name or argument text"):
-            abandonment_review([{**row, "tool_calls": [malformed]}])
+        for malformed in (7, ForeignText(functions[0][field])):
+            with pytest.raises(AuditIntegrityError, match="Invalid Composer tool call"):
+                replace(original, **{field: cast(Any, malformed)})
 
 
 @pytest.mark.parametrize("case", ["foreign-mapping", "missing-origin"])
 def test_prompt_guard_requires_exact_tool_rows(case: str) -> None:
-    row = build_tool_result_message("call_1", "{}", (), _origin("list_sources"))
-    if case == "foreign-mapping":
-        with pytest.raises(AuditIntegrityError, match="must be an exact dict"):
-            detach_prompt_guard_evidence([UserDict(row)])
-    else:
-        del row[TOOL_RESULT_ORIGIN_KEY]
-        with pytest.raises(AuditIntegrityError, match="lacks its origin record"):
-            detach_prompt_guard_evidence([row])
+    row = {"role": "tool", "tool_call_id": "call_1", "content": "{}"}
+    with pytest.raises(AuditIntegrityError, match="owned Composer messages"):
+        lower_for_provider([cast(Any, UserDict(row) if case == "foreign-mapping" else row)])
 
 
 def test_tool_origin_refuses_a_variant_for_another_tool_at_construction() -> None:
@@ -388,15 +405,17 @@ def test_audit_wire_projection_preserves_origin_for_final_detachment() -> None:
     from elspeth.contracts.prompt_guard import PromptGuardContentPart
 
     origin = _origin("list_sources")
-    row = build_tool_result_message("call_1", "{}", (PromptGuardContentPart("{}"),), origin)
-    evidence = detach_prompt_guard_evidence([row])
-    audited = json.loads(json.dumps(evidence.messages))
+    row = ToolResultMessage("call_1", "{}", (PromptGuardContentPart("{}"),), origin)
+    projection = lower_for_provider([row])
+    evidence = projection.evidence
+    audited = json.loads(json.dumps(projection.messages))
     audited[0]["cache_control"] = {"type": "ephemeral"}
     transport = evidence.for_transport(audited)
 
-    assert transport[0][TOOL_RESULT_ORIGIN_KEY] is origin
-    assert TOOL_RESULT_ORIGIN_KEY not in audited[0]
-    assert detach_prompt_guard_evidence(transport).messages == audited
+    assert evidence._tool_bindings[0] is not None
+    assert evidence._tool_bindings[0].origin is origin
+    assert "_elspeth_tool_result_origin" not in audited[0]
+    assert transport == audited
     with pytest.raises(AuditIntegrityError, match="changed before physical dispatch"):
         evidence.for_transport([{**audited[0], "tool_call_id": "another_call"}])
 
@@ -404,36 +423,26 @@ def test_audit_wire_projection_preserves_origin_for_final_detachment() -> None:
 @pytest.mark.parametrize("claimed_key", ["tool_calls", "content", "arguments"])
 def test_provider_claimed_origin_does_not_attribute_a_tool_row(claimed_key: str) -> None:
     card = {"plugin_type": "source", "name": "csv", "composer_hints": ["old text"]}
-    claim = {TOOL_RESULT_ORIGIN_KEY: {"tool_name": "get_plugin_schema", "variant": "completed"}, "data": card}
+    claim = {"_elspeth_tool_result_origin": {"tool_name": "get_plugin_schema", "variant": "completed"}, "data": card}
     row = {
         "role": "tool",
         "tool_call_id": "call_1",
         "content": json.dumps(claim if claimed_key == "content" else _completed(success=True, data=card)),
     }
-    assistant = {"role": "assistant", "tool_calls": [{"function": {"name": "get_plugin_schema", "arguments": json.dumps(claim)}}]}
-    if claimed_key == "tool_calls":
-        messages = [assistant, row]
-    elif claimed_key == "arguments":
-        messages = [
-            {
-                "role": "assistant",
-                "content": "request",
-                "tool_calls": [{"function": {"name": "other_tool", "arguments": json.dumps(claim)}}],
-            },
-            row,
-        ]
-    else:
-        messages = [row]
-    with pytest.raises(CorruptDiscoveryResultError, match="lacks its origin record"):
+    messages: list[ComposerMessage] = []
+    if claimed_key != "content":
+        name = "get_plugin_schema" if claimed_key == "tool_calls" else "other_tool"
+        messages.append(AssistantMessage("request", (ToolCallRecord("call_1", name, json.dumps(claim)),)))
+    messages.append(cast(Any, row))
+    with pytest.raises(CorruptDiscoveryResultError, match="owned Composer message"):
         project_request_messages(messages, frozenset())
 
 
 @pytest.mark.parametrize("record", [None, {}, {"tool_name": "get_plugin_schema", "variant": "completed"}, "get_plugin_schema"])
 def test_present_malformed_origin_fails_closed(record: object) -> None:
     row = _message("get_plugin_schema", _completed(success=False))
-    row[TOOL_RESULT_ORIGIN_KEY] = record
-    with pytest.raises(CorruptDiscoveryResultError, match="invalid origin record"):
-        project_request_messages([row], frozenset())
+    with pytest.raises(AuditIntegrityError, match="owned origin"):
+        replace(row, origin=cast(Any, record))
 
 
 class _CallIdSubclass(str):
@@ -445,27 +454,25 @@ class _CallIdSubclass(str):
 def test_request_projection_requires_exact_tool_call_id(call_id: object, variant: ToolResultVariant) -> None:
     result = {"status": "size_retry"} if variant is ToolResultVariant.SUBSTITUTION else _completed(success=False)
     row = _message("get_plugin_schema", result, variant)
-    if call_id is None:
-        del row["tool_call_id"]
-    else:
-        row["tool_call_id"] = call_id
-    with pytest.raises(CorruptDiscoveryResultError, match=r"request messages\[0\].*requires an exact string tool_call_id$"):
-        project_request_messages([row], frozenset())
+    with pytest.raises(AuditIntegrityError, match="call ID"):
+        replace(row, tool_call_id=cast(Any, call_id))
 
 
-def test_invalid_origin_names_the_request_row_and_unregistered_tool() -> None:
+def test_unowned_row_names_the_request_position_without_disclosing_its_fields() -> None:
     tool_name = "sample_unknown_tool"
     call_id = "sample-provider-call-687"
-    row = _message(tool_name, _completed(success=False))
-    row[TOOL_RESULT_ORIGIN_KEY] = {"tool_name": tool_name, "variant": "invalid"}
-    row["tool_call_id"] = call_id
+    row = {
+        "role": "tool",
+        "tool_call_id": call_id,
+        "content": "{}",
+        "_elspeth_tool_result_origin": {"tool_name": tool_name, "variant": "invalid"},
+    }
 
-    with pytest.raises(CorruptDiscoveryResultError, match="invalid origin record") as caught:
-        project_request_messages([{"role": "user", "content": "request"}, row], frozenset())
+    with pytest.raises(CorruptDiscoveryResultError, match="owned Composer message") as caught:
+        project_request_messages([UserMessage("request"), cast(Any, row)], frozenset())
 
     message = str(caught.value)
     assert "request messages[1]" in message
-    assert "<unregistered tool>" in message
     assert tool_name not in message
     assert call_id not in message
 
@@ -478,7 +485,7 @@ def test_advisor_and_hatch_events_use_the_server_result_origin() -> None:
         (event,) = json.loads(projected.provider_json)["events"]
         assert event["tool_name"] == "get_plugin_schema"
         assert event["result_variant"] == ToolResultVariant.COMPLETED.value
-        assert TOOL_RESULT_ORIGIN_KEY not in event
+        assert "_elspeth_tool_result_origin" not in event
 
 
 @pytest.mark.parametrize("construction", ["dict", "unpack", "update", "copy"])
@@ -495,7 +502,7 @@ def test_transcript_owner_requires_origin_on_newly_observed_tool_row(constructio
         row = fields.copy()
         row["content"] = '{"different": true}'
     owner = AdvisorTranscriptOwner(request="request")
-    with pytest.raises(AuditIntegrityError, match="lacks its origin record"):
+    with pytest.raises(AuditIntegrityError, match="owned Composer message"):
         owner.observe_messages([row])
 
 
@@ -703,7 +710,7 @@ def test_mutation_failure_without_schema_attachment_has_no_card(name: str) -> No
 def test_size_substitution_rebinds_the_origin_and_passes() -> None:
     row = _message("get_plugin_schema", _completed(success=False))
     stubbed = stubbed_tool_message(row)
-    assert stubbed[TOOL_RESULT_ORIGIN_KEY] == _origin("get_plugin_schema", ToolResultVariant.SUBSTITUTION)
+    assert stubbed.origin == _origin("get_plugin_schema", ToolResultVariant.SUBSTITUTION)
     assert project_request_messages([stubbed], frozenset()) == [stubbed]
 
 
@@ -712,7 +719,7 @@ def test_failure_attachment_projects_canonical_schema_hints() -> None:
     result = _completed(success=False)
     result["plugin_schemas"] = {"source/csv": card}
     projected = project_request_messages([_message("set_source", result)], frozenset())[0]
-    hints = json.loads(projected["content"])["plugin_schemas"]["source/csv"]["composer_hints"]
+    hints = json.loads(projected.content)["plugin_schemas"]["source/csv"]["composer_hints"]
     assert hints
     assert hints == [hint["text"] for hint in card["composer_hints"] if not hint["requires_tools"]]
 
@@ -733,20 +740,21 @@ def test_filtered_schema_preserves_the_producers_reference_partition() -> None:
         execute_tool("get_plugin_schema", {"plugin_type": "source", "name": "csv"}, _empty_state(), view, plugin_snapshot=snapshot),
     )
     content = serialize_admitted_discovery_result(result)
-    row = _message("get_plugin_schema", json.loads(content))
     original_parts = tool_result_content_parts(result, content)
-    row[PROMPT_GUARD_CONTENT_PARTS_KEY] = original_parts
+    row = ToolResultMessage("call_1", content, original_parts, _origin("get_plugin_schema"))
     offered = frozenset(tool for hint in schema.composer_hints for tool in hint.requires_tools)
     fully_offered = project_request_messages([row], offered)[0]
-    assert json.loads(fully_offered["content"])["data"]["composer_hints"] == [hint.text for hint in schema.composer_hints]
+    assert json.loads(fully_offered.content)["data"]["composer_hints"] == [hint.text for hint in schema.composer_hints]
     with pytest.raises(CorruptDiscoveryResultError, match="owned wire contract"):
         project_request_messages([fully_offered], offered)
     projected = project_request_messages([row], offered - {"inspect_source"})[0]
-    assert projected["content"] != content
-    reference = [part for part in projected[PROMPT_GUARD_CONTENT_PARTS_KEY] if part.trust is PromptGuardTrust.REFERENCE]
+    assert isinstance(projected, ToolResultMessage) and projected.content_parts is not None
+    assert row.content == content and row.content_parts == original_parts
+    assert projected.content != content
+    reference = [part for part in projected.content_parts if part.trust is PromptGuardTrust.REFERENCE]
     assert len(reference) == 1
-    assert json.loads(reference[0].text) == json.loads(projected["content"])["data"]
-    assert "".join(part.text for part in projected[PROMPT_GUARD_CONTENT_PARTS_KEY]) == projected["content"]
+    assert json.loads(reference[0].text) == json.loads(projected.content)["data"]
+    assert "".join(part.text for part in projected.content_parts) == projected.content
 
 
 def test_delivery_refuses_none_as_an_offer() -> None:
@@ -893,11 +901,11 @@ def test_unrecognized_redaction_status_is_refused_even_with_a_valid_outcome() ->
         project_hatch_transcript(transcript, frozenset())
 
 
-@pytest.mark.parametrize("origin_fields", [{}, {TOOL_RESULT_ORIGIN_KEY: "get_pipeline_state"}], ids=["missing", "invalid"])
+@pytest.mark.parametrize("origin_fields", [{}, {"_elspeth_tool_result_origin": "get_pipeline_state"}], ids=["missing", "invalid"])
 def test_stubbing_refuses_missing_or_invalid_tool_origin(origin_fields: dict[str, object]) -> None:
     row = {"role": "tool", "tool_call_id": "call_1", "content": "result", **origin_fields}
 
-    with pytest.raises(AuditIntegrityError, match=r"tool result.*origin"):
+    with pytest.raises(AuditIntegrityError, match="owned tool message"):
         stubbed_tool_message(row)
 
 
@@ -1159,8 +1167,8 @@ def test_planner_schema_and_terminal_feedback_project_contract_hints() -> None:
     feedback = {"success": False, "validation": {"is_valid": False, "errors": [{"plugin_contracts": [contract]}]}}
     terminal_row = _message("emit_pipeline_proposal", feedback, ToolResultVariant.TERMINAL_FEEDBACK)
     projected = project_request_messages([schema_row, terminal_row], frozenset())
-    schema_hints = json.loads(projected[0]["content"])["data"]["composer_hints"]
-    feedback_hints = json.loads(projected[1]["content"])["validation"]["errors"][0]["plugin_contracts"][0]["composer_hints"]
+    schema_hints = json.loads(projected[0].content)["data"]["composer_hints"]
+    feedback_hints = json.loads(projected[1].content)["validation"]["errors"][0]["plugin_contracts"][0]["composer_hints"]
     assert schema_hints == feedback_hints == ["Keep"]
 
 
@@ -1175,5 +1183,5 @@ def test_old_string_hint_in_attributed_schema_is_refused() -> None:
 
 def test_server_origin_is_removed_from_wire_message() -> None:
     row = _message("get_plugin_schema", _completed(success=False))
-    wire = detach_prompt_guard_evidence([row]).messages
-    assert TOOL_RESULT_ORIGIN_KEY not in wire[0]
+    wire = lower_for_provider([row]).messages
+    assert "_elspeth_tool_result_origin" not in wire[0]

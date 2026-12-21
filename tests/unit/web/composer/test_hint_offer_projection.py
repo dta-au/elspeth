@@ -9,13 +9,15 @@ from inspect import signature
 import pytest
 
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
-from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
+from elspeth.contracts.composer_messages import ToolResultMessage
+from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 from elspeth.web.catalog.protocol import PluginKind
 from elspeth.web.composer.discovery_cache import make_cache_key
 from elspeth.web.composer.hint_requirements import COMPOSER_TOOL_NAMES, validate_hint_requirements
 from elspeth.web.composer.pipeline_planner import planner_tool_definitions
+from elspeth.web.composer.prompt_guard_rendering import json_content_parts
 from elspeth.web.composer.provider_gateway import composer_loop_tool_definitions
 from elspeth.web.composer.tools._dispatch import get_tool_definitions
 from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA_RESPONSE_CONTRACT
@@ -122,22 +124,20 @@ def test_request_projection_drops_unoffered_hint_and_preserves_stored_bytes() ->
             "data": PLUGIN_SCHEMA_RESPONSE_CONTRACT.admit(card).to_wire(),
         }
     ).encode()
-    original = {
-        "role": "tool",
-        "tool_call_id": "call_1",
-        "content": stored_bytes.decode(),
-        TOOL_RESULT_ORIGIN_KEY: ToolResultOrigin("get_plugin_schema", ToolResultVariant.COMPLETED),
-    }
+    content = stored_bytes.decode()
+    original = ToolResultMessage(
+        "call_1", content, json_content_parts(content), ToolResultOrigin("get_plugin_schema", ToolResultVariant.COMPLETED)
+    )
     messages = [original]
     projected = module.project_request_messages(messages, frozenset({"inspect_source"}))
-    hints = json.loads(projected[0]["content"])["data"]["composer_hints"]
+    hints = json.loads(projected[0].content)["data"]["composer_hints"]
     assert one_hint(card.composer_hints, "Call inspect_source before declaring").text in hints
     omitted = one_hint(card.composer_hints, "In observed mode, call request_interpretation_review")
     assert omitted.requires_tools == frozenset({"request_interpretation_review"})
     assert omitted.to_wire() in json.loads(stored_bytes)["data"]["composer_hints"]
     assert omitted.text not in hints
     assert one_hint(card.composer_hints, "inspect_source returns raw observed_headers").text in hints
-    assert messages[0]["content"].encode() == stored_bytes
+    assert messages[0].content.encode() == stored_bytes
 
 
 def test_recovery_reply_quotes_projected_copy_and_preserves_stored_event() -> None:
@@ -157,22 +157,20 @@ def test_recovery_reply_quotes_projected_copy_and_preserves_stored_event() -> No
             "data": PLUGIN_SCHEMA_RESPONSE_CONTRACT.admit(card).to_wire(),
         }
     )
-    stored_event = {
-        "role": "tool",
-        "tool_call_id": "call_1",
-        "content": event_bytes,
-        TOOL_RESULT_ORIGIN_KEY: ToolResultOrigin("get_plugin_schema", ToolResultVariant.COMPLETED),
-    }
+    content = event_bytes
+    stored_event = ToolResultMessage(
+        "call_1", content, json_content_parts(content), ToolResultOrigin("get_plugin_schema", ToolResultVariant.COMPLETED)
+    )
     offer = frozenset(tool["function"]["name"] for tool in recovery_tool_definitions(ToolContractDialect.NONE))
     request_copy = module.project_request_messages([stored_event], offer)
     reply = _reply_stage_messages(request_copy)
-    quoted_records = [record for message in reply for record in _reply_only_protocol_records(message["content"])]
+    quoted_records = [record for message in reply for record in _reply_only_protocol_records(message.content)]
     [quoted_tool] = [record for record in quoted_records if record["role"] == "tool"]
     hints = json.loads(quoted_tool["content"])["data"]["composer_hints"]
     assert one_hint(card.composer_hints, "Declare the runtime (normalized) header name").text in hints
     assert one_hint(card.composer_hints, "inspect_source returns raw observed_headers").text not in hints
     assert one_hint(card.composer_hints, "Call inspect_source before declaring").text not in hints
-    assert stored_event["content"] == event_bytes
+    assert stored_event.content == event_bytes
 
 
 def test_unrelated_json_field_named_composer_hints_is_not_a_card() -> None:
@@ -226,17 +224,15 @@ def test_real_source_discovery_is_projected_for_each_receiving_offer(path: str) 
         offered = frozenset(tool["function"]["name"] for tool in recovery_tool_definitions(ToolContractDialect.NONE))
     else:
         offered = frozenset(tool["name"] for tool in _build_tool_defs())
-    original = {
-        "role": "tool",
-        "tool_call_id": "call_1",
-        "content": json.dumps(payload),
-        TOOL_RESULT_ORIGIN_KEY: ToolResultOrigin("get_plugin_schema", ToolResultVariant.COMPLETED),
-    }
+    content = json.dumps(payload)
+    original = ToolResultMessage(
+        "call_1", content, json_content_parts(content), ToolResultOrigin("get_plugin_schema", ToolResultVariant.COMPLETED)
+    )
     if path == "mcp":
         projected = module.project_wire_result(payload, offered, "get_plugin_schema", ToolResultVariant.COMPLETED)
     else:
         message = module.project_request_messages([original], offered)[0]
-        projected = json.loads(message["content"])
+        projected = json.loads(message.content)
     hints = projected["data"]["composer_hints"]
     expected = [hint["text"] for hint in csv_card["composer_hints"] if set(hint["requires_tools"]) <= offered]
     assert hints == expected

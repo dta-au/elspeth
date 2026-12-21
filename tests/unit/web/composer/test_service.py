@@ -28,17 +28,17 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.composer_audit import ComposerToolStatus, ToolArgumentErrorCategory
+from elspeth.contracts.composer_messages import ComposerMessage, UserMessage, lower_for_provider
 from elspeth.contracts.composer_progress import ComposerProgressEvent
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_freeze, deep_thaw
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.prompt_guard import (
+    DetachedPromptGuardEvidence,
     PromptGuardCall,
     PromptGuardCallResult,
-    PromptGuardContentPart,
     PromptGuardDecision,
     PromptGuardRequest,
-    PromptGuardToolArgumentParts,
 )
 from elspeth.core.canonical import canonical_json
 from elspeth.web import async_workers
@@ -58,9 +58,9 @@ from elspeth.web.composer.prompt_guard import PromptGuardMount, PromptGuardRefus
 from elspeth.web.composer.prompt_guard_clients import AzurePromptGuardClient
 from elspeth.web.composer.proposals import build_tool_proposal_summary
 from elspeth.web.composer.protocol import (
-    COMPOSER_HISTORY_USER_AUTHORED_KEY,
     ComposerAdmissionRefused,
     ComposerConvergenceError,
+    ComposerHistoryMessage,
     ComposerPluginCrashError,
     ComposerResult,
     ComposerRuntimePreflightError,
@@ -1164,14 +1164,7 @@ def _composer_to_thread_uses_test_worker(monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 def test_freeform_planner_context_preserves_every_authenticated_request() -> None:
-    messages = [
-        {
-            "role": "user",
-            "content": f"request-{index}",
-            COMPOSER_HISTORY_USER_AUTHORED_KEY: True,
-        }
-        for index in range(10)
-    ]
+    messages: list[ComposerHistoryMessage] = [UserMessage(f"request-{index}", user_authored=True) for index in range(10)]
 
     context = _freeform_planner_conversation_context("Build the requested pipeline.", messages)
 
@@ -1213,13 +1206,7 @@ def test_freeform_planner_context_preserves_every_authenticated_request() -> Non
 def test_freeform_planner_context_reaches_every_admitted_referential_form(message: str) -> None:
     context = _freeform_planner_conversation_context(
         message,
-        [
-            {
-                "role": "user",
-                "content": "Route rows with amount > 500 to high_value.",
-                COMPOSER_HISTORY_USER_AUTHORED_KEY: True,
-            }
-        ],
+        [UserMessage("Route rows with amount > 500 to high_value.", user_authored=True)],
     )
 
     assert context is not None
@@ -1238,29 +1225,16 @@ def test_freeform_planner_context_reaches_every_admitted_referential_form(messag
 def test_freeform_planner_context_does_not_override_self_contained_current_intent(message: str) -> None:
     context = _freeform_planner_conversation_context(
         message,
-        [{"role": "user", "content": "Route rows with amount > 500 to high_value."}],
+        [UserMessage("Route rows with amount > 500 to high_value.")],
     )
 
     assert context is None
 
 
-def test_freeform_planner_context_present_but_invalid_authorship_marker_crashes() -> None:
-    """The marker is NotRequired[Literal[True]]: absence skips the entry, but a
-    PRESENT non-True value (e.g. None) is a broken first-party contract and must
-    raise instead of being folded into the absent path by a ``.get()`` default."""
-    from elspeth.web.composer.invariants import InvariantError
-
-    with pytest.raises(InvariantError, match="user-authorship marker is malformed"):
-        _freeform_planner_conversation_context(
-            "Build the requested pipeline.",
-            [
-                {
-                    "role": "user",
-                    "content": "Route rows with amount > 500 to high_value.",
-                    COMPOSER_HISTORY_USER_AUTHORED_KEY: None,  # type: ignore[typeddict-item]
-                }
-            ],
-        )
+def test_freeform_planner_context_rejects_invalid_authorship_before_admission() -> None:
+    """An explicit null must never be folded into the default unauthored path."""
+    with pytest.raises(AuditIntegrityError, match="Invalid Composer user message"):
+        UserMessage("Route rows with amount > 500 to high_value.", user_authored=cast(bool, None))
 
 
 class TestComposerTextOnlyResponse:
@@ -1875,9 +1849,7 @@ class TestComposerSingleToolCall:
             *,
             provider_custody: object | None = None,
             credential_state: object | None = None,
-            prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-            prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-            prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+            prompt_guard_evidence: DetachedPromptGuardEvidence,
         ) -> Any:
             return responses.pop(0)
 
@@ -1966,9 +1938,7 @@ class TestComposerSingleToolCall:
             *,
             provider_custody: object | None = None,
             credential_state: object | None = None,
-            prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-            prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-            prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+            prompt_guard_evidence: DetachedPromptGuardEvidence,
         ) -> Any:
             return responses.pop(0)
 
@@ -2897,9 +2867,7 @@ class TestComposerMultiTurnToolCalls:
             *,
             provider_custody: object | None = None,
             credential_state: object | None = None,
-            prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-            prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-            prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+            prompt_guard_evidence: DetachedPromptGuardEvidence,
         ) -> Any:
             provider_contexts.append([dict(item) for item in messages])
             return replies[len(provider_contexts) - 1]
@@ -2965,7 +2933,7 @@ class TestComposerMultiTurnToolCalls:
         # Recoverable is not rendered and not replayed: the row stays out of the
         # chat view and out of later provider history.
         assert withheld[0] not in _composer_conversation_messages(stored)
-        assert all(item["content"] != "Looks ready." for item in _composer_chat_history(stored))
+        assert all(item.content != "Looks ready." for item in _composer_chat_history(stored))
 
     @pytest.mark.asyncio
     async def test_advisor_outage_on_the_first_pass_does_not_delete_the_models_reply(self) -> None:
@@ -3049,7 +3017,7 @@ class TestComposerMultiTurnToolCalls:
         public_rows = _composer_conversation_or_tool_messages(stored)
         assert withheld[0] not in public_rows
         assert all(row.content != "Looks ready." and row.raw_content != "Looks ready." for row in public_rows)
-        assert all(item["content"] != "Looks ready." for item in _composer_chat_history(stored))
+        assert all(item.content != "Looks ready." for item in _composer_chat_history(stored))
         terminal = [
             row
             for row in stored
@@ -3321,7 +3289,7 @@ class TestComposerMultiTurnToolCalls:
         for candidate in ("Looks ready to me.", "Pipeline is ready."):
             assert candidate not in result.message
             assert all(row.content != candidate and row.raw_content != candidate for row in public_rows)
-            assert all(item["content"] != candidate for item in _composer_chat_history(stored))
+            assert all(item.content != candidate for item in _composer_chat_history(stored))
         passes = [
             row.tool_calls[0]["pass"]
             for row in stored
@@ -5816,14 +5784,14 @@ class TestComposerSamplingConfig:
             patch("litellm.acompletion", new_callable=AsyncMock, return_value=completion) as mock_acomp,
         ):
             await service._provider_gateway._call_llm_with_audit(
-                [{"role": "user", "content": "Hello"}],
+                [UserMessage("Hello")],
                 [],
                 timeout=5.0,
                 recorder=recorder,
                 provider_custody=owner.mint(ProviderInvocationFamily.PRIMARY),
             )
             await service._provider_gateway._call_text_llm_with_audit(
-                [{"role": "user", "content": "Hello"}],
+                [UserMessage("Hello")],
                 timeout=5.0,
                 recorder=recorder,
                 provider_custody=owner.mint(ProviderInvocationFamily.PRIMARY),
@@ -5886,7 +5854,7 @@ class TestComposerSamplingConfig:
             patch("litellm.acompletion", new_callable=AsyncMock, return_value=completion) as mock_acomp,
         ):
             await service._provider_gateway._call_llm_with_audit(
-                [{"role": "user", "content": "Hello"}],
+                [UserMessage("Hello")],
                 [],
                 timeout=5.0,
                 recorder=recorder,
@@ -5912,7 +5880,7 @@ class TestComposerSamplingConfig:
             patch("litellm.acompletion", new_callable=AsyncMock, return_value=completion) as mock_acomp,
         ):
             await service._provider_gateway._call_text_llm_with_audit(
-                [{"role": "user", "content": "explain"}],
+                [UserMessage("explain")],
                 timeout=5.0,
                 recorder=recorder,
                 provider_custody=owner.mint(ProviderInvocationFamily.PRIMARY),
@@ -5935,7 +5903,7 @@ class TestComposerSamplingConfig:
             patch("litellm.acompletion", new_callable=AsyncMock, return_value=completion) as mock_acomp,
         ):
             await service._provider_gateway._call_text_llm_with_audit(
-                [{"role": "user", "content": "explain"}],
+                [UserMessage("explain")],
                 timeout=5.0,
                 recorder=recorder,
                 provider_custody=owner.mint(ProviderInvocationFamily.PRIMARY),
@@ -6435,7 +6403,7 @@ class TestComposerAvailabilityAndBadRequest:
 
         if call_path == "ordinary":
             monkeypatch.setattr(service._provider_gateway, "_call_llm", fail_completion)
-            call = service._provider_gateway._call_llm_with_audit([{"role": "user", "content": "Hello"}], [], timeout=5, recorder=recorder)
+            call = service._provider_gateway._call_llm_with_audit([UserMessage("Hello")], [], timeout=5, recorder=recorder)
         else:
             monkeypatch.setattr("elspeth.web.composer.provider_gateway._litellm_acompletion", fail_completion)
             if call_path == "advisor":
@@ -6444,9 +6412,7 @@ class TestComposerAvailabilityAndBadRequest:
                     recorder=recorder,
                 )
             else:
-                call = service._provider_gateway._call_text_llm_with_audit(
-                    [{"role": "user", "content": "Explain this run"}], timeout=5, recorder=recorder
-                )
+                call = service._provider_gateway._call_text_llm_with_audit([UserMessage("Explain this run")], timeout=5, recorder=recorder)
 
         with pytest.raises(LiteLLMTimeout):
             await call
@@ -9856,7 +9822,7 @@ class TestAttemptProofRepair:
         )
         assert type(absent) is ProofNotApplicable
         state = self._state_with_blocking_csv(schema={"mode": "observed"})
-        messages: list[dict[str, Any]] = []
+        messages: list[ComposerMessage] = []
         outcome = self.service._completion._attempt_proof_repair(
             proof=self._evaluated_proof(state),
             llm_messages=messages,
@@ -9880,7 +9846,7 @@ class TestAttemptProofRepair:
     def test_returns_blocked_when_budget_exhausted(self) -> None:
 
         state = self._state_with_blocking_csv()
-        messages: list[dict[str, Any]] = []
+        messages: list[ComposerMessage] = []
         outcome = self.service._completion._attempt_proof_repair(
             proof=self._evaluated_proof(state),
             llm_messages=messages,
@@ -9892,7 +9858,7 @@ class TestAttemptProofRepair:
 
     def test_appends_repair_message_when_blocking(self) -> None:
         state = self._state_with_blocking_csv()
-        messages: list[dict[str, Any]] = []
+        messages: list[ComposerMessage] = []
         outcome = self.service._completion._attempt_proof_repair(
             proof=self._evaluated_proof(state),
             llm_messages=messages,
@@ -9902,19 +9868,20 @@ class TestAttemptProofRepair:
         assert outcome.blocking_diagnostics
         assert len(messages) == 1
         msg = messages[0]
-        assert msg["role"] == "user"
-        assert "csv_fixed_schema_omits_observed_columns" in msg["content"]
-        assert "Suggested repair" in msg["content"]
-        assert "preview_pipeline" in msg["content"]
-        assert "Re-check the user's active request" in msg["content"]
-        assert "If the user's active request authorizes changes" in msg["content"]
-        assert "answer that request without changing the pipeline" in msg["content"]
+        assert isinstance(msg, UserMessage)
+        assert msg.role == "user"
+        assert "csv_fixed_schema_omits_observed_columns" in msg.content
+        assert "Suggested repair" in msg.content
+        assert "preview_pipeline" in msg.content
+        assert "Re-check the user's active request" in msg.content
+        assert "If the user's active request authorizes changes" in msg.content
+        assert "answer that request without changing the pipeline" in msg.content
 
     def test_duplicate_header_repair_payload_withholds_raw_header_values(self) -> None:
         sentinel = "ELSPETH_DUPLICATE_HEADER_SENTINEL_7F3A"
         self._replace_blob_content((f"order_id,{sentinel},{sentinel},price\nO-1,Alice,Smith,49.95\n").encode())
         state = self._state_with_blocking_csv(schema={"mode": "observed"})
-        messages: list[dict[str, Any]] = []
+        messages: list[ComposerMessage] = []
 
         outcome = self.service._completion._attempt_proof_repair(
             proof=self._evaluated_proof(state),
@@ -9924,7 +9891,8 @@ class TestAttemptProofRepair:
 
         assert outcome.action == "repair_injected"
         assert any(d["code"] == "csv_duplicate_headers" for d in outcome.blocking_diagnostics)
-        provider_payload = messages[0]["content"]
+        assert isinstance(messages[0], UserMessage)
+        provider_payload = messages[0].content
         durable_diagnostics = repr(outcome.blocking_diagnostics)
         assert sentinel not in provider_payload
         assert sentinel not in durable_diagnostics
@@ -9954,7 +9922,7 @@ class TestAttemptProofRepair:
         )
         monkeypatch.setattr(generation_module, "inspect_csv_source_content", lambda **_kwargs: raw_facts)
         state = self._state_with_blocking_csv(schema={"mode": "observed"})
-        messages: list[dict[str, Any]] = []
+        messages: list[ComposerMessage] = []
 
         outcome = self.service._completion._attempt_proof_repair(
             proof=self._evaluated_proof(state),
@@ -9966,7 +9934,7 @@ class TestAttemptProofRepair:
         serialized_provider_content = json.dumps(
             {
                 "blocking_diagnostic": deep_thaw(duplicate),
-                "provider_message": messages[0],
+                "provider_message": lower_for_provider(messages).messages[0],
             },
             sort_keys=True,
         )
@@ -9976,12 +9944,13 @@ class TestAttemptProofRepair:
         assert duplicate["evidence_locator"]["duplicate_header_column_count"] == 2
         assert tuple(duplicate["evidence_locator"]["duplicate_header_positions"]) == (2, 3)
         assert duplicate["evidence_locator"]["header_values_redacted"] is True
-        assert "re-upload" in messages[0]["content"]
-        assert "field_mapping" not in messages[0]["content"]
+        assert isinstance(messages[0], UserMessage)
+        assert "re-upload" in messages[0].content
+        assert "field_mapping" not in messages[0].content
 
     def test_second_repair_preserves_request_authority(self) -> None:
         state = self._state_with_blocking_csv()
-        messages: list[dict[str, Any]] = []
+        messages: list[ComposerMessage] = []
         # Simulate one already-used repair turn
         outcome = self.service._completion._attempt_proof_repair(
             proof=self._evaluated_proof(state),
@@ -9989,8 +9958,9 @@ class TestAttemptProofRepair:
             repair_turns_used=1,
         )
         assert outcome.action == "repair_injected"
-        assert "If the user's active request authorizes changes" in messages[0]["content"]
-        assert "answer that request without changing the pipeline" in messages[0]["content"]
+        assert isinstance(messages[0], UserMessage)
+        assert "If the user's active request authorizes changes" in messages[0].content
+        assert "answer that request without changing the pipeline" in messages[0].content
 
     def test_repair_does_not_catch_plugin_exceptions(self) -> None:
         """Plugin exceptions must propagate — the repair gate only handles configs.
@@ -10031,7 +10001,7 @@ class TestAttemptProofRepair:
             }
             for i in range(5)
         ]
-        messages: list[dict[str, Any]] = []
+        messages: list[ComposerMessage] = []
         outcome = self.service._completion._attempt_proof_repair(
             proof=ProofEvaluated(tuple(fake_blockers)),
             llm_messages=messages,
@@ -10039,7 +10009,8 @@ class TestAttemptProofRepair:
         )
         assert outcome.action == "repair_injected"
         assert len(messages) == 1
-        body = messages[0]["content"]
+        assert isinstance(messages[0], UserMessage)
+        body = messages[0].content
         # First three blockers rendered.
         assert "fake_blocker_0" in body
         assert "fake_blocker_1" in body

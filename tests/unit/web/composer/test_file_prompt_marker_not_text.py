@@ -116,7 +116,7 @@ def _state_context(state: CompositionState) -> str:
         plugin_snapshot=snapshot,
         schemas_loaded=frozenset(),
     )
-    content = message["content"]
+    content = message.content
     assert isinstance(content, str)
     assert content.startswith(STATE_CONTEXT_PREFIX + "\n")
     return content

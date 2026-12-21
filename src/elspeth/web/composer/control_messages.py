@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from elspeth.contracts.composer_messages import UserMessage
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import stable_hash
 
@@ -87,8 +88,8 @@ def replay_composer_control_message(
     writer_principal: str,
     content: str,
     tool_calls: Sequence[Mapping[str, Any]] | None,
-) -> dict[str, str] | None:
-    """Decode a durable control row into its exact provider message.
+) -> UserMessage | None:
+    """Decode a durable control row without granting human authorship.
 
     Non-control rows return ``None``.  A row that claims the control-message
     kind but violates the closed schema fails closed: silently dropping or
@@ -112,8 +113,8 @@ def replay_composer_control_message(
     if envelope["origin"] not in _CONTROL_ORIGIN_PROVIDER_ROLES:
         raise AuditIntegrityError("composer control audit envelope has an unsupported origin or provider role")
     expected_role = _CONTROL_ORIGIN_PROVIDER_ROLES[envelope["origin"]]
-    if envelope["provider_role"] != expected_role:
+    if expected_role != UserMessage.role or envelope["provider_role"] != expected_role:
         raise AuditIntegrityError("composer control audit envelope has an unsupported origin or provider role")
     if envelope["content_hash"] != _control_hash(envelope["origin"], content):
         raise AuditIntegrityError("composer control audit hash does not match stored content and provenance")
-    return {"role": expected_role, "content": content}
+    return UserMessage(content)

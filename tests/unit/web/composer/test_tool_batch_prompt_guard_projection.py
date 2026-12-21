@@ -18,13 +18,9 @@ import pytest_asyncio
 from sqlalchemy import select
 
 from elspeth.contracts.composer_audit import ComposerToolStatus, ToolArgumentErrorCategory
-from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
+from elspeth.contracts.composer_messages import ComposerMessage, ToolResultMessage, UserMessage
+from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.contracts.prompt_guard import (
-    PROMPT_GUARD_CONTENT_PARTS_KEY,
-    PROMPT_GUARD_TOOL_ARGUMENT_PARTS_KEY,
-    PROMPT_GUARD_TRUST_KEY,
-)
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.composer import provider_gateway, tool_batch
 from elspeth.web.composer import service as service_module
@@ -37,7 +33,6 @@ from elspeth.web.composer.prompt_guard_rendering import json_content_parts
 from elspeth.web.composer.provider_quota import ProviderInvocationFamily, ProviderInvocationOwner
 from elspeth.web.composer.service import ComposerServiceImpl, _reply_only_messages
 from elspeth.web.composer.state import SourceSpec
-from elspeth.web.composer.tool_result_message import build_tool_result_message
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.credential_guard import CredentialMaterialRefused
 from elspeth.web.prompt_guard_config import PromptGuardSettings
@@ -57,7 +52,6 @@ _USER = "Explain the neutral schema fields."
 _TOOL_ID = "feedback-call"
 _PRIMARY = "openai/gpt-4o"
 _ADVISOR = "openai/o3"
-_GUARD_METADATA = {PROMPT_GUARD_CONTENT_PARTS_KEY, PROMPT_GUARD_TOOL_ARGUMENT_PARTS_KEY, PROMPT_GUARD_TRUST_KEY, TOOL_RESULT_ORIGIN_KEY}
 
 
 @dataclass
@@ -71,7 +65,7 @@ class _Invocation:
     detector_text: str | None = None
     azure_requests: list[dict[str, Any]] = field(default_factory=list)
     sdk_requests: list[dict[str, Any]] = field(default_factory=list)
-    histories: list[list[dict[str, Any]]] = field(default_factory=list)
+    histories: list[list[ComposerMessage]] = field(default_factory=list)
     dispatches: list[_DispatchOutcome] = field(default_factory=list)
 
     def guard_checks(self) -> list[dict[str, Any]]:
@@ -172,7 +166,7 @@ async def _prepare_invocation(
         call_model: _CallModelOutcome,
         ctx: tool_batch.ToolBatchContext,
         acc: tool_batch.BatchAccumulator,
-        llm_messages: list[dict[str, Any]],
+        llm_messages: list[ComposerMessage],
     ) -> tuple[_DispatchOutcome, int]:
         result = await original_batch(call_model=call_model, ctx=ctx, acc=acc, llm_messages=llm_messages)
         current.histories.append(deepcopy(llm_messages))
@@ -209,7 +203,7 @@ def _completion(*, content: str | None = None, name: str | None = None, argument
 
 async def _produce_feedback(
     current: _Invocation, monkeypatch: pytest.MonkeyPatch, producer: Literal["advisor", "argument_error"]
-) -> tuple[dict[str, Any], str, int]:
+) -> tuple[ToolResultMessage, str, int]:
     # Persisted empty sessions enter the planner. Exercise the normal tool loop
     # against an ordinary existing draft while retaining its physical custody.
     state = _empty_state().with_source(
@@ -273,10 +267,11 @@ async def _produce_feedback(
     documents = "\n".join(document for request in current.azure_requests for document in request["documents"])
     assert needle in documents
     assert len(current.histories) == len(current.dispatches) == 1
-    tool = next(message for message in current.histories[0] if message["role"] == "tool")
-    assert tool["tool_call_id"] == _TOOL_ID
-    parts = tool[PROMPT_GUARD_CONTENT_PARTS_KEY]
-    assert "".join(part.text for part in parts) == tool["content"]
+    tool = next(message for message in current.histories[0] if isinstance(message, ToolResultMessage))
+    assert tool.tool_call_id == _TOOL_ID
+    parts = tool.content_parts
+    assert parts is not None
+    assert "".join(part.text for part in parts) == tool.content
     assert all(part.trust is None for part in parts)
     dispatch = current.dispatches[0]
     assert dispatch.state == state
@@ -289,19 +284,19 @@ async def _produce_feedback(
         assert payload["budget_used"] == 1 and payload["budget_remaining"] == 3
         assert payload["model"] == _ADVISOR
         assert payload["prompt_tokens"] == 3 and payload["completion_tokens"] == 2
-        assert tool["content"] == json.dumps(advisor_feedback_payload(payload))
-        assert {"budget_used", "budget_remaining"}.isdisjoint(json.loads(tool["content"]))
+        assert tool.content == json.dumps(advisor_feedback_payload(payload))
+        assert {"budget_used", "budget_remaining"}.isdisjoint(json.loads(tool.content))
         assert not dispatch.turn_has_mutation and not dispatch.turn_has_discovery
         assert dispatch.private_invocations[0].status is ComposerToolStatus.SUCCESS
     else:
-        assert tool["content"] == json.dumps({"error": error})
+        assert tool.content == json.dumps({"error": error})
         assert outcome.error_class == "ToolArgumentError"
         assert outcome.error_category is ToolArgumentErrorCategory.WIRE_NOT_OBJECT
         assert dispatch.turn_has_mutation and not dispatch.turn_has_discovery
         assert dispatch.private_invocations[0].status is ComposerToolStatus.ARG_ERROR
     calls = 2 if producer == "advisor" else 1
     assert len(current.sdk_requests) == calls
-    assert all(_GUARD_METADATA.isdisjoint(message) for request in current.sdk_requests for message in request["messages"])
+    assert all(not key.startswith("_elspeth_") for request in current.sdk_requests for message in request["messages"] for key in message)
     current.assert_settled_attempts(calls)
     return tool, needle, calls
 
@@ -313,10 +308,11 @@ async def test_actual_feedback_reaches_azure_complete_and_keeps_original_json_wi
     tool, needle, calls = await _produce_feedback(invocation, monkeypatch, producer)
     if reply_only:
         quoted = _reply_only_messages([tool])
-        record, offset = json.JSONDecoder().raw_decode(quoted[0]["content"].split("\n", 1)[1])
-        assert record == {key: value for key, value in tool.items() if key not in _GUARD_METADATA}
+        assert isinstance(quoted[0], UserMessage) and quoted[0].content_parts
+        record, offset = json.JSONDecoder().raw_decode(quoted[0].content.split("\n", 1)[1])
+        assert record == {"role": "tool", "tool_call_id": tool.tool_call_id, "content": tool.content}
         assert offset > 0
-        assert "".join(part.text for part in quoted[0][PROMPT_GUARD_CONTENT_PARTS_KEY]) == quoted[0]["content"]
+        assert "".join(part.text for part in quoted[0].content_parts) == quoted[0].content
         before = len(invocation.azure_requests)
         with prompt_guard_user_scope(_USER), pytest.raises(PromptGuardRefused) as caught:
             await invocation.service._provider_gateway._call_llm_with_audit(
@@ -341,9 +337,7 @@ async def test_generic_feedback_credentials_and_atomic_oversize_never_dispatch(i
     value = "https://fixture-user:fixture-password@catalog.example.test" if rejection == "credential" else "界" * 10_001
     content = json.dumps({"error": value})
     messages = [
-        build_tool_result_message(
-            _TOOL_ID, content, json_content_parts(content), ToolResultOrigin("get_blob_content", ToolResultVariant.COMPLETED)
-        )
+        ToolResultMessage(_TOOL_ID, content, json_content_parts(content), ToolResultOrigin("get_blob_content", ToolResultVariant.COMPLETED))
     ]
     if reply_only:
         messages = _reply_only_messages(messages)

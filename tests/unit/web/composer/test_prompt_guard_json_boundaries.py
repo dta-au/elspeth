@@ -9,7 +9,8 @@ import litellm
 import pytest
 
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
-from elspeth.contracts.prompt_guard import PROMPT_GUARD_TOOL_ARGUMENT_PARTS_KEY, PromptGuardToolArgumentParts, detach_prompt_guard_messages
+from elspeth.contracts.composer_messages import AssistantMessage, ToolCallRecord, UserMessage, lower_for_provider
+from elspeth.contracts.prompt_guard import PromptGuardToolArgumentParts
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.audit import BufferingRecorder
 from elspeth.web.composer.llm_response_parsing import apply_anthropic_cache_markers
@@ -90,7 +91,7 @@ def _tool_messages(options):
     message, calls = _parse_response_tool_calls(
         response, max_tool_calls=1, dialect=ToolContractDialect.NONE, sent_tool_names=frozenset({"emit_pipeline_proposal"})
     )
-    return [_assistant_tool_calls_message(message, calls), {"role": "user", "content": _USER}]
+    return [_assistant_tool_calls_message(message, calls), UserMessage(_USER)]
 
 
 @pytest.mark.asyncio
@@ -122,8 +123,8 @@ async def test_public_urls_keep_json_token_boundaries(authority, tmp_path, tool_
             messages = build_messages([], state, _USER, PolicyCatalogView.for_trained_operator(catalog, snapshot), plugin_snapshot=snapshot)
         else:
             messages = _tool_messages(options)
-        expected_wire, _trusted = detach_prompt_guard_messages(messages)
-        expected_wire, _tools = apply_anthropic_cache_markers(expected_wire, [], mark_history_tail=True)
+        marked, _tools = apply_anthropic_cache_markers(messages, [], mark_history_tail=True)
+        expected_wire = lower_for_provider(marked).messages
         sent = []
 
         async def completion(**kwargs):
@@ -163,15 +164,12 @@ async def test_decoded_credential_tokens_remain_closed_at_physical_guard(authori
     serialized = serialized.replace("https:", "https\\u003a").replace("@", "\\u0040").replace("api_key", "api\\u005fkey")
     assert json.loads(serialized)["endpoint"] == url
     messages = [
-        {
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [
-                {"id": "prior-call", "type": "function", "function": {"name": "emit_pipeline_proposal", "arguments": serialized}}
-            ],
-            PROMPT_GUARD_TOOL_ARGUMENT_PARTS_KEY: (PromptGuardToolArgumentParts(0, json_argument_content_parts(serialized)),),
-        },
-        {"role": "user", "content": _USER},
+        AssistantMessage(
+            content=None,
+            tool_calls=(ToolCallRecord("prior-call", "emit_pipeline_proposal", serialized),),
+            tool_argument_parts=(PromptGuardToolArgumentParts(0, json_argument_content_parts(serialized)),),
+        ),
+        UserMessage(_USER),
     ]
     sent = []
 

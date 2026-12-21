@@ -365,7 +365,7 @@ def _advisor_user_sections(arguments: AdvisorContextRequest) -> tuple[str, ...]:
     if arguments.publication_review is not None:
         publication_review = arguments.publication_review
         if publication_review.capability_record is not None:
-            user_msg_parts.append(publication_review.capability_record.provider_message()["content"])
+            user_msg_parts.append(publication_review.capability_record.provider_message().content)
         review = _neutralize_untrusted_summary_sentinels(publication_review.provider_review_context_json(), json_encoded=True)
         user_msg_parts.append(
             "\nCandidate/request and server-owned saved-effect/inspection projection "
@@ -698,7 +698,10 @@ def advisor_user_content_parts(arguments: AdvisorContextRequest) -> tuple[Prompt
     if arguments.publication_review is not None:
         review = arguments.publication_review
         if review.capability_record is not None:
-            replacements[index] = review.capability_record.provider_message()["_elspeth_prompt_guard_content_parts"]
+            capability_parts = review.capability_record.provider_message().content_parts
+            if capability_parts is None:
+                raise InvariantError("Advisor capability evidence lacks its inspection partition")
+            replacements[index] = capability_parts
             index += 1
         prefix = sections[index].index(_ADVISOR_UNTRUSTED_SUMMARY_BEGIN) + len(_ADVISOR_UNTRUSTED_SUMMARY_BEGIN) + 1
         replacements[index] = (

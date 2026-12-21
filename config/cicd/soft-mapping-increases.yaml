@@ -763,16 +763,62 @@ reasons:
     boundary: false
     count: 1
     reason: >-
-      Made visible by honest detached types. The typed replacement is the owned Composer message type in a later package.
-  - file: src/elspeth/web/composer/hint_projection.py
-    context: _admit_tool_message
+      Measures the canonical JSON of the exact request after provider projection, including
+      late cache annotations. Composer messages are lowered before this measurement.
+  - file: src/elspeth/contracts/composer_messages.py
+    context: AssistantTextBlocks.from_blocks
     position: param:value
     form: erasure:object
     boundary: false
     count: 1
     reason: >-
-      project_request_messages passes in-process rows that can contain a ToolResultOrigin and
-      tuples of PromptGuardContentPart. The parser checks the row and reads the owned origin.
+      Parses provider reply content. Only a list or tuple of individually admitted
+      text blocks becomes an immutable assistant replay record.
+  - file: src/elspeth/contracts/composer_messages.py
+    context: _ReplayTextBlock.from_block
+    position: param:value
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Parses one provider content block. The record validates the exact field set,
+      text and optional cache values before preserving their order for replay.
+  - file: src/elspeth/contracts/composer_messages.py
+    context: is_assistant_replay_content
+    position: param:value
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Narrows an unparsed provider response to null, text or a tuple of strings.
+      Structured responses go through the separate text-block parser.
+  - file: src/elspeth/contracts/composer_messages.py
+    context: ProviderMessageProjection
+    position: annassign:messages
+    form: dict[str, object]
+    boundary: false
+    count: 1
+    reason: >-
+      The SDK prepares mutable message dictionaries. The projection carries them
+      separately from the frozen evidence used to check the final request.
+  - file: src/elspeth/contracts/composer_messages.py
+    context: lower_for_provider
+    position: annassign:wire_messages
+    form: dict[str, object]
+    boundary: false
+    count: 1
+    reason: >-
+      This is the conversion from owned messages to SDK dictionaries. It separates
+      inspection evidence from the JSON request and binds it to the projected fields.
+  - file: src/elspeth/web/composer/advisor_transcript.py
+    context: _event
+    position: param:content
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Both observed provider replies and current messages enter here. Only exact text
+      or null can be recorded as visible event content.
   - file: src/elspeth/web/composer/provider_gateway.py
     context: ProviderGateway._call_text_llm
     position: param:messages
@@ -780,7 +826,8 @@ reasons:
     boundary: false
     count: 1
     reason: >-
-      Made visible by honest detached types. The typed replacement is the owned Composer message type in a later package.
+      Sends the already projected SDK request. The gateway rechecks it against
+      the separate prompt guard evidence before the provider receives it.
   - file: src/elspeth/web/composer/service.py
     context: _has_quoted_tool_result_fields
     position: param:wire
@@ -788,7 +835,8 @@ reasons:
     boundary: false
     count: 1
     reason: >-
-      Made visible by honest detached types. The typed replacement is the owned Composer message type in a later package.
+      Checks the exact call identifier and content on the serialized history projection
+      before the reply stage registers those fields as quoted evidence.
   - file: src/elspeth/web/composer/stored_tool_invocation.py
     context: StoredToolInvocation.from_envelope
     position: param:envelope

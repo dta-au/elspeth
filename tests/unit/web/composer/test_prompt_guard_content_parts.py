@@ -12,18 +12,21 @@ import litellm
 import pytest
 from sqlalchemy import select
 
-from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
+from elspeth.contracts.composer_messages import (
+    AssistantMessage,
+    SystemMessage,
+    ToolCallRecord,
+    ToolResultMessage,
+    UserMessage,
+    lower_for_provider,
+)
+from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.prompt_guard import (
-    PROMPT_GUARD_CONTENT_PARTS_KEY,
     PROMPT_GUARD_MAX_TEXT_CHARACTERS,
-    PROMPT_GUARD_TOOL_ARGUMENT_PARTS_KEY,
-    PROMPT_GUARD_TRUST_KEY,
     PromptGuardContentPart,
     PromptGuardToolArgumentParts,
     PromptGuardTrust,
-    detach_prompt_guard_evidence,
-    detach_prompt_guard_messages,
 )
 from elspeth.web.composer.audit import BufferingRecorder
 from elspeth.web.composer.prompt_guard import (
@@ -78,94 +81,70 @@ def _allow(request: httpx.Request) -> httpx.Response:
 @pytest.mark.parametrize("forged", [None, [], [PromptGuardContentPart("evidence")], ({"text": "evidence"},), "evidence"])
 def test_foreign_partition_cannot_mint_trust(forged):
     with pytest.raises(AuditIntegrityError):
-        detach_prompt_guard_evidence(
-            [
-                {
-                    "role": "tool",
-                    "tool_call_id": "call-1",
-                    "content": "evidence",
-                    PROMPT_GUARD_CONTENT_PARTS_KEY: forged,
-                    TOOL_RESULT_ORIGIN_KEY: _ORIGIN,
-                }
-            ]
-        )
+        ToolResultMessage("call-1", "evidence", forged, _ORIGIN)
 
 
 @pytest.mark.parametrize("texts", [("second", "first"), ("first",), ("firstsecond", "extra")])
 def test_parts_must_cover_every_wire_character_in_order(texts):
     parts = tuple(PromptGuardContentPart(text) for text in texts)
     with pytest.raises(AuditIntegrityError, match="complete wire content"):
-        detach_prompt_guard_evidence(
-            [
-                {
-                    "role": "tool",
-                    "tool_call_id": "call-1",
-                    "content": "firstsecond",
-                    PROMPT_GUARD_CONTENT_PARTS_KEY: parts,
-                    TOOL_RESULT_ORIGIN_KEY: _ORIGIN,
-                }
-            ]
-        )
+        ToolResultMessage("call-1", "firstsecond", parts, _ORIGIN)
 
 
-def test_partition_is_detached_and_never_reaches_legacy_wire_projection():
+def test_partition_is_detached_and_never_reaches_transport():
     parts = (PromptGuardContentPart("catalog", PromptGuardTrust.REFERENCE), PromptGuardContentPart(" graph"))
-    messages = [
-        {
-            "role": "tool",
-            "tool_call_id": "call-1",
-            "content": "catalog graph",
-            "metadata": {"observed": ["original"]},
-            PROMPT_GUARD_CONTENT_PARTS_KEY: parts,
-            TOOL_RESULT_ORIGIN_KEY: _ORIGIN,
-        }
-    ]
-    evidence = detach_prompt_guard_evidence(messages)
-    wire, trusted = detach_prompt_guard_messages(messages)
+    message = ToolResultMessage("call-1", "catalog graph", parts, _ORIGIN, cache_control=True)
+    projection = lower_for_provider([message])
+    evidence = projection.evidence
+    wire = evidence.for_transport(lower_for_provider([message]).messages)
     assert evidence.content_parts == (parts,)
-    assert trusted == evidence.trusted_message_indexes == frozenset()
+    assert evidence.trusted_message_indexes == frozenset()
     assert (
         wire
-        == evidence.messages
-        == [{"role": "tool", "tool_call_id": "call-1", "content": "catalog graph", "metadata": {"observed": ["original"]}}]
+        == projection.messages
+        == [{"role": "tool", "tool_call_id": "call-1", "content": "catalog graph", "cache_control": {"type": "ephemeral"}}]
     )
-    messages[0]["metadata"]["observed"].append("later")
-    assert evidence.messages[0]["metadata"] == {"observed": ["original"]}
-    with pytest.raises(AuditIntegrityError, match="conflicts"):
-        detach_prompt_guard_evidence([{**messages[0], PROMPT_GUARD_TRUST_KEY: PromptGuardTrust.REFERENCE}])
+    wire[0]["cache_control"]["type"] = "changed"
+    assert projection.messages[0]["cache_control"] == {"type": "ephemeral"}
+    with pytest.raises(AuditIntegrityError, match="excludes content partitions"):
+        UserMessage("catalog graph", trust=PromptGuardTrust.REFERENCE, content_parts=parts)
+    with pytest.raises(TypeError, match="trust"):
+        ToolResultMessage("call-1", "catalog graph", parts, _ORIGIN, trust=PromptGuardTrust.REFERENCE)
     assert "catalog" not in repr(parts[0])
-    assert "original" not in repr(evidence)
+    assert "catalog" not in repr(evidence)
+    assert "catalog" not in repr(projection)
 
 
 def test_detached_wire_preparation_preserves_immutable_producer_evidence():
     part = PromptGuardContentPart("catalog", PromptGuardTrust.REFERENCE)
-    messages = [
-        {
-            "role": "tool",
-            "tool_call_id": "call-1",
-            "content": "catalog",
-            "metadata": {"observed": ["original"]},
-            PROMPT_GUARD_CONTENT_PARTS_KEY: (part,),
-            TOOL_RESULT_ORIGIN_KEY: _ORIGIN,
-        }
-    ]
-    evidence = detach_prompt_guard_evidence(messages)
+    message = ToolResultMessage("call-1", "catalog", (part,), _ORIGIN, cache_control=True)
+    projection = lower_for_provider([message])
+    evidence = projection.evidence
     original_parts = evidence.content_parts
 
-    # SDK preparation works on mutable, detached JSON values; its carrier
-    # must not claim to freeze those values or the whole transport envelope.
-    evidence.messages = deepcopy(evidence.messages)
-    evidence.messages[0]["metadata"]["observed"].append("prepared")
-    assert messages[0]["metadata"] == {"observed": ["original"]}
+    # The evidence is frozen, but SDK preparation still receives mutable
+    # JSON values. Mutating those values cannot change the original binding.
+    with pytest.raises(FrozenInstanceError):
+        evidence.content_parts = (None,)
+    alias = projection.messages
+    projection.messages = deepcopy(alias)
+    alias[0]["cache_control"]["type"] = "prepared"
+    with pytest.raises(AuditIntegrityError, match="Message changed before physical dispatch"):
+        evidence.for_transport(alias)
+    assert projection.evidence is evidence
+    assert evidence.for_transport(projection.messages) == projection.messages
+    assert lower_for_provider([message]).messages[0]["cache_control"] == {"type": "ephemeral"}
     assert evidence.content_parts is original_parts
     assert evidence.content_parts == ((part,),)
     with pytest.raises(FrozenInstanceError):
         part.text = "changed"
 
     # Changing wire bytes cannot silently retain the producer's coverage.
-    evidence.messages[0]["content"] = "changed"
+    projection.messages[0]["content"] = "changed"
     with pytest.raises(AuditIntegrityError, match="complete wire content"):
-        _prepare(evidence.messages, content_parts=evidence.content_parts)
+        _prepare(projection.messages, content_parts=evidence.content_parts)
+    with pytest.raises(AuditIntegrityError, match="Tool result changed before physical dispatch"):
+        evidence.for_transport(projection.messages)
 
 
 def test_identical_wire_has_distinct_hashes_for_distinct_coverage_and_trust():
@@ -224,7 +203,7 @@ def test_tool_argument_parts_require_exact_nonnegative_indexes(index):
 def test_tool_arguments_cannot_gain_trust_or_hide_missing_and_overlapping_bytes():
     with pytest.raises(AuditIntegrityError, match="untrusted"):
         PromptGuardToolArgumentParts(0, (PromptGuardContentPart("{}", PromptGuardTrust.REFERENCE),))
-    message = {"role": "assistant", "content": None, "tool_calls": [{"id": "call-1", "function": {"arguments": "{}"}}]}
+    calls = (ToolCallRecord("call-1", "set_pipeline", "{}"),)
     valid = PromptGuardToolArgumentParts(0, (PromptGuardContentPart("{}"),))
     for entries in (
         (valid, valid),
@@ -233,11 +212,9 @@ def test_tool_arguments_cannot_gain_trust_or_hide_missing_and_overlapping_bytes(
         ({"tool_call_index": 0, "parts": ["{}"]},),
     ):
         with pytest.raises(AuditIntegrityError):
-            detach_prompt_guard_evidence([{**message, PROMPT_GUARD_TOOL_ARGUMENT_PARTS_KEY: entries}])
-    with pytest.raises(AuditIntegrityError, match="conflicts"):
-        detach_prompt_guard_evidence(
-            [{**message, PROMPT_GUARD_TOOL_ARGUMENT_PARTS_KEY: (valid,), PROMPT_GUARD_TRUST_KEY: PromptGuardTrust.REFERENCE}]
-        )
+            AssistantMessage(content=None, tool_calls=calls, tool_argument_parts=entries)
+    with pytest.raises(TypeError, match="trust"):
+        AssistantMessage(content=None, tool_calls=calls, tool_argument_parts=(valid,), trust=PromptGuardTrust.REFERENCE)
 
 
 @pytest.mark.asyncio
@@ -251,10 +228,12 @@ async def test_large_structured_tool_arguments_keep_exact_wire_and_all_untrusted
     raw, raw_supported = _prepare([message])
     assert not raw_supported and len(raw.documents[0]) > 10_000
     partitions = (PromptGuardToolArgumentParts(0, json_content_parts(arguments)),)
-    evidence = detach_prompt_guard_evidence([{**message, PROMPT_GUARD_TOOL_ARGUMENT_PARTS_KEY: partitions}])
-    assert evidence.messages == [message]
+    projection = lower_for_provider(
+        [AssistantMessage(content=None, tool_calls=(ToolCallRecord("call-1", "set_pipeline", arguments),), tool_argument_parts=partitions)]
+    )
+    assert projection.messages == [message]
     assert "".join(part.text for part in partitions[0].parts) == arguments
-    request, supported = _prepare(evidence.messages, tool_argument_parts=evidence.tool_argument_parts)
+    request, supported = _prepare(projection.messages, tool_argument_parts=projection.evidence.tool_argument_parts)
     assert supported and request.request_hash != raw.request_hash
     documents = "\n".join(request.documents)
     assert "set_pipeline" in documents and "call-1" in documents
@@ -268,7 +247,7 @@ async def test_large_structured_tool_arguments_keep_exact_wire_and_all_untrusted
     decision = await inspect_prompt_guard_request(AzurePromptGuardClient(_settings(), http_transport=httpx.MockTransport(serve)), request)
     assert decision.disposition == "allow"
     assert tuple(document for body in observed for document in body["documents"]) == request.documents
-    assert PROMPT_GUARD_TOOL_ARGUMENT_PARTS_KEY not in json.dumps(evidence.messages)
+    assert projection.evidence.for_transport(projection.messages) == [message]
 
 
 @pytest.mark.asyncio
@@ -300,30 +279,25 @@ async def test_complete_large_reply_context_uses_real_guard_before_fenced_sdk(au
     user = "USER_COVERAGE_CANARY: review this ordinary graph without changing it."
     catalog_content = json.dumps({"schema": "REGISTERED_REFERENCE_CANARY " * 1000, "result": "REFERENCE_SIBLING_CANARY"})
     original = [
-        {"role": "system", "content": "DEPLOYMENT_INSTRUCTION_CANARY", PROMPT_GUARD_TRUST_KEY: PromptGuardTrust.INSTRUCTION},
-        {
-            "role": "tool",
-            "tool_call_id": "catalog-call",
-            "content": catalog_content,
-            PROMPT_GUARD_CONTENT_PARTS_KEY: json_content_parts(catalog_content, reference_paths=frozenset({("schema",)})),
-            TOOL_RESULT_ORIGIN_KEY: _ORIGIN,
-        },
-        *[
-            {
-                "role": "tool",
-                "tool_call_id": f"evidence-{index}",
-                "content": f"COMPLETE_EVIDENCE_{index:02}:" + "x" * 8500,
-                TOOL_RESULT_ORIGIN_KEY: _ORIGIN,
-            }
-            for index in range(40)
-        ],
-        {"role": "user", "content": user},
+        SystemMessage("DEPLOYMENT_INSTRUCTION_CANARY", trust=PromptGuardTrust.INSTRUCTION),
+        ToolResultMessage(
+            "catalog-call",
+            catalog_content,
+            json_content_parts(catalog_content, reference_paths=frozenset({("schema",)})),
+            _ORIGIN,
+        ),
     ]
+    for index in range(40):
+        content = f"COMPLETE_EVIDENCE_{index:02}:" + "x" * 8500
+        original.append(ToolResultMessage(f"evidence-{index}", content, (PromptGuardContentPart(content),), _ORIGIN))
+    original.append(UserMessage(user, user_authored=True))
     before = deepcopy(original)
     quoted = _reply_only_messages(original)
-    evidence = detach_prompt_guard_evidence(quoted)
+    projection = lower_for_provider(quoted)
     assert original == before
-    assert all("".join(part.text for part in message[PROMPT_GUARD_CONTENT_PARTS_KEY]) == message["content"] for message in quoted[1:-1])
+    for message in quoted[1:-1]:
+        assert message.content_parts is not None
+        assert "".join(part.text for part in message.content_parts) == message.content
     units = []
     requests = []
     request_evidence = []
@@ -424,9 +398,9 @@ async def test_complete_large_reply_context_uses_real_guard_before_fenced_sdk(au
     assert all(f"COMPLETE_EVIDENCE_{index:02}:" + "x" * 8500 in complete_inspection for index in range(40))
     assert "REFERENCE_SIBLING_CANARY" in complete_inspection
     assert "REGISTERED_REFERENCE_CANARY" not in complete_inspection and "DEPLOYMENT_INSTRUCTION_CANARY" not in complete_inspection
-    assert request_evidence[0]["messages"] == evidence.messages
-    assert request_evidence[0]["content_parts"] == evidence.content_parts
-    assert request_evidence[0]["trusted_message_indexes"] == evidence.trusted_message_indexes
+    assert request_evidence[0]["messages"] == projection.messages
+    assert request_evidence[0]["content_parts"] == projection.evidence.content_parts
+    assert request_evidence[0]["trusted_message_indexes"] == projection.evidence.trusted_message_indexes
     actual_documents = tuple(document for body in inspected for document in body["documents"])
     checks = _checks(engine)
     assert len(checks) == 1
@@ -449,9 +423,9 @@ async def test_complete_large_reply_context_uses_real_guard_before_fenced_sdk(au
     else:
         assert actual_documents == sent_documents
         assert len(sdk_calls) == len(recorder.llm_calls) == len(attempts) == len(ledger) == 1
-        assert sdk_calls[0]["messages"] == evidence.messages
-        assert PROMPT_GUARD_CONTENT_PARTS_KEY not in json.dumps(sdk_calls[0])
-        assert PROMPT_GUARD_TRUST_KEY not in json.dumps(sdk_calls[0])
+        assert sdk_calls[0]["messages"] == projection.messages
+        assert all(set(row) == {"role", "content"} for row in sdk_calls[0]["messages"])
+        assert not any(key.startswith("prompt_guard") for key in sdk_calls[0])
         assert (checks[0]["disposition"], checks[0]["reason"]) == ("allow", "clean")
         assert recorder.llm_calls[0].status.value == "success"
         assert attempts[0].attempt_id == recorder.llm_calls[0].call_id
@@ -523,24 +497,15 @@ async def test_size_policy_preserves_other_input_refusals_and_complete_audit(aut
 async def test_unconfigured_debug_size_policy_still_refuses_foreign_or_incomplete_coverage(authority, parts):
     engine, _service, owner, coordinator = authority
     custody = owner.mint(ProviderInvocationFamily.PRIMARY)
-    messages = [
-        {
-            "role": "tool",
-            "tool_call_id": "call-1",
-            "content": "x" * 10_001,
-            PROMPT_GUARD_CONTENT_PARTS_KEY: parts,
-            TOOL_RESULT_ORIGIN_KEY: _ORIGIN,
-        }
-    ]
     with pytest.raises(AuditIntegrityError):
-        evidence = detach_prompt_guard_evidence(messages)
+        projection = lower_for_provider([ToolResultMessage("call-1", "x" * 10_001, parts, _ORIGIN)])
         await enforce_prompt_guard(
             mount=None,
             mode="debug-when-unconfigured",
             role="composer",
             provider_custody=custody,
-            messages=evidence.messages,
-            content_parts=evidence.content_parts,
+            messages=projection.messages,
+            content_parts=projection.evidence.content_parts,
             user_prompt="Inspect this evidence.",
         )
     assert _checks(engine) == [] and custody.attempt is None
@@ -584,15 +549,8 @@ async def test_later_azure_batch_prevents_sdk_and_durably_settles_one_check(auth
         PromptGuardContentPart("registered catalog", PromptGuardTrust.REFERENCE),
         *(PromptGuardContentPart(f"node {index}:" + "x" * 6000) for index in range(3)),
     )
-    original = [
-        {
-            "role": "tool",
-            "tool_call_id": "call-1",
-            "content": "".join(part.text for part in parts),
-            PROMPT_GUARD_CONTENT_PARTS_KEY: parts,
-            TOOL_RESULT_ORIGIN_KEY: _ORIGIN,
-        }
-    ]
+    original = ToolResultMessage("call-1", "".join(part.text for part in parts), parts, _ORIGIN)
+    projection = lower_for_provider([original])
     mount = PromptGuardMount(AzurePromptGuardClient(_settings(), http_transport=httpx.MockTransport(serve)))
     task = asyncio.create_task(
         _litellm_acompletion(
@@ -601,7 +559,8 @@ async def test_later_azure_batch_prevents_sdk_and_durably_settles_one_check(auth
             prompt_guard_role="composer",
             prompt_guard_user_prompt="Build a graph",
             provider_custody=custody,
-            messages=original,
+            messages=projection.messages,
+            prompt_guard_evidence=projection.evidence,
             model="test/model",
         )
     )
@@ -622,7 +581,7 @@ async def test_later_azure_batch_prevents_sdk_and_durably_settles_one_check(auth
     sent_documents = "".join(document for body in observed for document in body["documents"])
     assert "registered catalog" not in sent_documents
     assert "node 0:" in sent_documents and "node 1:" in sent_documents
-    assert PROMPT_GUARD_CONTENT_PARTS_KEY not in sent_documents
+    assert "_elspeth_" not in sent_documents
     assert sdk_calls == [] and custody.attempt is None
     checks = _checks(engine)
     assert len(checks) == 1
@@ -631,5 +590,5 @@ async def test_later_azure_batch_prevents_sdk_and_durably_settles_one_check(auth
         "service_error": ("unavailable", "service_error"),
         "cancelled": ("cancelled", "cancelled"),
     }[outcome]
-    assert original[0][PROMPT_GUARD_CONTENT_PARTS_KEY] == parts
+    assert original.content_parts == parts
     coordinator.assert_completed()

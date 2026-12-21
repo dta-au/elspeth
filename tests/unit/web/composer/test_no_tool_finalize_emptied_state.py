@@ -15,9 +15,10 @@ from unittest.mock import patch
 import pytest
 
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ToolArgumentErrorCategory
+from elspeth.contracts.composer_messages import AssistantMessage
 from elspeth.web.composer.audit import begin_dispatch, finish_arg_error, finish_success
 from elspeth.web.composer.no_tool_policy import AssistantTextSegment, TrustedSystemNoticeSegment, visible_message_segments
-from elspeth.web.composer.protocol import ComposerResult
+from elspeth.web.composer.protocol import ComposerHistoryMessage, ComposerResult
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, OutputSpec, SourceSpec
 from elspeth.web.composer.tools import ToolResult
@@ -184,7 +185,7 @@ async def _finalize(
     return result
 
 
-def _history(result: ComposerResult) -> list[dict[str, str]]:
+def _history(result: ComposerResult) -> list[ComposerHistoryMessage]:
     record = ChatMessageRecord(
         id=uuid.uuid4(),
         session_id=uuid.uuid4(),
@@ -232,7 +233,7 @@ async def test_emptied_state_notice_stays_out_of_the_composer_history() -> None:
     initial = _empty_state()
     result = await _finalize(content=_PROSE, turn_start_state=initial, state=replace(initial, version=3), mutation_success_seen=True)
 
-    assert _history(result) == [{"role": "assistant", "content": _PROSE}]
+    assert _history(result) == [AssistantMessage(_PROSE)]
 
 
 @pytest.mark.asyncio
@@ -385,4 +386,4 @@ async def test_turn_without_a_successful_change_keeps_the_failed_build_notice() 
         AssistantTextSegment(_PROSE),
         TrustedSystemNoticeSegment(_FAILED_BUILD_NOTICE),
     )
-    assert _history(result) == [{"role": "assistant", "content": _PROSE}]
+    assert _history(result) == [AssistantMessage(_PROSE)]

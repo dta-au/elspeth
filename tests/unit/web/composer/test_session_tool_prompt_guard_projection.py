@@ -15,8 +15,8 @@ import pytest_asyncio
 from sqlalchemy import select
 
 from elspeth.contracts.composer_audit import ComposerToolStatus
+from elspeth.contracts.composer_messages import ToolResultMessage
 from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
-from elspeth.contracts.prompt_guard import PROMPT_GUARD_CONTENT_PARTS_KEY
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.composer import provider_gateway, tool_batch
 from elspeth.web.composer import service as service_module
@@ -27,7 +27,6 @@ from elspeth.web.composer.prompt_guard_rendering import json_content_parts
 from elspeth.web.composer.provider_quota import ProviderInvocationFamily, ProviderInvocationOwner
 from elspeth.web.composer.service import ComposerServiceImpl, _reply_only_messages
 from elspeth.web.composer.state import CompositionState, NodeSpec, PipelineMetadata
-from elspeth.web.composer.tool_result_message import build_tool_result_message
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.credential_guard import CredentialMaterialRefused
 from elspeth.web.prompt_guard_config import PromptGuardSettings
@@ -161,8 +160,8 @@ async def invocation(composer_service_with_real_sessions, result_session_id, mon
         async def observe_session(**kwargs):
             outcome = await original_session(**kwargs)
             tool = deepcopy(kwargs["llm_messages"][-1])
-            assert tool["role"] == "tool" and tool["tool_call_id"] == _TOOL_ID
-            payload = json.loads(tool["content"])
+            assert tool.role == "tool" and tool.tool_call_id == _TOOL_ID
+            payload = json.loads(tool.content)
             current.needle = payload["error"] if "error" in payload else payload["data"]["message"]
             current.feedback.append(tool)
             current.outcomes.append(outcome)
@@ -264,10 +263,10 @@ async def test_real_session_review_feedback_keeps_exact_wire_and_decoded_guard_i
     assert current.checks()[-1]["reason"] == "policy_blocked"
     assert len(current.feedback) == len(current.outcomes) == len(current.dispatches) == 1
     tool, outcome, dispatch = current.feedback[0], current.outcomes[0], current.dispatches[0]
-    assert "".join(part.text for part in tool[PROMPT_GUARD_CONTENT_PARTS_KEY]) == tool["content"]
-    payload = json.loads(tool["content"])
+    assert "".join(part.text for part in tool.content_parts) == tool.content
+    payload = json.loads(tool.content)
     expected_wire = json.dumps(outcome.result.to_dict()) if outcome.result is not None else json.dumps(payload)
-    assert tool["content"] == expected_wire
+    assert tool.content == expected_wire
     assert not outcome.is_discovery and not dispatch.turn_has_discovery and dispatch.turn_has_mutation
     assert dispatch.plugin_crash is dispatch.advisor_failure is None
     events = await current.sessions.list_interpretation_events(UUID(current.context.fence.session_id), status="all")
@@ -312,7 +311,7 @@ async def test_session_feedback_boundary_still_refuses_credentials_and_whole_ove
     }[kind]
     content = json.dumps({"error": value})
     messages = [
-        build_tool_result_message(
+        ToolResultMessage(
             _TOOL_ID,
             content,
             json_content_parts(content),

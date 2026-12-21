@@ -22,6 +22,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
+from elspeth.contracts.composer_messages import AssistantMessage, UserMessage
 from elspeth.contracts.composer_planner_audit import ComposerPlannerCode
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
@@ -35,7 +36,7 @@ from elspeth.web.composer.audit import (
 from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence, is_diagnostic_evidence_envelope
 from elspeth.web.composer.pipeline_planner import PLANNER_TERMINAL_INSTRUCTION, PipelinePlannerError
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
-from elspeth.web.composer.protocol import COMPOSER_HISTORY_USER_AUTHORED_KEY, ComposerResult
+from elspeth.web.composer.protocol import ComposerResult
 from elspeth.web.composer.service import ComposerAvailability, ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, EdgeSpec, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.config import WebSettings
@@ -621,10 +622,10 @@ async def test_referential_empty_build_projects_authoritative_prior_user_request
     await composer.compose(
         message,
         [
-            {"role": "user", "content": original_request, COMPOSER_HISTORY_USER_AUTHORED_KEY: True},
-            {"role": "assistant", "content": "I can prepare that pipeline."},
-            {"role": "user", "content": refinement, COMPOSER_HISTORY_USER_AUTHORED_KEY: True},
-            {"role": "assistant", "content": "Understood."},
+            UserMessage(original_request, user_authored=True),
+            AssistantMessage("I can prepare that pipeline."),
+            UserMessage(refinement, user_authored=True),
+            AssistantMessage("Understood."),
         ],
         _empty_state(),
         session_id=str(session.id),

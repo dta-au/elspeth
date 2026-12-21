@@ -31,6 +31,7 @@ from litellm.exceptions import APIError as LiteLLMAPIError
 from pydantic import SecretStr
 from sqlalchemy import func, select
 
+from elspeth.contracts.composer_messages import ComposerMessage, ToolResultMessage, lower_for_provider
 from elspeth.contracts.composer_planner_audit import ComposerPlannerCode
 from elspeth.contracts.composer_progress import CONTEXT_BUDGET_PROVIDER_REFUSAL_DETAIL, ComposerProgressReason
 from elspeth.contracts.composer_result_origin import ToolResultVariant
@@ -561,7 +562,7 @@ def _assert_withheld_prose_is_not_visible_or_replayed(client: SyncASGITestClient
     assert all_views.status_code == 200, all_views.text
     assert _PROVIDER_LEAK_SENTINEL not in all_views.text
     stored = asyncio.run(sessions.get_messages(UUID(session_id)))
-    assert _PROVIDER_LEAK_SENTINEL not in json.dumps(_composer_chat_history(stored))
+    assert _PROVIDER_LEAK_SENTINEL not in json.dumps(lower_for_provider(_composer_chat_history(stored)).messages)
 
 
 def _empty_state() -> CompositionState:
@@ -1322,9 +1323,9 @@ def test_stored_earlier_planner_schema_fails_the_turn_with_the_earlier_release_c
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reader: str
 ) -> None:
     from elspeth.contracts.composer_result_origin import ToolResultOrigin
+    from elspeth.contracts.prompt_guard import PromptGuardContentPart
     from elspeth.web.composer import service as composer_service
     from elspeth.web.composer.advisor_transcript import AdvisorVisibleTranscript
-    from elspeth.web.composer.tool_result_message import build_tool_result_message
     from tests.unit.web.composer.test_discovery_only_hint_projection import _earlier_planner_card
 
     requests: list[dict[str, Any]] = []
@@ -1370,19 +1371,19 @@ def test_stored_earlier_planner_schema_fails_the_turn_with_the_earlier_release_c
             )
 
     asyncio.run(seed())
-    rebuilt_tool_rows: list[dict[str, Any]] = []
+    rebuilt_tool_rows: list[ToolResultMessage] = []
 
-    def rebuild_stored_tool_row(transcript: AdvisorVisibleTranscript) -> dict[str, Any]:
+    def rebuild_stored_tool_row(transcript: AdvisorVisibleTranscript) -> ToolResultMessage:
         (event,) = [
             event
             for event in json.loads(transcript.provider_json)["events"]
             if event["source"] == "persisted_session" and event.get("selected_variant") == "planner_schema"
         ]
         (invocation,) = event["legacy_invocations"]
-        return build_tool_result_message(
+        return ToolResultMessage(
             invocation["tool_call_id"],
             event["content"],
-            (),
+            (PromptGuardContentPart(event["content"]),),
             ToolResultOrigin("get_plugin_schema", ToolResultVariant.PLANNER_SCHEMA),
         )
 
@@ -1396,7 +1397,7 @@ def test_stored_earlier_planner_schema_fails_the_turn_with_the_earlier_release_c
             rebuilt_tool_rows.append(rebuild_stored_tool_row(transcript))
             return transcript
 
-        def project_with_stored_tool(messages: list[dict[str, Any]], offered: frozenset[str]) -> list[dict[str, Any]]:
+        def project_with_stored_tool(messages: list[ComposerMessage], offered: frozenset[str]) -> list[ComposerMessage]:
             return project_messages([*messages, *rebuilt_tool_rows], offered)
 
         monkeypatch.setattr(hint_projection, "project_hatch_transcript", retain_stored_as_message)
@@ -2317,7 +2318,8 @@ def test_send_message_ordinary_turn_natural_decline_is_a_normal_assistant_messag
     assert len(assistant_rows) == (1 if publication_verdict == "ADMIT" else 0)
     visible = client.get(f"/api/sessions/{session_id}/messages")
     assert visible.status_code == 200, visible.text
-    replay = json.dumps(_composer_chat_history(asyncio.run(sessions.get_messages(UUID(session_id)))))
+    history = _composer_chat_history(asyncio.run(sessions.get_messages(UUID(session_id))))
+    replay = json.dumps(lower_for_provider(history).messages)
     if publication_verdict == "WITHHOLD":
         assert _DECLINE_TEXT not in visible.text and _DECLINE_TEXT not in replay
         withheld = [

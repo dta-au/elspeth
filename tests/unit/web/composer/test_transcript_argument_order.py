@@ -34,9 +34,10 @@ import pytest
 
 import elspeth.web.composer.tool_batch as tool_batch
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
-from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardToolArgumentParts
+from elspeth.contracts.composer_messages import AssistantMessage, ComposerMessage, ToolCallRecord, lower_for_provider
+from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence
 from elspeth.web.composer.service import ComposerServiceImpl
-from elspeth.web.composer.tool_batch import _replace_llm_tool_call_arguments
+from elspeth.web.composer.tool_batch import _BatchAssistant, _replace_llm_tool_call_arguments
 from elspeth.web.composer.tools.wire_projection import encode_semantic_arguments
 from tests.integration.web.composer.test_freeform_proposal_prevalidation import (
     _PROPOSAL_SESSION_ID,
@@ -144,18 +145,21 @@ class TestReplayFunctionKeepsKeyOrder:
         pipeline = _reversed_order_pipeline()
         _assert_model_order(pipeline)
         assert list(_node(pipeline, "merge")) == _NODE_KEY_ORDER
-        messages: list[dict[str, Any]] = [
-            {
-                "role": "assistant",
-                "content": None,
-                "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "set_pipeline", "arguments": "{}"}}],
-            }
-        ]
-
-        _replace_llm_tool_call_arguments(messages, tool_call_id="call_1", arguments=pipeline, dialect=dialect, semantic=True)
-
-        encoded = messages[0]["tool_calls"][0]["function"]["arguments"]
-        replayed = _replayed_pipeline(messages, "call_1")
+        assistant = AssistantMessage(content=None, tool_calls=(ToolCallRecord("call_1", "set_pipeline", "{}"),))
+        messages: list[ComposerMessage] = [assistant]
+        active = _replace_llm_tool_call_arguments(
+            messages,
+            active=_BatchAssistant(0, assistant, None),
+            call_index=0,
+            tool_name="set_pipeline",
+            tool_call_id="call_1",
+            arguments=pipeline,
+            dialect=dialect,
+            semantic=True,
+        )
+        assert messages[0] is active.message and active.message.tool_calls
+        encoded = active.message.tool_calls[0].arguments
+        replayed = _replayed_pipeline(lower_for_provider(messages).messages, "call_1")
         _assert_model_order(replayed)
         assert list(_node(replayed, "merge")) == _NODE_KEY_ORDER
         assert list(_node(replayed, "union")) == _NODE_KEY_ORDER
@@ -167,11 +171,7 @@ class TestReplayFunctionKeepsKeyOrder:
 
 
 class _RecordingLLM(_FakeComposeLLM):
-    """Stores a deep copy of every provider turn's messages.
-
-    ``_replace_llm_tool_call_arguments`` mutates ``function["arguments"]`` in
-    place, so a shallow copy would show only the last rewrite.
-    """
+    """Keep a detached snapshot of each provider turn."""
 
     def __init__(self, responses: Any) -> None:
         super().__init__(responses)
@@ -184,9 +184,7 @@ class _RecordingLLM(_FakeComposeLLM):
         *,
         provider_custody: object | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         self.seen.append(copy.deepcopy(list(messages)))
         return await super().__call__(
@@ -194,9 +192,7 @@ class _RecordingLLM(_FakeComposeLLM):
             tools,
             provider_custody=provider_custody,
             credential_state=credential_state,
-            prompt_guard_trusted_message_indexes=prompt_guard_trusted_message_indexes,
-            prompt_guard_content_parts=prompt_guard_content_parts,
-            prompt_guard_tool_argument_parts=prompt_guard_tool_argument_parts,
+            prompt_guard_evidence=prompt_guard_evidence,
         )
 
 
@@ -210,9 +206,9 @@ def _record_replay_callers(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     caller_lines: list[int] = []
     real_replace = tool_batch._replace_llm_tool_call_arguments
 
-    def _recording_replace(*args: Any, **kwargs: Any) -> None:
+    def _recording_replace(*args: Any, **kwargs: Any) -> tool_batch._BatchAssistant:
         caller_lines.append(sys._getframe(1).f_lineno)
-        real_replace(*args, **kwargs)
+        return real_replace(*args, **kwargs)
 
     monkeypatch.setattr(tool_batch, "_replace_llm_tool_call_arguments", _recording_replace)
     return caller_lines

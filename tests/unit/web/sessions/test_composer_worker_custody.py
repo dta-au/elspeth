@@ -16,6 +16,7 @@ from sqlalchemy.exc import OperationalError
 from starlette.exceptions import HTTPException
 
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall
+from elspeth.contracts.composer_messages import UserMessage
 from elspeth.contracts.errors import AuditIntegrityError, ComposerOwnedSettlementFailure
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.async_workers import outstanding_admissions, run_sync_in_worker
@@ -158,9 +159,7 @@ async def test_real_quota_settlement_fault_outranks_durable_stop(tmp_path, monke
             patch.object(type(quota_service), "finish_provider_attempt", new=failed_finish),
             pytest.raises(ComposerOwnedSettlementFailure) as caught,
         ):
-            await gateway._call_llm_with_audit(
-                [{"role": "user", "content": user_prompt}], [], timeout=5, recorder=None, provider_custody=custody
-            )
+            await gateway._call_llm_with_audit([UserMessage(user_prompt)], [], timeout=5, recorder=None, provider_custody=custody)
         assert len(physical_attempts) == 1
         assert len(_ledger(quota_engine)) == 1
         coordinator.assert_completed()

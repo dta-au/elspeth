@@ -26,15 +26,13 @@ from pydantic import JsonValue
 from elspeth.contracts.composer_audit import PrivateToolAuthoring, ToolArgumentErrorCategory
 from elspeth.contracts.composer_effect_receipts import ComposerToolCall, ToolEffectBinding
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
+from elspeth.contracts.composer_messages import AssistantMessage, ComposerMessage, ToolCallRecord, ToolResultMessage
 from elspeth.contracts.composer_progress import ComposerProgressEvent, ComposerProgressSink
 from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.plugin_assistance import ComposerHint
-from elspeth.contracts.prompt_guard import (
-    PROMPT_GUARD_TOOL_ARGUMENT_PARTS_KEY,
-    PromptGuardToolArgumentParts,
-)
+from elspeth.contracts.prompt_guard import PromptGuardToolArgumentParts
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.contracts.tool_calls import PROVIDER_TOOL_CALL_ID_MAX_LENGTH
 from elspeth.contracts.trust_boundary import trust_boundary
@@ -156,7 +154,6 @@ from elspeth.web.composer.tool_error_payloads import (
 from elspeth.web.composer.tool_error_payloads import (
     arg_error_payload as _arg_error_payload,
 )
-from elspeth.web.composer.tool_result_message import build_tool_result_message
 from elspeth.web.composer.tools import (
     RuntimePreflight,
     ToolContext,
@@ -207,6 +204,7 @@ if TYPE_CHECKING:
     from sqlalchemy import Engine
 
     from elspeth.contracts.secrets import WebSecretResolver
+    from elspeth.web.composer.advisor_transcript import AdvisorTranscriptOwner
     from elspeth.web.composer.pipeline_custody import PipelineCustodyPreparation
     from elspeth.web.composer.provider_quota import ProviderInvocationOwner
     from elspeth.web.composer.redaction_telemetry import RedactionTelemetry
@@ -645,36 +643,60 @@ def _pre_dispatch_argument_error(tool_name: str, category: ToolArgumentErrorCate
     )
 
 
-def _retain_llm_tool_argument_parts(llm_messages: Sequence[dict[str, Any]], *, tool_call_id: str) -> None:
-    """Attach all-untrusted semantic units only after argument admission."""
-    for message in reversed(llm_messages):
-        if message["role"] != "assistant" or "tool_calls" not in message:
-            continue
-        for index, call in enumerate(message["tool_calls"]):
-            if call["id"] != tool_call_id:
-                continue
-            entry = PromptGuardToolArgumentParts(index, json_argument_content_parts(call["function"]["arguments"]))
-            existing = (
-                cast(tuple[PromptGuardToolArgumentParts, ...], message[PROMPT_GUARD_TOOL_ARGUMENT_PARTS_KEY])
-                if PROMPT_GUARD_TOOL_ARGUMENT_PARTS_KEY in message
-                else ()
-            )
-            message[PROMPT_GUARD_TOOL_ARGUMENT_PARTS_KEY] = tuple(
-                sorted((*[part for part in existing if part.tool_call_index != index], entry), key=lambda part: part.tool_call_index)
-            )
-            return
-    raise AuditIntegrityError("Admitted tool argument was not present in the active LLM transcript")
+@dataclass(frozen=True, slots=True)
+class _BatchAssistant:
+    position: int
+    message: AssistantMessage
+    transcript: AdvisorTranscriptOwner | None
+
+    def edit_call(
+        self,
+        messages: list[ComposerMessage],
+        *,
+        call_index: int,
+        tool_call_id: str,
+        tool_name: str,
+        encoded: str | None = None,
+    ) -> _BatchAssistant:
+        """Replace one admitted argument and its inspection partition together."""
+        if type(messages) is not list or not 0 <= self.position < len(messages) or messages[self.position] is not self.message:
+            raise AuditIntegrityError("Active assistant changed before argument replacement")
+        if any(message is self.message for i, message in enumerate(messages) if i != self.position):
+            raise AuditIntegrityError("Active assistant occurs at multiple positions")
+        calls = self.message.tool_calls
+        if not calls or not 0 <= call_index < len(calls):
+            raise AuditIntegrityError("Missing active assistant tool call")
+        call = calls[call_index]
+        if (call.id, call.name) != (tool_call_id, tool_name):
+            raise AuditIntegrityError("Active assistant tool call changed before argument replacement")
+        if encoded is not None:
+            call = replace(call, arguments=encoded)
+        entry = PromptGuardToolArgumentParts(call_index, json_argument_content_parts(call.arguments))
+        siblings = (part for part in self.message.tool_argument_parts or () if part.tool_call_index != call_index)
+        updated = replace(
+            self.message,
+            tool_calls=(*calls[:call_index], call, *calls[call_index + 1 :]),
+            tool_argument_parts=tuple(sorted((*siblings, entry), key=lambda part: part.tool_call_index)),
+        )
+        active = replace(self, message=updated)
+        if self.transcript is not None:
+            self.transcript.replace_observed_assistant(self.message, updated, call_index=call_index)
+        messages[self.position] = updated
+        return active
 
 
 def _replace_llm_tool_call_arguments(
-    llm_messages: Sequence[dict[str, Any]],
+    llm_messages: list[ComposerMessage],
     *,
+    active: _BatchAssistant,
+    call_index: int,
+    tool_name: str,
     tool_call_id: str,
     arguments: Mapping[str, Any],
     dialect: ToolContractDialect,
     semantic: bool,
-) -> None:
-    """Replace the latest assistant call with custody-safe arguments.
+) -> _BatchAssistant:
+    """Replace the active assistant call with custody-safe arguments.
 
     The compose loop appends the provider-authored assistant message before
     dispatch.  A subsequent provider turn must not receive raw inline bytes
@@ -692,35 +714,20 @@ def _replace_llm_tool_call_arguments(
     ``row_union.branches`` and ``coalesce.branches`` is semantic, so a sorted
     re-serialisation would show the model an order it never authored.
     """
-    for message in reversed(llm_messages):
-        if "role" not in message or message["role"] != "assistant":
-            continue
-        tool_calls = message["tool_calls"] if "tool_calls" in message else None
-        if type(tool_calls) is not list:
-            continue
-        for call in tool_calls:
-            if type(call) is not dict:
-                continue
-            if "id" not in call or call["id"] != tool_call_id:
-                continue
-            function = call["function"] if "function" in call else None
-            if type(function) is not dict:
-                raise AuditIntegrityError("Assistant tool call has malformed function envelope")
-            if "name" not in function or type(function["name"]) is not str:
-                raise AuditIntegrityError("Assistant tool call has malformed function envelope")
-            function_name = function["name"]
-            provider_arguments: Mapping[str, Any]
-            if function_name != "set_pipeline":
-                provider_arguments = arguments
-            elif semantic:
-                provider_arguments = encode_semantic_arguments(function_name, dialect, arguments)
-            else:
-                provider_arguments = {"pipeline": arguments}
-            encoded = json.dumps(provider_arguments, separators=(",", ":"))
-            function["arguments"] = encoded
-            _retain_llm_tool_argument_parts(llm_messages, tool_call_id=tool_call_id)
-            return
-    raise AuditIntegrityError("Assistant tool call was not present in the active LLM transcript")
+    provider_arguments: Mapping[str, Any]
+    if tool_name != "set_pipeline":
+        provider_arguments = arguments
+    elif semantic:
+        provider_arguments = encode_semantic_arguments(tool_name, dialect, arguments)
+    else:
+        provider_arguments = {"pipeline": arguments}
+    return active.edit_call(
+        llm_messages,
+        call_index=call_index,
+        tool_call_id=tool_call_id,
+        tool_name=tool_name,
+        encoded=json.dumps(provider_arguments, separators=(",", ":")),
+    )
 
 
 @dataclass(slots=True)
@@ -1024,7 +1031,7 @@ async def run_tool_batch(
     call_model: _CallModelOutcome,
     ctx: ToolBatchContext,
     acc: BatchAccumulator,
-    llm_messages: list[dict[str, Any]],
+    llm_messages: list[ComposerMessage],
 ) -> tuple[_DispatchOutcome, int]:
     """Execute one tool batch — extracted verbatim from
     ``ComposerServiceImpl._dispatch_tool_batch``.
@@ -1145,26 +1152,18 @@ async def run_tool_batch(
     # Append the assistant message (with tool_calls metadata)
     from elspeth.web.composer.provider_thinking import attach_provider_thinking
 
-    llm_messages.append(
-        attach_provider_thinking(
-            {
-                "role": "assistant",
-                "content": assistant_message.content,
-                "tool_calls": [
-                    {
-                        "id": tc.id,
-                        "type": "function",
-                        "function": {
-                            "name": tc.function.name,
-                            "arguments": tc.function.arguments,
-                        },
-                    }
-                    for tc in assistant_tool_calls
-                ],
-            },
+    active = _BatchAssistant(
+        position=len(llm_messages),
+        message=attach_provider_thinking(
+            AssistantMessage(
+                content=assistant_message.content,
+                tool_calls=tuple(ToolCallRecord(tc.id, tc.function.name, tc.function.arguments) for tc in assistant_tool_calls),
+            ),
             completion.provider_metadata.thinking_blocks,
-        )
+        ),
+        transcript=ctx.turn_evidence.transcript if ctx.turn_evidence is not None else None,
     )
+    llm_messages.append(active.message)
 
     # Execute each tool call, tracking whether this turn has
     # budgeted discovery or mutation work. Advisor-only turns are
@@ -1207,7 +1206,7 @@ async def run_tool_batch(
         else None
     )
 
-    for tool_call in assistant_tool_calls:
+    for call_index, tool_call in enumerate(assistant_tool_calls):
         if ctx.cancellation_requested.is_set():
             # The enclosing compose-loop critical section has observed a
             # cancellation. If no tool started, abort without publishing a
@@ -1234,8 +1233,11 @@ async def run_tool_batch(
                 unknown_tool_arguments_redaction(telemetry=ctx.redaction_telemetry),
             )
             decoded_args_by_call_id[tool_call.id] = unknown_audit_arguments
-            _replace_llm_tool_call_arguments(
+            active = _replace_llm_tool_call_arguments(
                 llm_messages,
+                active=active,
+                call_index=call_index,
+                tool_name=tool_call.function.name,
                 tool_call_id=tool_call.id,
                 arguments=unknown_audit_arguments,
                 dialect=ctx.tool_contract_dialect,
@@ -1313,7 +1315,7 @@ async def run_tool_batch(
             )
             tool_feedback_json = json.dumps(payload)
             llm_messages.append(
-                build_tool_result_message(
+                ToolResultMessage(
                     tool_call.id,
                     tool_feedback_json,
                     json_content_parts(tool_feedback_json),
@@ -1350,8 +1352,11 @@ async def run_tool_batch(
                 # for ordinary JSON decode failures, but send a valid JSON
                 # placeholder in the next provider request. The gateway's
                 # tool-call contract cannot replay malformed JSON arguments.
-                _replace_llm_tool_call_arguments(
+                active = _replace_llm_tool_call_arguments(
                     llm_messages,
+                    active=active,
+                    call_index=call_index,
+                    tool_name=tool_call.function.name,
                     tool_call_id=tool_call.id,
                     arguments=replay_arguments,
                     dialect=ctx.tool_contract_dialect,
@@ -1397,7 +1402,7 @@ async def run_tool_batch(
             anti_anchor.record_failure(tool_name, audit.arguments_hash)
             tool_feedback_json = json.dumps(error_payload)
             llm_messages.append(
-                build_tool_result_message(
+                ToolResultMessage(
                     tool_call.id,
                     tool_feedback_json,
                     json_content_parts(tool_feedback_json),
@@ -1476,7 +1481,7 @@ async def run_tool_batch(
             anti_anchor.record_failure(tool_name, audit.arguments_hash)
             tool_feedback_json = json.dumps(error_payload)
             llm_messages.append(
-                build_tool_result_message(
+                ToolResultMessage(
                     tool_call.id,
                     tool_feedback_json,
                     json_content_parts(tool_feedback_json),
@@ -1504,8 +1509,11 @@ async def run_tool_batch(
                     "error_class": type(envelope_rejection).__name__,
                 }
                 decoded_args_by_call_id[tool_call.id] = dict(audit_arguments)
-                _replace_llm_tool_call_arguments(
+                active = _replace_llm_tool_call_arguments(
                     llm_messages,
+                    active=active,
+                    call_index=call_index,
+                    tool_name=tool_call.function.name,
                     tool_call_id=tool_call.id,
                     arguments=audit_arguments,
                     dialect=ctx.tool_contract_dialect,
@@ -1541,7 +1549,7 @@ async def run_tool_batch(
                 anti_anchor.record_failure(tool_name, audit.arguments_hash)
                 tool_feedback_json = json.dumps(error_payload)
                 llm_messages.append(
-                    build_tool_result_message(
+                    ToolResultMessage(
                         tool_call.id,
                         tool_feedback_json,
                         json_content_parts(tool_feedback_json),
@@ -1556,7 +1564,7 @@ async def run_tool_batch(
             call_wire_facts.wire_conformant = decoded.wire_conformant
         else:
             arguments = cast(dict[str, Any], decoded_arguments)
-        _retain_llm_tool_argument_parts(llm_messages, tool_call_id=tool_call.id)
+        active = active.edit_call(llm_messages, call_index=call_index, tool_name=tool_call.function.name, tool_call_id=tool_call.id)
         try:
             private_arguments_canonical = canonical_json(arguments)
             if tool_name == "set_pipeline":
@@ -1594,8 +1602,11 @@ async def run_tool_batch(
             wire_conformant=call_wire_facts.wire_conformant,
         )
         if audit_arguments is not arguments:
-            _replace_llm_tool_call_arguments(
+            active = _replace_llm_tool_call_arguments(
                 llm_messages,
+                active=active,
+                call_index=call_index,
+                tool_name=tool_call.function.name,
                 tool_call_id=tool_call.id,
                 arguments=audit_arguments,
                 dialect=ctx.tool_contract_dialect,
@@ -1626,7 +1637,7 @@ async def run_tool_batch(
             anti_anchor.record_failure(tool_name, audit.arguments_hash)
             tool_feedback_json = json.dumps(error_payload)
             llm_messages.append(
-                build_tool_result_message(
+                ToolResultMessage(
                     tool_call.id,
                     tool_feedback_json,
                     json_content_parts(tool_feedback_json),
@@ -1683,7 +1694,7 @@ async def run_tool_batch(
             anti_anchor.record_failure(tool_name, audit.arguments_hash)
             tool_feedback_json = _serialize_tool_result(blocked)
             llm_messages.append(
-                build_tool_result_message(
+                ToolResultMessage(
                     tool_call.id,
                     tool_feedback_json,
                     json_content_parts(tool_feedback_json),
@@ -1762,7 +1773,7 @@ async def run_tool_batch(
                 # The §7.7 anchor is broken only by mutation
                 # progress, so tracker stays untouched here.
                 llm_messages.append(
-                    build_tool_result_message(
+                    ToolResultMessage(
                         tool_call.id,
                         cached_json,
                         tool_result_content_parts(cached_admitted if cached_admitted is not None else cached_result, cached_json),
@@ -1814,7 +1825,7 @@ async def run_tool_batch(
             anti_anchor.record_failure(tool_name, audit.arguments_hash)
             tool_feedback_json = json.dumps(error_payload)
             llm_messages.append(
-                build_tool_result_message(
+                ToolResultMessage(
                     tool_call.id,
                     tool_feedback_json,
                     json_content_parts(tool_feedback_json),
@@ -1904,8 +1915,11 @@ async def run_tool_batch(
                         if candidate.prepared_inline_blob is not None or candidate.prepared_prompt_blobs
                         else audit_arguments
                     )
-                    _replace_llm_tool_call_arguments(
+                    active = _replace_llm_tool_call_arguments(
                         llm_messages,
+                        active=active,
+                        call_index=call_index,
+                        tool_name=tool_call.function.name,
                         tool_call_id=tool_call.id,
                         arguments=transcript_arguments,
                         dialect=ctx.tool_contract_dialect,
@@ -2021,8 +2035,11 @@ async def run_tool_batch(
                                 arguments,
                                 telemetry=ctx.redaction_telemetry,
                             )
-                            _replace_llm_tool_call_arguments(
+                            active = _replace_llm_tool_call_arguments(
                                 llm_messages,
+                                active=active,
+                                call_index=call_index,
+                                tool_name=tool_call.function.name,
                                 tool_call_id=tool_call.id,
                                 arguments=redacted_arguments
                                 if candidate.prepared_inline_blob is not None or candidate.prepared_prompt_blobs
@@ -2102,8 +2119,11 @@ async def run_tool_batch(
                                 arguments,
                                 telemetry=ctx.redaction_telemetry,
                             )
-                            _replace_llm_tool_call_arguments(
+                            active = _replace_llm_tool_call_arguments(
                                 llm_messages,
+                                active=active,
+                                call_index=call_index,
+                                tool_name=tool_call.function.name,
                                 tool_call_id=tool_call.id,
                                 arguments=redacted_arguments,
                                 dialect=ctx.tool_contract_dialect,
@@ -2492,7 +2512,7 @@ async def run_tool_batch(
                 anti_anchor.record_success()
                 tool_feedback_json = _serialize_tool_result(proposal_result)
                 llm_messages.append(
-                    build_tool_result_message(
+                    ToolResultMessage(
                         tool_call.id,
                         tool_feedback_json,
                         json_content_parts(tool_feedback_json),
@@ -2561,7 +2581,7 @@ async def run_tool_batch(
                 anti_anchor.record_failure(tool_name, audit.arguments_hash, category=advisor_arg_error.category)
                 tool_feedback_json = json.dumps(advisor_feedback_payload(advisor_rejection_payload))
                 llm_messages.append(
-                    build_tool_result_message(
+                    ToolResultMessage(
                         tool_call.id,
                         tool_feedback_json,
                         json_content_parts(tool_feedback_json),
@@ -2605,7 +2625,7 @@ async def run_tool_batch(
                 # operator's policy refusing further hints.
                 tool_feedback_json = json.dumps(advisor_feedback_payload(budget_payload))
                 llm_messages.append(
-                    build_tool_result_message(
+                    ToolResultMessage(
                         tool_call.id,
                         tool_feedback_json,
                         json_content_parts(tool_feedback_json),
@@ -2666,7 +2686,7 @@ async def run_tool_batch(
                 )
                 tool_feedback_json = json.dumps(advisor_feedback_payload(deadline_payload))
                 llm_messages.append(
-                    build_tool_result_message(
+                    ToolResultMessage(
                         tool_call.id,
                         tool_feedback_json,
                         json_content_parts(tool_feedback_json),
@@ -2776,7 +2796,7 @@ async def run_tool_batch(
                 anti_anchor.record_failure(tool_name, audit.arguments_hash)
                 tool_feedback_json = json.dumps(advisor_feedback_payload(advisor_error_payload))
                 llm_messages.append(
-                    build_tool_result_message(
+                    ToolResultMessage(
                         tool_call.id,
                         tool_feedback_json,
                         json_content_parts(tool_feedback_json),
@@ -2849,7 +2869,7 @@ async def run_tool_batch(
                     anti_anchor.record_failure(tool_name, audit.arguments_hash)
                     tool_feedback_json = json.dumps(advisor_feedback_payload(request_rejection_payload))
                 llm_messages.append(
-                    build_tool_result_message(
+                    ToolResultMessage(
                         tool_call.id,
                         tool_feedback_json,
                         json_content_parts(tool_feedback_json),
@@ -2962,7 +2982,7 @@ async def run_tool_batch(
             # stale advisor anchor count.
             anti_anchor.record_success()
             tool_feedback_json = json.dumps(advisor_feedback_payload(success_payload))
-            feedback_message = build_tool_result_message(
+            feedback_message = ToolResultMessage(
                 tool_call.id,
                 tool_feedback_json,
                 json_content_parts(tool_feedback_json),
@@ -3472,7 +3492,7 @@ async def run_tool_batch(
             anti_anchor.record_failure(tool_name, audit.arguments_hash, category=exc.category)
             tool_feedback_json = json.dumps(arg_error_payload)
             llm_messages.append(
-                build_tool_result_message(
+                ToolResultMessage(
                     tool_call.id,
                     tool_feedback_json,
                     json_content_parts(tool_feedback_json),
@@ -3758,7 +3778,7 @@ async def run_tool_batch(
             discovery_cache[cache_key] = _cached_discovery_payload(admitted_result if admitted_result is not None else result)
 
         llm_messages.append(
-            build_tool_result_message(
+            ToolResultMessage(
                 tool_call.id,
                 result_json,
                 tool_result_content_parts(admitted_result if admitted_result is not None else result, result_json),

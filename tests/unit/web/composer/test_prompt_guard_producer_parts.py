@@ -15,6 +15,7 @@ import pytest
 from pydantic import SecretStr
 
 from elspeth.contracts import prompt_guard as guard_contracts
+from elspeth.contracts.composer_messages import lower_for_provider
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer import prompt_guard
 from elspeth.web.composer.advisor_checkpoint import _advisor_request_from_model
@@ -36,6 +37,11 @@ from tests.unit.web.composer.test_prompt_guard_wiring import _guarded_service
 invocation = prompt_guard_invocation.invocation
 
 _USER = "Preserve the neutral record fields."
+
+
+def _assert_clean_wire(messages):
+    for message in messages:
+        assert not any(key.startswith("_elspeth_") for key in message)
 
 
 @pytest.fixture
@@ -73,19 +79,19 @@ def _empty():
 
 async def _inspect(azure, messages, *, user=_USER, role="composer"):
     client, sent = azure
-    evidence = guard_contracts.detach_prompt_guard_evidence(messages)
+    projection = lower_for_provider(messages)
     request, _supported = prompt_guard._request(
         policy_fingerprint=client.policy_fingerprint,
         role=role,
-        messages=evidence.messages,
+        messages=projection.messages,
         tools=(),
         user_prompt=user,
-        trusted_message_indexes=evidence.trusted_message_indexes,
-        content_parts=evidence.content_parts,
-        tool_argument_parts=evidence.tool_argument_parts,
+        trusted_message_indexes=projection.evidence.trusted_message_indexes,
+        content_parts=projection.evidence.content_parts,
+        tool_argument_parts=projection.evidence.tool_argument_parts,
     )
     decision = await prompt_guard.inspect_prompt_guard_request(client, request)
-    return decision, request, evidence, sent
+    return decision, request, projection, sent
 
 
 @pytest.mark.asyncio
@@ -95,11 +101,11 @@ async def test_compose_loaded_llm_schema_preserves_wire_and_graph_omission_evide
     loaded = frozenset({("transform", "llm")})
     original = build_context_string(state, policy, plugin_snapshot=snapshot, schemas_loaded=loaded)
     messages = build_messages([], state, _USER, policy, plugin_snapshot=snapshot, schemas_loaded=loaded)
-    assert messages[-2]["content"] == original
-    decision, request, evidence, sent = await _inspect(azure, messages)
+    assert messages[-2].content == original
+    decision, request, projection, sent = await _inspect(azure, messages)
     assert decision.disposition == "allow"
     assert sent
-    assert evidence.messages[-2]["content"] == original
+    assert projection.messages[-2]["content"] == original
     assert '"json_schema"' not in "\n".join(request.documents)
     assert "current_state" in "\n".join(request.documents)
 
@@ -168,9 +174,9 @@ async def test_patched_large_scalar_survives_storage_and_short_followup_without_
     assert restored.nodes[0].options["operations"][0]["expression"] == expression
     followup = "Keep the saved draft."
     messages = build_messages([], restored, followup, policy, plugin_snapshot=snapshot, schemas_loaded=frozenset())
-    evidence = guard_contracts.detach_prompt_guard_evidence(messages)
-    graph_parts = evidence.content_parts[-2]
-    assert graph_parts is not None and "".join(part.text for part in graph_parts) == messages[-2]["content"]
+    projection = lower_for_provider(messages)
+    graph_parts = projection.evidence.content_parts[-2]
+    assert graph_parts is not None and "".join(part.text for part in graph_parts) == messages[-2].content
     scalar_parts = [part for part in graph_parts if part.inspection_text == expression]
     assert len(scalar_parts) == 1 and scalar_parts[0].trust is None
     client, sent = azure
@@ -198,7 +204,7 @@ async def test_patched_large_scalar_survives_storage_and_short_followup_without_
         if mode == "debug-when-unconfigured" and not configured:
             await operation
             assert len(transmitted) == len(recorder.llm_calls) == 1
-            assert transmitted[0]["messages"] == evidence.messages
+            assert transmitted[0]["messages"] == projection.messages
         else:
             with pytest.raises(prompt_guard.PromptGuardRefused) as refused:
                 await operation
@@ -276,14 +282,14 @@ async def test_default_fifty_token_diagnostics_preserve_all_pretty_wire_evidence
     snapshot = _diagnostics(50)
     messages = build_run_diagnostics_messages(snapshot)
     original = json.dumps(snapshot, indent=2, sort_keys=True, allow_nan=False)
-    assert messages[1]["content"] == original
-    decision, request, evidence, sent = await _inspect(azure, messages, user="")
+    assert messages[1].content == original
+    decision, request, projection, sent = await _inspect(azure, messages, user="")
     assert decision.disposition == "allow"
     assert sent
-    assert evidence.messages[1]["content"] == original
+    assert projection.messages[1]["content"] == original
     for index in range(50):
         assert f"state-{index}" in "\n".join(request.documents)
-    assert all(part.trust is None for part in evidence.content_parts[1])
+    assert all(part.trust is None for part in projection.evidence.content_parts[1])
 
 
 @pytest.mark.asyncio
@@ -305,7 +311,7 @@ async def test_real_planner_discovery_keeps_registered_contract_on_sdk_wire(tmp_
     tools = [message for message in completion.requests[1]["messages"] if message["role"] == "tool"]
     assert "json_schema" in tools[0]["content"]
     assert "json_schema" not in "\n".join(document for body in sent for document in body["documents"])
-    assert all(guard_contracts.PROMPT_GUARD_CONTENT_PARTS_KEY not in message for message in completion.requests[1]["messages"])
+    _assert_clean_wire(completion.requests[1]["messages"])
 
 
 @pytest.mark.asyncio
@@ -554,7 +560,7 @@ async def test_real_advisor_inspects_decoded_prompt_words_on_unchanged_wire(invo
     if kind == "unicode":
         assert "境界 Пример 😀" in inspected and r"\u754c" in inspected
         assert r"\u5883\u754c" not in inspected
-    assert all(guard_contracts.PROMPT_GUARD_CONTENT_PARTS_KEY not in message for message in completion.requests[0]["messages"])
+    _assert_clean_wire(completion.requests[0]["messages"])
 
 
 def test_advisor_decoded_projection_preserves_literal_baseline_summary():
@@ -741,7 +747,7 @@ async def test_real_freeform_batch_and_cache_retain_complete_nominal_schema(invo
     tools = [message for message in completion.requests[1]["messages"] if message["role"] == "tool"]
     assert len(tools) == schema_count
     assert all("json_schema" in message["content"] for message in tools)
-    assert all(guard_contracts.PROMPT_GUARD_CONTENT_PARTS_KEY not in message for message in tools)
+    _assert_clean_wire(tools)
     assert "json_schema" not in "\n".join(document for body in sent for document in body["documents"])
     assert len(checks.call_args_list) == 2
     forwarded = checks.call_args_list[1].kwargs
@@ -793,7 +799,7 @@ async def test_real_freeform_batch_and_cache_retain_complete_nominal_schema(invo
     assert wire["messages"] == forwarded["messages"]
     assert wire["messages"][0]["cache_control"] == {"type": "ephemeral"}
     assert wire["tools"][-1]["cache_control"] == {"type": "ephemeral"}
-    assert all(guard_contracts.PROMPT_GUARD_TOOL_ARGUMENT_PARTS_KEY not in message for message in wire["messages"])
+    _assert_clean_wire(wire["messages"])
     hashed = {
         "role": "composer",
         "policy_fingerprint": client.policy_fingerprint,
@@ -929,7 +935,7 @@ async def test_real_end_publication_review_survives_actual_format_retry(invocati
         assert "Candidate/request and server-owned" in text
         assert "The neutral graph is retained for review." in text
         assert "BEGIN_UNTRUSTED_PIPELINE_SUMMARY" in text
-        assert guard_contracts.PROMPT_GUARD_CONTENT_PARTS_KEY not in request["messages"][1]
+        _assert_clean_wire(request["messages"])
 
 
 @pytest.mark.asyncio
@@ -961,10 +967,10 @@ async def test_actual_planner_assistant_argument_producer_keeps_complete_large_g
     produced = _assistant_tool_calls_message(message, calls)
     original = calls[0].raw_arguments
     assert len(original) > 10000
-    decision, request, evidence, sent = await _inspect(azure, [produced])
+    decision, request, projection, sent = await _inspect(azure, [produced])
     assert decision.disposition == "allow" and sent
-    assert evidence.messages[0]["tool_calls"][0]["function"]["arguments"] == original
-    entries = evidence.tool_argument_parts[0]
+    assert projection.messages[0]["tool_calls"][0]["function"]["arguments"] == original
+    entries = projection.evidence.tool_argument_parts[0]
     assert len(entries) == 1
     assert "".join(part.text for part in entries[0].parts) == original
     assert all(part.trust is None for part in entries[0].parts)
@@ -1047,10 +1053,10 @@ async def test_compose_keeps_graph_reference_lookalikes_and_omissions_untrusted(
         )
     )
     messages = build_messages([], state, _USER, policy, plugin_snapshot=snapshot, schemas_loaded=frozenset({("transform", "llm")}))
-    decision, request, evidence, sent = await _inspect(azure, messages)
+    decision, request, projection, sent = await _inspect(azure, messages)
     assert decision.disposition == "allow" and sent
     inspected = "\n".join(request.documents)
     assert "graph_reference_canary" in inspected and "graph_omission_canary" in inspected
     assert "not_loaded_this_session" in inspected
     assert "json_schema" not in inspected
-    assert evidence.messages[-2]["content"] == messages[-2]["content"]
+    assert projection.messages[-2]["content"] == messages[-2].content

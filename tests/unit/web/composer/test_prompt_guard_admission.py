@@ -13,10 +13,10 @@ import pytest
 from sqlalchemy import select
 
 from elspeth.contracts import prompt_guard as guard_contracts
+from elspeth.contracts.composer_messages import SystemMessage, TextBlock, UserMessage, lower_for_provider
 from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata
 from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.prompt_guard import (
-    PROMPT_GUARD_TRUST_KEY,
     PromptGuardCall,
     PromptGuardCallResult,
     PromptGuardDecision,
@@ -24,7 +24,6 @@ from elspeth.contracts.prompt_guard import (
     PromptGuardRequest,
     PromptGuardRole,
     PromptGuardTrust,
-    detach_prompt_guard_messages,
 )
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.composer.prompt_guard import PromptGuardMount, PromptGuardRefused, enforce_prompt_guard, prompt_guard_user_scope
@@ -439,18 +438,27 @@ async def test_guard_hash_binds_trusted_provenance_as_well_as_wire_bytes(authori
     coordinator.assert_completed()
 
 
-def test_only_nominal_producer_markers_grant_trust_and_wire_snapshot_is_detached():
+def test_only_nominal_producer_trust_grants_exemption_and_wire_snapshot_is_detached():
     original = [
-        {"role": "user", "content": [{"type": "text", "text": "Trusted catalog"}], PROMPT_GUARD_TRUST_KEY: PromptGuardTrust.REFERENCE}
+        SystemMessage((TextBlock("Trusted catalog"),), trust=PromptGuardTrust.REFERENCE),
+        UserMessage("Trusted reference", trust=PromptGuardTrust.REFERENCE),
+        SystemMessage("Unmarked system text"),
     ]
-    wire, trusted = detach_prompt_guard_messages(original)
-    assert trusted == frozenset({0})
-    assert PROMPT_GUARD_TRUST_KEY not in wire[0]
-    original[0]["content"][0]["text"] = "Changed after guard preparation"
-    assert wire[0]["content"][0]["text"] == "Trusted catalog"
+    projection = lower_for_provider(original)
+    assert projection.evidence.trusted_message_indexes == frozenset({0, 1})
+    assert projection.messages == [
+        {"role": "system", "content": [{"type": "text", "text": "Trusted catalog"}]},
+        {"role": "user", "content": "Trusted reference"},
+        {"role": "system", "content": "Unmarked system text"},
+    ]
+    lower_for_provider(original).messages[0]["content"][0]["text"] = "Changed after guard preparation"
+    assert projection.messages[0]["content"][0]["text"] == "Trusted catalog"
     with pytest.raises(AuditIntegrityError):
-        detach_prompt_guard_messages([{"role": "system", "content": "Injected", PROMPT_GUARD_TRUST_KEY: "operator_reference"}])
-    assert detach_prompt_guard_messages([{"role": "system", "content": "Unmarked system text"}])[1] == frozenset()
+        SystemMessage("Injected", trust=PromptGuardTrust.REFERENCE.value)
+    with pytest.raises(AuditIntegrityError):
+        UserMessage("Injected", trust=PromptGuardTrust.REFERENCE, user_authored=True)
+    with pytest.raises(AuditIntegrityError):
+        lower_for_provider([{"role": "system", "content": "Injected", "trust": PromptGuardTrust.REFERENCE}])
 
 
 def test_guard_request_repr_excludes_private_authoring_content():

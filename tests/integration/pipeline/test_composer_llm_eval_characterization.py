@@ -30,7 +30,7 @@ from sqlalchemy.pool import StaticPool
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
 from elspeth.contracts.composer_progress import ComposerProgressEvent
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardToolArgumentParts
+from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence
 from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.contracts.secrets import AdmittedSecretSite, AdmittedSecretSites, SecretInventoryItem
 from elspeth.core.secrets import SecretResolutionError, resolve_secret_refs
@@ -145,10 +145,11 @@ class _ReplayLLM:
         *,
         provider_custody: object | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> _AdmittedLLMCompletion:
+        return self.next_response()
+
+    def next_response(self) -> _AdmittedLLMCompletion:
         if not self._responses:
             return _make_llm_response(content="Done.")
         return self._responses.pop(0)
@@ -374,7 +375,8 @@ async def _run_owned_replay_for_characterization(
         assert kwargs["model"] == service._model
         primary_calls += 1
         assert primary_calls <= 2, "No extra primary completion is supplied"
-        response = await llm(kwargs["messages"], kwargs["tools"])
+        assert "prompt_guard_evidence" not in kwargs
+        response = llm.next_response()
         calls = [
             {"id": call.id, "type": "function", "function": {"name": call.function.name, "arguments": call.function.arguments}}
             for call in response.tool_batch.calls

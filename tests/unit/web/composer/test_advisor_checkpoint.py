@@ -36,6 +36,14 @@ from sqlalchemy.engine import Engine
 from structlog.typing import FilteringBoundLogger
 
 from elspeth.contracts.composer_interpretation import InterpretationKind
+from elspeth.contracts.composer_messages import (
+    AssistantMessage,
+    ComposerMessage,
+    SystemMessage,
+    ToolResultMessage,
+    UserMessage,
+    lower_for_provider,
+)
 from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.hashing import stable_hash
@@ -1354,7 +1362,7 @@ async def test_early_checkpoint_runs_on_transition_and_injects(make_service, emp
     service._advisor_checkpoint._run_advisor_checkpoint = _AsyncRecorder(
         return_value=AdvisorCheckpointVerdict(ok=True, blocking=True, findings_text="Consider a field_mapper before the sink")
     )
-    llm_messages: list[dict[str, object]] = []
+    llm_messages: list[ComposerMessage] = []
     ran = await service._advisor_checkpoint._maybe_run_early_checkpoint(
         state=nonempty_state,
         prev_state=empty_state,
@@ -1363,7 +1371,10 @@ async def test_early_checkpoint_runs_on_transition_and_injects(make_service, emp
         recorder=make_recorder(),
     )
     assert ran is True
-    assert any("field_mapper" in m["content"] for m in llm_messages if m["role"] == "user")
+    (injection,) = llm_messages
+    assert isinstance(injection, UserMessage)
+    assert not injection.user_authored and injection.trust is None
+    assert "field_mapper" in injection.content
 
 
 @pytest.mark.asyncio
@@ -1384,7 +1395,7 @@ async def test_early_checkpoint_fences_and_caps_findings_before_reinjection(make
     service._advisor_checkpoint._run_advisor_checkpoint = _AsyncRecorder(
         return_value=AdvisorCheckpointVerdict(ok=True, blocking=True, findings_text=oversized)
     )
-    llm_messages: list[dict[str, object]] = []
+    llm_messages: list[ComposerMessage] = []
 
     await service._advisor_checkpoint._maybe_run_early_checkpoint(
         state=nonempty_state,
@@ -1394,7 +1405,7 @@ async def test_early_checkpoint_fences_and_caps_findings_before_reinjection(make
         recorder=make_recorder(),
     )
 
-    injected = next(m["content"] for m in llm_messages if m["role"] == "user")
+    injected = next(m.content for m in llm_messages if isinstance(m, UserMessage))
     assert _ADVISOR_FINDINGS_UNTRUSTED_BEGIN in injected
     assert _ADVISOR_FINDINGS_UNTRUSTED_END in injected
     # Bind against the cap constant, not against len(oversized): the fixture
@@ -1451,7 +1462,7 @@ async def test_early_checkpoint_degrades_on_failure(make_service, empty_state, n
     service._advisor_checkpoint._run_advisor_checkpoint = _AsyncRecorder(
         return_value=AdvisorCheckpointVerdict(ok=False, blocking=False, findings_text="unavailable")
     )
-    llm_messages: list[dict[str, object]] = []
+    llm_messages: list[ComposerMessage] = []
     ran = await service._advisor_checkpoint._maybe_run_early_checkpoint(
         state=nonempty_state,
         prev_state=empty_state,
@@ -1855,7 +1866,7 @@ async def test_end_gate_flags_user_stated_schema_mode_mismatch(make_service, cle
 
     service = make_service()
     service._advisor_checkpoint._call_advisor_with_audit = _AsyncRecorder(side_effect=_advisor_side_effect)
-    llm_messages: list[dict[str, object]] = []
+    llm_messages: list[ComposerMessage] = []
     outcome = await drive_try_terminate(
         service,
         clean_runnable_state,
@@ -1865,7 +1876,7 @@ async def test_end_gate_flags_user_stated_schema_mode_mismatch(make_service, cle
     )
     assert outcome.action == "continue"
     assert outcome.advisor_passes_delta == 1
-    assert any("FLAGGED" in m["content"] for m in llm_messages)
+    assert any(isinstance(m, UserMessage) and "FLAGGED" in m.content for m in llm_messages)
 
 
 @pytest.mark.asyncio
@@ -3518,7 +3529,7 @@ async def drive_try_terminate(
     state: CompositionState,
     *,
     advisor_checkpoint_passes_used: int,
-    llm_messages: list[dict[str, object]] | None = None,
+    llm_messages: list[ComposerMessage] | None = None,
     repair_turns_used: int = 0,
     runtime_preflight_valid: bool = True,
     runtime_preflight_result: ValidationResult | None = None,
@@ -3799,7 +3810,7 @@ async def test_end_gate_publication_only_repair_does_not_require_graph_mutations
         )
 
     service._advisor_checkpoint._run_advisor_checkpoint = review
-    llm_messages: list[dict[str, object]] = []
+    llm_messages: list[ComposerMessage] = []
     outcome = await drive_try_terminate(service, clean_runnable_state, advisor_checkpoint_passes_used=0, llm_messages=llm_messages)
 
     assert outcome.action == "continue"
@@ -3808,7 +3819,8 @@ async def test_end_gate_publication_only_repair_does_not_require_graph_mutations
     assert outcome.repair_turns_delta == 0
     assert outcome.advisor_injection_index == 0
     assert len(llm_messages) == 1
-    content = llm_messages[0]["content"]
+    assert isinstance(llm_messages[0], UserMessage)
+    content = llm_messages[0].content
     assert "A prose-only correction is valid; do not mutate the graph merely to satisfy this review." in content
     # The graph-repair half of the blocking output contract must not leak into
     # publication-only repair; only the shared final-reply clause rides here.
@@ -3830,7 +3842,7 @@ async def test_end_gate_flagged_with_budget_repairs(make_service, clean_runnable
     service._advisor_checkpoint._run_advisor_checkpoint = _AsyncRecorder(
         return_value=AdvisorCheckpointVerdict(ok=True, blocking=True, findings_text="FLAGGED: sink omits rating")
     )
-    llm_messages: list[dict[str, object]] = []
+    llm_messages: list[ComposerMessage] = []
     outcome = await drive_try_terminate(service, clean_runnable_state, advisor_checkpoint_passes_used=0, llm_messages=llm_messages)
     assert outcome.action == "continue"
     assert outcome.advisor_passes_delta == 1
@@ -3847,9 +3859,9 @@ async def test_end_gate_flagged_with_budget_repairs(make_service, clean_runnable
         + ADVISOR_OUTPUT_CONTRACT_CLAUSE
         + "]\nBEGIN_UNTRUSTED_ADVISOR_FINDINGS\nFLAGGED: sink omits rating\nEND_UNTRUSTED_ADVISOR_FINDINGS"
     )
-    assert llm_messages == [{"role": "user", "content": expected_repair}]
+    assert llm_messages == [UserMessage(expected_repair)]
     assert outcome.advisor_injection_index == 0
-    repair_message = next(m["content"] for m in llm_messages if m["role"] == "user")
+    repair_message = next(m.content for m in llm_messages if isinstance(m, UserMessage))
     assert "[Completion advisory review — BLOCKING." in repair_message
     assert "pipeline MUTATIONS via tool calls" in repair_message
     assert "do not quote the fenced text" in repair_message
@@ -3877,10 +3889,10 @@ async def test_end_gate_repair_message_carries_user_facing_output_contract(make_
     service._advisor_checkpoint._run_advisor_checkpoint = _AsyncRecorder(
         return_value=AdvisorCheckpointVerdict(ok=True, blocking=True, findings_text="FLAGGED: sink omits rating")
     )
-    llm_messages: list[dict[str, object]] = []
+    llm_messages: list[ComposerMessage] = []
     outcome = await drive_try_terminate(service, clean_runnable_state, advisor_checkpoint_passes_used=0, llm_messages=llm_messages)
     assert outcome.action == "continue"
-    content = next(m["content"] for m in llm_messages if m["role"] == "user")
+    content = next(m.content for m in llm_messages if isinstance(m, UserMessage))
     assert ADVISOR_OUTPUT_CONTRACT_CLAUSE in content
 
 
@@ -3898,7 +3910,7 @@ async def test_early_checkpoint_message_carries_user_facing_output_contract(make
     service._advisor_checkpoint._run_advisor_checkpoint = _AsyncRecorder(
         return_value=AdvisorCheckpointVerdict(ok=True, blocking=True, findings_text="Consider a field_mapper before the sink")
     )
-    llm_messages: list[dict[str, object]] = []
+    llm_messages: list[ComposerMessage] = []
     ran = await service._advisor_checkpoint._maybe_run_early_checkpoint(
         state=nonempty_state,
         prev_state=empty_state,
@@ -3907,7 +3919,7 @@ async def test_early_checkpoint_message_carries_user_facing_output_contract(make
         recorder=make_recorder(),
     )
     assert ran is True
-    content = next(m["content"] for m in llm_messages if m["role"] == "user")
+    content = next(m.content for m in llm_messages if isinstance(m, UserMessage))
     assert ADVISOR_OUTPUT_CONTRACT_CLAUSE in content
 
 
@@ -3925,10 +3937,10 @@ async def test_end_gate_repair_continue_fences_findings_before_reinjection(make_
     service._advisor_checkpoint._run_advisor_checkpoint = _AsyncRecorder(
         return_value=AdvisorCheckpointVerdict(ok=True, blocking=True, findings_text=injected_instruction)
     )
-    llm_messages: list[dict[str, object]] = []
+    llm_messages: list[ComposerMessage] = []
     outcome = await drive_try_terminate(service, clean_runnable_state, advisor_checkpoint_passes_used=0, llm_messages=llm_messages)
     assert outcome.action == "continue"
-    content = next(m["content"] for m in llm_messages if m["role"] == "user")
+    content = next(m.content for m in llm_messages if isinstance(m, UserMessage))
     assert _ADVISOR_FINDINGS_UNTRUSTED_BEGIN in content
     assert _ADVISOR_FINDINGS_UNTRUSTED_END in content
     assert injected_instruction in content  # data is preserved, just fenced
@@ -4524,13 +4536,13 @@ async def test_end_gate_unactionable_flag_terminal_blocks_without_consuming_repa
 
     service = make_service()
     service._advisor_checkpoint._run_advisor_checkpoint = _AsyncRecorder(return_value=_unactionable_verdict())
-    llm_messages: list[dict[str, object]] = []
+    llm_messages: list[ComposerMessage] = []
 
     outcome = await drive_try_terminate(service, clean_runnable_state, advisor_checkpoint_passes_used=0, llm_messages=llm_messages)
 
     assert outcome.action == "return"
     assert outcome.advisor_passes_delta == 1
-    assert all("[Completion advisory review — BLOCKING." not in str(m.get("content", "")) for m in llm_messages)
+    assert all("[Completion advisory review — BLOCKING." not in str(m.content) for m in llm_messages)
     message = outcome.result.message
     assert _ADVISOR_SIGNOFF_UNREPAIRABLE_PUBLISHED_NOTICE in message
     assert _ADVISOR_SIGNOFF_PENDING_PUBLISHED_NOTICE not in message
@@ -4940,7 +4952,7 @@ async def test_preflight_repair_gate_intercepts_unverified_handoff_before_end_ga
     service._advisor_checkpoint._run_advisor_checkpoint = _AsyncRecorder(
         return_value=AdvisorCheckpointVerdict(ok=True, blocking=False, findings_text="CLEAN")
     )
-    llm_messages: list[dict[str, object]] = []
+    llm_messages: list[ComposerMessage] = []
     outcome = await drive_try_terminate(
         service,
         clean_runnable_state,
@@ -4956,10 +4968,10 @@ async def test_preflight_repair_gate_intercepts_unverified_handoff_before_end_ga
     service._advisor_checkpoint._run_advisor_checkpoint.assert_not_awaited()
     assert llm_messages, "the repair gate must inject a model-facing repair message"
     repair_message = llm_messages[-1]
-    assert repair_message["role"] == "user"
-    assert "Pre-finalisation runtime preflight" in repair_message["content"]
-    assert "Edge contract violation" in repair_message["content"]
-    assert "Declare the coalesced fields" in repair_message["content"]
+    assert isinstance(repair_message, UserMessage)
+    assert "Pre-finalisation runtime preflight" in repair_message.content
+    assert "Edge contract violation" in repair_message.content
+    assert "Declare the coalesced fields" in repair_message.content
 
 
 @pytest.mark.asyncio
@@ -4972,7 +4984,7 @@ async def test_preflight_repair_gate_passes_verified_handoff_to_end_gate(make_se
     """
     service = make_service()
     service._advisor_checkpoint._call_advisor_with_audit = _AsyncRecorder(return_value=(_checkpoint_reply(publication_verdict="ADMIT"), {}))
-    llm_messages: list[dict[str, object]] = []
+    llm_messages: list[ComposerMessage] = []
     pending = _pending_handoff_preflight()
     outcome = await drive_try_terminate(
         service,
@@ -6043,7 +6055,9 @@ def test_advisor_withheld_control_envelope_round_trips_to_user_role() -> None:
         tool_calls=[advisor_signoff_withheld_control_envelope(content)],
     )
 
-    assert replayed == {"role": "user", "content": content}
+    assert replayed == UserMessage(content)
+    assert replayed.role == "user"
+    assert not replayed.user_authored
 
 
 @pytest.mark.parametrize("tamper", ("content", "stored_role", "writer_principal", "provider_role", "origin"))
@@ -6302,15 +6316,15 @@ async def test_blocked_turn_excludes_unreviewed_reply_from_next_turn_model_histo
 
     history = _composer_chat_history(await sessions.get_messages(session.id, limit=None))
 
-    assert history[-1] == {"role": "assistant", "content": ""}
-    assert _ASSISTANT_CONTENT not in json.dumps(history)
+    assert history[-1] == AssistantMessage("")
+    assert _ASSISTANT_CONTENT not in json.dumps(lower_for_provider(history).messages)
     # The backend's disclosure replays as a user-role message between the
     # instruction and the reply.
-    assert [message["content"] for message in history if message["role"] == "user"] == [
+    assert [message.content for message in history if isinstance(message, UserMessage)] == [
         contradiction,
         ADVISOR_SIGNOFF_WITHHELD_DISCLOSURE,
     ]
-    assert history[-2] == {"role": "user", "content": ADVISOR_SIGNOFF_WITHHELD_DISCLOSURE}
+    assert history[-2] == UserMessage(ADVISOR_SIGNOFF_WITHHELD_DISCLOSURE)
 
 
 # ---------------------------------------------------------------------------
@@ -6437,10 +6451,10 @@ async def test_end_gate_repair_message_carries_mutation_expectation(make_service
     service._advisor_checkpoint._run_advisor_checkpoint = _AsyncRecorder(
         return_value=AdvisorCheckpointVerdict(ok=True, blocking=True, findings_text="FLAGGED: sink omits rating")
     )
-    llm_messages: list[dict[str, object]] = []
+    llm_messages: list[ComposerMessage] = []
     outcome = await drive_try_terminate(service, clean_runnable_state, advisor_checkpoint_passes_used=0, llm_messages=llm_messages)
     assert outcome.action == "continue"
-    repair_message = next(m["content"] for m in llm_messages if m["role"] == "user")
+    repair_message = next(m.content for m in llm_messages if isinstance(m, UserMessage))
     assert ADVISOR_MUTATION_EXPECTATION_CLAUSE in repair_message
     assert "MUTATIONS" in repair_message
     assert "get_pipeline_state" in repair_message
@@ -6456,7 +6470,7 @@ async def test_early_checkpoint_does_not_carry_mutation_expectation(make_service
     service._advisor_checkpoint._run_advisor_checkpoint = _AsyncRecorder(
         return_value=AdvisorCheckpointVerdict(ok=True, blocking=True, findings_text="Consider a field_mapper before the sink")
     )
-    llm_messages: list[dict[str, object]] = []
+    llm_messages: list[ComposerMessage] = []
     await service._advisor_checkpoint._maybe_run_early_checkpoint(
         state=nonempty_state,
         prev_state=empty_state,
@@ -6464,7 +6478,7 @@ async def test_early_checkpoint_does_not_carry_mutation_expectation(make_service
         llm_messages=llm_messages,
         recorder=make_recorder(),
     )
-    injected = next(m["content"] for m in llm_messages if m["role"] == "user")
+    injected = next(m.content for m in llm_messages if isinstance(m, UserMessage))
     assert ADVISOR_MUTATION_EXPECTATION_CLAUSE not in injected
 
 
@@ -6594,11 +6608,11 @@ async def test_end_gate_repair_message_does_not_authorize_mutating_unnamed_steps
     service._advisor_checkpoint._run_advisor_checkpoint = _AsyncRecorder(
         return_value=AdvisorCheckpointVerdict(ok=True, blocking=True, findings_text="FLAGGED: the new step drops a field")
     )
-    llm_messages: list[dict[str, object]] = []
+    llm_messages: list[ComposerMessage] = []
     outcome = await drive_try_terminate(service, clean_runnable_state, advisor_checkpoint_passes_used=0, llm_messages=llm_messages)
 
     assert outcome.action == "continue"
-    repair = " ".join(str(next(m["content"] for m in llm_messages if m["role"] == "user")).split())
+    repair = " ".join(next(m.content for m in llm_messages if isinstance(m, UserMessage)).split())
     assert "resolve applicable graph findings" not in repair
     assert "resolve the findings on what this turn changed through pipeline MUTATIONS via tool calls" in repair
     assert (
@@ -7568,10 +7582,15 @@ async def test_actual_advisor_entry_receives_visible_history_once_and_no_native_
         actor_user_id="actor",
         advisor_history=history,
     )
-    messages = [{"role": "system", "content": "STATIC_INTERNAL_REPLAY_CANARY"}]
+    from elspeth.web.composer.provider_thinking import attach_provider_thinking
+
+    messages: list[ComposerMessage] = [SystemMessage("STATIC_INTERNAL_REPLAY_CANARY")]
     evidence.transcript.begin_messages(messages)
     messages.append(
-        {"role": "assistant", "content": "VISIBLE_COMPOSER_CANARY", "thinking_blocks": [{"thinking": "NATIVE_EXCLUDED_CANARY"}]}
+        attach_provider_thinking(
+            AssistantMessage("VISIBLE_COMPOSER_CANARY"),
+            [{"type": "thinking", "thinking": "NATIVE_EXCLUDED_CANARY", "signature": "opaque"}],
+        )
     )
     evidence.transcript.observe_messages(messages)
     snapshot = evidence.transcript.snapshot()
@@ -7644,13 +7663,13 @@ async def test_actual_advisor_large_transcript_retains_one_complete_body_through
     physical_advisor.bind(service)
     owner = AdvisorTranscriptOwner(request="Review the actual visible work")
     owner.begin_messages([])
-    from elspeth.web.composer.tool_result_message import build_tool_result_message
+    from elspeth.web.composer.prompt_guard_rendering import json_content_parts
 
     messages = [
-        build_tool_result_message(
+        ToolResultMessage(
             f"read-{index}",
-            json.dumps({"content": "Generic reference text. " * 1500 + f"REFERENCE_TAIL_{index}"}),
-            (),
+            content := json.dumps({"content": "Generic reference text. " * 1500 + f"REFERENCE_TAIL_{index}"}),
+            json_content_parts(content),
             ToolResultOrigin("get_blob_content", ToolResultVariant.COMPLETED),
         )
         for index in range(10)

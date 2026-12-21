@@ -25,9 +25,11 @@ from uuid import UUID
 
 import pytest
 from litellm import ModelResponse
+from sqlalchemy import select
 
 from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus, ToolContractDialect
+from elspeth.contracts.composer_messages import AssistantMessage, ToolCallRecord, lower_for_provider
 from elspeth.contracts.composer_planner_audit import (
     ComposerPlannerAttemptLedTo,
     ComposerPlannerAttemptOutcome,
@@ -46,6 +48,7 @@ from elspeth.web.composer.pipeline_planner import (
     PlannerOriginatingMessage,
     _parse_response_tool_calls,
 )
+from elspeth.web.composer.prompt_guard import PromptGuardMount, PromptGuardRefused
 from elspeth.web.composer.protocol import ComposerAdmissionRefused
 from elspeth.web.composer.tools._common import ToolContext
 from elspeth.web.composer.turn_effects import TurnEvidence
@@ -54,7 +57,9 @@ from elspeth.web.credential_guard import CredentialMaterialRefused, require_no_c
 from elspeth.web.credential_scan import CredentialScanSurface
 from elspeth.web.interpretation_state import EarlierReleasePlannerContractError
 from elspeth.web.required_executor import RequiredGenerationUnavailable
+from elspeth.web.sessions.models import chat_messages_table
 from elspeth.web.sessions.routes._helpers import freeform_planner_progress_reason
+from tests.helpers.prompt_guard_shield import _Shield
 from tests.helpers.session_fences import fenced_operation_context
 from tests.unit.web.composer.test_pipeline_planner import (
     _budget,
@@ -649,6 +654,184 @@ def _native_thinking_with_invalid_wire_arguments(*, valid_sibling: bool = False,
     )
 
 
+def _tool_turn_with_content(content: object) -> _Response:
+    response = _response(("list_sources", {}))
+    response.choices[0].message.content = cast(str | None, content)
+    return response
+
+
+@pytest.mark.parametrize("content", [None, "Inspect inputs.", ("Inspect inputs.", "Then inspect outputs.")])
+def test_planner_accepts_replayable_tool_turn_content(content: str | tuple[str, ...] | None) -> None:
+    message, calls = _parse_response_tool_calls(
+        _tool_turn_with_content(content), max_tool_calls=1, dialect=ToolContractDialect.NONE, sent_tool_names=frozenset()
+    )
+    replay = pipeline_planner._assistant_tool_calls_message(message, calls)
+    assert lower_for_provider([replay]).messages[0]["content"] == content
+
+
+_text_block_cases = pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param([{"type": "text", "text": "EVT-011 inspect"}], id="list"),
+        pytest.param(
+            (
+                {"type": "text", "text": "EVT-011 inspect", "cache_control": None},
+                {"type": "text", "text": "EVT-012 continue", "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "EVT-013 next", "cache_control": {"type": "ephemeral", "ttl": "5m"}},
+                {"type": "text", "text": "EVT-014 done", "cache_control": {"type": "ephemeral", "ttl": "1h"}},
+            ),
+            id="tuple-with-cache",
+        ),
+        pytest.param([], id="empty"),
+    ],
+)
+
+
+@pytest.mark.asyncio
+@_text_block_cases
+async def test_terminal_text_blocks_accept_the_first_proposal_without_retry(
+    tmp_path: Path, tool_context: ToolContext, content: list[dict[str, Any]] | tuple[dict[str, Any], ...]
+) -> None:
+    pipeline = _pipeline(tmp_path)
+    response = _response(("emit_pipeline_proposal", {"pipeline": pipeline}))
+    response.choices[0].message.content = cast(str | None, content)
+    completion = _ScriptedCompletion(response)
+    recorder = BufferingRecorder()
+
+    result = await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder)
+
+    (request,) = completion.requests
+    (call,) = recorder.llm_calls
+    assert call.status is ComposerLLMCallStatus.SUCCESS
+    assert call.messages_hash == stable_hash(request["messages"])
+    assert call.tools_spec_hash == stable_hash(request["tools"])
+    (attempt,) = recorder.planner_attempts
+    assert attempt.outcome is ComposerPlannerAttemptOutcome.ACCEPTED
+    assert attempt.led_to is ComposerPlannerAttemptLedTo.DONE
+    assert result.proposal.repair_count == 0
+    assert recorder.invocations == ()
+    (candidate,) = recorder.private_candidates
+    assert candidate.status == "accepted"
+    assert json.loads(candidate.arguments_canonical)["pipeline"] == pipeline
+
+
+@pytest.mark.asyncio
+@_text_block_cases
+async def test_planner_replays_text_blocks_through_guard_and_private_receipt(
+    tmp_path: Path, tool_context: ToolContext, content: list[dict[str, Any]] | tuple[dict[str, Any], ...]
+) -> None:
+    shield = _Shield()
+    recorder = BufferingRecorder()
+    completion = _ScriptedCompletion(
+        _tool_turn_with_content(content),
+        _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})),
+    )
+    await _plan(
+        tmp_path=tmp_path,
+        tool_context=tool_context,
+        completion=completion,
+        recorder=recorder,
+        model_overrides={"prompt_guard_mount": PromptGuardMount(shield.client()), "prompt_guard_mode": "required"},
+    )
+    assert [attempt.outcome for attempt in recorder.planner_attempts] == [
+        ComposerPlannerAttemptOutcome.DISCOVERY_EXECUTED,
+        ComposerPlannerAttemptOutcome.ACCEPTED,
+    ]
+    assert [item.tool_name for item in recorder.invocations] == ["list_sources"]
+    assert len(completion.requests) == len(recorder.llm_calls) == 2
+    messages = completion.requests[1]["messages"]
+    (assistant,) = [row for row in messages if row["role"] == "assistant"]
+    (result,) = [row for row in messages if row["role"] == "tool"]
+    assert assistant["content"] == list(content)
+    assert assistant["tool_calls"][0]["id"] == result["tool_call_id"] == "call-1"
+    documents = [document for payload in shield.payloads for document in payload["documents"]]
+    for block in content:
+        assert any(block["text"] in document for document in documents)
+    call = recorder.llm_calls[1]
+    assert call.messages_hash == stable_hash(messages)
+    assert call.private_request is not None and call.private_request.canonical is not None
+    assert json.loads(call.private_request.canonical)["messages"] == messages
+
+
+@pytest.mark.asyncio
+async def test_planner_tuple_of_strings_still_refused_by_replay_guard(tmp_path: Path, tool_context: ToolContext) -> None:
+    shield = _Shield()
+    recorder = BufferingRecorder()
+    completion = _ScriptedCompletion(_tool_turn_with_content(("inspect",)))
+    async with _planner_evidence(tmp_path) as (evidence, origin, custody):
+        with pytest.raises(PromptGuardRefused) as refused:
+            await _plan(
+                tmp_path=tmp_path,
+                tool_context=tool_context,
+                completion=completion,
+                recorder=recorder,
+                originating_message=origin,
+                custody_config=custody,
+                turn_evidence=evidence,
+                model_overrides={"prompt_guard_mount": PromptGuardMount(shield.client()), "prompt_guard_mode": "required"},
+            )
+        assert custody.session_engine is not None
+        with custody.session_engine.connect() as connection:
+            rows = connection.execute(select(chat_messages_table.c.tool_calls).order_by(chat_messages_table.c.sequence_no))
+            checks = [item["check"] for row in rows for item in row.tool_calls or () if item["_kind"] == "prompt_guard_audit"]
+    assert [check["reason"] for check in checks] == ["clean", "unsupported_input"]
+    assert checks[1]["audit_id"] == refused.value.audit_id
+    assert checks[1]["calls_sent"] == 0
+    assert [item.tool_name for item in recorder.invocations] == ["list_sources"]
+    assert len(completion.requests) == len(recorder.llm_calls) == 1
+
+
+def test_malformed_tool_turn_content_is_rejected_at_parse_time() -> None:
+    with pytest.raises(PipelinePlannerError) as caught:
+        _parse_response_tool_calls(
+            _tool_turn_with_content((_UNADMITTED_MODEL_TEXT, 1)),
+            max_tool_calls=1,
+            dialect=ToolContractDialect.NONE,
+            sent_tool_names=frozenset(),
+        )
+    assert caught.value.planner_code is ComposerPlannerCode.MALFORMED_RESPONSE
+
+
+def test_planner_replay_snapshots_native_thinking_in_provider_order() -> None:
+    message, calls = _parse_response_tool_calls(
+        _response(("list_sources", {})), max_tool_calls=1, dialect=ToolContractDialect.NONE, sent_tool_names=frozenset()
+    )
+    blocks = [
+        {"signature": "opaque-signature", "type": "thinking", "thinking": "First check inputs."},
+        {"data": "opaque-data", "type": "redacted_thinking"},
+    ]
+    expected = json.dumps(blocks)
+    replay = pipeline_planner._assistant_tool_calls_message(message, calls, thinking_blocks=blocks)
+    blocks[0]["thinking"] = "changed after admission"
+    projection = lower_for_provider([replay])
+    assert replay.thinking is not None
+    assert projection.evidence.thinking_parts == (replay.thinking.parts,)
+    assert projection.messages[0]["content"] is None
+    assert json.dumps(projection.messages[0]["thinking_blocks"]) == expected
+
+
+def test_planner_replay_keeps_valid_sibling_arguments_at_original_index() -> None:
+    response = _native_thinking_with_invalid_wire_arguments(valid_sibling=True, empty_thinking=True)
+    message, calls = _parse_response_tool_calls(
+        response,
+        max_tool_calls=2,
+        dialect=ToolContractDialect.OPENAI_STRICT,
+        sent_tool_names=frozenset({"list_sources", "list_sinks"}),
+    )
+    replay = pipeline_planner._assistant_tool_calls_message(message, calls, thinking_blocks=[])
+
+    assert isinstance(replay, AssistantMessage)
+    assert replay.thinking is None
+    assert replay.tool_calls is not None
+    assert replay.tool_calls[1] == ToolCallRecord("valid-native-sibling", "list_sinks", '{"_elspeth_no_arguments": true}')
+    assert replay.tool_argument_parts is not None
+    assert [part.tool_call_index for part in replay.tool_argument_parts] == [1]
+    wire = lower_for_provider([replay]).messages[0]
+    assert _UNADMITTED_ARGUMENT_TEXT not in wire["tool_calls"][0]["function"]["arguments"]
+    assert wire["tool_calls"][1]["function"]["arguments"] == '{"_elspeth_no_arguments": true}'
+    assert "thinking_blocks" not in wire
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("valid_sibling", [False, True], ids=["single-call", "valid-sibling"])
 async def test_unreplayable_native_thinking_is_discarded_and_rerequested(
@@ -788,6 +971,15 @@ async def test_protocol_refusal_confirms_delivery_without_admitting_reply(tmp_pa
         pytest.param(_Response(choices=[], usage=_planner_usage()), id="no-choice"),
         pytest.param(_Response(choices=_malformed_response().choices * 2, usage=_planner_usage()), id="multiple-choices"),
         pytest.param(_Response(choices=[_Choice(message=cast(_Message, None))], usage=_planner_usage()), id="missing-message"),
+        pytest.param(_tool_turn_with_content({"text": _UNADMITTED_MODEL_TEXT}), id="invalid-tool-turn-content"),
+        pytest.param(
+            _tool_turn_with_content([{"type": "text", "text": "inspect", "other": _UNADMITTED_MODEL_TEXT}]),
+            id="extra-block-member",
+        ),
+        pytest.param(
+            _tool_turn_with_content([{"type": "text", "text": _UNADMITTED_MODEL_TEXT, "cache_control": {"type": "other"}}]),
+            id="unrecognized-block-cache",
+        ),
         pytest.param(_malformed_response(_ToolCall("call-1", None)), id="missing-function"),
         pytest.param(_malformed_response(_ToolCall("call-1", _Function("", "{}"))), id="blank-tool-name"),
         pytest.param(_malformed_response(_ToolCall("call-1", _Function("list_sources", 3))), id="non-string-arguments"),

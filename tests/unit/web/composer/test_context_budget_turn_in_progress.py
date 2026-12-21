@@ -24,7 +24,16 @@ from typing import Any
 
 import pytest
 
-from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
+from elspeth.contracts.composer_messages import (
+    AssistantMessage,
+    ComposerMessage,
+    SystemMessage,
+    ToolCallRecord,
+    ToolResultMessage,
+    UserMessage,
+)
+from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
+from elspeth.contracts.prompt_guard import PromptGuardContentPart
 from elspeth.core.canonical import canonical_json
 from elspeth.web.composer import pipeline_planner
 from elspeth.web.composer import service as composer_service
@@ -278,12 +287,12 @@ async def test_every_accounting_input_holds_on_a_multi_round_turn_and_the_turns_
 
 async def _fit_two_round_turn(
     service: ComposerServiceImpl,
-    llm_messages: list[dict[str, Any]],
+    llm_messages: list[ComposerMessage],
     *,
     recorder: Any,
     history: ContextBudgetHistory,
     reply_stage: bool,
-) -> tuple[list[dict[str, Any]], Any]:
+) -> tuple[list[ComposerMessage], Any]:
     plugin_snapshot, policy_catalog = service._policy_context.build("test-user")
     state = _empty_state()
     frame = service._context_budget_frame(
@@ -320,8 +329,8 @@ def _stored_history_that_stubbed(*tool_call_ids: str, shed: list[int]) -> Contex
     return ContextBudgetHistory.from_records([_audit_row(1, stored)])
 
 
-def _sent_text(messages: list[dict[str, Any]]) -> str:
-    return "\n".join(str(message["content"]) for message in messages)
+def _sent_text(messages: list[ComposerMessage]) -> str:
+    return "\n".join(str(message.content) for message in messages)
 
 
 @pytest.mark.asyncio
@@ -456,20 +465,16 @@ async def test_a_multi_round_planner_turn_whose_own_content_exceeds_the_byte_max
             assert call.context_budget is not None and call.context_budget.stubbed_tool_call_ids == ()
 
 
-def _planner_two_round_messages(first: str, second: str) -> list[dict[str, Any]]:
-    def _round(call_id: str, content: str) -> list[dict[str, Any]]:
+def _planner_two_round_messages(first: str, second: str) -> list[ComposerMessage]:
+    def _round(call_id: str, content: str) -> list[ComposerMessage]:
         return [
-            {
-                "role": "assistant",
-                "content": None,
-                "tool_calls": [{"id": call_id, "type": "function", "function": {"name": "get_pipeline_state", "arguments": "{}"}}],
-            },
-            {"role": "tool", "tool_call_id": call_id, "content": content, TOOL_RESULT_ORIGIN_KEY: _STATE_ORIGIN},
+            AssistantMessage(None, (ToolCallRecord(call_id, "get_pipeline_state", "{}"),)),
+            ToolResultMessage(call_id, content, (PromptGuardContentPart(content),), _STATE_ORIGIN),
         ]
 
     return [
-        {"role": "system", "content": "skill"},
-        {"role": "user", "content": "reference"},
+        SystemMessage("skill"),
+        UserMessage("reference"),
         _planner_request_message({"intent": "Convert the data."}),
         *_round("c1", first),
         *_round("c2", second),
@@ -546,8 +551,9 @@ _EARLIER_EVENTS = (0, 1, 2)
 _THIS_TURN_EVENTS = (4, 5)
 
 
-def _hatch_events_sent(applied: list[dict[str, Any]]) -> list[Any]:
-    content = applied[3]["content"]
+def _hatch_events_sent(applied: list[ComposerMessage]) -> list[Any]:
+    content = applied[3].content
+    assert isinstance(content, str)
     assert content.startswith(_HATCH_TRANSCRIPT_HEADER)
     events = json.loads(content.removeprefix(_HATCH_TRANSCRIPT_HEADER))["events"]
     assert type(events) is list

@@ -8,6 +8,8 @@ from dataclasses import replace
 import litellm
 import pytest
 
+from elspeth.contracts.composer_messages import ComposerMessage, SystemMessage, UserMessage
+from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence
 from elspeth.web.composer.audit import BufferingRecorder, llm_call_audit_envelope
 from elspeth.web.composer.provider_context import capture_provider_context
 from tests.unit.contracts.test_composer_llm_audit import _make_call
@@ -272,11 +274,19 @@ async def test_gateway_terminal_paths_keep_the_preawait_context(tmp_path, monkey
 
     gateway = ProviderGateway(model="test/model", settings=_settings(tmp_path), endpoint_base_url=None, endpoint_api_key=None)
     recorder = BufferingRecorder()
-    messages = [{"role": "user", "content": "PRIVATE REQUEST BEFORE AWAIT"}]
-    expected = deepcopy(messages)
+    messages = [UserMessage("PRIVATE REQUEST BEFORE AWAIT")]
+    expected = [{"role": "user", "content": "PRIVATE REQUEST BEFORE AWAIT"}]
 
-    async def completion(wire_messages, wire_tools, *, provider_custody: object | None = None, credential_state: object | None = None):
+    async def completion(
+        wire_messages,
+        wire_tools,
+        *,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
+        provider_custody: object | None = None,
+        credential_state: object | None = None,
+    ):
         assert wire_messages == expected
+        assert prompt_guard_evidence.for_transport(wire_messages) == expected
         wire_messages[0]["content"] = "MUTATED AFTER SNAPSHOT"
         if mode == "timeout":
             raise TimeoutError
@@ -338,8 +348,9 @@ async def test_real_rendered_composer_prompt_is_reconstructable_on_covered_surfa
     recorder = BufferingRecorder()
     requests = []
 
-    async def completion(**kwargs):
-        requests.append(deepcopy(kwargs))
+    async def completion(*, prompt_guard_evidence: DetachedPromptGuardEvidence, **kwargs):
+        assert prompt_guard_evidence.for_transport(kwargs["messages"]) == kwargs["messages"]
+        requests.append(deepcopy({key: kwargs[key] for key in ("messages", "tools") if key in kwargs}))
         return litellm.ModelResponse(
             model="test/model",
             choices=[{"message": {"role": "assistant", "content": "Ordinary reply.", "tool_calls": None}}],
@@ -349,7 +360,7 @@ async def test_real_rendered_composer_prompt_is_reconstructable_on_covered_surfa
     monkeypatch.setattr(provider_gateway, "_litellm_acompletion", completion)
     prompt = service._composer_skill_text
     assert len(prompt) > 65_536
-    messages = [{"role": "system", "content": prompt}, {"role": "user", "content": "Explain the required input."}]
+    messages: list[ComposerMessage] = [SystemMessage(prompt), UserMessage("Explain the required input.")]
     if surface == "primary":
         tools = provider_gateway.composer_loop_tool_definitions(ToolContractDialect.NONE)
         await service._provider_gateway._call_llm_with_audit_body(messages, tools, timeout=5, recorder=recorder)

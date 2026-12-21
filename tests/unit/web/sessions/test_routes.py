@@ -33,6 +33,7 @@ from elspeth.contracts.composer_audit import (
 )
 from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus
+from elspeth.contracts.composer_messages import AssistantMessage, SystemMessage, UserMessage
 from elspeth.contracts.composer_progress import ComposerProgressEvent
 from elspeth.contracts.enums import CreationModality, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError
@@ -67,6 +68,7 @@ from elspeth.web.composer.interpretation_surfacing import InterpretationSurfacin
 from elspeth.web.composer.progress import ComposerProgressRegistry
 from elspeth.web.composer.prompt_guard import PromptGuardMount
 from elspeth.web.composer.protocol import (
+    ComposerHistoryMessage,
     ComposerPluginCrashError,
     ComposerResult,
     ComposerService,
@@ -703,7 +705,7 @@ class _BlockingRecordingComposer:
     async def compose(
         self,
         message: str,
-        chat_messages: list[dict[str, object]],
+        chat_messages: list[ComposerHistoryMessage],
         state: CompositionState,
         *,
         session_id: str | None = None,
@@ -728,7 +730,7 @@ class _BlockingRecordingComposer:
         self.calls.append(
             {
                 "message": message,
-                "chat_messages": [dict(entry) for entry in chat_messages],
+                "chat_messages": list(chat_messages),
             }
         )
 
@@ -753,7 +755,7 @@ class _ProgressAwareComposer:
     async def compose(
         self,
         message: str,
-        chat_messages: list[dict[str, object]],
+        chat_messages: list[ComposerHistoryMessage],
         state: CompositionState,
         *,
         session_id: str | None = None,
@@ -7163,8 +7165,8 @@ class TestMessageRoutes:
         assert [call["message"] for call in composer.calls] == ["First", "Second"]
         assert composer.calls[0]["chat_messages"] == []
         assert composer.calls[1]["chat_messages"] == [
-            {"role": "user", "content": "First", "_elspeth_user_authored": True, "_elspeth_user_message_id": str(first_user_message.id)},
-            {"role": "assistant", "content": "Reply to first"},
+            UserMessage("First", user_authored=True, user_message_id=str(first_user_message.id)),
+            AssistantMessage("Reply to first"),
         ]
 
 
@@ -11386,8 +11388,8 @@ def test_augmented_assistant_history_returns_unmodified_model_prose() -> None:
 
     # Augmented turns: LLM sees its own prose verbatim, no system suffix —
     # the suffix is operator-facing only.
-    assert history == [{"role": "assistant", "content": model_prose}]
-    assert "[ELSPETH-SYSTEM]" not in history[0]["content"]
+    assert history == [AssistantMessage(model_prose)]
+    assert "[ELSPETH-SYSTEM]" not in history[0].content
 
 
 def test_augmented_assistant_history_handles_content_equal_to_raw_content() -> None:
@@ -11416,7 +11418,7 @@ def test_augmented_assistant_history_handles_content_equal_to_raw_content() -> N
 
     history = _composer_chat_history([message])
 
-    assert history == [{"role": "assistant", "content": model_prose}]
+    assert history == [AssistantMessage(model_prose)]
 
 
 def test_augmented_assistant_history_treats_empty_raw_content_as_augmentation() -> None:
@@ -11463,8 +11465,8 @@ def test_augmented_assistant_history_treats_empty_raw_content_as_augmentation() 
 
     # LLM sees its empty prior turn, not the operator-facing suffix.
     # The suffix stays out of LLM context.
-    assert history == [{"role": "assistant", "content": ""}]
-    assert "[ELSPETH-SYSTEM]" not in history[0]["content"]
+    assert history == [AssistantMessage("")]
+    assert "[ELSPETH-SYSTEM]" not in history[0].content
 
 
 @pytest.mark.parametrize("route", ("messages", "recompose"))
@@ -11520,7 +11522,7 @@ def test_persisted_empty_assistant_prose_is_omitted_from_provider_history(
         asyncio.run(service.add_message(session_id, "user", "Try again", writer_principal="route_user_message"))
 
     persisted = asyncio.run(service.get_messages(session_id, limit=None))
-    assert _composer_chat_history(persisted)[1] == {"role": "assistant", "content": ""}
+    assert _composer_chat_history(persisted)[1] == AssistantMessage("")
     assert persisted[1].content == operator_suffix
     assert persisted[1].raw_content == ""
 
@@ -11607,13 +11609,8 @@ def test_composer_chat_history_skips_audit_tool_messages() -> None:
     history = _composer_chat_history([user_message, tool_audit_message, assistant_message])
 
     assert history == [
-        {
-            "role": "user",
-            "content": "Build a CSV pipeline.",
-            "_elspeth_user_authored": True,
-            "_elspeth_user_message_id": str(user_message.id),
-        },
-        {"role": "assistant", "content": "I updated the pipeline."},
+        UserMessage("Build a CSV pipeline.", user_authored=True, user_message_id=str(user_message.id)),
+        AssistantMessage("I updated the pipeline."),
     ]
 
 
@@ -11645,13 +11642,8 @@ def test_composer_chat_history_marks_edited_fork_user_but_not_fork_system_row() 
     context = _freeform_planner_conversation_context("Build the requested pipeline.", history)
 
     assert history == [
-        {"role": "system", "content": "Conversation forked from an earlier point."},
-        {
-            "role": "user",
-            "content": "Route rows with amount > 500 to high_value.",
-            "_elspeth_user_authored": True,
-            "_elspeth_user_message_id": str(edited_fork_user_message.id),
-        },
+        SystemMessage("Conversation forked from an earlier point."),
+        UserMessage("Route rows with amount > 500 to high_value.", user_authored=True, user_message_id=str(edited_fork_user_message.id)),
     ]
     assert context is not None
     assert [request.content for request in context.prior_user_requests] == ["Route rows with amount > 500 to high_value."]
@@ -11701,13 +11693,8 @@ def test_composer_chat_history_skips_llm_call_audit_and_unknown_audit_kinds() ->
     history = _composer_chat_history([user_message, llm_audit_message, unknown_audit_message, assistant_message])
 
     assert history == [
-        {
-            "role": "user",
-            "content": "Build a CSV pipeline.",
-            "_elspeth_user_authored": True,
-            "_elspeth_user_message_id": str(user_message.id),
-        },
-        {"role": "assistant", "content": "I updated the pipeline."},
+        UserMessage("Build a CSV pipeline.", user_authored=True, user_message_id=str(user_message.id)),
+        AssistantMessage("I updated the pipeline."),
     ]
 
 
@@ -11750,9 +11737,9 @@ def test_send_message_does_not_replay_audit_tool_rows_to_composer(tmp_path) -> N
 
     assert resp.status_code == 200
     history = composer.compose.call_args.args[1]
-    assert [entry["role"] for entry in history] == ["user", "assistant"]
-    assert all(entry["role"] != "tool" for entry in history)
-    assert all(entry["role"] != "audit" for entry in history)
+    assert [entry.role for entry in history] == ["user", "assistant"]
+    assert all(entry.role != "tool" for entry in history)
+    assert all(entry.role != "audit" for entry in history)
 
 
 def test_recompose_uses_last_conversational_user_before_audit_tool_rows(tmp_path) -> None:
@@ -11850,7 +11837,7 @@ def test_recompose_replays_trailing_control_row_without_ordinary_audit(
     assert response.status_code == 200
     composer.compose.assert_awaited_once()
     assert composer.compose.call_args.args[0] == "Build a CSV pipeline"
-    assert composer.compose.call_args.args[1] == [{"role": "user", "content": control_content}]
+    assert composer.compose.call_args.args[1] == [UserMessage(control_content)]
     assert composer.compose.call_args.kwargs["user_message_id"] == str(user_message.id)
 
 
@@ -12562,10 +12549,11 @@ class TestSendMessageTranscriptSnapshot:
         )
         assert second.status_code == 200
 
+        first_user_id = mock_composer.compose.call_args_list[0].kwargs["user_message_id"]
         second_call_history = mock_composer.compose.call_args_list[1].args[1]
-        assert [(m["role"], m["content"]) for m in second_call_history] == [
-            ("user", "first turn"),
-            ("assistant", "Reply"),
+        assert second_call_history == [
+            UserMessage("first turn", user_authored=True, user_message_id=first_user_id),
+            AssistantMessage("Reply"),
         ]
 
 

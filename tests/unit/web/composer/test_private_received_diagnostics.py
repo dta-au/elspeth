@@ -118,6 +118,7 @@ async def test_no_recorder_owned_provider_failure_private_checkpoint_is_atomic(t
     from openai import APIConnectionError
     from pydantic import SecretStr
 
+    from elspeth.contracts.composer_messages import UserMessage
     from elspeth.contracts.errors import AuditIntegrityError
     from elspeth.contracts.freeze import deep_thaw
     from elspeth.contracts.session_operation import SessionOperationKind
@@ -197,7 +198,7 @@ async def test_no_recorder_owned_provider_failure_private_checkpoint_is_atomic(t
         async def invoke():
             with prompt_guard_user_scope("ordinary request"):
                 await gateway._call_llm_with_audit(
-                    [{"role": "user", "content": "ordinary request"}],
+                    [UserMessage("ordinary request")],
                     [],
                     timeout=5,
                     recorder=None,

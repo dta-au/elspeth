@@ -251,12 +251,11 @@ _VISIBLE_TOOL_HASH_FIELDS = ("payload_hash", "display_arguments_hash", "display_
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["provider", "mcp", "catalogue", "messages", "audit-grade-messages"])
 async def test_returned_composer_hints_are_text_on_every_path(test_client: TestClient, tmp_path: Path, path: str) -> None:
+    from elspeth.contracts.composer_messages import ToolResultMessage, lower_for_provider
     from elspeth.contracts.composer_result_origin import ToolResultOrigin
-    from elspeth.contracts.prompt_guard import detach_prompt_guard_evidence
     from elspeth.web.catalog.routes import catalog_router
     from elspeth.web.composer.hint_projection import project_request_messages
     from elspeth.web.composer.prompt_guard_rendering import json_content_parts
-    from elspeth.web.composer.tool_result_message import build_tool_result_message
     from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA_RESPONSE_CONTRACT
 
     catalog = test_client.app.state.catalog_service
@@ -273,9 +272,9 @@ async def test_returned_composer_hints_are_text_on_every_path(test_client: TestC
     if path == "provider":
         content = json.dumps(result)
         origin = ToolResultOrigin("get_plugin_schema", ToolResultVariant.COMPLETED)
-        owned = build_tool_result_message("schema", content, json_content_parts(content), origin)
+        owned = ToolResultMessage("schema", content, json_content_parts(content), origin)
         offer = frozenset(tool for hint in schema.composer_hints for tool in hint.requires_tools) - {"request_interpretation_review"}
-        returned = detach_prompt_guard_evidence(project_request_messages([owned], offer)).messages
+        returned = lower_for_provider(project_request_messages([owned], offer)).messages
         visible = [hint.text for hint in schema.composer_hints if hint.requires_tools <= offer]
         assert 0 < len(visible) < len(expected)
         assert json.loads(returned[0]["content"])["data"]["composer_hints"] == visible

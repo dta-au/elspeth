@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import litellm
 import pytest
 
+from elspeth.contracts.composer_messages import UserMessage, lower_for_provider
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import stable_hash
 from elspeth.web.catalog.protocol import CatalogService
@@ -306,12 +307,10 @@ async def test_anti_anchor_hint_is_durable_before_fourth_call_and_replays_once(t
     identical_args = {"patch": {"name": "Anchored Build"}}
     arg_error = ToolArgumentError(argument="patch", expected="non-anchored payload", actual_type="dict")
     call_count = 0
-    dispatched_messages: list[list[dict[str, Any]]] = []
 
     async def respond(messages: list[dict[str, Any]], *_args: object, **_kwargs: object) -> _AdmittedLLMCompletion:
         nonlocal call_count
         call_count += 1
-        dispatched_messages.append(deepcopy(messages))
         assert call_count <= 4, "the provider exceeded the three failures and prose script"
         if call_count <= 3:
             return _make_response_with_tool(f"call_{call_count}", "set_metadata", identical_args)
@@ -344,9 +343,11 @@ async def test_anti_anchor_hint_is_durable_before_fourth_call_and_replays_once(t
         # A fresh service/route reconstruction must recover the same provider
         # role and exact redacted content without duplicating the intervention.
         replayed = _composer_chat_history(stored)
-        replayed_hints = [message for message in replayed if message["role"] == "user" and "[ELSPETH-SYSTEM-HINT]" in message["content"]]
-        assert replayed_hints == [{"role": "user", "content": durable.content}]
-        assert replayed_hints[0] in messages
+        replayed_hints = [
+            message for message in replayed if isinstance(message, UserMessage) and "[ELSPETH-SYSTEM-HINT]" in message.content
+        ]
+        assert replayed_hints == [UserMessage(durable.content)]
+        assert messages.count(lower_for_provider(replayed_hints).messages[0]) == 1
         return _make_text_only_response("The durable hint changed my next action.")
 
     with (

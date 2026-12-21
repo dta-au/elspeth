@@ -10,8 +10,17 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
+from elspeth.contracts.composer_messages import (
+    AssistantMessage,
+    SystemMessage,
+    ToolCallRecord,
+    ToolResultMessage,
+    UserMessage,
+    lower_for_provider,
+)
 from elspeth.contracts.composer_provider_context import PrivateProviderContext
 from elspeth.contracts.errors import FrameworkBugError
+from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardTrust
 from elspeth.core.canonical import canonical_json
 from elspeth.web.composer import context_budget_history
 from elspeth.web.composer.audit import BufferingRecorder
@@ -22,6 +31,7 @@ from elspeth.web.composer.context_budget import (
     SheddableSegment,
     decide_context_budget,
     escaped_bytes,
+    protected_reference_bytes,
 )
 from elspeth.web.composer.context_budget_apply import request_wire_bytes
 from elspeth.web.composer.context_budget_history import ContextBudgetHistory
@@ -33,10 +43,27 @@ from tests.unit.web.composer.test_context_budget_history import _audit_row, _cal
 from tests.unit.web.composer.test_planner_context_budget import _earlier_call, _fit_hatch_request, _hatch_message
 
 
+def test_protected_reference_counts_only_labelled_wire_text_and_excludes_mutable_positions() -> None:
+    reference = PromptGuardTrust.REFERENCE
+    messages = [
+        SystemMessage('é"', trust=reference),
+        UserMessage("other\\", content_parts=(PromptGuardContentPart("other"), PromptGuardContentPart("\\", reference))),
+        UserMessage('é"', user_authored=True),
+    ]
+    # Two UTF-8 bytes for é, two for the escaped quote and two for the escaped backslash.
+    assert protected_reference_bytes(messages, excluded_positions=frozenset()) == 6
+    assert protected_reference_bytes(messages, excluded_positions=frozenset({0})) == 2
+    assert protected_reference_bytes(messages, excluded_positions=frozenset({0, 1})) == 0
+
+
 @pytest.mark.parametrize("count", [None, 0, 1, 1000000])
 def test_invalid_anchor_counts_are_discarded(count):
-    messages = [{"role": "system", "content": "normal prose " * 200}]
-    call = replace(_earlier_call(()), prompt_tokens=count, private_request=capture_provider_context(messages=messages, tools=None))
+    messages = [SystemMessage("normal prose " * 200)]
+    call = replace(
+        _earlier_call(()),
+        prompt_tokens=count,
+        private_request=capture_provider_context(messages=lower_for_provider(messages).messages, tools=None),
+    )
     anchor = context_budget_history.request_anchor(
         calls=[call], model=call.model_requested, dialect=None, messages=messages, tools=None, mutable_positions=frozenset()
     )
@@ -45,8 +72,12 @@ def test_invalid_anchor_counts_are_discarded(count):
 
 
 def test_anchor_excludes_mutable_content_and_matches_duplicate_messages_once():
-    messages = [{"role": "system", "content": "normal prose " * 200}, {"role": "user", "content": "a" * 300}]
-    call = replace(_earlier_call(()), prompt_tokens=500, private_request=capture_provider_context(messages=messages, tools=None))
+    messages = [SystemMessage("normal prose " * 200), UserMessage("a" * 300)]
+    call = replace(
+        _earlier_call(()),
+        prompt_tokens=500,
+        private_request=capture_provider_context(messages=lower_for_provider(messages).messages, tools=None),
+    )
     current = [*messages, messages[0]]
     anchor = context_budget_history.request_anchor(
         calls=[call], model=call.model_requested, dialect=None, messages=current, tools=None, mutable_positions=frozenset({1})
@@ -66,19 +97,24 @@ def test_anchor_excludes_mutable_content_and_matches_duplicate_messages_once():
 
 
 def test_anchor_preserves_canonical_double_in_private_request() -> None:
-    messages = [{"role": "user", "content": "hello", "weight": float(2**60)}]
-    private_request = PrivateProviderContext(disposition="retained", canonical=canonical_json({"messages": messages, "tools": None}))
+    messages = [UserMessage("hello")]
+    tools = [{"weight": float(2**60)}]
+    private_request = PrivateProviderContext(
+        disposition="retained", canonical=canonical_json({"messages": lower_for_provider(messages).messages, "tools": tools})
+    )
     # The count must be plausible for the captured request's wire bytes, or the
     # anchor is refused as an invalid prompt count before any comparison.
     call = replace(_earlier_call(()), prompt_tokens=20, private_request=private_request)
 
     anchor = context_budget_history.request_anchor(
-        calls=[call], model=call.model_requested, dialect=None, messages=messages, tools=None, mutable_positions=frozenset()
+        calls=[call], model=call.model_requested, dialect=None, messages=messages, tools=tools, mutable_positions=frozenset()
     )
 
     assert anchor.reason in ("anchored", "authored_evidence_unavailable")
     assert anchor.tokens == 20
-    assert anchor.shared_bytes > 0
+    assert anchor.shared_bytes == len(canonical_json(tools).encode()) + len(
+        canonical_json(lower_for_provider(messages).messages[0]).encode()
+    )
 
 
 @pytest.mark.asyncio
@@ -191,9 +227,13 @@ def test_anchored_decision_properties(savings, protected, count, cap):
 
 
 def test_dense_growth_after_prose_anchor_is_priced_per_byte():
-    messages = [{"role": "system", "content": "Read the input data. " * 100}]
-    call = replace(_earlier_call(()), prompt_tokens=500, private_request=capture_provider_context(messages=messages, tools=None))
-    current = [*messages, {"role": "user", "content": "0123456789abcdef" * 100}]
+    messages = [SystemMessage("Read the input data. " * 100)]
+    call = replace(
+        _earlier_call(()),
+        prompt_tokens=500,
+        private_request=capture_provider_context(messages=lower_for_provider(messages).messages, tools=None),
+    )
+    current = [*messages, UserMessage("0123456789abcdef" * 100)]
     anchor = context_budget_history.request_anchor(
         calls=[call], model=call.model_requested, dialect=None, messages=current, tools=None, mutable_positions=frozenset()
     )
@@ -371,7 +411,7 @@ def test_reply_does_not_reshed_history_released_by_the_loop(with_history):
         reply_stage=True,
     )
     assert record.shed_history_indices == ()
-    assert any(m["content"] == "Earlier reply" for m in applied) == with_history
+    assert any(m.content == "Earlier reply" for m in applied) == with_history
 
 
 @pytest.mark.parametrize("with_history", [True, False])
@@ -400,15 +440,19 @@ def test_reply_holds_history_even_when_its_smaller_request_fits_low_mark(with_hi
         reply_stage=True,
     )
     assert record.shed_history_indices == (1,)
-    assert any(m["content"] == "Current request" for m in applied)
-    assert not any(m["content"] == "Earlier reply" for m in applied)
+    assert any(m.content == "Current request" for m in applied)
+    assert not any(m.content == "Earlier reply" for m in applied)
 
 
 def test_newest_usable_anchor_survives_interleaved_model_and_failure():
     from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
 
-    messages = [{"role": "system", "content": "normal prose " * 200}]
-    call = replace(_earlier_call(()), prompt_tokens=500, private_request=capture_provider_context(messages=messages, tools=None))
+    messages = [SystemMessage("normal prose " * 200)]
+    call = replace(
+        _earlier_call(()),
+        prompt_tokens=500,
+        private_request=capture_provider_context(messages=lower_for_provider(messages).messages, tools=None),
+    )
     newer = replace(call, prompt_tokens=600)
     for interleaved in (
         replace(call, model_requested="another/model"),
@@ -439,12 +483,12 @@ def test_authorship_labels_are_recorded_and_do_not_change_the_price():
 @pytest.mark.parametrize("model", ["anthropic/claude-sonnet-4.5", "bedrock/converse/claude-sonnet-4.5", "openai/gpt-4o"])
 @pytest.mark.parametrize("cache_field", ["cached_prompt_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"])
 def test_anchor_does_not_double_count_normalized_cached_usage(model, cache_field):
-    messages = [{"role": "system", "content": "normal prose " * 200}]
+    messages = [SystemMessage("normal prose " * 200)]
     call = replace(
         _earlier_call(()),
         model_requested=model,
         prompt_tokens=500,
-        private_request=capture_provider_context(messages=messages, tools=None),
+        private_request=capture_provider_context(messages=lower_for_provider(messages).messages, tools=None),
         **{cache_field: 200},
     )
     anchor = context_budget_history.request_anchor(
@@ -455,10 +499,14 @@ def test_anchor_does_not_double_count_normalized_cached_usage(model, cache_field
 
 @pytest.mark.parametrize("numerator,accepted", [(1, False), (2, True)])
 def test_anchor_plausibility_eight_byte_boundary(numerator, accepted):
-    messages = [{"role": "system", "content": "normal prose " * 200}]
+    messages = [SystemMessage("normal prose " * 200)]
     wire = request_wire_bytes(messages, None)
     count = (wire + 7) // 8 + numerator - 2
-    call = replace(_earlier_call(()), prompt_tokens=count, private_request=capture_provider_context(messages=messages, tools=None))
+    call = replace(
+        _earlier_call(()),
+        prompt_tokens=count,
+        private_request=capture_provider_context(messages=lower_for_provider(messages).messages, tools=None),
+    )
     anchor = context_budget_history.request_anchor(
         calls=[call], model=call.model_requested, dialect=None, messages=messages, tools=None, mutable_positions=frozenset()
     )
@@ -468,15 +516,19 @@ def test_anchor_plausibility_eight_byte_boundary(numerator, accepted):
 def test_changed_tools_never_receive_anchor_credit():
     from elspeth.core.canonical import canonical_json
 
-    messages = [{"role": "system", "content": "normal prose " * 200}]
+    messages = [SystemMessage("normal prose " * 200)]
     old_tools = [{"type": "function", "function": {"name": "set_metadata", "description": "original"}}]
     new_tools = [{"type": "function", "function": {"name": "set_metadata", "description": "changed"}}]
-    call = replace(_earlier_call(()), prompt_tokens=500, private_request=capture_provider_context(messages=messages, tools=old_tools))
+    call = replace(
+        _earlier_call(()),
+        prompt_tokens=500,
+        private_request=capture_provider_context(messages=lower_for_provider(messages).messages, tools=old_tools),
+    )
     anchor = context_budget_history.request_anchor(
         calls=[call], model=call.model_requested, dialect=None, messages=messages, tools=new_tools, mutable_positions=frozenset()
     )
     assert anchor.tokens == 500
-    assert anchor.shared_bytes == len(canonical_json(messages[0]).encode())
+    assert anchor.shared_bytes == len(canonical_json(lower_for_provider(messages).messages[0]).encode())
 
 
 def _shipped_rate_decision(anchor_tokens, anchor_wire_bytes):
@@ -542,7 +594,6 @@ def test_real_shipped_first_request_fits_200000_with_tokenizer_margin():
 
     import tiktoken
 
-    from elspeth.contracts.prompt_guard import detach_prompt_guard_messages
     from elspeth.core.canonical import canonical_json
     from elspeth.web.composer.prompts import SYSTEM_PROMPT
     from elspeth.web.composer.provider_gateway import composer_loop_tool_definitions
@@ -572,7 +623,7 @@ def test_real_shipped_first_request_fits_200000_with_tokenizer_margin():
         refusal_scope=_ContextBudgetRefusalScope(state, state.version, 0, 0, None, recorder),
     )
     encoder = tiktoken.get_encoding("o200k_base")
-    wire = canonical_json({"messages": detach_prompt_guard_messages(messages)[0], "tools": tools})
+    wire = canonical_json({"messages": lower_for_provider(messages).messages, "tools": tools})
     real = len(encoder.encode(wire))
     # o200k is an instrument for one tokenizer family, not a universal proof.
     prefix_real = len(encoder.encode(canonical_json(SYSTEM_PROMPT)[1:-1])) + len(encoder.encode(canonical_json(tools)))
@@ -586,7 +637,7 @@ def test_real_shipped_first_request_fits_200000_with_tokenizer_margin():
 
 @pytest.mark.parametrize("reply_stage", [False, True])
 def test_compose_anchor_excludes_state_and_reply_messages(reply_stage):
-    from elspeth.contracts.prompt_guard import detach_prompt_guard_messages
+
     from elspeth.core.canonical import canonical_json
     from elspeth.web.composer.llm_response_parsing import apply_anthropic_cache_markers, supports_anthropic_prompt_cache_markers
     from elspeth.web.composer.service import _reply_stage_messages
@@ -609,7 +660,7 @@ def test_compose_anchor_excludes_state_and_reply_messages(reply_stage):
     tools = None
     if supports_anthropic_prompt_cache_markers(service._model):
         sent, tools = apply_anthropic_cache_markers(sent, [], mark_history_tail=True)
-    sent = detach_prompt_guard_messages(sent)[0]
+    sent = lower_for_provider(sent).messages
     call = replace(
         _earlier_call(()),
         model_requested=service._model,
@@ -636,7 +687,6 @@ def test_compose_anchor_excludes_state_and_reply_messages(reply_stage):
 
 @pytest.mark.parametrize("reply_stage", [False, True])
 def test_freeform_authored_allowance_excludes_sheddable_labels(reply_stage):
-    from elspeth.contracts.prompt_guard import PROMPT_GUARD_CONTENT_PARTS_KEY, PromptGuardContentPart, PromptGuardTrust
     from tests.unit.web.composer.test_compose_loop_context_budget import _tool_round
 
     service, _ = _service(10_000_000)
@@ -658,16 +708,22 @@ def test_freeform_authored_allowance_excludes_sheddable_labels(reply_stage):
     history_index = next(
         frame.state_index - len(frame.history_entries) + position
         for position, (_chat_index, kind) in enumerate(frame.history_entries)
-        if kind is not None
+        if kind is SheddableKind.ASSISTANT_PROSE
     )
-    older_result_index = next(index for index, message in enumerate(messages) if message.get("tool_call_id") == "old-result")
-    latest_result_index = next(index for index, message in enumerate(messages) if message.get("tool_call_id") == "latest-result")
+    older_result_index = next(
+        index for index, message in enumerate(messages) if isinstance(message, ToolResultMessage) and message.tool_call_id == "old-result"
+    )
+    latest_result_index = next(
+        index
+        for index, message in enumerate(messages)
+        if isinstance(message, ToolResultMessage) and message.tool_call_id == "latest-result"
+    )
 
     def allowance(labelled: tuple[int, ...]) -> int:
         candidate = deepcopy(messages)
         for index in labelled:
-            candidate[index][PROMPT_GUARD_CONTENT_PARTS_KEY] = (
-                PromptGuardContentPart(candidate[index]["content"], PromptGuardTrust.REFERENCE),
+            candidate[index] = replace(
+                candidate[index], content_parts=(PromptGuardContentPart(candidate[index].content, PromptGuardTrust.REFERENCE),)
             )
         recorder = BufferingRecorder()
         _, record, _ = service._shed_to_context_budget(
@@ -691,22 +747,22 @@ def test_freeform_authored_allowance_excludes_sheddable_labels(reply_stage):
 
 @pytest.mark.parametrize("hatch", [False, True])
 def test_planner_and_hatch_anchor_exclude_request_history(hatch):
-    from elspeth.contracts.prompt_guard import detach_prompt_guard_messages
+
     from elspeth.core.canonical import canonical_json
     from elspeth.web.composer.pipeline_planner import _fit_planner_context_budget, _hatch_transcript_message, _planner_request_message
     from tests.unit.web.composer.test_planner_context_budget import _context
 
     context = _context(users={0: "Keep CSV"})
     messages = [
-        {"role": "system", "content": "normal prose " * 200},
-        {"role": "user", "content": "reference"},
+        SystemMessage("normal prose " * 200),
+        UserMessage("reference"),
         _planner_request_message({"intent": "Convert", "conversation_context": context.to_dict()}),
     ]
     transcript = None
     if hatch:
         transcript, _ = _hatch_message([], [])
         messages.append(_hatch_transcript_message(transcript))
-    sent = detach_prompt_guard_messages(messages)[0]
+    sent = lower_for_provider(messages).messages
     call = replace(_earlier_call(()), prompt_tokens=700, private_request=capture_provider_context(messages=sent, tools=[]))
     _, record = _fit_planner_context_budget(
         messages=messages,
@@ -729,8 +785,12 @@ def test_planner_and_hatch_anchor_exclude_request_history(hatch):
 
 @pytest.mark.parametrize("content,reason", [("data:image/png;base64,abc", "unsupported"), ("sk-" + "z" * 48, "recognized_credential")])
 def test_unavailable_private_capture_reason_is_recorded(content, reason):
-    messages = [{"role": "user", "content": content}]
-    call = replace(_earlier_call(()), prompt_tokens=30, private_request=capture_provider_context(messages=messages, tools=None))
+    messages = [UserMessage(content)]
+    call = replace(
+        _earlier_call(()),
+        prompt_tokens=30,
+        private_request=capture_provider_context(messages=lower_for_provider(messages).messages, tools=None),
+    )
     anchor = context_budget_history.request_anchor(
         calls=[call], model=call.model_requested, dialect=None, messages=messages, tools=None, mutable_positions=frozenset()
     )
@@ -770,15 +830,11 @@ def test_unreachable_low_mark_bounds_growth_churn_without_restoring_history():
 
 def test_non_manifest_tool_disables_anchor_with_capture_reason():
     messages = [
-        {"role": "user", "content": "normal prose " * 200},
-        {
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [{"id": "call-unknown", "type": "function", "function": {"name": "not_a_manifest_tool", "arguments": "{}"}}],
-        },
+        UserMessage("normal prose " * 200),
+        AssistantMessage(None, (ToolCallRecord("call-unknown", "not_a_manifest_tool", "{}"),)),
     ]
     tools = []
-    private = capture_provider_context(messages=messages, tools=tools)
+    private = capture_provider_context(messages=lower_for_provider(messages).messages, tools=tools)
     assert private.canonical is None
     call = replace(_earlier_call(()), prompt_tokens=500, private_request=private)
     anchor = context_budget_history.request_anchor(
@@ -829,8 +885,8 @@ def test_planner_rejects_a_sheddable_position_missing_from_mutable_set(monkeypat
 
     context = _context(users={0: "Earlier request"})
     messages = [
-        {"role": "system", "content": "System"},
-        {"role": "user", "content": "Reference"},
+        SystemMessage("System"),
+        UserMessage("Reference"),
         pipeline_planner._planner_request_message({"intent": "Convert", "conversation_context": context.to_dict()}),
     ]
     original = pipeline_planner._planner_mutable_positions

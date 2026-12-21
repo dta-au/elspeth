@@ -101,7 +101,8 @@ import pytest
 
 from elspeth.contracts.composer_audit import ComposerToolStatus, ToolArgumentErrorCategory
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
-from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardToolArgumentParts
+from elspeth.contracts.composer_messages import AssistantMessage, ComposerMessage, ToolCallRecord
+from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence
 from elspeth.web.composer.provider_gateway import composer_loop_tool_definitions
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.tools._common import normalize_tool_result_validation
@@ -142,7 +143,7 @@ def _raw_tool_call_llm(*, name: str, raw_arguments: str) -> _FakeComposeLLM:
 
 
 def test_server_rewrite_keeps_set_pipeline_wrapped_in_provider_transcript() -> None:
-    from elspeth.web.composer.tool_batch import _replace_llm_tool_call_arguments
+    from elspeth.web.composer.tool_batch import _BatchAssistant, _replace_llm_tool_call_arguments
 
     semantic_arguments = {
         "source": {"plugin": "csv", "on_success": "rows"},
@@ -150,58 +151,28 @@ def test_server_rewrite_keeps_set_pipeline_wrapped_in_provider_transcript() -> N
         "edges": [],
         "outputs": [],
     }
-    messages: list[dict[str, Any]] = [
-        {
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [
-                {
-                    "id": "call_pipeline",
-                    "type": "function",
-                    "function": {"name": "set_pipeline", "arguments": json.dumps({"pipeline": {}})},
-                }
-            ],
-        }
-    ]
-
-    _replace_llm_tool_call_arguments(
+    assistant = AssistantMessage(content=None, tool_calls=(ToolCallRecord("call_pipeline", "set_pipeline", json.dumps({"pipeline": {}})),))
+    messages: list[ComposerMessage] = [assistant]
+    active = _replace_llm_tool_call_arguments(
         messages,
+        active=_BatchAssistant(0, assistant, None),
+        call_index=0,
+        tool_name="set_pipeline",
         tool_call_id="call_pipeline",
         arguments=semantic_arguments,
         dialect=ToolContractDialect.NONE,
         semantic=True,
     )
-
-    encoded = messages[0]["tool_calls"][0]["function"]["arguments"]
+    assert messages[0] is active.message and active.message.tool_calls
+    encoded = active.message.tool_calls[0].arguments
     assert json.loads(encoded) == {"pipeline": semantic_arguments}
 
 
 def test_server_rewrite_rejects_owned_function_envelope_without_name() -> None:
     from elspeth.contracts.errors import AuditIntegrityError
-    from elspeth.web.composer.tool_batch import _replace_llm_tool_call_arguments
 
-    messages: list[dict[str, Any]] = [
-        {
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [
-                {
-                    "id": "call_pipeline",
-                    "type": "function",
-                    "function": {"arguments": json.dumps({"pipeline": {}})},
-                }
-            ],
-        }
-    ]
-
-    with pytest.raises(AuditIntegrityError, match="malformed function envelope"):
-        _replace_llm_tool_call_arguments(
-            messages,
-            tool_call_id="call_pipeline",
-            arguments={"source": {}, "nodes": [], "edges": [], "outputs": []},
-            dialect=ToolContractDialect.NONE,
-            semantic=True,
-        )
+    with pytest.raises(AuditIntegrityError, match="Invalid Composer tool call"):
+        ToolCallRecord("call_pipeline", "", json.dumps({"pipeline": {}}))
 
 
 @pytest.mark.parametrize(
@@ -350,12 +321,10 @@ async def test_invalid_json_arg_error_sends_replayable_tool_call_history(
             *,
             provider_custody: object | None = None,
             credential_state: object | None = None,
-            prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-            prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-            prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+            prompt_guard_evidence: DetachedPromptGuardEvidence,
         ) -> Any:
             self.requests.append(deepcopy(messages))
-            return await super().__call__(messages, tools)
+            return await super().__call__(messages, tools, prompt_guard_evidence=prompt_guard_evidence)
 
     llm = CapturingLLM()
     result = await fake_composer_service._run_one_turn_for_test(llm=llm, session_id=result_session_id)

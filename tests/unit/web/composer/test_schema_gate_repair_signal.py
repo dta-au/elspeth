@@ -36,7 +36,7 @@ from elspeth.contracts.composer_audit import (
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.literal_values import literal_values
-from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardToolArgumentParts
+from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointVerdict
 from elspeth.web.composer.advisor_decision import AdvisorBlockCause, AdvisorGateBlocked
 from elspeth.web.composer.audit import VALIDATION_ERROR_MESSAGES, canonicalize_schema_violations
@@ -126,14 +126,12 @@ class _RecordingComposeLLM(_FakeComposeLLM):
         *,
         provider_custody: object | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         for message in _messages:
             if type(message) is dict and message["role"] == "tool":
                 self.tool_messages.append(dict(message))
-        return await super().__call__(_messages, _tools)
+        return await super().__call__(_messages, _tools, prompt_guard_evidence=prompt_guard_evidence)
 
 
 def _raw_call_llm(*, name: str, raw_arguments: str) -> _RecordingComposeLLM:

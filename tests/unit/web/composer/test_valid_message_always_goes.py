@@ -251,7 +251,7 @@ async def test_history_goes_to_zero_before_anything_protected_and_protected_cont
     reference = await _reference(history=_history())
     reference_messages = reference["messages"]
     # Instrument guard: the reference carries all four history rows.
-    assert [m["content"] for m in reference_messages[2:6]] == [row["content"] for row in _history()]
+    assert [m["content"] for m in reference_messages[2:6]] == [row.content for row in _history()]
 
     service, session_id = _service(_SMALL_SETTING, composer_planner_max_request_bytes=_OPERATOR_BYTE_MAXIMUM)
     provider = _RecordingProvider(_make_llm_response(content="Done."))
@@ -259,7 +259,7 @@ async def test_history_goes_to_zero_before_anything_protected_and_protected_cont
 
     (request,) = provider.requests
     messages = request["messages"]
-    history_texts = {row["content"] for row in _history()}
+    history_texts = {row.content for row in _history()}
     assert [m for m in messages if m["content"] in history_texts] == []
     assert len(messages) == len(reference_messages) - 4
     # System, catalog, tools and the current message are byte-identical.

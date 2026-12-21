@@ -18,6 +18,7 @@ from typing import Any, get_args
 import pytest
 from annotated_types import Le
 
+from elspeth.contracts.composer_messages import AssistantMessage, UserMessage, lower_for_provider
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.session_operation import SessionOperationKind
@@ -407,15 +408,10 @@ class TestRowsReachOnlyTheHttpResponse:
         )
 
         assert planner_history == [
-            {
-                "role": "user",
-                "content": REQUEST,
-                "_elspeth_user_authored": True,
-                "_elspeth_user_message_id": str(user_row.id),
-            },
-            {"role": "assistant", "content": "Done."},
+            UserMessage(REQUEST, user_authored=True, user_message_id=str(user_row.id)),
+            AssistantMessage("Done."),
         ]
-        planner_text = json.dumps(planner_history)
+        planner_text = json.dumps(lower_for_provider(planner_history).messages)
         stored = _end_record()
         for marker in (
             ADVISOR_CHECKPOINT_PASS_AUDIT_KIND,

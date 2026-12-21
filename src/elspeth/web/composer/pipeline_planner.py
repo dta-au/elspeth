@@ -44,6 +44,17 @@ from elspeth.contracts.composer_llm_audit import (
     ComposerLLMRequestByteSplit,
     ToolContractDialect,
 )
+from elspeth.contracts.composer_messages import (
+    AssistantMessage,
+    AssistantTextBlocks,
+    ComposerMessage,
+    SystemMessage,
+    ToolCallRecord,
+    ToolResultMessage,
+    UserMessage,
+    is_assistant_replay_content,
+    lower_for_provider,
+)
 from elspeth.contracts.composer_planner_audit import (
     ComposerPlannerAttempt,
     ComposerPlannerAttemptLedTo,
@@ -61,15 +72,11 @@ from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.prompt_guard import (
-    PROMPT_GUARD_CONTENT_PARTS_KEY,
-    PROMPT_GUARD_TOOL_ARGUMENT_PARTS_KEY,
-    PROMPT_GUARD_TRUST_KEY,
+    DetachedPromptGuardEvidence,
     PromptGuardContentPart,
     PromptGuardMode,
-    PromptGuardThinkingParts,
     PromptGuardToolArgumentParts,
     PromptGuardTrust,
-    detach_prompt_guard_evidence,
 )
 from elspeth.contracts.secrets import WebSecretResolver
 from elspeth.contracts.session_operation import SessionOperationContext
@@ -222,7 +229,6 @@ from elspeth.web.composer.state import (
     route_destination_facts,
 )
 from elspeth.web.composer.tool_error_payloads import INVALID_TOOL_ARGUMENTS_REDACTION_STATUS, wire_argument_repair_message
-from elspeth.web.composer.tool_result_message import build_tool_result_message
 from elspeth.web.composer.tools._common import (
     _FULL_STATE_COMPONENT_ALIAS_SET,
     COMPONENTS_WITHHELD_KEY,
@@ -1646,7 +1652,7 @@ class _ParsedToolCall:
 
 @dataclass(frozen=True, slots=True)
 class _PlannerModelReply:
-    message: Any
+    message: AssistantMessage
     calls: tuple[_ParsedToolCall, ...]
     audit: ComposerLLMCall
     delivery: BlobDeliveryAttempt | None
@@ -1900,7 +1906,7 @@ def _parse_response_tool_calls(
     allow_text: bool = False,
     dialect: ToolContractDialect,
     sent_tool_names: frozenset[str],
-) -> tuple[Any, tuple[_ParsedToolCall, ...]]:
+) -> tuple[AssistantMessage, tuple[_ParsedToolCall, ...]]:
     """Parse one planner response into its tool calls.
 
     Each non-terminal call whose name is in ``sent_tool_names`` (the tools
@@ -1936,7 +1942,7 @@ def _parse_response_tool_calls(
                 # matches every other unadmitted prose reply.
                 pass
             else:
-                return message, ()
+                return AssistantMessage(content), ()
         # Empty, non-text, or oversized replies get a bounded retry. Ordinary
         # bounded text is a conversational exit when allow_text is enabled.
         # The loop converts it back to terminal MALFORMED_RESPONSE once the
@@ -1999,7 +2005,15 @@ def _parse_response_tool_calls(
     # proposals in one turn stay malformed.
     if len(terminal_calls) > 1:
         raise _planner_error("terminal proposal call must be the only tool call", code=ComposerPlannerCode.MALFORMED_RESPONSE)
-    return message, tuple(parsed)
+    # Snapshot replay content after scanning the arguments and before dispatch.
+    # Keep tuple text verbatim for the guard's existing unsupported-input path.
+    if is_assistant_replay_content(content):
+        return AssistantMessage(content), tuple(parsed)
+    try:
+        blocks = AssistantTextBlocks.from_blocks(content)
+    except ValueError:
+        raise _planner_error("planner tool call content is malformed", code=ComposerPlannerCode.MALFORMED_RESPONSE) from None
+    return AssistantMessage(blocks), tuple(parsed)
 
 
 def _truncated_response_notice() -> str:
@@ -2132,37 +2146,35 @@ def _replayability_refusal(calls: tuple[_ParsedToolCall, ...], *, has_native_thi
     return None
 
 
-def _assistant_tool_calls_message(message: Any, calls: tuple[_ParsedToolCall, ...], *, thinking_blocks: object = None) -> dict[str, Any]:
+def _assistant_tool_calls_message(
+    message: AssistantMessage, calls: tuple[_ParsedToolCall, ...], *, thinking_blocks: object = None
+) -> AssistantMessage:
     from elspeth.web.composer.provider_thinking import attach_provider_thinking
 
     replay = attach_provider_thinking(
-        {
-            "role": "assistant",
-            "content": _provider_field(message, "content"),
-            "tool_calls": [
-                {
-                    "id": call.call_id,
-                    "type": "function",
-                    "function": {
-                        "name": call.name,
-                        "arguments": canonical_json(
-                            {"_redaction_status": INVALID_TOOL_ARGUMENTS_REDACTION_STATUS, "error_class": "ToolArgumentError"}
-                        )
-                        if call.wire_error is not None
-                        else call.raw_arguments,
-                    },
-                }
+        replace(
+            message,
+            tool_calls=tuple(
+                ToolCallRecord(
+                    id=call.call_id,
+                    name=call.name,
+                    arguments=canonical_json(
+                        {"_redaction_status": INVALID_TOOL_ARGUMENTS_REDACTION_STATUS, "error_class": "ToolArgumentError"}
+                    )
+                    if call.wire_error is not None
+                    else call.raw_arguments,
+                )
                 for call in calls
-            ],
-            PROMPT_GUARD_TOOL_ARGUMENT_PARTS_KEY: tuple(
+            ),
+            tool_argument_parts=tuple(
                 PromptGuardToolArgumentParts(index, json_argument_content_parts(call.raw_arguments))
                 for index, call in enumerate(calls)
                 if call.wire_error is None
             ),
-        },
+        ),
         thinking_blocks,
     )
-    refusal = _replayability_refusal(calls, has_native_thinking="thinking_blocks" in replay)
+    refusal = _replayability_refusal(calls, has_native_thinking=replay.thinking is not None)
     if refusal is not None:
         raise refusal
     return replay
@@ -3166,10 +3178,7 @@ async def _complete_planner_provider(
     mode: PromptGuardMode,
     advisor_hatch: bool,
     user_prompt: str,
-    trusted_indexes: frozenset[int],
-    content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...],
-    tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...],
-    thinking_parts: tuple[PromptGuardThinkingParts | None, ...] | None = None,
+    prompt_guard_evidence: DetachedPromptGuardEvidence,
     prepared_advisor_content: tuple[PreparedAdvisorContent, ...] | None = None,
 ) -> Any:
     return await _litellm_acompletion(
@@ -3178,10 +3187,7 @@ async def _complete_planner_provider(
         prompt_guard_mode=mode,
         prompt_guard_role="advisor" if advisor_hatch else "composer",
         prompt_guard_user_prompt=user_prompt,
-        prompt_guard_trusted_message_indexes=trusted_indexes,
-        prompt_guard_content_parts=content_parts,
-        prompt_guard_tool_argument_parts=tool_argument_parts,
-        prompt_guard_thinking_parts=thinking_parts,
+        prompt_guard_evidence=prompt_guard_evidence,
         prepared_advisor_content=prepared_advisor_content,
         **dict(request),
     )
@@ -3191,13 +3197,12 @@ async def _complete_planner_provider(
 _PLANNER_REQUEST_INDEX: Final[int] = 2
 
 
-def _planner_request_message(payload: Mapping[str, Any]) -> dict[str, Any]:
+def _planner_request_message(payload: Mapping[str, Any]) -> UserMessage:
     """Render the planner request message with the prompt-guard content parts of its canonical JSON."""
     request_text = canonical_json(payload)
-    return {
-        "role": "user",
-        "content": request_text,
-        PROMPT_GUARD_CONTENT_PARTS_KEY: json_content_parts(
+    return UserMessage(
+        content=request_text,
+        content_parts=json_content_parts(
             request_text,
             ensure_ascii=False,
             sort_keys=True,
@@ -3205,7 +3210,7 @@ def _planner_request_message(payload: Mapping[str, Any]) -> dict[str, Any]:
             encoder=_primitive_canonical_json,
             decoder=canonical_json_loads,
         ),
-    }
+    )
 
 
 _HATCH_TRANSCRIPT_HEADER: Final[str] = (
@@ -3214,16 +3219,15 @@ _HATCH_TRANSCRIPT_HEADER: Final[str] = (
 )
 
 
-def _hatch_transcript_message(transcript: AdvisorVisibleTranscript) -> dict[str, Any]:
+def _hatch_transcript_message(transcript: AdvisorVisibleTranscript) -> UserMessage:
     """Render the escape hatch's transcript message with its prompt-guard content parts."""
-    return {
-        "role": "user",
-        "content": _HATCH_TRANSCRIPT_HEADER + transcript.provider_json,
-        PROMPT_GUARD_CONTENT_PARTS_KEY: (
+    return UserMessage(
+        content=_HATCH_TRANSCRIPT_HEADER + transcript.provider_json,
+        content_parts=(
             PromptGuardContentPart(_HATCH_TRANSCRIPT_HEADER),
             *transcript.untrusted_content_parts(),
         ),
-    }
+    )
 
 
 def _planner_request_size(messages: Sequence[Mapping[str, Any]], tools: Sequence[Mapping[str, Any]]) -> int:
@@ -3291,7 +3295,7 @@ def _planner_mutable_positions(
 
 def _fit_planner_context_budget(
     *,
-    messages: list[dict[str, Any]],
+    messages: list[ComposerMessage],
     tools: list[dict[str, Any]],
     request_conversation_context: PlannerConversationContext | None,
     hatch_transcript_index: int | None,
@@ -3305,7 +3309,7 @@ def _fit_planner_context_budget(
     shed_all_history: bool = False,
     dialect: ToolContractDialect | None = None,
     shipped_skill_bytes: int = 0,
-) -> tuple[list[dict[str, Any]], ComposerContextBudgetRecord]:
+) -> tuple[list[ComposerMessage], ComposerContextBudgetRecord]:
     """Label the planner request's sheddable segments, decide, and apply the decision to a copy of ``messages``.
 
     Only earlier turns are sheddable: the request message's conversation-context
@@ -3326,7 +3330,7 @@ def _fit_planner_context_budget(
     (live, else stored in the session) a measured density for the byte rate.
 
     The decision is fed the request as it will be sent and checked: cache
-    markers applied when ``mark_for_cache``, prompt-guard keys detached,
+    markers applied when ``mark_for_cache``, prompt-guard evidence kept separate,
     measured in wire bytes by :func:`request_wire_bytes` (the measure of the
     final ``REQUEST_BYTES_EXHAUSTED`` check, which counts content, tool-call
     arguments, thinking blocks and tool definitions), plus the omission
@@ -3349,7 +3353,10 @@ def _fit_planner_context_budget(
     # re-render must change only the conversation context.
     request_payload: dict[str, Any] = {}
     if request_conversation_context is not None:
-        request_payload = canonical_json_loads(messages[_PLANNER_REQUEST_INDEX]["content"])
+        request_message = messages[_PLANNER_REQUEST_INDEX]
+        if not isinstance(request_message, UserMessage):
+            raise FrameworkBugError("planner request must be a user message")
+        request_payload = canonical_json_loads(request_message.content)
         if (
             type(request_payload) is not dict
             or "conversation_context" not in request_payload
@@ -3380,7 +3387,8 @@ def _fit_planner_context_budget(
     hatch_segments: list[SheddableSegment] = []
     hatch_index_by_key: dict[str, int] = {}
     if hatch_transcript is not None and hatch_transcript_index is not None:
-        if messages[hatch_transcript_index]["content"] != _HATCH_TRANSCRIPT_HEADER + hatch_transcript.provider_json:
+        hatch_message = messages[hatch_transcript_index]
+        if not isinstance(hatch_message, UserMessage) or hatch_message.content != _HATCH_TRANSCRIPT_HEADER + hatch_transcript.provider_json:
             raise FrameworkBugError("planner hatch message does not carry the transcript the context budget labels")
         # An event's saving is its bytes in the transcript as escaped inside
         # the request message's content, plus a separator. Only events of
@@ -3800,13 +3808,12 @@ async def _plan_pipeline_inner(
     provider_request.update(json.loads(retained_operation_context_message(retained_operation_context)))
 
     transcript_owner = turn_evidence.transcript if turn_evidence is not None else AdvisorTranscriptOwner(request=intent)
-    messages: list[dict[str, Any]] = [
-        {"role": "system", "content": rendered_skill, PROMPT_GUARD_TRUST_KEY: PromptGuardTrust.INSTRUCTION},
-        {
-            "role": "user",
-            "content": canonical_json({"authoring_aids": authoring_aids, "schema_contract_evidence": catalog_schema_reference}),
-            PROMPT_GUARD_TRUST_KEY: PromptGuardTrust.REFERENCE,
-        },
+    messages: list[ComposerMessage] = [
+        SystemMessage(rendered_skill, trust=PromptGuardTrust.INSTRUCTION),
+        UserMessage(
+            canonical_json({"authoring_aids": authoring_aids, "schema_contract_evidence": catalog_schema_reference}),
+            trust=PromptGuardTrust.REFERENCE,
+        ),
         _planner_request_message(provider_request),
     ]
     transcript_owner.begin_messages(messages)
@@ -3933,13 +3940,12 @@ async def _plan_pipeline_inner(
             else (list(budget_messages), list(active_tools))
         )
         assert cache_marked_tools is not None
-        guard_evidence = detach_prompt_guard_evidence(cache_marked_messages)
-        cache_marked_messages = guard_evidence.messages
-        trusted_indexes = guard_evidence.trusted_message_indexes
+        projection = lower_for_provider(cache_marked_messages)
+        guard_evidence = projection.evidence
         call_input_snapshot = canonical_json_loads(
             canonical_json(
                 {
-                    "messages": cache_marked_messages,
+                    "messages": projection.messages,
                     "tools": cache_marked_tools,
                 }
             )
@@ -4126,10 +4132,7 @@ async def _plan_pipeline_inner(
                         mode=model_config.prompt_guard_mode,
                         advisor_hatch=model_override is not None,
                         user_prompt=intent,
-                        trusted_indexes=trusted_indexes,
-                        content_parts=guard_evidence.content_parts,
-                        tool_argument_parts=guard_evidence.tool_argument_parts,
-                        thinking_parts=guard_evidence.thinking_parts,
+                        prompt_guard_evidence=guard_evidence,
                         prepared_advisor_content=advisor_content,
                     )
                     if provider_custody is not None
@@ -4141,10 +4144,7 @@ async def _plan_pipeline_inner(
                         prompt_guard_mode=model_config.prompt_guard_mode,
                         prompt_guard_role="advisor" if model_override is not None else "composer",
                         prompt_guard_user_prompt=intent,
-                        prompt_guard_trusted_message_indexes=trusted_indexes,
-                        prompt_guard_content_parts=guard_evidence.content_parts,
-                        prompt_guard_tool_argument_parts=guard_evidence.tool_argument_parts,
-                        prompt_guard_thinking_parts=guard_evidence.thinking_parts,
+                        prompt_guard_evidence=guard_evidence,
                         prepared_advisor_content=advisor_content,
                         **kwargs,
                     ),
@@ -4698,11 +4698,11 @@ async def _plan_pipeline_inner(
         # not new chronology. Subsequent senior tool calls retain their own
         # native continuity; no primary-model thinking was copied here.
         transcript_owner.begin_messages(messages)
-        messages.append({"role": "user", "content": _escape_hatch_notice()})
+        messages.append(UserMessage(_escape_hatch_notice()))
 
     def _retain_terminal_rejection(
         *,
-        provider_message: Any,
+        provider_message: AssistantMessage,
         parsed_calls: tuple[_ParsedToolCall, ...],
         terminal_call: _ParsedToolCall,
         feedback: _PlannerFeedbackWire,
@@ -4714,7 +4714,7 @@ async def _plan_pipeline_inner(
         # projecting any candidate-finalizer authority back to the advisor.
         messages.append(_assistant_tool_calls_message(provider_message, parsed_calls, thinking_blocks=thinking_blocks))
         messages.append(
-            build_tool_result_message(
+            ToolResultMessage(
                 terminal_call.call_id,
                 canonical_json(feedback),
                 _feedback_content_parts(feedback),
@@ -4780,7 +4780,7 @@ async def _plan_pipeline_inner(
                         planner_code=planner_code,
                         led_to=ComposerPlannerAttemptLedTo.CONTINUE,
                     )
-                    messages.append({"role": "user", "content": notice})
+                    messages.append(UserMessage(notice))
                     continue
                 use_hatch = _hatch_available()
                 trail.finish_attempt(
@@ -4836,7 +4836,7 @@ async def _plan_pipeline_inner(
             trail.finish_attempt(
                 ComposerPlannerAttemptPhase.REPAIR, ComposerPlannerAttemptOutcome.TRUNCATED, led_to=ComposerPlannerAttemptLedTo.REPAIR
             )
-            messages.append({"role": "user", "content": _truncated_response_notice()})
+            messages.append(UserMessage(_truncated_response_notice()))
             continue
         except PromptGuardRefused:
             # A dedicated-service refusal terminates this physical invocation;
@@ -4879,7 +4879,7 @@ async def _plan_pipeline_inner(
         )
         trail.set_active_phase(attempt_phase)
         if not calls:
-            decline_content = _provider_field(message, "content")
+            decline_content = message.content
             raw_text = decline_content if type(decline_content) is str else ""
             trail.finish_attempt(
                 attempt_phase,
@@ -4923,7 +4923,7 @@ async def _plan_pipeline_inner(
             not_alone_feedback = canonical_json(_terminal_call_not_alone_feedback())
             for rejected_call in calls:
                 messages.append(
-                    build_tool_result_message(
+                    ToolResultMessage(
                         rejected_call.call_id,
                         not_alone_feedback,
                         origin=ToolResultOrigin(rejected_call.name, ToolResultVariant.SUBSTITUTION),
@@ -5105,7 +5105,7 @@ async def _plan_pipeline_inner(
                 )
                 messages.append(_assistant_tool_calls_message(message, calls, thinking_blocks=audited_call.thinking_blocks))
                 messages.append(
-                    build_tool_result_message(
+                    ToolResultMessage(
                         call.call_id,
                         canonical_json(terminal_feedback),
                         _feedback_content_parts(terminal_feedback),
@@ -5220,7 +5220,7 @@ async def _plan_pipeline_inner(
                 messages.append(_assistant_tool_calls_message(message, calls, thinking_blocks=audited_call.thinking_blocks))
                 argument_feedback_json = canonical_json(_allowlisted_argument_feedback(exc))
                 messages.append(
-                    build_tool_result_message(
+                    ToolResultMessage(
                         call.call_id,
                         argument_feedback_json,
                         origin=ToolResultOrigin(call.name, ToolResultVariant.TERMINAL_FEEDBACK),
@@ -5322,7 +5322,7 @@ async def _plan_pipeline_inner(
                 )
                 messages.append(_assistant_tool_calls_message(message, calls, thinking_blocks=audited_call.thinking_blocks))
                 messages.append(
-                    build_tool_result_message(
+                    ToolResultMessage(
                         call.call_id,
                         canonical_json(candidate_feedback),
                         _feedback_content_parts(candidate_feedback),
@@ -5567,7 +5567,7 @@ async def _plan_pipeline_inner(
                     producer_call_id=turn_evidence.current_call_id("planner"),
                 )
             messages.append(
-                build_tool_result_message(
+                ToolResultMessage(
                     call.call_id,
                     serialized_result,
                     origin=ToolResultOrigin(
@@ -5657,7 +5657,7 @@ async def _plan_pipeline_inner(
         # recommends mutation tools that this read-only planner cannot call.
         retry_hint = argument_retry.next_hint() if consecutive_argument_failures >= _ARGUMENT_REJECTION_HINT_AFTER else None
         if retry_hint is not None:
-            messages.append({"role": "user", "content": retry_hint})
+            messages.append(UserMessage(retry_hint))
             argument_retry.consume_fire()
         discovery_policy = discovery_policy.with_manifest(information_manifest)
         tools = planner_tool_definitions(discovery_policy, dialect=model_config.tool_contract_dialect)
@@ -5669,7 +5669,7 @@ async def _plan_pipeline_inner(
             new_information=tuple(new_information),
         )
         if pending_information and all(information_manifest.supplies(key) for key in pending_information):
-            messages.append({"role": "user", "content": _ALL_INFORMATION_GAPS_CLOSED_NOTICE})
+            messages.append(UserMessage(_ALL_INFORMATION_GAPS_CLOSED_NOTICE))
 
 
 __all__ = [

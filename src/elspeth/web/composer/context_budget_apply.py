@@ -15,18 +15,15 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import Any, Final
+from dataclasses import replace
+from typing import Final
 
 from pydantic import JsonValue
 
 from elspeth.contracts.composer_llm_audit import ComposerContextBudgetRecord, ComposerLLMCall, ComposerLLMRequestByteSplit
-from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
+from elspeth.contracts.composer_messages import AssistantMessage, ComposerMessage, ToolResultMessage, lower_for_provider
+from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.prompt_guard import (
-    PROMPT_GUARD_CONTENT_PARTS_KEY,
-    PROMPT_GUARD_TRUST_KEY,
-    detach_prompt_guard_messages,
-)
 from elspeth.core.canonical import canonical_json
 from elspeth.web.composer.context_budget import CONTEXT_BUDGET_TOOL_RESULT_STUB, SheddableKind, SheddableSegment
 from elspeth.web.composer.context_budget_history import ContextBudgetHistory
@@ -54,23 +51,23 @@ CONTEXT_BUDGET_OMISSION_ALLOWANCE_BYTES: Final[int] = 256
 CONTEXT_BUDGET_TRANSCRIPT_GAP_ALLOWANCE_BYTES: Final[int] = 64
 
 
-def message_bytes(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> ComposerLLMRequestByteSplit:
-    """Measure a request the way its call record will, after detaching prompt-guard keys."""
-    return _hash_and_measure_request(detach_prompt_guard_messages(messages)[0], tools)[2]
+def message_bytes(messages: Sequence[ComposerMessage], tools: Sequence[Mapping[str, JsonValue]] | None) -> ComposerLLMRequestByteSplit:
+    """Measure a request the way its call record will."""
+    return _hash_and_measure_request(lower_for_provider(messages).messages, list(tools) if tools is not None else None)[2]
 
 
-def request_wire_bytes(messages: Sequence[Mapping[str, Any]], tools: Sequence[Mapping[str, Any]] | None) -> int:
+def request_wire_bytes(messages: Sequence[ComposerMessage], tools: Sequence[Mapping[str, JsonValue]] | None) -> int:
     """Canonical UTF-8 bytes of a request's ``{messages, tools}`` as the wire carries them.
 
     The one measure the context budget judges both ceilings on. It is the
     whole of each message, not only its string content: tool-call arguments,
     replayed thinking blocks, JSON escaping and framing all count, as do the
-    tool definitions. Prompt-guard keys are detached first, as they are
-    before sending. The content split of :func:`message_bytes` counts a
+    tool definitions. Only the provider projection counts.
+    The content split of :func:`message_bytes` counts a
     string-content message by that content alone, so it is never larger than
     this and is used only to label segments and name components.
     """
-    return detached_request_wire_bytes(detach_prompt_guard_messages(messages)[0], tools)
+    return detached_request_wire_bytes(lower_for_provider(messages).messages, tools)
 
 
 def detached_request_wire_bytes(messages: Sequence[Mapping[str, object]], tools: Sequence[Mapping[str, JsonValue]] | None) -> int:
@@ -78,7 +75,7 @@ def detached_request_wire_bytes(messages: Sequence[Mapping[str, object]], tools:
     return len(canonical_json({"messages": list(messages), "tools": list(tools) if tools is not None else []}).encode("utf-8"))
 
 
-def message_wire_split(messages: Sequence[Mapping[str, Any]], tools: Sequence[Mapping[str, Any]] | None) -> ComposerLLMRequestByteSplit:
+def message_wire_split(messages: Sequence[ComposerMessage], tools: Sequence[Mapping[str, JsonValue]] | None) -> ComposerLLMRequestByteSplit:
     """Each message's and the tool block's own wire bytes, for naming a refusal's largest component.
 
     A message is sized by its whole canonical JSON, so tool-call arguments
@@ -87,14 +84,15 @@ def message_wire_split(messages: Sequence[Mapping[str, Any]], tools: Sequence[Ma
     the parts; the few bytes of list framing in :func:`request_wire_bytes`
     belong to no component.
     """
-    sizes = tuple(len(canonical_json(message).encode("utf-8")) for message in detach_prompt_guard_messages(messages)[0])
+    wire = lower_for_provider(messages).messages
+    sizes = tuple(len(canonical_json(message).encode("utf-8")) for message in wire)
     tools_bytes = len(canonical_json(list(tools)).encode("utf-8")) if tools is not None else None
     return ComposerLLMRequestByteSplit(
         message_bytes=sizes, tools_bytes=tools_bytes, total_bytes=sum(sizes) + (tools_bytes if tools_bytes is not None else 0)
     )
 
 
-def stubbed_tool_message(message: dict[str, Any]) -> dict[str, Any]:
+def stubbed_tool_message(message: ToolResultMessage) -> ToolResultMessage:
     """Return a copy of a tool result whose content is the constant stub.
 
     ``role`` and ``tool_call_id`` are unchanged, so the provider's call/result
@@ -102,25 +100,21 @@ def stubbed_tool_message(message: dict[str, Any]) -> dict[str, Any]:
     describes the content and is dropped; the stub is screened as ordinary
     untrusted tool content.
     """
-    if message["role"] != "tool":
-        raise ValueError("only a tool result message can be stubbed")
-    stubbed = {key: value for key, value in message.items() if key not in (PROMPT_GUARD_CONTENT_PARTS_KEY, PROMPT_GUARD_TRUST_KEY)}
-    stubbed["content"] = CONTEXT_BUDGET_TOOL_RESULT_STUB
-    try:
-        origin = stubbed[TOOL_RESULT_ORIGIN_KEY]
-    except KeyError as exc:
-        raise AuditIntegrityError("Cannot stub a tool result without its origin record") from exc
-    if type(origin) is not ToolResultOrigin:
-        raise AuditIntegrityError("Cannot stub a tool result with an invalid origin record")
-    stubbed[TOOL_RESULT_ORIGIN_KEY] = ToolResultOrigin(origin.tool_name, ToolResultVariant.SUBSTITUTION)
-    return stubbed
+    if type(message) is not ToolResultMessage:
+        raise AuditIntegrityError("Cannot stub a result without an owned tool message")
+    return replace(
+        message,
+        content=CONTEXT_BUDGET_TOOL_RESULT_STUB,
+        content_parts=None,
+        origin=ToolResultOrigin(message.origin.tool_name, ToolResultVariant.SUBSTITUTION),
+    )
 
 
-def latest_round_trip_start(messages: list[dict[str, Any]]) -> int | None:
+def latest_round_trip_start(messages: Sequence[ComposerMessage]) -> int | None:
     """Return the index of the last assistant message that carries tool calls."""
     for index in range(len(messages) - 1, -1, -1):
         message = messages[index]
-        if message["role"] == "assistant" and "tool_calls" in message and message["tool_calls"]:
+        if type(message) is AssistantMessage and message.tool_calls:
             return index
     return None
 
@@ -138,7 +132,7 @@ def largest_component(named_bytes: Mapping[str, int]) -> str:
 
 
 def tool_result_segments(
-    messages: list[dict[str, Any]],
+    messages: Sequence[ComposerMessage],
     split: ComposerLLMRequestByteSplit,
     *,
     start: int,
@@ -163,7 +157,7 @@ def tool_result_segments(
     savings: Counter[str] = Counter()
     for index in range(start, stop):
         message = messages[index]
-        if message["role"] != "tool":
+        if type(message) is not ToolResultMessage:
             continue
         if saving_at is None:
             saving = split.message_bytes[index] - message_wire_split([stubbed_tool_message(message)], None).total_bytes
@@ -171,7 +165,7 @@ def tool_result_segments(
             saving = saving_at(index)
         if saving <= 0:
             continue
-        key = f"tool:{message['tool_call_id']}"
+        key = f"tool:{message.tool_call_id}"
         positions.setdefault(key, []).append(index)
         savings[key] += saving
     segments = [SheddableSegment(kind=SheddableKind.TOOL_RESULT, key=key, saving_bytes=saving) for key, saving in savings.items()]

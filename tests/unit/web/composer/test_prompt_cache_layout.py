@@ -12,12 +12,14 @@ freeform tool loop.
 
 from __future__ import annotations
 
+from elspeth.contracts.composer_messages import AssistantMessage, ComposerMessage, SystemMessage, UserMessage, lower_for_provider
 from elspeth.web.composer.llm_response_parsing import apply_anthropic_cache_markers
 from elspeth.web.composer.prompts import (
     CATALOG_CONTEXT_PREFIX,
     STATE_CONTEXT_PREFIX,
     build_catalog_context_string,
 )
+from elspeth.web.composer.protocol import ComposerHistoryMessage
 from tests.unit.web.composer.test_prompts import (
     StubCatalog,
     _blob_source_state,
@@ -70,19 +72,21 @@ class TestContextSplit:
 
 class TestBuildMessagesCacheLayout:
     def test_layout_system_catalog_history_state_user(self) -> None:
-        history = [
-            {"role": "user", "content": "previous question"},
-            {"role": "assistant", "content": "previous answer"},
+        history: list[ComposerHistoryMessage] = [
+            UserMessage("previous question"),
+            AssistantMessage("previous answer"),
         ]
 
-        messages = build_messages(history, _empty_state(), "new question", StubCatalog())
+        messages = lower_for_provider(build_messages(history, _empty_state(), "new question", StubCatalog())).messages
 
         assert messages[0]["role"] == "system"
         assert messages[1]["role"] == "user"
+        assert isinstance(messages[1]["content"], str)
         assert messages[1]["content"].startswith(CATALOG_CONTEXT_PREFIX)
         assert messages[2]["content"] == "previous question"
         assert messages[3]["content"] == "previous answer"
         assert messages[-2]["role"] == "user"
+        assert isinstance(messages[-2]["content"], str)
         assert messages[-2]["content"].startswith(STATE_CONTEXT_PREFIX)
         assert messages[-1] == {"role": "user", "content": "new question"}
 
@@ -92,18 +96,18 @@ class TestBuildMessagesCacheLayout:
         empty = build_messages([], _empty_state(), "q", catalog)
         sourced = build_messages([], _blob_source_state(), "q", catalog)
 
-        assert empty[1]["content"] == sourced[1]["content"]
-        assert empty[-2]["content"] != sourced[-2]["content"]
+        assert empty[1].content == sourced[1].content
+        assert empty[-2].content != sourced[-2].content
 
 
-def _layout_messages() -> list[dict[str, str]]:
+def _layout_messages() -> list[ComposerMessage]:
     return [
-        {"role": "system", "content": "stable skill"},
-        {"role": "user", "content": CATALOG_CONTEXT_PREFIX + "\n{}"},
-        {"role": "user", "content": "old question"},
-        {"role": "assistant", "content": "old answer"},
-        {"role": "user", "content": STATE_CONTEXT_PREFIX + "\n{}"},
-        {"role": "user", "content": "new question"},
+        SystemMessage("stable skill"),
+        UserMessage(CATALOG_CONTEXT_PREFIX + "\n{}"),
+        UserMessage("old question"),
+        AssistantMessage("old answer"),
+        UserMessage(STATE_CONTEXT_PREFIX + "\n{}"),
+        UserMessage("new question"),
     ]
 
 
@@ -111,24 +115,24 @@ class TestCatalogAndTailMarkers:
     def test_catalog_message_receives_cache_control(self) -> None:
         marked, _ = apply_anthropic_cache_markers(_layout_messages(), None)
 
-        assert marked[1]["cache_control"] == {"type": "ephemeral"}
+        assert lower_for_provider(marked).messages[1]["cache_control"] == {"type": "ephemeral"}
 
     def test_plain_second_message_is_not_marked(self) -> None:
-        messages = [
-            {"role": "system", "content": "s"},
-            {"role": "user", "content": "plain question"},
+        messages: list[ComposerMessage] = [
+            SystemMessage("s"),
+            UserMessage("plain question"),
         ]
 
         marked, _ = apply_anthropic_cache_markers(messages, None)
 
-        assert "cache_control" not in marked[1]
+        assert not marked[1].cache_control
 
     def test_history_tail_marker_is_opt_in(self) -> None:
         default_marked, _ = apply_anthropic_cache_markers(_layout_messages(), None)
-        assert "cache_control" not in default_marked[-1]
+        assert not default_marked[-1].cache_control
 
         tail_marked, _ = apply_anthropic_cache_markers(_layout_messages(), None, mark_history_tail=True)
-        assert tail_marked[-1]["cache_control"] == {"type": "ephemeral"}
+        assert lower_for_provider(tail_marked).messages[-1]["cache_control"] == {"type": "ephemeral"}
 
     def test_marker_budget_is_at_most_four_with_tools(self) -> None:
         tools = [
@@ -139,7 +143,7 @@ class TestCatalogAndTailMarkers:
         marked, marked_tools = apply_anthropic_cache_markers(_layout_messages(), tools, mark_history_tail=True)
 
         assert marked_tools is not None
-        message_marker_indexes = [index for index, message in enumerate(marked) if "cache_control" in message]
+        message_marker_indexes = [index for index, message in enumerate(marked) if message.cache_control]
         tool_marker_count = sum(1 for tool in marked_tools if "cache_control" in tool)
         assert message_marker_indexes == [0, 1, len(marked) - 1]
         assert len(message_marker_indexes) + tool_marker_count <= 4
@@ -149,4 +153,4 @@ class TestCatalogAndTailMarkers:
 
         apply_anthropic_cache_markers(messages, None, mark_history_tail=True)
 
-        assert all("cache_control" not in message for message in messages)
+        assert all(not message.cache_control for message in messages)

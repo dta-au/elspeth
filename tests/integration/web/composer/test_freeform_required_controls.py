@@ -13,7 +13,8 @@ import pytest
 from pydantic import SecretBytes
 
 from elspeth.contracts.composer_effect_receipts import UserRequest
-from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
+from elspeth.contracts.composer_messages import ComposerMessage, ToolResultMessage
+from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.plugin_capabilities import ControlMode, PluginCapability
 from elspeth.contracts.session_operation import SessionOperationKind
@@ -325,11 +326,11 @@ async def _compose(
     *,
     expect_refusal: bool = False,
 ) -> Any:
-    projected_requests: list[list[dict[str, Any]]] = []
+    projected_requests: list[list[ComposerMessage]] = []
 
-    def capture_projection(messages: list[dict[str, Any]], offered: frozenset[str]) -> list[dict[str, Any]]:
+    def capture_projection(messages: list[ComposerMessage], offered: frozenset[str]) -> list[ComposerMessage]:
         projected = project_request_messages(messages, offered)
-        projected_requests.append(deepcopy(projected))
+        projected_requests.append(list(projected))
         return projected
 
     with patch("elspeth.web.composer.service.project_request_messages", side_effect=capture_projection):
@@ -339,11 +340,11 @@ async def _compose(
             message
             for messages in projected_requests
             for message in messages
-            if message["role"] == "tool" and message["tool_call_id"] == "call_control_admission"
+            if isinstance(message, ToolResultMessage) and message.tool_call_id == "call_control_admission"
         ]
         assert refusal_rows
         for row in refusal_rows:
-            assert row[TOOL_RESULT_ORIGIN_KEY] == ToolResultOrigin(tool, ToolResultVariant.COMPLETED)
+            assert row.origin == ToolResultOrigin(tool, ToolResultVariant.COMPLETED)
     return result
 
 

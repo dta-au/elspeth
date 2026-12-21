@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 
 from elspeth.composer_mcp.server import _build_tool_defs
-from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
+from elspeth.contracts.composer_messages import ToolResultMessage
+from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.web.composer.discovery_response import admit_discovery_result, serialize_admitted_discovery_result
 from elspeth.web.composer.hint_projection import project_request_messages, project_wire_result
+from elspeth.web.composer.prompt_guard_rendering import json_content_parts
 from elspeth.web.composer.tools._dispatch import get_tool_definitions
 from elspeth.web.dependencies import create_catalog_service
 from tests.unit.web.composer.test_tools import _empty_state, execute_tool
@@ -31,14 +33,7 @@ def test_csv_header_mapping_hint_requires_inspect_source_in_the_receiving_offer(
     web_offer = frozenset(definition["name"] for definition in get_tool_definitions())
     assert "inspect_source" in web_offer
     [web_message] = project_request_messages(
-        [
-            {
-                "role": "tool",
-                "tool_call_id": "call_1",
-                "content": original,
-                TOOL_RESULT_ORIGIN_KEY: ToolResultOrigin(tool, ToolResultVariant.COMPLETED),
-            }
-        ],
+        [ToolResultMessage("call_1", original, json_content_parts(original), ToolResultOrigin(tool, ToolResultVariant.COMPLETED))],
         web_offer,
     )
-    assert header_hint in json.loads(web_message["content"])["data"]["composer_hints"]
+    assert header_hint in json.loads(web_message.content)["data"]["composer_hints"]

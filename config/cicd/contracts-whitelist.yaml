@@ -759,31 +759,12 @@ allowed_dict_patterns:
   - "src/elspeth/web/interpretation_state.py:strip_authoring_options:return"
 
   # ═══════════════════════════════════════════════════════════════════════════
-  # WEB COMPOSER — Compose-loop helpers (Tier 3 LiteLLM API shapes)
-  # The compose-loop decomposition (P1-P4 + Steps 6-7, RC5.2 commits
-  # 424953783, 2a8f5d92d, db462b547, 3ba3e617b, 39d55fddd, 6d63f6075) extracted
-  # helpers from compose() that thread the LiteLLM messages/tools payloads.
-  # Both list[dict[str, Any]] surfaces are external-API contracts owned by
-  # LiteLLM, not internal data; the dict shape is fixed by the LLM provider
-  # API, not by our codebase. Unmasked by the contracts-whitelist path-remap
-  # in commit 1e7e42d7a; listed here as part of the rearchitect merge into
-  # RC5.2 (pre-existing on RC5.2 from the listed commits).
+  # WEB COMPOSER — The loop passes provider tool definitions through to LiteLLM.
+  # Each tool carries the JSON Schema selected for the configured dialect.
   # ═══════════════════════════════════════════════════════════════════════════
-  - "src/elspeth/web/composer/service.py:ComposerServiceImpl._call_model_turn:llm_messages (list)"
   - "src/elspeth/web/composer/service.py:ComposerServiceImpl._call_model_turn:tools (list)"
-  # Deep-copy the same selected SDK message/tool wires before dispatch and
-  # derive the exact cache-marked request digest; no internal evidence DTO.
-  - "src/elspeth/web/composer/service.py:ComposerServiceImpl._prepare_primary_delivery:messages (list)"
   - "src/elspeth/web/composer/service.py:ComposerServiceImpl._prepare_primary_delivery:tools (list)"
-  - "src/elspeth/web/composer/service.py:ComposerServiceImpl._dispatch_tool_batch:llm_messages (list)"
-  # Extracted body of _dispatch_tool_batch: the verbatim move to the module-level
-  # run_tool_batch (composer/service.py decomposition) carries the same OpenAI
-  # chat-completion message list. The service.py:_dispatch_tool_batch entry above
-  # remains valid for the thin delegator that still builds and forwards the list.
-  - "src/elspeth/web/composer/tool_batch.py:run_tool_batch:llm_messages (list)"
-  - "src/elspeth/web/composer/service.py:ComposerServiceImpl._classify_and_budget_turn:llm_messages (list)"
   - "src/elspeth/web/composer/service.py:ComposerServiceImpl._classify_and_budget_turn:tools (list)"
-  - "src/elspeth/web/composer/composition_completion.py:CompositionCompletion._try_terminate_no_tools:llm_messages (list)"
 
   # Shared pipeline planner provider/tool wire shapes. These are ephemeral
   # JSON contracts fixed by the OpenAI-compatible chat/tool protocol or by
@@ -791,7 +772,6 @@ allowed_dict_patterns:
   # domain records.
   - "src/elspeth/web/composer/pipeline_planner.py:planner_terminal_tool_definition:return"
   - "src/elspeth/web/composer/pipeline_planner.py:planner_tool_definitions:return (list)"
-  - "src/elspeth/web/composer/pipeline_planner.py:_assistant_tool_calls_message:return"
   # The provider-authored pipeline is open JSON until the canonical
   # SetPipelineArgumentsModel validates it. This helper only rejects and
   # reports invalid structure; it never rewrites the candidate.
@@ -874,34 +854,10 @@ allowed_dict_patterns:
   # the JSON-safe dict returned to the LLM tool channel.
   - "src/elspeth/web/composer/source_inspection.py:_facts_from_objects:objects (list)"
   - "src/elspeth/web/composer/source_inspection.py:facts_to_dict:return"
-  # proof_diagnostics — JSON-safe dicts returned to the LLM tool channel.
-  # Each entry has {code, severity, message, suggested_repair, evidence_locator}
-  # and is consumed by the forced-repair loop (service.py) and the convergence
-  # eval harness (evals/lib/composer_rgr_score.py).
-  # Blocking-diagnostic payloads use a local TypedDict; the dynamic dict
-  # allowance remains only for the top-level LLM-visible diagnostics list.
-  # _attempt_proof_repair appends a synthesised user-role message to the
-  # OpenAI-format chat completion list. Each entry is the documented chat
-  # message shape ({role, content, ...}) which is inherently dynamic.
-  - "src/elspeth/web/composer/composition_completion.py:CompositionCompletion._attempt_proof_repair:llm_messages (list)"
-  # Deterministic advisor checkpoints (elspeth-dac6602a2b): the early/preflight
-  # advisory passes append their guidance to the SAME OpenAI chat-completion
-  # ``llm_messages`` list ({role, content, ...}) shared across the compose loop,
-  # the same shape exemption the proof-repair entries above already carry.
-  - "src/elspeth/web/composer/composition_completion.py:CompositionCompletion._attempt_preflight_repair:llm_messages (list)"
-  - "src/elspeth/web/composer/advisor_checkpoint.py:AdvisorCheckpointOwner._maybe_run_early_checkpoint:llm_messages (list)"
-  # Phase 5b Task 5 follow-on: session-aware async tool dispatch. The
-  # ``arguments`` dict is Tier-3 LLM-supplied JSON; the per-handler
-  # Pydantic boundary inside the tool surface validates the shape. The
-  # ``llm_messages`` list is the OpenAI chat-completion list shared with
-  # the rest of the compose loop, with the same {role, content, ...}
-  # shape exemption that the proof-repair path already enjoys. The
-  # ``_build_session_aware_kwargs`` return is a dict[str, Any] because
-  # each handler in ``_SESSION_AWARE_TOOL_HANDLERS`` accepts a
-  # heterogeneous kwarg set (state, service-method references, snapshot
-  # scalars) that cannot be reduced to a single TypedDict.
+  # The provider supplies tool arguments as JSON. Individual handlers validate
+  # them against their input models. The dispatch kwargs also carry the state,
+  # service references and snapshot fields specific to each handler.
   - "src/elspeth/web/composer/session_tool.py:SessionToolOwner._dispatch_session_aware_tool:arguments"
-  - "src/elspeth/web/composer/session_tool.py:SessionToolOwner._dispatch_session_aware_tool:llm_messages (list)"
   - "src/elspeth/web/composer/session_tool.py:SessionToolOwner._build_session_aware_kwargs:arguments"
   - "src/elspeth/web/composer/session_tool.py:SessionToolOwner._build_session_aware_kwargs:return"
   # ``_apply_openrouter_app_identity`` mutates the LiteLLM ``acompletion``
@@ -922,12 +878,6 @@ allowed_dict_patterns:
   # untyped external-library completion surface, not a contract this codebase
   # owns the shape of.
   - "src/elspeth/web/composer/provider_gateway.py:_apply_openrouter_usage_accounting:kwargs"
-  # Native thinking augments an external LiteLLM message while preserving all
-  # existing wire fields and producer guard partitions. The native blocks are
-  # admitted separately by parse_native_thinking_blocks; this helper does not
-  # claim ownership of LiteLLM's open message schema.
-  - "src/elspeth/web/composer/provider_thinking.py:attach_provider_thinking:message"
-  - "src/elspeth/web/composer/provider_thinking.py:attach_provider_thinking:return"
   # RFC 7386 merge-patch helper — patch dict is Tier 3 (LLM-provided)
   - "src/elspeth/web/composer/tools/_common.py:_apply_merge_patch:patch"
   - "src/elspeth/web/composer/tools/_common.py:_apply_merge_patch:return"
@@ -962,9 +912,7 @@ allowed_dict_patterns:
   # ═══════════════════════════════════════════════════════════════════════════
   - "src/elspeth/web/secrets/user_store.py:_upsert_update_mapping:return"
 
-  # WEB COMPOSER — provider-bound LLM message lists. In-process persisted
-  # history uses ComposerHistoryMessage; only the outbound provider shapes
-  # remain dynamic because LiteLLM defines them as list[dict[str, Any]].
+  # WEB COMPOSER — Audit the detached request in the form sent to LiteLLM.
   - "src/elspeth/web/composer/llm_response_parsing.py:build_llm_call_record:messages (list)"
   # Late-binding capture of the per-tool-call arguments inside the
   # dispatch_with_audit closure. The loop-local `arguments` is a Tier-3
@@ -975,14 +923,6 @@ allowed_dict_patterns:
   # verbatim into the module-level run_tool_batch (composer/service.py
   # decomposition); same Tier-3 parsed-dict semantics, no enclosing class now.
   - "src/elspeth/web/composer/tool_batch.py:_do_dispatch:_arguments"
-  - "src/elspeth/web/composer/service.py:ComposerServiceImpl._build_messages:return (list)"
-  # Reply-only requests quote tool protocol records within the same external
-  # LiteLLM message shape; persisted history remains nominally typed.
-  - "src/elspeth/web/composer/service.py:_reply_only_messages:llm_messages (list)"
-  - "src/elspeth/web/composer/service.py:_reply_only_messages:return (list)"
-  # The reply stage's request: the same quoted LiteLLM messages plus its closing instruction.
-  - "src/elspeth/web/composer/service.py:_reply_stage_messages:llm_messages (list)"
-  - "src/elspeth/web/composer/service.py:_reply_stage_messages:return (list)"
   - "src/elspeth/web/composer/provider_gateway.py:composer_loop_tool_definitions:return (list)"
   # LiteLLM request kwargs for the compose loop and the pipeline planner,
   # built once so the boot probe sends exactly what production sends.
@@ -992,9 +932,7 @@ allowed_dict_patterns:
   - "src/elspeth/web/composer/boot_probe.py:ComposerProbeRequest.to_litellm_kwargs:return"
   - "src/elspeth/web/composer/provider_gateway.py:ProviderGateway._call_llm:messages (list)"
   - "src/elspeth/web/composer/provider_gateway.py:ProviderGateway._call_llm:tools (list)"
-  - "src/elspeth/web/composer/service.py:ComposerServiceImpl._call_llm_before_deadline:messages (list)"
   - "src/elspeth/web/composer/service.py:ComposerServiceImpl._call_llm_before_deadline:tools (list)"
-  - "src/elspeth/web/composer/provider_gateway.py:ProviderGateway._call_llm_with_audit:messages (list)"
   - "src/elspeth/web/composer/provider_gateway.py:ProviderGateway._call_llm_with_audit:tools (list)"
   # Advisor argument validator (F3 fix). Receives the same LLM-tool-call
   # payload; returns the admitted model or an owned AdvisorArgumentRejection.
@@ -1004,36 +942,12 @@ allowed_dict_patterns:
   # session, call, parent and payload bindings; these mappings only serialize,
   # redact or enrich that evidence and never confer dispatch authority.
   - "src/elspeth/web/composer/advisor_transcript.py:_json_object:return"
-  - "src/elspeth/web/composer/advisor_transcript.py:_visible_calls:return (list)"
-  - "src/elspeth/web/composer/advisor_transcript.py:_wire_event:return"
   - "src/elspeth/web/composer/advisor_transcript.py:_redacted_events:events (list)"
   - "src/elspeth/web/composer/advisor_transcript.py:_recover_read_bodies:events (list)"
   - "src/elspeth/web/composer/visible_tool_event.py:VisibleToolEvent.to_envelope:return"
   - "src/elspeth/web/composer/visible_tool_event.py:visible_response_gap:return"
-  # elspeth-4e79436719 §Phase 3: Anthropic cache_control marker transform
-  # operates on the same provider-call payload shape as the call sites above.
-  # The `tools` parameter is typed `list | None`, so the contracts check
-  # treats it as a separate shape; only `messages (list)` is whitelisted here.
-  - "src/elspeth/web/composer/llm_response_parsing.py:apply_anthropic_cache_markers:messages (list)"
-  - "src/elspeth/web/composer/prompts.py:build_messages:return (list)"
-  # Composer context budget (0.8.13): the budgeter measures and sheds the same
-  # LiteLLM chat-completion message and tool payloads the call sites above
-  # send. It reads roles, tool-call ids and byte sizes and replaces a tool
-  # result's content with a constant stub; it never derives an internal
-  # record from these dicts. Each request's decision is an owned
-  # ContextBudgetDecision, not one of these payloads.
-  - "src/elspeth/web/composer/prompts.py:build_state_context_message:return"
-  - "src/elspeth/web/composer/context_budget_apply.py:message_bytes:messages (list)"
-  - "src/elspeth/web/composer/context_budget_apply.py:stubbed_tool_message:message"
-  - "src/elspeth/web/composer/context_budget_apply.py:stubbed_tool_message:return"
-  - "src/elspeth/web/composer/context_budget_apply.py:latest_round_trip_start:messages (list)"
-  - "src/elspeth/web/composer/context_budget_apply.py:tool_result_segments:messages (list)"
-  - "src/elspeth/web/composer/service.py:ComposerServiceImpl._shed_to_context_budget:messages (list)"
+  # The budget includes provider tool definitions and their dynamic schemas.
   - "src/elspeth/web/composer/service.py:ComposerServiceImpl._shed_to_context_budget:tools (list)"
-  - "src/elspeth/web/composer/service.py:ComposerServiceImpl._context_budget_frame:llm_messages (list)"
-  - "src/elspeth/web/composer/pipeline_planner.py:_planner_request_message:return"
-  - "src/elspeth/web/composer/pipeline_planner.py:_hatch_transcript_message:return"
-  - "src/elspeth/web/composer/pipeline_planner.py:_fit_planner_context_budget:messages (list)"
   - "src/elspeth/web/composer/pipeline_planner.py:_fit_planner_context_budget:tools (list)"
 
   # WEB BLOB/SESSION PIPELINE ADAPTERS — canonical runtime/YAML dict shape.
@@ -1052,7 +966,6 @@ allowed_dict_patterns:
   - "src/elspeth/web/composer/audit.py:_public_llm_call_audit_payload:return"
   - "src/elspeth/web/composer/yaml_generator.py:_has_blob_binding:options"
   - "src/elspeth/web/composer/yaml_generator.py:_has_bind_source_mode:options"
-  - "src/elspeth/web/composer/composition_completion.py:CompositionCompletion._evaluate_terminal_no_tool_advisor_gate:llm_messages (list)"
   - "src/elspeth/web/composer/discovery_cache.py:make_cache_key:arguments"
   - "src/elspeth/web/catalog/service.py:CatalogServiceImpl._secret_requirements:schema"
   - "src/elspeth/web/catalog/schema_parse.py:required_secret_fields_from_json_schema:schema"

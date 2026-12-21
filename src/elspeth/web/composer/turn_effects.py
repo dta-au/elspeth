@@ -11,6 +11,7 @@ from uuid import UUID
 from pydantic import JsonValue
 
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus
+from elspeth.contracts.composer_messages import ComposerMessage, ToolResultMessage
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.hashing import stable_hash
@@ -626,7 +627,7 @@ class TurnEvidence:
         request: str,
         current_state: CompositionState,
         plugin_snapshot: PluginAvailabilitySnapshot,
-        messages: Sequence[Mapping[str, Any]],
+        messages: Sequence[ComposerMessage],
     ) -> AdvisorAbandonmentReview:
         if stable_hash(request) != self.request_hash:
             raise AuditIntegrityError("Abandonment review belongs to another user request")
@@ -667,7 +668,7 @@ class TurnEvidence:
         if decision.decision == "CONTINUE_WITH_LIMITATION":
             self._abandonment_limitations[review.binding] = (review, decision)
 
-    def seal_abandonment_feedback(self, review: AdvisorAbandonmentReview, message: Mapping[str, Any]) -> None:
+    def seal_abandonment_feedback(self, review: AdvisorAbandonmentReview, message: ToolResultMessage) -> None:
         """Bind only this reviewed Advisor call's own completed feedback.
 
         No later tool, visible control or history change acquires this exception.
@@ -677,16 +678,18 @@ class TurnEvidence:
             raise AuditIntegrityError("Abandonment feedback lacks its accepted review")
         if self._abandonment_transcript_binding != self.transcript.snapshot().binding:
             raise AuditIntegrityError("Abandonment feedback follows stale evidence")
-        payload = json.loads(message["content"])
+        if type(message) is not ToolResultMessage:
+            raise AuditIntegrityError("Abandonment feedback requires an owned tool result")
+        payload = json.loads(message.content)
         calls = [
             call
             for event in json.loads(self.transcript.snapshot().provider_json)["events"]
             if event["source"] == "current_request" and event["role"] == "assistant"
             for call in event.get("tool_calls", [])
-            if call["tool_call_id"] == message.get("tool_call_id") and call["tool_name"] == "request_advisor_hint"
+            if call["tool_call_id"] == message.tool_call_id and call["tool_name"] == "request_advisor_hint"
         ]
         if (
-            message.get("role") != "tool"
+            message.origin.tool_name != "request_advisor_hint"
             or len(calls) != 1
             or payload.get("status") != "SUCCESS"
             or payload.get("review_binding") != review.binding

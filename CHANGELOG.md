@@ -70,6 +70,12 @@ or an image.
   must supply `ComposerHint` objects for static and post-call hints and
   declare the tools each hint requires. Model and MCP clients continue to
   receive applicable hints as text.
+- **Update in-process Composer callers.** Pass `UserMessage`,
+  `AssistantMessage` or `SystemMessage` records from
+  `elspeth.contracts.composer_messages` for conversation history. The
+  Python service no longer accepts history dictionaries. Preserve the
+  original user message ID and mark human text with `user_authored=True`.
+  The Web API still exchanges JSON.
 - **Start new standalone Composer MCP sessions in a fresh scratch directory.**
   Keep earlier `*.events.jsonl` files with the release that recorded them.
   The [sidecar verifier](docs/guides/composer-mcp-lifecycle.md#tool-call-records)

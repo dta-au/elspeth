@@ -18,6 +18,7 @@ from pydantic import SecretStr, ValidationError
 
 from elspeth.contracts import CallStatus, CallType
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
+from elspeth.contracts.composer_messages import UserMessage
 from elspeth.contracts.events import ExternalCallCompleted, TelemetryEvent
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.contracts.session_operation import SessionOperationKind
@@ -399,14 +400,14 @@ async def test_gateway_admission_precedes_sdk(
         with prompt_guard_user_scope(prompt), pytest.raises(Exception) as caught:
             if text_only:
                 await gateway._call_text_llm_with_audit(
-                    [{"role": "user", "content": prompt}],
+                    [UserMessage(prompt)],
                     timeout=settings.composer_timeout_seconds,
                     recorder=recorder,
                     provider_custody=custody,
                 )
             else:
                 await gateway._call_llm_with_audit(
-                    [{"role": "user", "content": prompt}],
+                    [UserMessage(prompt)],
                     [{"type": "function", "function": {"name": "get_pipeline_state", "parameters": {"type": "object", "properties": {}}}}],
                     timeout=settings.composer_timeout_seconds,
                     recorder=recorder,
@@ -527,7 +528,7 @@ async def test_aiohttp_header_serialization_at_gateway(
         prompt = "Summarise these rows."
         with prompt_guard_user_scope(prompt), pytest.raises(ProviderTransportEncodingFailure) as caught:
             await gateway._call_text_llm_with_audit(
-                [{"role": "user", "content": prompt}],
+                [UserMessage(prompt)],
                 timeout=settings.composer_timeout_seconds,
                 recorder=recorder,
                 provider_custody=custody,

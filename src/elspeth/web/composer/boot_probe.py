@@ -37,6 +37,7 @@ from dataclasses import dataclass, field
 from typing import Any, Final, Literal
 
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
+from elspeth.contracts.composer_messages import ComposerMessage, UserMessage, lower_for_provider
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.web.composer.advisor_request import build_advisor_request_options
 from elspeth.web.composer.llm_response_parsing import apply_anthropic_cache_markers, supports_anthropic_prompt_cache_markers
@@ -159,7 +160,7 @@ def build_composer_probe_requests(settings: ComposerSettings, *, env: Mapping[st
 
     # The compose loop applies Anthropic cache markers (history-tail marker
     # included) before ``_call_llm`` builds the request; mirror it.
-    loop_messages: list[dict[str, Any]] = [{"role": "user", "content": _PLANNER_PROBE_PROMPT}]
+    loop_messages: list[ComposerMessage] = [UserMessage(_PLANNER_PROBE_PROMPT)]
     loop_tools = composer_loop_tool_definitions(contract.planner.dialect)
     if supports_anthropic_prompt_cache_markers(model):
         loop_messages, marked_loop_tools = apply_anthropic_cache_markers(loop_messages, loop_tools, mark_history_tail=True)
@@ -167,7 +168,7 @@ def build_composer_probe_requests(settings: ComposerSettings, *, env: Mapping[st
         loop_tools = marked_loop_tools
     loop_kwargs = build_composer_loop_request_kwargs(
         model=model,
-        messages=loop_messages,
+        messages=lower_for_provider(loop_messages).messages,
         tools=loop_tools,
         settings=settings,
         api_base=settings.composer_endpoint_base_url,
@@ -179,7 +180,7 @@ def build_composer_probe_requests(settings: ComposerSettings, *, env: Mapping[st
     # marker. Candidate effort is the planner's emission and repair effort;
     # the loop request above already covers the discovery effort on the same
     # model and endpoint.
-    planner_messages: list[dict[str, Any]] = [{"role": "user", "content": _PLANNER_PROBE_PROMPT}]
+    planner_messages: list[ComposerMessage] = [UserMessage(_PLANNER_PROBE_PROMPT)]
     planner_tools = planner_tool_definitions(dialect=contract.planner.dialect)
     if supports_anthropic_prompt_cache_markers(model):
         planner_messages, marked_planner_tools = apply_anthropic_cache_markers(planner_messages, planner_tools)
@@ -187,7 +188,7 @@ def build_composer_probe_requests(settings: ComposerSettings, *, env: Mapping[st
         planner_tools = marked_planner_tools
     planner_kwargs = build_planner_request_kwargs(
         model=model,
-        messages=planner_messages,
+        messages=lower_for_provider(planner_messages).messages,
         tools=planner_tools,
         max_completion_tokens=settings.composer_planner_max_completion_tokens,
         temperature=settings.composer_temperature,
@@ -208,7 +209,7 @@ def build_composer_probe_requests(settings: ComposerSettings, *, env: Mapping[st
     if contract.hatch.dialect is not ToolContractDialect.NONE:
         hatch_kwargs = build_planner_request_kwargs(
             model=settings.composer_advisor_model,
-            messages=[{"role": "user", "content": _PLANNER_PROBE_PROMPT}],
+            messages=lower_for_provider([UserMessage(_PLANNER_PROBE_PROMPT)]).messages,
             tools=planner_tool_definitions(dialect=contract.hatch.dialect),
             max_completion_tokens=settings.composer_planner_max_completion_tokens,
             temperature=settings.composer_temperature,
@@ -235,7 +236,7 @@ def build_composer_probe_requests(settings: ComposerSettings, *, env: Mapping[st
             checkpoint_phase="end",
         )
     )
-    advisor_kwargs["messages"] = [{"role": "user", "content": _ADVISOR_PROBE_PROMPT}]
+    advisor_kwargs["messages"] = lower_for_provider([UserMessage(_ADVISOR_PROBE_PROMPT)]).messages
 
     return (
         ComposerProbeRequest(surface="loop_tools", role="planner", model=model, kwargs=loop_kwargs),

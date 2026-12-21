@@ -3,17 +3,17 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import replace
 
 from pydantic import JsonValue
 
-from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
+from elspeth.contracts.composer_messages import AssistantMessage, ComposerMessage, SystemMessage, ToolResultMessage, UserMessage
+from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.hashing import canonical_json, stable_hash
 from elspeth.contracts.plugin_assistance import ComposerHint, admit_composer_hint
-from elspeth.contracts.prompt_guard import PROMPT_GUARD_CONTENT_PARTS_KEY
 from elspeth.web.composer.advisor_transcript import AdvisorVisibleTranscript
 from elspeth.web.composer.discovery_response import PLUGIN_DISCOVERY_RESPONSE_CONTRACTS
 from elspeth.web.composer.discovery_response import CorruptDiscoveryResultError as CorruptDiscoveryResultError
@@ -34,39 +34,10 @@ from elspeth.web.composer.tools._registry import response_contract_for, should_a
 from elspeth.web.composer.visible_tool_event import VisibleToolEvent
 
 
-@dataclass(frozen=True, slots=True)
-class _ProjectableToolMessage:
-    """The owned portion of one provider tool-result message."""
-
-    content: str
-    origin: ToolResultOrigin
-    record: str
-
-
 def _record_tool_name(tool_name: JsonValue) -> str:
     if type(tool_name) is str and tool_name in COMPOSER_TOOL_NAMES:
         return repr(tool_name)
     return "<unregistered tool>"
-
-
-def _admit_tool_message(value: object, index: int) -> _ProjectableToolMessage | None:
-    if not isinstance(value, Mapping) or value.get("role") != "tool":
-        return None
-    if type(value) is not dict:
-        raise CorruptDiscoveryResultError(f"request messages[{index}] tool result must be an exact dict")
-    if TOOL_RESULT_ORIGIN_KEY not in value:
-        raise CorruptDiscoveryResultError(f"request messages[{index}] result lacks its origin record")
-    origin = value[TOOL_RESULT_ORIGIN_KEY]
-    tool_name = origin.tool_name if type(origin) is ToolResultOrigin else None
-    record = f"request messages[{index}] result for tool {_record_tool_name(tool_name)}"
-    if type(origin) is not ToolResultOrigin:
-        raise CorruptDiscoveryResultError(f"{record} has an invalid origin record")
-    if "tool_call_id" not in value or type(value["tool_call_id"]) is not str:
-        raise CorruptDiscoveryResultError(f"{record} requires an exact string tool_call_id")
-    content = value.get("content")
-    if type(content) is not str:
-        raise CorruptDiscoveryResultError(f"{record} lacks JSON content")
-    return _ProjectableToolMessage(content, origin, record)
 
 
 def _card_tool(tool_name: str) -> bool:
@@ -267,28 +238,31 @@ def _project_offered_result(
     return _project_result(result, tool_name, variant, select_offered_hints, record)
 
 
-def project_request_messages[T](messages: list[T], offered: frozenset[str]) -> list[T]:
-    """Project only server-attributed tool results in a provider request copy."""
-    admitted = [_admit_tool_message(message, index) for index, message in enumerate(messages)]
-    projected_messages = deepcopy(messages)
-    for message, owned in zip(projected_messages, admitted, strict=True):
-        if owned is None:
+def project_request_messages(messages: Sequence[ComposerMessage], offered: frozenset[str]) -> list[ComposerMessage]:
+    """Replace attributed results with offer-specific copies and matching guard partitions."""
+    projected_messages = list(messages)
+    for index, message in enumerate(projected_messages):
+        if type(message) is not ToolResultMessage:
+            if type(message) not in (SystemMessage, UserMessage, AssistantMessage):
+                raise CorruptDiscoveryResultError(f"request messages[{index}] must be an owned Composer message")
             continue
-        if owned.origin.variant is ToolResultVariant.SUBSTITUTION:
+        origin = message.origin
+        if origin.variant is ToolResultVariant.SUBSTITUTION:
             continue
+        record = f"request messages[{index}] result for tool {_record_tool_name(origin.tool_name)}"
         try:
-            decoded = json.loads(owned.content)
+            decoded = json.loads(message.content)
         except json.JSONDecodeError:
-            if _card_tool(owned.origin.tool_name):
-                raise CorruptDiscoveryResultError(f"{owned.record} contains invalid JSON") from None
+            if _card_tool(origin.tool_name):
+                raise CorruptDiscoveryResultError(f"{record} contains invalid JSON") from None
             continue
-        projected, changed = _project_offered_result(decoded, owned.origin.tool_name, owned.origin.variant, offered, owned.record)
+        projected, changed = _project_offered_result(decoded, origin.tool_name, origin.variant, offered, record)
         if changed:
-            assert isinstance(message, dict)
             rendered = json.dumps(projected, ensure_ascii=False)
-            message["content"] = rendered
-            message[PROMPT_GUARD_CONTENT_PARTS_KEY] = json_content_parts(
-                rendered, ensure_ascii=False, reference_paths=_reference_paths(projected, owned.origin)
+            projected_messages[index] = replace(
+                message,
+                content=rendered,
+                content_parts=json_content_parts(rendered, ensure_ascii=False, reference_paths=_reference_paths(projected, origin)),
             )
     return projected_messages
 

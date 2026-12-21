@@ -19,9 +19,24 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from elspeth.contracts.composer_llm_audit import ComposerContextBudgetRecord, ComposerLLMCall, ComposerLLMCallStatus
-from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
+from elspeth.contracts.composer_llm_audit import (
+    ComposerContextBudgetRecord,
+    ComposerLLMCall,
+    ComposerLLMCallStatus,
+    ComposerLLMRequestByteSplit,
+)
+from elspeth.contracts.composer_messages import (
+    AssistantMessage,
+    ComposerMessage,
+    SystemMessage,
+    ToolCallRecord,
+    ToolResultMessage,
+    UserMessage,
+    lower_for_provider,
+)
+from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.prompt_guard import PromptGuardContentPart
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.web.composer import context_budget_history
 from elspeth.web.composer import service as composer_service
@@ -30,6 +45,7 @@ from elspeth.web.composer.audit import BufferingRecorder
 from elspeth.web.composer.context_budget import CONTEXT_BUDGET_MEASURED_MARGIN, CONTEXT_BUDGET_TOOL_RESULT_STUB
 from elspeth.web.composer.context_budget_apply import (
     CONTEXT_BUDGET_OMISSION_ALLOWANCE_BYTES,
+    detached_request_wire_bytes,
     message_bytes,
     message_wire_split,
     request_wire_bytes,
@@ -40,12 +56,11 @@ from elspeth.web.composer.context_budget_history import ContextBudgetHistory
 from elspeth.web.composer.llm_response_parsing import build_llm_call_record
 from elspeth.web.composer.prompts import STATE_CONTEXT_PREFIX
 from elspeth.web.composer.protocol import (
-    COMPOSER_HISTORY_USER_AUTHORED_KEY,
-    COMPOSER_HISTORY_USER_MESSAGE_ID_KEY,
     ComposerConvergenceError,
     ComposerHistoryMessage,
 )
 from elspeth.web.composer.provider_gateway import composer_loop_tool_definitions
+from elspeth.web.composer.provider_thinking import attach_provider_thinking
 from elspeth.web.composer.recovery_controls import recovery_tool_definitions
 from elspeth.web.composer.service import _REPLY_STAGE_INSTRUCTION, ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, PipelineMetadata, ValidationSummary
@@ -152,17 +167,12 @@ async def _compose(
         )
 
 
-def _user(index: int, content: str) -> ComposerHistoryMessage:
-    return {
-        "role": "user",
-        "content": content,
-        COMPOSER_HISTORY_USER_AUTHORED_KEY: True,
-        COMPOSER_HISTORY_USER_MESSAGE_ID_KEY: f"history-user-{index}",
-    }
+def _user(index: int, content: str) -> UserMessage:
+    return UserMessage(content, user_authored=True, user_message_id=f"history-user-{index}")
 
 
-def _assistant(content: str) -> ComposerHistoryMessage:
-    return {"role": "assistant", "content": content}
+def _assistant(content: str) -> AssistantMessage:
+    return AssistantMessage(content)
 
 
 def _state_context(messages: list[dict[str, Any]]) -> dict[str, Any]:
@@ -233,8 +243,8 @@ async def test_long_history_sheds_assistant_prose_and_keeps_user_requests(delive
     assert [m for m in sent if m["role"] == "assistant"] == []
     sent_contents = [m["content"] for m in sent]
     for row in history:
-        if row["role"] == "user":
-            assert row["content"] in sent_contents
+        if row.role == "user":
+            assert row.content in sent_contents
     assert _state_context(sent)["conversation_omissions"] == {
         "prior_user_requests_omitted": 0,
         "prior_assistant_messages_omitted": 3,
@@ -262,7 +272,7 @@ async def test_long_history_negative_control_with_a_high_cap_sends_every_message
     (request,) = provider.requests
     sent_contents = [m["content"] for m in request["messages"]]
     for row in history:
-        assert row["content"] in sent_contents
+        assert row.content in sent_contents
     assert "conversation_omissions" not in _state_context(request["messages"])
     (call,) = result.llm_calls
     assert call.context_budget is not None
@@ -399,14 +409,7 @@ async def test_tool_results_of_the_turn_are_not_stubbed_while_history_is_shed() 
     short = "ok"
     assert len(short) < len(CONTEXT_BUDGET_TOOL_RESULT_STUB)
     for call_id in ("call-1", "call-2"):
-        llm_messages.append(
-            {
-                "role": "assistant",
-                "content": None,
-                "tool_calls": [{"id": call_id, "type": "function", "function": {"name": "get_pipeline_state", "arguments": "{}"}}],
-            }
-        )
-        llm_messages.append({"role": "tool", "tool_call_id": call_id, "content": short, TOOL_RESULT_ORIGIN_KEY: _STATE_ORIGIN})
+        llm_messages.extend(_tool_round(call_id, short))
     unshed = deepcopy(llm_messages)
 
     selected, _tools, _delivery, record = await service._prepare_primary_delivery(
@@ -427,7 +430,7 @@ async def test_tool_results_of_the_turn_are_not_stubbed_while_history_is_shed() 
     assert record.shed_history_indices == (1, 3, 5)
     # ... yet no result of the turn was stubbed: only earlier turns are left out.
     assert record.stubbed_tool_call_ids == ()
-    assert [m["content"] for m in selected if m["role"] == "tool"] == [short, short]
+    assert [m.content for m in selected if m.role == "tool"] == [short, short]
     # The caller's list is untouched.
     assert llm_messages == unshed
 
@@ -550,7 +553,7 @@ async def test_a_request_within_the_re_render_margin_sheds_one_more_segment_and_
     _assert_record_matches_request(call, request)
     assert _wire_bytes(request) <= max_request_bytes
     assert [m for m in request["messages"] if m["role"] == "assistant"] == []
-    assert user_request["content"] in [m["content"] for m in request["messages"]]
+    assert user_request.content in [m["content"] for m in request["messages"]]
     assert _state_context(request["messages"])["conversation_omissions"] == {
         "prior_user_requests_omitted": 0,
         "prior_assistant_messages_omitted": 2,
@@ -648,8 +651,8 @@ async def test_the_final_byte_guard_refuses_a_request_the_decision_did_not_fit(c
         messages, record, bytes_per_token = decide(**kwargs)
         grown = list(messages)
         current = kwargs["frame"].state_index + 1
-        assert grown[current]["content"] == "Build a CSV pipeline"
-        grown[current] = {**grown[current], "content": grown[current]["content"] + growth}
+        assert grown[current].content == "Build a CSV pipeline"
+        grown[current] = replace(grown[current], content=grown[current].content + growth)
         return grown, record, bytes_per_token
 
     with (
@@ -847,16 +850,36 @@ async def test_tool_call_arguments_count_toward_the_token_estimate_and_the_reque
     assert second.request_wire_bytes > base_wire + len(padding)
 
 
+def test_stubbing_preserves_call_and_cache_marker_but_discards_original_guard_partition() -> None:
+    content = "Original result"
+    message = ToolResultMessage("c1", content, (PromptGuardContentPart(content),), _STATE_ORIGIN, cache_control=True)
+    stub = stubbed_tool_message(message)
+    assert message.content == content and message.content_parts == (PromptGuardContentPart(content),)
+    assert stub.origin == ToolResultOrigin(_STATE_ORIGIN.tool_name, ToolResultVariant.SUBSTITUTION)
+    assert stub.content_parts is None
+    wire = [{"role": "tool", "tool_call_id": "c1", "content": CONTEXT_BUDGET_TOOL_RESULT_STUB, "cache_control": {"type": "ephemeral"}}]
+    assert lower_for_provider([stub]).messages == wire
+    content_size = len(CONTEXT_BUDGET_TOOL_RESULT_STUB.encode("utf-8"))
+    wire_size = len(canonical_json(wire[0]).encode("utf-8"))
+    assert message_bytes([stub], None) == ComposerLLMRequestByteSplit(
+        message_bytes=(content_size,), tools_bytes=None, total_bytes=content_size
+    )
+    assert message_wire_split([stub], None) == ComposerLLMRequestByteSplit(
+        message_bytes=(wire_size,), tools_bytes=None, total_bytes=wire_size
+    )
+    assert request_wire_bytes([stub], None) == detached_request_wire_bytes(wire, None)
+
+
 def test_the_wire_measure_counts_tool_call_arguments_and_thinking_blocks_that_the_content_split_leaves_out() -> None:
-    plain: list[dict[str, Any]] = [{"role": "system", "content": "s"}, {"role": "assistant", "content": "ok"}]
+    plain: list[ComposerMessage] = [SystemMessage("s"), AssistantMessage("ok")]
     with_arguments = [
         plain[0],
-        {
-            **plain[1],
-            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "t", "arguments": json.dumps({"pad": "a" * 5_000})}}],
-        },
+        AssistantMessage("ok", (ToolCallRecord("c1", "t", json.dumps({"pad": "a" * 5_000})),)),
     ]
-    with_thinking = [plain[0], {**plain[1], "thinking_blocks": [{"type": "thinking", "thinking": "t" * 5_000, "signature": "sig"}]}]
+    with_thinking = [
+        plain[0],
+        attach_provider_thinking(AssistantMessage("ok"), [{"type": "thinking", "thinking": "t" * 5_000, "signature": "sig"}]),
+    ]
     for grown in (with_arguments, with_thinking):
         assert message_bytes(grown, None).total_bytes == message_bytes(plain, None).total_bytes == 3
         assert request_wire_bytes(grown, None) > request_wire_bytes(plain, None) + 5_000
@@ -880,26 +903,24 @@ _ESCAPING_CONTENTS = [
 @pytest.mark.parametrize("content", _ESCAPING_CONTENTS)
 def test_a_segments_saving_is_its_wire_saving_never_more(content: str) -> None:
     """The byte-ceiling arithmetic subtracts savings from wire bytes: each must be the wire saving, at most."""
-    prefix: list[dict[str, Any]] = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
-    tool_round: list[dict[str, Any]] = [
-        {
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "t", "arguments": "{}"}}],
-        },
-        {"role": "tool", "tool_call_id": "c1", "content": content, TOOL_RESULT_ORIGIN_KEY: _STATE_ORIGIN},
+    prefix: list[ComposerMessage] = [SystemMessage("s"), UserMessage("u")]
+    tool_round: list[ComposerMessage] = [
+        AssistantMessage(None, (ToolCallRecord("c1", "t", "{}"),)),
+        ToolResultMessage("c1", content, (PromptGuardContentPart(content),), _STATE_ORIGIN),
     ]
     messages = [*prefix, *tool_round]
     segments, positions = tool_result_segments(messages, message_wire_split(messages, None), start=2, stop=len(messages))
     (segment,) = segments
-    stubbed = [stubbed_tool_message(m) if i in positions[segment.key] else m for i, m in enumerate(messages)]
+    stubbed = [
+        stubbed_tool_message(m) if isinstance(m, ToolResultMessage) and i in positions[segment.key] else m for i, m in enumerate(messages)
+    ]
     # Stubbing replaces the result in place: the saving is exactly the wire difference.
     assert segment.saving_bytes == request_wire_bytes(messages, None) - request_wire_bytes(stubbed, None)
 
     # Removing a history message saves its whole wire form and one separator; the saving counts the message.
-    history = [*prefix, {"role": "assistant", "content": content}, {"role": "user", "content": "now"}]
+    history = [*prefix, AssistantMessage(content), UserMessage("now")]
     wire_saving = message_wire_split(history, None).message_bytes[2]
-    assert wire_saving == len(canonical_json(history[2]).encode("utf-8"))
+    assert wire_saving == len(canonical_json({"role": "assistant", "content": content}).encode("utf-8"))
     assert wire_saving > len(content.encode("utf-8"))
     assert request_wire_bytes(history, None) - request_wire_bytes([*history[:2], history[3]], None) == wire_saving + 1
 
@@ -981,20 +1002,16 @@ async def test_a_turn_over_the_high_mark_with_no_history_sends_no_notice() -> No
 # --- The reply stage: its request is derived from the budgeted loop messages ---------------------
 
 
-def _tool_round(call_id: str, content: str) -> list[dict[str, Any]]:
+def _tool_round(call_id: str, content: str) -> list[ComposerMessage]:
     return [
-        {
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [{"id": call_id, "type": "function", "function": {"name": "get_pipeline_state", "arguments": "{}"}}],
-        },
-        {"role": "tool", "tool_call_id": call_id, "content": content, TOOL_RESULT_ORIGIN_KEY: _STATE_ORIGIN},
+        AssistantMessage(None, (ToolCallRecord(call_id, "get_pipeline_state", "{}"),)),
+        ToolResultMessage(call_id, content, (PromptGuardContentPart(content),), _STATE_ORIGIN),
     ]
 
 
 async def _prepare_reply(
-    service: ComposerServiceImpl, llm_messages: list[dict[str, Any]], recorder: Any = None
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], Any]:
+    service: ComposerServiceImpl, llm_messages: list[ComposerMessage], recorder: Any = None
+) -> tuple[list[ComposerMessage], list[dict[str, Any]], Any]:
     """Prepare the reply-stage request for a turn whose loop messages are ``llm_messages``."""
     plugin_snapshot, policy_catalog = service._policy_context.build("test-user")
     state = _empty_state()
@@ -1024,7 +1041,7 @@ async def _prepare_reply(
     return selected, tools, record
 
 
-def _two_round_turn(service: ComposerServiceImpl, first: str, second: str) -> list[dict[str, Any]]:
+def _two_round_turn(service: ComposerServiceImpl, first: str, second: str) -> list[ComposerMessage]:
     plugin_snapshot, policy_catalog = service._policy_context.build("test-user")
     llm_messages = service._build_messages(
         [], _empty_state(), "Build a CSV pipeline", plugin_snapshot=plugin_snapshot, policy_catalog=policy_catalog
@@ -1060,7 +1077,7 @@ async def test_an_escape_heavy_earlier_result_over_the_byte_maximum_in_the_reply
     roomy, _ = _service(_GENEROUS_TOKENS, composer_planner_max_request_bytes=full_wire + 1_000)
     selected, tools, record = await _prepare_reply(roomy, _two_round_turn(roomy, first, "s"))
     assert record.stubbed_tool_call_ids == ()
-    assert CONTEXT_BUDGET_TOOL_RESULT_STUB not in selected[5]["content"]
+    assert CONTEXT_BUDGET_TOOL_RESULT_STUB not in selected[5].content
     assert request_wire_bytes(selected, tools) == full_wire
 
 
@@ -1074,8 +1091,8 @@ async def test_the_reply_stage_request_quotes_every_tool_result_of_the_turn_in_f
     full_content = message_bytes(unshed, unshed_tools).total_bytes
     assert unshed_record.stubbed_tool_call_ids == ()
     # The reply stage sends no tool-role message: each tool record is quoted as text.
-    assert [m["role"] for m in unshed[4:]] == ["assistant", "user", "assistant", "user", "system"]
-    assert first in unshed[5]["content"] and second in unshed[7]["content"]
+    assert [m.role for m in unshed[4:]] == ["assistant", "user", "assistant", "user", "system"]
+    assert first in unshed[5].content and second in unshed[7].content
     # The unshed reply request is over the high mark and under the cap.
     cap = full_content * 10 // 9
     service, _ = _service(cap)
@@ -1090,9 +1107,9 @@ async def test_the_reply_stage_request_quotes_every_tool_result_of_the_turn_in_f
     assert record.estimated_tokens_after == record.estimated_tokens_before
     assert record.estimated_tokens_before > service._context_budget_policy.shed_above * cap
     assert selected == unshed
-    assert [m["role"] for m in selected[4:]] == ["assistant", "user", "assistant", "user", "system"]
-    assert first in selected[5]["content"] and second in selected[7]["content"]
-    assert (selected[8]["role"], selected[8]["content"]) == ("system", _REPLY_STAGE_INSTRUCTION)
+    assert [m.role for m in selected[4:]] == ["assistant", "user", "assistant", "user", "system"]
+    assert first in selected[5].content and second in selected[7].content
+    assert (selected[8].role, selected[8].content) == ("system", _REPLY_STAGE_INSTRUCTION)
     assert request_wire_bytes(selected, tools) <= service._context_budget_policy.max_request_bytes
     # The loop's own messages keep their tool roles and full results.
     assert llm_messages == before
@@ -1133,15 +1150,15 @@ async def test_a_tool_key_recorded_by_an_earlier_call_does_not_stub_a_reply_stag
         recorder = SimpleNamespace(llm_calls=earlier_calls, invocations=())
         selected, _tools, record = await _prepare_reply(service, _two_round_turn(service, first, second), recorder)
         assert record.stubbed_tool_call_ids == ()
-        assert first in selected[5]["content"] and CONTEXT_BUDGET_TOOL_RESULT_STUB not in selected[5]["content"]
-        assert second in selected[7]["content"]
+        assert first in selected[5].content and CONTEXT_BUDGET_TOOL_RESULT_STUB not in selected[5].content
+        assert second in selected[7].content
 
     # Under the low mark too.
     recorder = SimpleNamespace(llm_calls=(earlier,), invocations=())
     selected, _tools, record = await _prepare_reply(generous, _two_round_turn(generous, first, second), recorder)
     assert record.estimated_tokens_before < generous._context_budget_policy.shed_to * generous._context_budget_policy.max_prompt_tokens
     assert record.stubbed_tool_call_ids == ()
-    assert first in selected[5]["content"] and second in selected[7]["content"]
+    assert first in selected[5].content and second in selected[7].content
 
 
 # --- Conservative estimate despite historical measurements ---------------------------------------

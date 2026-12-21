@@ -42,6 +42,7 @@ from elspeth.contracts.composer_interpretation import (
     InterpretationSource,
 )
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall
+from elspeth.contracts.composer_messages import AssistantMessage, SystemMessage, UserMessage
 from elspeth.contracts.composer_progress import (
     CONTEXT_BUDGET_REFUSAL_DETAIL,
     ComposerProgressEvent,
@@ -1836,8 +1837,8 @@ def _composer_chat_history(messages: Sequence[ChatMessageRecord]) -> list[Compos
 
     Provider-visible composer control rows are persisted as ``role="audit"``
     with a closed envelope; they are decoded back to their exact provider role
-    here. Exact human-user rows receive a route-owned internal authorship
-    marker; ``prompts.build_messages`` strips it before provider dispatch.
+    here. Only authenticated human rows retain the user message ID and
+    authorship in process. Neither field is part of the provider wire.
     Composer tool-call audit rows are persisted as ``role="tool"`` messages so
     the session record retains the dispatch trail. They are not prior LLM
     dialogue turns: replaying them without the in-loop assistant tool-call
@@ -1859,13 +1860,16 @@ def _composer_chat_history(messages: Sequence[ChatMessageRecord]) -> list[Compos
             tool_calls=message.tool_calls,
         )
         if control is not None:
-            history.append(ComposerHistoryMessage(role=control["role"], content=control["content"]))
+            history.append(control)
+        elif message.role == "user":
+            authored = message.writer_principal in {"route_user_message", "session_fork"}
+            history.append(UserMessage(message.content, user_authored=authored, user_message_id=str(message.id) if authored else None))
+        elif message.role == "assistant":
+            history.append(AssistantMessage(_composer_history_content(message)))
+        elif message.role == "system":
+            history.append(SystemMessage(message.content))
         elif not _is_composer_audit_tool_message(message):
-            history_message = ComposerHistoryMessage(role=message.role, content=_composer_history_content(message))
-            if message.role == "user" and message.writer_principal in {"route_user_message", "session_fork"}:
-                history_message["_elspeth_user_authored"] = True
-                history_message["_elspeth_user_message_id"] = str(message.id)
-            history.append(history_message)
+            raise AuditIntegrityError("Unsupported Composer history role")
     return history
 
 

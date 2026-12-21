@@ -17,21 +17,11 @@ from aiohttp.http_writer import StreamWriter, _py_serialize_headers
 from openai import OpenAIError
 
 from elspeth.contracts.composer_llm_audit import ComposerContextBudgetRecord, ComposerLLMCallStatus, ToolContractDialect
+from elspeth.contracts.composer_messages import ComposerMessage, lower_for_provider
 from elspeth.contracts.composer_provider_context import PrivateProviderContext
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue, require_bearer_token, require_provider_headers
-from elspeth.contracts.prompt_guard import (
-    PromptGuardContentPart,
-    PromptGuardMode,
-    PromptGuardRole,
-    PromptGuardTextMessage,
-    PromptGuardThinkingParts,
-    PromptGuardToolArgumentParts,
-    detach_prompt_guard_evidence,
-    validate_prompt_guard_content_parts,
-    validate_prompt_guard_thinking_parts,
-    validate_prompt_guard_tool_argument_parts,
-)
+from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence, PromptGuardMode, PromptGuardRole
 from elspeth.contracts.provider_rejection import ReasonSource
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.plugins.transforms.llm.model_catalog import OPENROUTER_LITELLM_PREFIX
@@ -519,10 +509,7 @@ async def _litellm_acompletion(
     prompt_guard_mode: PromptGuardMode,
     prompt_guard_role: PromptGuardRole,
     prompt_guard_user_prompt: str | None = None,
-    prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-    prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-    prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
-    prompt_guard_thinking_parts: tuple[PromptGuardThinkingParts | None, ...] | None = None,
+    prompt_guard_evidence: DetachedPromptGuardEvidence,
     prepared_advisor_content: tuple[PreparedAdvisorContent, ...] | None = None,
     provider_custody: ProviderCallCustody | None = None,
     on_provider_dispatch: Callable[[], None] | None = None,
@@ -548,45 +535,8 @@ async def _litellm_acompletion(
     # Endpoint credentials are purpose-specific transport configuration and
     # intentionally excluded.  The dynamic messages are the Web/Composer
     # control content that crosses the provider boundary.
-    evidence = detach_prompt_guard_evidence(kwargs.pop("messages"))
     kwargs = deepcopy(kwargs)
-    kwargs["messages"] = evidence.messages
-    content_parts = evidence.content_parts
-    argument_parts = evidence.tool_argument_parts
-    thinking_parts = evidence.thinking_parts
-    if prompt_guard_content_parts is not None:
-        validate_prompt_guard_content_parts(evidence.messages, prompt_guard_content_parts)
-        if any(
-            current is not None and forwarded is not None and current != forwarded
-            for current, forwarded in zip(content_parts, prompt_guard_content_parts, strict=True)
-        ):
-            raise AuditIntegrityError("Prompt guard content provenance changed before physical dispatch")
-        content_parts = tuple(
-            current if current is not None else forwarded
-            for current, forwarded in zip(content_parts, prompt_guard_content_parts, strict=True)
-        )
-    if prompt_guard_tool_argument_parts is not None:
-        validate_prompt_guard_tool_argument_parts(evidence.messages, prompt_guard_tool_argument_parts)
-        if any(
-            current is not None and forwarded is not None and current != forwarded
-            for current, forwarded in zip(argument_parts, prompt_guard_tool_argument_parts, strict=True)
-        ):
-            raise AuditIntegrityError("Prompt guard tool argument provenance changed before physical dispatch")
-        argument_parts = tuple(
-            current if current is not None else forwarded
-            for current, forwarded in zip(argument_parts, prompt_guard_tool_argument_parts, strict=True)
-        )
-    if prompt_guard_thinking_parts is not None:
-        validate_prompt_guard_thinking_parts(evidence.messages, prompt_guard_thinking_parts)
-        if any(
-            current is not None and forwarded is not None and current != forwarded
-            for current, forwarded in zip(thinking_parts, prompt_guard_thinking_parts, strict=True)
-        ):
-            raise AuditIntegrityError("Provider thinking provenance changed before physical dispatch")
-        thinking_parts = tuple(
-            current if current is not None else forwarded
-            for current, forwarded in zip(thinking_parts, prompt_guard_thinking_parts, strict=True)
-        )
+    kwargs["messages"] = prompt_guard_evidence.for_transport(kwargs["messages"])
     credential_messages: list[Mapping[str, Any]] = []
     for message in kwargs["messages"]:
         if "thinking_blocks" in message:
@@ -623,10 +573,10 @@ async def _litellm_acompletion(
         messages=kwargs["messages"],
         tools=kwargs["tools"] if "tools" in kwargs else (),
         user_prompt=prompt_guard_user_prompt,
-        trusted_message_indexes=evidence.trusted_message_indexes | prompt_guard_trusted_message_indexes,
-        content_parts=content_parts,
-        tool_argument_parts=argument_parts,
-        thinking_parts=thinking_parts,
+        trusted_message_indexes=prompt_guard_evidence.trusted_message_indexes,
+        content_parts=prompt_guard_evidence.content_parts,
+        tool_argument_parts=prompt_guard_evidence.tool_argument_parts,
+        thinking_parts=prompt_guard_evidence.thinking_parts,
     )
     _apply_openrouter_app_identity(kwargs)
     _apply_openrouter_usage_accounting(kwargs)
@@ -702,10 +652,7 @@ class ProviderGateway:
         *,
         provider_custody: ProviderCallCustody | None = None,
         credential_state: CompositionState | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
-        prompt_guard_thinking_parts: tuple[PromptGuardThinkingParts | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> _AdmittedLLMCompletion:
         """Call LiteLLM and return only the admitted, owned completion."""
         from litellm.exceptions import APIError as LiteLLMAPIError
@@ -726,10 +673,7 @@ class ProviderGateway:
                 prompt_guard_mount=self.prompt_guard_mount,
                 prompt_guard_mode=self._prompt_guard_mode,
                 prompt_guard_role="composer",
-                prompt_guard_trusted_message_indexes=prompt_guard_trusted_message_indexes,
-                prompt_guard_content_parts=prompt_guard_content_parts,
-                prompt_guard_tool_argument_parts=prompt_guard_tool_argument_parts,
-                prompt_guard_thinking_parts=prompt_guard_thinking_parts,
+                prompt_guard_evidence=prompt_guard_evidence,
                 **kwargs,
             )
         except LiteLLMBadRequestError as exc:
@@ -784,8 +728,7 @@ class ProviderGateway:
         messages: list[dict[str, object]],
         *,
         provider_custody: ProviderCallCustody | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         """Call the LLM for non-tool text generation."""
         from litellm.exceptions import APIError as LiteLLMAPIError
@@ -807,8 +750,7 @@ class ProviderGateway:
                 prompt_guard_mode=self._prompt_guard_mode,
                 prompt_guard_role="composer",
                 prompt_guard_user_prompt="",
-                prompt_guard_trusted_message_indexes=prompt_guard_trusted_message_indexes,
-                prompt_guard_content_parts=prompt_guard_content_parts,
+                prompt_guard_evidence=prompt_guard_evidence,
                 **kwargs,
             )
         except LiteLLMBadRequestError as exc:
@@ -891,7 +833,7 @@ class ProviderGateway:
 
     async def _call_llm_with_audit_body(
         self,
-        messages: Sequence[Mapping[str, Any]],
+        messages: Sequence[ComposerMessage],
         tools: Sequence[Mapping[str, Any]],
         *,
         timeout: float,
@@ -905,13 +847,13 @@ class ProviderGateway:
         ``context_budget`` is the compose loop's decision for this request;
         it is ``None`` for every other caller.
         """
-        evidence = detach_prompt_guard_evidence(messages)
-        wire_messages, trusted_indexes = evidence.messages, evidence.trusted_message_indexes
         wire_tools = [dict(tool) for tool in tools]
         if supports_anthropic_prompt_cache_markers(self._model):
-            wire_messages, tools_or_none = apply_anthropic_cache_markers(wire_messages, wire_tools, mark_history_tail=True)
+            messages, tools_or_none = apply_anthropic_cache_markers(messages, wire_tools, mark_history_tail=True)
             wire_tools = tools_or_none if tools_or_none is not None else wire_tools
 
+        projection = lower_for_provider(messages)
+        wire_messages, evidence = projection.messages, projection.evidence
         private_request: PrivateProviderContext | None = capture_provider_context(messages=wire_messages, tools=wire_tools or None)
         transport_messages = evidence.for_transport(wire_messages)
 
@@ -925,46 +867,13 @@ class ProviderGateway:
         failure_to_capture: Exception | None = None
         recovery_batch: _AdmittedToolBatch | None = None
         try:
-            if any(parts is not None for parts in evidence.thinking_parts):
-                completion_call = self._call_llm(
-                    transport_messages,
-                    wire_tools,
-                    provider_custody=provider_custody,
-                    credential_state=credential_state,
-                    prompt_guard_trusted_message_indexes=trusted_indexes,
-                    prompt_guard_content_parts=evidence.content_parts,
-                    prompt_guard_tool_argument_parts=evidence.tool_argument_parts,
-                    prompt_guard_thinking_parts=evidence.thinking_parts,
-                )
-            elif any(parts is not None for parts in evidence.tool_argument_parts):
-                completion_call = self._call_llm(
-                    transport_messages,
-                    wire_tools,
-                    provider_custody=provider_custody,
-                    credential_state=credential_state,
-                    prompt_guard_trusted_message_indexes=trusted_indexes,
-                    prompt_guard_content_parts=evidence.content_parts,
-                    prompt_guard_tool_argument_parts=evidence.tool_argument_parts,
-                )
-            elif any(parts is not None for parts in evidence.content_parts):
-                completion_call = self._call_llm(
-                    transport_messages,
-                    wire_tools,
-                    provider_custody=provider_custody,
-                    credential_state=credential_state,
-                    prompt_guard_trusted_message_indexes=trusted_indexes,
-                    prompt_guard_content_parts=evidence.content_parts,
-                )
-            elif provider_custody is not None or credential_state is not None or trusted_indexes:
-                completion_call = self._call_llm(
-                    transport_messages,
-                    wire_tools,
-                    provider_custody=provider_custody,
-                    credential_state=credential_state,
-                    prompt_guard_trusted_message_indexes=trusted_indexes,
-                )
-            else:
-                completion_call = self._call_llm(transport_messages, wire_tools)
+            completion_call = self._call_llm(
+                transport_messages,
+                wire_tools,
+                provider_custody=provider_custody,
+                credential_state=credential_state,
+                prompt_guard_evidence=evidence,
+            )
             completion = await asyncio.wait_for(completion_call, timeout=timeout)
             completion = _require_no_credential_material_in_completion(
                 completion,
@@ -1127,15 +1036,15 @@ class ProviderGateway:
 
     async def _call_text_llm_with_audit_body(
         self,
-        messages: list[PromptGuardTextMessage],
+        messages: Sequence[ComposerMessage],
         *,
         timeout: float,
         recorder: BufferingRecorder | None,
         provider_custody: ProviderCallCustody | None = None,
     ) -> str:
         """Call the diagnostics text model and record one redacted audit row."""
-        evidence = detach_prompt_guard_evidence(messages)
-        wire_messages, trusted_indexes = evidence.messages, evidence.trusted_message_indexes
+        projection = lower_for_provider(messages)
+        wire_messages, evidence = projection.messages, projection.evidence
         private_request: PrivateProviderContext | None = capture_provider_context(messages=wire_messages, tools=None)
         started_at = datetime.now(UTC)
         started_ns = time.monotonic_ns()
@@ -1146,19 +1055,11 @@ class ProviderGateway:
         rejection_reason_source: ReasonSource | None = None
         failure_to_capture: Exception | None = None
         try:
-            if any(parts is not None for parts in evidence.content_parts):
-                response_call = self._call_text_llm(
-                    wire_messages,
-                    provider_custody=provider_custody,
-                    prompt_guard_trusted_message_indexes=trusted_indexes,
-                    prompt_guard_content_parts=evidence.content_parts,
-                )
-            elif provider_custody is not None or trusted_indexes:
-                response_call = self._call_text_llm(
-                    wire_messages, provider_custody=provider_custody, prompt_guard_trusted_message_indexes=trusted_indexes
-                )
-            else:
-                response_call = self._call_text_llm(wire_messages)
+            response_call = self._call_text_llm(
+                evidence.for_transport(wire_messages),
+                provider_custody=provider_custody,
+                prompt_guard_evidence=evidence,
+            )
             provider_response = await asyncio.wait_for(response_call, timeout=timeout)
             choice = provider_response.choices[0] if provider_response.choices else None
             message = choice.message if choice is not None else None
@@ -1288,7 +1189,7 @@ class ProviderGateway:
     @quota_provider_calls
     async def _call_llm_with_audit_legacy(
         self,
-        messages: Sequence[Mapping[str, Any]],
+        messages: Sequence[ComposerMessage],
         tools: Sequence[Mapping[str, Any]],
         *,
         timeout: float,
@@ -1302,7 +1203,7 @@ class ProviderGateway:
 
     async def _call_llm_with_audit(
         self,
-        messages: list[dict[str, Any]],
+        messages: Sequence[ComposerMessage],
         tools: list[dict[str, Any]],
         *,
         timeout: float,
@@ -1328,13 +1229,13 @@ class ProviderGateway:
 
     @quota_provider_calls
     async def _call_text_llm_with_audit_legacy(
-        self, messages: list[PromptGuardTextMessage], *, timeout: float, recorder: BufferingRecorder | None
+        self, messages: Sequence[ComposerMessage], *, timeout: float, recorder: BufferingRecorder | None
     ) -> str:
         return await self._call_text_llm_with_audit_body(messages, timeout=timeout, recorder=recorder)
 
     async def _call_text_llm_with_audit(
         self,
-        messages: list[PromptGuardTextMessage],
+        messages: Sequence[ComposerMessage],
         *,
         timeout: float,
         recorder: BufferingRecorder | None,

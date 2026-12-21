@@ -1,45 +1,64 @@
 """Refuse recognized tool-row construction outside the named scopes.
 
-The named sites are the typed constructor and reviewed history or projection
-forms. Opaque copies such as `dict(x)`, `{**x}`, `.update(**x)` and `.copy()`,
-including copies retaining a stale origin, fall outside the inventory.
-Admission separately requires an exact dict with an owned origin.
+Count direct typed producers separately from wire lowering and reviewed
+history or audit projections. The inventory does not follow opaque copies
+or arbitrary indirection. Lowering checks ownership and transport rechecks
+the detached values against independent evidence.
 """
 
 from __future__ import annotations
 
 import ast
 from collections import Counter
+from dataclasses import fields
 from pathlib import Path
 from typing import cast
 
 import pytest
 
-from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
+from elspeth.contracts.composer_messages import ToolResultMessage, lower_for_provider
+from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.prompt_guard import PROMPT_GUARD_CONTENT_PARTS_KEY, PromptGuardContentPart
-from elspeth.web.composer.tool_result_message import build_tool_result_message
+from elspeth.contracts.prompt_guard import PromptGuardContentPart
 from tests.helpers.tree_gate import iter_gate_sources
 
 _ROOT = Path(__file__).resolve().parents[3] / "src"
 _COMPOSER = "elspeth.web.composer."
-_CONSTRUCTOR = (_COMPOSER + "tool_result_message", "build_tool_result_message")
-_MESSAGE_PROJECTIONS = dict.fromkeys(
-    (
-        ("elspeth.contracts.chat_parts", "wire_messages"),  # Existing typed messages for transport.
-        ("elspeth.contracts.chat_parts", "audit_messages"),  # Existing typed messages for audit.
-        (_COMPOSER + "advisor_transcript", "_wire_event"),  # Existing current-request message.
-        (_COMPOSER + "advisor_transcript", "AdvisorTranscriptHistory._from_records"),  # Stored session rows.
-        (_COMPOSER + "control_messages", "replay_composer_control_message"),  # Verified stored control message.
-        (_COMPOSER + "service", "_reply_only_messages"),  # Existing tool protocol quoted for reply.
-        (_COMPOSER + "turn_effects", "TurnEvidence.register_quoted_inspection"),  # Existing quote hashed on registration.
-        (_COMPOSER + "turn_effects", "TurnEvidence.prepare_delivery"),  # Existing quote hashed for delivery matching.
-        ("elspeth.web.coordination.repository", "_ForkChildSessionMutations.append_child_messages"),  # Conversation copied to a fork.
-    ),
-    1,
-)
+_CONTRACT = "elspeth.contracts.composer_messages"
+_TRANSCRIPT = _COMPOSER + "advisor_transcript"
+type _Site = tuple[str, str, str]
+
+_CONSTRUCTORS = frozenset({"ToolResultMessage", "DetachedPromptGuardEvidence", "_ToolTransportBinding", "build_tool_result_message"})
+_EXPECTED: dict[_Site, int] = {
+    (_COMPOSER + "session_tool", "SessionToolOwner._dispatch_session_aware_tool", "ToolResultMessage"): 3,
+    (_COMPOSER + "tool_batch", "run_tool_batch", "ToolResultMessage"): 17,
+    (_COMPOSER + "pipeline_planner", "_plan_pipeline_inner", "ToolResultMessage"): 5,
+    (_COMPOSER + "pipeline_planner", "_plan_pipeline_inner._retain_terminal_rejection", "ToolResultMessage"): 1,
+    (_CONTRACT, "lower_for_provider", "DetachedPromptGuardEvidence"): 1,
+    (_CONTRACT, "lower_for_provider", "_ToolTransportBinding"): 1,
+    (_CONTRACT, "lower_for_provider", "wire role"): 1,
+    (_CONTRACT, "lower_for_provider", "tool_call_id write"): 1,
+    (_TRANSCRIPT, "_current_event", "tool_call_id write"): 1,
+    (_TRANSCRIPT, "AdvisorTranscriptHistory._from_records", "tool_call_id write"): 1,
+    # Chat messages, advisor events, quoted inspection hashes and stored fork rows.
+    ("elspeth.contracts.chat_parts", "wire_messages", "projection"): 1,
+    ("elspeth.contracts.chat_parts", "audit_messages", "projection"): 1,
+    (_TRANSCRIPT, "_event", "projection"): 1,
+    (_TRANSCRIPT, "AdvisorTranscriptHistory._from_records", "projection"): 1,
+    (_COMPOSER + "turn_effects", "TurnEvidence.register_quoted_inspection", "projection"): 1,
+    (_COMPOSER + "turn_effects", "TurnEvidence.prepare_delivery", "projection"): 1,
+    ("elspeth.web.coordination.repository", "_ForkChildSessionMutations.append_child_messages", "fork row"): 1,
+}
 _MESSAGE_FIELDS = frozenset({"content", "tool_calls", "tool_call_id", "event_id"})
 _MESSAGE_DICT_FIELDS = _MESSAGE_FIELDS | {"role", "name", "refusal", "reasoning_content"}
+
+
+def _constructor(node: ast.expr | None) -> str | None:
+    if isinstance(node, ast.Name | ast.Attribute):
+        name = node.id if isinstance(node, ast.Name) else node.attr
+        if name in _CONSTRUCTORS:
+            return name
+    return None
 
 
 class _ToolRowAuthorityVisitor(ast.NodeVisitor):
@@ -47,7 +66,7 @@ class _ToolRowAuthorityVisitor(ast.NodeVisitor):
         self.module = module
         self.scope: list[str] = []
         self.findings: list[str] = []
-        self.projections: Counter[tuple[str, str]] = Counter()
+        self.sites: Counter[_Site] = Counter()
 
     def _visit_scope(self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> None:
         self.scope.append(node.name)
@@ -58,35 +77,47 @@ class _ToolRowAuthorityVisitor(ast.NodeVisitor):
     visit_AsyncFunctionDef = _visit_scope
     visit_ClassDef = _visit_scope
 
-    def _record_tool_row(self, lineno: int) -> None:
+    def _record(self, lineno: int, kind: str = "ad-hoc tool row") -> None:
         scope = ".".join(self.scope) or "<module>"
-        if (self.module, scope) != _CONSTRUCTOR:
-            self.findings.append(f"{self.module}:{lineno} {scope}: tool row outside build_tool_result_message")
+        site = (self.module, scope, kind)
+        if site in _EXPECTED:
+            self.sites[site] += 1
+        else:
+            self.findings.append(f"{self.module}:{lineno} {scope}: unreviewed {kind}")
 
     def _record_role_write(self, value: ast.expr, lineno: int) -> None:
         if not isinstance(value, ast.Constant) or value.value == "tool":
-            self._record_tool_row(lineno)
+            self._record(lineno)
 
     def visit_Dict(self, node: ast.Dict) -> None:
         keys = {key.value for key in node.keys if isinstance(key, ast.Constant) and isinstance(key.value, str)}
-        scope = ".".join(self.scope) or "<module>"
-        site = (self.module, scope)
         if None in node.keys and (keys & {"tool_calls", "tool_call_id"} or (keys & _MESSAGE_FIELDS and keys <= _MESSAGE_DICT_FIELDS)):
-            self._record_tool_row(node.lineno)
+            self._record(node.lineno)
         for key, value in zip(node.keys, node.values, strict=True):
             if not isinstance(key, ast.Constant) or key.value != "role":
                 continue
             if isinstance(value, ast.Constant):
                 if value.value == "tool":
-                    self._record_tool_row(node.lineno)
+                    self._record(node.lineno)
+            elif "tool_call_id" in keys:
+                self._record(node.lineno, "fork row" if {"session_id", "writer_principal"} <= keys else "ad-hoc tool row")
+            elif keys == {"role"} and isinstance(value, ast.Attribute) and value.attr == "role" and len(node.keys) == 1:
+                self._record(node.lineno, "wire role")
+            elif keys == {"role"}:
+                self._record(node.lineno)
             elif keys & _MESSAGE_FIELDS:
-                if site in _MESSAGE_PROJECTIONS:
-                    self.projections[site] += 1
-                else:
-                    self.findings.append(f"{self.module}:{node.lineno} {scope}: non-constant message role outside reviewed projections")
+                self._record(node.lineno, "projection")
+        self.generic_visit(node)
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        for name in node.names:
+            if name.name in _CONSTRUCTORS and name.asname is not None:
+                self._record(node.lineno, "aliased tool constructor")
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
+        if (constructor := _constructor(node.func)) is not None:
+            self._record(node.lineno, constructor)
         dict_call = isinstance(node.func, ast.Name) and node.func.id == "dict"
         update_call = isinstance(node.func, ast.Attribute) and node.func.attr == "update"
         if dict_call or update_call:
@@ -103,15 +134,19 @@ class _ToolRowAuthorityVisitor(ast.NodeVisitor):
                 if keyword.arg == "role":
                     self._record_role_write(keyword.value, node.lineno)
                 if dict_call and keyword.arg is None:
-                    self._record_tool_row(node.lineno)
+                    self._record(node.lineno)
         self.generic_visit(node)
 
     def _visit_assignment(self, node: ast.Assign | ast.AnnAssign, targets: list[ast.expr]) -> None:
-        if node.value is not None and any(
-            isinstance(target, ast.Subscript) and isinstance(target.slice, ast.Constant) and target.slice.value == "role"
-            for target in targets
-        ):
-            self._record_role_write(node.value, node.lineno)
+        if _constructor(node.value) is not None:
+            self._record(node.lineno, "aliased tool constructor")
+        for target in targets:
+            if node.value is None or not isinstance(target, ast.Subscript) or not isinstance(target.slice, ast.Constant):
+                continue
+            if target.slice.value == "role":
+                self._record_role_write(node.value, node.lineno)
+            if target.slice.value == "tool_call_id":
+                self._record(node.lineno, "tool_call_id write")
         self.generic_visit(node)
 
     def visit_Assign(self, node: ast.Assign) -> None:
@@ -129,21 +164,21 @@ def _scan_tool_rows(module: str, tree: ast.Module) -> _ToolRowAuthorityVisitor:
 
 def _production_tool_row_findings() -> list[str]:
     findings: list[str] = []
-    projections: Counter[tuple[str, str]] = Counter()
+    sites: Counter[_Site] = Counter()
     for parsed in iter_gate_sources(_ROOT / "elspeth"):
         module = ".".join(parsed.path.relative_to(_ROOT).with_suffix("").parts)
         visitor = _scan_tool_rows(module, parsed.tree)
         findings.extend(visitor.findings)
-        projections.update(visitor.projections)
-    findings.extend(_projection_count_findings(projections))
+        sites.update(visitor.sites)
+    findings.extend(_count_findings(sites))
     return findings
 
 
-def _projection_count_findings(projections: Counter[tuple[str, str]]) -> list[str]:
+def _count_findings(sites: Counter[_Site]) -> list[str]:
     return [
-        f"{module} {scope}: expected {expected} reviewed message constructors, found {projections[module, scope]}"
-        for (module, scope), expected in _MESSAGE_PROJECTIONS.items()
-        if projections[module, scope] != expected
+        f"{module} {scope}: expected {expected} reviewed {kind} sites, found {sites[module, scope, kind]}"
+        for (module, scope, kind), expected in _EXPECTED.items()
+        if sites[module, scope, kind] != expected
     ]
 
 
@@ -162,9 +197,23 @@ def test_tool_row_gate_rejects_unreviewed_non_constant_role() -> None:
     assert _scan_tool_rows(_COMPOSER + "tool_batch", ast.parse(source)).findings
 
 
-def test_tool_row_gate_accepts_constructor_call() -> None:
-    source = 'def dispatch(origin):\n    return build_tool_result_message("call", "{}", (), origin)'
-    assert not _scan_tool_rows(_COMPOSER + "tool_batch", ast.parse(source)).findings
+@pytest.mark.parametrize(
+    "statement",
+    [
+        'return ToolResultMessage("call", "{}", parts, origin)',
+        'return messages.ToolResultMessage("call", "{}", parts, origin)',
+        'factory = ToolResultMessage\n    return factory("call", "{}", parts, origin)',
+        "return DetachedPromptGuardEvidence(messages=rows)",
+        "return _ToolTransportBinding(call_id=call, content=content, origin=origin)",
+        'from elspeth.contracts.composer_messages import ToolResultMessage as Result\n    return Result("call", "{}", parts, origin)',
+        'row = {"role": message.role}\n    row["content"] = message.content',
+        'row["tool_call_id"] = message.tool_call_id',
+        'return build_tool_result_message("call", "{}", parts, origin)',
+    ],
+)
+def test_tool_row_gate_rejects_unowned_producers(statement: str) -> None:
+    source = "def dispatch():\n    " + statement
+    assert _scan_tool_rows(_COMPOSER + "tool_batch", ast.parse(source)).findings
 
 
 def test_tool_row_gate_rejects_dict_keyword_role() -> None:
@@ -195,28 +244,66 @@ def test_tool_row_gate_rejects_indirect_role_construction(statement: str) -> Non
     assert _scan_tool_rows(_COMPOSER + "tool_batch", ast.parse(source)).findings
 
 
-def test_tool_row_gate_rejects_second_constructor_in_reviewed_projection() -> None:
-    module = _COMPOSER + "advisor_transcript"
-    source = 'def _wire_event(role):\n    other = {"role": role, "content": ""}\n    return {"role": role, "content": ""}'
-    scan = _scan_tool_rows(module, ast.parse(source))
-    counts = Counter(_MESSAGE_PROJECTIONS)
-    counts.update(scan.projections - Counter({(module, "_wire_event"): 1}))
-    assert _projection_count_findings(counts) == [f"{module} _wire_event: expected 1 reviewed message constructors, found 2"]
+@pytest.mark.parametrize(
+    ("module", "scope"),
+    [
+        (_COMPOSER + "tool_result_message", "build_tool_result_message"),
+        (_COMPOSER + "service", "_reply_only_messages"),
+        (_COMPOSER + "control_messages", "replay_composer_control_message"),
+        (_COMPOSER + "tool_batch", "run_tool_batch"),
+        (_TRANSCRIPT, "_event"),
+        (_CONTRACT, "lower_for_provider"),
+    ],
+)
+def test_tool_row_gate_refuses_inline_tool_rows_even_at_known_sites(module: str, scope: str) -> None:
+    for role in ('"tool"', "message.role"):
+        source = f'def {scope}():\n    return {{"role": {role}, "tool_call_id": call_id, "content": content}}'
+        assert _scan_tool_rows(module, ast.parse(source)).findings
+
+
+@pytest.mark.parametrize(
+    ("module", "scope", "kind", "statement"),
+    [
+        (_COMPOSER + "tool_batch", "run_tool_batch", "ToolResultMessage", "ToolResultMessage(call, content, parts, origin)"),
+        (_CONTRACT, "lower_for_provider", "DetachedPromptGuardEvidence", "DetachedPromptGuardEvidence(messages=rows)"),
+        (_CONTRACT, "lower_for_provider", "_ToolTransportBinding", "_ToolTransportBinding(call_id=call, content=content, origin=origin)"),
+        (_TRANSCRIPT, "_event", "projection", 'event = {"role": role, "content": content}'),
+        (_CONTRACT, "lower_for_provider", "wire role", 'wire_messages.append({"role": message.role})'),
+        (_CONTRACT, "lower_for_provider", "tool_call_id write", 'wire["tool_call_id"] = message.tool_call_id'),
+    ],
+)
+def test_tool_row_gate_requires_exact_reviewed_count(module: str, scope: str, kind: str, statement: str) -> None:
+    site = (module, scope, kind)
+    expected = _EXPECTED[site]
+    for count in (expected, expected - 1, expected + 1):
+        source = f"def {scope}():\n    pass\n" + f"    {statement}\n" * count
+        scan = _scan_tool_rows(module, ast.parse(source))
+        assert not scan.findings
+        assert scan.sites == Counter({site: count})
+        counts = Counter(_EXPECTED)
+        del counts[site]
+        counts.update(scan.sites)
+        findings = _count_findings(counts)
+        if count == expected:
+            assert not findings
+        else:
+            assert findings == [f"{module} {scope}: expected {expected} reviewed {kind} sites, found {count}"]
 
 
 def test_tool_result_message_keeps_exact_fields_and_owned_origin() -> None:
     origin = ToolResultOrigin("list_sources", ToolResultVariant.COMPLETED)
     parts = (PromptGuardContentPart("{}"),)
-    result = build_tool_result_message("call", "{}", parts, origin)
-
-    assert type(result) is dict
-    assert result == {
-        "role": "tool",
-        "tool_call_id": "call",
-        "content": "{}",
-        PROMPT_GUARD_CONTENT_PARTS_KEY: parts,
-        TOOL_RESULT_ORIGIN_KEY: origin,
-    }
-    assert result[TOOL_RESULT_ORIGIN_KEY] is origin
+    result = ToolResultMessage("call", "{}", parts, origin)
+    assert tuple(field.name for field in fields(result)) == ("tool_call_id", "content", "content_parts", "origin", "cache_control")
+    assert result.origin is origin
+    assert result.content_parts is parts
+    projection = lower_for_provider([result])
+    evidence = projection.evidence
+    assert evidence.content_parts == (parts,)
+    assert evidence.for_transport(projection.messages) == [{"role": "tool", "tool_call_id": "call", "content": "{}"}]
+    with pytest.raises(AuditIntegrityError, match="Tool result changed"):
+        evidence.for_transport([{**projection.messages[0], "tool_call_id": "other"}])
+    with pytest.raises(AuditIntegrityError, match="Only owned Composer messages"):
+        lower_for_provider([cast(ToolResultMessage, projection.messages[0])])
     with pytest.raises(AuditIntegrityError, match="requires an owned origin"):
-        build_tool_result_message("call", "{}", parts, cast(ToolResultOrigin, {"tool_name": "list_sources", "variant": "completed"}))
+        ToolResultMessage("call", "{}", parts, cast(ToolResultOrigin, {"tool_name": "list_sources", "variant": "completed"}))

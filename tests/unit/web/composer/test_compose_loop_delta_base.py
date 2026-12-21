@@ -16,13 +16,13 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from elspeth.contracts.composer_messages import ToolResultMessage
 from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointOwner
 from elspeth.web.composer.audit import finish_success
 from elspeth.web.composer.discovery_cache import serialize_tool_result, tool_result_content_parts
 from elspeth.web.composer.session_tool import _SessionAwareDispatchOutcome
 from elspeth.web.composer.state import CompositionState, PipelineMetadata, ValidationEntry, ValidationSummary
-from elspeth.web.composer.tool_result_message import build_tool_result_message
 from elspeth.web.composer.tools import ToolResult
 from tests.unit.web.composer._helpers import _clean_advisor_checkpoint
 from tests.unit.web.composer.test_compose_loop_context_budget import _GENEROUS_TOKENS, _RecordingProvider, _service, _tool_turn
@@ -110,7 +110,7 @@ async def _delta_after_session_aware_refusal(refusal: ValidationSummary) -> dict
         kwargs["recorder"].record(finish_success(kwargs["audit"], result_payload=refused.to_dict(), version_after=state.version))
         content = serialize_tool_result(refused)
         kwargs["llm_messages"].append(
-            build_tool_result_message(
+            ToolResultMessage(
                 kwargs["tool_call_id"],
                 content,
                 tool_result_content_parts(refused, content),

@@ -18,6 +18,7 @@ import h11
 import httpx
 import pytest
 
+from elspeth.contracts.composer_messages import UserMessage, lower_for_provider
 from elspeth.web.composer.provider_quota import ProviderInvocationFamily
 from elspeth.web.config import WebSettings
 from elspeth_lints.core.ast_walker import iter_python_files
@@ -522,13 +523,15 @@ async def test_route_mismatch_at_dispatch(
         custody = owner.mint(family)
         with pytest.raises(ProviderCredentialConflict if conflict == "identity" else ProviderRouteMismatch) as caught:
             async with provider_call_scope(custody):
+                projection = lower_for_provider([UserMessage("Hello")])
                 await _litellm_acompletion(
                     provider_custody=custody,
                     prompt_guard_mount=None,
                     prompt_guard_mode=settings.composer_prompt_guard_mode,
                     prompt_guard_role="advisor" if advisor else "composer",
                     prompt_guard_user_prompt="Hello",
-                    messages=[{"role": "user", "content": "Hello"}],
+                    messages=projection.messages,
+                    prompt_guard_evidence=projection.evidence,
                     model=model,
                     api_base="https://example.test/v1" if conflict == "identity" else _GROQ_BASE,
                     api_key="KeyCanary",

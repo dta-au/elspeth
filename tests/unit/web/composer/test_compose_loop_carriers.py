@@ -12,6 +12,7 @@ from unittest.mock import patch
 import pytest
 
 from elspeth.contracts.composer_llm_audit import ComposerContextBudgetRecord, ToolContractDialect
+from elspeth.contracts.composer_messages import AssistantMessage, ComposerMessage
 from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata
 from elspeth.web.composer._compose_loop_carriers import (
     _CallModelOutcome,
@@ -35,7 +36,9 @@ from tests.unit.web.composer._helpers import (
 )
 
 
-def _turn_messages(service: ComposerServiceImpl, state: CompositionState, message: str) -> tuple[list[dict[str, Any]], _ContextBudgetFrame]:
+def _turn_messages(
+    service: ComposerServiceImpl, state: CompositionState, message: str
+) -> tuple[list[ComposerMessage], _ContextBudgetFrame]:
     """The compose loop's opening request for ``message`` and its context-budget frame."""
     plugin_snapshot, policy_catalog = service._policy_context.build(None)
     llm_messages = service._build_messages([], state, message, plugin_snapshot=plugin_snapshot, policy_catalog=policy_catalog)
@@ -260,7 +263,7 @@ async def test_model_turn_admits_one_snapshot_and_discards_raw_provider_objects(
         assert [call.id for call in outcome.completion.tool_batch.calls] == ["call-admitted"]
 
         plugin_snapshot, policy_catalog = service._policy_context.build(None)
-        llm_messages: list[dict[str, Any]] = []
+        llm_messages: list[ComposerMessage] = []
         dispatch, _advisor_calls_used = await service._dispatch_tool_batch(
             call_model=outcome,
             state=state,
@@ -292,7 +295,10 @@ async def test_model_turn_admits_one_snapshot_and_discards_raw_provider_objects(
 
     assert executed_tool_names == ["set_source"]
     assert dispatch.raw_assistant_content == "admitted content"
-    assert llm_messages[0]["content"] == "admitted content"
+    assert isinstance(llm_messages[0], AssistantMessage)
+    assert llm_messages[0].content == "admitted content"
+    assert llm_messages[0].tool_calls is not None
+    assert [call.id for call in llm_messages[0].tool_calls] == ["call-admitted"]
     assert recorder.llm_calls[0].model_returned == "provider/admitted-model"
     assert recorder.llm_calls[0].prompt_tokens == 11
     assert recorder.llm_calls[0].completion_tokens == 7
