@@ -308,12 +308,14 @@ def test_direct_facade_refuses_before_caller_execution(reader_url: str, sql: str
             {"run_id": "sql-policy-control"}
         ]
         event.listen(analyzer._db.engine, "before_cursor_execute", record)
-        with pytest.raises(SQLPolicyError):
-            analyzer.query(sql)
-        assert sql not in executed
-        assert analyzer.query("SELECT 2 AS value") == [{"value": 2}]
+        try:
+            with pytest.raises(SQLPolicyError):
+                analyzer.query(sql)
+            assert sql not in executed
+            assert analyzer.query("SELECT 2 AS value") == [{"value": 2}]
+        finally:
+            event.remove(analyzer._db.engine, "before_cursor_execute", record)
     finally:
-        event.remove(analyzer._db.engine, "before_cursor_execute", record)
         analyzer.close()
 
 
