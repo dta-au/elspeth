@@ -1255,6 +1255,9 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 244
 # 47ce88025: two moved, no arrivals/departures.
 # SinkEffectLifecycle.record_attempt_result and mark_response_lost pass both
 # timing fields to _insert_call on the same leader-fenced connection.
+# complete_aggregation_failure passes the recorded reason and its own view to
+# insert_batch_transform_errors_on and complete_node_state_on on that same
+# verdict transaction.
 _EXPECTED_SUBORDINATE_EDGE_SHA256 = "42ee5918919f8ba40a6a4808e58cd65652c9e2a6c17f03e4ff562e2c1f2e3dc8"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
@@ -10561,6 +10564,8 @@ def _reserve_sink_effect_disjoint_receipts(units):
     """
     classes = (
         ("src/elspeth/core/landscape/factory.py", "RecorderFactory", "d352f6b584213b95e54b12b9648fad48d4d78ce3e1c11854a33691a1b6afabd9"),
+        # The recorded transform reason flows through state completion, routing
+        # and batch failure. The sink-effect reservation has a separate owner.
         (
             "src/elspeth/core/landscape/execution_repository.py",
             "ExecutionRepository",

@@ -98,9 +98,9 @@ _PINS: dict[str, dict[str, dict[str, object]]] = {
                 "statements": (590, 97),
                 "commits": (68, 13),
                 "core.canonical.canonical_json": (20, 14),
-                "core.canonical.stable_hash": (16, 13),
-                "contracts.hashing.canonical_json": (110, 45),
-                "contracts.hashing.stable_hash": (29, 15),
+                "core.canonical.stable_hash": (16, 12),
+                "contracts.hashing.canonical_json": (110, 44),
+                "contracts.hashing.stable_hash": (29, 14),
             },
             "sql_buckets": _bucket_pins("""
 BEGIN <expression> 76 13
@@ -173,9 +173,9 @@ UPDATE token_work_items 1 2
                 "statements": (627, 337),
                 "commits": (71, 45),
                 "core.canonical.canonical_json": (24, 36),
-                "core.canonical.stable_hash": (20, 20),
-                "contracts.hashing.canonical_json": (118, 75),
-                "contracts.hashing.stable_hash": (33, 22),
+                "core.canonical.stable_hash": (20, 19),
+                "contracts.hashing.canonical_json": (118, 74),
+                "contracts.hashing.stable_hash": (33, 21),
             },
             "sql_buckets": _bucket_pins("""
 BEGIN <expression> 85 53
@@ -259,9 +259,9 @@ UPDATE token_work_items 1 11
                 "statements": (503, 79),
                 "commits": (68, 13),
                 "core.canonical.canonical_json": (20, 14),
-                "core.canonical.stable_hash": (16, 13),
-                "contracts.hashing.canonical_json": (110, 45),
-                "contracts.hashing.stable_hash": (29, 15),
+                "core.canonical.stable_hash": (16, 12),
+                "contracts.hashing.canonical_json": (110, 44),
+                "contracts.hashing.stable_hash": (29, 14),
             },
             "sql_buckets": {
                 "DELETE checkpoints": (1, 0),
@@ -331,9 +331,9 @@ UPDATE token_work_items 1 11
                 "statements": (531, 262),
                 "commits": (71, 45),
                 "core.canonical.canonical_json": (24, 36),
-                "core.canonical.stable_hash": (20, 20),
-                "contracts.hashing.canonical_json": (118, 75),
-                "contracts.hashing.stable_hash": (33, 22),
+                "core.canonical.stable_hash": (20, 19),
+                "contracts.hashing.canonical_json": (118, 74),
+                "contracts.hashing.stable_hash": (33, 21),
             },
             "sql_buckets": {
                 "DELETE checkpoints": (1, 0),

@@ -19,7 +19,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from hashlib import sha256
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeGuard
 
 from sqlalchemy import String, and_, case, column, func, literal, or_, select, tuple_, values
 from sqlalchemy.sql import ColumnElement, FromClause, Select, Subquery
@@ -50,14 +50,15 @@ from elspeth.contracts.enums import (
     TerminalPath,
 )
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.identity import LineageFrame, innermost_own_frame
+from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.contracts.scheduler import GROUP_FAILED_REASON, CollectorGroupAwaitingVerdict, TokenWorkItem
 from elspeth.core.canonical import stable_hash
 from elspeth.core.landscape._database_ops import DatabaseOps
 from elspeth.core.landscape.batch_lineage import batch_retry_lineage_ids, recorded_failure_verdict_condition
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.collector_group_failure_holds import RecordedCollectorGroupFailureHold, parse_collector_group_failure_hold
+from elspeth.core.landscape.data_flow.serialization import decode_recorded_json
 from elspeth.core.landscape.lineage_frames import load_lineage_frame
 from elspeth.core.landscape.model_loaders import TokenOutcomeLoader
 from elspeth.core.landscape.scheduler.collector_residual import read_collector_residual
@@ -83,6 +84,7 @@ from elspeth.core.landscape.schema import (
     group_records_table,
     node_states_table,
     routing_events_table,
+    runs_table,
     token_lineage_frames_table,
     token_outcomes_table,
     token_parents_table,
@@ -95,11 +97,13 @@ _TOKEN_ID_CHUNK_SIZE = 500
 _FAILURE_CANDIDATE_BATCH_SIZE = 64
 
 
+def _branch_names(value: object) -> TypeGuard[list[str]]:
+    return type(value) is list and all(type(branch) is str and branch for branch in value)
+
+
 def _recorded_coalesce_group_verdict(error_json: str) -> tuple[str, tuple[str, ...]] | None:
     """Distinguish a failed group from a cleanup or late-member hold in the journal."""
-    error = canonical_json_loads(error_json)
-    if type(error) is not dict:
-        raise ValueError("expected an error object")
+    error = decode_recorded_json(error_json)
     if "type" in error:
         if (
             error.keys() != {"exception", "type", "phase"}
@@ -115,13 +119,14 @@ def _recorded_coalesce_group_verdict(error_json: str) -> tuple[str, tuple[str, .
     reason = error["failure_reason"]
     expected = error["expected_branches"]
     arrived = error["branches_arrived"]
-    if type(reason) is not str or not reason or type(expected) is not list or not expected or type(arrived) is not list:
+    if type(reason) is not str or not reason or not _branch_names(expected) or not expected or not _branch_names(arrived):
         raise ValueError("invalid cause or branch roster")
-    if any(type(branch) is not str or not branch for branch in (*expected, *arrived)):
-        raise ValueError("invalid branch name")
     if len(set(expected)) != len(expected) or len(set(arrived)) != len(arrived) or not set(arrived) <= set(expected):
         raise ValueError("invalid branch roster")
-    strategy = MergeStrategy(error["merge_policy"])
+    policy = error["merge_policy"]
+    if type(policy) is not str:
+        raise ValueError("invalid coalesce merge policy")
+    strategy = MergeStrategy(policy)
     disposition = error["member_disposition"]
     if reason in (GroupSettlementReason.LATE_ARRIVAL_AFTER_MERGE, GroupSettlementReason.SCOPE_GROUP_FAILED):
         if arrived or disposition != reason or error.keys() != required:
@@ -1660,7 +1665,7 @@ class BarrierRestoreReadModel:
             for row in chunk_rows:
                 try:
                     verdict = _recorded_coalesce_group_verdict(row.error_json)
-                except (KeyError, TypeError, ValueError) as exc:
+                except (AuditIntegrityError, KeyError, TypeError, ValueError) as exc:
                     raise AuditIntegrityError(f"Malformed failed coalesce hold for token {row.token_id!r}") from exc
                 if verdict is None:
                     continue
@@ -2328,7 +2333,7 @@ class BarrierRestoreReadModel:
                 lacks exactly one ``transform_errors`` row at the node, the
                 rows disagree with each other or with the FAILED flush
                 node_state's reason, or the DIVERT routing does not match the
-                recorded destination.
+                recorded destination and exact reason bytes.
         """
         if not blocked_token_ids:
             return ()
@@ -2364,6 +2369,7 @@ class BarrierRestoreReadModel:
                     node_states_table.c.node_id.label("state_node_id"),
                     node_states_table.c.status.label("state_status"),
                     node_states_table.c.error_json,
+                    runs_table.c.payload_mode,
                 )
                 .select_from(
                     batches_table.join(
@@ -2372,7 +2378,7 @@ class BarrierRestoreReadModel:
                             batches_table.c.aggregation_state_id == node_states_table.c.state_id,
                             batches_table.c.run_id == node_states_table.c.run_id,
                         ),
-                    )
+                    ).join(runs_table, batches_table.c.run_id == runs_table.c.run_id)
                 )
                 .where(batches_table.c.batch_id == batch_id)
                 .where(batches_table.c.run_id == run_id)
@@ -2381,7 +2387,7 @@ class BarrierRestoreReadModel:
                 header is None
                 or header.state_node_id != aggregation_node_id
                 or header.state_status != NodeStateStatus.FAILED.value
-                or header.error_json is None
+                or type(header.error_json) is not str
             ):
                 raise AuditIntegrityError(f"Recorded FAILED verdict of batch {batch_id!r} lacks its FAILED flush node_state and reason")
             state_id = str(header.aggregation_state_id)
@@ -2433,20 +2439,30 @@ class BarrierRestoreReadModel:
                 raise AuditIntegrityError(
                     f"Recorded FAILED verdict of batch {batch_id!r}: the transform_errors reason disagrees with the flush node_state's"
                 )
-            reason_json, destination = str(header.error_json), str(recorded_destination)
+            reason_json, destination = header.error_json, str(recorded_destination)
 
-            route_modes = [
-                str(row.mode)
-                for row in self._ops.execute_fetchall(
-                    select(routing_events_table.c.mode).where(routing_events_table.c.state_id == state_id)
+            routes = self._ops.execute_fetchall(
+                select(routing_events_table.c.mode, routing_events_table.c.reason_hash, routing_events_table.c.reason_ref).where(
+                    routing_events_table.c.run_id == run_id, routing_events_table.c.state_id == state_id
                 )
-            ]
+            )
+            route_modes = [row.mode for row in routes]
             expected_modes = [] if destination == "discard" else [RoutingMode.DIVERT.value]
             if route_modes != expected_modes:
                 raise AuditIntegrityError(
                     f"Recorded FAILED verdict of batch {batch_id!r} (destination {destination!r}) has flush routing "
                     f"{route_modes!r}; expected {expected_modes!r}"
                 )
+            if routes:
+                (route,) = routes
+                # Hash the committed text itself. Only an audit-only writer may
+                # have recorded the digest without storing a reason payload.
+                digest = sha256(reason_json.encode("utf-8")).hexdigest()
+                if header.payload_mode not in (PayloadRunMode.AUDIT_ONLY, PayloadRunMode.RUNNABLE):
+                    raise AuditIntegrityError(f"Recorded FAILED verdict of batch {batch_id!r} has invalid DIVERT payload mode")
+                hash_only = header.payload_mode == PayloadRunMode.AUDIT_ONLY and route.reason_ref is None
+                if route.reason_hash != digest or (not hash_only and route.reason_ref != digest):
+                    raise AuditIntegrityError(f"Recorded FAILED verdict of batch {batch_id!r} has inconsistent DIVERT reason evidence")
             verdicts.append(
                 RecordedAggregationFailure(
                     batch_id=batch_id,

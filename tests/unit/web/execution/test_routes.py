@@ -1251,6 +1251,73 @@ class TestExecuteEndpoint:
 class TestRunDiagnosticsEndpoint:
     """GET/POST /api/runs/{run_id}/diagnostics."""
 
+    @staticmethod
+    def _failed_transform_app(tmp_path: Path) -> tuple[FastAPI, UUID, dict[str, object]]:
+        from elspeth.core.landscape.database import LandscapeDB
+        from tests.unit.web.execution.test_diagnostics import _seed_non_canonical_failed_state
+
+        run_id = uuid4()
+        settings = _FakeWebSettings(data_dir=tmp_path)
+        (tmp_path / "runs").mkdir()
+        with LandscapeDB.from_url(settings.get_landscape_url()) as db:
+            envelope = _seed_non_canonical_failed_state(db, str(run_id))
+
+        run = _run_record(run_id=run_id, status="failed", error="Transform failed", landscape_run_id=str(run_id))
+        svc = _execution_service()
+        svc.get_status.return_value = RunStatusResponse(
+            run_id=str(run_id),
+            status="failed",
+            started_at=run.started_at,
+            finished_at=run.finished_at,
+            error=run.error,
+            landscape_run_id=run.landscape_run_id,
+        )
+        app = _create_test_app(execution_service=svc)
+        app.state.settings = settings
+        app.state.session_service.get_run.return_value = run
+        app.state.session_service.get_session.return_value = _session_record(session_id=run.session_id)
+        return app, run_id, envelope
+
+    @pytest.mark.asyncio
+    async def test_run_diagnostics_returns_non_canonical_transform_error(self, tmp_path: Path) -> None:
+        app, run_id, envelope = self._failed_transform_app(tmp_path)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.get(f"/api/runs/{run_id}/diagnostics")
+
+        assert response.status_code == 200
+        (token,) = response.json()["tokens"]
+        (state,) = token["states"]
+        assert state["status"] == "failed"
+        assert state["error"] == envelope
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("endpoint", ["get_run_diagnostics", "evaluate_run_diagnostics"])
+    async def test_corrupt_node_error_reaches_audit_handler_before_evaluation(self, tmp_path: Path, endpoint: str) -> None:
+        from elspeth.contracts.errors import AuditIntegrityError
+        from elspeth.core.landscape.database import LandscapeDB
+        from elspeth.core.landscape.schema import node_states_table
+
+        app, run_id, _ = self._failed_transform_app(tmp_path)
+        with LandscapeDB.from_url(app.state.settings.get_landscape_url()) as db, db.write_connection() as conn:
+            conn.execute(
+                node_states_table.update()
+                .where(node_states_table.c.run_id == str(run_id))
+                .values(error_json='{"reason":"batch_failed","__non_canonical__":false}')
+            )
+            conn.commit()
+
+        request = _diagnostics_evaluation_request(app, run_id) if endpoint == "evaluate_run_diagnostics" else _request_for_app(app)
+        # The app-wide AuditIntegrityError handler owns the redacted HTTP 500.
+        with pytest.raises(AuditIntegrityError):
+            await _route_endpoint(app, endpoint)(
+                run_id,
+                request,
+                limit=50,
+                user=UserIdentity(user_id=_TEST_USER_ID, username="testuser"),
+                service=app.state.execution_service,
+            )
+        app.state.composer_service.explain_run_diagnostics.assert_not_called()
+
     @pytest.mark.asyncio
     async def test_run_diagnostics_accepts_fanout_accounting(self, monkeypatch: pytest.MonkeyPatch) -> None:
         run_id = UUID("a2a7354a-5732-475b-a4ac-ed166a9e0f25")

@@ -8,6 +8,7 @@ recording.
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
+from hashlib import sha256
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, Required, TypedDict, cast
 
 from elspeth.contracts.audit_evidence import AuditEvidenceBase
@@ -198,6 +199,20 @@ class ExecutionError:
                 raise TypeError("ExecutionError.context keys must be strings")
             object.__setattr__(self, "context", scrub_payload_for_audit(self.context))
             freeze_fields(self, "context")
+
+    @classmethod
+    def from_recorded(cls, carrier: "RecordedReason", *, exception: str, phase: str) -> "ExecutionError":
+        """Use the recorded verdict's own redaction and per-detail limits.
+
+        The exception label is ordinary text. Only the context is taken from
+        validated record bytes, never from an independent plugin mapping.
+        """
+        from elspeth.contracts.recorded_error import checked_verdict
+
+        context = checked_verdict(carrier)
+        error = cls(exception=exception, exception_type="TransformError", phase=phase)
+        object.__setattr__(error, "context", deep_freeze(context))
+        return error
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to audit-trail dict.
@@ -664,6 +679,28 @@ class RejectedAttempt(TypedDict):
     reason: str
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class RecordedReason:
+    """The exact recorded text is the only stored fact about the verdict."""
+
+    text: str
+
+    @property
+    def digest(self) -> str:
+        return sha256(self.text.encode("utf-8")).hexdigest()
+
+    @property
+    def category(self) -> TransformErrorCategory:
+        return self.reason["reason"]
+
+    @property
+    def reason(self) -> "TransformErrorReason":
+        """Detached read-only view for consumers of a transform result."""
+        from elspeth.contracts.recorded_error import ReasonView
+
+        return cast(TransformErrorReason, ReasonView(self.text))
+
+
 class TransformErrorReason(TypedDict):
     """Reason for transform processing error.
 
@@ -1058,6 +1095,17 @@ class AuditIntegrityError(Exception):
     ) -> None:
         super().__init__(*args)
         self.failed_turn = failed_turn
+
+
+# TIER-2: An earlier release could legitimately record this format. AuditIntegrityError still stops resume.
+class EarlierReleaseTransformVerdictError(AuditIntegrityError):
+    """An earlier release recorded a transform verdict in its fallback format.
+
+    This release refuses to reinterpret the verdict. The run cannot be
+    resumed and the pipeline must be rerun from its source.
+    """
+
+    code: ClassVar[str] = "earlier_release_transform_verdict"
 
 
 # TIER-2: Authoring-state lowering defect — the state is malformed, no audit mutation has begun, and the author can repair and retry.
@@ -2056,6 +2104,11 @@ class PluginContractViolation(AuditEvidenceBase, RuntimeError):
         schema checks render ``contracts.safe_validation_errors``).
         """
         return {"reason": "contract_violation", "error": render_exception_for_audit(self)}
+
+
+@tier_1_error(reason="A plugin supplied an invalid transform evidence type or ambiguous structure", caller_module=__name__)
+class TransformEvidenceViolation(PluginContractViolation):
+    """A malformed plugin verdict cannot itself be routed as an ordinary row failure."""
 
 
 # TIER-2: Pipeline configuration fault seen on the arriving row — a declaration spelled by the header of a field the row carries; routed via on_error like the field-collision preflight, never audit corruption.

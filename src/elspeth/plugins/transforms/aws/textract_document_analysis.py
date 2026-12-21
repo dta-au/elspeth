@@ -33,6 +33,7 @@ from elspeth.contracts.errors import (
     AuditIntegrityError,
     BucketRegionRetryableError,
     BucketRegionVerificationEvidence,
+    EarlierReleaseTransformVerdictError,
     FrameworkBugError,
     LimiterWaitExceeded,
     PluginRetryableError,
@@ -49,6 +50,7 @@ from elspeth.contracts.plugin_capabilities import ContentTrust, WebConfigAuthori
 from elspeth.contracts.schema import FieldDefinition
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.core.canonical import canonical_json
+from elspeth.core.landscape.data_flow.serialization import read_node_error
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.batching import BatchTransformMixin, OutputPort
 from elspeth.plugins.infrastructure.config_base import TransformDataConfig
@@ -358,7 +360,7 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
     name = "aws_textract_document_analysis"
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:0d5637dae075c4f2"
+    source_file_hash: str | None = "sha256:914bb35316d72b37"
     config_model = AWSTextractDocumentAnalysisConfig
     passes_through_input = True
     content_trust = ContentTrust.UNTRUSTED
@@ -906,20 +908,22 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
     @staticmethod
     def _source_row(state: NodeState) -> _SourceRow:
         """Read the source row's own flight binding and poll deadline decision."""
-        if type(state) is NodeStateCompleted:
-            raw = state.success_reason_json
-        elif type(state) is NodeStateFailed:
-            raw = state.error_json
+        if type(state) is NodeStateCompleted and state.success_reason_json is not None:
+            try:
+                reason = canonical_json_loads(state.success_reason_json, object_pairs_hook=reject_duplicate_json_object_members)
+            except (ValueError, TypeError, RecursionError) as error:
+                raise AuditIntegrityError("Source Textract flight binding is malformed") from error
+            if type(reason) is not dict:
+                raise AuditIntegrityError("Source Textract flight binding is malformed")
+        elif type(state) is NodeStateFailed and state.error_json is not None:
+            try:
+                reason = read_node_error(state.error_json)
+            except EarlierReleaseTransformVerdictError:
+                raise
+            except AuditIntegrityError as error:
+                raise AuditIntegrityError("Source Textract flight binding is malformed") from error
         else:
-            raw = None
-        if raw is None:
             raise AuditIntegrityError("Source Textract row lacks a recorded HeadBucket flight binding")
-        try:
-            reason = canonical_json_loads(raw, object_pairs_hook=reject_duplicate_json_object_members)
-        except (ValueError, TypeError, RecursionError) as error:
-            raise AuditIntegrityError("Source Textract flight binding is malformed") from error
-        if type(reason) is not dict:
-            raise AuditIntegrityError("Source Textract flight binding is malformed")
         # Every nested container present must be a dict. One without a
         # flight_id key is the pre-fix shape; a present flight_id must be a
         # non-empty str. A pre-fix container never sits beside a binding.

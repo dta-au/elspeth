@@ -37,6 +37,7 @@ from elspeth.contracts.errors import (
     OrchestrationInvariantError,
     PassThroughContractViolation,
     PluginContractViolation,
+    RecordedReason,
     RunLeadershipLostError,
     RunMembershipLostError,
     RunWorkerEvictedError,
@@ -48,9 +49,9 @@ from elspeth.contracts.field_spelling import DeclaredSpellings
 from elspeth.contracts.limiter_wait import exclude_limiter_waits
 from elspeth.contracts.plugin_context import PluginContext, plugin_context_scope
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
-from elspeth.contracts.secret_scrub import scrub_transform_error_reason
 from elspeth.contracts.types import NodeID, StepResolver
 from elspeth.core.canonical import stable_hash
+from elspeth.core.landscape.data_flow.serialization import record_transform_reason
 from elspeth.core.landscape.data_flow_repository import DataFlowRepository
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.execution_repository import ExecutionRepository
@@ -103,7 +104,7 @@ def record_transform_error_with_routing(
     row: "dict[str, Any] | PipelineRow",
     error_details: "TransformErrorReason",
     on_error: str,
-) -> "TransformErrorReason":
+) -> RecordedReason:
     """Record a transform error + its DIVERT routing_event (audit trail).
 
     Shared, sequencing-agnostic error-audit routine (elspeth-aeb0a8f756):
@@ -117,13 +118,11 @@ def record_transform_error_with_routing(
     normalizes PipelineRow via ``.to_dict()``, so the persisted row_hash /
     row_data_json are identical either way.
 
-    Return the scrubbed reason so callers can route the same evidence they recorded.
+    Return the recorded reason so routing and node completion use the same bytes.
     """
     node_id = transform.node_id
     if node_id is None:
         raise OrchestrationInvariantError(f"Transform '{transform.name}' executed without node_id - orchestrator bug")
-
-    scrubbed_error_details = scrub_transform_error_reason(error_details)
 
     # Validate the complete DIVERT envelope before writing either half. A
     # transform_error without its required routing_event is contradictory
@@ -149,12 +148,14 @@ def record_transform_error_with_routing(
             ) from exc
         divert = (state_id, error_edge_id)
 
+    recorded_reason = record_transform_reason(error_details)
     ctx.record_transform_error(
         token_id=token.token_id,
         transform_id=node_id,
         row=row,
-        error_details=scrubbed_error_details,
+        error_details=recorded_reason.reason,
         destination=on_error,
+        recorded_reason=recorded_reason,
     )
 
     # Record DIVERT routing_event for audit trail (AUD-002), co-located with
@@ -166,9 +167,10 @@ def record_transform_error_with_routing(
             state_id=divert_state_id,
             edge_id=error_edge_id,
             mode=RoutingMode.DIVERT,
-            reason=scrubbed_error_details,
+            reason=recorded_reason.reason,
+            recorded_reason=recorded_reason,
         )
-    return scrubbed_error_details
+    return recorded_reason
 
 
 class TransformExecutor:
@@ -1057,9 +1059,6 @@ class TransformExecutor:
                             f"Transform '{transform.name}' returned error but reason is None. "
                             'Use TransformResult.error({{"reason": "...", ...}}) to create error results.'
                         )
-                    sanitized_reason = scrub_transform_error_reason(result.reason)
-                    result.reason = sanitized_reason
-
                     # Record transform_error + DIVERT routing_event BEFORE terminal
                     # completion (record-before-complete, elspeth-2d65e04912 —
                     # same B1 doctrine as the success path above): once
@@ -1069,7 +1068,7 @@ class TransformExecutor:
                     # (phase='transform_execution', carrying the audit-write
                     # error rather than result.reason) and the error propagates —
                     # fail-closed, never completed-then-crashed.
-                    record_transform_error_with_routing(
+                    result.recorded_reason = record_transform_error_with_routing(
                         ctx=ctx,
                         execution=self._execution,
                         error_edge_ids=self._error_edge_ids,
@@ -1077,14 +1076,16 @@ class TransformExecutor:
                         token=token,
                         transform=transform,
                         row=input_dict,  # Use extracted dict for Landscape recording
-                        error_details=sanitized_reason,
+                        error_details=result.reason,
                         on_error=on_error,
                     )
+                    result.reason = result.recorded_reason.reason
 
                     guard.complete(
                         NodeStateStatus.FAILED,
                         duration_ms=duration_ms,
-                        error=sanitized_reason,
+                        error=result.recorded_reason.reason,
+                        recorded_reason=result.recorded_reason,
                         context_after=result.context_after,
                     )
 

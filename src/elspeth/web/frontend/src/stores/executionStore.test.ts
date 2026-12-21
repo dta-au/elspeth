@@ -18,6 +18,7 @@ import type {
   Run,
   RunAccounting,
   RunDiagnostics,
+  RunDiagnosticsEvaluation,
   RunEvent,
   RunProgress,
   ValidationResult,
@@ -3640,6 +3641,78 @@ describe("executionStore run diagnostics", () => {
     expect(state.diagnosticsByRunId["run-1"]).toEqual(diagnostics);
     expect(state.diagnosticsLoadingByRunId["run-1"]).toBe(false);
     expect(state.diagnosticsErrorByRunId["run-1"]).toBeNull();
+  });
+
+  it.each(["load", "evaluate"] as const)(
+    "discards only the refused run's cached diagnostics on %s integrity failure",
+    async (action) => {
+      const { fetchRunDiagnostics, evaluateRunDiagnostics } = await import("@/api/client");
+      const previous = makeDiagnostics();
+      const other = makeDiagnostics({ run_id: "run-2" });
+      const view = { headline: "Previous", evidence: [], meaning: "Old", next_steps: [] };
+      useExecutionStore.setState({
+        diagnosticsByRunId: { "run-1": previous, "run-2": other },
+        diagnosticsExplanationByRunId: { "run-1": "Old", "run-2": "Keep" },
+        diagnosticsWorkingViewByRunId: { "run-1": view, "run-2": view },
+      });
+      const api = action === "load" ? fetchRunDiagnostics : evaluateRunDiagnostics;
+      vi.mocked(api).mockRejectedValueOnce({
+        status: 500,
+        error_type: "audit_integrity_error",
+        detail: "Audit integrity error",
+      });
+
+      const store = useExecutionStore.getState();
+      if (action === "load") await store.loadRunDiagnostics("run-1");
+      else await store.evaluateRunDiagnostics("run-1");
+
+      const state = useExecutionStore.getState();
+      expect(state.diagnosticsErrorByRunId["run-1"]).toBe("Audit integrity error");
+      expect(state.diagnosticsByRunId).toEqual({ "run-2": other });
+      expect(state.diagnosticsExplanationByRunId).toEqual({ "run-2": "Keep" });
+      expect(state.diagnosticsWorkingViewByRunId).toEqual({ "run-2": view });
+    },
+  );
+
+  it("discards only the refused run's in-flight explanation on refresh integrity failure", async () => {
+    const { fetchRunDiagnostics, evaluateRunDiagnostics } = await import("@/api/client");
+    const pending = deferred<RunDiagnosticsEvaluation>();
+    vi.mocked(evaluateRunDiagnostics).mockReturnValueOnce(pending.promise);
+    vi.mocked(fetchRunDiagnostics).mockRejectedValueOnce({
+      status: 500,
+      error_type: "audit_integrity_error",
+      detail: "Audit integrity error",
+    });
+    useExecutionStore.setState({ diagnosticsByRunId: { "run-1": makeDiagnostics() } });
+
+    const evaluation = useExecutionStore.getState().evaluateRunDiagnostics("run-1");
+    await useExecutionStore.getState().loadRunDiagnostics("run-1");
+    pending.resolve({
+      run_id: "run-1",
+      generated_at: "2026-04-26T05:32:00.000Z",
+      explanation: "Stale",
+      working_view: { headline: "Stale", evidence: [], meaning: "Old", next_steps: [] },
+    });
+    await evaluation;
+
+    const state = useExecutionStore.getState();
+    expect(state.diagnosticsErrorByRunId["run-1"]).toBe("Audit integrity error");
+    expect(state.diagnosticsExplanationByRunId["run-1"]).toBeUndefined();
+    expect(state.diagnosticsWorkingViewByRunId["run-1"]).toBeUndefined();
+    expect(state.diagnosticsEvaluatingByRunId["run-1"]).toBe(false);
+  });
+
+  it("keeps the last verified snapshot on transient refresh failure", async () => {
+    const { fetchRunDiagnostics } = await import("@/api/client");
+    const previous = makeDiagnostics();
+    useExecutionStore.setState({ diagnosticsByRunId: { "run-1": previous } });
+    vi.mocked(fetchRunDiagnostics).mockRejectedValueOnce({ status: 503, detail: "Unavailable" });
+
+    await useExecutionStore.getState().loadRunDiagnostics("run-1");
+
+    const state = useExecutionStore.getState();
+    expect(state.diagnosticsErrorByRunId["run-1"]).toBe("Unavailable");
+    expect(state.diagnosticsByRunId["run-1"]).toEqual(previous);
   });
 
   it("stores LLM diagnostics explanations by run id", async () => {

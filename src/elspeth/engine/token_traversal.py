@@ -54,10 +54,12 @@ def _branch_loss_reason(transform_result: TransformResult, *, default: str) -> s
     Categories that carry their own audit meaning pass through explicitly;
     everything else takes the arm's default.
     """
-    reason = transform_result.reason
-    if reason is None:
+    if transform_result.recorded_reason is not None:
+        category = transform_result.recorded_reason.category
+    elif transform_result.reason is not None:
+        category = transform_result.reason["reason"]
+    else:
         return default
-    category = reason["reason"]
     if category == "retry_exhausted":
         return "max_retries_exceeded"
     if category == "expand_width_exceeded":
@@ -413,6 +415,9 @@ class TokenTraversalEngine:
         Returns:
             _TransformTerminal with QUARANTINED or ROUTED_ON_ERROR outcome.
         """
+        # Expansion-width refusal follows a successful transform and has no
+        # recorded failure. Only synthetic errors retain the old string form.
+        recorded = transform_result.recorded_reason
         if error_sink == "discard" or (error_sink is not None and self._processor._group_bindings.is_error_routable_closer(error_sink)):
             # Intentionally discarded - QUARANTINED. Also covers rule 9
             # (spec §7, WS3 Task 9b, Ruling 50): on_error naming this
@@ -434,7 +439,9 @@ class TokenTraversalEngine:
             # travels as compute_error_hash(error_detail) on the token outcome,
             # never inline — an unbounded repr overflows the column on
             # PostgreSQL and the audit write kills the run (elspeth-74b795208f).
-            error_detail = str(transform_result.reason) if transform_result.reason else "unknown_error"
+            error_detail = (
+                recorded.text if recorded is not None else (str(transform_result.reason) if transform_result.reason else "unknown_error")
+            )
             branch_loss_reason = _branch_loss_reason(transform_result, default="quarantined")
             quarantine_error_hash = compute_error_hash(error_detail)
             self._processor._data_flow.record_token_outcome(
@@ -476,14 +483,13 @@ class TokenTraversalEngine:
         # here is correct because emitting `FailureInfo.message="unknown_error"`
         # would create a deterministic error_hash collision across unrelated
         # falsy-error failures and falsify the audit trail.
-        if not transform_result.reason:
+        if recorded is None and not transform_result.reason:
             raise OrchestrationInvariantError(
                 "ROUTED_ON_ERROR requires transform_result.reason; refusing to "
                 "fabricate FailureInfo.message='unknown_error' for audit hashing"
             )
         # Category token only (see the quarantine arm above): the detail rides
         # the FailureInfo below, which the accumulator hashes onto the outcome.
-        error_detail = str(transform_result.reason)
         branch_loss_reason = _branch_loss_reason(transform_result, default="error_routed")
 
         sibling_results = self._processor._settle_member_losses(
@@ -495,7 +501,11 @@ class TokenTraversalEngine:
         # sink_name and error_hash on the ROUTED_ON_ERROR outcome (mirror of DIVERTED's
         # contract). The accumulator converts FailureInfo.message -> error_hash before
         # the pending-sink record is handed to SinkExecutor for durable recording.
-        failure = FailureInfo(exception_type="TransformError", message=error_detail)
+        failure = (
+            FailureInfo.from_recorded(recorded)
+            if recorded is not None
+            else FailureInfo(exception_type="TransformError", message=str(transform_result.reason))
+        )
         current_result = RowResult(
             token=current_token,
             final_data=current_token.row_data,

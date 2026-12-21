@@ -37,12 +37,14 @@ from elspeth.contracts.errors import (
     MaxRetriesExceeded,
     OrchestrationInvariantError,
     SourceGuaranteedFieldsViolation,
+    TransformErrorReason,
 )
 from elspeth.contracts.scheduler import BarrierTerminalOutcomeSpec, SourceIngestSpec
 from elspeth.contracts.types import CoalesceName, CollectorName, NodeID
 from elspeth.core.canonical import canonical_json
 from elspeth.core.config import AggregationSettings, GateSettings
 from elspeth.core.landscape import LandscapeDB
+from elspeth.core.landscape.data_flow.serialization import record_transform_reason
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.engine._error_hash import compute_error_hash
@@ -2275,13 +2277,15 @@ class TestAggregationFailureMatrix:
             coordination_token=leader_coordination_token(factory, "test-run"),
         )
         captured: dict[str, TokenInfo] = {}
-        reason = {"reason": "invalid_input", "field": "value", "error": "must be numeric, got str in row 0"}
+        reason: TransformErrorReason = {"reason": "invalid_input", "field": "value", "error": "must be numeric, got str in row 0"}
 
         def accept_side_effect(node_id: NodeID, token: TokenInfo, *, accept_time: float | None = None) -> None:
             captured["token"] = token
 
         def execute_flush_side_effect(*, node_id, transform, ctx, trigger_type, **kwargs):
-            return (TransformResult.error(reason, retryable=False), [captured["token"]], "batch-1")
+            result = TransformResult.error(reason, retryable=False)
+            result.recorded_reason = record_transform_reason(reason)
+            return (result, [captured["token"]], "batch-1")
 
         with (
             patch.object(processor._aggregation_executor, "accept_adopted_row", side_effect=accept_side_effect),
@@ -2338,13 +2342,15 @@ class TestAggregationFailureMatrix:
             coordination_token=leader_coordination_token(factory, "test-run"),
         )
         captured: dict[str, TokenInfo] = {}
-        reason = {"reason": "invalid_input", "field": "value", "error": "must be numeric, got str in row 0"}
+        reason: TransformErrorReason = {"reason": "invalid_input", "field": "value", "error": "must be numeric, got str in row 0"}
 
         def accept_side_effect(node_id: NodeID, token: TokenInfo, *, accept_time: float | None = None) -> None:
             captured["token"] = token
 
         def execute_flush_side_effect(*, node_id, transform, ctx, trigger_type, **kwargs):
-            return (TransformResult.error(reason, retryable=False), [captured["token"]], "batch-1")
+            result = TransformResult.error(reason, retryable=False)
+            result.recorded_reason = record_transform_reason(reason)
+            return (result, [captured["token"]], "batch-1")
 
         with (
             patch.object(processor._aggregation_executor, "accept_adopted_row", side_effect=accept_side_effect),

@@ -16,6 +16,7 @@ from elspeth.contracts.export_records import (
     SinkEffectMemberExportRecord,
     SinkEffectStreamExportRecord,
 )
+from elspeth.core.landscape.data_flow import serialization
 
 
 def call_to_export_record(run_id: str, call: Call) -> CallExportRecord:
@@ -269,6 +270,8 @@ def node_state_to_export_record(run_id: str, state: object) -> NodeStateExportRe
             "success_reason_json": state.success_reason_json,
         }
     if isinstance(state, NodeStateFailed):
+        error_json = state.error_json
+        serialization.read_node_error(error_json)
         return {
             "record_type": "node_state",
             "run_id": run_id,
@@ -285,7 +288,7 @@ def node_state_to_export_record(run_id: str, state: object) -> NodeStateExportRe
             "completed_at": state.completed_at.isoformat(),
             "context_before_json": state.context_before_json,
             "context_after_json": state.context_after_json,
-            "error_json": state.error_json,
+            "error_json": error_json,
             "success_reason_json": None,
         }
 

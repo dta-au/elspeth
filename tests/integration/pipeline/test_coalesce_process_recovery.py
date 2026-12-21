@@ -81,9 +81,11 @@ def test_recorded_coalesce_error_requires_complete_writer_evidence(monkeypatch: 
                 {**original, "timeout_ms": True},
             ]
         )
-    for damaged in corruptions:
+    discriminator = "type" if variant == "merge-cleanup" else "failure_reason"
+    duplicate = '{"' + discriminator + '":"conflicting",' + json.dumps(original)[1:]
+    for damaged in [*(json.dumps(value) for value in corruptions), duplicate]:
         with db.write_connection() as conn:
-            conn.execute(update(node_states_table).where(hold).values(error_json=json.dumps(damaged)))
+            conn.execute(update(node_states_table).where(hold).values(error_json=damaged))
         with pytest.raises(AuditIntegrityError, match="Malformed failed coalesce hold"):
             factory.barrier_restore.get_recorded_coalesce_failure(RUN_ID, COALESCE_NODE, items)
 

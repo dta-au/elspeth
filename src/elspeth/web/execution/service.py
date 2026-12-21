@@ -5236,10 +5236,8 @@ class ExecutionServiceImpl:
                 # recorded via the slog warning (audit-system failure
                 # exemption per the logging-telemetry-policy skill
                 # §Logging Policy).
-                # Malformed audit JSON (json.JSONDecodeError, a ValueError
-                # subclass raised by load_top_failure_categories) is Tier-1
-                # audit-data corruption and is DELIBERATELY not caught — it
-                # must crash per the tier model, not be silently degraded.
+                # Integrity refusals from the recorded verdict reader must
+                # propagate. Only transient infrastructure failures degrade.
                 samples_outcome = self._enrich_failure_samples(
                     landscape_db,
                     run_id=run_id,

@@ -267,7 +267,7 @@ class TestTransformExecutor:
         factory = _make_factory()
         executor = TransformExecutor(factory.execution, spans, _make_step_resolver(), data_flow=factory.data_flow)
         transform = _make_transform(on_error="discard")
-        transform.process.return_value = TransformResult.error(reason={"reason": "rejected"})
+        transform.process.return_value = TransformResult.error(reason={"reason": "invalid_input"})
 
         with spans.trace_scope("run_1", datetime.now(UTC)):
             result, _token, error_sink = executor.execute_transform(
@@ -2035,7 +2035,7 @@ class TestRecordTransformErrorWithRouting:
             "provider": "azure",
             "response": {
                 "headers": {"authorization": "<redacted-secret>"},
-                "events": [{"message": "<redacted-secret>"}],
+                "events": ({"message": "<redacted-secret>"},),
             },
         }
         assert routing_reason == transform_error_details

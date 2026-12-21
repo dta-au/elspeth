@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime
+from hashlib import sha256
 from typing import Any
 
 import pytest
@@ -34,12 +35,14 @@ from elspeth.contracts import (
 )
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.errors import AuditIntegrityError, TransformErrorReason
+from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.core.canonical import canonical_json
 from elspeth.core.landscape.data_flow.errors import insert_batch_transform_errors_on
 from elspeth.core.landscape.data_flow.outcomes import record_buffered_outcome_guarded
 from elspeth.core.landscape.execution.batches import add_batch_member_guarded
+from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
-from elspeth.core.landscape.schema import batch_members_table, node_states_table, routing_events_table, transform_errors_table
+from elspeth.core.landscape.schema import batch_members_table, node_states_table, routing_events_table, runs_table, transform_errors_table
 from elspeth.testing import make_pipeline_row
 from tests.fixtures.landscape import (
     RecorderSetup,
@@ -377,6 +380,27 @@ class TestTheRestoreReaderProvesTheVerdictWhole:
         assert verdict.reason_json == _REASON_JSON
         assert verdict.destination == destination
 
+    def test_audit_only_divert_without_payload_store_still_requires_the_exact_hash(self) -> None:
+        setup = _setup()
+        setup.factory = RecorderFactory(setup.db)
+        _buffered_batch(setup)
+        state_id = _flush_state(setup, "batch-1", "state-1")
+        _record_verdict(setup, "batch-1", state_id, destination="quarantine", divert_edge_id=_DIVERT_EDGE)
+        with setup.db.read_only_connection() as conn:
+            mode = conn.execute(select(runs_table.c.payload_mode).where(runs_table.c.run_id == setup.run_id)).scalar_one()
+            assert mode == PayloadRunMode.AUDIT_ONLY
+            route = conn.execute(select(routing_events_table).where(routing_events_table.c.state_id == state_id)).one()
+            assert route.reason_ref is None
+            assert route.reason_hash == sha256(_REASON_JSON.encode("utf-8")).hexdigest()
+
+        read = setup.factory.barrier_restore.list_recorded_aggregation_failures
+        (verdict,) = read(setup.run_id, aggregation_node_id="agg-1", blocked_token_ids=_TOKENS)
+        assert verdict.reason_json == _REASON_JSON
+        with setup.db.write_connection() as conn:
+            conn.execute(update(routing_events_table).where(routing_events_table.c.state_id == state_id).values(reason_hash=None))
+        with pytest.raises(AuditIntegrityError, match="DIVERT reason"):
+            read(setup.run_id, aggregation_node_id="agg-1", blocked_token_ids=_TOKENS)
+
     def test_members_no_longer_blocked_are_not_returned(self) -> None:
         """The disposition's complete_barrier already released them: nothing left to complete."""
         setup = _setup()
@@ -426,6 +450,11 @@ class TestTheRestoreReaderProvesTheVerdictWhole:
                 transform_errors_table.delete().where(transform_errors_table.c.token_id == "tok-1"),
                 "exactly one transform_errors row per member",
                 id="a-member-without-its-row",
+            ),
+            pytest.param(
+                update(routing_events_table).values(reason_ref="a" * 64),
+                "DIVERT reason",
+                id="audit-only-divert-with-wrong-ref",
             ),
             pytest.param(
                 routing_events_table.delete(),

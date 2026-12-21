@@ -127,7 +127,7 @@ class RecordedAggregationFailure:
     reason, without re-invoking the batch plugin.
 
     Attributes:
-        reason_json: The recorded reason — the canonical JSON every member's
+        reason_json: The recorded bytes every member's
             ``transform_errors.error_details_json`` and the flush node_state's
             ``error_json`` carry, byte for byte.
     """

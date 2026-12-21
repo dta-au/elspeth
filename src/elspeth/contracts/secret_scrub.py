@@ -73,6 +73,7 @@ _PAGE_STOPS: Final[frozenset[str]] = frozenset(
 _LINK_REASONS: Final[frozenset[str]] = frozenset({*NOT_RETAINED_REASONS, MalformedResponseReason.CONTENT_INVALID})
 _PAGE_TEXT_FIELDS: Final = ("request_url", "final_url", "request_ref", "response_ref")
 type _PageField = str | int | None | list[dict[str, str]]
+type ScrubbedTransformDetail = list[RejectedAttempt] | dict[str, list[dict[str, _PageField]]]
 
 
 def _scrub_page_links(links: object) -> list[dict[str, str]] | None:
@@ -132,19 +133,27 @@ def _scrub_pagination_pages(pages: object) -> list[dict[str, _PageField]] | None
     return result
 
 
+def scrub_transform_detail(name: str, value: object) -> ScrubbedTransformDetail | None:
+    """Detach the two closed record shapes with their own evidence budgets."""
+    if name == "rejected_attempts":
+        return _scrub_rejected_attempts(value)
+    if name == "response" and _plain_record(value, "pagination_pages"):
+        pages = _scrub_pagination_pages(value["pagination_pages"])
+        if pages is not None:
+            return {"pagination_pages": pages}
+    return None
+
+
 def scrub_transform_error_reason(reason: TransformErrorReason) -> TransformErrorReason:
     """Return ``reason`` with credential-bearing control evidence redacted."""
+    # Always detach the evidence. Equality could invoke row-defined methods.
     scrubbed = scrub_payload_for_audit(reason)
     # Per-query and per-page budgets can add up to more than the generic traversal limit.
     # Keep the generic result unless every entry has the owned, bounded shape.
-    if type(reason) is dict and "rejected_attempts" in reason and "rejected_attempts" in scrubbed:
-        attempts = _scrub_rejected_attempts(reason["rejected_attempts"])
-        if attempts is not None:
-            scrubbed["rejected_attempts"] = attempts
-    elif type(reason) is dict and "response" in reason and "response" in scrubbed and _plain_record(reason["response"], "pagination_pages"):
-        pages = _scrub_pagination_pages(reason["response"]["pagination_pages"])
-        if pages is not None:
-            scrubbed["response"] = {"pagination_pages": pages}
-    elif scrubbed == reason:
-        return reason
+    if type(reason) is dict:
+        for name, value in reason.items():
+            if type(name) is str and name in scrubbed:
+                detail = scrub_transform_detail(name, value)
+                if detail is not None:
+                    scrubbed[name] = detail
     return cast("TransformErrorReason", scrubbed)

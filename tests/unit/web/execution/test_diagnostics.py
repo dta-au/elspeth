@@ -16,12 +16,15 @@ import pytest
 from pydantic import ValidationError
 from sqlalchemy import text
 
-from elspeth.contracts import ExecutionError, NodeStateStatus, NodeType, TerminalOutcome, TerminalPath
+from elspeth.contracts import ExecutionError, NodeStateStatus, NodeType, RunStatus, TerminalOutcome, TerminalPath
 from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.errors import AuditIntegrityError, EarlierReleaseTransformVerdictError
 from elspeth.contracts.schema import SchemaConfig
+from elspeth.core.landscape.data_flow.serialization import record_transform_reason
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
+from elspeth.core.landscape.schema import node_states_table
 from elspeth.web.execution.diagnostics import (
     RunDiagnosticsAuditUnavailableError,
     llm_safe_diagnostics_snapshot,
@@ -36,7 +39,7 @@ from elspeth.web.execution.schemas import (
     RunDiagnosticSummary,
     RunDiagnosticToken,
 )
-from tests.fixtures.landscape import leader_coordination_token
+from tests.fixtures.landscape import leader_coordination_token, make_recorder_with_run, register_test_node
 
 _OBSERVED_SCHEMA = SchemaConfig.from_dict({"mode": "observed"})
 _DIAGNOSTIC_TIME = datetime(2026, 1, 1, tzinfo=UTC)
@@ -507,6 +510,95 @@ def _seed_diagnostics_run(db: LandscapeDB, tmp_path, *, web_run_id: str = "web-r
             artifact_id="artifact-1",
             conn=conn,
         )
+
+
+def _seed_non_canonical_failed_state(db: LandscapeDB, run_id: str) -> dict[str, object]:
+    setup = make_recorder_with_run(db=db, run_id=run_id)
+    transform_id = register_test_node(setup.data_flow, run_id, "batch")
+    leader = setup.coordination_token
+    data = {"x": 1}
+    _, token = setup.data_flow.create_row_with_token(
+        setup.source_node_id, 0, data, source_row_index=0, ingest_sequence=0, coordination_token=leader
+    )
+    state = setup.execution.begin_node_state(token.token_id, transform_id, 1, data, member_token=leader.membership)
+    recorded = record_transform_reason({"reason": "batch_failed", "elapsed_seconds": float("nan")})
+    envelope: dict[str, object] = json.loads(recorded.text)
+    assert set(envelope) == {"__non_canonical__", "representation", "serialization_error", "reason"}
+    assert envelope["reason"] == "batch_failed"
+    setup.execution.complete_node_state(
+        state.state_id,
+        NodeStateStatus.FAILED,
+        duration_ms=1.0,
+        error=recorded.reason,
+        recorded_reason=recorded,
+        member_token=leader.membership,
+    )
+    setup.data_flow.record_token_outcome_leader(
+        ref=TokenRef(token_id=token.token_id, run_id=run_id),
+        outcome=TerminalOutcome.FAILURE,
+        path=TerminalPath.UNROUTED,
+        error_hash=recorded.digest[:16],
+        coordination_token=leader,
+    )
+    setup.run_lifecycle.complete_run(RunStatus.FAILED, coordination_token=leader)
+    return envelope
+
+
+def test_diagnostics_preserves_non_canonical_transform_error() -> None:
+    run_id = "failed-batch"
+    with LandscapeDB.in_memory() as db:
+        envelope = _seed_non_canonical_failed_state(db, run_id)
+        diagnostics = load_run_diagnostics_from_db(db, run_id=run_id, landscape_run_id=run_id, run_status="failed")
+
+    (token,) = diagnostics.tokens
+    (state,) = token.states
+    assert state.status == "failed"
+    assert state.error == envelope
+
+
+_INVALID_STATE_ERRORS = [
+    pytest.param('{"reason":"batch_failed","__non_canonical__":false}', AuditIntegrityError, id="invalid-envelope"),
+    pytest.param(
+        '{"reason":"batch_failed","__non_canonical__":true,"repr":"private row","serialization_error":"private error"}',
+        EarlierReleaseTransformVerdictError,
+        id="retired-envelope",
+    ),
+    pytest.param(
+        '{"reason":"batch_failed","detail":{"__evidence_redacted__":"width","path":"wrong"}}',
+        AuditIntegrityError,
+        id="misplaced-marker",
+    ),
+    pytest.param('{"type":"RuntimeError","exception":"private row","exception":"boom"}', AuditIntegrityError, id="duplicate"),
+]
+
+
+@pytest.mark.parametrize(
+    ("raw", "refusal"),
+    [
+        *_INVALID_STATE_ERRORS,
+        pytest.param(None, AuditIntegrityError, id="missing-failed-error"),
+        pytest.param("{not valid json", AuditIntegrityError, id="undecodable"),
+    ],
+)
+def test_diagnostics_refuses_corrupt_node_error(raw: str | None, refusal: type[AuditIntegrityError]) -> None:
+    run_id = "failed-batch"
+    with LandscapeDB.in_memory() as db:
+        _seed_non_canonical_failed_state(db, run_id)
+        with db.write_connection() as conn:
+            conn.execute(node_states_table.update().where(node_states_table.c.run_id == run_id).values(error_json=raw))
+            conn.commit()
+        with pytest.raises(refusal) as caught:
+            load_run_diagnostics_from_db(db, run_id=run_id, landscape_run_id=run_id, run_status="failed")
+    assert "private row" not in str(caught.value)
+    assert "private error" not in str(caught.value)
+
+
+@pytest.mark.parametrize(("raw", "refusal"), _INVALID_STATE_ERRORS)
+def test_correlation_refuses_corrupt_node_error(raw: str, refusal: type[AuditIntegrityError]) -> None:
+    from elspeth.web.execution.diagnostics import _node_state_error_correlating_exception
+
+    with pytest.raises(refusal):
+        _node_state_error_correlating_exception(raw, "boom")
 
 
 def test_diagnostics_returns_bounded_tokens_states_operations_and_artifacts(tmp_path) -> None:

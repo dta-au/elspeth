@@ -39,11 +39,11 @@ from elspeth.contracts.identity import innermost_own_frame
 from elspeth.contracts.node_state_context import SerializedCompletionMetadata
 from elspeth.contracts.plugin_context import PluginContext, plugin_context_scope
 from elspeth.contracts.scheduler import TokenWorkItem
-from elspeth.contracts.secret_scrub import scrub_transform_error_reason
 from elspeth.contracts.types import NodeID, StepResolver
 from elspeth.core.canonical import stable_hash
 from elspeth.core.config import CollectorSettings, ScopeSettings
 from elspeth.core.landscape.collector_group_failure_holds import collector_group_failure_hold_error
+from elspeth.core.landscape.data_flow.serialization import record_transform_reason
 from elspeth.core.landscape.data_flow_repository import DataFlowRepository
 from elspeth.core.landscape.execution.node_states import serialize_completion_metadata
 from elspeth.core.landscape.execution_repository import ExecutionRepository
@@ -1361,14 +1361,12 @@ class CollectorExecutor:
                     failure_reason=CollectorGroupFailureReason.COLLECTOR_TRANSFORM_ERROR,
                     coordination_token=ctx.require_coordination_token(),
                     guard=guard,
-                    # The returned reason passes the same scrub as the per-row
-                    # and aggregation seams (scrub_transform_error_reason) and is
-                    # stored structurally, never flattened into the message.
-                    flush_error=ExecutionError(
+                    # Only the opener's flush carries plugin evidence. The
+                    # member holds retain the group verdict used by resume.
+                    flush_error=ExecutionError.from_recorded(
+                        record_transform_reason(result.reason),
                         exception=f"Collector transform {transform.name!r} returned an error",
-                        exception_type="TransformError",
                         phase="collector_flush",
-                        context=scrub_transform_error_reason(result.reason),
                     ),
                     flush_duration_ms=(self._clock.monotonic() - now) * 1000,
                     flush_metadata=error_metadata,

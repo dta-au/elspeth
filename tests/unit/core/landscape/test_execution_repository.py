@@ -1797,7 +1797,7 @@ class TestRecordRoutingEvent:
             coordination_token=leader_coordination_token(fac, "run-1"),
         )
 
-        with pytest.raises(AuditIntegrityError, match="does not match its canonical SHA-256 hash"):
+        with pytest.raises(AuditIntegrityError, match="does not match the SHA-256 hash of the recorded bytes"):
             repo.record_routing_event(
                 state.state_id,
                 "edge-1",
@@ -1863,7 +1863,7 @@ class TestRecordRoutingEvent:
             coordination_token=leader_coordination_token(fac, "run-1"),
         )
 
-        with pytest.raises(AuditIntegrityError, match="requires canonical reason bytes"):
+        with pytest.raises(AuditIntegrityError, match="requires recorded reason bytes"):
             repo.record_routing_event(
                 state.state_id, "edge-1", RoutingMode.MOVE, reason_ref="0" * 64, member_token=_leader_token(repo).membership
             )

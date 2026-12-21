@@ -1105,7 +1105,9 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # records. The production harness measured the new reopen-resume history
 # (c3b61d32... -> ff0747a9...). Restoring those source hashes reproduces
 # the previous history and every exact run projection.
-EXPECTED_CASE_REGISTRY_SHA256 = "e1d13289ed485d2a15a15698d4dbbbb5641c5ea10a17c2283124c8fcd4b191b3"
+# The recorded transform reason changes four terminal error hashes.
+# Restoring those hashes reproduces the prior registry (e1d13289...).
+EXPECTED_CASE_REGISTRY_SHA256 = "09f226eb2873546cceaea8234e5200f561bc49c8cfd5bd8d9edda2221e077a5a"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",

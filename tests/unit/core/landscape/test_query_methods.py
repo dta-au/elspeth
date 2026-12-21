@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from sqlalchemy import select
 
 from elspeth.contracts import (
     CallStatus,
@@ -47,6 +48,7 @@ from elspeth.core.landscape.model_loaders import (
     TokenParentLoader,
 )
 from elspeth.core.landscape.run_status_projection import AuditRunStatusProjection
+from elspeth.core.landscape.schema import node_states_table
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_ledger.inspection import DiagnosticPayloadStore
 from tests.fixtures.audit_hashing import fake_error_hash
@@ -2787,6 +2789,19 @@ class TestAuditRunStatusProjection:
         self._fail_state(factory, token_id="tok-branch-b", node_id="coalesce-1", state_id="cs-b")
 
         assert factory.run_status_projection.count_failed_coalesce_barrier_rows("run-1") == 1
+
+    def test_duplicate_failure_reason_cannot_change_barrier_count(self) -> None:
+        db, factory = self._setup_coalesce()
+        self._branch_token(factory, "tok-branch-a", _fork("fg-1", "branch_a"))
+        self._fail_state(factory, token_id="tok-branch-a", node_id="coalesce-1", state_id="cs-a")
+        assert factory.run_status_projection.count_failed_coalesce_barrier_rows("run-1") == 1
+        with db.write_connection() as conn:
+            state = node_states_table.c.state_id == "cs-a"
+            original = conn.execute(select(node_states_table.c.error_json).where(state)).scalar_one()
+            damaged = original[:-1] + ',"failure_reason":"late_arrival_after_merge"}'
+            conn.execute(node_states_table.update().where(state).values(error_json=damaged))
+        with pytest.raises(AuditIntegrityError, match="FAILED barrier node_state"):
+            factory.run_status_projection.count_failed_coalesce_barrier_rows("run-1")
 
     def test_two_fork_groups_of_one_exploded_row_are_two_barriers(self):
         """json_explode -> fork -> coalesce: sibling EXPAND members share one

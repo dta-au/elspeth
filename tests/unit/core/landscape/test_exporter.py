@@ -1948,6 +1948,22 @@ class TestNodeStateRecords:
         assert s["error_json"] == '{"error": "timeout"}'
         assert s["success_reason_json"] is None
 
+    @pytest.mark.parametrize(
+        "text",
+        [
+            None,
+            '{"exception":"first","exception":"second"}',
+            '["not an error object"]',
+            '{"reason":"test_error","__non_canonical__":true}',
+            '{"reason":"test_error","detail":{"__evidence_redacted__":"width","path":"/other"}}',
+        ],
+        ids=["missing", "duplicate", "array", "envelope", "nested-marker"],
+    )
+    def test_failed_state_refuses_invalid_error_json(self, text: str | None) -> None:
+        exporter = _make_exporter(rows=[_ROW], tokens=[_TOKEN], node_states=[replace(_NODE_STATE_FAILED, error_json=text)])
+        with pytest.raises(AuditIntegrityError):
+            list(exporter.export_run("run-1"))
+
     def test_unknown_state_variant_raises(self) -> None:
         exporter = _make_exporter(
             rows=[_ROW],
@@ -2226,6 +2242,37 @@ class TestErrorRecords:
         assert err["error_details_json"] == '{"reason": "test_error", "message": "boom"}'
         assert err["destination"] == "discard"
         assert err["created_at"] == _DT2.isoformat()
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            None,
+            '{"reason":"test_error","reason":"api_error"}',
+            '{"reason":"not_a_transform_error_category"}',
+            '{"reason":"test_error","__non_canonical__":true}',
+            '{"reason":"test_error","detail":{"__evidence_redacted__":"width","path":"/other"}}',
+        ],
+        ids=["missing", "duplicate", "category", "envelope", "nested-marker"],
+    )
+    def test_transform_error_refuses_invalid_verdict(self, text: str | None) -> None:
+        exporter = _make_exporter(transform_errors=[replace(_TRANSFORM_ERROR, error_details_json=text)])
+        with pytest.raises(AuditIntegrityError):
+            list(exporter.export_run("run-1"))
+
+    def test_export_preserves_exact_recorded_fallback_text(self) -> None:
+        text = (
+            '{"__non_canonical__": true, "representation": "unavailable", '
+            '"serialization_error": "IntegerDomainError: integer outside JSON range", "reason": "api_error"}'
+        )
+        exporter = _make_exporter(
+            rows=[_ROW],
+            tokens=[_TOKEN],
+            node_states=[replace(_NODE_STATE_FAILED, error_json=text)],
+            transform_errors=[replace(_TRANSFORM_ERROR, error_details_json=text)],
+        )
+        groups = exporter.export_run_grouped("run-1")
+        assert groups["transform_error"][0]["error_details_json"] == text
+        assert groups["node_state"][0]["error_json"] == text
 
     def test_opt_in_restores_raw_error_rows(self) -> None:
         """include_raw_error_rows=True is the explicit operator opt-in for

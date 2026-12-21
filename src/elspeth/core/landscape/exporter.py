@@ -74,6 +74,7 @@ from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.identity import LineageFrame
 from elspeth.core.canonical import canonical_json
+from elspeth.core.landscape.data_flow.serialization import read_transform_verdict
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.export_mappers import (
     artifact_to_export_record,
@@ -896,6 +897,9 @@ class LandscapeExporter:
             yield validation_error_record
 
         for transform_error in self._read_model.get_transform_errors_for_run(run_id):
+            # Validate before export and retain the exact text bound to the verdict digest.
+            error_details_json = transform_error.error_details_json
+            read_transform_verdict(error_details_json)
             transform_error_record: TransformErrorExportRecord = {
                 "record_type": "transform_error",
                 "run_id": run_id,
@@ -904,7 +908,7 @@ class LandscapeExporter:
                 "transform_id": transform_error.transform_id,
                 "row_hash": transform_error.row_hash,
                 "row_data_json": transform_error.row_data_json if self._include_raw_error_rows else None,
-                "error_details_json": transform_error.error_details_json,
+                "error_details_json": error_details_json,
                 "destination": transform_error.destination,
                 "created_at": transform_error.created_at.isoformat(),
             }

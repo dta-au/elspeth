@@ -15,9 +15,11 @@ from typing import TYPE_CHECKING, Any, cast
 
 from elspeth.contracts import NodeStateStatus
 from elspeth.contracts.audit import CallVerification
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json_loads, repr_hash, stable_hash
 from elspeth.contracts.identity import path_branch_name, path_expand_group_id, path_fork_group_id
 from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
+from elspeth.core.landscape.data_flow.serialization import read_node_error, read_transform_verdict
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import LandscapeReadRepositories, RecorderFactory
 from elspeth.core.landscape.lineage_frames import load_lineage_frame
@@ -657,7 +659,7 @@ def get_errors(
                     "token_id": row.token_id,
                     "transform_id": row.transform_id,
                     "row_data": canonical_json_loads(row.row_data_json) if row.row_data_json else None,
-                    "error_details": canonical_json_loads(row.error_details_json) if row.error_details_json else None,
+                    "error_details": read_transform_verdict(row.error_details_json),
                     "created_at": row.created_at.isoformat() if row.created_at else None,
                 }
                 for row in rows
@@ -761,7 +763,9 @@ def get_node_states(
         }
         if include_context:
             record["context_after"] = canonical_json_loads(row.context_after_json) if row.context_after_json else None
-            record["error"] = canonical_json_loads(row.error_json) if row.error_json else None
+            if (row.status == NodeStateStatus.FAILED.value) != (row.error_json is not None):
+                raise AuditIntegrityError("Node status and error_json disagree")
+            record["error"] = read_node_error(row.error_json) if row.error_json is not None else None
             record["success_reason"] = canonical_json_loads(row.success_reason_json) if row.success_reason_json else None
         results.append(record)
 

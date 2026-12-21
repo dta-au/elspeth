@@ -967,8 +967,6 @@ files:
     Mapping[str, Any]: 1
   src/elspeth/web/execution/export_marking.py:
     dict[str, Any]: 2
-  src/elspeth/web/execution/failure_samples.py:
-    dict[str, object]: 1
   src/elspeth/web/execution/fanout_guard.py:
     Mapping[str, Any]: 6
   src/elspeth/web/execution/preflight.py:
@@ -1074,5 +1072,5 @@ totals:
   MutableMapping[str, Any]: 9
   boundary: 67
   dict[str, Any]: 891
-  dict[str, object]: 393
-  soft: 2346
+  dict[str, object]: 392
+  soft: 2345

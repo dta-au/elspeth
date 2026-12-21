@@ -1009,6 +1009,33 @@ def test_f3_verified_bucket_failure_reads_flight_from_error_reason() -> None:
         AWSTextractDocumentAnalysis._source_row(inconsistent)
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param('{"reason":"submit_failed","flight_id":"other","flight_id":"source-leader"}', id="duplicate-flight"),
+        pytest.param('{"reason":"unknown_textract_reason","flight_id":"source-leader"}', id="unknown-category"),
+        pytest.param('{"reason":"submit_failed","flight_id":"source-leader","__non_canonical__":true}', id="malformed-envelope"),
+    ],
+)
+def test_failed_textract_verdict_requires_valid_recorded_reason(raw: str) -> None:
+    now = datetime.now(UTC)
+    failed_state = NodeStateFailed(
+        state_id="source-follower",
+        token_id="source-token",
+        node_id="textract-node",
+        step_index=1,
+        attempt=0,
+        status=NodeStateStatus.FAILED,
+        input_hash="input",
+        started_at=now,
+        completed_at=now,
+        duration_ms=1.0,
+        error_json=raw,
+    )
+    with pytest.raises(AuditIntegrityError, match="Source Textract flight binding is malformed"):
+        AWSTextractDocumentAnalysis._source_row(failed_state)
+
+
 def test_f3_head_bucket_client_reads_the_leader_role_from_the_archive() -> None:
     assert "source_made_head_bucket_call" in vars(HeadBucketClient)
     request = {"operation": "head_bucket_region", "configured_region": "ap-southeast-2", "bucket": "docs"}

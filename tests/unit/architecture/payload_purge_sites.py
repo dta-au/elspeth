@@ -335,12 +335,12 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         (
             "NodeStateRepository._build_routing_event",
             "route",
-            "self._materialize_routing_reason_before_insert(writer=writer, node_id=node_id, reason=reason, reason_hash=reason_hash, supplied_reason_ref=reason_ref)",
+            "self._materialize_routing_reason_before_insert(writer=writer, node_id=node_id, reason_bytes=reason_bytes, reason_hash=reason_hash, supplied_reason_ref=reason_ref)",
         ),
         (
             "NodeStateRepository.record_routing_events",
             "route",
-            "self._materialize_routing_reason_before_insert(writer=writer, node_id=node_id, reason=reason if routes else None, reason_hash=reason_hash, supplied_reason_ref=None)",
+            "self._materialize_routing_reason_before_insert(writer=writer, node_id=node_id, reason_bytes=reason_bytes if routes else None, reason_hash=reason_hash, supplied_reason_ref=None)",
         ),
         ("NodeStateRepository._routing_writer", "argument", "node_writer[1] = self._payload_store"),
         ("NodeStateRepository._routing_writer", "construct value", "RunPayloadStore | None"),

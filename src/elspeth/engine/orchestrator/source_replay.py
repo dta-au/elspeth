@@ -24,6 +24,7 @@ from elspeth.contracts.enums import NodeType, RoutingMode, RunMode, TerminalPath
 from elspeth.contracts.errors import (
     AuditIntegrityError,
     ContractViolation,
+    EarlierReleaseTransformVerdictError,
     ExtraFieldViolation,
     MissingFieldViolation,
     OrchestrationInvariantError,
@@ -42,6 +43,7 @@ from elspeth.contracts.type_normalization import CONTRACT_TYPE_MAP
 from elspeth.contracts.types import NodeID
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.checkpoint.serialization import checkpoint_loads
+from elspeth.core.landscape.data_flow.serialization import read_node_error
 from elspeth.core.landscape.schema import SOURCE_COMPLETE_LIFECYCLE_STATES
 from elspeth.core.operations import track_operation
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
@@ -284,10 +286,12 @@ def _quarantine_details(
     if outcome.sink_name is None:
         raise AuditIntegrityError(f"Source replay row {row_id}: quarantine destination missing")
     try:
-        error_record = canonical_json_loads(source_failure.error_json)
-    except json.JSONDecodeError as exc:
+        error_record = read_node_error(source_failure.error_json)
+    except EarlierReleaseTransformVerdictError:
+        raise
+    except AuditIntegrityError as exc:
         raise AuditIntegrityError(f"Source replay row {row_id}: malformed source validation error evidence") from exc
-    if type(error_record) is not dict or "exception" not in error_record:
+    if "exception" not in error_record:
         raise AuditIntegrityError(f"Source replay row {row_id}: malformed source validation error evidence")
     exception = error_record["exception"]
     if type(exception) is not str or not exception:

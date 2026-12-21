@@ -21,6 +21,7 @@ from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.results import require_recorded_database_location
 from elspeth.contracts.secret_scrub import REDACTED_SECRET_TEXT
 from elspeth.contracts.trust_boundary import trust_boundary
+from elspeth.core.landscape.data_flow.serialization import InvalidRecordedSyntaxError, read_node_error
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.export_mappers import artifact_producer_kind, validate_artifact_publication_projection
 from elspeth.core.landscape.lineage_frames import load_lineage_frame
@@ -318,20 +319,22 @@ def _node_state_error_correlating_exception(error_json: str | None, operation_er
     decoded payload into an owned ``_NodeStateErrorEnvelope``, so everything
     below reads normalised owned attributes.
 
-    Returns None for anything it cannot positively correlate — an absent,
-    malformed, or unrecognised envelope, an empty message that would match
+    Returns None for an absent, syntactically undecodable, or unrecognised
+    exception envelope, an empty message that would match
     indiscriminately, or a fragment too short to identify a failure. A false
     negative costs scope-owner attribution (the prior behaviour); a false
     positive names an unrelated node, which is the defect this exists to
     prevent.
     """
-    if not operation_error_message:
+    if error_json is None:
         return None
     try:
-        payload = _decode_json(error_json)
-    except (TypeError, ValueError):
-        # error_json is a Text column: a malformed value must degrade this
-        # projection to scope attribution, never fail the diagnostics read.
+        payload = read_node_error(error_json)
+    except InvalidRecordedSyntaxError:
+        # Only this optional attribution scan may skip undecodable text.
+        # Duplicate fields, retired verdicts and damaged evidence still fail.
+        return None
+    if not operation_error_message:
         return None
     envelope = _node_state_error_envelope(payload)
     if envelope is None:
@@ -570,7 +573,7 @@ def load_run_diagnostics_from_db(
                         duration_ms=row.duration_ms,
                         started_at=row.started_at,
                         completed_at=row.completed_at,
-                        error=_decode_json(row.error_json),
+                        error=read_node_error(row.error_json) if row.error_json is not None or row.status == "failed" else None,
                         success_reason=_decode_json(row.success_reason_json),
                     )
                 )

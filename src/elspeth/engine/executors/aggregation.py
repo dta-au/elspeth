@@ -37,7 +37,6 @@ from elspeth.contracts.errors import (
 from elspeth.contracts.node_state_context import AggregationBatchContext, AggregationFlushContext
 from elspeth.contracts.plugin_context import PluginContext, plugin_context_scope
 from elspeth.contracts.scheduler import TokenWorkItem
-from elspeth.contracts.secret_scrub import scrub_transform_error_reason
 from elspeth.contracts.types import NodeID, StepResolver
 from elspeth.core.canonical import stable_hash
 from elspeth.core.config import AggregationSettings
@@ -626,8 +625,8 @@ class AggregationExecutor:
 
         The whole batch failed (the transform's verdict), so every buffered
         member shares the one batch reason. The reason is required, scrubbed
-        and WRITTEN BACK onto ``result.reason`` — the processor renders each
-        member's disposition from it — and the DIVERT edge of a named
+        and written back onto ``result.reason``. The processor uses the committed
+        rendering in ``result.recorded_reason``. The DIVERT edge of a named
         ``on_error`` sink is resolved before anything is written, so a missing
         edge refuses without a partial verdict.
 
@@ -645,9 +644,6 @@ class AggregationExecutor:
                 f"Aggregation transform '{transform.name}' returned error but reason is None. "
                 'Use TransformResult.error({"reason": "...", ...}) to create error results.'
             )
-        scrubbed_reason = scrub_transform_error_reason(result.reason)
-        result.reason = scrubbed_reason
-
         on_error = node.settings.on_error
         divert_edge_id: str | None = None
         if on_error != "discard":
@@ -660,17 +656,18 @@ class AggregationExecutor:
                     "in from_plugin_instances()."
                 ) from exc
 
-        guard.complete_aggregation_failure(
+        result.recorded_reason = guard.complete_aggregation_failure(
             batch_id=batch_id,
             coordination_token=ctx.require_coordination_token(),
             aggregation_node_id=str(node_id),
             trigger_type=trigger_type,
             members=tuple((TokenRef(token_id=token.token_id, run_id=self._run_id), token.row_data) for token in buffered_tokens),
-            reason=scrubbed_reason,
+            reason=result.reason,
             destination=on_error,
             divert_edge_id=divert_edge_id,
             duration_ms=duration_ms,
         )
+        result.reason = result.recorded_reason.reason
 
     def _fail_unfinalized_batch(
         self,

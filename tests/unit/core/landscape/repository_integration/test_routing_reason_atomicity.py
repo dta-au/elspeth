@@ -467,6 +467,30 @@ def test_spawned_identical_writers_converge_and_export_exact_reason(tmp_path: Pa
         assert routing_exports[0]["reason_ref"] == expected_ref
 
 
+def test_record_routing_events_persists_stable_reason_hash_for_each_route(tmp_path: Path) -> None:
+    db_url = f"sqlite:///{tmp_path / 'audit.db'}"
+    _seed_routing_state(db_url)
+    with LandscapeDB.from_url(db_url, create_tables=False) as db:
+        factory = RecorderFactory(db)
+        member = leader_token_for(db, RUN_ID).membership
+        factory.execution.record_routing_events(
+            STATE_ID,
+            [
+                RoutingSpec(edge_id=EDGE_ID, mode=RoutingMode.MOVE),
+                RoutingSpec(edge_id=EDGE_B_ID, mode=RoutingMode.MOVE),
+            ],
+            reason=REASON,
+            member_token=member,
+            work_item=claim_test_work_item(factory, member_token=member, token_id=TOKEN_ID, node_id=GATE_ID),
+        )
+        with db.read_only_connection() as conn:
+            statement = select(routing_events_table.c.reason_hash).where(routing_events_table.c.state_id == STATE_ID)
+            hashes = conn.execute(statement).scalars().all()
+
+    expected = stable_hash(REASON)
+    assert hashes == [expected, expected]
+
+
 def test_multi_then_single_is_refused_without_shrinking_decision(tmp_path: Path) -> None:
     """A complete two-route decision cannot be retried as one route."""
     db_url = f"sqlite:///{tmp_path / 'audit.db'}"

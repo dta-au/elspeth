@@ -238,6 +238,7 @@ def test_quarantine_header_contract_must_describe_original_row_keys(original: ob
         ("duplicate-outcome", "ambiguous quarantine outcomes"),
         ("missing-sink", "quarantine destination missing"),
         ("invalid-json", "malformed source validation error evidence"),
+        ("duplicate-exception", "malformed source validation error evidence"),
         ("envelope", "malformed source validation error evidence"),
         ("missing-exception", "malformed source validation error evidence"),
         ("exception-type", "malformed source validation error evidence"),
@@ -262,9 +263,10 @@ def test_quarantine_admission_requires_one_complete_original_decision(corruption
         factory.data_flow.get_token_outcomes_for_row.return_value.append(copy.copy(outcome))
     elif corruption == "missing-sink":
         outcome.sink_name = None
-    elif corruption in {"invalid-json", "envelope", "missing-exception", "exception-type", "exception-empty"}:
+    elif corruption in {"invalid-json", "duplicate-exception", "envelope", "missing-exception", "exception-type", "exception-empty"}:
         envelopes = {
             "invalid-json": "{",
+            "duplicate-exception": '{"exception":"conflicting","exception":"bad value"}',
             "envelope": "[]",
             "missing-exception": "{}",
             "exception-type": '{"exception":7}',

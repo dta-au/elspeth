@@ -725,6 +725,49 @@ function confirmTerminalReconciliation(
   }
 }
 
+// Refresh and explanation can overlap. An integrity refusal invalidates both
+// results, including any response still in flight for the same run.
+const diagnosticsGenerations = new Map<string, symbol>();
+
+function diagnosticsGeneration(runId: string): symbol {
+  const current = diagnosticsGenerations.get(runId);
+  if (current) return current;
+  const next = Symbol();
+  diagnosticsGenerations.set(runId, next);
+  return next;
+}
+
+function diagnosticsFailure(
+  state: ExecutionState,
+  runId: string,
+  error: ApiError,
+  action: "load" | "explain",
+): Partial<ExecutionState> {
+  const refused = error.error_type === "audit_integrity_error";
+  const changes: Partial<ExecutionState> = {
+    diagnosticsErrorByRunId: {
+      ...state.diagnosticsErrorByRunId,
+      [runId]: error.detail ?? `Failed to ${action} run diagnostics.`,
+    },
+  };
+  if (refused || action === "load") {
+    changes.diagnosticsLoadingByRunId = { ...state.diagnosticsLoadingByRunId, [runId]: false };
+  }
+  if (refused || action === "explain") {
+    changes.diagnosticsEvaluatingByRunId = { ...state.diagnosticsEvaluatingByRunId, [runId]: false };
+  }
+  if (refused) {
+    diagnosticsGenerations.delete(runId);
+    changes.diagnosticsByRunId = { ...state.diagnosticsByRunId };
+    changes.diagnosticsExplanationByRunId = { ...state.diagnosticsExplanationByRunId };
+    changes.diagnosticsWorkingViewByRunId = { ...state.diagnosticsWorkingViewByRunId };
+    delete changes.diagnosticsByRunId[runId];
+    delete changes.diagnosticsExplanationByRunId[runId];
+    delete changes.diagnosticsWorkingViewByRunId[runId];
+  }
+  return changes;
+}
+
 const initialExecutionState = {
   pendingGuardLaunch: null,
   runs: [] as Run[],
@@ -1433,6 +1476,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
   },
 
   async loadRunDiagnostics(runId: string) {
+    const generation = diagnosticsGeneration(runId);
     set((state) => ({
       diagnosticsLoadingByRunId: {
         ...state.diagnosticsLoadingByRunId,
@@ -1445,6 +1489,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
     }));
     try {
       const diagnostics = await api.fetchRunDiagnostics(runId);
+      if (diagnosticsGenerations.get(runId) !== generation) return;
       set((state) => ({
         diagnosticsByRunId: {
           ...state.diagnosticsByRunId,
@@ -1460,21 +1505,13 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
         },
       }));
     } catch (err) {
-      const apiErr = err as ApiError;
-      set((state) => ({
-        diagnosticsLoadingByRunId: {
-          ...state.diagnosticsLoadingByRunId,
-          [runId]: false,
-        },
-        diagnosticsErrorByRunId: {
-          ...state.diagnosticsErrorByRunId,
-          [runId]: apiErr.detail ?? "Failed to load run diagnostics.",
-        },
-      }));
+      if (diagnosticsGenerations.get(runId) !== generation) return;
+      set((state) => diagnosticsFailure(state, runId, err as ApiError, "load"));
     }
   },
 
   async evaluateRunDiagnostics(runId: string) {
+    const generation = diagnosticsGeneration(runId);
     set((state) => ({
       diagnosticsEvaluatingByRunId: {
         ...state.diagnosticsEvaluatingByRunId,
@@ -1487,6 +1524,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
     }));
     try {
       const result = await api.evaluateRunDiagnostics(runId);
+      if (diagnosticsGenerations.get(runId) !== generation) return;
       set((state) => ({
         diagnosticsExplanationByRunId: {
           ...state.diagnosticsExplanationByRunId,
@@ -1506,17 +1544,8 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
         },
       }));
     } catch (err) {
-      const apiErr = err as ApiError;
-      set((state) => ({
-        diagnosticsEvaluatingByRunId: {
-          ...state.diagnosticsEvaluatingByRunId,
-          [runId]: false,
-        },
-        diagnosticsErrorByRunId: {
-          ...state.diagnosticsErrorByRunId,
-          [runId]: apiErr.detail ?? "Failed to explain run diagnostics.",
-        },
-      }));
+      if (diagnosticsGenerations.get(runId) !== generation) return;
+      set((state) => diagnosticsFailure(state, runId, err as ApiError, "explain"));
     }
   },
 
@@ -1525,6 +1554,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
   },
 
   reset() {
+    diagnosticsGenerations.clear();
     validationRequestSeq += 1;
     executionRequestSeq += 1;
     runListReadSeq += 1;

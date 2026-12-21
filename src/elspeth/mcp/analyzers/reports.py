@@ -15,6 +15,7 @@ from elspeth.contracts.audit import validate_limiter_wait_ms
 from elspeth.contracts.enums import CallStatus, NodeType, RoutingMode
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json_loads
+from elspeth.core.landscape.data_flow.serialization import read_transform_verdict
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import LandscapeReadRepositories, RecorderFactory
 from elspeth.mcp.types import (
@@ -524,7 +525,7 @@ def get_error_analysis(db: LandscapeDB, factory: AnalyzerRepositories, run_id: s
         "transform_errors": {
             "total": sum(r["count"] for r in transform_summary),
             "by_transform": transform_summary,  # type: ignore[typeddict-item]
-            "sample_details": [canonical_json_loads(r[0]) if r[0] else None for r in sample_trans],
+            "sample_details": [read_transform_verdict(r[0]) for r in sample_trans],
         },
         "collector_group_failures": {
             "groups_total": len(failed_groups),

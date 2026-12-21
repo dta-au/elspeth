@@ -383,6 +383,8 @@ def _inherited_cases() -> tuple[DiagnosticCase, ...]:
             errors.PipelineLoweringError,
             errors.OrchestrationInvariantError,
             errors.PluginContractViolation,
+            errors.TransformEvidenceViolation,
+            errors.EarlierReleaseTransformVerdictError,
             errors.SinkTransactionalInvariantError,
         )
     ]

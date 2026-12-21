@@ -955,7 +955,7 @@ class TestHandleTransformErrorStatus:
         _db, factory = _make_factory()
         processor = _make_processor(factory)
         token = make_token_info(row_id="row-1", token_id="tok-1", data={"value": 1})
-        transform_result = SimpleNamespace(reason=None)
+        transform_result = SimpleNamespace(reason=None, recorded_reason=None)
 
         with pytest.raises(OrchestrationInvariantError, match="ROUTED_ON_ERROR requires transform_result"):
             processor._handle_transform_error_status(
