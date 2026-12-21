@@ -467,7 +467,8 @@ class TestAggregationIntakeOrdering:
         outcome = coordinator.run_intake_pass(_ctx())
 
         assert [d.kind for d in outcome.dispositions] == [BarrierIntakeDispositionKind.HELD]
-        assert outcome.results == []
+        [arrival] = outcome.results
+        assert (arrival.token.token_id, arrival.outcome, arrival.path) == (row.token_id, None, TerminalPath.BUFFERED)
         assert outcome.child_items == []
         # Ordering by construction: open batch -> fenced adopt -> feed memory
         # -> trigger evaluation, all within one intake step.
@@ -502,7 +503,10 @@ class TestAggregationIntakeOrdering:
 
         assert [d.kind for d in outcome.dispositions] == [BarrierIntakeDispositionKind.FLUSH_FIRED]
         assert flush_calls == [(_AGG_NODE, TriggerType.COUNT)]
-        assert len(outcome.results) == 1
+        assert [(r.token.token_id, r.outcome, r.path) for r in outcome.results] == [
+            (row.token_id, None, TerminalPath.BUFFERED),
+            ("tok-flush", TerminalOutcome.SUCCESS, TerminalPath.DEFAULT_FLOW),
+        ]
         assert len(outcome.child_items) == 1
 
     def _shared_log(self, *, should_flush: bool) -> tuple[RecordingScheduler, RecordingAggregationExecutor, list[str], dict]:

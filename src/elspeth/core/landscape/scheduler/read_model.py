@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping, Sequence
 from itertools import groupby
 from operator import itemgetter
+from types import MappingProxyType
 
 from sqlalchemy import ColumnElement, and_, case, func, or_, select
 from sqlalchemy.engine import RowMapping
@@ -29,6 +30,11 @@ from elspeth.core.landscape.schema import (
     token_outcomes_table,
     token_work_items_table,
 )
+
+# Only exact canonical encodings written by a follower are admissible.
+# The vocabulary is fixed. Build it once for all runs and retry snapshots.
+_FOLLOWER_FACTS = tuple(FollowerResultFact(outcome, path) for outcome, path in FOLLOWER_RESULT_PAIRS)
+_FOLLOWER_BY_CONTEXT = MappingProxyType({canonical_json(fact.event_context()): fact for fact in _FOLLOWER_FACTS})
 
 
 def _sink_handoff(park: RowMapping, suffix: Sequence[RowMapping]) -> bool:
@@ -354,10 +360,6 @@ class SchedulerReadModel:
             .order_by(e.token_id, e.seq)
             .execution_options(yield_per=256)
         )
-        # Only the exact canonical encodings written by the disposition
-        # transaction are admissible. Unknown keys and duplicates fail closed.
-        facts = (FollowerResultFact(outcome, path) for outcome, path in FOLLOWER_RESULT_PAIRS)
-        by_context = {canonical_json(fact.event_context()): fact for fact in facts}
         previous = None
         previous_seq = None
         with _maybe_serialize_shared_connection(self._engine), self._engine.connect() as conn, conn.execute(query) as rows:
@@ -380,9 +382,9 @@ class SchedulerReadModel:
                     ):
                         raise AuditIntegrityError(f"Unproven follower retry for token {row.token_id!r} in run {run_id!r}.")
                     continue
-                if row.context_json not in by_context:
+                if row.context_json not in _FOLLOWER_BY_CONTEXT:
                     raise AuditIntegrityError(f"Unproven follower disposition for token {row.token_id!r} in run {run_id!r}.")
-                fact = by_context[row.context_json]
+                fact = _FOLLOWER_BY_CONTEXT[row.context_json]
                 expected = (
                     (SchedulerEventType.MARK_FAILED, TokenWorkStatus.FAILED)
                     if fact.outcome is TerminalOutcome.FAILURE

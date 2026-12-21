@@ -4025,7 +4025,7 @@ class RowProcessor:
                 scope_row_id=current_token.row_id,
                 merged_item=merged_item,
             )
-            child_items.append(merged_item)
+            child_items.append(replace(merged_item, published_by_barrier=True))
             return []
 
         if outcome.failure_reason:
@@ -4826,11 +4826,8 @@ class RowProcessor:
             barrier_key=str(coalesce_name),
             consumed_token_ids=consumed_token_ids,
             emitted_pending_sink=() if merged_sink_result is None else (self._sink_emission_from_result(merged_sink_result),),
-            # READY continuation fields come from the shared work codec: the
-            # drain loop (or ``_drain_work_queue``'s initial claim) later runs
-            # the idempotent enqueue for the same WorkItem, which reconciles
-            # against the row inserted here by deterministic ``work_item_id``
-            # and strict field equality.
+            # Publish once. A peer may advance the child as soon as this
+            # transaction commits, before the caller finishes its own claim.
             emitted_ready=() if merged_item is None else (self._work_codec.ready_emission(merged_item),),
             # §E.3 per-firing-group snapshot: the fired group's adopted branches.
             intake_snapshot_token_ids=frozenset(consumed_token_ids),
@@ -5105,9 +5102,8 @@ class RowProcessor:
         Orchestrator-facing verb for timeout/EOF coalesce fires (outcomes.py):
         the consumed branches' BLOCKED rows and the merged child's READY row
         transition in ONE ``complete_barrier`` call, then the merged token is
-        processed from the coalesce node. The drain's initial enqueue
-        reconciles idempotently against the READY row inserted here (same
-        deterministic work_item_id and field derivation).
+        processed from the coalesce node. The drain retains the published
+        identity even if a peer has already advanced the continuation.
 
         A terminal coalesce (``on_success`` names a sink) has no node to
         continue at: its sink-bound result is emitted in the same completion,
@@ -5158,7 +5154,7 @@ class RowProcessor:
             scope_row_id=merged_token.row_id,
             merged_item=merged_item,
         )
-        return self._drain_work_queue(merged_item, ctx)
+        return self.drain_released_continuations((merged_item,), ctx)
 
     def _drain_durable_work_queue(
         self,

@@ -7,15 +7,17 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from sqlalchemy import Select, and_, select, update
+from sqlalchemy import Select, and_, delete, select, update
 
 from elspeth.contracts.enums import FrameKind
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.sink_effects import SinkEffectExecutionPurpose
+from elspeth.core.checkpoint.recovery import GroupSatisfiabilityMode, check_group_satisfiability_resumable, group_binding_view_from_graph
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.group_settlement import GroupSettlementReads
-from elspeth.core.landscape.schema import group_losses_table, group_records_table, token_lineage_frames_table
+from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
+from elspeth.core.landscape.schema import group_losses_table, group_records_table, token_lineage_frames_table, token_outcomes_table
 from elspeth.plugins.transforms.value_transform import ValueTransform
 from tests.helpers.postgres_target import postgres_test_target
 from tests.integration.pipeline.test_nested_loss_stop_and_crash import (
@@ -218,5 +220,138 @@ def test_outer_roster_waits_for_in_flight_release(tmp_path: Path, monkeypatch: p
     try:
         _run(env, ObserveRelease())
         assert observed == [False]
+    finally:
+        db.close()
+
+
+def _enclose_late_loss(monkeypatch: pytest.MonkeyPatch) -> str:
+    """Lose outer_b after the release opens its fork, while both children are queued."""
+    shape = _install_release_fork(monkeypatch, late_sibling=True, loses=_writes("b"))
+    settings, loses = _SHAPES[shape]
+    grand = """
+  - name: grand_fork
+    input: fork_input
+    condition: "True"
+    routes: {{"true": fork, "false": discard}}
+    fork_to: [grand_a, grand_b]"""
+    settings = settings.replace("input: fork_input", "input: grand_a").replace("gates:", "gates:" + grand)
+    settings = settings.replace("[outer_a, outer_b]", "[outer_b, outer_a]").replace("input: stitched", "input: ready_a")
+    settings = settings.replace("on_success: b_out", "on_success: stitched_b")
+    marks = (
+        _mark("delay_a", "stitched", "next_a", "d")
+        + _mark("delay_a2", "next_a", "ready_a", "d2")
+        + _mark("tail_b", "stitched_b", "b_out", "b")
+        + _mark("tail_g", "grand_b", "g_out", "g")
+    )
+    settings = settings.replace("transforms:", "transforms:" + marks).removesuffix("    on_success: out\n")
+    settings += _OUTER_COALESCE.replace("outer", "grand").replace("INNER", "merge_outer").replace("b_out", "g_out")
+    monkeypatch.setitem(_SHAPES, shape, (settings, loses))
+    return shape
+
+
+@pytest.mark.parametrize("cut", ["uninterrupted", "live", "settled"])
+def test_escalation_waits_for_release_children(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cut: str) -> None:
+    shape = _enclose_late_loss(monkeypatch)
+    env = _build(tmp_path, shape)
+    frames, outcomes, losses = token_lineage_frames_table.c, token_outcomes_table.c, group_losses_table.c
+    children = select(frames.token_id).where(frames.member_key.in_(("inner_a1", "inner_a2")))
+    completed = select(outcomes.token_id).where(outcomes.token_id.in_(children), outcomes.completed == 1)
+    observed: list[bool] = []
+
+    class ObserveEscalation(threading.Event):
+        def is_set(self) -> bool:
+            db = env["db"]
+            with db.connection() as conn:
+                sibling = conn.execute(select(losses.run_id, losses.group_id).where(losses.member_key == "outer_b")).first()
+                if sibling is None:
+                    return False
+                if conn.execute(select(losses.token_id).where(losses.member_key == "grand_a")).first():
+                    assert len(conn.execute(completed).all()) == 2
+                if observed or len(conn.execute(children).all()) != 2 or conn.execute(completed).first():
+                    return False
+            factory = RecorderFactory(db)
+            reads = GroupSettlementReads(execution=factory.execution, data_flow=factory.data_flow, scheduler=factory.scheduler)
+            assert factory.execution.resolve_group_member_token(
+                run_id=sibling.run_id, group_id=sibling.group_id, member_key="outer_a", kind=FrameKind.FORK
+            ) == _release_opener(db)
+            observed.append(
+                reads._closed_without_release(
+                    run_id=sibling.run_id,
+                    closer_name="merge_outer",
+                    group_id=sibling.group_id,
+                    kind=FrameKind.FORK,
+                    bindings=group_binding_view_from_graph(env["graph"]),
+                    restore=factory.barrier_restore,
+                )
+            )
+            assert not _failed_groups(env, sibling.run_id)
+            if cut == "live":
+                raise _ProcessFault("live release children")
+            return False
+
+    try:
+        if cut == "uninterrupted":
+            _run(env, ObserveEscalation())
+        else:
+            with monkeypatch.context() as fault:
+                if cut == "settled":
+                    fault.setattr(TokenSchedulerRepository, "stage_escalation_loss", _interrupt_staging)
+                with pytest.raises(_ProcessFault, match=cut):
+                    _run(env, ObserveEscalation())
+            env["db"].close()
+            env = _build(tmp_path, shape, purpose=SinkEffectExecutionPurpose.RESUME)
+            with env["db"].connection() as conn:
+                run_id = conn.execute(select(losses.run_id).where(losses.member_key == "outer_b")).scalar_one()
+            owed = _failed_groups(env, run_id)
+            assert [group.closer_name for group in owed] == (["merge_outer"] if cut == "settled" else [])
+            if cut == "settled":
+                bindings = group_binding_view_from_graph(env["graph"])
+                gate = check_group_satisfiability_resumable(env["db"], run_id, bindings, mode=GroupSatisfiabilityMode.TERMINAL)
+                assert not gate.check.can_resume
+                assert [member.member_key for member in gate.unsatisfiable_members] == ["grand_a"]
+            assert _resume(env) is None
+        assert observed == [False]
+        assert _status(env) == "completed_with_failures"
+        assert _undecided_tokens(env) == []
+        with env["db"].connection() as conn:
+            assert len(conn.execute(completed).all()) == 2
+            assert conn.execute(select(losses.member_key, losses.reason).order_by(losses.member_key)).all() == [
+                ("grand_a", "group_failed"),
+                ("outer_b", "quarantined"),
+            ]
+    finally:
+        env["db"].close()
+
+
+def _interrupt_staging(_scheduler: TokenSchedulerRepository, **_kwargs: Any) -> bool:
+    raise _ProcessFault("settled before staging")
+
+
+@pytest.mark.parametrize("missing", ["outcome", "frame"])
+def test_stale_opener_cannot_replace_successor_evidence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: str) -> None:
+    shape = _enclose_late_loss(monkeypatch)
+    env = _build(tmp_path, shape)
+    db = env["db"]
+    losses, frames, outcomes = group_losses_table.c, token_lineage_frames_table.c, token_outcomes_table.c
+    try:
+        monkeypatch.setattr(TokenSchedulerRepository, "stage_escalation_loss", _interrupt_staging)
+        with pytest.raises(_ProcessFault, match="settled"):
+            _run(env, threading.Event())
+        with db.connection() as conn:
+            run_id, group_id = conn.execute(select(losses.run_id, losses.group_id).where(losses.member_key == "outer_b")).one()
+        (owed,) = _failed_groups(env, run_id)
+        assert owed.group_id == group_id
+        factory = RecorderFactory(db)
+        successor = factory.execution.resolve_group_member_token(
+            run_id=run_id, group_id=group_id, member_key="outer_a", kind=FrameKind.FORK
+        )
+        assert successor != _release_opener(db)
+        with db.engine.begin() as conn:
+            if missing == "outcome":
+                removed = conn.execute(delete(token_outcomes_table).where(outcomes.token_id == successor, outcomes.completed == 1))
+            else:
+                removed = conn.execute(delete(token_lineage_frames_table).where(frames.token_id == successor, frames.group_id == group_id))
+            assert removed.rowcount == 1
+        assert not _failed_groups(env, run_id)
     finally:
         db.close()

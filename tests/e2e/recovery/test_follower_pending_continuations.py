@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-import sys
 import time
 from pathlib import Path
 from typing import Any, Literal
@@ -25,6 +24,7 @@ from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.processor import RowProcessor
 from elspeth.engine.work_items import WorkItem
 from elspeth.plugins.transforms.llm.model_catalog import read_openrouter_catalog_snapshot_id
+from tests.helpers.cli_joiner import start_cli_joiner
 
 _Schedule = Literal["both_arrived", "both_quarantined", "nested_fork", "batch_count", "batch_eof", "late_producer"]
 
@@ -197,26 +197,8 @@ def test_follower_finishes_both_children_before_next_leader_intake(
                 ready = conn.execute(select(work.work_item_id, work.token_id).where(work.status == "ready")).tuples().all()
             if len(ready) == 2:
                 offered.update(ready)
-                with log.open("wb") as stream:
-                    child = subprocess.Popen(
-                        [
-                            sys.executable,
-                            "-B",
-                            "-m",
-                            "tests.e2e.recovery.test_follower_pending_continuations" if schedule == "late_producer" else "elspeth.cli",
-                            "join",
-                            run_id,
-                            "-s",
-                            str(settings_path),
-                            "-d",
-                            str(audit),
-                            "-f",
-                            "json",
-                        ],
-                        stdout=stream,
-                        stderr=subprocess.STDOUT,
-                        env={**os.environ, "LITELLM_LOCAL_MODEL_COST_MAP": "True", "TEST_JOIN_MARKERS": str(tmp_path)},
-                    )
+                module = "tests.e2e.recovery.test_follower_pending_continuations" if schedule == "late_producer" else "elspeth.cli"
+                child = start_cli_joiner(tmp_path, run_id, module=module)
                 if schedule == "late_producer":
                     _await_marker(tmp_path / "published")
                     return

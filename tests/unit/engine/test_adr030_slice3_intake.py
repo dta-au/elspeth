@@ -166,7 +166,9 @@ class TestBackdatedAcceptTiming:
         clock.advance(5.0)
         age_barrier_hold(db.engine, work_item_id, seconds_ago=5.0)
         intake_results = processor.run_barrier_intake(ctx)
-        assert intake_results == []
+        [arrival] = intake_results
+        assert (arrival.token.token_id, arrival.outcome, arrival.path) == (token.token_id, None, TerminalPath.BUFFERED)
+        assert processor.run_barrier_intake(ctx) == []
         assert processor.get_aggregation_buffer_count(AGG_NODE) == 1
 
         # T0+9.5: not yet — anchored at T0, not at adoption (T0+5).

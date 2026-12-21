@@ -3339,17 +3339,20 @@ class TestDurableSchedulerResumeDrain:
             ingest_sequence=1,
         )
 
-        # The follower-shaped durable row is not an orphan: it is accepted
-        # from the journal, triggers the count flush with the leader's own
-        # buffered row, and the current row then buffers normally.
+        # The leader reports the follower arrival when it adopts the row,
+        # then flushes the batch and accepts its own new arrival.
         assert [(r.outcome, r.path) for r in second_results] == [
+            (None, TerminalPath.BUFFERED),
             (TerminalOutcome.SUCCESS, TerminalPath.DEFAULT_FLOW),
             (None, TerminalPath.BUFFERED),
         ]
-        assert second_results[0].sink_name == "agg_sink"
-        assert second_results[0].scheduler_pending_sink is True
-        flushed_token_id = second_results[0].token.token_id
-        current_token_id = second_results[1].token.token_id
+        adopted, flushed, current = second_results
+        assert adopted.token.token_id == stray_token.token_id
+        assert flushed.sink_name == "agg_sink"
+        assert flushed.scheduler_pending_sink is True
+        flushed_token_id = flushed.token.token_id
+        current_token_id = current.token.token_id
+        assert current_token_id not in (stray_token.token_id, first_token_id)
 
         from sqlalchemy import select
 

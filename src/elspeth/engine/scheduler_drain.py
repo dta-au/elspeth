@@ -786,6 +786,19 @@ class SchedulerDrainCoordinator:
                     self._active_claim_work_item_id = None
                     self._last_heartbeat_at = None
 
+                # A loss can release a sibling through complete_barrier.
+                # Retain that published identity separately from the new
+                # children that still need the parent's fenced disposition.
+                barrier_arrival = result is None and not child_items
+                if child_items:
+                    unpublished: list[WorkItem] = []
+                    for child in child_items:
+                        if child.published_by_barrier:
+                            self.retain_barrier_child(child, pending_items)
+                        else:
+                            unpublished.append(child)
+                    child_items = unpublished
+
                 if result is not None and is_buffered_scheduler_result(result):
                     for child_item in child_items:
                         self.enqueue_work_item(child_item, pending_items)
@@ -798,7 +811,7 @@ class SchedulerDrainCoordinator:
                     # drain may exit.
                     continue
 
-                if result is None and not child_items:
+                if barrier_arrival:
                     # A barrier arrival (coalesce / row_union / collector, or a
                     # follower's aggregation hold) was recorded by the processor;
                     # anything else is a structural queue hold.

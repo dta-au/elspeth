@@ -6326,7 +6326,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "SchedulerReadModel.follower_results",
         "<non-session-write-connection>",
         "write_connection",
-        "1426b200b055384e",
+        "054bb80f4b33e8ee",
         1,
         None,
     ),
