@@ -72,6 +72,7 @@ from tests.helpers import web_reserve_worker_six as _reserve_worker_six
 from tests.helpers import web_worker_whole_scope_origin as _reserve_worker_whole_scope_origin
 from tests.helpers.tree_gate import iter_gate_files
 from tests.helpers.web_recovery_producer_contract import recovery_cell_contract as _reserve_recovery_cell_contract_uncached
+from tests.helpers.web_reserve_reviewed_order import reviewed_order_failure
 from tests.unit.architecture.test_session_db_mutation_authority import _attach_parents as _attach_session_inventory_parents
 from tests.unit.architecture.test_session_db_mutation_authority import _ProductionWriterCollector
 from tests.unit.core.landscape.test_database_clock_authority import (
@@ -6569,6 +6570,157 @@ _reserve_CANCEL_CONSUMERS = {
 }
 
 
+# Each reviewed attribute write whose target name is computed.
+_reserve_REFLECTIVE_WRITERS = {
+    "src/elspeth/contracts/blobs.py": (("_guard_frozen_attr", "Exception.__setattr__(instance, name, value)"),),
+    "src/elspeth/contracts/declaration_contracts.py": (
+        ("implements_dispatch_site.wrap", "setattr(method, _DISPATCH_SITE_MARKER_ATTR, site_name)"),
+    ),
+    "src/elspeth/contracts/freeze.py": (("freeze_fields", "object.__setattr__(instance, name, frozen)"),),
+    "src/elspeth/engine/executors/state_guard.py": (("stamp_node_state_id", "setattr(exc, _EXCEPTION_NODE_STATE_ID_ATTR, state_id)"),),
+    "src/elspeth/engine/orchestrator/counter_classification.py": (
+        ("apply_counter_increments", "setattr(counters, field_name, getattr(counters, field_name) + 1)"),
+    ),
+    "src/elspeth/engine/orchestrator/outcomes.py": (
+        ("reconcile_sink_write_diversions", "setattr(counters, field_name, getattr(counters, field_name) - diversion_count)"),
+    ),
+    "src/elspeth/plugins/infrastructure/discovery.py": (
+        ("_bind_canonical_module_to_parent", "setattr(parent, child_name, module)"),
+        ("create_dynamic_hookimpl", "setattr(DynamicHookImpl, hook_method_name, decorated_method)"),
+    ),
+    "src/elspeth/plugins/infrastructure/templates.py": (
+        ("_NoFoldCodeGenerator.visit_EvalContextModifier", "setattr(frame.eval_ctx, keyword.key, keyword.value.value)"),
+    ),
+    "src/elspeth/testing/__init__.py": (("make_execution_counters", "setattr(counters, key, value)"),),
+    "src/elspeth/web/composer/protocol.py": (
+        ("ComposerConvergenceError.__setattr__", "super().__setattr__(name, value)"),
+        ("ComposerPluginCrashError.__setattr__", "super().__setattr__(name, value)"),
+        ("ComposerRuntimePreflightError.__setattr__", "super().__setattr__(name, value)"),
+        ("ToolArgumentError.__setattr__", "super().__setattr__(name, value)"),
+    ),
+}
+
+
+def _reserve_reflected_field(call):
+    """Return the written field selector, or ``None`` where it is not the second argument."""
+    receiver = call.func.value if isinstance(call.func, ast.Attribute) else None
+    if isinstance(receiver, ast.Call) and isinstance(receiver.func, ast.Name) and receiver.func.id == "super":
+        return None
+    return call.args[1] if len(call.args) > 1 else None
+
+
+def _reserve_reflective_writers(unit):
+    return Counter(
+        (_symbol(node), ast.unparse(node))
+        for node in ast.walk(unit.tree)
+        if isinstance(node, ast.Call)
+        and (
+            (isinstance(node.func, ast.Name) and node.func.id in {"setattr", "delattr", "__setattr__", "__delattr__"})
+            or (isinstance(node.func, ast.Attribute) and node.func.attr in {"setattr", "delattr", "__setattr__", "__delattr__"})
+        )
+        and not isinstance(_reserve_reflected_field(node), ast.Constant)
+    )
+
+
+def _reserve_reflective_writer_failures(units):
+    failures = []
+    for unit in units:
+        actual, expected = _reserve_reflective_writers(unit), Counter(_reserve_REFLECTIVE_WRITERS.get(unit.path, ()))
+        if actual != expected:
+            changed = (actual - expected) + (expected - actual)
+            failures.extend(f"unknown reflective writer {unit.path}:{symbol}" for symbol in sorted({site[0] for site in changed}))
+    return failures
+
+
+_reserve_CANCEL_TOKENS = frozenset({"COMPOSER_CANCEL_REQUESTED", "COMPOSER_LEASE_LOST", "COMPOSER_SHUTDOWN", "COMPOSER_DEADLINE"})
+# Every reviewed use of a cancellation cause outside its owner: the enclosing
+# symbol and the call, comparison or statement that consumes it.
+_reserve_CANCEL_USES = {
+    "src/elspeth/web/composer_watch_reads.py": (
+        ("ComposerOperationWatchReader.check_cutoff", "asyncio.CancelledError(COMPOSER_LEASE_LOST)"),
+        ("ComposerOperationWatchReader.check_cutoff", "asyncio.CancelledError(COMPOSER_SHUTDOWN)"),
+    ),
+    "src/elspeth/web/sessions/composer_turn.py": (
+        ("<module>", "_COMPOSER_OPERATION_CANCEL_REQUESTED: Final = COMPOSER_CANCEL_REQUESTED"),
+        ("<module>", "_COMPOSER_OPERATION_LEASE_LOST: Final = COMPOSER_LEASE_LOST"),
+        ("<module>", "_COMPOSER_OPERATION_SHUTDOWN: Final = COMPOSER_SHUTDOWN"),
+    ),
+    "src/elspeth/web/sessions/composer_async_worker.py": (
+        ("ComposerAsyncWorker._run_started_under_lease", "asyncio.CancelledError(COMPOSER_SHUTDOWN)"),
+        ("ComposerAsyncWorker._watch", "cancellation.args[0] in (COMPOSER_LEASE_LOST, COMPOSER_SHUTDOWN)"),
+        ("ComposerAsyncWorker._watch", "cancellation.args[0] in (COMPOSER_LEASE_LOST, COMPOSER_SHUTDOWN)"),
+        ("ComposerAsyncWorker._watch", "owner.cancel(COMPOSER_CANCEL_REQUESTED)"),
+        ("ComposerAsyncWorker._watch", "owner.cancel(COMPOSER_LEASE_LOST)"),
+        ("ComposerAsyncWorker._watch", "owner.cancel(COMPOSER_LEASE_LOST)"),
+        ("ComposerAsyncWorker._watch", "owner.cancel(COMPOSER_LEASE_LOST)"),
+        ("ComposerAsyncWorker._watch", "owner.cancel(COMPOSER_SHUTDOWN)"),
+        ("ComposerAsyncWorker.stop", "self._loop_task.cancel(COMPOSER_SHUTDOWN)"),
+        ("ComposerAsyncWorker.stop", "task.cancel(COMPOSER_SHUTDOWN)"),
+    ),
+}
+_reserve_CANCEL_ROUTE_OUTLINES = {
+    "_authority": "return cast(ComposerAsyncOperationAuthority, request.app.state.composer_async_operation_authority)",
+    "cancel_composer_operation": """
+        try:
+            await _verify_session_ownership(session_id, user, request)
+        except HTTPException as exc:
+            raise HTTPException(...) from exc
+        row = await run_sync_in_worker(_authority(request).get, session_id=session_id, operation_id=str(operation_id))
+        if row is None or row.actor_user_id != user.user_id:
+            raise HTTPException(status_code=404, detail=..., headers=...)
+        await run_sync_in_worker(
+            _authority(request).request_cancel,
+            session_id=session_id,
+            operation_id=str(operation_id),
+            cancelled_failure=request_cancelled_error,
+        )
+        ...
+        if result.status in ("queued", "running"):
+            request.app.state.composer_async_worker.signal_local_cancel(session_id=session_id, operation_id=str(operation_id))
+        return result
+    """,
+}
+
+
+def _reserve_cancel_use(node):
+    """Name the enclosing symbol and the expression that consumes ``node``."""
+    consumer = next(ancestor for ancestor in _ancestors(node) if isinstance(ancestor, (ast.Call, ast.Compare, ast.stmt)))
+    return _symbol(node), ast.unparse(consumer)
+
+
+def _reserve_cancel_use_failures(units):
+    indexed = {unit.path: unit for unit in units}
+    failures = []
+    for path, expected in _reserve_CANCEL_USES.items():
+        tree = indexed[path].tree
+        names = {
+            alias.asname or alias.name
+            for statement in ast.walk(tree)
+            if isinstance(statement, ast.ImportFrom)
+            for alias in statement.names
+            if alias.name in _reserve_CANCEL_TOKENS
+        }
+        actual = [
+            _reserve_cancel_use(node)
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.Name, ast.Attribute))
+            and isinstance(node.ctx, ast.Load)
+            and (node.id in names if isinstance(node, ast.Name) else node.attr in _reserve_CANCEL_TOKENS)
+        ]
+        failures.extend(
+            f"cancellation cause use changed {path}:{symbol}"
+            for symbol in sorted({use[0] for use in ((Counter(actual) - Counter(expected)) + (Counter(expected) - Counter(actual)))})
+        )
+    route = indexed[_reserve_CANCEL_ROUTE_PATH]
+    for name, outline in _reserve_CANCEL_ROUTE_OUTLINES.items():
+        function = _reserve_node_at(route, name)
+        if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            failures.append("cancellation route is missing " + name)
+        elif failure := reviewed_order_failure(function, outline):
+            failures.append("cancellation route: " + failure)
+    return failures
+
+
 def _reserve_cancel_route_failures(sources):
     route = sources.get(_reserve_CANCEL_ROUTE_PATH)
     if not isinstance(route, str):
@@ -6635,6 +6787,9 @@ def _reserve_recipe_failures(units):
     cancel_consumer_failures = _reserve_cancel_consumer_failures(sources)
     if cancel_consumer_failures:
         return cancel_consumer_failures
+    cancel_use_failures = _reserve_cancel_use_failures(units)
+    if cancel_use_failures:
+        return cancel_use_failures
     if any(path not in sources for path in _reserve_recipes.SELECTION):
         return ["required transitive recipe source is missing"]
     actual = _reserve_recipes.snapshot({p: sources[p] for p in _reserve_recipes.SELECTION})
@@ -13824,10 +13979,8 @@ class _reserve_ReserveProof:
                 ):
                     object_q = r.qualified_name(n, use=n)
                     object_path, object_kind = protected_owned_objects[object_q]
-                    reviewed_cancel_consumer = (
-                        object_kind == "cancel-token"
-                        and unit.path in _reserve_CANCEL_CONSUMERS
-                        and hashlib.sha256(unit.source.encode("utf-8")).hexdigest() == _reserve_CANCEL_CONSUMERS[unit.path]
+                    reviewed_cancel_consumer = object_kind == "cancel-token" and _reserve_cancel_use(n) in _reserve_CANCEL_USES.get(
+                        unit.path, ()
                     )
                     if unit.path != object_path and not reviewed_cancel_consumer:
                         failures.append("selected mutable supplier object escape " + unit.path)
@@ -14311,14 +14464,7 @@ class _reserve_ReserveProof:
                     failures.append("dynamic protected method extraction " + unit.path)
                 if name not in {"setattr", "delattr", "__setattr__", "__delattr__"}:
                     continue
-                field = n.args[1] if len(n.args) > 1 else None
-                if (
-                    isinstance(n.func, ast.Attribute)
-                    and isinstance(n.func.value, ast.Call)
-                    and isinstance(n.func.value.func, ast.Name)
-                    and (n.func.value.func.id == "super")
-                ):
-                    field = None
+                field = _reserve_reflected_field(n)
                 if isinstance(field, ast.Constant):
                     if field.value in _reserve_PROTECTED | _reserve_DISPATCH_NAMES | {"state"} | {
                         q.rsplit(".", 1)[-1] for q in protected_bindings
@@ -14334,19 +14480,7 @@ class _reserve_ReserveProof:
                             or (target.id != located[1])
                         ):
                             failures.append("unclosed reflected frozen field replacement " + unit.path)
-                else:
-                    symbol = _symbol(n)
-                    matched = False
-                    for key in writer_recipes:
-                        path, registered = key.split(":", 1)
-                        if (
-                            path == unit.path
-                            and registered != "module-bindings"
-                            and (symbol == registered or symbol.startswith(registered + "."))
-                        ):
-                            matched = True
-                    if not matched:
-                        failures.append("unknown reflective writer " + unit.path + ":" + symbol)
+        failures.extend(_reserve_reflective_writer_failures(self.units))
         return failures
 
     def point(self, unit, node, label):

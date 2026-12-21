@@ -1309,6 +1309,88 @@ def test_recovery_standalone_registration_body_is_pinned(old: str, new: str) -> 
     assert _recovery_contract_failures(sources) == [_RECOVERY_STANDALONE_BODY]
 
 
+def _changed_source_unit(units: tuple[fencing.SourceUnit, ...], path: str, old: str, new: str) -> tuple[fencing.SourceUnit, ...]:
+    source = next(unit.source for unit in units if unit.path == path)
+    assert source.count(old) == 1
+    return tuple(fencing._parse_source(path, source.replace(old, new)) if unit.path == path else unit for unit in units)
+
+
+CANCEL_ROUTE = fencing._reserve_CANCEL_ROUTE_PATH
+CANCEL_WORKER = "src/elspeth/web/sessions/composer_async_worker.py"
+
+
+@pytest.mark.parametrize(
+    ("path", "old", "new", "expected"),
+    (
+        (
+            CANCEL_WORKER,
+            "owner.cancel(COMPOSER_CANCEL_REQUESTED)",
+            "owner.cancel(COMPOSER_SHUTDOWN)",
+            f"cancellation cause use changed {CANCEL_WORKER}:ComposerAsyncWorker._watch",
+        ),
+        (
+            CANCEL_WORKER,
+            "owner.cancel(COMPOSER_CANCEL_REQUESTED)",
+            "owner.cancel(COMPOSER_CANCEL_REQUESTED)\n                    foreign(COMPOSER_LEASE_LOST)",
+            f"cancellation cause use changed {CANCEL_WORKER}:ComposerAsyncWorker._watch",
+        ),
+        (
+            TURN,
+            "_COMPOSER_OPERATION_SHUTDOWN: Final = COMPOSER_SHUTDOWN\n",
+            "_COMPOSER_OPERATION_SHUTDOWN: Final = COMPOSER_SHUTDOWN\ndef leak():\n    foreign(COMPOSER_LEASE_LOST)\n",
+            f"cancellation cause use changed {TURN}:leak",
+        ),
+        (
+            CANCEL_ROUTE,
+            "request.app.state.composer_async_operation_authority",
+            "request.app.state.foreign_authority",
+            "cancellation route: _authority departs from its reviewed order at: return cast(",
+        ),
+        (
+            CANCEL_ROUTE,
+            "        _authority(request).request_cancel,",
+            "        foreign(request).request_cancel,",
+            "cancellation route: cancel_composer_operation departs from its reviewed order at: await run_sync_in_worker(",
+        ),
+    ),
+    ids=("cause", "extra-use", "new-symbol", "authority", "receiver"),
+)
+def test_cancellation_uses_are_checked_by_site(path: str, old: str, new: str, expected: str) -> None:
+    units = _source_units((*fencing._reserve_CANCEL_USES, CANCEL_ROUTE))
+    assert fencing._reserve_cancel_use_failures(units) == []
+    failures = fencing._reserve_cancel_use_failures(_changed_source_unit(units, path, old, new))
+    assert len(failures) == 1 and failures[0].startswith(expected), failures
+
+
+@pytest.mark.parametrize(
+    ("path", "old", "new", "symbol"),
+    (
+        (
+            compose.PROPOSALS,
+            "    durable_transition = False\n",
+            '    setattr(lease, "sta" + "tus", None)\n    durable_transition = False\n',
+            "accept_composition_proposal",
+        ),
+        (
+            "src/elspeth/contracts/freeze.py",
+            "object.__setattr__(instance, name, frozen)",
+            "object.__setattr__(instance, name, frozen)\n            object.__setattr__(instance, name, frozen)",
+            "freeze_fields",
+        ),
+    ),
+    ids=("new-writer", "repeated-writer"),
+)
+def test_computed_attribute_writes_are_admitted_by_site(path: str, old: str, new: str, symbol: str) -> None:
+    units = _source_units((*fencing._reserve_REFLECTIVE_WRITERS, compose.PROPOSALS))
+    assert fencing._reserve_reflective_writer_failures(units) == []
+    source = next(unit.source for unit in units if unit.path == path)
+    line = next(line for line in source.splitlines() if old.strip() in line)
+    indent = line[: len(line) - len(line.lstrip())]
+    changed = source.replace(line, "\n".join(indent + part.strip() for part in new.strip().splitlines()), 1)
+    units = tuple(fencing._parse_source(path, changed) if unit.path == path else unit for unit in units)
+    assert fencing._reserve_reflective_writer_failures(units) == [f"unknown reflective writer {path}:{symbol}"]
+
+
 FUTURE_ANNOTATIONS = "from __future__ import annotations\n"
 
 
