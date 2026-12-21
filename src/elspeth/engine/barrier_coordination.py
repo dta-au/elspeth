@@ -300,6 +300,7 @@ class BarrierIntakeCoordinator:
         complete_row_union_fire: Callable[..., None] | None = None,
         released_row_union_items: Callable[..., tuple[WorkItem, ...]] | None = None,
         group_bindings: GroupBindingRegistry,
+        rederive_expand_binding: Callable[[LineageFrame], GroupBinding | None] | None = None,
         settlement_bindings: GroupBindingView | None = None,
         collector_executor: CollectorExecutor | None = None,
         collector_node_ids: Mapping[CollectorName, NodeID] | None = None,
@@ -339,6 +340,7 @@ class BarrierIntakeCoordinator:
         self._complete_row_union_fire = complete_row_union_fire
         self._released_row_union_items = released_row_union_items
         self._group_bindings = group_bindings
+        self._rederive_expand_binding = rederive_expand_binding
         self._collector_executor = collector_executor
         self._collector_node_ids: Mapping[CollectorName, NodeID] = collector_node_ids or {}
         self._require_all_collector_openers: dict[str, str] = {
@@ -628,7 +630,7 @@ class BarrierIntakeCoordinator:
             enclosing = self._settlement.enclosing_frame(
                 run_id=self._run_id,
                 group_id=group_id,
-                closer_for_frame=self._registered_closer_for_frame,
+                closer_for_frame=self.registered_closer_for_frame,
             )
             if enclosing is None:
                 continue
@@ -1712,9 +1714,11 @@ class BarrierIntakeCoordinator:
             run_id=self._run_id, closer_name=closer_name, group_id=group_id, kind=binding.kind, fork_roster=binding.member_roster
         )
 
-    def _registered_closer_for_frame(self, frame: LineageFrame) -> str | None:
-        """The intake registry resolves fork branches and registered expand groups."""
+    def registered_closer_for_frame(self, frame: LineageFrame) -> str | None:
+        """Recover a missing EXPAND registration before walking past a collector."""
         binding = self._group_bindings.binding_for(frame)
+        if binding is None and frame.kind is FrameKind.EXPAND and self._rederive_expand_binding is not None:
+            binding = self._rederive_expand_binding(frame)
         return None if binding is None else binding.closer_name
 
     def _escalated_member_token_id(self, *, failed_group_id: str, enclosing: LineageFrame) -> str:
@@ -1784,7 +1788,7 @@ class BarrierIntakeCoordinator:
             enclosing = self._settlement.enclosing_frame(
                 run_id=self._run_id,
                 group_id=group_id,
-                closer_for_frame=self._registered_closer_for_frame,
+                closer_for_frame=self.registered_closer_for_frame,
             )
             if enclosing is None:
                 del self._failed_group_notes[(closer_name, group_id)]
@@ -1836,12 +1840,14 @@ class BarrierRecoveryCoordinator:
         ) = None,
         complete_recorded_aggregation_failure: Callable[[_FailedFlushDisposition], object] | None = None,
         complete_committed_coalesce_residual: Callable[[CommittedCoalesceResidual, Sequence[TokenWorkItem]], None] | None = None,
+        closer_for_frame: Callable[[LineageFrame], str | None] | None = None,
         collector_executor: CollectorExecutor | None = None,
         collector_node_ids: Mapping[CollectorName, NodeID] | None = None,
     ) -> None:
         self._run_id = run_id
         self._scheduler = scheduler
         self._barrier_restore_reads = barrier_restore_reads
+        self._closer_for_frame = closer_for_frame
         self._collector_executor = collector_executor
         self._collector_node_ids: Mapping[CollectorName, NodeID] = collector_node_ids or {}
         self._execution = execution
@@ -2633,19 +2639,32 @@ class BarrierRecoveryCoordinator:
         # checkpoint scalar is retained as a cross-check (the ledger wins
         # on a reason disagreement). Intake owns delivery of an escalation
         # whose adoption has not committed.
+        # A coalesce can itself be inside a collector. Read both possible
+        # parent kinds with their own lineage checks, never row-union history.
+        loss_kinds = {**dict.fromkeys(coalesce_keys, FrameKind.FORK), **dict.fromkeys(collector_names, FrameKind.EXPAND)}
         durable_group_losses = (
             self._scheduler.list_group_losses(
                 run_id=self._run_id,
-                closer_names=frozenset(coalesce_keys),
+                closer_names=frozenset(loss_kinds),
                 verify_lineage=True,
-                frame_kind=FrameKind.FORK,
+                frame_kind=loss_kinds if collector_names else FrameKind.FORK,
             )
             if self._coalesce_executor is not None
             else []
         )
         effective_coalesce_scalars: dict[tuple[str, str], CoalescePendingScalars] = dict(scalars.coalesce)
+        escalated_members: dict[str, tuple[str, LineageFrame]] = {}
         if self._coalesce_executor is not None:
             for loss in durable_group_losses:
+                # A staged loss is evidence for the group its token opened
+                # even when intake still owes delivery to the parent.
+                if loss.reason == GROUP_FAILED_REASON:
+                    if loss.token_id in escalated_members:
+                        raise AuditIntegrityError(f"Multiple enclosing losses for opener {loss.token_id!r}.")
+                    frame = LineageFrame(kind=loss_kinds[loss.closer_name], group_id=loss.group_id, member_key=loss.member_key)
+                    escalated_members[loss.token_id] = (loss.closer_name, frame)
+                if loss.closer_name in collector_names:
+                    continue
                 # Seeding an undelivered escalation could close the group in
                 # the restore sweep before intake adopts a scheduled sibling.
                 if loss.reason in _ENCLOSING_LOSS_REASONS and loss.adopted_epoch is None:
@@ -2741,6 +2760,8 @@ class BarrierRecoveryCoordinator:
             self._coalesce_executor.restore_from_journal(
                 items=coalesce_items,
                 scalars=effective_coalesce_scalars,
+                escalated_members=escalated_members,
+                closer_for_frame=self._closer_for_frame,
                 state_ids=coalesce_state_ids,
                 attempt_offsets=attempt_offsets,
                 resume_checkpoint_id=restore.resume_checkpoint_id,

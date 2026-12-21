@@ -58,6 +58,7 @@ class _FakeRowResult:
 class _FakeCoalesceOutcome:
     merged_token: TokenInfo | None
     failure_reason: str | None
+    failed_group_id: str | None = None
     coalesce_name: str | None = None
     consumed_tokens: tuple[TokenInfo, ...] = ()
     # A real outcome carries the merge's identity whenever it carries a merged token.
@@ -297,6 +298,7 @@ def _make_failed_coalesce_outcome(
     return _FakeCoalesceOutcome(
         merged_token=None,
         failure_reason=failure_reason,
+        failed_group_id="fg-outcomes-test" if not consumed_tokens else None,
         coalesce_name=coalesce_name,
         consumed_tokens=consumed_tokens,
     )
@@ -1473,7 +1475,10 @@ class TestHandleCoalesceTimeouts:
         assert counters.rows_failed == 0
         assert counters.rows_coalesced == 0
         assert processor.mark_blocked_barrier_terminal_calls == []
-        assert processor.settle_failed_coalesce_group_calls == []
+        [call] = processor.settle_failed_coalesce_group_calls
+        assert call["consumed_tokens"] == ()
+        assert call["group_id"] == "fg-outcomes-test"
+        assert call["failure_reason"] == "best_effort_timeout_no_arrivals"
         assert processor.process_token_calls == []
 
 

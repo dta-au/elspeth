@@ -114,6 +114,7 @@ def _terminalize_swept_coalesce_failure(
     processor: CoalesceCompletionPort,
     *,
     barrier_key: str,
+    failed_group_id: str | None,
     consumed_tokens: tuple[TokenInfo, ...],
     failure_reason: str,
     counters: ExecutionCounters,
@@ -157,12 +158,12 @@ def _terminalize_swept_coalesce_failure(
     written only if a straggler later arrives, whose late-arrival result then
     carries the group's one count (``CoalesceOutcome.first_failure_evidence``).
     """
-    if not consumed_tokens:
-        return
     # META-38: the closer's own group id is the caller's fact — the consumed
     # branches' FORK group, found by SEARCH (a collector release inside the
     # branch carries its release-group frame above the FORK frame).
-    fork_group_id = path_fork_group_id(consumed_tokens[0].lineage_path)
+    fork_group_id = path_fork_group_id(consumed_tokens[0].lineage_path) if consumed_tokens else failed_group_id
+    if not consumed_tokens and not fork_group_id:
+        raise OrchestrationInvariantError(f"Coalesce barrier {barrier_key!r} sweep has no arrived member or failed fork group id.")
     if fork_group_id is None:
         raise OrchestrationInvariantError(
             f"Coalesce barrier {barrier_key!r} sweep: consumed token {consumed_tokens[0].token_id!r} carries no FORK "
@@ -479,6 +480,7 @@ def handle_coalesce_timeouts(
                 _terminalize_swept_coalesce_failure(
                     processor,
                     barrier_key=str(coalesce_name),
+                    failed_group_id=outcome.failed_group_id,
                     consumed_tokens=consumed_tokens,
                     failure_reason=outcome.failure_reason,
                     counters=counters,
@@ -597,6 +599,7 @@ def flush_coalesce_pending(
             _terminalize_swept_coalesce_failure(
                 processor,
                 barrier_key=str(outcome.coalesce_name),
+                failed_group_id=outcome.failed_group_id,
                 consumed_tokens=tuple(outcome.consumed_tokens),
                 failure_reason=outcome.failure_reason,
                 counters=counters,
