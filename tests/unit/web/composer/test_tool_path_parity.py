@@ -21,8 +21,8 @@ from tests.helpers.composer_effect_origins import effect_binder
 from tests.unit.web.composer.tool_parity import (
     Admission,
     ArgumentErrorFields,
+    ParitySurface,
     ToolParityFixture,
-    ToolPath,
     blobs,
     generation,
     outputs,
@@ -40,16 +40,16 @@ FIXTURES = tuple(fixture for plane in FIXTURE_PLANES for fixture in plane.FIXTUR
 def _execute(
     tool_name: str,
     arguments: dict[str, object],
-    path: ToolPath,
+    path: ParitySurface,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    if path is ToolPath.DISCOVERY:
+    if path == ParitySurface.DISCOVERY:
         return execute_discovery_tool_with_context(tool_name, arguments, state, context)
-    flags = {}
-    if path in (ToolPath.APPROVAL_REPLAY, ToolPath.AUDITED):
+    flags: dict[str, bool] = {}
+    if path in (ParitySurface.APPROVAL_REPLAY, ParitySurface.AUDITED):
         flags.update(validate_arguments=True, require_data_dir_for_paths=True)
-    if path is ToolPath.AUDITED:
+    if path == ParitySurface.AUDITED:
         flags["raise_schema_argument_errors"] = True
     origin = context.effect_origin
     if type(origin) is ComposerToolCall:
@@ -99,7 +99,7 @@ def _execute(
 
 def run_parity_case(
     fixture: ToolParityFixture,
-    path: ToolPath,
+    path: ParitySurface,
     *,
     valid: bool,
     request: pytest.FixtureRequest,
@@ -198,7 +198,10 @@ def run_parity_case(
 @pytest.mark.parametrize(
     ("fixture", "path", "valid"),
     [
-        pytest.param(fixture, path, valid, id=f"{fixture.tool_name}-{path}-{'valid' if valid else 'invalid'}")
+        # The dictionary constructs equal surface values independently of the fixture constants.
+        pytest.param(
+            fixture, ParitySurface(path.path, path.carrier), valid, id=f"{fixture.tool_name}-{path}-{'valid' if valid else 'invalid'}"
+        )
         for fixture in FIXTURES
         for path in fixture.paths
         for valid in (True, False)
@@ -206,7 +209,7 @@ def run_parity_case(
 )
 def test_tool_path_parity(
     fixture: ToolParityFixture,
-    path: ToolPath,
+    path: ParitySurface,
     valid: bool,
     request: pytest.FixtureRequest,
     monkeypatch: pytest.MonkeyPatch,

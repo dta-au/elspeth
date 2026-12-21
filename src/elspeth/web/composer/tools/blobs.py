@@ -105,7 +105,6 @@ from elspeth.web.composer.tools._common import (
     _failure_result,
     _mutation_result,
     _options_with_default_prompt_template_review,
-    _validate_mutation_arguments,
     review_reconciliation_failure_message,
 )
 from elspeth.web.composer.tools.binding import ReceivedToolArguments, bind_arguments
@@ -2317,18 +2316,6 @@ _CREATE_BLOB_DECLARATION = ToolDeclaration(
 )
 
 
-def _validated_blob_update(arguments: object) -> UpdateBlobArgumentsModel:
-    try:
-        return UpdateBlobArgumentsModel.model_validate(arguments)
-    except PydanticValidationError as exc:
-        raise ToolArgumentError(
-            argument="update_blob arguments",
-            expected="object conforming to UpdateBlobArgumentsModel",
-            actual_type=type(exc).__name__,
-            category=ToolArgumentErrorCategory.MODEL_VALIDATION,
-        ) from exc
-
-
 def _blob_update_bytes(validated: UpdateBlobArgumentsModel) -> bytes:
     try:
         return validated.content.encode("utf-8")
@@ -2360,7 +2347,9 @@ def _blob_replacement_record(
     )
 
 
-def admit_blob_mutation(tool_name: str, arguments: object, state: CompositionState, context: ToolContext) -> ToolResult | None:
+def admit_blob_mutation(
+    tool_name: str, arguments: ReceivedToolArguments, state: CompositionState, context: ToolContext
+) -> ToolResult | None:
     """Observe update/delete prerequisites without invoking either effect handler.
 
     None means stageable admission, including identical content. Only an
@@ -2371,18 +2360,26 @@ def admit_blob_mutation(tool_name: str, arguments: object, state: CompositionSta
     if tool_name not in {"update_blob", "delete_blob"}:
         raise AuditIntegrityError("blob admission requires update_blob or delete_blob")
     deleting = tool_name == "delete_blob"
-    deletion_arguments = _validate_mutation_arguments(BlobIdArgumentsModel, arguments, "delete_blob arguments") if deleting else None
-    if context.session_engine is None or context.session_id is None:
-        return _failure_result(state, "Blob tools require session context.")
-    if context.data_dir is None:
-        return _failure_result(state, "Blob tools require data_dir for storage.")
-    if deletion_arguments is not None:
-        blob_id = deletion_arguments.blob_id
+    declaration = _DELETE_BLOB_DECLARATION if deleting else _UPDATE_BLOB_DECLARATION
+    bound = declaration.binding.admit(tool_name, arguments, state, context, default_effects=declaration.default_effects())
+    if bound.arguments is None:
+        # A precondition refusal carries only its result, with no effect handler.
+        return bound.run(state, context)
+    if deleting:
+        if not isinstance(bound.arguments, BlobIdArgumentsModel):
+            raise AuditIntegrityError("delete_blob preview requires admitted blob ID arguments")
+        # Delete validates its selector before checking storage. Update's
+        # binding checks storage before validating the replacement.
+        refusal = _blob_storage_precondition(state, context)
+        if refusal is not None:
+            return refusal
         update_arguments = None
     else:
-        update_arguments = _validated_blob_update(arguments)
-        blob_id = update_arguments.blob_id
-    selector = canonical_resource_uuid(blob_id)
+        if not isinstance(bound.arguments, UpdateBlobArgumentsModel):
+            raise AuditIntegrityError("update_blob preview requires admitted replacement arguments")
+        update_arguments = bound.arguments
+    assert context.session_engine is not None and context.session_id is not None and context.data_dir is not None
+    selector = canonical_resource_uuid(bound.arguments.blob_id)
     if selector is None:
         return _failure_result(state, _BLOB_ID_UUID_ERROR)
     blob_id = selector

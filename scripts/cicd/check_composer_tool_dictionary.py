@@ -1,0 +1,229 @@
+"""G4 named-base inventory check; requires an explicit integration base."""
+
+from __future__ import annotations
+
+import argparse
+import subprocess
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+import yaml
+
+from elspeth.web.composer.tool_dictionary.owners import ToolId
+from elspeth.web.composer.tool_dictionary.yaml_contracts import (
+    WITNESS_ROOT,
+    Backlog,
+    EntryDocument,
+    ReviewedClaim,
+    parse_backlog_text,
+    parse_entry_text,
+)
+
+BACKLOG_PATH = "config/cicd/composer-tool-contract-backlog.yaml"
+CHECKER_PATH = "scripts/cicd/check_composer_tool_dictionary.py"
+
+
+@dataclass(frozen=True, slots=True)
+class BaseComparison:
+    named_ref: str
+    base_commit: str
+    merge_base: str
+    bootstrap: bool
+    added: frozenset[str]
+    removed: frozenset[str]
+
+
+def _git(repo: Path, *args: str) -> bytes:
+    result = subprocess.run(("git", "-C", str(repo), *args), capture_output=True, check=False)
+    if result.returncode:
+        raise ValueError(f"git {args[0]} failed with exit {result.returncode}")
+    return result.stdout
+
+
+def _members(backlog: Backlog) -> frozenset[str]:
+    return frozenset(f"{member.tool.value}/{member.claim.claim_id}" for member in backlog.outstanding)
+
+
+def _base_blob(repo: Path, commit: str, path: str) -> bytes | None:
+    if path == BACKLOG_PATH:
+        subject = "base backlog"
+    elif path == CHECKER_PATH:
+        subject = "base dictionary checker"
+    elif path.startswith(f"{WITNESS_ROOT}/"):
+        subject = "base exception witness"
+    else:
+        subject = "base claim file"
+    try:
+        listing = _git(repo, "ls-tree", "-z", commit, "--", path)
+    except ValueError as exc:
+        raise ValueError(f"{subject} unreadable") from exc
+    if not listing:
+        return None
+    try:
+        header, found_path = listing.removesuffix(b"\0").split(b"\t", 1)
+        mode, object_type, oid = header.decode("ascii").split(" ")
+        listed_path = found_path.decode("utf-8")
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError(f"{subject} unreadable") from exc
+    if listed_path != path or mode != "100644" or object_type != "blob":
+        raise ValueError(f"{subject} is not a regular blob")
+    try:
+        return _git(repo, "cat-file", "blob", oid)
+    except ValueError as exc:
+        raise ValueError(f"{subject} unreadable") from exc
+
+
+def base_witness_reader(repo: Path, commit: str) -> Callable[[ToolId, str], bytes | None]:
+    """Read exception witnesses from one verified commit; the parser's shared envelope decoder checks their identities."""
+
+    def read(namespace: ToolId, case: str) -> bytes | None:
+        return _base_blob(repo, commit, f"{WITNESS_ROOT}/{namespace.value}/{case}.json")
+
+    return read
+
+
+def compare_named_base(
+    repo: Path,
+    named_ref: str,
+    current_bytes: bytes,
+    *,
+    current_entries: tuple[EntryDocument, ...] = (),
+) -> BaseComparison:
+    """Derive bootstrap from the checker's absence at the unique merge base."""
+    if not named_ref or named_ref.startswith("-"):
+        raise ValueError("base ref unavailable")
+    try:
+        base_commit = _git(repo, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{named_ref}^{{commit}}").decode().strip()
+    except ValueError as exc:
+        raise ValueError("base ref unavailable") from exc
+    head = _git(repo, "rev-parse", "--verify", "HEAD^{commit}").decode().strip()
+    bases = _git(repo, "merge-base", "--all", head, base_commit).decode().splitlines()
+    if len(bases) != 1:
+        raise ValueError("base history has no unique merge base")
+    merge_base = bases[0]
+    checker = _base_blob(repo, merge_base, CHECKER_PATH)
+    replacements = tuple(
+        (f"{replacement.old.namespace.value}/{replacement.old.claim_id}", f"{entry.namespace.value}/{claim.id}")
+        for entry in current_entries
+        for claim in entry.claims
+        if isinstance(claim, ReviewedClaim)
+        for replacement in claim.replaces
+    )
+    if checker is None:
+        if replacements:
+            old, new = replacements[0]
+            raise ValueError(f"replacement has no dictionary base: {old} -> {new}")
+        return BaseComparison(
+            named_ref, base_commit, merge_base, True, _members(parse_backlog_text(current_bytes.decode("utf-8"))), frozenset()
+        )
+    raw = _base_blob(repo, merge_base, BACKLOG_PATH)
+    if raw is None:
+        raise ValueError("base has the dictionary checker but no backlog")
+    try:
+        previous = parse_backlog_text(raw.decode("utf-8"))
+        current = parse_backlog_text(current_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, yaml.YAMLError, ValueError) as exc:
+        raise ValueError("base backlog unreadable or current backlog invalid") from exc
+    old_members, new_members = _members(previous), _members(current)
+    added, removed = new_members - old_members, old_members - new_members
+    retained = old_members & new_members
+    carried_replacements: set[tuple[str, str]] = set()
+    read_base_witness = base_witness_reader(repo, merge_base)
+    for entry in current_entries:
+        base_path = f"config/cicd/composer-tool-contracts/{entry.namespace.value}.yaml"
+        old_entry_raw = _base_blob(repo, merge_base, base_path)
+        if old_entry_raw is None:
+            if any(member.startswith(f"{entry.namespace.value}/") for member in old_members):
+                raise ValueError("retained base claim has no entry file")
+            continue
+        try:
+            old_entry = parse_entry_text(old_entry_raw.decode("utf-8"), entry.namespace.value, witness_reader=read_base_witness)
+        except (UnicodeDecodeError, yaml.YAMLError, ValueError) as exc:
+            raise ValueError(f"base claim file unreadable: {exc}") from exc
+        old_claims = {claim.id: claim for claim in old_entry.claims}
+        for claim in entry.claims:
+            previous_claim = old_claims.get(claim.id)
+            identity = f"{entry.namespace.value}/{claim.id}"
+            if previous_claim is None and identity in retained:
+                raise ValueError(f"retained claim absent from base entry: {identity}")
+            if previous_claim is not None and previous_claim != claim:
+                raise ValueError(f"claim meaning changed: {identity}")
+            if isinstance(previous_claim, ReviewedClaim):
+                carried_replacements.update(
+                    (f"{replacement.old.namespace.value}/{replacement.old.claim_id}", identity) for replacement in previous_claim.replaces
+                )
+    # A relation is the whole (old, new) pair: one old may split into several new claims and one new claim may merge
+    # several old ones, so only an exact repeated pair is a duplicate.
+    seen_replacements: set[tuple[str, str]] = set()
+    for old, new in replacements:
+        if (old, new) in seen_replacements:
+            raise ValueError(f"duplicate replacement pair: {old} -> {new}")
+        seen_replacements.add((old, new))
+    valid_replacements: set[str] = set()
+    replaced_old: set[str] = set()
+    for old, new in replacements:
+        if (old, new) in carried_replacements:
+            continue
+        if old not in removed or new not in added:
+            raise ValueError(f"replacement must pair a removed base claim with an added current claim: {old} -> {new}")
+        old_tool, _ = old.split("/", 1)
+        old_path = f"config/cicd/composer-tool-contracts/{old_tool}.yaml"
+        old_raw = _base_blob(repo, merge_base, old_path)
+        if old_raw is None:
+            raise ValueError("replacement old claim has no base entry")
+        try:
+            old_entry = parse_entry_text(old_raw.decode("utf-8"), old_tool, witness_reader=read_base_witness)
+        except (UnicodeDecodeError, yaml.YAMLError, ValueError) as exc:
+            raise ValueError(f"replacement base entry unreadable: {exc}") from exc
+        if old not in {f"{old_tool}/{claim.id}" for claim in old_entry.claims}:
+            raise ValueError(f"replacement old claim absent from base entry: {old} -> {new}")
+        valid_replacements.add(new)
+        replaced_old.add(old)
+    old_notes = {f"{note.tool.value}/{note.claim.claim_id}": note for note in previous.additions}
+    new_notes = {f"{note.tool.value}/{note.claim.claim_id}": note for note in current.additions}
+    if old_notes.keys() - new_notes.keys():
+        raise ValueError("carried addition note removed")
+    if any(old_notes[identity] != new_notes[identity] for identity in old_notes.keys() & new_notes.keys()):
+        raise ValueError("carried addition note changed")
+    additions = set(new_notes)
+    if removed - replaced_old:
+        raise ValueError(f"backlog members changed: added {sorted(added)}; removed {sorted(removed)}")
+    if additions - old_notes.keys() != added - valid_replacements:
+        raise ValueError(f"unreviewed backlog additions: {sorted(added - valid_replacements)}")
+    if added - valid_replacements - additions:
+        raise ValueError(f"backlog members changed: added {sorted(added)}; removed {sorted(removed)}")
+    return BaseComparison(named_ref, base_commit, merge_base, False, added, removed)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dictionary-base", required=True)
+    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[2])
+    args = parser.parse_args(argv)
+    root: Path = args.root.resolve()
+    sys.path.insert(0, str(root))
+    from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
+
+    from elspeth.web.composer.tool_dictionary.checker import check_inventory
+    from elspeth.web.composer.tool_dictionary.yaml_contracts import parse_backlog, parse_entry, parse_shared
+
+    entries_dir = root / "config/cicd/composer-tool-contracts"
+    try:
+        current_path = root / BACKLOG_PATH
+        current = parse_backlog(current_path)
+        parse_shared(entries_dir / "shared.yaml")
+        entries = tuple(parse_entry(path) for path in sorted(entries_dir.glob("*.yaml")) if path.name != "shared.yaml")
+        records = check_inventory(snapshot_live_registrars(), entries, current)
+        comparison = compare_named_base(root, args.dictionary_base, current_path.read_bytes(), current_entries=entries)
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        print(f"dictionary G4 failed: {exc}", file=sys.stderr)
+        return 1
+    print(f"named_ref={comparison.named_ref} resolved={comparison.base_commit} merge_base={comparison.merge_base}")
+    print(f"inventory_only={len(records)} bootstrap={comparison.bootstrap} added={len(comparison.added)} removed={len(comparison.removed)}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

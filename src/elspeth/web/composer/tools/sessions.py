@@ -695,8 +695,13 @@ def build_set_pipeline_candidate(
     context: ToolContext,
 ) -> SetPipelineCandidate:
     """Admit raw planner arguments and construct a candidate without persisting it."""
-    validated = _validate_mutation_arguments(SetPipelineArgumentsModel, dict(arguments), "set_pipeline arguments")
-    return _build_set_pipeline_candidate(validated, state, context)
+    declaration = _SET_PIPELINE_DECLARATION
+    bound = declaration.binding.admit(
+        declaration.name, ReceivedToolArguments(arguments), state, context, default_effects=declaration.default_effects()
+    )
+    if not isinstance(bound.arguments, SetPipelineArgumentsModel):
+        raise AuditIntegrityError("set_pipeline candidate requires admitted pipeline arguments")
+    return _build_set_pipeline_candidate(bound.arguments, state, context)
 
 
 def _build_set_pipeline_candidate(

@@ -1,0 +1,383 @@
+"""Closed YAML grammar for reviewed Composer inventory obligations."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+
+import yaml
+from pydantic import JsonValue, TypeAdapter
+
+from elspeth.web.composer.tool_dictionary.owners import PythonOwnerRef, SymbolRef, ToolId
+from elspeth.web.composer.tool_dictionary.records import ClaimRef, ObservationRef, RequirementKind, SharedNamespace
+from elspeth.web.composer.yaml_importer import _UniqueKeySafeLoader
+
+WITNESS_ROOT = "tests/fixtures/composer_tool_contracts/observed"
+_JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
+
+
+@dataclass(frozen=True, slots=True)
+class InventoryClaim:
+    id: str
+    ruling: str
+
+
+@dataclass(frozen=True, slots=True)
+class Replacement:
+    old: ClaimRef
+
+
+@dataclass(frozen=True, slots=True)
+class CaseInputs:
+    semantic_json: str
+    none_json: str
+    openai_strict_json: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ObservationBinding:
+    case_id: str
+    variant_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewedCase:
+    id: str
+    recipe: str
+    assertion_id: str
+    inputs: CaseInputs
+    observation_bindings: tuple[ObservationBinding, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ExceptionDefinition:
+    id: str
+    witness_case: str
+    witness_variants: tuple[str, ...]
+    witness_assertion: str
+    retirement_assertion: str
+    retirement_condition: str
+
+
+class ClaimSelector(StrEnum):
+    GRAPH_MUTATIONS = "graph_mutations"
+    WEB_PLANNER_FRAMING = "web_planner_framing"
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewedClaim:
+    id: str
+    kind: RequirementKind
+    rule: str
+    ruling: str
+    implementation_owner: PythonOwnerRef
+    assertion_id: str
+    replaces: tuple[Replacement, ...]
+    cases: tuple[ReviewedCase, ...]
+    exceptions: tuple[ExceptionDefinition, ...]
+    applies: ClaimSelector | None = None
+
+
+type Claim = InventoryClaim | ReviewedClaim
+
+
+@dataclass(frozen=True, slots=True)
+class EntryDocument:
+    namespace: ToolId
+    claims: tuple[Claim, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class SharedDocument:
+    namespace: SharedNamespace
+    claims: tuple[ReviewedClaim, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class BacklogMember:
+    tool: ToolId
+    claim: ClaimRef
+
+
+@dataclass(frozen=True, slots=True)
+class AdditionNote:
+    tool: ToolId
+    claim: ClaimRef
+    reason: str
+    ruling: str
+
+
+@dataclass(frozen=True, slots=True)
+class Backlog:
+    outstanding: tuple[BacklogMember, ...]
+    additions: tuple[AdditionNote, ...]
+
+
+def _load_document(text: str) -> JsonValue:
+    """Only JSON-shaped values may enter the grammar, including inside nested YAML sequences."""
+    return _JSON.validate_python(yaml.load(text, Loader=_UniqueKeySafeLoader), strict=True)
+
+
+def _object(value: JsonValue, fields: frozenset[str], required: frozenset[str]) -> dict[str, JsonValue]:
+    if type(value) is not dict:
+        raise ValueError("expected YAML mapping with string keys")
+    if not required <= value.keys() or not value.keys() <= fields:
+        raise ValueError(f"unexpected or missing YAML fields: {sorted(set(value) ^ set(required))}")
+    return value
+
+
+def _string(value: JsonValue) -> str:
+    if type(value) is not str or not value.strip():
+        raise ValueError("expected nonempty YAML string")
+    return value
+
+
+def _sequence(value: JsonValue) -> list[JsonValue]:
+    if type(value) is not list:
+        raise ValueError("expected YAML sequence")
+    return value
+
+
+def _claim_ref(value: JsonValue) -> ClaimRef:
+    row = _object(value, frozenset({"namespace", "claim_id"}), frozenset({"namespace", "claim_id"}))
+    name = _string(row["namespace"])
+    namespace = SharedNamespace.SHARED if name == "shared" else ToolId(name)
+    return ClaimRef(namespace, _string(row["claim_id"]))
+
+
+def _owner(value: JsonValue) -> PythonOwnerRef:
+    row = _object(value, frozenset({"module", "qualname", "selector"}), frozenset({"module", "qualname"}))
+    selector = tuple(_string(item) for item in _sequence(row["selector"])) if "selector" in row else ()
+    return PythonOwnerRef(SymbolRef(_string(row["module"]), _string(row["qualname"])), selector)
+
+
+def _case(value: JsonValue) -> ReviewedCase:
+    row = _object(
+        value,
+        frozenset({"id", "recipe", "assertion", "inputs", "observation_bindings"}),
+        frozenset({"id", "recipe", "assertion", "inputs", "observation_bindings"}),
+    )
+    inputs = _object(row["inputs"], frozenset({"semantic_json", "none_json", "openai_strict_json"}), frozenset({"semantic_json"}))
+    semantic = _string(inputs["semantic_json"])
+    none = _string(inputs["none_json"]) if "none_json" in inputs else semantic
+    strict = _string(inputs["openai_strict_json"]) if "openai_strict_json" in inputs else None
+    case_id = _string(row["id"])
+    bindings: list[ObservationBinding] = []
+    seen: set[ObservationBinding] = set()
+    for value in _sequence(row["observation_bindings"]):
+        binding = _object(value, frozenset({"case_id", "variant_id"}), frozenset({"case_id", "variant_id"}))
+        ref = ObservationBinding(_string(binding["case_id"]), _string(binding["variant_id"]))
+        if ref in seen:
+            raise ValueError(f"duplicate observation binding: {case_id}: {ref.case_id}/{ref.variant_id}")
+        seen.add(ref)
+        bindings.append(ref)
+    return ReviewedCase(case_id, _string(row["recipe"]), _string(row["assertion"]), CaseInputs(semantic, none, strict), tuple(bindings))
+
+
+def _unique_json_object(pairs: list[tuple[str, JsonValue]]) -> dict[str, JsonValue]:
+    keys = [key for key, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise ValueError("duplicate JSON object key")
+    return dict(pairs)
+
+
+def _refuse_json_constant(token: str) -> JsonValue:
+    raise ValueError(f"non-JSON constant {token}")
+
+
+_ENVELOPE_FIELDS = frozenset({"schema_version", "tool", "case_id", "observed_on", "variants"})
+_ENVELOPE_REQUIRED = frozenset({"schema_version", "tool", "case_id", "variants"})
+# The variant body (path ... steps) is decoded by the later observation-meaning records; identity needs variant_id.
+_VARIANT_FIELDS = frozenset({"variant_id", "path", "dialect", "admission", "lifecycle", "offer_profile", "steps"})
+
+
+def decode_witness_identities(raw: bytes, tool: ToolId, case_id: str) -> frozenset[ObservationRef]:
+    """The one strict decoder of a case-file observation envelope's identities, for every witness reader."""
+    try:
+        document: JsonValue = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_json_object, parse_constant=_refuse_json_constant)
+        envelope = _object(document, _ENVELOPE_FIELDS, _ENVELOPE_REQUIRED)
+        if type(envelope["schema_version"]) is not int or envelope["schema_version"] != 1:
+            raise ValueError("unsupported schema version")
+        if "observed_on" in envelope:
+            _string(envelope["observed_on"])
+        variants = _sequence(envelope["variants"])
+        if not variants:
+            raise ValueError("no variants")
+        variant_ids = [_string(_object(item, _VARIANT_FIELDS, frozenset({"variant_id"}))["variant_id"]) for item in variants]
+        envelope_tool, envelope_case = _string(envelope["tool"]), _string(envelope["case_id"])
+    except ValueError as exc:
+        raise ValueError(f"exception witness is not an observation envelope: {tool.value}/{case_id}: {exc}") from exc
+    if envelope_tool != tool.value or envelope_case != case_id:
+        raise ValueError(f"exception witness envelope identity differs from its path: {tool.value}/{case_id}")
+    identities = frozenset(ObservationRef(tool, case_id, variant_id) for variant_id in variant_ids)
+    if len(identities) != len(variant_ids):
+        raise ValueError(f"duplicate witness variant identity: {tool.value}/{case_id}")
+    return identities
+
+
+def _filesystem_witness_reader(source_root: Path | None) -> Callable[[ToolId, str], bytes | None]:
+    def read(namespace: ToolId, case: str) -> bytes | None:
+        if source_root is None:
+            return None
+        path = source_root / WITNESS_ROOT / namespace.value / f"{case}.json"
+        return path.read_bytes() if path.is_file() else None
+
+    return read
+
+
+def _exception(
+    value: JsonValue, namespace: ToolId, source_root: Path | None, witness_reader: Callable[[ToolId, str], bytes | None] | None
+) -> ExceptionDefinition:
+    fields = frozenset({"id", "witness_case", "witness_variants", "witness_assertion", "retirement_assertion", "retirement_condition"})
+    row = _object(value, fields, fields)
+    case = _string(row["witness_case"])
+    variants = tuple(_string(item) for item in _sequence(row["witness_variants"]))
+    if len(set(variants)) != len(variants):
+        raise ValueError(f"duplicate requested witness variant: {namespace.value}/{case}")
+    raw = (witness_reader or _filesystem_witness_reader(source_root))(namespace, case)
+    if not variants or raw is None:
+        raise ValueError("exception witness observation missing")
+    witnessed = decode_witness_identities(raw, namespace, case)
+    missing = [variant for variant in variants if ObservationRef(namespace, case, variant) not in witnessed]
+    if missing:
+        raise ValueError(f"missing witness variants: {namespace.value}/{case}: {', '.join(missing)}")
+    return ExceptionDefinition(
+        _string(row["id"]),
+        case,
+        variants,
+        _string(row["witness_assertion"]),
+        _string(row["retirement_assertion"]),
+        _string(row["retirement_condition"]),
+    )
+
+
+def parse_entry(path: Path) -> EntryDocument:
+    return parse_entry_text(path.read_text(encoding="utf-8"), path.stem, source_root=path.parents[3])
+
+
+def parse_shared(path: Path) -> SharedDocument:
+    if path.stem != "shared":
+        raise ValueError("shared document has wrong stem")
+    document = parse_entry_text(path.read_text(encoding="utf-8"), "shared", source_root=path.parents[3])
+    if any(not isinstance(claim, ReviewedClaim) or claim.applies is None for claim in document.claims):
+        raise ValueError("shared claims require a selector and reviewed claim shape")
+    return SharedDocument(SharedNamespace.SHARED, tuple(claim for claim in document.claims if isinstance(claim, ReviewedClaim)))
+
+
+def parse_entry_text(
+    text: str, stem: str, *, source_root: Path | None = None, witness_reader: Callable[[ToolId, str], bytes | None] | None = None
+) -> EntryDocument:
+    root = _object(
+        _load_document(text),
+        frozenset({"schema_version", "namespace", "claims"}),
+        frozenset({"schema_version", "namespace", "claims"}),
+    )
+    if type(root["schema_version"]) is not int or root["schema_version"] != 1:
+        raise ValueError("unsupported schema version")
+    namespace = ToolId(_string(root["namespace"]))
+    if namespace.value != stem:
+        raise ValueError(f"entry stem/namespace mismatch: {stem} != {namespace.value}")
+    claims: list[Claim] = []
+    for value in _sequence(root["claims"]):
+        row = _object(
+            value,
+            frozenset({"id", "kind", "ruling", "rule", "implementation_owner", "assertion", "replaces", "cases", "exceptions", "applies"}),
+            frozenset({"id", "kind", "ruling"}),
+        )
+        claim_id = _string(row["id"])
+        kind = _string(row["kind"])
+        if kind == "inventory":
+            if row.keys() != {"id", "kind", "ruling"} or claim_id != "qualification.complete":
+                raise ValueError("inventory claim has only id, kind and ruling")
+            claims.append(InventoryClaim(claim_id, _string(row["ruling"])))
+            continue
+        if kind not in RequirementKind:
+            raise ValueError(f"unknown claim kind: {kind}")
+        if not {"rule", "implementation_owner", "assertion"} <= row.keys():
+            raise ValueError("reviewed claim requires rule, owner and assertion")
+        replacements = tuple(Replacement(_claim_ref(item)) for item in _sequence(row["replaces"])) if "replaces" in row else ()
+        if replacements and namespace.value == "shared":
+            raise ValueError(f"shared claim cannot replace a backlog member: {claim_id}")
+        replaced: set[ClaimRef] = set()
+        for replacement in replacements:
+            old = replacement.old
+            if old in replaced:
+                raise ValueError(f"duplicate replacement pair: {old.namespace.value}/{old.claim_id} -> {namespace.value}/{claim_id}")
+            replaced.add(old)
+        cases = tuple(_case(item) for item in _sequence(row["cases"])) if "cases" in row else ()
+        case_ids: set[str] = set()
+        for case in cases:
+            if case.id in case_ids:
+                raise ValueError(f"duplicate case id: {namespace.value}/{claim_id}: {case.id}")
+            case_ids.add(case.id)
+        exception_rows = _sequence(row["exceptions"]) if "exceptions" in row else []
+        # A witness observation is (tool, case, variant); the shared namespace is not a tool, and this grammar's
+        # exception carries no per-observation tool, so a shared exception has no observation identity to check.
+        if exception_rows and namespace.value == "shared":
+            raise ValueError(f"shared claim exception has no tool for its witness observation: {claim_id}")
+        exceptions = tuple(_exception(item, namespace, source_root, witness_reader) for item in exception_rows)
+        exception_ids: set[str] = set()
+        for exception in exceptions:
+            if exception.id in exception_ids:
+                raise ValueError(f"duplicate exception id: {namespace.value}/{claim_id}: {exception.id}")
+            exception_ids.add(exception.id)
+        if "applies" in row:
+            selector_row = _object(row["applies"], frozenset({"selector"}), frozenset({"selector"}))
+            applies = ClaimSelector(_string(selector_row["selector"]))
+        else:
+            applies = None
+        if (namespace.value == "shared") != (applies is not None):
+            raise ValueError("only shared claims use the closed selector")
+        claims.append(
+            ReviewedClaim(
+                claim_id,
+                RequirementKind(kind),
+                _string(row["rule"]),
+                _string(row["ruling"]),
+                _owner(row["implementation_owner"]),
+                _string(row["assertion"]),
+                replacements,
+                cases,
+                exceptions,
+                applies,
+            )
+        )
+    if len(claims) != len({claim.id for claim in claims}):
+        raise ValueError("duplicate claim identity")
+    return EntryDocument(namespace, tuple(claims))
+
+
+def parse_backlog(path: Path) -> Backlog:
+    return parse_backlog_text(path.read_text(encoding="utf-8"))
+
+
+def parse_backlog_text(text: str) -> Backlog:
+    root = _object(
+        _load_document(text),
+        frozenset({"schema_version", "outstanding", "additions"}),
+        frozenset({"schema_version", "outstanding", "additions"}),
+    )
+    if type(root["schema_version"]) is not int or root["schema_version"] != 1:
+        raise ValueError("unsupported schema version")
+    outstanding: list[BacklogMember] = []
+    for value in _sequence(root["outstanding"]):
+        row = _object(value, frozenset({"tool", "claim"}), frozenset({"tool", "claim"}))
+        tool = ToolId(_string(row["tool"]))
+        claim = _claim_ref(row["claim"])
+        if claim.namespace != tool:
+            raise ValueError("backlog claim namespace differs from tool")
+        outstanding.append(BacklogMember(tool, claim))
+    additions: list[AdditionNote] = []
+    for value in _sequence(root["additions"]):
+        row = _object(value, frozenset({"tool", "claim", "reason", "ruling"}), frozenset({"tool", "claim", "reason", "ruling"}))
+        tool = ToolId(_string(row["tool"]))
+        claim = _claim_ref(row["claim"])
+        if claim.namespace != tool:
+            raise ValueError("addition note claim namespace differs from tool")
+        additions.append(AdditionNote(tool, claim, _string(row["reason"]), _string(row["ruling"])))
+    if len(outstanding) != len(set(outstanding)) or len(additions) != len({(note.tool, note.claim) for note in additions}):
+        raise ValueError("duplicate backlog or addition identity")
+    return Backlog(tuple(outstanding), tuple(additions))

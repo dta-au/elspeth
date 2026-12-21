@@ -16,9 +16,9 @@ from tests.unit.web.composer.tool_parity import (
     Admission,
     ArgumentErrorFields,
     ExpectedOutcome,
+    ParitySurface,
     PathOutcomes,
     ToolParityFixture,
-    ToolPath,
 )
 
 _GENERIC_EXPECTATION = "an object conforming to the declared argument schema"
@@ -45,7 +45,7 @@ def _schema_refusal_paths(
     invalid_field: str | None,
     *,
     model_type_hint: bool,
-) -> dict[ToolPath, PathOutcomes]:
+) -> dict[ParitySurface, PathOutcomes]:
     success = ExpectedOutcome(True, Admission.MODEL_ADMITTED, ToolEffects())
     if invalid_field is None:
         violation = SchemaViolation(loc=(), code=SchemaViolationCode.UNEXPECTED)
@@ -67,7 +67,7 @@ def _schema_refusal_paths(
         ),
     )
     return {
-        ToolPath.DIRECT: PathOutcomes(
+        ParitySurface.DIRECT: PathOutcomes(
             success,
             ExpectedOutcome(
                 False,
@@ -81,9 +81,9 @@ def _schema_refusal_paths(
                 ),
             ),
         ),
-        ToolPath.AUDITED: PathOutcomes(success, schema_error),
-        ToolPath.DISCOVERY: PathOutcomes(success, schema_error),
-        ToolPath.APPROVAL_REPLAY: PathOutcomes(
+        ParitySurface.AUDITED: PathOutcomes(success, schema_error),
+        ParitySurface.DISCOVERY: PathOutcomes(success, schema_error),
+        ParitySurface.APPROVAL_REPLAY: PathOutcomes(
             success,
             ExpectedOutcome(False, Admission.NOT_REACHED, None, error_message=f"Invalid arguments for tool '{name}': {reason}."),
         ),

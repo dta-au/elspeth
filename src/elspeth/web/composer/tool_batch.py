@@ -170,6 +170,7 @@ from elspeth.web.composer.tools import (
 )
 from elspeth.web.composer.tools._common import _candidate_rejection_result, _saved_graph_rejection_result
 from elspeth.web.composer.tools._registry import resolve_tool_effects, response_contract_for
+from elspeth.web.composer.tools.binding import ReceivedToolArguments
 from elspeth.web.composer.tools.blobs import admit_blob_mutation
 from elspeth.web.composer.tools.declarations import EffectDomain
 from elspeth.web.composer.tools.discovery import is_proposal_eligible_tool
@@ -2260,7 +2261,7 @@ async def run_tool_batch(
                     blob_admission = await run_sync_in_worker(
                         admit_blob_mutation,
                         tool_name,
-                        arguments,
+                        ReceivedToolArguments(arguments),
                         state,
                         ToolContext(
                             catalog=ctx.policy_catalog,

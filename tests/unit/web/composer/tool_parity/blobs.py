@@ -17,7 +17,14 @@ from elspeth.web.composer.tools.declarations import GRAPH_EFFECTS, EffectDomain,
 from elspeth.web.sessions.models import blobs_table
 from tests.unit.web.composer.test_set_pipeline_candidate import _trained_context
 from tests.unit.web.composer.test_tools import _blob_operation, _empty_state, _insert_user_message, _session_engine_with_session
-from tests.unit.web.composer.tool_parity import Admission, ArgumentErrorFields, ExpectedOutcome, PathOutcomes, ToolParityFixture, ToolPath
+from tests.unit.web.composer.tool_parity import (
+    Admission,
+    ArgumentErrorFields,
+    ExpectedOutcome,
+    ParitySurface,
+    PathOutcomes,
+    ToolParityFixture,
+)
 
 _BLOB_ID = "00000000-0000-4000-8000-000000000001"
 _MISSING_BLOB_ID = "00000000-0000-4000-8000-000000000002"
@@ -81,14 +88,14 @@ def argument_paths(
     discovery: bool = False,
     schema_violation: SchemaViolation | None = _EXTRA_PROPERTY,
     schema_diagnostic: tuple[str, str] | None = None,
-) -> dict[ToolPath, PathOutcomes]:
+) -> dict[ParitySurface, PathOutcomes]:
     model_rejection = ExpectedOutcome(False, Admission.MODEL_REJECTED, None, argument_error=diagnostic)
     direct = PathOutcomes(valid, model_rejection)
-    paths = {ToolPath.DIRECT: direct}
+    paths = {ParitySurface.DIRECT: direct}
     if schema_violation is None:
-        schema_paths = {ToolPath.AUDITED: direct, ToolPath.APPROVAL_REPLAY: direct}
+        schema_paths = {ParitySurface.AUDITED: direct, ParitySurface.APPROVAL_REPLAY: direct}
         if discovery:
-            schema_paths[ToolPath.DISCOVERY] = direct
+            schema_paths[ParitySurface.DISCOVERY] = direct
     else:
         label, expected = schema_diagnostic or (diagnostic.argument, diagnostic.expected)
         schema = ExpectedOutcome(
@@ -105,11 +112,11 @@ def argument_paths(
             ),
         )
         schema_paths = {
-            ToolPath.AUDITED: PathOutcomes(valid, schema),
-            ToolPath.APPROVAL_REPLAY: PathOutcomes(valid, ExpectedOutcome(False, Admission.NOT_REACHED, None)),
+            ParitySurface.AUDITED: PathOutcomes(valid, schema),
+            ParitySurface.APPROVAL_REPLAY: PathOutcomes(valid, ExpectedOutcome(False, Admission.NOT_REACHED, None)),
         }
         if discovery:
-            schema_paths[ToolPath.DISCOVERY] = PathOutcomes(valid, schema)
+            schema_paths[ParitySurface.DISCOVERY] = PathOutcomes(valid, schema)
     paths.update(schema_paths)
     return paths
 

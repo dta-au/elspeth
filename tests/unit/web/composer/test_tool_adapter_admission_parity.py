@@ -1,7 +1,7 @@
 """Admission adapters used outside execute_tool accept and refuse exactly what their tool's binding does.
 
 The set_pipeline candidate builder (planner, batch and commit paths) and the blob
-mutation admission (batch staging path) parse received arguments themselves. These
+mutation admission (batch staging path) must use their registered bindings. These
 tests drive each adapter and the registered binding with the same parity specimens,
 so an adapter that admits a wider or different argument shape than its tool fails.
 
@@ -12,6 +12,8 @@ so the model that refused is read from the pydantic error the refusal is raised 
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
+from unittest.mock import patch
 
 import pytest
 from pydantic import ValidationError
@@ -20,10 +22,10 @@ from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools._common import ToolContext
 from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME
-from elspeth.web.composer.tools.binding import ReceivedToolArguments
+from elspeth.web.composer.tools.binding import BoundToolCall, ReceivedToolArguments, ToolArgumentBinding
 from elspeth.web.composer.tools.blobs import admit_blob_mutation
 from elspeth.web.composer.tools.sessions import SetPipelineCandidate, build_set_pipeline_candidate
-from tests.unit.web.composer.tool_parity import ArgumentErrorFields, ToolParityFixture, ToolPath, blobs, sessions
+from tests.unit.web.composer.tool_parity import ArgumentErrorFields, ParitySurface, ToolParityFixture, blobs, sessions
 
 type _Adapter = Callable[[dict[str, object], CompositionState, ToolContext], object]
 
@@ -34,7 +36,7 @@ def _candidate(arguments: dict[str, object], state: CompositionState, context: T
 
 def _blob_admission(tool_name: str) -> _Adapter:
     def admit(arguments: dict[str, object], state: CompositionState, context: ToolContext) -> object:
-        return admit_blob_mutation(tool_name, arguments, state, context)
+        return admit_blob_mutation(tool_name, ReceivedToolArguments(arguments), state, context)
 
     return admit
 
@@ -89,7 +91,7 @@ def test_adapter_refuses_model_invalid_arguments_exactly_as_the_binding(request:
     with pytest.raises(ToolArgumentError) as adapted:
         _ADAPTERS[tool_name](fixture.model_invalid_arguments, state, context)
 
-    expected = fixture.paths[ToolPath.DIRECT].invalid.argument_error
+    expected = fixture.paths[ParitySurface.DIRECT].invalid.argument_error
     assert ArgumentErrorFields.from_error(bound.value) == expected
     assert ArgumentErrorFields.from_error(adapted.value) == expected
     assert _refusing_model(bound.value) == declaration.binding.model.__name__
@@ -112,3 +114,54 @@ def test_adapter_admits_the_arguments_its_binding_admits(request: pytest.Fixture
     assert isinstance(bound.arguments, declaration.binding.model)
 
     assert _admitted(tool_name, _ADAPTERS[tool_name](fixture.valid_arguments, state, context))
+
+
+@pytest.mark.parametrize("tool_name", sorted(_ADAPTERS))
+def test_adapter_consumes_its_registered_admission_without_running_the_handler(request: pytest.FixtureRequest, tool_name: str) -> None:
+    fixture = _fixture(tool_name)
+    declaration = _DECLARATIONS_BY_NAME[tool_name]
+    state, context = fixture.context_factory(request)
+    admitted = declaration.binding.admit(
+        tool_name, ReceivedToolArguments(fixture.valid_arguments), state, context, default_effects=declaration.default_effects()
+    )
+    assert admitted.arguments is not None
+    # Deliberately supply a different model from what parsing the received bytes
+    # locally would produce. Parsing before or after the binding must fail here.
+    with (
+        patch.object(ToolArgumentBinding, "admit", autospec=True, return_value=admitted) as admit,
+        patch.object(BoundToolCall, "run", side_effect=AssertionError("preview executed the mutation")),
+    ):
+        outcome = _ADAPTERS[tool_name](fixture.model_invalid_arguments, state, context)
+    admit.assert_called_once_with(
+        declaration.binding,
+        tool_name,
+        ReceivedToolArguments(fixture.model_invalid_arguments),
+        state,
+        context,
+        default_effects=declaration.default_effects(),
+    )
+    assert admit.call_args.args[0] is declaration.binding
+    assert _admitted(tool_name, outcome)
+
+
+@pytest.mark.parametrize("missing", ["session", "storage"])
+def test_blob_preview_preserves_update_precondition_and_delete_validation_order(request: pytest.FixtureRequest, missing: str) -> None:
+    update = _fixture("update_blob")
+    delete = _fixture("delete_blob")
+    state, context = update.context_factory(request)
+    context = replace(context, session_engine=None) if missing == "session" else replace(context, data_dir=None)
+    refusal = admit_blob_mutation("update_blob", ReceivedToolArguments(update.model_invalid_arguments), state, context)
+    assert refusal is not None and not refusal.success
+    expected = "Blob tools require session context." if missing == "session" else "Blob tools require data_dir for storage."
+    assert refusal.validation.errors[0].message == expected
+    with pytest.raises(ToolArgumentError):
+        admit_blob_mutation("delete_blob", ReceivedToolArguments(delete.model_invalid_arguments), state, context)
+    assert admit_blob_mutation("delete_blob", ReceivedToolArguments(delete.valid_arguments), state, context) == refusal
+
+
+def test_pipeline_candidate_accepts_frozen_received_arguments(request: pytest.FixtureRequest) -> None:
+    fixture = _fixture("set_pipeline")
+    state, context = fixture.context_factory(request)
+    received = ReceivedToolArguments(fixture.valid_arguments)
+    assert build_set_pipeline_candidate(received.value, state, context).acceptable
+    assert received == ReceivedToolArguments(fixture.valid_arguments)

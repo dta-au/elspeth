@@ -15,14 +15,21 @@ from tests.unit.web.composer.test_prompt_patch_reviews import _approved_state
 from tests.unit.web.composer.test_splice_transform_tool import _arguments as _splice_arguments
 from tests.unit.web.composer.test_splice_transform_tool import _state as _splice_state
 from tests.unit.web.composer.test_tools import _empty_state
-from tests.unit.web.composer.tool_parity import Admission, ArgumentErrorFields, ExpectedOutcome, PathOutcomes, ToolParityFixture, ToolPath
+from tests.unit.web.composer.tool_parity import (
+    Admission,
+    ArgumentErrorFields,
+    ExpectedOutcome,
+    ParitySurface,
+    PathOutcomes,
+    ToolParityFixture,
+)
 
 _NO_EFFECTS = ToolEffects()
 _GRAPH_EFFECTS = ToolEffects((EffectDomain.GRAPH, EffectDomain.VALIDATION, EffectDomain.YAML))
 _EDIT_EFFECTS = ToolEffects((*_GRAPH_EFFECTS.domains, EffectDomain.INTERPRETATION))
 _READ = ExpectedOutcome(True, Admission.MODEL_ADMITTED, _NO_EFFECTS)
 _WRITE = ExpectedOutcome(True, Admission.MODEL_ADMITTED, _GRAPH_EFFECTS, state_advanced=True)
-_MUTATION_PATHS = (ToolPath.DIRECT, ToolPath.AUDITED, ToolPath.APPROVAL_REPLAY)
+_MUTATION_PATHS = (ParitySurface.DIRECT, ParitySurface.AUDITED, ParitySurface.APPROVAL_REPLAY)
 
 
 def _inventory(_request: pytest.FixtureRequest) -> tuple[CompositionState, ToolContext]:
@@ -54,7 +61,7 @@ def _model_refusal(label: str, model_name: str) -> ExpectedOutcome:
 
 def _extra_field_paths(
     valid: ExpectedOutcome, direct_invalid: ExpectedOutcome, name: str, *, discovery: bool
-) -> dict[ToolPath, PathOutcomes]:
+) -> dict[ParitySurface, PathOutcomes]:
     model_error = direct_invalid.argument_error
     audited = ExpectedOutcome(
         False,
@@ -70,9 +77,9 @@ def _extra_field_paths(
         ),
     )
     paths = {
-        ToolPath.DIRECT: PathOutcomes(valid, direct_invalid),
-        ToolPath.AUDITED: PathOutcomes(valid, audited),
-        ToolPath.APPROVAL_REPLAY: PathOutcomes(
+        ParitySurface.DIRECT: PathOutcomes(valid, direct_invalid),
+        ParitySurface.AUDITED: PathOutcomes(valid, audited),
+        ParitySurface.APPROVAL_REPLAY: PathOutcomes(
             valid,
             ExpectedOutcome(
                 False,
@@ -83,7 +90,7 @@ def _extra_field_paths(
         ),
     }
     if discovery:
-        paths[ToolPath.DISCOVERY] = PathOutcomes(valid, audited)
+        paths[ParitySurface.DISCOVERY] = PathOutcomes(valid, audited)
     return paths
 
 

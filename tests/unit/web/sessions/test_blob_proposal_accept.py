@@ -24,6 +24,7 @@ from elspeth.web.auth.models import UserIdentity
 from elspeth.web.blobs.protocol import BlobRecord
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.composer.progress import ComposerProgressRegistry
+from elspeth.web.composer.tools.binding import ReceivedToolArguments
 from elspeth.web.composer.tools.blobs import admit_blob_mutation
 from elspeth.web.config import WebSettings
 from elspeth.web.dependencies import create_catalog_service
@@ -221,7 +222,7 @@ def _admit_test_blob_effect(service, blob_service, session_id, tmp_path, tool_na
             tool_arguments_hash=stable_hash(arguments),
         )
         before = _resources(service._engine, tmp_path / "blobs")
-        assert admit_blob_mutation(tool_name, arguments, _empty_state(), context) is None
+        assert admit_blob_mutation(tool_name, ReceivedToolArguments(arguments), _empty_state(), context) is None
         assert _resources(service._engine, tmp_path / "blobs") == before
     finally:
         service.session_operation_authority.release(operation)
