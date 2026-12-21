@@ -1403,6 +1403,12 @@ def _recovery_required_reason_for(error: ExecutionEnvelopeRefused) -> RecoveryRe
     return RecoveryRequiredReason.COMPATIBILITY_MISMATCH
 
 
+def _engine_recovery_required_reason_for(cause: ResumeRefusalCause) -> RecoveryRequiredReason:
+    if cause is ResumeRefusalCause.ENGINE_VERSION_CHANGED:
+        return RecoveryRequiredReason.IMPLEMENTATION_DRIFT
+    return RecoveryRequiredReason.COMPATIBILITY_MISMATCH
+
+
 def _log_refusal_deferred(run_id: UUID | str, *, engine_refusal: bool, refusal: ResumeRefusalCause | RecoveryRequiredReason) -> None:
     """The one trace for a resume refusal left to the next recovery pass; nothing was written."""
     slog.warning(
@@ -5459,7 +5465,7 @@ class ExecutionServiceImpl:
                     return None
                 if settled is WorkerRecoveryRefusalResult.SETTLED:
                     return None
-            refusal_reason = exc.reason if isinstance(exc, _RunRecoveryRequired) else RecoveryRequiredReason.COMPATIBILITY_MISMATCH
+            refusal_reason = exc.reason if isinstance(exc, _RunRecoveryRequired) else _engine_recovery_required_reason_for(exc.cause)
             if landscape_db is not None:
                 repositories = RecorderFactory(landscape_db)
                 if repositories.run_coordination.live_leader(run_id=run_id) is not None:

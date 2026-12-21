@@ -19,11 +19,14 @@ from uuid import uuid4
 import pytest
 
 from elspeth.contracts import Checkpoint, PluginSchema, ResumePoint, RunStatus
+from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.errors import AuditIntegrityError, EmptyResumeStateError, OrchestrationInvariantError
-from elspeth.contracts.hashing import CANONICAL_VERSION
+from elspeth.contracts.hashing import CANONICAL_VERSION, canonical_json, canonical_json_loads
 from elspeth.contracts.schema_contract import FieldContract, SchemaContract
+from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.landscape.schema import runs_table
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
 from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.base_classes import as_sink, as_source
@@ -292,8 +295,8 @@ class TestResumeGuardrails:
         assert run_id in str(exc_info.value)
         assert "cannot build edge map" in str(exc_info.value).lower()
 
-    def test_resume_fails_when_runtime_val_manifest_has_drifted(self, resume_test_env: dict[str, Any]) -> None:
-        """Resume must fail closed when the current contract registry differs from the original run."""
+    def test_resume_refuses_changed_contract_hash_on_same_release(self, resume_test_env: dict[str, Any]) -> None:
+        """A single changed implementation hash must still refuse resume on the same release."""
         run_id = _create_failed_run(resume_test_env, include_contract=True)
         orchestrator = Orchestrator(
             resume_test_env["db"],
@@ -301,16 +304,18 @@ class TestResumeGuardrails:
         )
         config, graph = _build_pipeline()
 
+        manifest = canonical_json_loads(resume_test_env["factory"].run_lifecycle.get_runtime_val_manifest(run_id))
+        contract = manifest["declaration_contracts"][0]
+        original = contract["implementation_hash"]
+        contract["implementation_hash"] = original[:-1] + ("0" if original[-1] != "0" else "1")
+        with resume_test_env["db"].write_connection() as conn:
+            conn.execute(
+                runs_table.update().where(runs_table.c.run_id == run_id).values(runtime_val_manifest_json=canonical_json(manifest))
+            )
+
         with (
-            patch(
-                "elspeth.engine.orchestrator.resume.build_runtime_val_manifest",
-                return_value={
-                    "declaration_contracts": [{"name": "drifted"}],
-                    "expected_contract_sites": {"drifted": ["boundary_check"]},
-                    "tier_1_errors": [],
-                },
-            ),
-            pytest.raises(OrchestrationInvariantError, match="runtime VAL manifest") as exc_info,
+            patch.object(orchestrator._resume_coordinator, "_acquire_resume_leadership") as acquire,
+            pytest.raises(NonResumableRunError) as exc_info,
         ):
             orchestrator.resume(
                 resume_point=_persist_resume_point(resume_test_env, run_id, graph),
@@ -319,8 +324,11 @@ class TestResumeGuardrails:
                 payload_store=resume_test_env["payload_store"],
             )
 
-        assert run_id in str(exc_info.value)
-        assert "contract registry" in str(exc_info.value).lower()
+        acquire.assert_not_called()
+        assert exc_info.value.run_id == run_id
+        assert exc_info.value.cause is ResumeRefusalCause.RUNTIME_VAL_MANIFEST_CHANGED
+        assert "contract code" in exc_info.value.reason
+        assert "Restart" in exc_info.value.reason
 
     def test_resume_refuses_with_typed_error_when_no_sources_recorded(self, resume_test_env: dict[str, Any]) -> None:
         """ADR-025 §3 Decision 5 (G6): empty resume state is refused with a typed exception.
@@ -378,8 +386,6 @@ class TestResumeGuardrails:
         callers to have gone through it — a hand-built ResumePoint naming an
         older checkpoint would rewind the run's durable progress anchor.
         """
-        from elspeth.core.checkpoint.recovery import NonResumableRunError
-
         run_id = _create_failed_run(resume_test_env, include_contract=True)
         orchestrator = Orchestrator(
             resume_test_env["db"],
@@ -415,8 +421,6 @@ class TestResumeGuardrails:
         surface; the enforcing resume() entry now re-validates so one run_id
         cannot span two pipeline configurations.
         """
-        from elspeth.core.checkpoint.recovery import NonResumableRunError
-
         run_id = _create_failed_run(resume_test_env, include_contract=True)
         orchestrator = Orchestrator(
             resume_test_env["db"],

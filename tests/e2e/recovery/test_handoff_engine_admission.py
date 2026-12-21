@@ -8,15 +8,18 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import select
 
+from elspeth import __version__
+from elspeth.contracts import NodeType
 from elspeth.contracts.checkpoint import CheckpointDraft, ResumeRefusalCause
 from elspeth.contracts.coordination import CoordinationToken
+from elspeth.contracts.hashing import canonical_json, canonical_json_loads
 from elspeth.contracts.payload_admission import ClaimRequest
 from elspeth.contracts.run_start import RunStartPermitBinding
 from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_start_admission import RunStartAdmissionRepository, RunStartAdmissionState
-from elspeth.core.landscape.schema import PayloadAttemptState, payload_attempts_table
+from elspeth.core.landscape.schema import PayloadAttemptState, checkpoints_table, nodes_table, payload_attempts_table, runs_table
 from elspeth.core.payload_ledger.admission import matches_admission_on, resolve_run_authority_on
 from elspeth.core.payload_ledger.attempts import claim_on
 from elspeth.core.payload_store import FilesystemPayloadStore
@@ -29,6 +32,7 @@ from tests.e2e.recovery.harness import (
     _build_pipeline,
     _coord,
     _coordination_events,
+    _recovery_manager,
     _resume,
     _resume_point,
     _run_to_interrupted_checkpoint,
@@ -36,6 +40,7 @@ from tests.e2e.recovery.harness import (
 from tests.fixtures.landscape import make_landscape_db
 from tests.fixtures.run_payload_admission import reserve_run_payload
 from tests.fixtures.stores import MockPayloadStore
+from tests.helpers.checkpoint import remove_recorded_engine_version
 
 
 @pytest.mark.parametrize("changed_field", ["version", "source_hash"])
@@ -53,6 +58,108 @@ def test_changed_plugin_refuses_before_resume_cas(tmp_path: Path, changed_field:
     assert exc_info.value.cause is ResumeRefusalCause.PLUGIN_IMPLEMENTATION_CHANGED
     assert _coordination_events(crashed.db, crashed.run_id) == before
     assert sink.results == []
+
+
+@pytest.mark.parametrize(
+    ("version", "earlier_queue"),
+    [("0.0.0-forged", False), (None, False), (None, True)],
+    ids=["changed", "missing", "missing-with-earlier-queue"],
+)
+def test_engine_release_refused_before_resume_cas(tmp_path: Path, version: str | None, earlier_queue: bool) -> None:
+    crashed = _run_to_interrupted_checkpoint(tmp_path, MockClock(start=_T0))
+    config, graph, sink, _source = _build_pipeline(_SOURCE_ROWS)
+    # Obtain a valid point before changing the evidence. The direct entry must recheck it.
+    point = _resume_point(crashed)
+    manifest = canonical_json_loads(crashed.factory.run_lifecycle.get_runtime_val_manifest(crashed.run_id))
+    if version is None:
+        manifest.pop("engine_version", None)
+    else:
+        manifest["engine_version"] = version
+    with crashed.db.engine.begin() as conn:
+        conn.execute(
+            runs_table.update().where(runs_table.c.run_id == crashed.run_id).values(runtime_val_manifest_json=canonical_json(manifest))
+        )
+        if earlier_queue:
+            changed = conn.execute(
+                nodes_table.update()
+                .where(
+                    nodes_table.c.run_id == crashed.run_id,
+                    nodes_table.c.node_type == NodeType.QUEUE,
+                    nodes_table.c.plugin_version == f"engine:{__version__}",
+                )
+                .values(plugin_version="engine:0.0.0-earlier")
+            )
+            assert changed.rowcount == 1
+
+    before = _coordination_events(crashed.db, crashed.run_id)
+    orchestrator = crashed.resume_orchestrator()
+    coordinator = orchestrator._resume_coordinator
+    manager = orchestrator._checkpoint_manager
+    assert manager is not None
+    with (
+        patch.object(manager, "get_latest_checkpoint", wraps=manager.get_latest_checkpoint) as latest,
+        patch.object(coordinator, "_repair_resume_batches", wraps=coordinator._repair_resume_batches) as repair,
+        pytest.raises(NonResumableRunError) as exc_info,
+    ):
+        orchestrator.resume(point, config, graph, payload_store=crashed.payload_store)
+    assert exc_info.value.cause.value == "engine_version_changed"
+    assert "Restart" in exc_info.value.reason
+    assert (version or "an earlier release") in exc_info.value.reason
+    assert _coordination_events(crashed.db, crashed.run_id) == before
+    latest.assert_not_called()
+    repair.assert_not_called()
+    assert sink.results == []
+
+
+# Causes are given by value so the module collects on trees that predate the release refusal.
+@pytest.mark.parametrize(
+    ("earlier_release", "expected_cause"),
+    [
+        pytest.param(True, "engine_version_changed", id="earlier-release"),
+        pytest.param(False, "checkpoint_topology_changed", id="current-release"),
+    ],
+)
+def test_release_precedes_stored_topology_refusal(tmp_path: Path, earlier_release: bool, expected_cause: str) -> None:
+    crashed = _run_to_interrupted_checkpoint(tmp_path, MockClock(start=_T0))
+    config, graph, sink, _source = _build_pipeline(_SOURCE_ROWS)
+    # Keep the caller's valid point and change only the latest checkpoint's stored hash.
+    point = _resume_point(crashed)
+    changed_hash = "b" * 64
+    with crashed.db.engine.begin() as conn:
+        changed = conn.execute(
+            checkpoints_table.update()
+            .where(
+                checkpoints_table.c.run_id == crashed.run_id,
+                checkpoints_table.c.checkpoint_id == point.checkpoint.checkpoint_id,
+                checkpoints_table.c.upstream_topology_hash != changed_hash,
+            )
+            .values(upstream_topology_hash=changed_hash)
+        )
+        assert changed.rowcount == 1
+    if earlier_release:
+        remove_recorded_engine_version(crashed.db, crashed.run_id)
+
+    before = _coordination_events(crashed.db, crashed.run_id)
+    orchestrator = crashed.resume_orchestrator()
+    coordinator = orchestrator._resume_coordinator
+    with (
+        patch.object(coordinator, "_repair_resume_batches", wraps=coordinator._repair_resume_batches) as repair,
+        pytest.raises(NonResumableRunError) as exc_info,
+    ):
+        orchestrator.resume(point, config, graph, payload_store=crashed.payload_store)
+    assert exc_info.value.cause.value == expected_cause
+    assert _coordination_events(crashed.db, crashed.run_id) == before
+    repair.assert_not_called()
+    assert sink.results == []
+
+
+def test_recorded_engine_release_resumes(tmp_path: Path) -> None:
+    crashed = _run_to_interrupted_checkpoint(tmp_path, MockClock(start=_T0))
+    manifest = canonical_json_loads(crashed.factory.run_lifecycle.get_runtime_val_manifest(crashed.run_id))
+    assert "engine_version" in manifest and manifest["engine_version"] == __version__
+    assert _recovery_manager(crashed).can_resume(crashed.run_id, crashed.graph).can_resume
+    result, _sink, _source = _resume(crashed)
+    assert result.status.value == "completed"
 
 
 def test_owner_guard_refusal_releases_seat_without_terminalizing(tmp_path: Path) -> None:

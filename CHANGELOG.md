@@ -27,6 +27,15 @@ or an image.
 
 ### Upgrade notes
 
+- **Finish interrupted runs with the release that started them.** Resume
+  now checks the ELSPETH version recorded in the run manifest. A different
+  release, an older manifest without that field or an uninstalled development
+  build with an unknown version requires a fresh run. Check the audit trail
+  for existing sink writes before restarting. A release mismatch alone leaves
+  pending tokens and open sink effects unchanged when you abandon a run.
+  The JSON preview reports the number of new abandonment records in
+  `forecast_abandoned_tokens`. A null value means no sweep would run.
+  After execution, `abandoned_tokens` counts the entire run.
 - **Check nested collectors.** A successful collector inside another scope
   or a branch ending at a coalesce or row union must return exactly one row
   per enclosing member. Use a single summary such as `batch_stats` without

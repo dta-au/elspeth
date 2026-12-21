@@ -1665,6 +1665,127 @@ async def _run_refused_resume(execution: ExecutionServiceImpl, world: _World, re
 
 
 @pytest.mark.asyncio
+async def test_resume_worker_settles_unversioned_checkpoint_as_implementation_drift(
+    world_factory, execution_fixture: ExecutionTestCustody, tmp_path: Path
+) -> None:
+    """A leaderless run with a complete source reaches engine admission and settles through the worker."""
+    import threading
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from elspeth.config_loading import load_settings_from_yaml_string
+    from elspeth.contracts import NodeType
+    from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
+    from elspeth.core.landscape.database import LandscapeDB
+    from elspeth.core.landscape.schema import RunSourceLifecycleState
+    from elspeth.web.coordination.contracts import RecoveryRequiredReason
+    from elspeth.web.execution.preflight import build_validated_runtime_graph
+    from tests.fixtures.base_classes import create_observed_contract
+    from tests.fixtures.landscape import leader_token_for, make_factory, register_test_node
+    from tests.fixtures.run_payload_admission import active_run_payload
+    from tests.helpers.checkpoint import create_checkpoint, remove_recorded_engine_version
+    from tests.unit.web.execution.test_preflight_side_effects import _minimal_csv_pipeline_yaml
+
+    world = await _admitted_world(world_factory)
+    run_id = str(world.run_id)
+    world.set_row(landscape_run_id=run_id)
+    world.blobs.run_output_write_admission.return_value = nullcontext()
+    execution = _resume_worker(world, execution_fixture, tmp_path)
+    pipeline_yaml = _minimal_csv_pipeline_yaml(tmp_path)
+    graph = build_validated_runtime_graph(
+        load_settings_from_yaml_string(pipeline_yaml, expand_env_vars=False),
+        plugin_snapshot=execution._plugin_snapshot_for_user(None, operation="execution"),
+    ).graph
+    (source_id,) = graph.get_sources()
+    with LandscapeDB.from_url(world.landscape_url, create_tables=True) as db:
+        store = active_run_payload(db, tmp_path / "payloads", run_id)
+        factory = make_factory(db, payload_store=store)
+        owner = leader_token_for(db, run_id)
+        register_test_node(factory.data_flow, run_id, source_id, node_type=NodeType.SOURCE, plugin_name="csv")
+        factory.run_lifecycle.record_run_source(
+            source_node_id=source_id,
+            source_name="primary",
+            plugin_name="csv",
+            config_hash="c" * 64,
+            lifecycle_state=RunSourceLifecycleState.EXHAUSTED,
+            source_schema_json='{"type":"object","properties":{"name":{"type":"string"}}}',
+            schema_contract=create_observed_contract({"name": "Ada"}),
+            coordination_token=owner,
+        )
+        manager = CheckpointManager(db)
+        checkpoint = create_checkpoint(manager, run_id=run_id, sequence_number=1, graph=graph, coordination_token=owner)
+        factory.run_coordination.release_seat(token=owner)
+        # Establish that this checkpoint passes advisory admission before changing just the release evidence.
+        point = RecoveryManager(db, manager).get_resume_point(run_id, graph)
+        assert point.checkpoint.checkpoint_id == checkpoint.checkpoint_id
+        remove_recorded_engine_version(db, run_id)
+
+    with patch.object(RecoveryManager, "get_resume_point", autospec=True, side_effect=RecoveryManager.get_resume_point) as get_point:
+        async with asyncio.timeout(_WORKER_TEST_DEADLINE_SECONDS):
+            result = await asyncio.to_thread(
+                execution._run_pipeline,
+                run_id,
+                pipeline_yaml,
+                threading.Event(),
+                session_operation_lease=world.lease,
+                durable_admission=True,
+                resume_existing=True,
+                restored_envelope=SimpleNamespace(settings=None, openrouter_catalog_sha256="0" * 64, openrouter_catalog_source="bundled"),
+            )
+    assert result is None
+    get_point.assert_called_once()
+    row = world.row()
+    assert (row.status, row.saga_state, row.cancellation_source) == ("cancelled", "terminal", "reconciler")
+    assert row.recovery_required_reason == RecoveryRequiredReason.IMPLEMENTATION_DRIFT.value
+    assert row.error == BUILD_CHANGED_IMPLEMENTATION.message
+    assert recovery_module.observe_run(world.landscape_url, run_id, create_tables=False).status is RunStatus.INTERRUPTED
+
+
+@pytest.mark.asyncio
+async def test_engine_release_refusal_marks_recovery_required_when_settlement_declines(
+    world_factory, execution_fixture: ExecutionTestCustody, tmp_path: Path
+) -> None:
+    """The worker retains the upgrade reason when no terminal settlement takes ownership."""
+    from elspeth.contracts.hashing import CANONICAL_VERSION, canonical_json, canonical_json_loads
+    from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
+    from elspeth.core.checkpoint.recovery import NonResumableRunError
+    from elspeth.core.dag import ExecutionGraph
+    from elspeth.core.landscape.database import LandscapeDB
+    from elspeth.core.landscape.schema import runs_table as landscape_runs
+    from elspeth.web.coordination.contracts import RecoveryRequiredReason
+    from tests.fixtures.landscape import leader_token_for, make_factory
+
+    world = await _admitted_world(world_factory)
+    run_id = str(world.run_id)
+    with LandscapeDB.from_url(world.landscape_url, create_tables=True) as db:
+        factory = make_factory(db)
+        factory.run_lifecycle.begin_run({}, CANONICAL_VERSION, run_id=run_id)
+        factory.run_coordination.release_seat(token=leader_token_for(db, run_id))
+        manifest = canonical_json_loads(factory.run_lifecycle.get_runtime_val_manifest(run_id))
+        manifest.pop("engine_version", None)
+        with db.engine.begin() as conn:
+            conn.execute(
+                update(landscape_runs).where(landscape_runs.c.run_id == run_id).values(runtime_val_manifest_json=canonical_json(manifest))
+            )
+        with pytest.raises(NonResumableRunError) as exc_info:
+            RecoveryManager(db, CheckpointManager(db)).get_resume_point(run_id, ExecutionGraph())
+
+    execution = _resume_worker(world, execution_fixture, tmp_path)
+    execution._settle_worker_recovery_refusal = AsyncMock(
+        spec=execution._settle_worker_recovery_refusal, return_value=WorkerRecoveryRefusalResult.DECLINED
+    )
+    assert await _run_refused_resume(execution, world, exc_info.value) is None
+    row = world.row()
+    assert (row.status, row.saga_state, row.recovery_required_reason) == (
+        "running",
+        "recovery_required",
+        RecoveryRequiredReason.IMPLEMENTATION_DRIFT.value,
+    )
+    assert exc_info.value.cause is ResumeRefusalCause.ENGINE_VERSION_CHANGED
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("arm", ["engine", "envelope", "late"])
 async def test_each_worker_refusal_arm_takes_the_refusal_decision(
     world_factory,
