@@ -309,7 +309,7 @@ class DataverseSource(BaseSource):
     _normalizes_external_names = True
     name = "dataverse"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:4d00a78da51566ba"
+    source_file_hash: str | None = "sha256:1797af5d81d237f7"
     determinism = Determinism.EXTERNAL_CALL  # Live REST API, not static file read
     config_model = DataverseSourceConfig
 
@@ -487,7 +487,7 @@ class DataverseSource(BaseSource):
             raise RuntimeError("on_start() must be called before _resolve_entity_set_name() — this is a bug")
         metadata_url = self._metadata_url(logical_name)
         try:
-            page = self._client.get_page(metadata_url)
+            page = self._client.get_page(metadata_url).for_source_read()
         except DataverseClientError as e:
             if e.status_code == 404:
                 not_found = DataverseClientError(
@@ -842,14 +842,18 @@ class DataverseSource(BaseSource):
                 "url": safe_url,
                 "headers": page.request_headers,  # Already fingerprinted by client
             }
-            response_data: dict[str, int | bool | str | dict[str, str] | None] = {
-                "status_code": page.status_code,
-                "row_count": len(page.rows),
-                "headers": page.headers,
-                "next_link": fingerprint_url(page.next_link) if page.next_link is not None else None,
-                "paging_cookie": page.paging_cookie,
-                "more_records": page.more_records,
-            }
+            # No partial response may be hashed as a complete replay archive.
+            # Recording and verification must see the same unavailable response.
+            response_data: dict[str, int | bool | str | dict[str, str] | None] | None = None
+            if not page.omitted_terminal_cookie:
+                response_data = {
+                    "status_code": page.status_code,
+                    "row_count": len(page.rows),
+                    "headers": page.headers,
+                    "next_link": fingerprint_url(page.next_link) if page.next_link is not None else None,
+                    "paging_cookie": page.paging_cookie,
+                    "more_records": page.more_records,
+                }
             try:
                 recorded_call = ctx.record_call(
                     call_type=CallType.HTTP,
@@ -995,7 +999,8 @@ class DataverseSource(BaseSource):
                 assert self._fetch_xml is not None
                 page_iterator = self._client.paginate_fetchxml(entity_set_name, self._fetch_xml, annotations=annotations)
 
-            for page in page_iterator:
+            for received_page in page_iterator:
+                page = received_page.for_source_read()
                 # Record successful page fetch — use the actual URL from the
                 # response DTO, not the rebuilt initial URL. For pages 2+, the
                 # actual URL is the nextLink from the previous page.

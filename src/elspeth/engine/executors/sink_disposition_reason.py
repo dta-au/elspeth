@@ -11,6 +11,7 @@ from elspeth.contracts.hashing import canonical_json, canonical_json_loads, stab
 from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.contracts.secret_scrub import REDACTED_SECRET_TEXT, scrub_text_for_audit
 from elspeth.contracts.sink_effects import SinkEffectErrorReason, SinkEffectGateRouteReason
+from elspeth.core.canonical import stable_hash as pipeline_stable_hash
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.scheduler.payload_codec import deserialize_row_payload, scrubbed_row_payload_json
@@ -67,6 +68,8 @@ def resolve_sink_disposition_reason(
         or item.status not in (TokenWorkStatus.PENDING_SINK, TokenWorkStatus.LEASED, TokenWorkStatus.TERMINAL)
     ):
         raise LandscapeRecordError("Readable CSV gate retention handoff disagrees with its routing identity")
+    # The sink row is already canonical JSON data. The scheduler restores
+    # typed values, so apply the sink's pipeline normalization to that side.
     row_hash = stable_hash(row)
     if item.status is TokenWorkStatus.TERMINAL:
         # Ordinary terminal transitions use the work-item anchor; pending-sink
@@ -74,7 +77,7 @@ def resolve_sink_disposition_reason(
         # representations, not substitutes for the gate's full row binding.
         if item.row_payload_json not in (scrubbed_row_payload_json(item.work_item_id), scrubbed_row_payload_json(item.token_id)):
             raise LandscapeRecordError("Readable CSV gate retention terminal handoff has divergent payload custody")
-    elif stable_hash(deserialize_row_payload(item.row_payload_json).to_dict()) != row_hash:
+    elif pipeline_stable_hash(deserialize_row_payload(item.row_payload_json).to_dict()) != row_hash:
         raise LandscapeRecordError("Readable CSV gate retention handoff carries a different row")
     source_row = factory.query.get_row(row_id)
     tokens = factory.query.get_tokens(row_id)

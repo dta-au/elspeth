@@ -60,6 +60,22 @@ or an image.
   reviewing a staged source in Composer. The `csv`, `azure_blob`, `aws_s3`
   and `dataverse` source plugin hashes changed. Runs admitted before the
   plugin hash change refuse to resume.
+- **Check call and error evidence before replay.** When Dataverse explicitly
+  marks a page as final and its paging cookie cannot be encoded, the run
+  can use the rows. The audit record preserves the request and marks the
+  response as never stored. Verification cannot reproduce that response.
+  An unusable continuation or a page too deeply nested to load stops the
+  read and records the failed fetch. Correct the upstream response or
+  simplify the query and start a new run if you need a complete archive.
+  Textract service error codes containing invalid Unicode are recorded as
+  `unknown` and treated as nonretryable.
+  A plugin declaration violation with unencodable details still fails the
+  run. Its audit record carries a null `payload` and
+  `payload_unavailable: unencodable_text`. Fix the plugin and rerun.
+- **Finish cloud sink runs before upgrading.** The `aws_s3` and
+  `azure_blob` sink plugin hashes changed. Both reject object sizes outside
+  the exact integer range of the audit record. Readable CSV disposition
+  evidence now compares typed gate rows using the pipeline's row hash.
 - **Finish runs that use source snapshots with the build that started
   them.** Snapshot version 2 records substitutions for values that cannot
   be stored as JSON in rejected rows. This build refuses version 1

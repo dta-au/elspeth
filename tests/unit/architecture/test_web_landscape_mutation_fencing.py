@@ -10642,7 +10642,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         return ["sink-effect read dependency source missing " + read_dependency_path], frozenset()
     if (
         hashlib.sha256(stable_ast_dump(read_dependency.tree).encode("utf-8")).hexdigest()
-        != "73a9edd197005ee90d339d1f0e5c2a0ca70648e3e434687d35c22558edcb99e8"
+        != "461d4fb6bc397800a0725830ed987a6b1ce80af5bfda37421534ddd4dcc0fa08"
     ):
         return ["sink-effect read dependency source changed " + read_dependency_path], frozenset()
     protected_sink_fields = {

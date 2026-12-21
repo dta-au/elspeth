@@ -725,7 +725,7 @@ class AWSS3Sink(BaseSink, RestagingSinkEffectCapability):
     name = "aws_s3"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:f29ee3800859f1fa"
+    source_file_hash: str | None = "sha256:0c6258f06ccbbd02"
     config_model = AWSS3SinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.HTTP
@@ -866,7 +866,8 @@ class AWSS3Sink(BaseSink, RestagingSinkEffectCapability):
         size: int | None = None
         if "ContentLength" in response:
             size_value = response["ContentLength"]
-            if type(size_value) is not int or size_value < 0:
+            # The exact size becomes an integer in canonical inspection evidence.
+            if type(size_value) is not int or not 0 <= size_value < 2**53:
                 raise RemoteObjectPreconditionError("S3 object inspection returned malformed ContentLength")
             size = size_value
 

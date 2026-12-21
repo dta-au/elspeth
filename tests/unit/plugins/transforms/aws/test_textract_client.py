@@ -13,6 +13,7 @@ from tests.fixtures.mock_audit import mock_item_audit_authority
 from elspeth.contracts import CallStatus
 from elspeth.contracts.coordination import WorkerMembershipToken
 from elspeth.contracts.errors import LimiterWaitExceeded
+from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.plugins.transforms.aws.textract_client import (
     TextractClient,
@@ -427,6 +428,19 @@ def _client_error(code: str, *, message: str = "provider-private-message", retri
         },
         "StartDocumentAnalysis",
     )
+
+
+@pytest.mark.parametrize(("code", "expected"), [("ServiceÉchec", "ServiceÉchec"), ("failure-\ud800", "unknown")])
+def test_provider_error_code_can_be_recorded(code: str, expected: str) -> None:
+    client, recorder, _, _ = _client(FakeSDK(start_response=_client_error(code, retries=2)))
+    with pytest.raises(TextractServiceError) as raised:
+        _start(client)
+
+    (call,) = recorder.calls
+    assert canonical_json(call["error"].to_dict()) == canonical_json({"type": "service_error", "code": expected, "retryable": False})
+    assert call["response_data"].to_dict()["attempts"] == 3
+    assert raised.value.code == expected
+    assert not raised.value.retryable
 
 
 @pytest.mark.parametrize(
