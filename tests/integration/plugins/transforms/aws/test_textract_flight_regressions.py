@@ -236,6 +236,7 @@ def _verified_failure_pipeline(tmp_path, monkeypatch, textract):
     db = LandscapeDB(f"sqlite:///{tmp_path / 'audit.db'}")
     store = FilesystemPayloadStore(tmp_path / "payloads")
     read = RecorderFactory.read_only(db, payload_store=store)
+    call_ids: dict[str, list[str]] = {}
 
     def run(source=None):
         if source is not None:
@@ -268,6 +269,9 @@ def _verified_failure_pipeline(tmp_path, monkeypatch, textract):
         (token,) = read.query.get_tokens(row.row_id)
         (state,) = [s for s in read.query.get_node_states_for_token(token.token_id) if s.node_id == graph.get_transform_id_map()[0]]
         calls = sorted(read.query.get_calls_for_states([state.state_id]), key=lambda call: call.call_index)
+        if source is not None:
+            assert [call.source_call_id for call in calls] == call_ids[source]
+        call_ids[result.run_id] = [call.call_id for call in calls]
         return result.run_id, state, [call.status for call in calls]
 
     return run, s3
@@ -306,19 +310,26 @@ def test_verified_transport_failure_replays_the_original_outcome(tmp_path, monke
             assert "private transport detail" not in state.error_json
 
 
-def test_replay_refuses_success_after_verified_waiter_timeout(tmp_path, monkeypatch):
+@pytest.mark.parametrize("published", [True, False], ids=["ordered-release", "before-completion-receipt"])
+def test_replay_preserves_timeout_after_verified_worker_success(tmp_path, monkeypatch, published):
     """The late worker's successful calls cannot override its waiter's failed decision."""
     textract = _FakeTextractSDK()
     run, s3 = _verified_failure_pipeline(tmp_path, monkeypatch, textract)
     releasing = threading.Event()
     expired = threading.Event()
     emit = SharedBatchAdapter.emit
+    publish = SharedBatchAdapter.record_completed_success
     wait = RowWaiter.wait
 
     def hold_release(self, token, result, state_id):
         releasing.set()
         assert expired.wait(10)
         emit(self, token, result, state_id)
+
+    def hold_completion(self, **kwargs):
+        releasing.set()
+        assert expired.wait(10)
+        publish(self, **kwargs)
 
     def expire_waiter(self, **kwargs):
         assert releasing.wait(10)
@@ -329,14 +340,38 @@ def test_replay_refuses_success_after_verified_waiter_timeout(tmp_path, monkeypa
             expired.set()
 
     with monkeypatch.context() as source_patch:
-        source_patch.setattr(SharedBatchAdapter, "emit", hold_release)
+        if published:
+            source_patch.setattr(SharedBatchAdapter, "emit", hold_release)
+        else:
+            source_patch.setattr(SharedBatchAdapter, "record_completed_success", hold_completion)
         source_patch.setattr(RowWaiter, "wait", expire_waiter)
         source, state, calls = run()
     assert calls == [CallStatus.SUCCESS] * 5
-    reason = json.loads(state.error_json)
-    assert reason["type"] == "TimeoutError" and "No result received" in reason["exception"]
-    assert "context" not in reason and "flight_id" not in reason
-    with pytest.raises(AuditIntegrityError, match="Source Textract row lacks a recorded HeadBucket flight binding"):
-        run(source)
+    if not published:
+        # Even a complete call list cannot prove that the worker had
+        # returned a successful result at the time of the engine decision.
+        reason = json.loads(state.error_json)
+        assert reason["type"] == "TimeoutError" and "context" not in reason
+        with pytest.raises(AuditIntegrityError, match="Source Textract row lacks a recorded HeadBucket flight binding"):
+            run(source)
+        assert len(s3.head_bucket_requests) == len(textract.start_requests) == 1
+        assert len(textract.get_requests) == 3
+        return
+    replay, reproduced, replay_calls = run(source)
+    repeated, reproduced_again, repeated_calls = run(replay)
+    assert len({source, replay, repeated}) == 3
+    assert len({state.state_id, reproduced.state_id, reproduced_again.state_id}) == 3
+    assert calls == replay_calls == repeated_calls
+    for attempt in (state, reproduced, reproduced_again):
+        reason = json.loads(attempt.error_json)
+        assert reason["type"] == "BatchDeliveryTimeout"
+        assert reason["context"] == {
+            "decision": "batch_delivery_timeout",
+            "token_id": attempt.token_id,
+            "state_id": attempt.state_id,
+            "flight_id": attempt.state_id,
+            "role": "leader",
+            "worker_status": "success",
+        }
     assert len(s3.head_bucket_requests) == len(textract.start_requests) == 1
     assert len(textract.get_requests) == 3

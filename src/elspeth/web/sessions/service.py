@@ -3679,25 +3679,25 @@ class SessionServiceImpl:
                 finish_once_work=work,
             )
         except BaseException as error:
-            if not required_work.complete:
+            # Preflight records its exact refusal on the publication ticket.
+            # A later revocation failure cannot authorize a second issuance.
+            if not required_work.complete or not any(original is error for original in required_work.errors):
                 raise
             outcome = RequiredSQLRaised(error, ())
             try:
                 metadata = coordinator.issue_publication_projection_unused(
                     publication_ticket=required_work, projection_ticket=publication_projection_work, actual_outcome=outcome
                 )
-            except BaseException:
-                # A downstream unknown outcome is not a publication preflight
-                # failure. Preserve its actual custody signal and issue no arm.
-                raise error from error.__cause__
-            if metadata is None:
-                raise AuditIntegrityError("pipeline preflight failure lacks unused projection evidence") from error
-            for target in (revocation_required_work, revocation_projection_work):
-                target.complete_unused(
-                    coordinator.issue_revocation_work_unused(
-                        target_ticket=target, publication_ticket=required_work, publication_outcome=outcome
+                if metadata is None:
+                    raise AuditIntegrityError("pipeline preflight failure lacks unused projection evidence")
+                for target in (revocation_required_work, revocation_projection_work):
+                    target.complete_unused(
+                        coordinator.issue_revocation_work_unused(
+                            target_ticket=target, publication_ticket=required_work, publication_outcome=outcome
+                        )
                     )
-                )
+            except BaseException as issuance_error:
+                raise BaseExceptionGroup("Pipeline preflight and unused work recording failed", [error, issuance_error]) from None
             return ComposerPipelineRaised(error, (), metadata.disposition, metadata)
         if isinstance(result, (ComposerPipelineBusinessReturned, ComposerPipelineRevocationCompleted, ComposerPipelineRaised)):
             return result

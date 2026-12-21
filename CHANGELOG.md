@@ -69,6 +69,16 @@ or an image.
   readers may refuse these records. If an archive lacks the association,
   keep it for inspection and run the source pipeline again to produce
   replayable evidence. Do not infer an association from call order.
+  When the worker finishes successfully but the engine times out waiting
+  for delivery, the failed attempt records `BatchDeliveryTimeout`. Replay
+  checks the recorded calls, then repeats the timeout and any retry.
+  If the worker had yet to confirm completion when the wait expired, that
+  timeout remains unavailable for replay. Verify still uses live outcomes,
+  which can differ from the original run.
+  The `aws_textract_document_analysis` plugin hash changed. This version
+  cannot resume, replay or verify a run that used the previous plugin hash.
+  Complete those operations before upgrading, or run the pipeline again
+  with this version to create a new source for replay and verification.
 - **Review CSV inputs and finish interrupted source runs before upgrading.**
   Local and Azure CSV now accept up to 1,000,000 decoded characters per
   field and 10,000,000 per record. Very wide records can exceed the new
@@ -196,9 +206,7 @@ or an image.
   `__evidence_redacted__` before relying on nested fields. A
   `__non_canonical__` record carries the serialization diagnostic.
   This release refuses earlier error records containing a Python
-  representation. Finish interrupted runs before upgrading. The
-  `aws_textract_document_analysis` plugin hash changed. Runs admitted before
-  the plugin hash change refuse to resume.
+  representation. Finish interrupted runs before upgrading.
 - **Update failure comparisons.** For a transform failure discarded or routed
   to an error sink, and a batch failure sent to a named sink, `error_hash`
   uses the first 16 hex digits of the SHA-256 digest of the recorded UTF-8
