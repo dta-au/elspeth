@@ -1,7 +1,7 @@
 """A run's recorded Landscape work, as a snapshot a progress-aware wait can compare.
 
 The snapshot counts what a run has done: source rows, work items and node states by status,
-outcomes, sink effects by state, their members and attempts, and artifacts. It deliberately
+outcomes, sink effects by state, their members and attempts, payload attempts and artifacts. It deliberately
 leaves out every liveness clock (the leader seat's and the workers' heartbeat expiries). A
 heartbeat shows a process is alive, not that the run is advancing, and a live but stuck leader
 must still count as a stall.
@@ -12,9 +12,11 @@ from __future__ import annotations
 from sqlalchemy import ColumnElement, Table, func, select
 from sqlalchemy.engine import Connection
 
+from elspeth.contracts.payload_identity import PayloadHolderKind
 from elspeth.core.landscape.schema import (
     artifacts_table,
     node_states_table,
+    payload_attempts_table,
     rows_table,
     sink_effect_attempts_table,
     sink_effect_members_table,
@@ -51,4 +53,10 @@ def landscape_work_counts(conn: Connection, run_id: str) -> tuple[object, ...]:
         count(sink_effect_members_table, sink_effect_members_table.c.run_id == run_id),
         tuple(sorted((state, n) for state, n in attempts)),
         count(artifacts_table, artifacts_table.c.run_id == run_id),
+        # Each distinct sink payload can be claimed and sealed before the effect is reserved.
+        by_state(
+            payload_attempts_table.c.state,
+            payload_attempts_table.c.kind == PayloadHolderKind.RUN,
+            payload_attempts_table.c.holder_id == run_id,
+        ),
     )

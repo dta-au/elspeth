@@ -144,6 +144,11 @@ Confirm at the prompt or add `--yes` for preapproved execution. Do not combine
 
 ### Interpret progress and retry
 
+Each confirmed invocation first checks retained payload references in a
+read-only database snapshot. Allow extra time for this check on large
+stores. It finishes before the first batch starts. Purge rechecks current
+ownership and protection as it works, including claims made during the scan.
+
 Compare retirements with physical removals, already absent files and logical
 completions. Advisory waits (120 ms for writers, 300 ms for purge) can lead
 to database arbitration. Purge preference lasts up to 10 seconds with a 5-second

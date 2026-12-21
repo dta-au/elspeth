@@ -13,11 +13,11 @@ to miss because only one half is widely known:
 | Arm | How it is configured | Where the bytes live |
 |-----|----------------------|----------------------|
 | **blob** | `source: blob` (the default), `blob_ref_field: blob_ref` | the payload store, addressed by a content hash an upstream `blob_fetch` produced |
-| **inline** | `source: field`, `text_field: <column>` | a plain column of the row, already text — **no payload store involved at all** |
+| **inline** | `source: field`, `text_field: <column>` | a plain column of the row, already text |
 
 Both arms run the *same* parser with the *same* options and the *same* error
-taxonomy. Only the read differs. The two inline configs here have no
-`payload_store:` block whatsoever, which is the clearest way to see it.
+taxonomy. The inline expander reads the field directly. Its pipeline still
+uses a payload store for audit records.
 
 ## The five offline configs
 
@@ -38,21 +38,26 @@ Run all five:
 ./examples/blob_transforms/run.sh
 ```
 
-The launcher stages the fixtures, then runs each config against its own
-**expected exit code** rather than a blanket `-eq 0` — see the "Exit 0 is not
-the corpus gate" section of `examples/AGENTS.md` for why that matters.
+Each audit database has its own registered directory under `payloads/`.
+For each blob configuration the launcher stages the input bytes, writes the
+manifest and keeps the staging hold until the pipeline succeeds. The running
+pipeline verifies and adopts the references for its own audit trail.
+Reruns replace the generated manifests and output files and retain audit
+databases and payloads. If you have an old unregistered store, preserve it
+and use a fresh checkout for this version.
 
 Run one at a time instead:
 
 ```bash
-python examples/blob_transforms/scripts/prepare_csv_blob_manifest.py   # blob arm only
-python examples/blob_transforms/scripts/prepare_expander_blobs.py      # blob arm only
-elspeth run --settings examples/blob_transforms/settings_expand_text_blobs.yaml --execute
+python examples/blob_transforms/scripts/prepare_csv_blob_manifest.py --execute-with elspeth
+python examples/blob_transforms/scripts/prepare_expander_blobs.py --kind json --execute-with elspeth
+python examples/blob_transforms/scripts/prepare_expander_blobs.py --kind text --execute-with elspeth
 ```
 
-The two inline configs need **no staging step** — their input is a committed
-CSV file. That is not a shortcut taken for the example; it is what the inline
-arm is.
+Omit `--execute-with elspeth` to prepare a manifest for a separate CLI run.
+The normal staging lease applies in that case. Run the pipeline promptly
+or repeat preparation before use. The two inline configs read their committed
+CSV inputs directly and need **no staging step**.
 
 ## Why `blob_text_expand` exists
 
@@ -179,7 +184,7 @@ Run:
 ./examples/blob_transforms/run_hosted_fetch.sh
 ```
 
-The launcher makes the payload-store root private (`0700`) before execution,
+The launcher makes the dedicated `payloads/hosted` root private (`0700`) before execution,
 so the example also works in checkouts created under a collaborative umask.
 
 Output:

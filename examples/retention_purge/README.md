@@ -1,15 +1,8 @@
-# Retention/Purge Example
+# Payload retention and managed cleanup
 
-Demonstrates payload retention: store large blobs in a configured payload store during processing, then trace them through the audit trail. Payload purge is not available in this release. Payloads are retained.
-
-## What This Shows
-
-A document classification pipeline with an explicit `payload_store` configuration. After a run completes, the payloads stay in the store and the Landscape audit trail (hashes, metadata, lineage) records them.
-
-```
-source ─(validated)─> passthrough ─(processed)─> [classification_gate] ─┬─ public.csv
-                                                                         └─ restricted.csv
-```
+Run a five-row document classification pipeline, check that an unmanaged
+preview is refused and inspect a retained row. This standalone example
+leaves the payloads in place. Run these commands from the repository root.
 
 ## Running
 
@@ -19,6 +12,10 @@ source ─(validated)─> passthrough ─(processed)─> [classification_gate] �
 elspeth run --settings examples/retention_purge/settings.yaml --execute
 ```
 
+The classification gate routes each document to `public_docs.csv` or
+`restricted_docs.csv` under `examples/retention_purge/output/`. The expected
+run status is `completed` with exit code 0.
+
 ### Step 2: Inspect the payloads
 
 ```bash
@@ -26,11 +23,23 @@ elspeth run --settings examples/retention_purge/settings.yaml --execute
 ls examples/retention_purge/runs/payloads/
 ```
 
-### Step 3: Payload purge
+### Step 3: Check the refusal outside managed mode
 
-Payload purge is not available in this release. `elspeth purge` prints an
-error, exits non-zero and changes nothing, including with `--dry-run`. The
-payloads from step 1 are retained.
+Run this command separately. **Exit code 1 is expected.**
+
+```bash
+elspeth purge --settings examples/retention_purge/settings.yaml --dry-run
+```
+
+The command reports `Use elspeth --managed purge on the enrolled host.`
+The example has no managed deployment. The refusal leaves the completed
+run and its payloads unchanged. Continue to step 4.
+
+For an enrolled single-host Linux deployment, follow the
+[managed cleanup instructions](../../docs/runbooks/database-maintenance.md#preview-and-confirm).
+Use verified local storage and stop managed clients cleanly before a
+SQLite preview. If preview reports a busy deployment, wait for shutdown
+and retry. Preserve all database files and sidecars.
 
 ### Step 4: Verify the audit trail
 
@@ -44,7 +53,7 @@ elspeth explain \
 # Non-interactive text output requires a row or token selector
 DB=examples/retention_purge/runs/audit.db
 ROW_ID="$(sqlite3 "$DB" \
-  'SELECT row_id FROM rows ORDER BY row_index LIMIT 1')"
+  'SELECT row_id FROM rows WHERE run_id = (SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1) ORDER BY ingest_sequence LIMIT 1')"
 elspeth explain \
   --run latest \
   --row "$ROW_ID" \
@@ -61,19 +70,20 @@ as unavailable.
 
 ```yaml
 payload_store:
-  backend: filesystem                           # Storage backend
-  base_path: examples/retention_purge/runs/payloads  # Where blobs are stored
-  retention_days: 7                             # Accepted; no effect in this release
+  backend: filesystem
+  base_path: examples/retention_purge/runs/payloads
+  retention_days: 7
 ```
 
-In this release `retention_days` has no effect: payload purge is not available,
-so payloads are retained. Plan payload storage accordingly.
+An explicit managed purge uses this positive whole number of days to
+select runs finished more than seven days ago. The setting schedules
+no automatic deletion. A preview makes no changes. Confirmed cleanup
+can require several explicit invocations.
 
 ## Payload Store vs Audit Trail
 
-Payload purge is not available in this release, so no blob content is deleted.
-The table shows the split between blob content in the payload store and the
-audit-trail records that reference it.
+Landscape keeps the audit records even when managed cleanup retires a
+run's payloads.
 
 | Payload store (blob content) | Audit trail |
 |------------------------------|-------------|
@@ -82,15 +92,7 @@ audit-trail records that reference it.
 | External call request/response | Call records + timing + hashes |
 | Routing reason payloads | Routing events + decision metadata |
 
-The audit trail holds a hash of every payload, so integrity can be checked from
-the audit trail alone.
-
-## Purge CLI Options
-
-Payload purge is not available in this release. `elspeth purge` prints an
-error, exits non-zero and changes nothing, whatever options are given.
-
-## Key Concepts
-
-- **Content-addressable storage**: Payloads stored by content hash (deduplication)
-- **Retention policy**: Payload purge is not available in this release, so `retention_days` has no effect and payloads are retained
+You can compare retained bytes with the recorded hash. A hash alone cannot
+reconstruct deleted content. Runs can share identical payload bytes, so
+retiring a reference need not remove a file. Retiring a run's payloads
+can prevent replay even when another run still needs those bytes.

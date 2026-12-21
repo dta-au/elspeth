@@ -123,6 +123,7 @@ def _prepare(db: LandscapeDB, tmp_path: Path, path: _Path) -> _Drive:
             row.row_id,
             [{"blob_ref": original}, {"blob_ref": ref}],
             member_token=leader.membership,
+            work_item=item,
             node_id="expand",
             output_contract=_CONTRACT,
             step_in_pipeline=2,

@@ -51,6 +51,7 @@ from elspeth.core.config import CollectorSettings, ScopeSettings
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import group_records_table, token_parents_table, token_work_items_table, tokens_table
+from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.barrier_coordination import BarrierJournalRestoreContext
 from elspeth.engine.clock import MockClock
@@ -79,9 +80,10 @@ from tests.e2e.recovery.test_barrier_process_death_matrix import (
     _new_barrier_factory,
     _rebuild_member,
     _RecordingSumBatch,
+    _resume_barrier_factory,
     _run_fresh_recovery,
 )
-from tests.integration.pipeline.test_barrier_intake_dispositions import RUN_ID, _usurp_seat
+from tests.integration.pipeline.test_barrier_intake_dispositions import RUN_ID
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -164,9 +166,8 @@ def _resume_member_0_last(db: LandscapeDB, payload_path: str) -> None:
     arrival but the FIRST ordinal — arrives here and closes the roster. The
     flush must present opener-ordinal order, and the gate must be satisfiable
     once the roster is closed by release."""
-    factory = RecorderFactory(db, payload_store=FilesystemPayloadStore(Path(payload_path)))
+    factory = _resume_barrier_factory(db, payload_path, takeover=True)
     clock = MockClock(start=_T0 + 10)
-    _usurp_seat(db)
     executor = _witnessing_collector_executor(factory, clock)
     processor: RowProcessor = _collector_processor(
         factory,
@@ -222,7 +223,8 @@ def _release_witness(db: LandscapeDB, payload_path: str) -> tuple[str, str]:
         )
         assert len(release_children) == 1, release_children
         data_ref = conn.execute(select(tokens_table.c.token_data_ref).where(tokens_table.c.token_id == release_children[0])).scalar_one()
-    envelope = checkpoint_loads(FilesystemPayloadStore(Path(payload_path)).retrieve(data_ref).decode("utf-8"))
+    store = FilesystemPayloadStore.open_existing(require_ready_payload_root(db, Path(payload_path)))
+    envelope = checkpoint_loads(store.retrieve(data_ref).decode("utf-8"))
     return representative, str(envelope["data"]["presented"])
 
 

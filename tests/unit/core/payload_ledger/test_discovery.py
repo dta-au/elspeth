@@ -1,6 +1,7 @@
 """Bounded independent purge nominations, recovery and read-only preview."""
 
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -32,6 +33,111 @@ _CUTOFF = datetime(2025, 1, 1, tzinfo=UTC)
 
 
 class DiscoveryCases:
+    @pytest.mark.parametrize("reconcile", [False, True], ids=["purge", "reconcile"])
+    def test_writer_can_protect_candidate_during_coverage(
+        self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reconcile: bool
+    ) -> None:
+        from elspeth.core.landscape.schema import payload_reservations_table as reservations
+        from elspeth.core.payload_ledger import semantics
+        from tests.unit.core.payload_ledger.test_executor import _execute, _file, _orphan, _reconcile, _retired
+        from tests.unit.core.payload_ledger.test_runtime import promoted, staged
+
+        if reconcile:
+            binding = provision_payload_root(ledger_db, tmp_path / "payload")
+            shared, control = _orphan(binding, b"shared"), _orphan(binding, b"control")
+        else:
+            binding, (shared, control) = _retired(ledger_db, tmp_path, b"shared", b"control")
+        writer = staged(ledger_db, tmp_path, run_id="concurrent")
+        original = semantics.require_complete_on
+        published: list[str] = []
+
+        def publish() -> str:
+            digest = writer.store.store_as(b"shared", field_name="shared", critical=True)
+            writer.store.store_as(b"disjoint", field_name="other", critical=False)
+            promoted(writer)
+            return digest
+
+        def owners(conn: Connection) -> set[str]:
+            return {item.holder.holder_id for item in semantics.iter_attributions_on(conn, binding, sha256=shared)}
+
+        def interleave(conn: Connection, selected: PayloadBinding) -> None:
+            original(conn, selected)
+            before = owners(conn)
+            assert writer.run_id not in before
+            # The coverage snapshot stays open until a separate writer commits.
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                published.append(pool.submit(publish).result(timeout=20))
+            assert owners(conn) == before
+
+        monkeypatch.setattr(semantics, "require_complete_on", interleave)
+        if reconcile:
+            candidates = tuple(sorted((shared, control)))
+            result = _reconcile(ledger_db, binding, candidates)
+            assert result.nominated == candidates
+        else:
+            result = _execute(ledger_db, binding)
+            assert {receipt.candidate.sha256 for receipt in result.retirements} == {shared, control}
+        assert published == [shared]
+        assert result.physical_removals == 1
+        assert _file(binding, shared).read_bytes() == b"shared"
+        assert not _file(binding, control).exists()
+        with ledger_db.read_only_connection() as conn:
+            if conn.dialect.name == "postgresql":
+                conn.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            assert owners(conn) == {writer.run_id}
+            assert conn.scalar(select(reservations.c.sha256).where(reservations.c.sha256 == shared)) is None
+
+    def test_coverage_preserves_existing_freeze(self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from elspeth.core.payload_ledger import semantics
+        from elspeth.core.payload_ledger.protection import PayloadProtectionError
+        from tests.unit.core.payload_ledger.test_executor import _approved, _execute, _file, _retired
+        from tests.unit.core.payload_ledger.test_runtime import staged
+
+        binding, (key,) = _retired(ledger_db, tmp_path, b"frozen")
+        plan = _approved(ledger_db, binding, key)
+        writer = staged(ledger_db, tmp_path, run_id="late")
+        original = semantics.require_complete_on
+        refused: list[str] = []
+
+        def interleave(conn: Connection, selected: PayloadBinding) -> None:
+            original(conn, selected)
+            with ThreadPoolExecutor(max_workers=1) as pool, pytest.raises(PayloadProtectionError, match="frozen"):
+                pool.submit(writer.store.store, b"frozen").result(timeout=20)
+            refused.append(key)
+
+        monkeypatch.setattr(semantics, "require_complete_on", interleave)
+        result = _execute(ledger_db, binding)
+        assert refused == [key]
+        assert result.physical_removals == 1
+        (removed,) = result.dispositions
+        assert removed.issuance.reservation.member.work_id == plan.work_id
+        assert not _file(binding, key).exists()
+
+    def test_coverage_cannot_authorize_a_replaced_root(
+        self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from elspeth.core.payload_ledger import semantics
+        from elspeth.core.payload_ledger.binding import PayloadBindingError
+        from elspeth.core.payload_ledger.provisioning import IDENTITY_RECORD_NAME, _RootIdentity
+        from tests.unit.core.payload_ledger.test_executor import _execute, _file, _retired
+
+        binding, (key,) = _retired(ledger_db, tmp_path, b"preserve")
+        original = semantics.require_complete_on
+
+        def interleave(conn: Connection, selected: PayloadBinding) -> None:
+            original(conn, selected)
+            # The database registration is immutable once READY. Replace its
+            # filesystem counterpart after the read, before advisory entry.
+            other = _RootIdentity(binding.store_id, binding.namespace, "0" * 32)
+            (binding.root / IDENTITY_RECORD_NAME).write_bytes(other.record_bytes())
+
+        monkeypatch.setattr(semantics, "require_complete_on", interleave)
+        with pytest.raises(PayloadBindingError, match="root identity"):
+            _execute(ledger_db, binding)
+        with ledger_db.read_only_connection() as conn:
+            assert conn.scalar(select(retirements.c.retirement_id)) is None
+        assert _file(binding, key).read_bytes() == b"preserve"
+
     def test_recover_interrupted_work_independently_of_new_nominations(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         binding = provision_payload_root(ledger_db, tmp_path / "payload")
         with ledger_db.write_connection() as conn:

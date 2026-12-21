@@ -4300,6 +4300,7 @@ def abandon(
     if output_format == "json":
         route_elspeth_logs_to_stderr()
 
+    from elspeth.core.payload_ledger.inspection import run_requires_payload_binding
     from elspeth.engine.orchestrator.abandon import abandon_leaderless_run, inspect_leaderless_run
 
     settings_path = Path(settings_file).expanduser() if settings_file else Path("settings.yaml")
@@ -4419,7 +4420,11 @@ def abandon(
             raise typer.Exit(1) from error
 
         try:
-            outcome = abandon_leaderless_run(db, run_id, on_seat_release_error=report_seat_release_error)
+            binding = ready_binding(db, settings_config.payload_store) if run_requires_payload_binding(db, run_id) else None
+            outcome = abandon_leaderless_run(db, run_id, payload_binding=binding, on_seat_release_error=report_seat_release_error)
+        except PayloadLedgerError as e:
+            _emit_payload_error(e, output_format)
+            raise typer.Exit(1) from None
         except WriteLockHeldError as e:
             _emit_write_lock_held(e, output_format)
             raise typer.Exit(1) from e
