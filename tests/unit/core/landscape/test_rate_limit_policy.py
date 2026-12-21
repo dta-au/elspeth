@@ -13,9 +13,9 @@ from elspeth.contracts.rate_limit import RateLimitPolicy
 from elspeth.contracts.run_start import RunStartPermitBinding
 from elspeth.core.config import RateLimitSettings, ServiceRateLimit
 from elspeth.core.landscape.schema import runs_table
+from elspeth.core.payload_ledger.permit import stage_for_permit
 from elspeth.core.rate_limit import NoOpLimiter, RateLimitRegistry
 from tests.fixtures.landscape import make_factory, make_landscape_db
-from tests.fixtures.run_payload_admission import reserve_run_payload
 
 
 def _registry(settings: RateLimitSettings) -> RateLimitRegistry:
@@ -75,7 +75,7 @@ def test_configured_policy_records_sources_before_bucket_allocation(tmp_path: Pa
     with make_landscape_db() as db:
         lifecycle = make_factory(db).run_lifecycle
         binding = RunStartPermitBinding("policy-run", "permit-1", 1, "a" * 64)
-        payload = reserve_run_payload(db, tmp_path / "payload", binding.run_id)
+        payload = stage_for_permit(db, root=tmp_path / "payload", permit=binding).admission
         run = lifecycle.begin_run(
             {},
             "v1",

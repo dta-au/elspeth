@@ -4,23 +4,32 @@
 Tests ExecutionRepository.record_call() and QueryRepository.get_calls() methods.
 """
 
+from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import pytest
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
-from tests.fixtures.landscape import claim_test_work_item, leader_coordination_token
+from tests.fixtures.landscape import claim_test_work_item, leader_coordination_token, register_test_node
+from tests.fixtures.run_payload_admission import active_run_payload
 
 from elspeth.contracts import CallStatus, CallType, NodeType
 from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.coordination import WorkerMembershipToken
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.row_data import CallDataState
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.schema import SchemaConfig
+from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
+from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
-from elspeth.core.payload_store import FilesystemPayloadStore
+from elspeth.core.landscape.scheduler.payload_codec import serialize_row_payload
+from elspeth.core.landscape.schema import payload_associations_table, payload_publications_table
+from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 
 
 def _state_member(factory: RecorderFactory, state_id: str) -> WorkerMembershipToken:
@@ -41,6 +50,47 @@ def _state_claim(factory: RecorderFactory, state_id: str) -> TokenWorkItem:
         node_id=state.node_id,
         step_index=state.step_index,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class _ManagedCall:
+    factory: RecorderFactory
+    store: RunPayloadStore
+    state_id: str
+    claim: TokenWorkItem
+    member: WorkerMembershipToken
+
+
+@pytest.fixture
+def managed_call(tmp_path: Path) -> Iterator[_ManagedCall]:
+    """Admit a run, publish its input row and claim the transform that owns the call."""
+    graph = ExecutionGraph()
+    graph.add_node("source", node_type=NodeType.SOURCE, plugin_name="csv")
+    graph.add_node("transform", node_type=NodeType.TRANSFORM, plugin_name="llm_transform")
+    graph.add_edge("source", "transform", label="continue")
+    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'audit.db'}") as db:
+        store = active_run_payload(db, tmp_path / "payloads", "run", dependencies=PayloadDependencyPlan.from_graph(graph))
+        factory = RecorderFactory(db, payload_store=store)
+        leader = leader_coordination_token(factory, store.run_id)
+        register_test_node(factory.data_flow, store.run_id, "source", node_type=NodeType.SOURCE, plugin_name="csv")
+        register_test_node(factory.data_flow, store.run_id, "transform", plugin_name="llm_transform")
+        data = {"input": "test"}
+        row, token = factory.data_flow.create_row_with_token(
+            "source", 0, data, source_row_index=0, ingest_sequence=0, coordination_token=leader
+        )
+        claim = factory.scheduler.enqueue_ready_claimed(
+            member_token=leader.membership,
+            token_id=token.token_id,
+            row_id=row.row_id,
+            node_id="transform",
+            step_index=0,
+            ingest_sequence=0,
+            row_payload_json=serialize_row_payload(PipelineRow(data, SchemaContract(mode="OBSERVED", fields=(), locked=True))),
+            lease_owner=leader.worker_id,
+            lease_seconds=300,
+        )
+        state = factory.execution.begin_node_state(token.token_id, "transform", 0, data, member_token=leader.membership)
+        yield _ManagedCall(factory, store, state.state_id, claim, leader.membership)
 
 
 class TestRecordCall:
@@ -245,23 +295,30 @@ class TestRecordCall:
         # Verify no response hash for error calls
         assert persisted.response_hash is None
 
-    def test_call_with_payload_refs(self, landscape_factory: RecorderFactory, state_id: str) -> None:
-        """Test recording calls with payload store references."""
-        call = landscape_factory.execution.record_call(
-            state_id=state_id,
-            member_token=_state_member(landscape_factory, state_id),
-            work_item=_state_claim(landscape_factory, state_id),
+    def test_call_with_payload_refs(self, managed_call: _ManagedCall) -> None:
+        """Both explicit refs are published and readable under their own call roles."""
+        request = {"prompt": "Large prompt..."}
+        response = {"response": "Large response..."}
+        request_ref = managed_call.store.store(canonical_json(request).encode("utf-8"))
+        response_ref = managed_call.store.store(canonical_json(response).encode("utf-8"))
+        execution = managed_call.factory.execution
+        call = execution.record_call(
+            state_id=managed_call.state_id,
+            member_token=managed_call.member,
+            work_item=managed_call.claim,
             call_index=0,
             call_type=CallType.LLM,
             status=CallStatus.SUCCESS,
-            request_data=RawCallPayload({"prompt": "Large prompt..."}),
-            response_data=RawCallPayload({"response": "Large response..."}),
-            request_ref="sha256:abc123...",
-            response_ref="sha256:def456...",
+            request_data=RawCallPayload(request),
+            response_data=RawCallPayload(response),
+            request_ref=request_ref,
+            response_ref=response_ref,
         )
 
-        assert call.request_ref == "sha256:abc123..."
-        assert call.response_ref == "sha256:def456..."
+        assert call.request_ref == request_ref
+        assert call.response_ref == response_ref
+        assert execution.get_call_request_data(call.call_id).data == request
+        assert execution.get_call_response_data(call.call_id).data == response
 
     def test_duplicate_call_index_rejected_at_db_level(self, landscape_factory: RecorderFactory, state_id: str) -> None:
         """Test that duplicate (state_id, call_index) is rejected at DB level.
@@ -513,57 +570,47 @@ class TestCallPayloadPersistence:
         )
         return state.state_id
 
-    def test_auto_persist_response_when_payload_store_configured(self, payload_store) -> None:
+    def test_auto_persist_response_when_payload_store_configured(self, managed_call: _ManagedCall) -> None:
         """When payload store exists, response_data is auto-persisted and ref populated."""
-        with TemporaryDirectory() as tmpdir:
-            payload_store = FilesystemPayloadStore(Path(tmpdir) / "payloads")
-            db = LandscapeDB.in_memory()
-            factory = RecorderFactory(db, payload_store=payload_store)
-            state_id = self._create_state(factory)
+        factory = managed_call.factory
+        response_data = {"content": "Hello!", "model": "gpt-4"}
+        call = factory.execution.record_call(
+            state_id=managed_call.state_id,
+            member_token=managed_call.member,
+            work_item=managed_call.claim,
+            call_index=0,
+            call_type=CallType.LLM,
+            status=CallStatus.SUCCESS,
+            request_data=RawCallPayload({"prompt": "Hi"}),
+            response_data=RawCallPayload(response_data),
+        )
 
-            response_data = {"content": "Hello!", "model": "gpt-4"}
-            call = factory.execution.record_call(
-                state_id=state_id,
-                member_token=_state_member(factory, state_id),
-                work_item=_state_claim(factory, state_id),
-                call_index=0,
-                call_type=CallType.LLM,
-                status=CallStatus.SUCCESS,
-                request_data=RawCallPayload({"prompt": "Hi"}),
-                response_data=RawCallPayload(response_data),
-            )
+        # response_ref should be automatically populated
+        assert call.response_ref is not None
 
-            # response_ref should be automatically populated
-            assert call.response_ref is not None
+        # The response should be retrievable
+        result = factory.execution.get_call_response_data(call.call_id)
+        assert result.state == CallDataState.AVAILABLE
+        assert result.data is not None
+        assert dict(result.data) == response_data
 
-            # The response should be retrievable
-            result = factory.execution.get_call_response_data(call.call_id)
-            assert result.state == CallDataState.AVAILABLE
-            assert result.data is not None
-            assert dict(result.data) == response_data
-
-    def test_auto_persist_request_when_payload_store_configured(self, payload_store) -> None:
+    def test_auto_persist_request_when_payload_store_configured(self, managed_call: _ManagedCall) -> None:
         """When payload store exists, request_data is auto-persisted and ref populated."""
-        with TemporaryDirectory() as tmpdir:
-            payload_store = FilesystemPayloadStore(Path(tmpdir) / "payloads")
-            db = LandscapeDB.in_memory()
-            factory = RecorderFactory(db, payload_store=payload_store)
-            state_id = self._create_state(factory)
+        factory = managed_call.factory
+        request_data = {"model": "gpt-4", "prompt": "Hello, world!"}
+        call = factory.execution.record_call(
+            state_id=managed_call.state_id,
+            member_token=managed_call.member,
+            work_item=managed_call.claim,
+            call_index=0,
+            call_type=CallType.LLM,
+            status=CallStatus.SUCCESS,
+            request_data=RawCallPayload(request_data),
+            response_data=RawCallPayload({"content": "Hi!"}),
+        )
 
-            request_data = {"model": "gpt-4", "prompt": "Hello, world!"}
-            call = factory.execution.record_call(
-                state_id=state_id,
-                member_token=_state_member(factory, state_id),
-                work_item=_state_claim(factory, state_id),
-                call_index=0,
-                call_type=CallType.LLM,
-                status=CallStatus.SUCCESS,
-                request_data=RawCallPayload(request_data),
-                response_data=RawCallPayload({"content": "Hi!"}),
-            )
-
-            # request_ref should be automatically populated
-            assert call.request_ref is not None
+        assert call.request_ref is not None
+        assert factory.execution.get_call_request_data(call.call_id).data == request_data
 
     def test_no_auto_persist_without_payload_store(self) -> None:
         """Without payload store, refs remain None."""
@@ -591,54 +638,56 @@ class TestCallPayloadPersistence:
         assert result.state == CallDataState.HASH_ONLY
         assert result.data is None
 
-    def test_explicit_ref_not_overwritten(self, payload_store) -> None:
+    def test_explicit_ref_not_overwritten(self, managed_call: _ManagedCall) -> None:
         """If caller provides explicit ref, it should not be overwritten."""
-        with TemporaryDirectory() as tmpdir:
-            payload_store = FilesystemPayloadStore(Path(tmpdir) / "payloads")
-            db = LandscapeDB.in_memory()
-            factory = RecorderFactory(db, payload_store=payload_store)
-            state_id = self._create_state(factory)
+        factory = managed_call.factory
+        explicit_ref = managed_call.store.store(b'{"content":"Hello!"}')
+        call = factory.execution.record_call(
+            state_id=managed_call.state_id,
+            member_token=managed_call.member,
+            work_item=managed_call.claim,
+            call_index=0,
+            call_type=CallType.LLM,
+            status=CallStatus.SUCCESS,
+            request_data=RawCallPayload({"prompt": "Hi"}),
+            response_data=RawCallPayload({"content": "Hello!"}),
+            response_ref=explicit_ref,  # Caller provides explicit ref
+        )
 
-            explicit_ref = "explicit-reference-123"
-            call = factory.execution.record_call(
-                state_id=state_id,
-                member_token=_state_member(factory, state_id),
-                work_item=_state_claim(factory, state_id),
-                call_index=0,
-                call_type=CallType.LLM,
-                status=CallStatus.SUCCESS,
-                request_data=RawCallPayload({"prompt": "Hi"}),
-                response_data=RawCallPayload({"content": "Hello!"}),
-                response_ref=explicit_ref,  # Caller provides explicit ref
-            )
+        assert call.response_ref == explicit_ref
+        assert factory.execution.get_call_response_data(call.call_id).data == {"content": "Hello!"}
+        # Regeneration produces the same digest. Only the supplied ref belongs to the INSERT.
+        publications = payload_publications_table.c
+        associations = payload_associations_table.c
+        with managed_call.store.db.connection() as conn:
+            phases = conn.execute(
+                select(publications.operation_id, associations.field_name)
+                .join_from(
+                    payload_publications_table, payload_associations_table, publications.publication_id == associations.publication_id
+                )
+                .where(publications.owner_table == "calls", publications.owner_key == call.call_id)
+            ).all()
+        assert sorted(phases) == [(f"call:attach:{call.call_id}", "request_ref"), (f"call:insert:{call.call_id}", "response_ref")]
 
-            # Should use caller's explicit ref, not auto-generate
-            assert call.response_ref == explicit_ref
-
-    def test_error_call_without_response_no_ref(self, payload_store) -> None:
+    def test_error_call_without_response_no_ref(self, managed_call: _ManagedCall) -> None:
         """Error calls without response_data should not have response_ref."""
-        with TemporaryDirectory() as tmpdir:
-            payload_store = FilesystemPayloadStore(Path(tmpdir) / "payloads")
-            db = LandscapeDB.in_memory()
-            factory = RecorderFactory(db, payload_store=payload_store)
-            state_id = self._create_state(factory)
+        factory = managed_call.factory
+        call = factory.execution.record_call(
+            state_id=managed_call.state_id,
+            member_token=managed_call.member,
+            work_item=managed_call.claim,
+            call_index=0,
+            call_type=CallType.HTTP,
+            status=CallStatus.ERROR,
+            request_data=RawCallPayload({"url": "https://api.example.com"}),
+            # No response_data - request failed before response
+            error=RawCallPayload({"type": "ConnectionError", "message": "Connection refused"}),
+        )
 
-            call = factory.execution.record_call(
-                state_id=state_id,
-                member_token=_state_member(factory, state_id),
-                work_item=_state_claim(factory, state_id),
-                call_index=0,
-                call_type=CallType.HTTP,
-                status=CallStatus.ERROR,
-                request_data=RawCallPayload({"url": "https://api.example.com"}),
-                # No response_data - request failed before response
-                error=RawCallPayload({"type": "ConnectionError", "message": "Connection refused"}),
-            )
-
-            # request_ref should be populated (we have request_data)
-            assert call.request_ref is not None
-            # response_ref should be None (no response_data)
-            assert call.response_ref is None
+        # request_ref should be populated (we have request_data)
+        assert call.request_ref is not None
+        # response_ref should be None (no response_data)
+        assert call.response_ref is None
 
 
 class TestFindCallByRequestHashRunIsolation:

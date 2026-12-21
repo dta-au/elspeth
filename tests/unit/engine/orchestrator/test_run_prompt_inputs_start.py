@@ -17,13 +17,13 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.run_prompt_input import RunPromptInputEvidence
 from elspeth.contracts.run_start import RunStartPermitBinding
 from elspeth.core.landscape.schema import run_prompt_inputs_table, runs_table
+from elspeth.core.payload_ledger.permit import stage_for_permit
 from elspeth.engine.orchestrator.core import Orchestrator
 from elspeth.engine.orchestrator.types import PipelineConfig
 from tests.fixtures.base_classes import as_sink, as_source, as_transform
 from tests.fixtures.landscape import make_factory, make_landscape_db
 from tests.fixtures.pipeline import build_production_graph
 from tests.fixtures.plugins import CollectSink, ListSource
-from tests.fixtures.run_payload_admission import reserve_run_payload
 
 
 def _evidence() -> RunPromptInputEvidence:
@@ -110,7 +110,7 @@ def test_permit_retry_requires_identical_prompt_input_set(tmp_path: Path) -> Non
     with make_landscape_db() as db:
         repo = make_factory(db).run_lifecycle
         binding = RunStartPermitBinding("prompt-run", "permit", 1, "c" * 64)
-        payload = reserve_run_payload(db, tmp_path / "payload", binding.run_id)
+        payload = stage_for_permit(db, root=tmp_path / "payload", permit=binding).admission
         evidence = _evidence()
         first = repo.begin_run(
             {}, "v1", run_id=binding.run_id, run_start_permit=binding, payload_admission=payload, run_prompt_inputs=(evidence,)
