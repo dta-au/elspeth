@@ -34,6 +34,10 @@ or an image.
   fields. The planner rejects the entire response if a block contains
   unsupported fields, even when it includes a valid final proposal. The
   existing retry limits apply. A retry can incur another provider charge.
+- **Finish interrupted CSV runs before upgrading.** The CSV source now
+  gives shorter instructions for reviewing a staged source in Composer.
+  Its plugin hash has changed. Runs admitted before the plugin hash change
+  refuse to resume.
 - **Check nested collectors.** A successful collector inside another scope
   or a branch ending at a coalesce or row union must return exactly one row
   per enclosing member. Use a single summary such as `batch_stats` without

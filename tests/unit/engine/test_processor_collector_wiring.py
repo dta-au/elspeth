@@ -41,6 +41,7 @@ from tests.fixtures.landscape import (
     register_test_node,
 )
 from tests.unit.engine.test_processor import (
+    _claim_processor_token,
     _make_factory,
     _make_mock_transform,
     _make_processor,
@@ -374,7 +375,6 @@ class TestOpenerChildrenCarryTheCollectorCursor:
             success_reason={"action": "expand"},
         )
         token = make_token_info(data={"value": 42})
-        _persist_token_for_scheduler(factory, token)
         child_items: list[WorkItem] = []
 
         with patch.object(processor._transform_executor, "execute_transform", side_effect=lambda **kw: (multi, kw["token"], None)):
@@ -382,7 +382,10 @@ class TestOpenerChildrenCarryTheCollectorCursor:
                 transform=transform,
                 current_token=token,
                 ctx=make_context(
-                    run_id="test-run", landscape=factory.data_flow, coordination_token=leader_coordination_token(factory, "test-run")
+                    run_id="test-run",
+                    landscape=factory.data_flow,
+                    coordination_token=leader_coordination_token(factory, "test-run"),
+                    work_item=_claim_processor_token(factory, token, node_id=opener_node),
                 ),
                 node_id=opener_node,
                 child_items=child_items,

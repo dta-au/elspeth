@@ -15,12 +15,14 @@ import pytest
 
 from elspeth.contracts import RunStatus, TerminalOutcome, TerminalPath
 from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.schema_contract import PipelineRow
+from elspeth.contracts.types import NodeID
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.exporter import LandscapeExporter
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine._error_hash import compute_error_hash
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
-from tests.fixtures.base_classes import as_sink, as_source, as_transform
+from tests.fixtures.base_classes import as_sink, as_source, as_transform, create_observed_contract
 from tests.fixtures.landscape import claim_test_work_item, make_factory
 from tests.fixtures.pipeline import build_linear_pipeline
 from tests.fixtures.plugins import CollectSink, PassTransform
@@ -72,24 +74,45 @@ def _run_pipeline(
                         schema_mode="fixed",
                         destination="quarantine",
                     )
-                    _row, token = factory.data_flow.create_row_with_token(
+                    data = {"id": "bad_transform_row"}
+                    row, token = factory.data_flow.create_row_with_token(
                         coordination_token=authority,
                         source_node_id=source_node.node_id,
                         row_index=len(source_data),
                         source_row_index=len(source_data),
                         ingest_sequence=len(source_data),
-                        data={"id": "bad_transform_row"},
+                        data=data,
+                    )
+                    # Publish the seeded row through the managed scheduler before verifying its live claim.
+                    assert row.ingest_sequence is not None
+                    step_index = graph.get_node_step_map()[NodeID(transform_node.node_id)]
+                    claimed = factory.scheduler.enqueue_ready_claimed(
+                        member_token=authority.membership,
+                        token_id=token.token_id,
+                        row_id=row.row_id,
+                        node_id=transform_node.node_id,
+                        step_index=step_index,
+                        ingest_sequence=row.ingest_sequence,
+                        row_payload_json=factory.scheduler.serialize_row_payload(PipelineRow(data, create_observed_contract(data))),
+                        lease_owner=authority.worker_id,
+                        lease_seconds=300,
+                        lineage_path=token.lineage_path,
                     )
                     item = claim_test_work_item(
-                        factory, member_token=authority.membership, token_id=token.token_id, node_id=transform_node.node_id
+                        factory,
+                        member_token=authority.membership,
+                        token_id=token.token_id,
+                        node_id=transform_node.node_id,
+                        step_index=step_index,
                     )
+                    assert item.work_item_id == claimed.work_item_id
                     error_details = {"reason": "test_error", "message": "boom"}
                     factory.data_flow.record_transform_error(
                         ref=TokenRef(token_id=token.token_id, run_id=run.run_id),
                         member_token=authority.membership,
                         work_item=item,
                         transform_id=transform_node.node_id,
-                        row_data={"id": "bad_transform_row"},
+                        row_data=data,
                         error_details=error_details,
                         destination="discard",
                     )

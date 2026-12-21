@@ -163,7 +163,7 @@ class CSVSource(BaseSource):
     name = "csv"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:b54b68b32f2547b5"
+    source_file_hash: str | None = "sha256:7c43ac6ef2176cac"
     # Structural observed-cell fact (elspeth-e6e552ce34): csv.reader yields
     # strings, and observed schemas preserve parsed cells untouched (module
     # docstring), so under mode: observed EVERY emitted cell is str by
@@ -809,8 +809,8 @@ class CSVSource(BaseSource):
                     ),
                     ComposerHint(
                         "Then call request_interpretation_review with affected_node_id='source' (or 'source:<name>' for a named source), "
-                        "kind='invented_source', the staged source's exact user_term, and let the server supply the draft; "
-                        "the server uses the exact staged source draft, avoiding newline or escaping drift.",
+                        "kind='invented_source', the staged source's exact user_term, and let the server supply the draft. "
+                        "The server uses the exact staged source draft to avoid copy errors.",
                         frozenset({"request_interpretation_review"}),
                     ),
                     ComposerHint(

@@ -15,9 +15,9 @@ Assertions (spec, per task-6-brief.md Step 1):
   (a) output rows carry the response;
   (b) recorded call request ``messages`` contain the audit view, and —
       load-bearing — ``"base64" not in canonical_json(recorded_request)``;
-  (c) a row whose blob ref is absent from the store produces an
-      on_error-routed row with ``reason == "blob_not_found"`` while sibling
-      rows succeed;
+  (c) a staged image with a mismatched signature routes to quarantine
+      while sibling rows succeed. An unregistered digest instead refuses
+      the managed run before scheduling or sending the row to the provider;
   (d) a text-only sibling pipeline's recorded request equals the pre-change
       dict shape ``[{"role": "user", "content": "<prompt>"}]`` exactly.
 """
@@ -34,15 +34,18 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import pytest
 from sqlalchemy import select
 
 from elspeth.cli_helpers import instantiate_plugins_from_config
 from elspeth.config_loading import load_settings_from_yaml_string
-from elspeth.contracts import CallStatus, CallType
+from elspeth.contracts import CallStatus, CallType, RunStatus
 from elspeth.contracts.hashing import canonical_json
+from elspeth.contracts.payload_identity import PayloadAttemptError
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape import LandscapeDB
-from elspeth.core.landscape.schema import node_states_table, transform_errors_table
+from elspeth.core.landscape.schema import node_states_table, rows_table, runs_table, token_work_items_table, transform_errors_table
+from elspeth.core.payload_ledger.runtime import RunPayloadContext
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.orchestrator import Orchestrator
 from elspeth.engine.orchestrator.preflight import assemble_and_validate_pipeline_config
@@ -50,7 +53,11 @@ from tests.fixtures.landscape import make_factory
 from tests.unit.contracts.test_chat_parts import PNG_BYTES
 
 PNG_SHA256 = hashlib.sha256(PNG_BYTES).hexdigest()
+# One black pixel in a complete GIF89a file, deliberately declared as PNG.
+GIF_BYTES = bytes.fromhex("474946383961 01000100 800000 000000ffffff 2c000000000100010000 0202440100 3b")
+GIF_SHA256 = hashlib.sha256(GIF_BYTES).hexdigest()
 _AZURE_MODEL = "gpt-4o"
+_READINESS_MESSAGES = [{"role": "user", "content": "This is a pre-flight smoke test. Please reply with ok."}]
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,7 +67,9 @@ class _RunFixture:
     payload_store: FilesystemPayloadStore
 
 
-def _run_yaml_pipeline(tmp_path: Path, yaml_text: str, *, payload_store: FilesystemPayloadStore, db_name: str) -> _RunFixture:
+def _run_yaml_pipeline(
+    tmp_path: Path, yaml_text: str, *, payload_store: FilesystemPayloadStore, db_name: str, images: tuple[bytes, ...] = ()
+) -> _RunFixture:
     settings = load_settings_from_yaml_string(yaml_text)
     bundle = instantiate_plugins_from_config(settings)
     graph = ExecutionGraph.from_plugin_instances(
@@ -81,7 +90,14 @@ def _run_yaml_pipeline(tmp_path: Path, yaml_text: str, *, payload_store: Filesys
         graph=graph,
     )
     db = LandscapeDB(f"sqlite:///{tmp_path / db_name}")
-    result = Orchestrator(db).run(config, graph=graph, settings=settings, payload_store=payload_store)
+    stage = None
+    if images:
+        stage = RunPayloadContext.stage(db, root=payload_store.base_path, run_id="image-input")
+        for image in images:
+            stage.store.store(image)
+    result = Orchestrator(db).run(
+        config, graph=graph, settings=settings, payload_store=stage.store if stage is not None else payload_store, payload_context=stage
+    )
     return _RunFixture(db=db, run_id=result.run_id, payload_store=payload_store)
 
 
@@ -247,25 +263,28 @@ def test_image_input_pipeline_e2e(tmp_path: Path) -> None:
     output_path = tmp_path / "out.jsonl"
     quarantine_path = tmp_path / "quarantine.jsonl"
     payload_store = FilesystemPayloadStore(tmp_path / "payloads")
-    payload_store.store(PNG_BYTES)
 
-    missing_ref = "f" * 64
     rows = [
         {"id": 1, "page_blob_ref": PNG_SHA256, "page_mime_type": "image/png"},
         {"id": 2, "page_blob_ref": PNG_SHA256, "page_mime_type": "image/png"},
-        {"id": 3, "page_blob_ref": missing_ref, "page_mime_type": "image/png"},
+        {"id": 3, "page_blob_ref": GIF_SHA256, "page_mime_type": "image/png"},
     ]
     input_path.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
 
     response_content = "A scanned page showing a mountain landscape."
 
-    with _stub_azure_provider(response_content):
+    with _stub_azure_provider(response_content) as provider:
         fixture = _run_yaml_pipeline(
             tmp_path,
             _image_pipeline_yaml(input_path=input_path, output_path=output_path, quarantine_path=quarantine_path),
             payload_store=payload_store,
             db_name="audit.db",
+            images=(PNG_BYTES, GIF_BYTES),
         )
+    calls = provider.return_value.chat.completions.create.call_args_list
+    assert len(calls) == 3
+    assert calls[0].kwargs["messages"] == _READINESS_MESSAGES
+    assert all(isinstance(call.kwargs["messages"][0]["content"], list) for call in calls[1:])
 
     # (a) output rows carry the response; sibling rows succeed despite row 3's failure.
     output_rows = _read_jsonl(output_path)
@@ -274,17 +293,18 @@ def test_image_input_pipeline_e2e(tmp_path: Path) -> None:
         assert row["llm_response"] == response_content
         assert row["page_blob_ref"] == PNG_SHA256
 
-    # (c) the row with an unresolvable blob ref is on_error-routed with reason blob_not_found.
+    # (c) The registered bytes are readable, but the declared format is wrong.
     quarantine_rows = _read_jsonl(quarantine_path)
     assert len(quarantine_rows) == 1
     assert quarantine_rows[0]["id"] == 3
-    assert quarantine_rows[0]["page_blob_ref"] == missing_ref
+    assert quarantine_rows[0]["page_blob_ref"] == GIF_SHA256
 
     error_reasons = _transform_error_reasons(fixture)
     assert len(error_reasons) == 1
-    assert error_reasons[0]["reason"]["reason"] == "blob_not_found"
+    assert error_reasons[0]["reason"]["reason"] == "invalid_input"
     assert error_reasons[0]["reason"]["field"] == "page_blob_ref"
-    assert error_reasons[0]["reason"]["blob_ref"] == missing_ref
+    assert error_reasons[0]["reason"]["error_type"] == "image_signature_mismatch"
+    assert error_reasons[0]["reason"]["expected"] == "png"
     assert error_reasons[0]["destination"] == "quarantine"
 
     # (b) recorded call requests carry the bytes-free audit view — never base64.
@@ -309,6 +329,35 @@ def test_image_input_pipeline_e2e(tmp_path: Path) -> None:
             "byte_count": len(PNG_BYTES),
             "blob_ref": PNG_SHA256,
         }
+
+
+def test_unregistered_image_ref_refuses_managed_run_before_scheduling(tmp_path: Path) -> None:
+    input_path = tmp_path / "input.jsonl"
+    output_path = tmp_path / "out.jsonl"
+    quarantine_path = tmp_path / "quarantine.jsonl"
+    row = {"id": 3, "page_blob_ref": "f" * 64, "page_mime_type": "image/png"}
+    input_path.write_text(json.dumps(row) + "\n")
+
+    with _stub_azure_provider("Unexpected call") as provider, pytest.raises(PayloadAttemptError) as refused:
+        _run_yaml_pipeline(
+            tmp_path,
+            _image_pipeline_yaml(input_path=input_path, output_path=output_path, quarantine_path=quarantine_path),
+            payload_store=FilesystemPayloadStore(tmp_path / "payloads"),
+            db_name="audit.db",
+        )
+
+    message = str(refused.value).lower()
+    assert "no registered payload" in message
+    assert "stage" in message
+    # Startup checks provider readiness before reading the source.
+    (readiness,) = provider.return_value.chat.completions.create.call_args_list
+    assert readiness.kwargs["messages"] == _READINESS_MESSAGES
+    assert _read_jsonl(output_path) == []
+    assert _read_jsonl(quarantine_path) == []
+    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'audit.db'}", create_tables=False) as db, db.connection() as conn:
+        assert conn.execute(select(runs_table.c.status)).scalar_one() == RunStatus.FAILED.value
+        assert conn.execute(select(rows_table.c.row_id)).first() is None
+        assert conn.execute(select(token_work_items_table.c.work_item_id)).first() is None
 
 
 def test_text_only_sibling_pipeline_recorded_request_matches_pre_change_shape(tmp_path: Path) -> None:
