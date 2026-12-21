@@ -70,6 +70,16 @@ or an image.
   must supply `ComposerHint` objects for static and post-call hints and
   declare the tools each hint requires. Model and MCP clients continue to
   receive applicable hints as text.
+- **Start new standalone Composer MCP sessions in a fresh scratch directory.**
+  Keep earlier `*.events.jsonl` files with the release that recorded them.
+  The [sidecar verifier](docs/guides/composer-mcp-lifecycle.md#tool-call-records)
+  requires the result form on each record. It refuses an earlier or mixed
+  history. The Web Sessions database is separate from these files.
+- **Use the matching release to read saved evaluation data.** The SQLite
+  decoder checks stored tool invocations. For an evaluation of the
+  messages API, capture a fresh response with tool rows included. A listed
+  result may contain rendered hints. Its stored hash identifies the original
+  result in Sessions.
 - **Preserve the old Landscape store and provision a new epoch-53 Landscape store.**
   ELSPETH refuses epoch-51 Landscape stores, including those from 0.8.20,
   and epoch-52 stores from earlier 0.8.21 builds. Adding indexes cannot

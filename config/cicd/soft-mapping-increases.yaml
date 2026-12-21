@@ -798,14 +798,14 @@ reasons:
     reason: >-
       AdvisorTranscriptHistory.from_records passes frozen ChatMessageRecord.tool_calls entries as mapping proxies.
   - file: src/elspeth/web/composer/stored_tool_invocation.py
-    context: _decode_invocation
+    context: _invocation_fields
     position: param:envelope
     form: erasure:object
     boundary: false
     count: 1
     reason: >-
-      StoredToolInvocation.from_envelope and read_stored_tool_outcome pass frozen ChatMessageRecord envelopes
-      through to this decoder as mapping proxies.
+      StoredToolInvocation.from_envelope receives JSON and frozen ChatMessageRecord envelopes.
+      This boundary admits only exact dictionaries and mapping proxies and extracts the invocation for typed decoding.
   - file: src/elspeth/web/composer/stored_tool_invocation.py
     context: is_stored_tool_invocation_envelope
     position: param:envelope

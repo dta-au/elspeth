@@ -11,6 +11,7 @@ are the canary that catches the regression.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import tempfile
@@ -18,14 +19,17 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from mcp.types import CallToolResult, TextContent
 from pydantic import BaseModel, ConfigDict
 from pydantic import ValidationError as PydanticValidationError
 
+from elspeth.composer_mcp.audit import events_sidecar_path, verify_events_sidecar_integrity
 from elspeth.composer_mcp.server import _build_tool_defs, create_server
 from elspeth.composer_mcp.session import SessionManager
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, ToolArgumentErrorCategory
 from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
 from elspeth.contracts.composer_result_origin import ToolResultVariant
+from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.discovery_response import admit_discovery_result, serialize_admitted_discovery_result
 from elspeth.web.composer.hint_projection import project_wire_result
@@ -33,6 +37,7 @@ from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.composer.tools._dispatch import execute_tool
 from elspeth.web.dependencies import create_catalog_service
+from elspeth.web.execution.schemas import ValidationReadiness, ValidationResult
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from tests.unit.web.composer.test_state_response_contracts import state_cases
 
@@ -850,6 +855,88 @@ async def test_response_json_serialization_failure_is_plugin_crash_not_success()
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("transition", ["new_on_failure", "load", "mutate", "delete", "unsaved"])
+async def test_preview_audit_follows_initial_checkout_across_preflight(tmp_path: Path, transition: str) -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def preflight(state: CompositionState) -> ValidationResult:
+        started.set()
+        await release.wait()
+        if transition == "new_on_failure":
+            raise RuntimeError("private preflight diagnostic")
+        return ValidationResult(
+            is_valid=True,
+            checks=[],
+            errors=[],
+            readiness=ValidationReadiness(authoring_valid=True, execution_ready=True, completion_ready=True, blockers=[]),
+        )
+
+    server = create_server(create_catalog_service(), tmp_path, runtime_preflight=preflight, runtime_preflight_settings_hash="settings")
+    handlers = server.request_handlers
+    manager = SessionManager(tmp_path)
+    first, second = "aaaaaaaaaaaa", "bbbbbbbbbbbb"
+    manager.save(first, CompositionState.from_dict({**_empty_state_dict(), "version": 17}))
+    manager.save(second, CompositionState.from_dict({**_empty_state_dict(), "version": 23}))
+
+    async def load(session_id: str) -> None:
+        loaded = await _call_handler(handlers, "load_session", {"session_id": session_id})
+        assert not loaded.root.isError
+
+    if transition != "unsaved":
+        await load(first)
+    preview = asyncio.create_task(_call_handler(handlers, "preview_pipeline", {}))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=3)
+        if transition == "new_on_failure":
+            created = await _call_handler(handlers, "new_session", {"name": "other"})
+            assert not created.root.isError
+            second = json.loads(created.root.content[0].text)["data"]["session_id"]
+        elif transition == "mutate":
+            changed = await _call_handler(handlers, "set_metadata", {"patch": {"name": "changed"}})
+            assert json.loads(changed.root.content[0].text)["state"]["version"] != 17
+        elif transition == "delete":
+            deleted = await _call_handler(handlers, "delete_session", {"session_id": first})
+            assert not deleted.root.isError
+            await _call_handler(handlers, "list_sessions", {})
+        else:
+            if transition == "unsaved":
+                # An unsaved preview belongs to the first resolution, even if a second load wins the race.
+                await load(first)
+            await load(second)
+    finally:
+        release.set()
+        response = await preview
+
+    if transition == "delete":
+        # Only the post-delete list call should still be waiting for resolution.
+        await load(second)
+    if transition != "mutate":
+        other = events_sidecar_path(tmp_path, second)
+        other_tools = [json.loads(line)["tool_name"] for line in other.read_text(encoding="utf-8").splitlines()]
+        assert "preview_pipeline" not in other_tools
+        if transition == "delete":
+            assert other_tools == ["list_sessions", "load_session"]
+        verify_events_sidecar_integrity(other)
+    sidecar = events_sidecar_path(tmp_path, first)
+    evidence = sidecar.read_text(encoding="utf-8")
+    rows = [json.loads(line) for line in evidence.splitlines()]
+    (row,) = [item for item in rows if item["tool_name"] == "preview_pipeline"]
+    assert row["version_before"] == (1 if transition == "unsaved" else 17)
+    if transition == "new_on_failure":
+        assert response.root.isError and response.root.content[0].text == "Tool error: RuntimeError"
+        assert "private preflight diagnostic" not in evidence
+        assert row["status"] == "plugin_crash" and row["version_after"] is None
+        assert row["error_message"] == "RuntimeError"
+    else:
+        assert not response.root.isError
+        assert row["status"] == "success"
+        assert row["version_after"] == row["version_before"] == json.loads(response.root.content[0].text)["state"]["version"]
+        _assert_completed_sidecar_result(row, response.root)
+    verify_events_sidecar_integrity(sidecar)
+
+
+@pytest.mark.asyncio
 async def test_preview_runtime_preflight_failure_records_before_transport_error() -> None:
     """preview_pipeline runtime preflight failure must land an audit row.
 
@@ -974,17 +1061,126 @@ async def test_preview_runtime_preflight_missing_settings_hash_is_plugin_crash_n
     assert inv.result_hash is None
 
 
+def _assert_completed_sidecar_result(row: dict[str, object], reply: CallToolResult) -> None:
+    (content,) = reply.content
+    assert isinstance(content, TextContent)
+    assert reply.model_dump(by_alias=True, exclude_none=True) == {
+        "content": [{"type": "text", "text": content.text}],
+        "isError": reply.isError,
+    }
+    payload = json.loads(content.text)
+    assert "result_variant" not in payload and "display_result_variant" not in payload
+    assert row["result_canonical"] == canonical_json(payload)
+    assert row["result_hash"] == stable_hash(payload)
+    assert row["result_variant"] == row["display_result_variant"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_sidecar_retains_only_the_offered_schema_hints(tmp_path: Path) -> None:
+    catalog = create_catalog_service()
+    server = create_server(catalog, tmp_path, runtime_preflight=None, runtime_preflight_settings_hash=None)
+    inventory = await _call_handler(server.request_handlers, "list_sources", {})
+    created = await _call_handler(server.request_handlers, "new_session", {"name": "schema"})
+    schema = await _call_handler(server.request_handlers, "get_plugin_schema", {"plugin_type": "source", "name": "csv"})
+    assert not inventory.root.isError and not created.root.isError and not schema.root.isError
+
+    offered = frozenset(definition["name"] for definition in _build_tool_defs())
+    hints = catalog.get_schema("source", "csv").composer_hints
+    expected = [hint.text for hint in hints if hint.requires_tools <= offered]
+    assert 0 < len(expected) < len(hints)
+    assert json.loads(schema.root.content[0].text)["data"]["composer_hints"] == expected
+
+    (sidecar,) = tmp_path.glob("*.events.jsonl")
+    rows = [json.loads(line) for line in sidecar.read_text(encoding="utf-8").splitlines()]
+    assert [row["tool_name"] for row in rows] == ["list_sources", "new_session", "get_plugin_schema"]
+    for row, reply in zip(rows, (inventory, created, schema), strict=True):
+        assert row["status"] == "success"
+        _assert_completed_sidecar_result(row, reply.root)
+    verify_events_sidecar_integrity(sidecar)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("inspect_prompt_targets", {"node_id": "missing"}),
+        ("not_registered", {}),
+        ("set_output", {**_valid_csv_output_args(), "options": {}}),
+    ],
+)
+async def test_sidecar_retains_completed_refusal(tmp_path: Path, tool: str, arguments: dict[str, object]) -> None:
+    server = create_server(create_catalog_service(), tmp_path, runtime_preflight=None, runtime_preflight_settings_hash=None)
+    await _call_handler(server.request_handlers, "new_session", {"name": "refusal"})
+    refused = await _call_handler(server.request_handlers, tool, arguments)
+    assert refused.root.isError is True
+    payload = json.loads(refused.root.content[0].text)
+    assert payload["success"] is False
+    if tool == "set_output":
+        assert "collision_policy" in payload["error"]
+    (sidecar,) = tmp_path.glob("*.events.jsonl")
+    _, row = [json.loads(line) for line in sidecar.read_text(encoding="utf-8").splitlines()]
+    assert row["tool_name"] == tool
+    assert row["status"] == "failed"
+    assert row["version_before"] == row["version_after"]
+    _assert_completed_sidecar_result(row, refused.root)
+    verify_events_sidecar_integrity(sidecar)
+
+
+@pytest.mark.asyncio
+async def test_sidecar_drops_result_variant_after_canonicalization_failure(tmp_path: Path) -> None:
+    server = create_server(create_catalog_service(), tmp_path, runtime_preflight=None, runtime_preflight_settings_hash=None)
+    await _call_handler(server.request_handlers, "new_session", {"name": "canonicalization"})
+
+    def fail_on_result(value: object) -> str:
+        if isinstance(value, dict) and "success" in value and value["success"] is True:
+            raise ValueError("synthetic result canonicalization failure")
+        return canonical_json(value)
+
+    with patch("elspeth.composer_mcp.server.canonical_json", new=fail_on_result):
+        response = await _call_handler(server.request_handlers, "list_sources", {})
+    assert response.root.isError is True
+    (sidecar,) = tmp_path.glob("*.events.jsonl")
+    _, row = [json.loads(line) for line in sidecar.read_text(encoding="utf-8").splitlines()]
+    assert row["tool_name"] == "list_sources"
+    assert row["status"] == "plugin_crash"
+    assert row["error_class"] == "ValueError"
+    assert row["result_canonical"] is None
+    assert row["result_hash"] is None
+    assert row["version_after"] is None
+    assert "result_variant" not in row
+    assert row["display_result_variant"] == "substitution"
+    verify_events_sidecar_integrity(sidecar)
+
+
+@pytest.mark.asyncio
+async def test_failed_sidecar_prevents_subsequent_session_mutations(tmp_path: Path) -> None:
+    server = create_server(create_catalog_service(), tmp_path, runtime_preflight=None, runtime_preflight_settings_hash=None)
+    handlers = server.request_handlers
+    manager = SessionManager(tmp_path)
+    session_id = "aaaaaaaaaaaa"
+    state = CompositionState.from_dict({**_empty_state_dict(), "version": 17})
+    manager.save(session_id, state)
+    loaded = await _call_handler(handlers, "load_session", {"session_id": session_id})
+    assert not loaded.root.isError
+    with patch("elspeth.composer_mcp.audit.os.fsync", side_effect=OSError("uncertain write")):
+        failed = await _call_handler(handlers, "list_sessions", {})
+    assert failed.root.isError
+    sidecar = events_sidecar_path(tmp_path, session_id)
+    after_failure = sidecar.read_bytes()
+
+    refused = await _call_handler(handlers, "delete_session", {"session_id": session_id})
+    assert refused.root.isError
+    assert manager.load(session_id) == state
+    assert sidecar.read_bytes() == after_failure
+
+
 @pytest.mark.asyncio
 async def test_delete_session_persists_deletion_audit_record() -> None:
     """Successful delete_session must leave a durable audit tombstone."""
-    from elspeth.composer_mcp.audit import events_sidecar_path, verify_events_sidecar_integrity
-
     catalog = create_catalog_service()
     with tempfile.TemporaryDirectory() as td:
         scratch = Path(td)
-        # Use the production JsonlEventRecorder so we can verify the file state.
-        # We need the same session_id_ref as create_server, but create_server
-        # makes it internally. Instead, drive the API and confirm cleanup.
+        # Drive the production recorder through the server and verify the resulting files.
         server = create_server(catalog, scratch, runtime_preflight=None, runtime_preflight_settings_hash=None)  # default JsonlEventRecorder
         # Create + save + delete.
         r = await _call_handler(server.request_handlers, "new_session", {"name": "X"})
@@ -994,7 +1190,7 @@ async def test_delete_session_persists_deletion_audit_record() -> None:
         sidecar = events_sidecar_path(scratch, sid)
         await _call_handler(server.request_handlers, "save_session", {"session_id": sid})
         assert sidecar.exists()
-        await _call_handler(server.request_handlers, "delete_session", {"session_id": sid})
+        deleted = await _call_handler(server.request_handlers, "delete_session", {"session_id": sid})
         assert not (scratch / f"{sid}.json").exists()
         assert sidecar.exists()
         lines = sidecar.read_text(encoding="utf-8").splitlines()
@@ -1009,6 +1205,7 @@ async def test_delete_session_persists_deletion_audit_record() -> None:
         deletion_record = records[-1]
         assert deletion_record["tool_name"] == "delete_session"
         assert deletion_record["status"] == ComposerToolStatus.SUCCESS.value
+        _assert_completed_sidecar_result(deletion_record, deleted.root)
         verify_events_sidecar_integrity(sidecar)
 
         await _call_handler(server.request_handlers, "list_sessions", {})
@@ -1045,8 +1242,6 @@ async def test_new_session_makes_earlier_audit_records_durable_before_responding
     assert on_disk_while_responding, "new_session response was never redacted"
     assert [json.loads(line)["tool_name"] for line in on_disk_while_responding[-1]] == ["list_sessions"]
     session_id = json.loads(response.root.content[0].text)["data"]["session_id"]
-    from elspeth.composer_mcp.audit import events_sidecar_path
-
     lines = events_sidecar_path(tmp_path, session_id).read_text(encoding="utf-8").splitlines()
     assert [json.loads(line)["tool_name"] for line in lines] == ["list_sessions", "new_session"]
 

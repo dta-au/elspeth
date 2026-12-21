@@ -347,6 +347,12 @@ async def test_returned_composer_hints_are_text_on_every_path(test_client: TestC
         (stored_receipt,) = stored.tool_calls
         stored_invocation = StoredToolInvocation.from_envelope(stored_receipt)
         assert stored_invocation.result_canonical == invocation.result_canonical
+        from elspeth.web.composer.stored_tool_invocation import ListedToolInvocation
+
+        listed = ListedToolInvocation.from_envelope(receipt)
+        assert listed.tool_call_id == stored_invocation.tool_call_id
+        assert listed.status is stored_invocation.status
+        assert receipt["invocation"]["result_canonical"] != stored_invocation.result_canonical
         _assert_listed_hashes_match_stored(receipt["invocation"], stored_receipt["invocation"], ("arguments_hash", "result_hash"))
         with pytest.raises(AuditIntegrityError, match="Historical tool audit field arguments_hash is malformed"):
             StoredToolInvocation.from_envelope(receipt)
