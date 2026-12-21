@@ -1391,6 +1391,184 @@ def test_computed_attribute_writes_are_admitted_by_site(path: str, old: str, new
     assert fencing._reserve_reflective_writer_failures(units) == [f"unknown reflective writer {path}:{symbol}"]
 
 
+SELECTED_IMPORT = "from elspeth.web.required_work import RequiredWorkCoordinator"
+SELECTED_MODULE = "import elspeth.web.required_work as rwm\n"
+PASS_MODULE = "import elspeth.web.zz_y as mod\nunreviewed(mod)\n"
+PASSED = "selected module capability passed to unreviewed caller src/elspeth/web/zz_user.py:2"
+
+
+def _binding_failures(binder: str, user: str) -> set[str]:
+    """Report what ``binder`` and ``user`` add to the pass over inert versions of themselves."""
+
+    def failures(binder_source: str, user_source: str) -> set[str]:
+        sources = {
+            "src/elspeth/__init__.py": "",
+            "src/elspeth/web/__init__.py": "",
+            "src/elspeth/web/required_work.py": "class RequiredWorkCoordinator:\n    pass\n",
+            "src/elspeth/web/zz_y.py": binder_source,
+            "src/elspeth/web/zz_user.py": user_source,
+        }
+        return set(fencing._reserve_selected_origin_effect_failures(tuple(fencing._parse_source(*item) for item in sources.items())))
+
+    return failures(binder, user) - failures("x = 1\n", "x = 1\n")
+
+
+@pytest.mark.parametrize(
+    "binder",
+    (
+        SELECTED_IMPORT + "\n",
+        "from elspeth.web import required_work\n",
+        SELECTED_MODULE,
+        "import elspeth.web.required_work\n",
+        SELECTED_MODULE + "alias = rwm\n",
+        SELECTED_MODULE + "X = Y = rwm.RequiredWorkCoordinator\n",
+        "import dataclasses\n",
+        "import builtins\n",
+        "import importlib\nm = importlib.import_module('elspeth.web.required_work')\n",
+        "m = __import__('elspeth.web.required_work', fromlist=['x'])\n",
+        "X = __import__('elspeth.web.required_work', fromlist=['x']).RequiredWorkCoordinator\n",
+        f"if True:\n    {SELECTED_IMPORT}\n",
+        f"import os\nif os.environ:\n    pass\nelse:\n    {SELECTED_IMPORT}\n",
+        f"try:\n    {SELECTED_IMPORT}\nexcept ImportError:\n    pass\n",
+        f"try:\n    pass\nexcept ImportError:\n    {SELECTED_IMPORT}\n",
+        f"try:\n    pass\nfinally:\n    {SELECTED_IMPORT}\n",
+        f"import contextlib\nwith contextlib.nullcontext():\n    {SELECTED_IMPORT}\n",
+        f"match 1:\n    case 1:\n        {SELECTED_IMPORT}\n",
+        f"from typing import TYPE_CHECKING\nif TYPE_CHECKING or __package__:\n    {SELECTED_IMPORT}\n",
+        f"from typing import TYPE_CHECKING\nTYPE_CHECKING = True\nif TYPE_CHECKING:\n    {SELECTED_IMPORT}\n",
+        f"from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    pass\nelse:\n    {SELECTED_IMPORT}\n",
+    ),
+)
+def test_every_module_binding_of_a_selected_origin_selects_its_module(binder: str) -> None:
+    assert PASSED in _binding_failures(binder, PASS_MODULE)
+
+
+@pytest.mark.parametrize(
+    ("binder", "line"),
+    (
+        (SELECTED_MODULE + "(X := rwm.RequiredWorkCoordinator)\n", 2),
+        (SELECTED_MODULE + "X, Y = rwm.RequiredWorkCoordinator, 1\n", 2),
+        (SELECTED_MODULE + "for X in (rwm.RequiredWorkCoordinator,):\n    pass\n", 2),
+        (SELECTED_MODULE + "if X := rwm.RequiredWorkCoordinator:\n    pass\n", 2),
+        (f"def f():\n    global X\n    {SELECTED_IMPORT} as X\n", 3),
+        (SELECTED_MODULE + "def f():\n    global X\n    X = rwm.RequiredWorkCoordinator\n", 4),
+        (f"def f():\n    global X\n    {SELECTED_IMPORT} as local\n    X = local\n", 4),
+        (f"class K:\n    {SELECTED_IMPORT}\n", 1),
+    ),
+    ids=("walrus", "tuple", "for", "if-walrus", "global-import", "global-assignment", "global-local-alias", "class-body"),
+)
+def test_unsupported_bindings_of_a_selected_origin_are_refused(binder: str, line: int) -> None:
+    assert f"unsupported binding of a selected origin src/elspeth/web/zz_y.py:{line}" in _binding_failures(binder, "x = 1\n")
+
+
+@pytest.mark.parametrize("module", ("elspeth.web.required_work", "math", "dataclasses"))
+def test_star_import_of_a_selected_module_is_refused(module: str) -> None:
+    assert _binding_failures(f"from {module} import *\n", "x = 1\n") == {"star import may reach protected origin src/elspeth/web/zz_y.py:1"}
+
+
+@pytest.mark.parametrize(
+    ("user", "expected"),
+    (
+        ("mod.RequiredWorkCoordinator = object\n", "selected origin attribute replaced"),
+        ("mod.rwm.RequiredWorkCoordinator = object\n", "selected origin attribute replaced"),
+        ("setattr(mod.rwm, 'RequiredWorkCoordinator', object)\n", "selected origin reflected replacement"),
+        ("unreviewed(mod.rwm.RequiredWorkCoordinator)\n", "selected owner capability passed to unreviewed caller"),
+    ),
+    ids=("reexport-store", "nested-store", "nested-setattr", "nested-load"),
+)
+def test_selected_origins_resolve_through_a_module_that_binds_them(user: str, expected: str) -> None:
+    failures = _binding_failures(SELECTED_MODULE + SELECTED_IMPORT + "\n", "import elspeth.web.zz_y as mod\n" + user)
+    assert f"{expected} src/elspeth/web/zz_user.py:2" in failures
+
+
+@pytest.mark.parametrize(
+    "body",
+    (
+        f"    try:\n        {SELECTED_IMPORT}\n    except ImportError:\n        return None\n    return RequiredWorkCoordinator\n",
+        f"    if c:\n        {SELECTED_IMPORT}\n    return RequiredWorkCoordinator\n",
+    ),
+    ids=("try", "if"),
+)
+def test_conditional_local_import_of_a_selected_origin_cannot_escape(body: str) -> None:
+    line = 1 + body.count("\n")
+    assert f"selected capability escaped by return/yield src/elspeth/web/zz_y.py:{line}" in _binding_failures(
+        "def f(c):\n" + body, "x = 1\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("binder", "user"),
+    (
+        ("import json\n", PASS_MODULE),
+        ("import json\n", "import elspeth.web.zz_y as mod\nmod.json = 1\n"),
+        (SELECTED_MODULE, "import elspeth.web.zz_y as mod\nreviewed = 1\n"),
+        (f"from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    {SELECTED_IMPORT}\n", "x = 1\n"),
+        ("for X in (int, str):\n    pass\nA, B = 1, 2\n", PASS_MODULE),
+        (f"def f():\n    {SELECTED_IMPORT}\n    return 1\n", PASS_MODULE),
+    ),
+    ids=("other-module", "other-attribute", "not-passed", "static-only", "ordinary-bindings", "unused-local-import"),
+)
+def test_unrelated_bindings_select_nothing(binder: str, user: str) -> None:
+    assert _binding_failures(binder, user) == set()
+
+
+LAZY_EXPORT = SELECTED_MODULE + "def __getattr__(name):\n    value = object()\n    globals()[name] = value\n    return value\n"
+
+
+@pytest.mark.parametrize(
+    ("binder", "user", "expected"),
+    (
+        (LAZY_EXPORT, "x = 1\n", None),
+        (
+            LAZY_EXPORT.replace("    value =", "    name = 'rwm'\n    value ="),
+            "x = 1\n",
+            "selected origin mapping replaced src/elspeth/web/zz_y.py:5",
+        ),
+        (LAZY_EXPORT.replace("__getattr__", "cache"), "x = 1\n", "selected origin mapping replaced src/elspeth/web/zz_y.py:4"),
+        (
+            LAZY_EXPORT,
+            "import elspeth.web.zz_y as mod\nmod.__getattr__('rwm')\n",
+            "module attribute hook used directly src/elspeth/web/zz_user.py:2",
+        ),
+        (LAZY_EXPORT + "__getattr__('rwm')\n", "x = 1\n", "module attribute hook used directly src/elspeth/web/zz_y.py:6"),
+    ),
+    ids=("cached-export", "rebound-name", "ordinary-function", "outside-call", "own-call"),
+)
+def test_lazy_export_cache_adds_names_without_replacing_any(binder: str, user: str, expected: str | None) -> None:
+    failures = _binding_failures(binder, user)
+    if expected is None:
+        assert failures == set()
+    else:
+        assert expected in failures
+
+
+@pytest.mark.parametrize(
+    ("imported", "refused"), (("from vendor import Base", False), (SELECTED_IMPORT + " as Base", True)), ids=("outside", "selected")
+)
+def test_guarded_builtin_fallback_is_accepted_only_beside_an_unselected_import(imported: str, refused: bool) -> None:
+    failures = _binding_failures(f"try:\n    {imported}\nexcept ImportError:\n    Base = object\n", "x = 1\n")
+    assert ("selected imported binding has no unique source producer elspeth.web.zz_y:Base" in failures) is refused
+
+
+@pytest.mark.parametrize(
+    ("change", "protected", "closed"),
+    (
+        (("", ""), "elspeth.other.Origin", True),
+        (("", ""), "elspeth.demo.core.Orchestrator", False),
+        (("name in _EXPORTS", "name not in _EXPORTS"), "elspeth.other.Origin", False),
+        (("import_module('elspeth.demo.core')", "import_module(name)"), "elspeth.other.Origin", False),
+        (("), name)", "), 'Impostor')"), "elspeth.other.Origin", False),
+    ),
+    ids=("unprotected", "protected", "open-names", "open-module", "other-name"),
+)
+def test_lazy_export_reflection_is_closed_only_for_finite_unprotected_names(change: tuple[str, str], protected: str, closed: bool) -> None:
+    units = (
+        fencing._parse_source("src/elspeth/demo/__init__.py", fencing._d8_lazy_package_source("elspeth.demo.core").replace(*change)),
+        fencing._parse_source("src/elspeth/demo/core.py", "class Orchestrator:\n    pass\n"),
+    )
+    assert bool(fencing._reserve_finite_export_reflections(units, frozenset({protected}))) is closed
+
+
 FUTURE_ANNOTATIONS = "from __future__ import annotations\n"
 
 

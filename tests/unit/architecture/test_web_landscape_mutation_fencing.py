@@ -7486,6 +7486,67 @@ def _reserve_authority_receiver_contract(units):
     return []
 
 
+def _reserve_static_only_test(tree, test):
+    """Whether ``test`` is exactly the typing constant that is false at run time."""
+    if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
+        owner = [node for node in tree.body if isinstance(node, ast.ImportFrom) and node.module == "typing" and node.level == 0]
+        name = "TYPE_CHECKING"
+    elif isinstance(test, ast.Attribute) and ast.unparse(test) == "typing.TYPE_CHECKING":
+        owner = [node for node in tree.body if isinstance(node, ast.Import)]
+        name = "typing"
+    else:
+        return False
+    if not any(alias.name == name and alias.asname is None for node in owner for alias in node.names):
+        return False
+    bound = 0
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            bound += sum((alias.asname or alias.name) == name for alias in node.names)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound += node.name == name
+        elif isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            bound += (node.id if isinstance(node, ast.Name) else node.attr) in {name, "TYPE_CHECKING"}
+    return bound == 1
+
+
+def _reserve_scope_statements(body, tree):
+    """Yield the statements that execute in one scope, inside every compound statement."""
+    for statement in body:
+        yield statement
+        if isinstance(statement, ast.If) and _reserve_static_only_test(tree, statement.test):
+            yield from _reserve_scope_statements(statement.orelse, tree)
+        elif isinstance(statement, ast.Match):
+            for case in statement.cases:
+                yield from _reserve_scope_statements(case.body, tree)
+        elif isinstance(statement, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try, ast.TryStar)):
+            for field, value in ast.iter_fields(statement):
+                if field in {"body", "orelse", "finalbody"}:
+                    yield from _reserve_scope_statements(value, tree)
+                elif field == "handlers":
+                    for handler in value:
+                        yield from _reserve_scope_statements(handler.body, tree)
+
+
+def _reserve_bound_values(value):
+    """Yield the expressions whose objects a binding of ``value`` can store."""
+    if isinstance(value, (ast.Tuple, ast.List, ast.Set)):
+        for element in value.elts:
+            yield from _reserve_bound_values(element)
+    elif isinstance(value, ast.Dict):
+        for element in value.values:
+            yield from _reserve_bound_values(element)
+    elif isinstance(value, (ast.Starred, ast.NamedExpr)):
+        yield from _reserve_bound_values(value.value)
+    elif isinstance(value, ast.IfExp):
+        yield from _reserve_bound_values(value.body)
+        yield from _reserve_bound_values(value.orelse)
+    elif isinstance(value, ast.BoolOp):
+        for element in value.values:
+            yield from _reserve_bound_values(element)
+    else:
+        yield value
+
+
 def _reserve_selected_origin_effect_failures(
     units,
     extra_roots=frozenset(),
@@ -7612,7 +7673,9 @@ def _reserve_selected_origin_effect_failures(
                 return [alias.asname or alias.name for alias in statement.names]
             return []
 
-        definition = [statement for statement in owner_unit.tree.body if name in bound_names(statement)]
+        definition = [
+            statement for statement in _reserve_scope_statements(owner_unit.tree.body, owner_unit.tree) if name in bound_names(statement)
+        ]
         if len(definition) != 1:
             source_bindings.append("selected owned origin has no unique source producer " + qualified)
             continue
@@ -7685,9 +7748,33 @@ def _reserve_selected_origin_effect_failures(
     unresolved = source_bindings + _reserve_plugin_path_producer_failures(units) + _reserve_authority_receiver_contract(units)
 
     def selected_module_names():
-        return {q.rsplit(".", 1)[0] for q in selected} | {
+        names = {q.rsplit(".", 1)[0] for q in selected} | {
             origin_module for (origin_module, _), binding in bindings.items() if binding[0] == "object" and binding[1] in selected
         }
+        while True:
+            # A module that binds a selected module, or a package that holds
+            # one, exposes the selected names inside it.
+            grown = (
+                names
+                | {origin_module for (origin_module, _), binding in bindings.items() if binding[0] == "module" and binding[1] in names}
+                | {name.rpartition(".")[0] for name in names if name.rpartition(".")[0] in modules}
+            )
+            if grown == names:
+                return names
+            names = grown
+
+    def imported_module(callee, value):
+        """Resolve a constant import call to its module, or ``None``."""
+        if not value.args or not isinstance(value.args[0], ast.Constant) or type(value.args[0].value) is not str:
+            return None
+        target = value.args[0].value
+        if callee == "importlib.import_module":
+            return target if len(value.args) == 1 and not value.keywords else None
+        selectors = [*value.args[3:4], *(keyword.value for keyword in value.keywords if keyword.arg == "fromlist")]
+        if len(value.args) > 4 or any(keyword.arg not in {"globals", "locals", "fromlist"} for keyword in value.keywords):
+            return None
+        populated = [selector for selector in selectors if not isinstance(selector, (ast.Tuple, ast.List)) or selector.elts]
+        return target if populated else target.partition(".")[0]
 
     def expression(module, value):
         if isinstance(value, ast.Name):
@@ -7696,6 +7783,8 @@ def _reserve_selected_origin_effect_failures(
                 return existing
             if value.id in module_bound_names.get(module, set()):
                 return ("unknown", value.id)
+            if value.id == "__import__":
+                return ("loader", "builtins.__import__")
             builtin = "builtins." + value.id
             return ("object", builtin) if builtin in selected else None
         if isinstance(value, ast.Subscript):
@@ -7717,15 +7806,12 @@ def _reserve_selected_origin_effect_failures(
                 return ("object", target)
             if kind == "object":
                 return ("member", target)
-            return None
-        if isinstance(value, ast.Call) and expression(module, value.func) == ("loader", "importlib.import_module"):
-            if len(value.args) == 1 and not value.keywords and isinstance(value.args[0], ast.Constant):
-                target = value.args[0].value
-                if type(target) is str:
-                    return (
-                        ("module", target) if target in modules or target in selected_module_names() | {"builtins", "importlib"} else None
-                    )
-            return ("unknown-module", "importlib.import_module")
+            return bindings.get((qualified, value.attr)) if kind == "module" else None
+        if isinstance(value, ast.Call) and (loader := expression(module, value.func)) is not None and loader[0] == "loader":
+            target = imported_module(loader[1], value)
+            if target is not None:
+                return ("module", target) if target in modules or target in selected_module_names() | {"builtins", "importlib"} else None
+            return ("unknown-module", loader[1])
         captured = (
             value.elts
             if isinstance(value, (ast.Tuple, ast.List, ast.Set))
@@ -7747,10 +7833,70 @@ def _reserve_selected_origin_effect_failures(
 
     imports = []
     aliases = []
+    star_imports = []
+    # Module-scope bindings that the alias pass does not follow, with the
+    # expressions they can store and the imports of the scope that makes them.
+    indirect_bindings = []
     module_bound_names = {}
+
+    def import_origin(target, imported):
+        if imported is None:
+            return ("module", target)
+        return ("module", target + "." + imported) if target + "." + imported in modules else bindings.get((target, imported))
+
+    def scope_imports(module, unit, statements):
+        for statement in statements:
+            if isinstance(statement, ast.Import):
+                for alias in statement.names:
+                    target = alias.name if alias.asname else alias.name.split(".", 1)[0]
+                    yield alias.asname or target, target, None
+            elif isinstance(statement, ast.ImportFrom):
+                target = from_module(module, unit, statement.level, statement.module)
+                for alias in statement.names:
+                    if target is not None and alias.name != "*":
+                        yield alias.asname or alias.name, target, alias.name
+
     for module, unit in modules.items():
         local_bound = set()
-        for node in unit.tree.body:
+        for declared in ast.walk(unit.tree):
+            if isinstance(declared, ast.Global):
+                scope = next(ancestor for ancestor in _ancestors(declared) if isinstance(ancestor, (ast.FunctionDef, ast.AsyncFunctionDef)))
+                statements = tuple(_reserve_scope_statements(scope.body, unit.tree))
+                local_imports = tuple(scope_imports(module, unit, statements))
+                local_bound.update(declared.names)
+                for statement in statements:
+                    targets = (
+                        statement.targets
+                        if isinstance(statement, ast.Assign)
+                        else [statement.target]
+                        if isinstance(statement, (ast.AnnAssign, ast.For, ast.AsyncFor))
+                        else []
+                    )
+                    stored = {node.id for target in targets for node in ast.walk(target) if isinstance(node, ast.Name)}
+                    if stored & set(declared.names):
+                        value = statement.iter if isinstance(statement, (ast.For, ast.AsyncFor)) else statement.value
+                        if value is not None:
+                            indirect_bindings.append((module, unit, statement, value, local_imports, ()))
+                    exported = tuple(entry for entry in scope_imports(module, unit, (statement,)) if entry[0] in declared.names)
+                    if exported:
+                        indirect_bindings.append((module, unit, statement, None, (), exported))
+        for node in _reserve_scope_statements(unit.tree.body, unit.tree):
+            for walrus in ast.walk(node) if isinstance(node, (ast.Expr, ast.Assign, ast.AnnAssign)) else ():
+                if isinstance(walrus, ast.NamedExpr):
+                    local_bound.add(walrus.target.id)
+                    indirect_bindings.append((module, unit, node, walrus.value, (), ()))
+            if isinstance(node, (ast.For, ast.AsyncFor)):
+                local_bound.update(child.id for child in ast.walk(node.target) if isinstance(child, ast.Name))
+                indirect_bindings.append((module, unit, node, node.iter, (), ()))
+            if isinstance(node, (ast.If, ast.While)):
+                for walrus in ast.walk(node.test):
+                    if isinstance(walrus, ast.NamedExpr):
+                        local_bound.add(walrus.target.id)
+                        indirect_bindings.append((module, unit, node, walrus.value, (), ()))
+            if isinstance(node, ast.ClassDef):
+                exported = tuple(scope_imports(module, unit, _reserve_scope_statements(node.body, unit.tree)))
+                if exported:
+                    indirect_bindings.append((module, unit, node, None, (), exported))
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     target = alias.name if alias.asname else alias.name.split(".", 1)[0]
@@ -7764,14 +7910,18 @@ def _reserve_selected_origin_effect_failures(
                     continue
                 for alias in node.names:
                     if alias.name == "*":
-                        if target in modules or target in {"builtins", "importlib"}:
-                            unresolved.append("star import may reach protected origin " + unit.path + ":" + str(node.lineno))
+                        star_imports.append((target, unit, node))
                         continue
                     local_bound.add(alias.asname or alias.name)
                     imports.append((module, alias.asname or alias.name, target, alias.name))
-            elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-                local_bound.add(node.targets[0].id)
-                aliases.append((module, node.targets[0].id, node.value))
+            elif isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        local_bound.add(target.id)
+                        aliases.append((module, target.id, node.value))
+                    elif isinstance(target, (ast.Tuple, ast.List)):
+                        local_bound.update(child.id for child in ast.walk(target) if isinstance(child, ast.Name))
+                        indirect_bindings.append((module, unit, node, node.value, (), ()))
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 local_bound.add(node.name)
             elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
@@ -7782,13 +7932,7 @@ def _reserve_selected_origin_effect_failures(
     for _ in range(len(imports) + len(aliases) + 1):
         changed = False
         for module, bound, target, imported in imports:
-            found = (
-                ("module", target)
-                if imported is None
-                else ("module", target + "." + imported)
-                if target + "." + imported in modules
-                else bindings.get((target, imported))
-            )
+            found = import_origin(target, imported)
             if found is not None and bindings.get((module, bound)) != found:
                 bindings[module, bound] = found
                 changed = True
@@ -7801,6 +7945,31 @@ def _reserve_selected_origin_effect_failures(
             break
     else:
         unresolved.append("selected import/reexport origins did not converge")
+
+    reachable_modules = selected_module_names()
+
+    def exposes_selected(origin):
+        return origin is not None and (
+            (origin[0] == "module" and origin[1] in reachable_modules)
+            or (origin[0] in {"object", "instance"} and not origin[1].startswith("builtins."))
+            or origin[0] == "unknown-module"
+            or origin == ("unknown", "protected-carrier")
+        )
+
+    for target, unit, node in star_imports:
+        if target in modules or target in reachable_modules | {"builtins", "importlib"}:
+            unresolved.append("star import may reach protected origin " + unit.path + ":" + str(node.lineno))
+    for module, unit, node, value, local_imports, exported in indirect_bindings:
+        locally = {bound: import_origin(target, imported) for bound, target, imported in local_imports}
+        stored = [] if value is None else list(_reserve_bound_values(value))
+        if any(exposes_selected(import_origin(target, imported)) for _, target, imported in exported) or any(
+            (origin := locally[item.id] if isinstance(item, ast.Name) and item.id in locally else expression(module, item)) is not None
+            # What a call may keep of its arguments is decided at the call.
+            and not (isinstance(item, ast.Call) and origin == ("unknown", "protected-carrier"))
+            and exposes_selected(origin)
+            for item in stored
+        ):
+            unresolved.append("unsupported binding of a selected origin " + unit.path + ":" + str(node.lineno))
 
     singleton_module, singleton_name = singleton_binding.rsplit(".", 1)
     singleton_unit = modules.get(singleton_module)
@@ -7839,7 +8008,7 @@ def _reserve_selected_origin_effect_failures(
             continue
         events = [
             node
-            for node in owner_unit.tree.body
+            for node in _reserve_scope_statements(owner_unit.tree.body, owner_unit.tree)
             if (
                 (isinstance(node, ast.Import) and any((alias.asname or alias.name.partition(".")[0]) == bound for alias in node.names))
                 or (isinstance(node, ast.ImportFrom) and any((alias.asname or alias.name) == bound for alias in node.names))
@@ -7858,6 +8027,25 @@ def _reserve_selected_origin_effect_failures(
             )
         )
         if len(events) != 1 and not normal_package_imports:
+            # A guarded fallback between a builtin and an unselected import
+            # cannot make the name reach an owned origin.
+            guarded_builtin = (
+                origin[0] == "object"
+                and origin[1].startswith("builtins.")
+                and any(event not in owner_unit.tree.body for event in events)
+                and not any(
+                    exposes_selected(import_origin(target, imported))
+                    for name, target, imported in scope_imports(owner_module, owner_unit, events)
+                    if name == bound
+                )
+                and not any(
+                    exposes_selected(expression(owner_module, event.value))
+                    for event in events
+                    if isinstance(event, (ast.Assign, ast.AnnAssign)) and event.value is not None
+                )
+            )
+            if guarded_builtin:
+                continue
             unresolved.append("selected imported binding has no unique source producer " + owner_module + ":" + bound)
             continue
         canonical_stores = {
@@ -7923,38 +8111,37 @@ def _reserve_selected_origin_effect_failures(
 
     for module, unit in modules.items():
         parents = {id(child): node for node in ast.walk(unit.tree) for child in ast.iter_child_nodes(node)}
-        parent_fields = {
-            id(child): (node, field)
-            for node in ast.walk(unit.tree)
-            for field, value in ast.iter_fields(node)
-            for child in ([value] if isinstance(value, ast.AST) else value if isinstance(value, list) else [])
-            if isinstance(child, ast.AST)
-        }
-        postponed_annotations = any(
-            isinstance(statement, ast.ImportFrom)
-            and statement.level == 0
-            and statement.module == "__future__"
-            and any(alias.name == "annotations" for alias in statement.names)
-            for statement in unit.tree.body
-        )
-
-        def protected_load_role(value, *, parent_fields=parent_fields, postponed_annotations=postponed_annotations):
-            current = value
-            while id(current) in parent_fields:
-                parent, field = parent_fields[id(current)]
-                if isinstance(parent, ast.TypeAlias) and field in {"value", "type_params"}:
-                    return "lazy_alias"
-                if postponed_annotations and (
-                    (isinstance(parent, (ast.arg, ast.AnnAssign)) and field == "annotation")
-                    or (isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef)) and field == "returns")
-                ):
-                    return "postponed_annotation"
-                current = parent
-            return "runtime_or_definition"
-
         global_declared_names = {
             name for declaration in ast.walk(unit.tree) if isinstance(declaration, ast.Global) for name in declaration.names
         }
+
+        def lazy_export_store(node, *, unit=unit, parents=parents):
+            """Whether a store caches a missing export inside the module attribute hook.
+
+            Python calls the hook only for a name the module does not bind, so
+            the store adds that name and replaces nothing. A direct use of a
+            hook is refused where it is loaded.
+            """
+            function = next(
+                (
+                    statement
+                    for statement in unit.tree.body
+                    if isinstance(statement, ast.FunctionDef)
+                    and statement.name == "__getattr__"
+                    and any(child is node for child in ast.walk(statement))
+                ),
+                None,
+            )
+            return (
+                function is not None
+                and isinstance(node.ctx, ast.Store)
+                and isinstance(node.value, ast.Call)
+                and ast.unparse(node.value) == "globals()"
+                and isinstance(node.slice, ast.Name)
+                and _reserve_parameter_names(function) == {node.slice.id}
+                and not _reserve_named_stores(function, node.slice.id)
+                and next(ancestor for ancestor in _ancestors(node) if isinstance(ancestor, (ast.FunctionDef, ast.Lambda))) is function
+            )
 
         def plugin_namespace(value, *, unit=unit):
             if unit.path != "src/elspeth/plugins/infrastructure/discovery.py":
@@ -8035,7 +8222,7 @@ def _reserve_selected_origin_effect_failures(
             return False
 
         @cache
-        def scope_producers(scope):
+        def scope_producers(scope, tree=unit.tree):
             by_name = {}
             for statement in scope.body:
                 direct = {}
@@ -8053,6 +8240,11 @@ def _reserve_selected_origin_effect_failures(
                     direct[statement.name] = None
                 for name, producer in direct.items():
                     by_name.setdefault(name, []).append(producer)
+                for nested in _reserve_scope_statements([statement], tree):
+                    if nested is not statement and isinstance(nested, (ast.Import, ast.ImportFrom)):
+                        for alias in nested.names:
+                            name = alias.asname or (alias.name.split(".", 1)[0] if isinstance(nested, ast.Import) else alias.name)
+                            by_name.setdefault(name, []).append(nested)
                 direct_target_ids = (
                     {id(target) for target in statement.targets if isinstance(target, ast.Name)}
                     if isinstance(statement, ast.Assign)
@@ -8140,6 +8332,8 @@ def _reserve_selected_origin_effect_failures(
                     return ("member", target)
                 if kind in {"module", "object"} and value.attr == "__dict__":
                     return ("namespace", qualified)
+                if kind == "module":
+                    return bindings.get((qualified, value.attr))
                 return ("unknown", target) if kind == "unknown" else None
             if isinstance(value, ast.Call):
                 callable_origin = scoped_expression(value.func, use, seen)
@@ -8187,7 +8381,7 @@ def _reserve_selected_origin_effect_failures(
                     return None
                 if callable_origin == ("object", "elspeth.web.operator_telemetry_dispatch._owned_field"):
                     return None
-                if callable_origin == ("loader", "importlib.import_module"):
+                if callable_origin is not None and callable_origin[0] == "loader":
                     if (
                         len(value.args) == 1
                         and not value.keywords
@@ -8195,13 +8389,10 @@ def _reserve_selected_origin_effect_failures(
                         and value.args[0].id == "__name__"
                     ):
                         return ("module", module)
-                    if len(value.args) == 1 and not value.keywords and isinstance(value.args[0], ast.Constant):
-                        target = value.args[0].value
-                        if type(target) is str:
-                            return (
-                                ("module", target) if target in modules or target in selected_modules | {"builtins", "importlib"} else None
-                            )
-                    return ("unknown-module", "importlib.import_module")
+                    target = imported_module(callable_origin[1], value)
+                    if target is not None:
+                        return ("module", target) if target in modules or target in selected_modules | {"builtins", "importlib"} else None
+                    return ("unknown-module", callable_origin[1])
                 if callable_origin == ("object", "builtins.vars") and len(value.args) == 1 and not value.keywords:
                     target = scoped_expression(value.args[0], use, seen)
                     return ("namespace", target[1]) if target is not None and target[0] in {"module", "object"} else ("unknown", "vars")
@@ -8843,7 +9034,6 @@ def _reserve_selected_origin_effect_failures(
                             type(consumer).__name__ if consumer is not None else None,
                             id(consumer) if consumer is not None else None,
                             node.lineno,
-                            protected_load_role(node),
                         )
                     )
             if isinstance(node, (ast.Assign, ast.AnnAssign)):
@@ -9022,6 +9212,13 @@ def _reserve_selected_origin_effect_failures(
                     )
                 ) or lambda_capture:
                     unresolved.append("selected capability escaped by return/yield " + unit.path + ":" + str(node.lineno))
+            if (isinstance(node, ast.Name) and node.id == "__getattr__" and isinstance(node.ctx, ast.Load)) or (
+                isinstance(node, ast.Attribute)
+                and node.attr == "__getattr__"
+                and (hook_owner := scoped_expression(node.value, node)) is not None
+                and hook_owner[0] in {"module", "unknown-module"}
+            ):
+                unresolved.append("module attribute hook used directly " + unit.path + ":" + str(node.lineno))
             if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
                 base = scoped_expression(node.value, node)
                 if base is not None and base[0] == "unknown" and node.attr in protected_attribute_names | _reserve_RESERVE_FAMILY:
@@ -9029,6 +9226,7 @@ def _reserve_selected_origin_effect_failures(
                 elif base is not None and (
                     base[0] == "unknown-module"
                     or base[1] + "." + node.attr in selected
+                    or (base[0] == "module" and exposes_selected(bindings.get((base[1], node.attr))))
                     or (base[0] in {"object", "instance"} and base[1] in selected)
                     or (base[0] == "member" and protected_receiver_method(base[1]))
                 ):
@@ -9037,15 +9235,19 @@ def _reserve_selected_origin_effect_failures(
                 base = scoped_expression(node.value, node)
                 if plugin_namespace(node.value) and (not isinstance(node.slice, ast.Constant) or node.slice.value == "PLUGIN_SCAN_CONFIG"):
                     unresolved.append("selected plugin namespace configuration replaced " + unit.path + ":" + str(node.lineno))
-                if base is not None and (
-                    (base[0] in {"object", "unknown-module", "config-entry"} and base[1] in selected)
-                    or (
-                        base[0] == "namespace"
-                        and (base[1] in selected_modules or base[1] in selected or protected_receiver_method(base[1]))
-                        and (
-                            not isinstance(node.slice, ast.Constant)
-                            or base[1] + "." + str(node.slice.value) in selected
-                            or str(node.slice.value) in receiver_members.get(base[1], set())
+                if (
+                    base is not None
+                    and not lazy_export_store(node)
+                    and (
+                        (base[0] in {"object", "unknown-module", "config-entry"} and base[1] in selected)
+                        or (
+                            base[0] == "namespace"
+                            and (base[1] in selected_modules or base[1] in selected or protected_receiver_method(base[1]))
+                            and (
+                                not isinstance(node.slice, ast.Constant)
+                                or base[1] + "." + str(node.slice.value) in selected
+                                or str(node.slice.value) in receiver_members.get(base[1], set())
+                            )
                         )
                     )
                 ):
@@ -10148,6 +10350,44 @@ def __getattr__(name: str) -> Any:
     if len(calls) != 1:
         return ["orchestrator lazy type export reflection Call changed"], None
     return [], (package_path, id(calls[0]))
+
+
+def _reserve_finite_export_reflections(units, protected):
+    """Return each lazy package export call that can only produce unprotected objects.
+
+    ``_lazy_owned_reexports`` proves the whole package module: its hook reads a
+    literal set of names from one constant owned module. The call is closed
+    when no name in its set ends at a protected origin.
+    """
+    lazy = _lazy_owned_reexports(units)
+    reexports = {**_owned_reexports(units), **lazy}
+
+    def unprotected(exported):
+        seen = set()
+        while exported in reexports and exported not in seen:
+            seen.add(exported)
+            exported = reexports[exported]
+        return exported not in seen and exported not in protected
+
+    closed = set()
+    for unit in units:
+        if not unit.path.startswith("src/elspeth/") or not unit.path.endswith("/__init__.py"):
+            continue
+        package = unit.path.removeprefix("src/").removesuffix("/__init__.py").replace("/", ".")
+        if not any(exported.rpartition(".")[0] == package for exported in lazy):
+            continue
+        names = {
+            statement.targets[0].id: {item.value for item in statement.value.elts}
+            for statement in unit.tree.body
+            if isinstance(statement, ast.Assign) and isinstance(statement.value, ast.Set)
+        }
+        for branch in ast.walk(_reserve_node_at(unit, "__getattr__")):
+            if not isinstance(branch, ast.If):
+                continue
+            exports = {package + "." + name for name in names[branch.test.comparators[0].id]}
+            if exports <= set(lazy) and all(unprotected(exported) for exported in exports):
+                closed.add((unit.path, id(branch.body[0].value)))
+    return frozenset(closed)
 
 
 def _reserve_repository_factory_reflection(units):
@@ -12642,7 +12882,9 @@ def _reserve_supported_boundary(units):
     supplier_sites = {
         (path, node_id) for path, node_id, origin, *_ in protected_uses if origin[0] == "object" and origin[1] in guarded_functions
     } - {integrity_supplier}
-    reflection_sites = set(reflection_candidates) - {*telemetry_reflections, repository_factory_reflection, lazy_type_reflection}
+    finite_exports = _reserve_finite_export_reflections(units, frozenset(origins | set(receivers))) & set(reflection_candidates)
+    closed_reflections = {*telemetry_reflections, repository_factory_reflection, lazy_type_reflection, *finite_exports}
+    reflection_sites = set(reflection_candidates) - closed_reflections
     if not reflection_sites <= actual_nodes or not descriptor_sites <= actual_nodes or not supplier_sites <= actual_nodes:
         return _reserve_ProtectedBoundary(("protected predicate applicability is detached from source AST",), (), (), (), ())
     return _reserve_ProtectedBoundary(
@@ -12654,7 +12896,7 @@ def _reserve_supported_boundary(units):
         qualified_owner_stores,
         class_recovery_candidates,
         (authority_diagnostic_recovery, lock_class_recovery),
-        (*telemetry_reflections, repository_factory_reflection, lazy_type_reflection),
+        closed_reflections,
         (integrity_supplier,),
         (registration_call,),
         route_calls | six_calls,
