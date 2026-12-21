@@ -1375,6 +1375,13 @@ def _lexical_scope(node: ast.AST) -> ast.AST:
 
 
 def _reserve_annotation_reference(node: ast.AST, *, deferred_annotations: bool) -> bool:
+    """Whether ``node`` is read only as an annotation its module never evaluates.
+
+    The interpreter floor alone defers a signature annotation. A variable
+    annotation in a module or class body still needs the future import: see
+    ``web_reserve_dependency_roles``.
+    """
+    deferred_signatures = deferred_annotations or _reserve_dependency_roles.declared_floor_defers_annotations()
     for ancestor in _ancestors(node):
         if isinstance(ancestor, ast.AnnAssign):
             if node not in ast.walk(ancestor.annotation):
@@ -1384,13 +1391,13 @@ def _reserve_annotation_reference(node: ast.AST, *, deferred_annotations: bool) 
                 isinstance(ancestor.target, ast.Attribute) and isinstance(_lexical_scope(ancestor), (ast.FunctionDef, ast.AsyncFunctionDef))
             )
         if isinstance(ancestor, ast.arg) and ancestor.annotation is not None and node in ast.walk(ancestor.annotation):
-            return deferred_annotations
+            return deferred_signatures
         if (
             isinstance(ancestor, (ast.FunctionDef, ast.AsyncFunctionDef))
             and ancestor.returns is not None
             and node in ast.walk(ancestor.returns)
         ):
-            return deferred_annotations
+            return deferred_signatures
         if isinstance(ancestor, ast.stmt):
             return False
     return False
@@ -28614,8 +28621,14 @@ def test_landscape_subordinate_helper_edge_set_is_frozen() -> None:
     )
 
 
-@pytest.mark.parametrize("deferred_annotations", [False, True])
-def test_reserve_annotation_reference_keeps_runtime_expressions(deferred_annotations: bool) -> None:
+@pytest.mark.parametrize(
+    ("deferred_annotations", "floor_defers"),
+    [(False, False), (False, True), (True, False), (True, True)],
+)
+def test_reserve_annotation_reference_keeps_runtime_expressions(
+    monkeypatch: pytest.MonkeyPatch, deferred_annotations: bool, floor_defers: bool
+) -> None:
+    monkeypatch.setattr(_reserve_dependency_roles, "declared_floor_defers_annotations", lambda: floor_defers)
     unit = _parse_source(
         "annotations.py",
         textwrap.dedent(
@@ -28637,8 +28650,10 @@ def test_reserve_annotation_reference_keeps_runtime_expressions(deferred_annotat
         if isinstance(node, ast.Name) and _reserve_annotation_reference(node, deferred_annotations=deferred_annotations)
     }
     expected = {"dict", "str", "FieldType", "AsyncFieldType"}
+    if deferred_annotations or floor_defers:
+        expected.update({"ParameterType", "ReturnType"})
     if deferred_annotations:
-        expected.update({"ModuleType", "ParameterType", "ReturnType", "ClassType"})
+        expected.update({"ModuleType", "ClassType"})
     assert names == expected
 
 

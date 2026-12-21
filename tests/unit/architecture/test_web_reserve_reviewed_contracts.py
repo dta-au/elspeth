@@ -1307,3 +1307,26 @@ def test_recovery_standalone_registration_body_is_pinned(old: str, new: str) -> 
     assert sources[_RECOVERY_WORKER].count(old) == 1
     sources[_RECOVERY_WORKER] = sources[_RECOVERY_WORKER].replace(old, new)
     assert _recovery_contract_failures(sources) == [_RECOVERY_STANDALONE_BODY]
+
+
+FUTURE_ANNOTATIONS = "from __future__ import annotations\n"
+
+
+@pytest.mark.parametrize("module", ("async_workers", "app", "process_recovery", "application_finalizers"))
+def test_recovery_producer_contract_requires_postponed_annotations(module: str) -> None:
+    """A dataclass evaluates its class annotations unless its module postpones them."""
+    path = "src/elspeth/web/" + module.replace(".", "/") + ".py"
+    sources = _recovery_registration_sources()
+    assert _recovery_contract_failures(sources) == []
+    assert sources[path].count(FUTURE_ANNOTATIONS) == 1
+    changed = sources | {path: sources[path].replace(FUTURE_ANNOTATIONS, "")}
+    assert _recovery_contract_failures(changed) == ["recovery producer definition annotations must be postponed"]
+
+
+@pytest.mark.parametrize("module", sorted({contract.split(":", 1)[0] for contract in provider.CONTRACTS}))
+def test_provider_mint_contract_requires_postponed_annotations(module: str) -> None:
+    changed = tuple(
+        fencing._parse_source(unit.path, unit.source.replace(FUTURE_ANNOTATIONS, "")) if provider._module(unit) == module else unit
+        for unit in _provider_mint_units()
+    )
+    assert provider.provider_mint_local_contracts(changed)[0] == ["provider mint postponed definition contract changed " + module]
