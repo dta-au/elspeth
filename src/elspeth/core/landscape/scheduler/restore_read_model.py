@@ -9,20 +9,14 @@ is the durable derivation of "which node(s) has this group completed at" —
 a SET, not a single value, since a nested outer group's frame is carried by
 every descendant token at any depth (I-6), so it can legitimately show
 completions at more than one node once inner scopes have also completed.
-Any caller holding BOTH a durable node_id (from this method or an
-equivalent completed-group scan) AND a config-side node_id
-(``self._node_ids[collector_name]``) for the SAME group must cross-check
-membership — the config node must be ONE OF the durable set, never
-compared as if the set were a single value — and fail closed on
-disagreement (see :class:`~elspeth.engine.journal_restore.CollectorJournalRestorer`
-for the restore-time item-level cross-check this backs). WS5's future
-EXPAND re-derivation query should resolve through this same method rather
-than re-deriving the join independently.
+Journal restore and EXPAND binding re-derivation use
+:meth:`BarrierRestoreReadModel.collector_member_completions` to isolate
+evidence that can contradict this group's configured owner.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from hashlib import sha256
 from typing import Any, Protocol
@@ -71,6 +65,7 @@ from elspeth.core.landscape.scheduler.group_losses import (
     group_member_candidates,
     group_member_loss_query,
     group_member_witness_query,
+    is_own_group_frame,
     validated_member_loss_reasons,
 )
 from elspeth.core.landscape.schema import (
@@ -180,40 +175,16 @@ class CollectorAdoptionHistory:
 def collector_scoped_completion_conflict(
     *,
     durable_node_ids: frozenset[str],
-    configured_collector_node_ids: Iterable[str],
     config_node_id: str,
 ) -> frozenset[str] | None:
-    """THE membership predicate over :meth:`BarrierRestoreReadModel.resolve_group_collector_node` (META-35).
+    """Check membership in the group's own collector completions (META-35).
 
-    That resolver returns ANY-node completion evidence: every node with a
-    completed node_state for ANY token carrying the group's frame, at any
-    depth — a member completing an ordinary transform between the opener
-    and the collector puts that transform's node in the set. Treating the
-    raw set as collector-completion evidence therefore false-positives on
-    the realistic opener → transform → collector shape (META-35: the
-    restore-time cross-check refused to resume such runs; the META-9.1
-    re-derivation raised on them).
-
-    This helper is the ONE shared scoping step both cross-check sites call
-    (:class:`~elspeth.engine.journal_restore.CollectorJournalRestorer`'s
-    restore cross-check and ``RowProcessor._rederive_expand_binding``'s
-    META-22.1 check — never a second copy of the predicate): intersect the
-    durable evidence with the caller's configured collector node ids, then
-    test config's node for MEMBERSHIP of that subset (never equality —
-    nesting legitimately puts an inner collector's node in an outer
-    group's set).
-
-    Returns the collector-scoped evidence set when it CONTRADICTS
-    ``config_node_id`` — the group durably completed at a different
-    configured collector — for the caller to raise with; ``None`` when
-    consistent, or when the scoped evidence is empty (no collector-node
-    completion evidence exists yet — including the intermediate-transform
-    case above — so there is nothing to check: vacuous, config remains the
-    only authority).
+    A pending group can have no completed member holds. Once there is
+    evidence, the configured node must be among those returned by
+    :meth:`BarrierRestoreReadModel.collector_member_completions`.
     """
-    scoped = durable_node_ids & {str(node_id) for node_id in configured_collector_node_ids}
-    if scoped and config_node_id not in scoped:
-        return scoped
+    if durable_node_ids and config_node_id not in durable_node_ids:
+        return durable_node_ids
     return None
 
 
@@ -849,6 +820,55 @@ class BarrierRestoreReadModel:
         query = _settled_tokens(run_id, node_id, group_id).limit(1)
         return self._ops.execute_fetchone(query) is not None
 
+    def collector_member_completions(self, *, run_id: str, group_id: str, collector_nodes_by_opener: Mapping[str, str]) -> frozenset[str]:
+        """Completed member holds for this expansion, scoped by the graph's opener bindings.
+
+        A descendant's holds carry this group's frame below their own. Its
+        flush guard instead runs on its opener token, which can be a direct
+        member here. Exclude that guard only at the child opener's bound node.
+        """
+        if not collector_nodes_by_opener:
+            raise ValueError("Collector ownership checks require at least one collector binding")
+        frames = token_lineage_frames_table
+        carriers = (
+            select(frames.c.run_id, frames.c.token_id)
+            .where(
+                frames.c.run_id == run_id,
+                frames.c.group_id == group_id,
+                frames.c.kind == FrameKind.EXPAND.value,
+                is_own_group_frame(frames),
+            )
+            .distinct()
+            .subquery()
+        )
+        states = node_states_table
+        child = group_records_table
+        opener = node_states_table.alias("child_opener")
+        child_flush = (
+            select(1)
+            .where(
+                child.c.run_id == states.c.run_id,
+                child.c.opener_token_id == states.c.token_id,
+                child.c.kind == FrameKind.EXPAND.value,
+                child.c.closes_group_id.is_(None),
+                child.c.group_id != group_id,
+                # Keep run equality residual so SQLite probes the opener by
+                # token rather than scanning every node state in the run.
+                (opener.c.run_id == child.c.run_id).is_(True),
+                opener.c.token_id == child.c.opener_token_id,
+                states.c.node_id == case(dict(collector_nodes_by_opener), value=opener.c.node_id),
+            )
+            .correlate(states)
+            .exists()
+        )
+        query = (
+            select(states.c.node_id)
+            .join_from(carriers, states, _carrier_states(carriers))
+            .where(states.c.completed_at.is_not(None), states.c.node_id.in_(tuple(collector_nodes_by_opener.values())), ~child_flush)
+            .distinct()
+        )
+        return frozenset(str(row.node_id) for row in self._ops.execute_fetchall(query))
+
     def resolve_group_collector_node(self, *, run_id: str, group_id: str) -> frozenset[str]:
         """The set of DURABLE node_ids where ``group_id`` shows a completed
         node_state (Task 7, META-22).
@@ -872,11 +892,7 @@ class BarrierRestoreReadModel:
         (a still-pending group's eventual collector cannot be cross-checked
         this way).
 
-        Callers that need "is config's node ONE OF the durable nodes for
-        this group" should test membership (``config_node_id in result``),
-        never equality against a single resolved value — see
-        :class:`~elspeth.engine.journal_restore.CollectorJournalRestorer`'s
-        cross-check.
+        Use :meth:`collector_member_completions` for owner cross-checks.
         """
         query = _completions_for_groups(run_id, (group_id,)).with_only_columns(node_states_table.c.node_id)
         return frozenset(str(row.node_id) for row in self._ops.execute_fetchall(query))

@@ -80,16 +80,8 @@ def group_loss_has_frame(losses: FromClause = group_losses_table, *, kind: Frame
     return query.correlate(losses).exists()
 
 
-def group_member_candidates(
-    *, run_id: str, kind: FrameKind, group_id: str | ColumnElement[str], member_key: str | ColumnElement[str]
-) -> Select[tuple[str]]:
-    """Tokens at this member, allowing only collector release provenance below it.
-
-    A further fork or real expansion still owns its descendants. A missing
-    group record cannot certify a release. The caller must resolve ancestry
-    if a closer minted a successor to a previous carrier.
-    """
-    member = token_lineage_frames_table.alias("member_frame")
+def is_own_group_frame(member: FromClause) -> ColumnElement[bool]:
+    """Only proven collector release frames may follow this frame on the same token."""
     deeper = token_lineage_frames_table.alias("deeper_frame")
     record = group_records_table.alias("suffix_record")
     # A bounded scalar probe keeps the suffix lookup local to this carrier
@@ -107,6 +99,19 @@ def group_member_candidates(
         .limit(1)
         .scalar_subquery()
     )
+    return unclosed.is_(None)
+
+
+def group_member_candidates(
+    *, run_id: str, kind: FrameKind, group_id: str | ColumnElement[str], member_key: str | ColumnElement[str]
+) -> Select[tuple[str]]:
+    """Tokens at this member, allowing only collector release provenance below it.
+
+    A further fork or real expansion still owns its descendants. A missing
+    group record cannot certify a release. The caller must resolve ancestry
+    if a closer minted a successor to a previous carrier.
+    """
+    member = token_lineage_frames_table.alias("member_frame")
     return (
         select(member.c.token_id)
         .where(
@@ -114,7 +119,7 @@ def group_member_candidates(
             member.c.kind == kind.value,
             member.c.group_id == group_id,
             member.c.member_key == member_key,
-            unclosed.is_(None),
+            is_own_group_frame(member),
         )
         .correlate_except(member)
     )

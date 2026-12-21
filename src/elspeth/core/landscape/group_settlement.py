@@ -15,16 +15,15 @@ Shared settlement reads serve four callers:
 A failed group is recognised from the audit record alone. Its closer is a
 bound coalesce or collector; every roster member is lost or carried by a
 completed token; no member was released at the closer; and the failure is on
-record: a coalesce group has at least one lost member, a collector group has
-its recorded group failure for a nonempty expansion. A ``best_effort``
-collector that loses every member closes without a failure record. Its
-complete loss roster proves a distinct obligation to the enclosing fork.
+record. A coalesce has lost every member or has a loss and a completed
+state at its closer. A collector has its recorded group failure for a
+nonempty expansion. A ``best_effort`` collector that loses every member
+closes without a failure record. Its
+complete loss roster proves a distinct obligation to the enclosing member.
 Row unions are not covered.
 
-Only a failed group whose enclosing bound frame is a fork frame is reported.
-Staging resolves an enclosing expand frame through the expand-group bindings
-the current process registered, which a resumed process may not hold yet, so
-a loss owed to an enclosing expand member is not one staging is sure to write.
+The enclosing member can be a fork branch or a collector item. An expansion's
+durable opener identifies its closer even before a resumed process registers it.
 """
 
 from __future__ import annotations
@@ -108,6 +107,10 @@ class GroupSettlementReads:
         is the binding's declared ``fork_roster``; an expand roster is minted
         at runtime, so it is read from ``token_lineage_frames`` and checked
         against ``group_records.member_count``.
+
+        This checks carriers for a known verdict. A completed opener can
+        still have live descendants, so restoring a verdict also requires
+        independent failure evidence in ``_failure_on_record``.
         """
         if kind is FrameKind.FORK:
             roster = fork_roster
@@ -245,9 +248,13 @@ class GroupSettlementReads:
             enclosing = self.enclosing_frame(
                 run_id=run_id, group_id=group_id, closer_for_frame=closer_for_frame, opener_token_id=record.opener_token_id
             )
-            if enclosing is None or enclosing[0].kind is not FrameKind.FORK:
+            if enclosing is None:
                 continue
             frame, enclosing_closer = enclosing
+            if not bindings.matches_parent(closer_name, enclosing_closer, frame.kind):
+                raise AuditIntegrityError(
+                    f"Group {group_id!r} at {closer_name!r} has enclosing closer {enclosing_closer!r} contrary to the bound regions."
+                )
             token_id = self.escalated_member_token(run_id=run_id, failed_group_id=group_id, enclosing=frame)
             losses = self._scheduler.list_group_losses(
                 run_id=run_id,
@@ -287,14 +294,14 @@ class GroupSettlementReads:
         A coalesce group whose own members are all terminal, with none
         released, also counts when one of those
         members is recoverable in turn: its loss is staged first, and the
-        group then fails on it. The walk descends one nesting level per step.
+        group then fails on it. For a collector without a verdict every
+        missing item must be recoverable that way to prove total loss.
+        The walk descends one nesting level per step.
 
         Raises:
             AuditIntegrityError: The walk reaches a group twice, or the token
                 at the member's frame is not the failed group's opener.
         """
-        if member.kind is not FrameKind.FORK:
-            return False
         return self._recoverable(run_id=run_id, bindings=bindings, restore=restore, member=member, visited=frozenset())
 
     def _recoverable(
@@ -340,12 +347,29 @@ class GroupSettlementReads:
             )
             if enclosing is None or enclosing[0] != member:
                 continue
+            if not bindings.matches_parent(closer_name, enclosing[1], member.kind):
+                continue
             self.escalated_member_token(run_id=run_id, failed_group_id=record.group_id, enclosing=member)
             if recorded_failure or all_lost:
                 return True
             if self.all_lost_collector_owes_verdict(closer_name=closer_name, record=record, bindings=bindings, restore=restore):
                 return True
-            if closer_name not in bindings.coalesce_closer_nodes:
+            if kind is FrameKind.EXPAND:
+                # A collector without a verdict can still lose its entire
+                # roster. Require a proven obligation for every missing item.
+                lost = self.lost_members(run_id=run_id, closer_name=closer_name, group_id=record.group_id, kind=kind)
+                missing = set(self._execution.member_keys_for_group(run_id=run_id, group_id=record.group_id)) - lost
+                if missing and all(
+                    self._recoverable(
+                        run_id=run_id,
+                        bindings=bindings,
+                        restore=restore,
+                        member=LineageFrame(kind=kind, group_id=record.group_id, member_key=key),
+                        visited=visited | {record.group_id},
+                    )
+                    for key in missing
+                ):
+                    return True
                 continue
             for member_key in _fork_roster(bindings, closer_name):
                 inner = LineageFrame(kind=kind, group_id=record.group_id, member_key=member_key)
@@ -458,7 +482,16 @@ class GroupSettlementReads:
                     f"disagrees with group_records.member_count={declared}."
                 )
             return True
-        return bool(self.lost_members(run_id=run_id, closer_name=closer_name, group_id=group_id, kind=FrameKind.FORK))
+        lost = self.lost_members(run_id=run_id, closer_name=closer_name, group_id=group_id, kind=FrameKind.FORK)
+        if not lost:
+            return False
+        if lost == frozenset(_fork_roster(bindings, closer_name)):
+            return True
+        # A partial loss can coexist with a live nested contribution. Its
+        # opener has already completed, even before the closer receives a
+        # single arrival. The caller excluded successful releases, so only
+        # a finished state at this coalesce proves a verdict in this case.
+        return restore.has_completed_group_for_node(run_id=run_id, node_id=bindings.coalesce_closer_nodes[closer_name], group_id=group_id)
 
     def enclosing_frame(
         self,

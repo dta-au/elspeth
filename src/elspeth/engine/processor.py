@@ -3235,21 +3235,9 @@ class RowProcessor:
         node-id/config drift (full topology hash) — so reaching it means
         the audit store or the config it is read under is wrong.
 
-        META-22.1 cross-check, MEMBERSHIP over COLLECTOR-SCOPED evidence
-        (META-35): ``resolve_group_collector_node`` is ANY-node completion
-        evidence — a member completing an ordinary transform between the
-        opener and the collector puts that node in the set, so checking
-        against the raw set raised on the realistic
-        opener → transform → collector shape. The shared
-        ``collector_scoped_completion_conflict`` predicate (also the
-        restore cross-check's, ``CollectorJournalRestorer.restore``)
-        intersects the durable set with this config's collector closer
-        nodes first, then tests membership — never equality, since nesting
-        legitimately adds an inner collector's node to an outer group's
-        set. Durable is authoritative: a config closer absent from
-        non-empty SCOPED evidence is a node-id mismatch and fails closed.
-        Empty scoped evidence — no completion yet, or completion only at
-        non-collector nodes — leaves nothing to check.
+        Cross-check the opener's binding against this group's completed
+        collector holds just as CollectorJournalRestorer.restore does.
+        A pending outer group may have only descendant completions so far.
         """
         if not self._expand_opener_binding_by_node_id or frame.group_id in self._inert_expand_groups:
             return None
@@ -3315,10 +3303,13 @@ class RowProcessor:
                 f"({sorted(str(b.opener_node_id) for b in candidates)}); an opener token visits exactly one."
             )
         binding = candidates[0]
-        durable_closer_nodes = reads.resolve_group_collector_node(run_id=self._run_id, group_id=frame.group_id)
+        durable_closer_nodes = reads.collector_member_completions(
+            run_id=self._run_id,
+            group_id=frame.group_id,
+            collector_nodes_by_opener={str(node): str(b.closer_node_id) for node, b in self._expand_opener_binding_by_node_id.items()},
+        )
         conflicting = collector_scoped_completion_conflict(
             durable_node_ids=durable_closer_nodes,
-            configured_collector_node_ids=[str(b.closer_node_id) for b in self._expand_opener_binding_by_node_id.values()],
             config_node_id=str(binding.closer_node_id),
         )
         if conflicting is not None:

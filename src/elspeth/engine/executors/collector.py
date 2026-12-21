@@ -728,6 +728,7 @@ class CollectorExecutor:
         restored = CollectorJournalRestorer(
             settings=self._settings,
             node_ids=self._node_ids,
+            collector_nodes_by_opener={opener: str(self._node_ids[name]) for opener, name in self._closers_by_opener.items()},
             barrier_restore_reads=self._barrier_restore_reads,
             run_id=self._run_id,
             is_release_group=self.is_release_group,
