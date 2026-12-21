@@ -286,6 +286,7 @@ class ToolResultMessage:
     content_parts: _ContentParts = field(repr=False)
     origin: ToolResultOrigin
     cache_control: bool = field(default=False, kw_only=True)
+    _binding: _ToolTransportBinding | None = field(default=None, kw_only=True, repr=False)
 
     def __post_init__(self) -> None:
         if type(self.origin) is not ToolResultOrigin:
@@ -295,6 +296,13 @@ class ToolResultMessage:
         if self.content_parts is None and self.origin.variant is not ToolResultVariant.SUBSTITUTION:
             raise AuditIntegrityError("A tool result requires its content partition")
         _validate_content(self.content, self.trust, self.content_parts, self.cache_control)
+        # Bind at the producer. A dataclass copy carries the original binding,
+        # so it can add a cache marker but cannot relabel or rewrite the result.
+        binding = _ToolTransportBinding(self.tool_call_id, self.content, self.origin, self.content_parts)
+        if self._binding is None:
+            object.__setattr__(self, "_binding", binding)
+        elif type(self._binding) is not _ToolTransportBinding or self._binding != binding:
+            raise AuditIntegrityError("Tool result changed after construction")
 
 
 type ComposerMessage = SystemMessage | UserMessage | AssistantMessage | ToolResultMessage
@@ -351,11 +359,6 @@ def lower_for_provider(messages: Sequence[ComposerMessage]) -> ProviderMessagePr
         thinking_parts=tuple(
             row.thinking.parts if isinstance(row, AssistantMessage) and row.thinking is not None else None for row in records
         ),
-        _tool_bindings=tuple(
-            _ToolTransportBinding(call_id=row.tool_call_id, content=row.content, origin=row.origin)
-            if isinstance(row, ToolResultMessage)
-            else None
-            for row in records
-        ),
+        _tool_bindings=tuple(row._binding if isinstance(row, ToolResultMessage) else None for row in records),
     )
     return ProviderMessageProjection(wire_messages, evidence)

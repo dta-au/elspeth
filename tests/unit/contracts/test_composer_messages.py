@@ -297,6 +297,27 @@ def test_native_thinking_checks_shape_and_exact_coverage() -> None:
             ProviderThinking.from_blocks([invalid], _thinking_parts([invalid]))
 
 
+@pytest.mark.parametrize("changed", ["call", "origin", "content", "partition", "substitution"])
+def test_attributed_tool_copy_cannot_relabel_a_result_before_lowering(changed: str) -> None:
+    origin = ToolResultOrigin("list_sources", ToolResultVariant.COMPLETED)
+    result = ToolResultMessage("call", "source", (PromptGuardContentPart("source"),), origin)
+    cached = replace(result, cache_control=True)
+    projection = lower_for_provider([cached])
+    assert projection.evidence.for_transport(projection.messages)[0]["content"] == "source"
+    with pytest.raises(AuditIntegrityError, match="Tool result changed"):
+        if changed == "substitution":
+            stub = ToolResultMessage("call", "stub", None, ToolResultOrigin("list_sources", ToolResultVariant.SUBSTITUTION))
+            replace(stub, content="sink")
+        elif changed == "call":
+            replace(result, tool_call_id="other")
+        elif changed == "origin":
+            replace(result, origin=ToolResultOrigin("list_sinks", ToolResultVariant.COMPLETED))
+        elif changed == "partition":
+            replace(result, content_parts=(PromptGuardContentPart("source", inspection_text="different"),))
+        else:
+            replace(result, content="sink", content_parts=(PromptGuardContentPart("sink"),))
+
+
 def test_transport_preserves_wire_fields_without_provenance() -> None:
     origin = ToolResultOrigin("read", ToolResultVariant.COMPLETED)
     reply = ToolResultMessage("call", "ok", (PromptGuardContentPart("ok"),), origin)
