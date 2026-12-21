@@ -510,14 +510,22 @@ class TestErrorAnalysisSampleData:
 
     def test_parses_sample_transform_details(self) -> None:
         db, factory = _make_db_and_factory()
-        details_json = json.dumps({"error": "division by zero", "node": "calc"})
+        details_json = json.dumps({"reason": "field_type_mismatch", "field": "score"})
         sample_row = _IndexedRow(details_json)
         _wire_conn(db, val_rows=[], trans_rows=[], sample_val=[], sample_trans=[sample_row])
 
         result = get_error_analysis(db, factory, "run-sample-trans")
 
         report = cast(ErrorAnalysisReport, result)
-        assert report["transform_errors"]["sample_details"] == [{"error": "division by zero", "node": "calc"}]
+        assert report["transform_errors"]["sample_details"] == [{"reason": "field_type_mismatch", "field": "score"}]
+
+    def test_refuses_sample_transform_details_without_a_reason(self) -> None:
+        db, factory = _make_db_and_factory()
+        sample_row = _IndexedRow(json.dumps({"error": "division by zero", "node": "calc"}))
+        _wire_conn(db, val_rows=[], trans_rows=[], sample_val=[], sample_trans=[sample_row])
+
+        with pytest.raises(AuditIntegrityError, match="Invalid recorded transform verdict"):
+            get_error_analysis(db, factory, "run-sample-trans")
 
     def test_none_sample_data_preserved_as_none(self) -> None:
         """When row_data_json is NULL/None, the sample entry should be None, not crash."""

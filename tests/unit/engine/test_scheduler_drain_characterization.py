@@ -491,14 +491,33 @@ def _sink_bound_result(token: TokenInfo) -> RowResult:
     )
 
 
-def _error_sink_bound_result(token: TokenInfo) -> RowResult:
+def _error_sink_bound_result(setup: RecorderSetup, token: TokenInfo, ctx: PluginContext, edge_id: str) -> RowResult:
+    from elspeth.engine.executors.transform import TransformExecutor
+    from tests.fixtures.plugins import FailTransform
+
+    # Let the actual claim own the failed attempt, error and DIVERT. Keep the
+    # executor's transform span separate from the row-span observer.
+    transform = FailTransform("handled transform failure", name="transform", on_error="errors")
+    transform.node_id = NODE_ID
+    transform.on_start(ctx)
+    executor = TransformExecutor(
+        execution=setup.execution,
+        data_flow=setup.data_flow,
+        span_factory=SpanFactory(),
+        step_resolver=lambda _: ctx.require_work_item().step_index,
+        error_edge_ids={NodeID(NODE_ID): edge_id},
+    )
+    result, token, sink = executor.execute_transform(transform, token, ctx, attempt=0)
+    assert sink == "errors"
+    assert result.recorded_reason is not None and result.pending_decision is not None
     return RowResult(
         token=token,
         final_data=token.row_data,
         outcome=TerminalOutcome.FAILURE,
         path=TerminalPath.ON_ERROR_ROUTED,
-        sink_name="errors",
-        error=FailureInfo(exception_type="TransformResultError", message="handled transform failure"),
+        sink_name=sink,
+        error=FailureInfo.from_recorded(result.recorded_reason),
+        pending_decision=result.pending_decision,
     )
 
 
@@ -673,13 +692,25 @@ def test_claimed_token_failure_marks_failed_with_fence() -> None:
 
 def test_error_sink_pending_disposition_marks_row_span_error() -> None:
     """A handled failure is an ERROR row even when durably routed to an error sink."""
+    from elspeth.contracts.enums import error_edge_label
+
     events: list[EngineSpanCompleted] = []
     spans = SpanFactory(telemetry_emit=events.append)
     processor, spy, setup, clock = _build(lease_owner=LEADER_OWNER, span_factory=spans)
-    work_item_id, _token = _enqueue_ready(setup, spy, clock, sequence=0)
+    sink = register_test_node(setup.data_flow, setup.run_id, "errors", node_type=NodeType.SINK, plugin_name="csv")
+    edge = setup.data_flow.register_edge(
+        NODE_ID, sink, error_edge_label("transform"), RoutingMode.DIVERT, coordination_token=setup.coordination_token
+    )
+    ctx = PluginContext(
+        run_id=setup.run_id,
+        config={},
+        coordination_token=setup.coordination_token,
+        landscape=setup.factory.plugin_audit_writer(),
+    )
+    work_item_id, _token = _enqueue_ready(setup, spy, clock, sequence=1)
 
     def handled_failure(**kwargs: Any) -> tuple[RowResult, list[Any]]:
-        return _error_sink_bound_result(kwargs["token"]), []
+        return _error_sink_bound_result(setup, kwargs["token"], kwargs["ctx"], edge.edge_id), []
 
     with (
         spans.trace_scope(setup.run_id, datetime.now(UTC)),
@@ -689,10 +720,16 @@ def test_error_sink_pending_disposition_marks_row_span_error() -> None:
             new=handled_failure,
         ),
     ):
-        processor._drain_scheduler_claims(ctx=_ctx(setup), pending_items={}, recover_pending_sinks=False)
+        processor._drain_scheduler_claims(ctx=ctx, pending_items={}, recover_pending_sinks=False)
 
     status, _owner = _row_status(setup, work_item_id)
     assert status == TokenWorkStatus.PENDING_SINK.value
+    parked, _, _ = _durable_claim_image(setup, work_item_id)
+    (error,) = setup.data_flow.get_transform_errors_for_run(setup.run_id)
+    (route,) = setup.query.get_all_routing_events_for_run(setup.run_id)
+    assert route.mode is RoutingMode.DIVERT and route.edge_id == edge.edge_id
+    assert parked["pending_decision_ref"] == error.error_id
+    assert parked["pending_decision_state_id"] == route.state_id
     assert len(events) == 1
     assert events[0].name is EngineSpanName.ROW
     assert events[0].status is EngineSpanStatus.ERROR

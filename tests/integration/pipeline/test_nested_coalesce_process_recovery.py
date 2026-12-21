@@ -5,8 +5,10 @@ from typing import Any
 
 import pytest
 
-from elspeth.contracts.enums import FrameKind
+from elspeth.contracts.enums import FrameKind, NodeType, RoutingMode, error_edge_label
+from elspeth.contracts.error_hash import compute_error_hash
 from elspeth.contracts.identity import LineageFrame, lineage_path_from_json
+from elspeth.contracts.results import FailureInfo
 from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.contracts.types import CoalesceName, NodeID
@@ -21,6 +23,8 @@ from elspeth.engine.work_items import WorkItem
 from tests.fixtures.factories import make_context
 from tests.fixtures.group_bindings import registered_coalesce_binding
 from tests.fixtures.group_lineage import ensure_fork_group_record
+from tests.fixtures.landscape import leader_coordination_token, register_test_node
+from tests.fixtures.plugins import FailTransform
 from tests.integration.pipeline.test_barrier_intake_dispositions import (
     _T0,
     COALESCE_NODE,
@@ -36,11 +40,31 @@ from tests.unit.engine.test_processor import _make_factory, _make_processor
 
 
 @pytest.mark.parametrize("entry", ["arrival", "timeout", "eof"])
-def test_nested_committed_merge_recovers_the_same_ready_cursor(monkeypatch: pytest.MonkeyPatch, entry: str) -> None:
+@pytest.mark.parametrize("via_transform", [False, True], ids=["direct", "via-transform"])
+def test_nested_committed_merge_recovers_the_same_ready_cursor(monkeypatch: pytest.MonkeyPatch, entry: str, via_transform: bool) -> None:
     clock = MockClock(start=_T0)
     db, factory = _make_factory()
     outer, outer_node = CoalesceName("outer"), NodeID("coalesce::outer")
     frame = LineageFrame(kind=FrameKind.FORK, group_id="fg-outer", member_key="left")
+    node_to_next: dict[NodeID, NodeID | None] = {COALESCE_NODE: outer_node}
+    steps = {COALESCE_NODE: 2, outer_node: 3}
+    plugins: dict[NodeID, FailTransform] = {}
+    edges: dict[tuple[NodeID, str], str] = {}
+    sinks: dict[str, str] = {}
+    transform_node = NodeID("after-merge")
+    if via_transform:
+        transform = FailTransform("handled failure after inner merge", on_error="errors")
+        register_test_node(factory.data_flow, RUN_ID, transform_node, plugin_name=transform.name)
+        transform.node_id = transform_node
+        sinks["errors"] = register_test_node(factory.data_flow, RUN_ID, "errors", node_type=NodeType.SINK, plugin_name="csv")
+        label = error_edge_label(transform.name)
+        edge = factory.data_flow.register_edge(
+            transform_node, sinks["errors"], label, RoutingMode.DIVERT, coordination_token=leader_coordination_token(factory, RUN_ID)
+        )
+        edges[transform_node, label] = edge.edge_id
+        plugins[transform_node] = transform
+        node_to_next = {COALESCE_NODE: transform_node, transform_node: outer_node}
+        steps = {COALESCE_NODE: 2, transform_node: 3, outer_node: 4}
 
     def processor(restore: BarrierJournalRestoreContext | None = None) -> RowProcessor:
         executor = _real_coalesce_executor(factory, clock, policy="require_all" if entry == "arrival" else "best_effort")
@@ -61,10 +85,13 @@ def test_nested_committed_merge_recovers_the_same_ready_cursor(monkeypatch: pyte
             coalesce_node_ids={MERGE: COALESCE_NODE, outer: outer_node},
             branch_to_coalesce=bindings.branch_to_coalesce(),
             group_bindings=bindings,
-            node_to_next={COALESCE_NODE: outer_node},
-            node_step_map={COALESCE_NODE: 2, outer_node: 3},
+            node_to_next=node_to_next,
+            node_to_plugin=plugins,
+            node_step_map=steps,
+            edge_map=edges,
             coalesce_on_success_map={outer: "out"},
-            sink_names=frozenset({"out"}),
+            sink_names=frozenset({"out", *sinks}),
+            sink_ids=sinks,
             clock=clock,
             barrier_restore=restore,
             stamp_blocked_rows_adopted=False,
@@ -111,6 +138,8 @@ def test_nested_committed_merge_recovers_the_same_ready_cursor(monkeypatch: pyte
                     {},
                 )
     (expected,) = continuations
+    assert expected.current_node_id == COALESCE_NODE
+    assert expected.coalesce_node_id == outer_node
     assert expected.coalesce_name == outer
     assert expected.join_group_id
     assert expected.token.lineage_path == (frame,)
@@ -136,18 +165,57 @@ def test_nested_committed_merge_recovers_the_same_ready_cursor(monkeypatch: pyte
     authority = resumed._require_coordination_token()
     leased = scheduler.claim_ready(member_token=authority.membership, lease_owner=authority.worker_id, lease_seconds=30)
     assert leased is not None and leased.token_id == expected.token.token_id
+    assert leased.status is TokenWorkStatus.LEASED
+    assert leased.node_id == COALESCE_NODE and leased.coalesce_node_id == outer_node
+    recovered = resumed._work_codec.work_item_from_scheduler(leased)
+    assert recovered.current_node_id == expected.current_node_id
+    assert recovered.coalesce_node_id == outer_node and recovered.coalesce_name == outer
+    assert recovered.join_group_id == expected.join_group_id
+    assert recovered.token.lineage_path == expected.token.lineage_path
+    assert scheduler.serialize_row_payload(recovered.token.row_data) == scheduler.serialize_row_payload(expected.token.row_data)
     assert pending(loss, node_id=outer_node)
+    next_node = resumed._nav.resolve_next_node(COALESCE_NODE)
+    if not via_transform:
+        assert next_node == outer_node
+        return
+    assert next_node == transform_node
+    transform = plugins[transform_node]
+    # Process the next transform on the recovered claim so the error sink has
+    # the failed node visit, recorded verdict and DIVERT it must prove on claim.
+    ctx = make_context(
+        run_id=RUN_ID,
+        token=recovered.token,
+        landscape=factory.plugin_audit_writer(),
+        coordination_token=authority,
+        member_token=authority.membership,
+        work_item=leased,
+    )
+    transform.on_start(ctx)
+    result, failed, destination = resumed._transform_executor.execute_transform(transform, recovered.token, ctx, attempt=0)
+    assert destination == "errors"
+    assert result.recorded_reason is not None and result.pending_decision is not None
+    error = FailureInfo.from_recorded(result.recorded_reason)
     scheduler.mark_pending_sink(
         member_token=authority.membership,
         expected_lease_owner=authority.worker_id,
         work_item_id=leased.work_item_id,
-        row_payload_json=leased.row_payload_json,
-        sink_name="errors",
+        row_payload_json=scheduler.serialize_row_payload(failed.row_data),
+        sink_name=destination,
         outcome="failure",
         path="on_error_routed",
-        error_hash="a" * 16,
-        error_message="routed",
+        error_hash=compute_error_hash(error.message, exception_type=error.exception_type),
+        error_message=error.message,
+        pending_decision=result.pending_decision,
     )
-    sink_lease = scheduler.claim_pending_sink(coordination_token=authority, lease_owner=authority.worker_id, lease_seconds=30)
+    sink_lease = scheduler.claim_pending_sink(
+        coordination_token=authority,
+        lease_owner=authority.worker_id,
+        lease_seconds=30,
+        sink_ids=sinks,
+        edge_ids=edges,
+    )
     assert sink_lease is not None and sink_lease.status is TokenWorkStatus.LEASED
+    assert sink_lease.token_id == leased.token_id
+    assert sink_lease.coalesce_node_id == outer_node
+    assert sink_lease.pending_decision == result.pending_decision
     assert not pending(loss, node_id=outer_node)

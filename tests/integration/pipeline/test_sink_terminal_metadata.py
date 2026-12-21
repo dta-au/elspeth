@@ -23,7 +23,7 @@ from elspeth.core.landscape.query_repository import QueryRepository
 from elspeth.core.landscape.scheduler.payload_codec import deserialize_row_payload, serialize_row_payload
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
 from elspeth.plugins.sinks._remote_object_effects import RemoteObjectPreconditionError
-from elspeth.plugins.sinks.aws_s3_sink import AWSS3Sink
+from elspeth.plugins.sinks.aws_s3_sink import AWSS3Sink, _S3Client
 from elspeth.plugins.sinks.azure_blob_sink import AzureBlobSink
 from elspeth.plugins.sinks.csv_sink import CSVSink
 from elspeth.plugins.sources.json_source import JSONSource
@@ -121,7 +121,7 @@ def test_inspection_rejects_unrepresentable_remote_size(provider: str, size: int
     sink: AWSS3Sink | AzureBlobSink
     if provider == "s3":
         sink = AWSS3Sink({"bucket": "bucket", "key": "out.json", "format": "json", "schema": {"mode": "observed"}})
-        client = Mock()
+        client = Mock(spec_set=_S3Client)
         client.head_object.return_value = {"ContentLength": size, "ETag": '"etag-1"'}
         sink._s3_client = client
     else:
@@ -135,8 +135,10 @@ def test_inspection_rejects_unrepresentable_remote_size(provider: str, size: int
                 "schema": {"mode": "observed"},
             }
         )
-        client = Mock(account_name="example")
-        client.get_blob_client.return_value.get_blob_properties.return_value = SimpleNamespace(
+        client = Mock(spec_set=["account_name", "get_blob_client"], account_name="example")
+        blob = Mock(spec_set=["get_blob_properties"])
+        client.get_blob_client.return_value = blob
+        blob.get_blob_properties.return_value = SimpleNamespace(
             size=size, etag='"etag-1"', metadata={}, content_settings=SimpleNamespace(content_md5=None)
         )
         sink._container_client = client

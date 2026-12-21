@@ -233,9 +233,11 @@ class TestAbandonLeaderlessRun:
     def test_count_read_failure_reports_interruption_and_releases_seat(self, caplog: pytest.LogCaptureFixture) -> None:
         setup, _ = _leaderless_run()
 
-        # Only the count query after the durable stamp has this shape.
+        # The preflight forecast also reads token_outcomes, but only as a
+        # nested subquery. Fail the direct count after the durable stamp.
         def refuse_count(conn, cursor, statement, parameters, context, executemany):
-            if statement.startswith("SELECT count(*)") and "FROM token_outcomes " in statement and "token_outcomes.path =" in statement:
+            projection, _, source = statement.partition("FROM ")
+            if projection.startswith("SELECT count(*)") and source.startswith("token_outcomes ") and "token_outcomes.path =" in source:
                 raise SQLAlchemyError("count unavailable")
 
         event.listen(setup.db.engine, "before_cursor_execute", refuse_count)

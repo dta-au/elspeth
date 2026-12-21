@@ -2570,6 +2570,10 @@ OTHER_TEXT: dict[str, tuple[str, ...]] = {
         "pending_path",
         "pending_error_hash",
         "pending_error_message",
+        # PendingDecisionRef identifies the original Landscape decision and optional transform attempt.
+        "pending_decision_kind",
+        "pending_decision_ref",
+        "pending_decision_state_id",
         "join_group_id",
         "lineage_path_json",
         "coalesce_node_id",
