@@ -4,9 +4,9 @@
     "file_path": "plugins/bad.py",
     "fingerprint": "36ca0260880afde6",
     "line": 5,
-    "message": "error evidence: unproved Call value",
+    "message": "error evidence: unproved Call value (1 unproved sites in this file, baseline 0)",
     "rule_id": "audit_evidence.bounded_transform",
     "severity": "error",
-    "suggestion": "Assemble fixed or validated bounded evidence before handoff."
+    "suggestion": "Excerpt or count the value (elspeth.contracts.evidence_excerpt) before handoff."
   }
 ]

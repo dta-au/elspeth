@@ -282,7 +282,7 @@ class BoundedTransformRule:
         description="Stop new plugin success, error and context evidence whose size the source does not bound.",
         severity=Severity.ERROR,
         category=Category.AUDIT_EVIDENCE,
-        cwe=(),
+        cwe=("CWE-770",),
         scope=RuleScope.WHOLE_REPO,
         path_filter=r".*\.py$",
         examples_violation_count=2,
