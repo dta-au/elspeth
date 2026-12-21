@@ -56,7 +56,7 @@ from elspeth.contracts.enums import CallType, NodeStateStatus, RunStatus, is_llm
 from elspeth.contracts.errors import AuditIntegrityError, GracefulShutdownError, IncompleteSourceResumeError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json_loads, stable_hash
-from elspeth.contracts.payload_identity import PayloadAssociation, PayloadLedgerError, PayloadRunMode
+from elspeth.contracts.payload_identity import PayloadAssociation, PayloadBinding, PayloadLedgerError, PayloadRunMode
 from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.payload_store import PayloadStore
 from elspeth.contracts.plugin_capabilities import PluginCapability
@@ -83,6 +83,7 @@ from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_lifecycle_repository import is_valid_sha256_hex
 from elspeth.core.landscape.schema import calls_table, node_states_table, nodes_table, operations_table
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
+from elspeth.core.payload_ledger.inspection import run_requires_payload_binding
 from elspeth.core.payload_ledger.permit import cancellation_for_permit, stage_for_permit
 from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
 from elspeth.core.payload_ledger.runtime import RunPayloadContext
@@ -3599,6 +3600,12 @@ class ExecutionServiceImpl:
             raise
         return True
 
+    def recovery_payload_binding(self, db: LandscapeDB, run_id: str) -> PayloadBinding | None:
+        """Verify the existing payload root before taking over a payload-backed run."""
+        if not run_requires_payload_binding(db, run_id):
+            return None
+        return require_ready_payload_root(db, self._settings.get_payload_store_path())
+
     async def _settle_admission_refusal(self, run_id: UUID, lease: SessionOperationLease) -> None:
         """Reconcile refused work before removing its durable recovery candidacy."""
         from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, mint_worker_id
@@ -3635,13 +3642,15 @@ class ExecutionServiceImpl:
                 if existing is None:
                     asyncio.run_coroutine_threadsafe(finish_cleanup(), loop).result()
                     return None
-                if existing is not None and existing.status is RunStatus.RUNNING:
+                payload_binding = self.recovery_payload_binding(db, str(run_id))
+                if existing.status is RunStatus.RUNNING:
                     try:
                         transition_token = repositories.run_coordination.acquire_run_leadership(
                             run_id=str(run_id),
                             worker_id=mint_worker_id(str(run_id)),
                             window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
                             entry_point="web-admission-refusal",
+                            payload_binding=payload_binding,
                         )
                         try:
                             lease.guard_external_effect()
@@ -3676,6 +3685,7 @@ class ExecutionServiceImpl:
                         worker_id=mint_worker_id(str(run_id)),
                         window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
                         expected_status=expected_status,
+                        payload_binding=payload_binding,
                     )
                 except NonResumableRunError as exc:
                     # The status moved, the run was revived, or a live leader

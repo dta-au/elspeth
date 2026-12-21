@@ -802,7 +802,7 @@ class RunRecoveryCoordinator:
                     create_tables=self._create_tables,
                     passphrase=self._landscape_passphrase,
                 ) as db:
-                    abandon_leaderless_run(db, str(run.id))
+                    abandon_leaderless_run(db, str(run.id), payload_binding=self._execution.recovery_payload_binding(db, str(run.id)))
 
             # Base rebinds before its first write for a RUNNING row and writes
             # nothing when the rebind is refused; the takeover is such a write.
@@ -901,6 +901,7 @@ class RunRecoveryCoordinator:
                     worker_id=mint_worker_id(str(run.id)),
                     window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
                     expected_status=expected_status,
+                    payload_binding=self._execution.recovery_payload_binding(db, str(run.id)),
                 )
             except NonResumableRunError:
                 return False

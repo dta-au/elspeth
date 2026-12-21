@@ -57,6 +57,12 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ),
         ("export_resume", "argument", "payload_policy[0] = settings_config.payload_store"),
         ("export_resume", "pass", "resume_audit_export(payload_store=payload_store)"),
+        (
+            "abandon",
+            "alias",
+            "binding = ready_binding(db, settings_config.payload_store) if run_requires_payload_binding(db, run_id) else None",
+        ),
+        ("abandon", "argument", "ready_binding[1] = settings_config.payload_store"),
         ("join", "argument", "ready_binding[1] = settings_config.payload_store"),
         ("join", "argument", "str[0] = settings_config.payload_store.base_path"),
         ("join", "import", "elspeth.core.payload_ledger.member.member_payload_store"),
@@ -198,7 +204,9 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("RowTokenRepository.coalesce_tokens", "publish", "coalesce_effects_table.insert()"),
         ("RowTokenRepository.coalesce_tokens", "route", "effect_publication.publish_on(conn)"),
         ("RowTokenRepository.finalize_coalesce_effect", "publish", "coalesce_effects_table.update()"),
+        ("RowTokenRepository.expand_token", "import", "elspeth.core.payload_ledger.member.for_claim"),
         ("RowTokenRepository.expand_token", "import", "elspeth.core.payload_ledger.member.for_member"),
+        ("RowTokenRepository.expand_token", "route", "for_claim(store, member_token=member_token, work_item=work_item)"),
         ("RowTokenRepository.expand_token", "route", "for_member(store, member_token=member_token)"),
     ),
     "core/landscape/data_flow_repository.py": (
@@ -2230,6 +2238,12 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("ExecutionServiceImpl._approval_inputs_from_frozen", "filesystem", "source_path.open('rb')"),
         ("ExecutionServiceImpl._settle_worker_recovery_refusal", "import", "elspeth.web.blobs.service.BlobServiceImpl"),
         ("ExecutionServiceImpl._settle_worker_recovery_refusal", "route value", "cast(BlobServiceImpl, blob_service)"),
+        (
+            "ExecutionServiceImpl.recovery_payload_binding",
+            "route",
+            "require_ready_payload_root(db, self._settings.get_payload_store_path())",
+        ),
+        ("ExecutionServiceImpl.recovery_payload_binding", "route", "self._settings.get_payload_store_path()"),
         (
             "ExecutionServiceImpl._materialize_durable_cancellation.materialize",
             "route",

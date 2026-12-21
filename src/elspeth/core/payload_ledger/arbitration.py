@@ -291,6 +291,15 @@ class ArbitrationScope:
             yield conn
 
 
+def require_arbitration_entry(db: LandscapeDB, binding: PayloadBinding) -> None:
+    """Reject nested or unbound work before any checkout, including a purge preflight."""
+    require_no_active_transaction(db.engine)
+    if _owner.active is not None or liveness._active.get():
+        raise NestedAcquisitionError("nested payload arbitration")
+    if db.is_read_only or not isinstance(binding, PayloadBinding):
+        raise PayloadBindingError("payload arbitration requires a writable bound store")
+
+
 @contextmanager
 def arbitrate(
     db: LandscapeDB,
@@ -302,11 +311,7 @@ def arbitrate(
     owner_id: str | None = None,
 ) -> Iterator[ArbitrationScope]:
     """Acquire once for all phases. Deadline is absolute monotonic time."""
-    require_no_active_transaction(db.engine)
-    if _owner.active is not None or liveness._active.get():
-        raise NestedAcquisitionError("nested payload arbitration")
-    if db.is_read_only or not isinstance(binding, PayloadBinding):
-        raise PayloadBindingError("payload arbitration requires a writable bound store")
+    require_arbitration_entry(db, binding)
     if not isinstance(limits, ArbitrationLimits) or not isinstance(mode, LockMode):
         raise PayloadLedgerError("invalid payload arbitration inputs")
     if type(deadline) not in (float, int) or not math.isfinite(deadline):

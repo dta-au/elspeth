@@ -237,7 +237,7 @@ def test_journal_uses_the_exact_held_member_without_opening_the_unheld_reader(tm
 
 def test_call_writer_requires_a_hold_from_the_call_run(tmp_path: Path) -> None:
     with _open_journal(tmp_path, strict=True, root="payload") as db:
-        reservation = _reserve(db, tmp_path)
+        reservation = _reserve(db, tmp_path, permit=_PERMIT)
         coordinator = RunCoordinationRepository(db.engine)
         with db.write_connection() as conn, admit_run_on(conn, run_id=_RUN, admission=reservation, permit=_PERMIT) as result:
             _header(conn, result)

@@ -27,7 +27,9 @@ from elspeth.contracts.binary_documents import (
     BINARY_DOCUMENT_MAX_BYTES,
     binary_document_signature_matches,
 )
-from elspeth.core.payload_store import FilesystemPayloadStore
+from elspeth.core.landscape import LandscapeDB
+from elspeth.core.payload_ledger.provisioning import preflight_payload_root
+from elspeth.core.payload_ledger.runtime import RunPayloadContext, RunPayloadStore
 from elspeth.plugins.transforms.aws.textract_regions import TEXTRACT_REGIONS
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -42,22 +44,12 @@ _MIME_BY_FORMAT = {"jpeg": "image/jpeg", "png": "image/png", "pdf": "application
 
 def _detect_format(content: bytes, *, name: str) -> str:
     for document_format in _FORMATS:
-        if binary_document_signature_matches(document_format, content):  # type: ignore[arg-type]
+        if binary_document_signature_matches(document_format, content):
             return document_format
     raise SystemExit(f"{name}: not a recognized JPEG, PNG, or PDF document (byte signature mismatch)")
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--region", default="ap-southeast-2", choices=sorted(TEXTRACT_REGIONS))
-    args = parser.parse_args()
-
-    INPUT_DIR.mkdir(parents=True, exist_ok=True)
-    documents = sorted(path for path in INPUT_DIR.iterdir() if path.is_file() and path.name != "README.md")
-    if not documents:
-        raise SystemExit(f"No documents found. Copy JPEG, PNG, or single-page PDF files into {INPUT_DIR.relative_to(ROOT)} first.")
-
-    store = FilesystemPayloadStore(PAYLOAD_DIR)
+def _stage_documents(store: RunPayloadStore, documents: list[Path]) -> tuple[str, list[dict[str, Any]]]:
     entries: list[dict[str, Any]] = []
     formats: set[str] = set()
     for path in documents:
@@ -87,7 +79,32 @@ def main() -> None:
             f"Mixed document formats {sorted(formats)}: one transform instance analyzes one declared format. "
             "Stage one format at a time (or build branches with one instance per format)."
         )
-    document_format = formats.pop()
+    return formats.pop(), entries
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--region", default="ap-southeast-2", choices=sorted(TEXTRACT_REGIONS))
+    args = parser.parse_args()
+
+    INPUT_DIR.mkdir(parents=True, exist_ok=True)
+    documents = sorted(path for path in INPUT_DIR.iterdir() if path.is_file() and path.name != "README.md")
+    if not documents:
+        raise SystemExit(f"No documents found. Copy JPEG, PNG, or single-page PDF files into {INPUT_DIR.relative_to(ROOT)} first.")
+
+    audit = EXAMPLE_DIR / "runs" / "audit.db"
+    audit.parent.mkdir(parents=True, exist_ok=True)
+    url = f"sqlite:///{audit}"
+    with LandscapeDB.checked_existing_or_empty(url) as existing:
+        preflight_payload_root(existing, PAYLOAD_DIR)
+    with LandscapeDB.from_url(url) as db:
+        # Keep the direct staging lease until the separately invoked CLI can adopt the documents.
+        stage = RunPayloadContext.stage(db, root=PAYLOAD_DIR, run_id=uuid.uuid4().hex)
+        try:
+            document_format, entries = _stage_documents(stage.store, documents)
+        except SystemExit:
+            stage.retire_staging()
+            raise
 
     settings: dict[str, Any] = {
         "sources": {

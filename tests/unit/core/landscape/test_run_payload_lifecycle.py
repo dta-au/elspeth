@@ -189,15 +189,29 @@ class LifecycleCases:
         with ledger_db.read_only_connection() as conn:
             assert conn.scalars(select(runs.c.run_id)).all() == [run.run_id]
 
+    @pytest.mark.parametrize("staged_with_permit", [True, False])
+    def test_first_header_refuses_adding_or_removing_the_staging_permit(
+        self, ledger_db: LandscapeDB, tmp_path: Path, staged_with_permit: bool
+    ) -> None:
+        permit = RunStartPermitBinding("run", "permit", 1, "c" * 64)
+        stage = _reserve(ledger_db, tmp_path, run_id="run", permit=permit if staged_with_permit else None)
+        repo = make_factory(ledger_db).run_lifecycle
+        with pytest.raises(PayloadAdmissionError, match="exact RUN and cancellation permit"):
+            repo.begin_run({}, "v1", run_id="run", run_start_permit=None if staged_with_permit else permit, payload_admission=stage)
+        with ledger_db.read_only_connection() as conn:
+            for table in (runs, permits, seats, workers, events):
+                assert conn.scalar(select(table.c.run_id)) is None
+            assert conn.scalar(select(holders.c.state)) == PayloadHolderState.STAGING
+
     @pytest.mark.parametrize("permitted", [True, False])
     def test_exact_header_retry_proves_staged_association_and_does_not_remint(
         self, ledger_db: LandscapeDB, tmp_path: Path, permitted: bool
     ) -> None:
         repo = make_factory(ledger_db).run_lifecycle
-        stage = _reserve(ledger_db, tmp_path, run_id="run")
+        permit = RunStartPermitBinding("run", "permit", 1, "c" * 64) if permitted else None
+        stage = _reserve(ledger_db, tmp_path, run_id="run", permit=permit)
         seal = _seal(ledger_db, stage, "1", "2")
         admission = replace(stage, sealed=(seal,))
-        permit = RunStartPermitBinding("run", "permit", 1, "c" * 64) if permitted else None
         fields = (PayloadAssociation("first", "1" * 64, True), PayloadAssociation("second", "2" * 64, False))
 
         def begin(associations: tuple[PayloadAssociation, ...], request: RunPayloadAdmission = admission) -> None:
@@ -237,9 +251,9 @@ class LifecycleCases:
         self, ledger_db: LandscapeDB, tmp_path: Path, cancelled: bool
     ) -> None:
         repo = make_factory(ledger_db).run_lifecycle
-        stage = _reserve(ledger_db, tmp_path, run_id="run")
-        seal = _seal(ledger_db, stage, "1")
         permit = RunStartPermitBinding("run", "permit", 1, "e" * 64)
+        stage = _reserve(ledger_db, tmp_path, run_id="run", permit=permit)
+        seal = _seal(ledger_db, stage, "1")
         target = seats if cancelled else publications
 
         def stop(connection: Connection, cursor: object, statement: str, params: object, context: ExecutionContext, many: bool) -> None:
@@ -275,11 +289,11 @@ class LifecycleCases:
 
     def test_cancellation_is_terminal_with_vacant_seat_and_exact_disposition(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         repo = make_factory(ledger_db).run_lifecycle
-        stage = _reserve(ledger_db, tmp_path, run_id="run")
+        permit = RunStartPermitBinding("run", "permit", 1, "e" * 64)
+        stage = _reserve(ledger_db, tmp_path, run_id="run", permit=permit)
         _seal(ledger_db, stage, "1")
         with ledger_db.write_connection() as conn:
             claim_on(conn, stage.binding, stage.staging, attempt_id=uuid4().hex, members=(ClaimRequest("2" * 64, True),))
-        permit = RunStartPermitBinding("run", "permit", 1, "e" * 64)
 
         def cancel(disposition: str) -> None:
             admission = replace(stage, mode=PayloadRunMode.CANCELLED, cancellation_id=disposition)
@@ -311,10 +325,10 @@ class LifecycleCases:
         self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         repo = make_factory(ledger_db).run_lifecycle
-        stage = _reserve(ledger_db, tmp_path, run_id="run")
+        permit = RunStartPermitBinding("run", "permit", 1, "c" * 64)
+        stage = _reserve(ledger_db, tmp_path, run_id="run", permit=permit)
         admission = replace(stage, sealed=(_seal(ledger_db, stage, "1"),))
         fields = (PayloadAssociation("envelope", "1" * 64, True),)
-        permit = RunStartPermitBinding("run", "permit", 1, "c" * 64)
         acknowledgements: list[str] = []
 
         def unavailable(conn: Connection, receipt: PublicationReceipt) -> bool:

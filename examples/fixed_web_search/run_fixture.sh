@@ -34,18 +34,28 @@ for artifact in "$RUNS/audit.db" "$RUNS/access.log" "$RUNS/wire.log" "$RUNS/serv
     fi
 done
 
-if [ "$variant" = multipart ]; then
-    "$PYTHON_BIN" - "$RUNS" <<'PY'
+run_live() {
+    if [ "$variant" != multipart ]; then
+        run_elspeth run --settings "$SETTINGS" --execute
+        return
+    fi
+    "$PYTHON_BIN" - "$RUNS" "$SETTINGS" <<'PY'
 import json
 import pathlib
+import subprocess
 import sys
+from uuid import uuid4
 
-from elspeth.core.payload_store import FilesystemPayloadStore
+from elspeth.core.landscape import LandscapeDB
+from elspeth.core.payload_ledger.provisioning import preflight_payload_root
+from elspeth.core.payload_ledger.runtime import RunPayloadContext
 
-runs = pathlib.Path(sys.argv[1])
-ref = FilesystemPayloadStore(runs / "payloads").store(b"public-search-fixture")
-rows = ["Australian Taxation Office", "Commonwealth Bank", "Café Not Found"]
-with (runs / "input.jsonl").open("w", encoding="utf-8") as output:
+def write_input(output, store):
+    ref = store.store(b"public-search-fixture")
+    # The source must be able to resolve every file dependency. The fourth
+    # request exceeds the transform's 8192-byte limit before any HTTP call.
+    oversized = store.store(b"x" * 8193)
+    rows = ["Australian Taxation Office", "Commonwealth Bank", "Café Not Found", "Malformed Row"]
     for index, query in enumerate(rows, start=1):
         output.write(json.dumps({
             "id": index,
@@ -53,13 +63,27 @@ with (runs / "input.jsonl").open("w", encoding="utf-8") as output:
             "search_text": query,
             "search_parts": [
                 {"name": "q", "value": query},
-                {"name": "attachment", "blob_ref": ref, "filename": "query.txt", "content_type": "text/plain"},
+                {"name": "attachment", "blob_ref": oversized if index == 4 else ref, "filename": "query.txt", "content_type": "text/plain"},
                 {"name": "scope", "value": "public"},
             ],
         }, ensure_ascii=False) + "\n")
-    output.write(json.dumps({"id": 4, "fixture_id": "4", "search_text": "Malformed Row", "search_parts": "invalid"}) + "\n")
+
+runs = pathlib.Path(sys.argv[1]).resolve()
+url = f"sqlite:///{runs / 'audit.db'}"
+root = runs / "payloads"
+with LandscapeDB.checked_existing_or_empty(url) as existing:
+    preflight_payload_root(existing, root)
+with LandscapeDB.from_url(url) as db:
+    stage = RunPayloadContext.stage(db, root=root, run_id=uuid4().hex)
+    with (runs / "input.jsonl").open("w", encoding="utf-8") as output:
+        write_input(output, stage.store)
+    result = subprocess.run(
+        [sys.executable, "-c", "from elspeth.cli import app; app()", "run", "--settings", sys.argv[2], "--execute"], check=False
+    )
+    stage.retire_staging()
+    raise SystemExit(result.returncode)
 PY
-fi
+}
 
 server_pid=""
 stop_server() {
@@ -91,12 +115,12 @@ start_server() {
 start_server
 
 set +e
-run_elspeth run --settings "$SETTINGS" --execute \
+run_live \
     > "$RUNS/pipeline.out" 2> "$RUNS/pipeline.err"
 pipeline_exit=$?
 set -e
 printf 'pipeline_exit=%s\n' "$pipeline_exit"
-if [ "$pipeline_exit" -ne 0 ] && { [ "$variant" != multipart ] || [ "$pipeline_exit" -ne 1 ]; }; then
+if [ "$pipeline_exit" -ne 0 ] && { [ "$variant" != multipart ] || [ "$pipeline_exit" -ne 1 ] || [ ! -f "$OUTPUT/results.jsonl" ]; }; then
     cat "$RUNS/pipeline.err" >&2
     exit "$pipeline_exit"
 fi

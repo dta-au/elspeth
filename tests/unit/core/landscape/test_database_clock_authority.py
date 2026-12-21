@@ -29,9 +29,7 @@ from typing import Any
 
 import pytest
 
-from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth_lints.core.ast_dump import stable_ast_dump
-from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.landscape import leader_coordination_token
 from tests.helpers.tree_gate import iter_gate_files
 
@@ -3200,6 +3198,27 @@ class _ClockScanner(ast.NodeVisitor):
                 self._emit(node, "authority-returns-nondatabase-clock", ast.unparse(node.value))
         self.generic_visit(node)
 
+    def _bounded_select(self, node: ast.Call, assignments: dict[str, ast.expr]) -> bool:
+        """Recognize execute(query.limit(n)) on a single local SELECT. Predicates are still visited."""
+        match node:
+            case ast.Call(
+                func=ast.Attribute(attr="execute"),
+                args=[ast.Call(func=ast.Attribute(value=ast.Name(id=name), attr="limit"), args=[ast.Constant(value=n)], keywords=[])],
+                keywords=[],
+            ) if type(n) is int and n > 0:
+                pass
+            case _:
+                return False
+        if not self._binding_scopes or len(self._binding_scopes[-1].get(name, [])) != 1:
+            return False
+        match assignments.get(name):
+            case ast.Call(func=ast.Attribute(value=ast.Call(func=ast.Name(id="select") as constructor), attr="where")):
+                return self._imports.get("select") == "sqlalchemy.select" and _reference_bindings_are_proven(
+                    constructor, assignments, self._imports, self._binding_scopes, self._path
+                )
+            case _:
+                return False
+
     def _discovery_select(self, node: ast.Call, assignments: dict[str, ast.expr]) -> bool:
         """Both discovery branches refine the same SELECT on the inspected connection.
 
@@ -3365,6 +3384,7 @@ class _ClockScanner(ast.NodeVisitor):
             and not _is_sqlalchemy_statement_expression(
                 node.args[0], assignments, self._imports, set().union(*self._all_parameter_stack), self._binding_scopes, self._path
             )
+            and not self._bounded_select(node, assignments)
             and not self._discovery_select(node, assignments)
         ):
             payload = ast.copy_location(
@@ -8441,6 +8461,34 @@ def test_scheduler_clock_requires_the_exact_discovery_select_in_both_branches(mo
     assert findings(source.replace("read_landscape_decision_time(conn)", "datetime.now()"))
 
 
+@pytest.mark.parametrize("limit", [1, 2])
+def test_bounded_select_requires_one_local_sqlalchemy_query_and_a_literal_limit(limit: int) -> None:
+    source = f"""
+from datetime import datetime
+from sqlalchemy import select
+def worker_heartbeat(conn, rows, other, flag):
+    query = select(rows.id).where(rows.id == 1)
+    conn.execute(query.limit({limit}))
+"""
+
+    def findings(candidate: str) -> set[str]:
+        return {row.kind for row in _scan_source(candidate)}
+
+    assert not findings(source)
+    for before, after in (
+        ("from sqlalchemy", "from foreign"),
+        ("select(rows.id)", "other(rows.id)"),
+        ("query = select", "query = other if flag else select"),
+        ("conn.execute", "if flag: query = other\n    conn.execute"),
+        (f"limit({limit})", "limit(other)"),
+        (f"limit({limit})", "limit(True)"),
+        ("query.limit", "query.other"),
+    ):
+        assert before in source
+        assert "dynamic-authority-raw-sql" in findings(source.replace(before, after))
+    assert "process-clock-authority" in findings(source.replace("rows.id == 1", "rows.heartbeat_expires_at < datetime.now()"))
+
+
 def test_operation_clock_discovery_follows_the_partial_bound_to_the_fence() -> None:
     path = "src/elspeth/core/landscape/execution/operations.py"
     source = (_ROOT / path).read_text(encoding="utf-8")
@@ -8593,12 +8641,14 @@ def test_production_worker_heartbeat_deadlines_are_source_proven() -> None:
 
 def test_divergent_sessions_and_landscape_clocks_never_cross_production_fence(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     from dataclasses import replace
 
-    from sqlalchemy import func, insert, select, update
+    from sqlalchemy import func, select, update
 
     from elspeth.contracts import NodeType
+    from elspeth.contracts.checkpoint import ResumeRefusalCause
     from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
     from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
     from elspeth.contracts.sink_effects import (
@@ -8609,6 +8659,7 @@ def test_divergent_sessions_and_landscape_clocks_never_cross_production_fence(
     )
     from elspeth.core.checkpoint.manager import CheckpointManager
     from elspeth.core.checkpoint.recovery import NonResumableRunError
+    from elspeth.core.dag import ExecutionGraph
     from elspeth.core.landscape.execution.sink_effect_identity import (
         compute_pipeline_effect_identity,
         resolve_sink_effect_members,
@@ -8621,8 +8672,9 @@ def test_divergent_sessions_and_landscape_clocks_never_cross_production_fence(
         sink_effects_table,
         token_work_items_table,
     )
+    from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
     from tests.fixtures.landscape import make_factory, make_landscape_db, register_test_node
-    from tests.helpers.run_coordination import register_run_leader
+    from tests.fixtures.run_payload_admission import active_run_payload
 
     sessions_database_now = datetime(2040, 1, 1, tzinfo=UTC)
 
@@ -8675,32 +8727,21 @@ def test_divergent_sessions_and_landscape_clocks_never_cross_production_fence(
 
     db = make_landscape_db()
     try:
-        factory = make_factory(db)
         run_id = "run-divergent-clock-families"
         leader_worker_id = "worker-landscape-clock"
-        setup_now = database_now()
-        with db.engine.begin() as connection:
-            connection.execute(
-                insert(runs_table).values(
-                    run_id=run_id,
-                    started_at=setup_now,
-                    config_hash=fake_sha256("config"),
-                    settings_json="{}",
-                    rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
-                    canonical_version="v1",
-                    status="running",
-                    openrouter_catalog_sha256="0" * 64,
-                    openrouter_catalog_source="bundled",
-                )
-            )
-
-        token = call_with_legacy_now(
-            register_run_leader,
-            factory.run_coordination,
-            run_id=run_id,
-            worker_id=leader_worker_id,
-            window_seconds=80.0,
+        graph = ExecutionGraph()
+        graph.add_node("source-clock", node_type=NodeType.SOURCE, plugin_name="source")
+        graph.add_node("effect-sink-clock", node_type=NodeType.SINK, plugin_name="sink")
+        graph.add_edge("source-clock", "effect-sink-clock", label="continue")
+        store = active_run_payload(
+            db,
+            tmp_path / "payloads",
+            run_id,
+            leader_worker_id=leader_worker_id,
+            dependencies=PayloadDependencyPlan.from_graph(graph),
         )
+        factory = make_factory(db, payload_store=store)
+        token = leader_coordination_token(factory, run_id)
         source_node_id = register_test_node(
             factory.data_flow,
             run_id,
@@ -8904,9 +8945,10 @@ def test_divergent_sessions_and_landscape_clocks_never_cross_production_fence(
                 worker_id="takeover-candidate",
                 window_seconds=80.0,
                 entry_point="resume",
+                payload_binding=store.binding,
             )
-        except NonResumableRunError:
-            pass
+        except NonResumableRunError as exc:
+            assert exc.cause is ResumeRefusalCause.LEADER_LIVE
         else:
             divergences.append(f"takeover accepted Sessions clock and advanced Landscape seat to epoch {acquired.leader_epoch}")
     finally:

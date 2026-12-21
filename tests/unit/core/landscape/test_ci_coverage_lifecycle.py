@@ -42,6 +42,7 @@ from elspeth.core.landscape.schema import (
     token_outcomes_table,
     tokens_table,
 )
+from elspeth.core.payload_ledger.permit import stage_for_permit
 from tests.fixtures.group_lineage import ensure_fork_group_record
 from tests.fixtures.landscape import RecorderSetup, make_recorder_with_run, register_test_node
 from tests.fixtures.run_payload_admission import reserve_run_payload
@@ -261,7 +262,11 @@ def test_permit_retry_refuses_changed_authority_or_baseline(setup: RecorderSetup
 
     binding = RunStartPermitBinding("permit-run", "permit-1", 1, "a" * 64)
     run_id = "different-run" if case == "wrong-run" else binding.run_id
-    payload = reserve_run_payload(setup.db, tmp_path / "payload", run_id)
+    payload = (
+        reserve_run_payload(setup.db, tmp_path / "payload", run_id)
+        if case in {"legacy", "wrong-run"}
+        else stage_for_permit(setup.db, root=tmp_path / "payload", permit=binding).admission
+    )
     policy = _web_policy_evidence()
     values = {"config": {}, "canonical_version": "v1", "run_id": run_id, "run_start_permit": binding, "payload_admission": payload}
     if case == "legacy":
@@ -341,15 +346,25 @@ def test_aggregation_receipt_recovers_a_lost_commit_acknowledgement(setup: Recor
 
 
 def test_aggregation_receipt_reports_committed_but_unverifiable_readback(setup: RecorderSetup, monkeypatch: pytest.MonkeyPatch) -> None:
+    import elspeth.core.landscape.execution_repository as module
+
     values = _batch(setup)
+    real_transaction = module.fenced_leader_transaction
 
     @contextmanager
     def unavailable_read(_db: object) -> Iterator[Any]:
         raise OperationalError("SELECT", {}, RuntimeError("read transport unavailable"))
         yield
 
-    with monkeypatch.context() as patch:
+    @contextmanager
+    def commit_then_disable_readback(*args: Any, **kwargs: Any) -> Iterator[Any]:
+        with real_transaction(*args, **kwargs) as conn:
+            yield conn
+        # Payload preparation reads the run before the receipt transaction.
         patch.setattr(type(setup.db), "read_only_connection", unavailable_read)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "fenced_leader_transaction", commit_then_disable_readback)
         with pytest.raises(LandscapePostCommitError, match="failed exact post-commit readback"):
             setup.execution.complete_aggregation_result(**values)
     assert setup.execution.get_batch("batch-1").status is BatchStatus.COMPLETED
