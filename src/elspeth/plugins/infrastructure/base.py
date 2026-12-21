@@ -520,6 +520,11 @@ class BaseTransform(ABC):
     # plugin states it explicitly.
     flush_emits_one_row_per_buffered_row: bool = False
 
+    # Declared fan-out on a successful batch flush, including options such
+    # as group_by. False is no declaration. A nested collector checks the
+    # actual output count even when the plugin makes no promise here.
+    flush_may_emit_multiple_rows: bool = False
+
     # Token creation flag for deaggregation transforms
     # When True AND process() returns success_multi(), the processor creates
     # new token_ids for each output row with parent linkage to input token.

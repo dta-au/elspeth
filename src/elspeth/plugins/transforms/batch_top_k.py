@@ -87,7 +87,7 @@ class BatchTopK(BaseTransform):
     name = "batch_top_k"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:1d3cfb23e9f4708c"
+    source_file_hash: str | None = "sha256:e8d55b31c07e0a10"
     config_model = BatchTopKConfig
     is_batch_aware = True
     # Not passthrough-capable: a flush reduces the batch to summary rows, not one row per buffered row.
@@ -151,6 +151,7 @@ class BatchTopK(BaseTransform):
         self._field = cfg.field
         self._k = cfg.k
         self._group_by = cfg.group_by
+        self.flush_may_emit_multiple_rows = cfg.group_by is not None
         self._include_missing = cfg.include_missing
         self.declared_output_fields = _TOP_K_OUTPUT_FIELDS
 

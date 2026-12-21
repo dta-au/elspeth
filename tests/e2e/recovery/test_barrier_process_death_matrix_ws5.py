@@ -62,6 +62,7 @@ from tests.e2e.recovery.test_barrier_process_death_matrix import (
     _COLLECTOR,
     _COLLECTOR_NODE,
     _MEMBER_ROWS,
+    _OPENER_NODE,
     _T0,
     _arrive_collector,
     _assert_group_released_in_ordinal_order,
@@ -133,6 +134,7 @@ def _witnessing_collector_executor(factory: RecorderFactory, clock: MockClock) -
         ScopeSettings(name="document_pages", opener="explode", closer=str(_COLLECTOR), policy="require_all"),
         _COLLECTOR_NODE,
         _OrderWitnessingSumBatch(),
+        opener_node_id=_OPENER_NODE,
     )
     return executor
 

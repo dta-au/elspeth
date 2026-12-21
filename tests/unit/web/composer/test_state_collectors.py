@@ -36,6 +36,7 @@ from elspeth.web.execution.schemas import ValidationResult
 from elspeth.web.execution.validation import validate_pipeline_for_trained_operator
 from tests.unit.web.composer.test_fork_relay_real_config import _gate
 from tests.unit.web.composer.test_set_pipeline_candidate import _linear_args
+from tests.unit.web.composer.test_state_bound_regions import _coalesce, _fork_gate, _row_union
 from tests.unit.web.composer.test_tools import _empty_state, execute_tool
 
 
@@ -186,6 +187,54 @@ def _errors_for(state: CompositionState, code: str) -> list[ValidationEntry]:
     return [entry for entry in state.validate().errors if entry.error_code == code]
 
 
+@pytest.mark.parametrize("kind", ["coalesce", "row_union"])
+def test_nested_replication_reports_the_offending_collector(kind: str) -> None:
+    from elspeth.web.composer.pipeline_planner import _allowlisted_candidate_feedback
+    from elspeth.web.composer.tools import ToolResult
+
+    closer = _coalesce if kind == "coalesce" else _row_union
+    state = _state(
+        _fork_gate("split", "rows", ("left", "right")),
+        _transform("explode", "left", "pages", plugin="json_explode"),
+        _collector(plugin="batch_replicate", on_success="copies", options={"schema": {"mode": "observed"}, "copies_field": "copies"}),
+        closer("join_rows", branches={"left": "copies", "right": "right"}, on_success="out"),
+    )
+    validation = state.validate()
+    [entry] = [error for error in validation.errors if error.error_code == "collector_nested_output_invalid"]
+    assert "page_stitcher" in entry.message
+    assert "Move replication after the merge" in entry.message
+    result = ToolResult(success=False, updated_state=state, validation=validation, affected_nodes=())
+    feedback = _allowlisted_candidate_feedback(result)
+    [repair] = [error for error in feedback["validation"]["errors"] if error["error_code"] == entry.error_code]
+    assert "exactly one row per enclosing member" in repair["explanation"]
+    assert "Move replication after the merge" in repair["suggested_fix"]
+    assert repair["component"] == "node:page_stitcher"
+    assert "message" not in repair
+    assert entry.message not in repr(feedback)
+
+    top_level = _state(
+        _transform("explode", "rows", "pages", plugin="json_explode"),
+        _collector(plugin="batch_replicate", options={"schema": {"mode": "observed"}, "copies_field": "copies"}),
+    )
+    assert not _errors_for(top_level, "collector_config_invalid")
+    assert not _errors_for(top_level, "collector_nested_output_invalid")
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_collector_inside_scope_uses_configured_summary_shape(grouped: bool) -> None:
+    options: dict[str, Any] = {"schema": {"mode": "observed"}, "value_field": "score"}
+    if grouped:
+        options["group_by"] = "category"
+    state = _state(
+        _transform("documents", "rows", "docs", plugin="json_explode"),
+        _transform("explode", "docs", "pages", plugin="json_explode"),
+        _collector(on_success="summaries", options=options),
+        _collector("outer", input_name="summaries", scope_opener="documents", scope_name="all_documents"),
+    )
+    errors = _errors_for(state, "collector_nested_output_invalid")
+    assert [error.component for error in errors] == (["node:page_stitcher"] if grouped else [])
+
+
 _COLLECTOR_FAMILY_CODES = (
     "collector_missing_scope",
     "collector_scope_policy_invalid",
@@ -196,6 +245,7 @@ _COLLECTOR_FAMILY_CODES = (
     "collector_missing_plugin",
     "collector_plugin_not_batch_aware",
     "collector_config_invalid",
+    "collector_nested_output_invalid",
     "collector_on_success_dangling",
     "scope_name_duplicate",
     "scope_opener_duplicate",
@@ -326,6 +376,8 @@ class TestCollectorIntrinsics:
         state = _state(_transform("explode", "rows", "pages"), _collector(condition="True"))
         [entry] = _errors_for(state, "collector_config_invalid")
         assert "condition" in entry.message
+        guidance = explain_validation_code("collector_config_invalid")
+        assert guidance is not None and "fields outside its shape" in guidance[0]
 
     def test_timeout_seconds_is_owned_by_the_shared_check(self) -> None:
         state = _state(_transform("explode", "rows", "pages"), _collector(timeout_seconds=5.0))

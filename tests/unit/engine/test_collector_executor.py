@@ -254,6 +254,7 @@ class _CollectorEnv:
         self.factory = self.setup.factory
         self.run_id = self.setup.run_id
         self.node_id = NodeID(register_test_node(self.factory.data_flow, self.run_id, "stitch", plugin_name="recording_stitch"))
+        self.opener_id = NodeID(register_test_node(self.factory.data_flow, self.run_id, "expand_node"))
         self.contract = _make_observed_contract("item")
         self.transform = _FakeCollectorTransform()
         self.ctx = PluginContext(
@@ -276,7 +277,7 @@ class _CollectorEnv:
         )
         settings = CollectorSettings(name="stitch", plugin="recording_stitch", input="pages_in", on_success="assembled_out")
         scope = ScopeSettings(name="scope1", opener="expand_node", closer="stitch", policy=policy)
-        self._raw_executor.register_collector(settings, scope, self.node_id, self.transform)
+        self._raw_executor.register_collector(settings, scope, self.node_id, self.transform, opener_node_id=self.opener_id)
         self.executor = _EnvExecutor(self._raw_executor, self.ctx)
         self._all_members: list[TokenInfo] = []
         self._row_counter = 0
@@ -289,6 +290,15 @@ class _CollectorEnv:
             {"seed": self._row_counter},
             source_row_index=self._row_counter,
             ingest_sequence=self._row_counter,
+            coordination_token=self.setup.coordination_token,
+        )
+        self.factory.execution.record_completed_node_state(
+            token_id=token.token_id,
+            node_id=self.opener_id,
+            step_index=0,
+            input_data={"seed": self._row_counter},
+            output_data={},
+            duration_ms=1.0,
             coordination_token=self.setup.coordination_token,
         )
         return token
@@ -391,13 +401,14 @@ class _CollectorEnv:
         )
         settings = CollectorSettings(name="stitch", plugin="recording_stitch", input="pages_in", on_success="assembled_out")
         scope = ScopeSettings(name="scope1", opener="expand_node", closer="stitch", policy=self.policy)
-        raw.register_collector(settings, scope, self.node_id, transform)
+        raw.register_collector(settings, scope, self.node_id, transform, opener_node_id=self.opener_id)
         if second_collector_node_id is not None:
             raw.register_collector(
                 CollectorSettings(name="other_stitch", plugin="recording_stitch", input="pages_in", on_success="assembled_out"),
                 ScopeSettings(name="scope2", opener="other_expand_node", closer="other_stitch", policy=self.policy),
                 second_collector_node_id,
                 _FakeCollectorTransform(),  # type: ignore[arg-type]  # same fake the primary registration uses
+                opener_node_id=NodeID("other_expand_node"),
             )
         wrapped = _EnvExecutor(raw, self.ctx)
         wrapped.transform = transform  # type: ignore[attr-defined]  # test-only convenience handle
@@ -1044,6 +1055,15 @@ class TestFlush:
         exception_text = env.node_state_error_exception_for_token(node="stitch", token_id=members[0].token_id)
         assert "under require_all" not in exception_text
         assert "collector_transform_error" in exception_text
+
+    def test_empty_group_cannot_fail_at_another_collector(self, collector_env: _CollectorEnv) -> None:
+        env = collector_env
+        group_id = env.seed_empty_group()
+        second_id = NodeID(register_test_node(env.factory.data_flow, env.run_id, "other_stitch"))
+        fresh = env.fresh_executor(second_collector_node_id=second_id)
+        with pytest.raises(AuditIntegrityError, match=r"other_stitch.*opener.*stitch"):
+            fresh.notify_empty_group("other_stitch", group_id)
+        assert env.factory.barrier_restore.collector_group_failure_node(run_id=env.run_id, group_id=group_id) is None
 
     def test_empty_group_close_never_invokes_plugin(self, collector_env: _CollectorEnv, best_effort_env: _CollectorEnv) -> None:
         for env, expect_failure in ((collector_env, True), (best_effort_env, False)):

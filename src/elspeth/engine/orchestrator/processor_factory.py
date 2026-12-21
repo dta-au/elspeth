@@ -373,6 +373,7 @@ def build_row_processor(
         # mint is durable, in data_flow), so the executor's own TokenManager
         # needs no group_bindings — same as the coalesce executor's above.
         collector_executor = CollectorExecutor(
+            nested_closer_ids=frozenset(region.binding.closer_node_id for region in graph.get_bound_regions() if region.depth > 1),
             execution=factory.execution,
             span_factory=span_factory,
             token_manager=TokenManager(factory.data_flow, step_resolver=step_resolver),
@@ -384,6 +385,7 @@ def build_row_processor(
             barrier_restore_reads=factory.barrier_restore,
             declared_input_proof=traversal.declared_input_proof,
         )
+        bindings_by_closer = group_bindings.by_closer_node()
         for collector_settings_entry in settings.collectors:
             collector_name = CollectorName(collector_settings_entry.name)
             if collector_settings_entry.name not in scopes_by_closer:
@@ -405,6 +407,7 @@ def build_row_processor(
                 # same narrowing _process_batch_aggregation_node applies to an
                 # aggregation transform after its own is_batch_aware check.
                 cast(BatchTransformProtocol, collector_transform_map[collector_name]),
+                opener_node_id=bindings_by_closer[collector_node_map[collector_name]].opener_node_id,
             )
 
     # Derive coalesce on_success from graph's terminal sink map (graph-authoritative),
