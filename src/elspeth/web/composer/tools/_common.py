@@ -44,6 +44,7 @@ from elspeth.contracts.emitted_option import emitted_option_values, env_placehol
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import canonical_json, stable_hash
+from elspeth.contracts.plugin_assistance import ComposerHint, ComposerHintWire
 from elspeth.contracts.plugin_capabilities import PluginCapability
 from elspeth.contracts.plugin_protocols import PluginConfigProtocol
 from elspeth.contracts.plugin_semantics import SemanticEdgeContract
@@ -79,6 +80,7 @@ from elspeth.web.catalog.schemas import PluginSchemaInfo, PluginSummary
 from elspeth.web.composer._producer_resolver import published_success_connection
 from elspeth.web.composer._state_json import project_composition_json_object
 from elspeth.web.composer._validation_probe import is_deferred_blob_error, is_inline_content_reference
+from elspeth.web.composer.hint_requirements import validate_hint_requirements
 from elspeth.web.composer.plugin_policy_disclosure import (
     WEB_PROHIBITED_PLUGIN_EXPLANATION,
     ProhibitedPluginDisclosure,
@@ -893,7 +895,7 @@ class ToolResultAugmentations(TypedDict):
 
     runtime_preflight: NotRequired[dict[str, _RuntimePreflightValue]]
     validation_delta: NotRequired[_ValidationDeltaPayload]
-    post_call_hints: NotRequired[list[str]]
+    post_call_hints: NotRequired[list[ComposerHintWire]]
     plugin_schemas: NotRequired[dict[str, dict[str, JsonValue]]]
     validation_guidance: NotRequired[ValidationGuidance]
     applied_component: NotRequired[AppliedComponentEcho]
@@ -1007,7 +1009,7 @@ class ToolResult:
     data: ToolResultData | None = None
     prior_validation: ValidationSummary | None = None
     runtime_preflight: ValidationResult | None = None
-    post_call_hints: tuple[str, ...] = ()
+    post_call_hints: tuple[ComposerHint, ...] = ()
     plugin_schemas: Mapping[str, Mapping[str, JsonValue]] | None = None
     validation_guidance: ValidationGuidance | None = None
     applied_component: AppliedComponentEcho | None = None
@@ -1032,6 +1034,7 @@ class ToolResult:
         _require_plugin_schemas(self.plugin_schemas)
         _require_validation_guidance(self.validation_guidance)
         _require_applied_component(self.applied_component)
+        validate_hint_requirements(self.post_call_hints)
         freeze_fields(self, "affected_nodes", "post_call_hints")
         if self.data is not None:
             freeze_fields(self, "data")
@@ -1083,7 +1086,7 @@ class ToolResult:
             )
 
         if self.post_call_hints:
-            result["post_call_hints"] = list(self.post_call_hints)
+            result["post_call_hints"] = [hint.to_wire() for hint in self.post_call_hints]
 
         if self.plugin_schemas:
             result["plugin_schemas"] = deep_thaw(self.plugin_schemas)
@@ -1273,7 +1276,7 @@ def _attach_post_call_hints(
     )
     if not hints:
         return result
-    return replace(result, post_call_hints=hints)
+    return replace(result, post_call_hints=(*result.post_call_hints, *hints))
 
 
 def _discovery_result(state: CompositionState, data: Any) -> ToolResult:
@@ -1725,7 +1728,7 @@ def _mutation_result(
     *,
     prior_validation: ValidationSummary | None = None,
     data: Any = None,
-    post_call_hints: tuple[str, ...] = (),
+    post_call_hints: tuple[ComposerHint, ...] = (),
     full_replacement: bool = False,
     component_echo: bool = True,
     catalog: PolicyCatalogView | None = None,
@@ -4327,8 +4330,9 @@ def _serialize_set_pipeline_arguments(state: CompositionState) -> tuple[dict[str
 # pathological single response — it is not a parsimony budget.
 _APPLIED_COMPONENT_ECHO_MAX_CANONICAL_BYTES: Final[int] = 16 * 1024
 ECHO_OMITTED_NO_EXACT_FORM: Final = "no_exact_form"
-_ECHO_OMITTED_HINT: Final[str] = (
-    "The applied_component echo is omitted for this graph; get_pipeline_state for the component shows what was stored."
+_ECHO_OMITTED_HINT: Final = ComposerHint(
+    "The applied_component echo is omitted for this graph; get_pipeline_state for the component shows what was stored.",
+    requires_tools=frozenset({"get_pipeline_state"}),
 )
 
 

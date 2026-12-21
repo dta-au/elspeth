@@ -20,6 +20,7 @@ from fastapi import Request, Response
 from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.contracts.plugin_capabilities import ControlMode, PluginCapability
 from elspeth.core.secrets import resolve_secret_refs
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
@@ -183,7 +184,7 @@ class _MatrixCatalog(CatalogService):
         plugin_name: str,
         tool_name: str,
         config_snapshot: object,
-    ) -> tuple[str, ...]:
+    ) -> tuple[ComposerHint, ...]:
         del plugin_type, plugin_name, tool_name, config_snapshot
         return ()
 

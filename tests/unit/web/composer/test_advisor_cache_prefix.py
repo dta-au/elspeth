@@ -122,15 +122,16 @@ async def test_advisor_discovery_delivery_matches_empty_offer_and_recorded_reque
     catalog = create_catalog_service()
     snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
     view = PolicyCatalogView.for_trained_operator(catalog, snapshot)
-    result = admit_discovery_result("list_sources", execute_tool("list_sources", {}, state, view, plugin_snapshot=snapshot))
+    schema = execute_tool("get_plugin_schema", {"plugin_type": "source", "name": "csv"}, state, view, plugin_snapshot=snapshot)
+    result = admit_discovery_result("get_plugin_schema", schema)
     original = serialize_admitted_discovery_result(result)
     evidence.transcript.observe_messages(
         [
             build_tool_result_message(
-                "csv-inventory",
+                "csv-schema",
                 original,
                 tool_result_content_parts(result, original),
-                ToolResultOrigin("list_sources", ToolResultVariant.COMPLETED),
+                ToolResultOrigin("get_plugin_schema", ToolResultVariant.COMPLETED),
             )
         ]
     )
@@ -158,9 +159,9 @@ async def test_advisor_discovery_delivery_matches_empty_offer_and_recorded_reque
     assert call.tools_spec_hash is None
     delivered = json.loads(_section(sent["messages"][1]["content"], _TRANSCRIPT_HEADER))
     (event,) = delivered["events"]
-    cards = json.loads(event["content"])["data"]["available"]
-    (csv,) = (card for card in cards if card["name"] == "csv")
-    (stored_csv,) = (card for card in json.loads(original)["data"]["available"] if card["name"] == "csv")
+    csv = json.loads(event["content"])["data"]
+    stored_csv = json.loads(original)["data"]
+    assert csv["name"] == stored_csv["name"] == "csv"
     assert any(hint["requires_tools"] for hint in stored_csv["composer_hints"])
     assert csv["composer_hints"]
     assert csv["composer_hints"] == [hint["text"] for hint in stored_csv["composer_hints"] if not hint["requires_tools"]]

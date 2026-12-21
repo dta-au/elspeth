@@ -6,6 +6,7 @@ from types import MappingProxyType
 from typing import Any, ClassVar
 
 from elspeth.contracts import Determinism, PipelineRow, SourceRow
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import OutputFieldDeclaration
 from elspeth.testing import make_contract, make_pipeline_row
@@ -280,7 +281,7 @@ class TestTransformProtocol:
                 return None
 
             @classmethod
-            def get_post_call_hints(cls, *, tool_name: str, config_snapshot: Any) -> tuple[str, ...]:
+            def get_post_call_hints(cls, *, tool_name: str, config_snapshot: Any) -> tuple[ComposerHint, ...]:
                 return ()
 
         transform = DoubleTransform({})

@@ -24,7 +24,7 @@ class CorruptDiscoveryResultError(AuditIntegrityError):
     """A server-attributed discovery result does not match its result contract."""
 
 
-HINT_DISCOVERY_RESPONSE_CONTRACTS: Final = frozenset(
+PLUGIN_DISCOVERY_RESPONSE_CONTRACTS: Final = frozenset(
     {PLUGIN_INVENTORY_RESPONSE_CONTRACT, PLUGIN_ASSISTANCE_RESPONSE_CONTRACT, PLUGIN_SCHEMA_RESPONSE_CONTRACT}
 )
 
@@ -99,6 +99,7 @@ class AdmittedDiscoveryResult:
         if "validation_delta" in envelope:
             payload["validation_delta"] = envelope["validation_delta"]
         if "post_call_hints" in envelope:
+            # Retain the requirements until projection against the recipient's tool offer.
             payload["post_call_hints"] = envelope["post_call_hints"]
         if "plugin_schemas" in envelope:
             payload["plugin_schemas"] = envelope["plugin_schemas"]

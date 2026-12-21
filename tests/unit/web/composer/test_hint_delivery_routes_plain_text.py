@@ -233,8 +233,7 @@ async def _mcp_payload(tmp_path: Path, tool: str, arguments: dict[str, str]) -> 
 )
 async def test_mcp_delivers_plain_hints(tmp_path: Path, tool: str, arguments: dict[str, str]) -> None:
     payload = await _mcp_payload(tmp_path, tool, arguments)
-    if tool == "list_transforms":
-        # The transform selection index has entries but carries no hints.
+    if tool in {"list_sources", "list_sinks", "list_transforms"}:
         assert payload["data"]["available"]
         assert all("composer_hints" not in obj for obj in _objects(payload))
     else:

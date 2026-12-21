@@ -145,6 +145,17 @@ class ShippedKey(NamedTuple):
     site: str
 
 
+def _is_root_key(key: str) -> bool:
+    """Whether a census key names a top-level envelope key rather than a key nested under one.
+
+    ``ShippedKey`` carries no depth field, so this reads the census's own key grammar: every
+    nested key, whether in a mapping (``applied_component.source``) or in a container's
+    elements (``post_call_hints[].text``), is joined to its parent by a ``.``, and a root key has
+    none. Defined once so the tests that split root keys from nested ones read the same rule.
+    """
+    return "." not in key
+
+
 class FenceEntry(NamedTuple):
     surface: str
     tool: str
@@ -238,6 +249,7 @@ _CONTAINER_ELEMENT_PAYLOADS: dict[str, type | _Elsewhere] = {
     "validation.suggestions": _Elsewhere("_validation_typed_sites"),
     "data.edge_contracts": state.EdgeContractDict,
     "data.targets": PromptTargetMetadata,
+    "post_call_hints": generation.ComposerHintWire,
 }
 # A nested value the walker can see is a REFERENCE and not a container: its shape lives at the
 # other end of a name, an attribute, a subscript or a call, and this position has no enclosing
@@ -2824,7 +2836,7 @@ def test_no_nested_key_is_a_homonym_of_an_envelope_key() -> None:
         "the forbidden names must be the registry's whole envelope, not a hand-list of the ones a shipped row happens to collide with today"
     )
     collisions = sorted(
-        {(shipped.key, shipped.site) for shipped in shipped_keys() if "." in shipped.key and leaf_of(shipped.key) in envelope}
+        {(shipped.key, shipped.site) for shipped in shipped_keys() if not _is_root_key(shipped.key) and leaf_of(shipped.key) in envelope}
     )
     assert not collisions, (
         f"nested key(s) whose leaf is an envelope key: {collisions} — the taught corpus quotes every "
@@ -2864,7 +2876,7 @@ def test_fence_fixture_has_no_duplicates() -> None:
 
 def test_envelope_sites_equal_the_registry_in_emission_order() -> None:
     """to_dict's literal keys ARE the registry: a key added on one side turns this red."""
-    top = [k.key for k in _envelope_sites() if k.surface == "envelope"]
+    top = [k.key for k in _envelope_sites() if k.surface == "envelope" and _is_root_key(k.key)]
     assert tuple(top) == (*env.TOOL_RESULT_REQUIRED_KEYS, *env.TOOL_RESULT_OPTIONAL_KEYS)
 
 

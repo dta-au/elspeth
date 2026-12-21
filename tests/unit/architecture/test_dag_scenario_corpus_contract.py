@@ -1101,7 +1101,11 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # Restoring v3 and omitting that field reproduces all fourteen prior exact
 # settings hashes and the checkpoint history (e6aa920f... -> c3b61d32...).
 # All fifteen frozen runtime projections match their original bytes.
-EXPECTED_CASE_REGISTRY_SHA256 = "1ebb61e3582912108fbb115a05c5f780f1280573a9e01b09d305d003cd34e7d3"
+# Typed composer hints changed six plugin source hashes across 39 node
+# records. The production harness measured the new reopen-resume history
+# (c3b61d32... -> ff0747a9...). Restoring those source hashes reproduces
+# the previous history and every exact run projection.
+EXPECTED_CASE_REGISTRY_SHA256 = "e1d13289ed485d2a15a15698d4dbbbb5641c5ea10a17c2283124c8fcd4b191b3"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",

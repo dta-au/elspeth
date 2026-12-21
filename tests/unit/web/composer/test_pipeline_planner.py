@@ -165,6 +165,7 @@ from tests.helpers.prompt_guard_audit import (
 from tests.helpers.prompt_guard_clients import SingleCallPromptGuardClient
 from tests.helpers.session_fences import fenced_operation_context
 from tests.helpers.stage_entry import require_stage_entry
+from tests.unit.web.composer._hint_selection import one_hint
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
 _TEST_SESSION_ID = "11111111-1111-4111-8111-111111111111"
@@ -1958,14 +1959,8 @@ async def test_discovery_round_uses_real_read_only_tool_then_terminal(
     assert messages[result_index - 1]["tool_calls"][0]["id"] == messages[result_index]["tool_call_id"]
     assert json.loads(messages[result_index]["content"])["success"] is True
     source_cards = json.loads(messages[result_index]["content"])["data"]["available"]
-    csv_card = next(card for card in source_cards if card["name"] == "csv")
-    from elspeth.web.dependencies import create_catalog_service
-
-    csv_hints = create_catalog_service().get_schema("source", "csv").composer_hints
-    offered = {tool["function"]["name"] for tool in completion.requests[1]["tools"]}
-    assert csv_card["composer_hints"] == [hint.text for hint in csv_hints if hint.requires_tools <= offered]
-    assert csv_hints[2].text in csv_card["composer_hints"]
-    assert csv_hints[12].text not in csv_card["composer_hints"]
+    assert any(card["name"] == "csv" for card in source_cards)
+    assert all("composer_hints" not in card for card in source_cards)
     assert messages[result_index + 1]["content"] == ("All declared information gaps are closed; emit the terminal proposal now.")
     assert len(recorder.invocations) == 1
     assert recorder.invocations[0].tool_name == "list_sources"
@@ -1982,10 +1977,10 @@ async def test_csv_discovery_hints_match_intercepted_planner_offer(
     from elspeth.web.dependencies import create_catalog_service
 
     csv_hints = create_catalog_service().get_schema("source", "csv").composer_hints
-    inspect_text = csv_hints[2].text
-    review_text = next(hint.text for hint in csv_hints if hint.requires_tools == frozenset({"request_interpretation_review"}))
+    inspect_text = one_hint(csv_hints, "Call inspect_source before declaring").text
+    review_text = one_hint(csv_hints, "In observed mode, call request_interpretation_review").text
 
-    responses = [_response(("list_sources", {}))]
+    responses = [_response(("get_plugin_schema", {"plugin_type": "source", "name": "csv"}))]
     overrides: dict[str, object] = {}
     if receiving_path == "repair_retry":
         responses.append(_response(("emit_pipeline_proposal", {"pipeline": _invalid_pipeline(tmp_path)})))
@@ -2033,13 +2028,11 @@ async def test_csv_discovery_hints_match_intercepted_planner_offer(
         assert "request_interpretation_review" not in offered
         tool_payloads = [json.loads(record["content"]) for record in records if record["role"] == "tool"]
         csv_cards = [
-            card
+            payload["data"]
             for payload in tool_payloads
-            if type(payload) is dict and type(payload.get("data")) is dict and type(payload["data"].get("available")) is list
-            for card in payload["data"]["available"]
-            if card["name"] == "csv"
+            if type(payload) is dict and type(payload.get("data")) is dict and payload["data"].get("plugin_id") == "source/csv"
         ]
-        assert csv_cards, "the intercepted request must contain the actual list_sources card"
+        assert csv_cards, "the intercepted request must contain the selected CSV schema"
         for card in csv_cards:
             texts = card["composer_hints"]
             assert (inspect_text in texts) is (inspect_offered != is_hatch)
@@ -2550,8 +2543,17 @@ async def test_generic_linear_plan_receives_every_targeted_schema_contract(
             else PLUGIN_SCHEMA_RESPONSE_CONTRACT.admit(schema).to_wire()
         )
         _assert_contract_matches_tool_offer(
-            contract, catalogue_contract, request, unoffered_tool="set_pipeline" if plugin_name == "field_mapper" else None
+            contract,
+            catalogue_contract,
+            request,
+            unoffered_tool="request_interpretation_review" if plugin_name == "field_mapper" else None,
         )
+        if plugin_name == "field_mapper":
+            # The planner stages the cleanup decision in its proposal. Requesting
+            # review after a mutation is a separate action outside this offer.
+            staging = one_hint(schema.composer_hints, "When field_mapper implements a cleanup")
+            assert not staging.requires_tools
+            assert staging.text in contract["composer_hints"]
     assert any(
         message.get("content") == "All declared information gaps are closed; emit the terminal proposal now." for message in schema_messages
     )
@@ -3141,12 +3143,20 @@ async def test_full_discovery_batch_preserves_complete_results_above_old_aggrega
     tool_context: ToolContext,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Individually supported discovery results retain the full logical envelope."""
+    """Individually supported discovery results retain the full logical envelope.
+
+    The batch must exceed the old 256 KiB aggregate cap. One call per discovery tool no longer does since source and
+    sink listings stopped carrying plugin hints, so two large single-plugin schemas are added to the batch.
+    """
     from elspeth.web.composer import prompt_guard
 
     assert set(_DISCOVERY_TEST_ARGUMENTS) == set(PLANNER_DISCOVERY_TOOL_NAMES)
     current_state = _state_with_all_provider_disclosure_canaries(tmp_path)
-    calls = tuple((name, dict(_DISCOVERY_TEST_ARGUMENTS[name])) for name in PLANNER_DISCOVERY_TOOL_NAMES)
+    calls = (
+        *((name, dict(_DISCOVERY_TEST_ARGUMENTS[name])) for name in PLANNER_DISCOVERY_TOOL_NAMES),
+        ("get_plugin_schema", {"plugin_type": "transform", "name": "llm"}),
+        ("get_plugin_schema", {"plugin_type": "transform", "name": "web_scrape"}),
+    )
     completion = _ScriptedCompletion(
         _response(*calls),
         _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})),
@@ -3247,17 +3257,9 @@ async def test_parallel_discovery_results_remain_correlated_by_tool_call_id(
     assert any(card["name"] == "csv" for card in expected_data["list_sources"]["available"])
     for message, tool in zip(tool_messages, ("list_sources", "list_sinks"), strict=True):
         actual = json.loads(message["content"])["data"]
-        catalogue = expected_data[tool].copy()
-        actual_cards = actual.pop("available")
-        catalogue_cards = catalogue.pop("available")
-        assert actual == catalogue
-        for actual_card, catalogue_card in zip(actual_cards, catalogue_cards, strict=True):
-            _assert_contract_matches_tool_offer(
-                actual_card,
-                catalogue_card,
-                request,
-                unoffered_tool="set_source_from_blob" if tool == "list_sources" and catalogue_card["name"] == "csv" else None,
-            )
+        assert actual == expected_data[tool]
+        assert actual["available"]
+        assert all("composer_hints" not in row for row in actual["available"])
     assert {call.tool_call_id: call.tool_name for call in recorder.invocations} == {
         "call-1": "list_sources",
         "call-2": "list_sinks",

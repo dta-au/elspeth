@@ -19,7 +19,7 @@ from elspeth.contracts.diversion import SinkWriteResult
 from elspeth.contracts.errors import FrameworkBugError, SinkEffectCapabilityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.header_modes import HeaderMode
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.sink_effects import (
     SINK_EFFECT_PROTOCOL_VERSION,
@@ -136,7 +136,7 @@ class JSONSink(BaseSink):
     name = "json"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:89a11ddbc014cd4c"
+    source_file_hash: str | None = "sha256:5a31a0126e1e0415"
     config_model = JSONSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -590,12 +590,30 @@ class JSONSink(BaseSink):
                 issue_code=None,
                 summary="Write rows as JSON-array or JSONL (newline-delimited). Configurable collision_policy, encoding, and on_write_failure routing.",
                 composer_hints=(
-                    "Choose format: 'jsonl' for resumable output. JSON-array rewrites the entire file on every checkpoint — not resumable.",
-                    "collision_policy: 'fail_if_exists', 'auto_increment', or 'append_or_create' (mode: append only). REQUIRED explicitly with mode: write — the composer rejects an implicit collision policy; 'auto_increment' is the safe default.",
-                    "JSON sink writes the row it receives; schema, format, sink name, and output name do not drop fields. Use field_mapper before the sink when the user wants to remove or whitelist fields.",
-                    "For web_scrape results saved without raw page bodies, route the final path through field_mapper(select_only=true) before this sink; a sink named cleanup is not a cleanup transform.",
-                    "on_write_failure is REQUIRED (no default): set 'discard' (drop with an audit record) or a quarantine sink name so single-row write errors don't crash the run; omitting it fails validation.",
-                    "path templating supports {run_id}, {date}, {sink_name} — use these to avoid collision in concurrent or scheduled runs.",
+                    ComposerHint(
+                        "Choose format: 'jsonl' for resumable output. JSON-array rewrites the entire file on every checkpoint — not resumable.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "collision_policy: 'fail_if_exists', 'auto_increment', or 'append_or_create' (mode: append only). REQUIRED explicitly with mode: write — the composer rejects an implicit collision policy; 'auto_increment' is the safe default.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "JSON sink writes the row it receives; schema, format, sink name, and output name do not drop fields. Use field_mapper before the sink when the user wants to remove or whitelist fields.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "For web_scrape results saved without raw page bodies, route the final path through field_mapper(select_only=true) before this sink; a sink named cleanup is not a cleanup transform.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "on_write_failure is REQUIRED (no default): set 'discard' (drop with an audit record) or a quarantine sink name so single-row write errors don't crash the run; omitting it fails validation.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "path templating supports {run_id}, {date}, {sink_name} — use these to avoid collision in concurrent or scheduled runs.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None
@@ -606,15 +624,21 @@ class JSONSink(BaseSink):
         *,
         tool_name: str,
         config_snapshot: Mapping[str, object],
-    ) -> tuple[str, ...]:
-        hints: list[str] = []
+    ) -> tuple[ComposerHint, ...]:
+        hints: list[ComposerHint] = []
         if "format" in config_snapshot and config_snapshot["format"] == "json":
             hints.append(
-                "format: 'json' (array mode) rewrites the entire file at every checkpoint and is not resumable. "
-                "If the run might be interrupted or long-running, switch to format: 'jsonl'."
+                ComposerHint(
+                    "format: 'json' (array mode) rewrites the entire file at every checkpoint and is not resumable. "
+                    "If the run might be interrupted or long-running, switch to format: 'jsonl'.",
+                    requires_tools=frozenset(),
+                )
             )
         if "on_write_failure" not in config_snapshot:
             hints.append(
-                "on_write_failure is not set, but it is REQUIRED — there is no default. Set it to 'discard' to drop failed rows (with an audit record) or to a quarantine sink name to divert and audit them; a run without it fails validation."
+                ComposerHint(
+                    "on_write_failure is not set, but it is REQUIRED — there is no default. Set it to 'discard' to drop failed rows (with an audit record) or to a quarantine sink name to divert and audit them; a run without it fails validation.",
+                    requires_tools=frozenset(),
+                )
             )
         return tuple(hints)

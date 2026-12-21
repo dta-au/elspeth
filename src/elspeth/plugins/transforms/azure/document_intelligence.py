@@ -42,7 +42,7 @@ from elspeth.contracts import Determinism
 from elspeth.contracts.contract_propagation import narrow_contract_to_output
 from elspeth.contracts.enums import AuditCharacteristic
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.plugin_capabilities import ContentTrust
 from elspeth.contracts.schema import FieldDefinition
 from elspeth.contracts.schema_contract import PipelineRow
@@ -269,7 +269,7 @@ class AzureDocumentIntelligence(AzureAnalyzeTransform):
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "1.0.0"
     # Placeholder must be a sha256: literal so the hash normalizer matches it; recomputed by scripts/cicd/plugin_hash.
-    source_file_hash: str | None = "sha256:4336a7d70dd05900"
+    source_file_hash: str | None = "sha256:2c59dc9acba8b4d4"
     config_model = AzureDocumentIntelligenceConfig
     passes_through_input = True
     content_trust = ContentTrust.UNTRUSTED
@@ -450,12 +450,30 @@ class AzureDocumentIntelligence(AzureAnalyzeTransform):
                     "paragraphs, typed model documents) and plain typed field values. Async analyze, fully audited."
                 ),
                 composer_hints=(
-                    "source_mode chooses how the document is read: 'url' (a reachable/SAS URL in source_field) or 'base64'.",
-                    "model_id selects extraction: prebuilt-read/layout/document, prebuilt-invoice/receipt/idDocument/tax, or a custom model id.",
-                    "Configure at least one output: content_field, fields_field, metadata_field and/or extract.{tables,key_value_pairs,documents,...}; each becomes a row field.",
-                    "fields_field gives the first document's typed fields as plain values (e.g. InvoiceTotal), the simplest input for routing or an LLM.",
-                    "output_content_format: markdown gives section-structured content; text gives plain text.",
-                    "Extraction is external and non-deterministic; route on_error to a quarantine sink. Malformed Azure responses fail closed.",
+                    ComposerHint(
+                        "source_mode chooses how the document is read: 'url' (a reachable/SAS URL in source_field) or 'base64'.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "model_id selects extraction: prebuilt-read/layout/document, prebuilt-invoice/receipt/idDocument/tax, or a custom model id.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Configure at least one output: content_field, fields_field, metadata_field and/or extract.{tables,key_value_pairs,documents,...}; each becomes a row field.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "fields_field gives the first document's typed fields as plain values (e.g. InvoiceTotal), the simplest input for routing or an LLM.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "output_content_format: markdown gives section-structured content; text gives plain text.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Extraction is external and non-deterministic; route on_error to a quarantine sink. Malformed Azure responses fail closed.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None

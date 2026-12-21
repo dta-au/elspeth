@@ -13,7 +13,7 @@ from pydantic import Field, field_validator, model_validator
 from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.errors import RowErrorEntry, TransformErrorReason
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.base import BaseTransform
@@ -138,7 +138,7 @@ class BatchEffectSize(BaseTransform):
     name = "batch_effect_size"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:a7fc6e1db9c288bb"
+    source_file_hash: str | None = "sha256:e79f2252ca18728b"
     config_model = BatchEffectSizeConfig
     is_batch_aware = True
     # Not passthrough-capable: a flush reduces the batch to summary rows, not one row per buffered row.
@@ -174,11 +174,23 @@ class BatchEffectSize(BaseTransform):
                 issue_code=None,
                 summary="Computes Cohen's d and Hedges' g between baseline and variant score groups.",
                 composer_hints=(
-                    "Use output_mode: transform; passthrough requires one emitted row per buffered row. A failed batch applies on_error to every buffered input; discard records quarantine outcomes.",
-                    "Use batch_effect_size under aggregations with a trigger; it summarizes complete batch groups.",
-                    "variant_field and score_field must differ; baseline_variant defaults to the first-seen variant.",
-                    "score_field must be finite numeric data; missing and non-finite scores are counted and may make a group invalid.",
-                    "Output is effect-size comparison rows, not pass-through source rows.",
+                    ComposerHint(
+                        "Use output_mode: transform; passthrough requires one emitted row per buffered row. A failed batch applies on_error to every buffered input; discard records quarantine outcomes.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use batch_effect_size under aggregations with a trigger; it summarizes complete batch groups.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "variant_field and score_field must differ; baseline_variant defaults to the first-seen variant.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "score_field must be finite numeric data; missing and non-finite scores are counted and may make a group invalid.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint("Output is effect-size comparison rows, not pass-through source rows.", requires_tools=frozenset()),
                 ),
             )
         return None

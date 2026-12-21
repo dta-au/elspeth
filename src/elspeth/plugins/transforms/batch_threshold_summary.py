@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.errors import RowErrorEntry, TransformErrorReason
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.base import BaseTransform
@@ -112,7 +112,7 @@ class BatchThresholdSummary(BaseTransform):
     name = "batch_threshold_summary"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:18e4b046b001144e"
+    source_file_hash: str | None = "sha256:b9b4a21cbca8f1de"
     config_model = BatchThresholdSummaryConfig
     is_batch_aware = True
     # Not passthrough-capable: a flush reduces the batch to summary rows, not one row per buffered row.
@@ -155,12 +155,24 @@ class BatchThresholdSummary(BaseTransform):
                 issue_code=None,
                 summary="Counts how many finite numeric batch values match named thresholds.",
                 composer_hints=(
-                    "Use output_mode: transform; passthrough requires one emitted row per buffered row. A failed batch applies on_error to every buffered input; discard records quarantine outcomes.",
-                    "Use batch_threshold_summary under aggregations with a trigger; it emits one summary row per threshold.",
-                    "value_field must be numeric; missing and non-finite values are skipped and counted, "
-                    "and a non-numeric value fails the whole batch.",
-                    "Each threshold needs a unique name, an operator from < <= > >= == !=, and a finite numeric value.",
-                    "Output is threshold summary rows, not pass-through source data.",
+                    ComposerHint(
+                        "Use output_mode: transform; passthrough requires one emitted row per buffered row. A failed batch applies on_error to every buffered input; discard records quarantine outcomes.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use batch_threshold_summary under aggregations with a trigger; it emits one summary row per threshold.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "value_field must be numeric; missing and non-finite values are skipped and counted, "
+                        "and a non-numeric value fails the whole batch.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Each threshold needs a unique name, an operator from < <= > >= == !=, and a finite numeric value.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint("Output is threshold summary rows, not pass-through source data.", requires_tools=frozenset()),
                 ),
             )
         return None

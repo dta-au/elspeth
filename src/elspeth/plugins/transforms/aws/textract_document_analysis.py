@@ -44,7 +44,7 @@ from elspeth.contracts.events import TelemetryEvent
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.limiter_wait import LimiterWaitClock, exclude_limiter_waits
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.plugin_capabilities import ContentTrust, WebConfigAuthority
 from elspeth.contracts.schema import FieldDefinition
 from elspeth.contracts.schema_contract import PipelineRow
@@ -358,7 +358,7 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
     name = "aws_textract_document_analysis"
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:8859a3c3aa02a5ea"
+    source_file_hash: str | None = "sha256:0d5637dae075c4f2"
     config_model = AWSTextractDocumentAnalysisConfig
     passes_through_input = True
     content_trust = ContentTrust.UNTRUSTED
@@ -1383,11 +1383,25 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
                 "all result pages validate. Configure AWS identity through the default chain or ELSPETH secret refs."
             ),
             composer_hints=(
-                "Locate documents with a static bucket (plus optional key_prefix) and per-row keys in key_field, "
-                "or with per-row bucket_field and key_field; the two location modes are mutually exclusive.",
-                "In static bucket mode rows carry relative object keys only — never bucket names or locations.",
-                "QUERIES requires query definitions; inline document bytes belong in aws_textract_inline_analysis.",
-                "Multipage PDFs can alternatively be split with pdf_rasterize and analyzed inline page by page.",
-                "For explicit AWS credentials, use ELSPETH markers such as {secret_ref: AWS_ACCESS_KEY_ID}.",
+                ComposerHint(
+                    "Locate documents with a static bucket (plus optional key_prefix) and per-row keys in key_field, "
+                    "or with per-row bucket_field and key_field; the two location modes are mutually exclusive.",
+                    requires_tools=frozenset(),
+                ),
+                ComposerHint(
+                    "In static bucket mode rows carry relative object keys only — never bucket names or locations.",
+                    requires_tools=frozenset(),
+                ),
+                ComposerHint(
+                    "QUERIES requires query definitions; inline document bytes belong in aws_textract_inline_analysis.",
+                    requires_tools=frozenset(),
+                ),
+                ComposerHint(
+                    "Multipage PDFs can alternatively be split with pdf_rasterize and analyzed inline page by page.",
+                    requires_tools=frozenset(),
+                ),
+                ComposerHint(
+                    "For explicit AWS credentials, use ELSPETH markers such as {secret_ref: AWS_ACCESS_KEY_ID}.", requires_tools=frozenset()
+                ),
             ),
         )

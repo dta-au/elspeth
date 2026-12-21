@@ -25,7 +25,7 @@ from elspeth.contracts.contexts import SinkContext
 from elspeth.contracts.diversion import SinkWriteResult
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.header_modes import HeaderMode, parse_header_mode
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.sink_effects import (
     SINK_EFFECT_PROTOCOL_VERSION,
     ResolvedSinkEffectMode,
@@ -725,7 +725,7 @@ class AWSS3Sink(BaseSink, RestagingSinkEffectCapability):
     name = "aws_s3"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:d8f7d0fa5521bd4d"
+    source_file_hash: str | None = "sha256:f29ee3800859f1fa"
     config_model = AWSS3SinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.HTTP
@@ -773,12 +773,20 @@ class AWSS3Sink(BaseSink, RestagingSinkEffectCapability):
             issue_code=None,
             summary="Writes bounded pipeline output to an AWS S3 object as CSV, JSON, or JSONL.",
             composer_hints=(
-                "Use the default AWS credential chain and provide a real bucket plus key template.",
-                "endpoint_url is CLI/batch-only; web-authored pipelines must omit it or set it to null.",
-                "Choose format and headers for the downstream consumer; CSV can omit its header record.",
-                "Set overwrite=false for conditional create and cumulative ETag-protected rewrites.",
-                "Keep max_object_bytes appropriate for one bounded PutObject request.",
-                "Route row serialization faults with the output on_write_failure setting.",
+                ComposerHint(
+                    "Use the default AWS credential chain and provide a real bucket plus key template.", requires_tools=frozenset()
+                ),
+                ComposerHint(
+                    "endpoint_url is CLI/batch-only; web-authored pipelines must omit it or set it to null.", requires_tools=frozenset()
+                ),
+                ComposerHint(
+                    "Choose format and headers for the downstream consumer; CSV can omit its header record.", requires_tools=frozenset()
+                ),
+                ComposerHint(
+                    "Set overwrite=false for conditional create and cumulative ETag-protected rewrites.", requires_tools=frozenset()
+                ),
+                ComposerHint("Keep max_object_bytes appropriate for one bounded PutObject request.", requires_tools=frozenset()),
+                ComposerHint("Route row serialization faults with the output on_write_failure setting.", requires_tools=frozenset()),
             ),
         )
 

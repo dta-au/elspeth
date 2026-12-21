@@ -407,7 +407,7 @@ class AzureBlobSource(BaseSource):
     name = "azure_blob"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:b81642337119d43f"
+    source_file_hash: str | None = "sha256:0b88dc487678b44c"
     config_model = AzureBlobSourceConfig
 
     usage_when_to_use: str = (
@@ -441,17 +441,46 @@ class AzureBlobSource(BaseSource):
                 issue_code=None,
                 summary="Loads CSV, JSON, or JSONL rows from Azure Blob Storage.",
                 composer_hints=(
-                    "Configure exactly one auth path: connection_string, sas_token+account_url, managed identity+account_url, or service principal+account_url.",
-                    "Choose format explicitly; csv uses csv_options, while json/jsonl use json_options and optional data_key.",
-                    "Set max_object_bytes to the largest approved input blob; downloads beyond that limit fail before parsing.",
-                    "For headerless CSV set csv_options.has_header=false and provide columns; columns is invalid for headered CSV or non-CSV blobs.",
                     ComposerHint(
-                        "If you have been asked to generate source rows yourself, do not pick `azure_blob` — this source reads pre-existing storage blobs, not LLM-authored content. Switch to a local-blob source (`csv`, `json`, or `text`) via `create_blob` plus `set_source_from_blob`.",
+                        "Configure exactly one auth path: connection_string, sas_token+account_url, managed identity+account_url, or service principal+account_url.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Choose format explicitly; csv uses csv_options, while json/jsonl use json_options and optional data_key.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Set max_object_bytes to the largest approved input blob; downloads beyond that limit fail before parsing.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "For headerless CSV set csv_options.has_header=false and provide columns; columns is invalid for headered CSV or non-CSV blobs.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "If you have been asked to generate source rows yourself, do not pick `azure_blob` — this source reads pre-existing storage blobs, not LLM-authored content.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Choose a local-blob source (`csv`, `json`, or `text`) instead.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Bind a generated blob to it via `create_blob` plus `set_source_from_blob`.",
                         frozenset({"create_blob", "set_source_from_blob"}),
                     ),
-                    "Never synthesise an Azure container name, blob path, account URL, or credential for content you authored — the audit trail must reference a real, addressable blob.",
-                    "Use field_mapping only to override normalized field names at the source boundary.",
-                    "Set on_validation_failure to a quarantine sink unless deliberate discard is acceptable.",
+                    ComposerHint(
+                        "Never synthesise an Azure container name, blob path, account URL, or credential for content you authored — the audit trail must reference a real, addressable blob.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use field_mapping only to override normalized field names at the source boundary.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Set on_validation_failure to a quarantine sink unless deliberate discard is acceptable.",
+                        frozenset(),
+                    ),
                 ),
             )
         return None

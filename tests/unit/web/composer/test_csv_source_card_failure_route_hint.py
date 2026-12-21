@@ -22,7 +22,7 @@ from tests.unit.web.composer.test_tools import (
     execute_tool,
 )
 
-_PIPELINE_HINT = "Raw CSV config submitted through set_pipeline requires on_validation_failure"
+_PIPELINE_HINT = "Raw CSV config in a submitted pipeline requires on_validation_failure"
 _BLOB_HINT = "With set_source_from_blob, provide on_validation_failure"
 
 _CSV_OPTIONS = {"path": "rows.csv", "schema": {"mode": "observed"}}
@@ -47,18 +47,25 @@ def _pipeline_arguments(route: str | None = None) -> dict[str, object]:
     }
 
 
-def test_list_sources_serves_the_csv_failure_route_hint() -> None:
-    result = execute_tool("list_sources", {}, _empty_state(), create_catalog_service(), validate_arguments=True)
+def test_plugin_schema_serves_the_csv_failure_route_hint() -> None:
+    result = execute_tool(
+        "get_plugin_schema", {"plugin_type": "source", "name": "csv"}, _empty_state(), create_catalog_service(), validate_arguments=True
+    )
     assert result.success
-    stored = _wire("list_sources", result)
-    for tool, expected, excluded in (
-        ("set_pipeline", _PIPELINE_HINT, _BLOB_HINT),
-        ("set_source_from_blob", _BLOB_HINT, _PIPELINE_HINT),
+    stored = _wire("get_plugin_schema", result)
+    # The raw-config rule binds no tool: it holds for every submitted pipeline,
+    # the planner's proposal included. The blob rule needs set_source_from_blob.
+    for offer, expected, excluded in (
+        (frozenset({"set_pipeline"}), (_PIPELINE_HINT,), (_BLOB_HINT,)),
+        (frozenset({"set_source_from_blob"}), (_PIPELINE_HINT, _BLOB_HINT), ()),
+        (frozenset(), (_PIPELINE_HINT,), (_BLOB_HINT,)),
     ):
-        returned = project_wire_result(stored, frozenset({tool}), "list_sources", ToolResultVariant.COMPLETED)
-        (card,) = (source for source in returned["data"]["available"] if source["name"] == "csv")
-        assert any(expected in hint for hint in card["composer_hints"])
-        assert all(excluded not in hint for hint in card["composer_hints"])
+        returned = project_wire_result(stored, offer, "get_plugin_schema", ToolResultVariant.COMPLETED)
+        card = returned["data"]
+        for text in expected:
+            assert any(text in hint for hint in card["composer_hints"])
+        for text in excluded:
+            assert all(text not in hint for hint in card["composer_hints"])
 
 
 def test_raw_csv_config_requires_a_route_and_accepts_explicit_discard() -> None:

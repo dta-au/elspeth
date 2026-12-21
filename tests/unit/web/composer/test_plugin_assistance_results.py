@@ -12,7 +12,7 @@ import pytest
 
 from elspeth.composer_mcp.server import _dispatch_tool
 from elspeth.contracts.errors import FrameworkBugError
-from elspeth.contracts.plugin_assistance import PluginAssistance, PluginAssistanceExample
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance, PluginAssistanceExample
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.protocol import CatalogService
@@ -36,6 +36,23 @@ def _web_dispatch(arguments: dict[str, str], state: CompositionState, catalog: C
     return execute_tool(_TOOL, arguments, state, policy_catalog, plugin_snapshot=snapshot)
 
 
+def test_issue_specific_assistance_refuses_unknown_tool_requirements_before_dispatch_returns() -> None:
+    catalog = create_catalog_service()
+    arguments = {"plugin_type": "transform", "plugin_name": "passthrough", "issue_code": "columns"}
+    plugin_class = get_shared_plugin_manager().get_transform_by_name("passthrough")
+    advice = PluginAssistance(
+        "passthrough",
+        "columns",
+        "Check the columns.",
+        composer_hints=(ComposerHint("Check the fields.", frozenset({"unknown_tool"})),),
+    )
+    with (
+        patch.object(plugin_class, "get_agent_assistance", autospec=True, return_value=advice),
+        pytest.raises(ValueError, match="unknown composer tool"),
+    ):
+        _web_dispatch(arguments, _empty_state(), catalog)
+
+
 @pytest.mark.parametrize("published", [True, False], ids=["projected-example", "absent"])
 def test_assistance_producer_output_keeps_order_and_open_examples(tmp_path: Path, published: bool) -> None:
     from elspeth.contracts.composer_result_origin import ToolResultVariant
@@ -55,7 +72,7 @@ def test_assistance_producer_output_keeps_order_and_open_examples(tmp_path: Path
             PluginAssistanceExample("Example é", before={"open/key": (None, True, {"nested": 2.5}), "another-option": 7}),
             PluginAssistanceExample("Empty versus absent", after={}),
         ),
-        composer_hints=("Consider the second example.",),
+        composer_hints=(ComposerHint("Consider the second example.", frozenset()),),
     )
     with (
         patch.object(plugin_class, "get_agent_assistance", autospec=True, return_value=original if published else None),

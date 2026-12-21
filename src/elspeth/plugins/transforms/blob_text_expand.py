@@ -14,7 +14,7 @@ from elspeth.contracts.contexts import LifecycleContext, TransformContext
 from elspeth.contracts.contract_propagation import narrow_contract_to_output
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.payload_store import IntegrityError, PayloadNotFoundError
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.base import BaseTransform
@@ -210,7 +210,7 @@ class BlobTextExpand(BaseTransform):
     name = "blob_text_expand"
     determinism = Determinism.IO_READ
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:b38f48478dbe8f43"
+    source_file_hash: str | None = "sha256:c64b2f34ff6698a2"
     config_model = BlobTextExpandConfig
     usage_when_to_use: str = (
         "Use when each input row carries a payload-store reference to a plain-text blob and you need "
@@ -293,10 +293,22 @@ class BlobTextExpand(BaseTransform):
                 issue_code=None,
                 summary="Decode a payload-store text blob and emit one output row per line, preserving upstream fields.",
                 composer_hints=(
-                    "Use blob_text_expand after blob_fetch or another transform that emits a payload-store blob_ref.",
-                    "For text already sitting in a row field there is nothing to fetch: use line_explode instead.",
-                    "Decoding is strict — a blob that is not valid text under the configured encoding is quarantined, never repaired.",
-                    "index_field is the chunk's position in the blob, so it stays a true line number when skip_blank_lines drops rows.",
+                    ComposerHint(
+                        "Use blob_text_expand after blob_fetch or another transform that emits a payload-store blob_ref.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "For text already sitting in a row field there is nothing to fetch: use line_explode instead.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Decoding is strict — a blob that is not valid text under the configured encoding is quarantined, never repaired.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "index_field is the chunk's position in the blob, so it stays a true line number when skip_blank_lines drops rows.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None

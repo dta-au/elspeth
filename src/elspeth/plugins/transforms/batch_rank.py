@@ -41,7 +41,7 @@ from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.emitted_option import EmittedToOutput
 from elspeth.contracts.errors import TransformErrorReason
 from elspeth.contracts.field_collision import detect_field_collisions
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition
 from elspeth.contracts.schema_contract import FieldContract, PipelineRow, SchemaContract
 from elspeth.contracts.union_merge import join_batch_contracts
@@ -126,7 +126,7 @@ class BatchRank(BaseTransform):
     name = "batch_rank"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:9ed1e4527e591e4e"
+    source_file_hash: str | None = "sha256:a9b2ff4a6ea66915"
     config_model = BatchRankConfig
     is_batch_aware = True
     max_batch_rows: int = MAX_BATCH_ROWS
@@ -176,18 +176,39 @@ class BatchRank(BaseTransform):
                 issue_code=None,
                 summary="Adds each row's rank and percentile of a numeric field within its batch, keeping every row.",
                 composer_hints=(
-                    "batch_rank supports aggregation output_mode: passthrough and transform; "
-                    "it emits exactly one row per buffered row, in order, so the same tokens continue downstream.",
-                    "It also runs under output_mode: transform, where each emitted row becomes a new child token.",
-                    "Ranks restart in every batch: pick the trigger (count, timeout or condition) so a batch is the group to rank.",
-                    f"An aggregation trigger count above {MAX_BATCH_ROWS} is refused before the run; a flush over "
-                    f"{MAX_BATCH_ROWS} buffered rows fails the whole batch (batch_too_large), so do not rely on an "
-                    "end-of-source flush (omitted trigger) when the input can exceed it.",
-                    "A null, absent or non-finite value keeps its row with null rank and percentile; "
-                    "a present text or boolean value fails the whole batch.",
-                    "order: descending ranks the highest value 1; ties: competition gives 1, 2, 2, 4 and dense gives 1, 2, 2, 3.",
-                    "To keep only the top rows, route on <prefix>_rank with a gate after the aggregation; "
-                    "test the rank for null before comparing it.",
+                    ComposerHint(
+                        "batch_rank supports aggregation output_mode: passthrough and transform; "
+                        "it emits exactly one row per buffered row, in order, so the same tokens continue downstream.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "It also runs under output_mode: transform, where each emitted row becomes a new child token.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Ranks restart in every batch: pick the trigger (count, timeout or condition) so a batch is the group to rank.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        f"An aggregation trigger count above {MAX_BATCH_ROWS} is refused before the run; a flush over "
+                        f"{MAX_BATCH_ROWS} buffered rows fails the whole batch (batch_too_large), so do not rely on an "
+                        "end-of-source flush (omitted trigger) when the input can exceed it.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "A null, absent or non-finite value keeps its row with null rank and percentile; "
+                        "a present text or boolean value fails the whole batch.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "order: descending ranks the highest value 1; ties: competition gives 1, 2, 2, 4 and dense gives 1, 2, 2, 3.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "To keep only the top rows, route on <prefix>_rank with a gate after the aggregation; "
+                        "test the rank for null before comparing it.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None

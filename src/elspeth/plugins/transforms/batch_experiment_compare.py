@@ -19,7 +19,7 @@ from pydantic import Field, field_validator, model_validator
 from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.errors import RowErrorEntry, TransformErrorReason
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.base import BaseTransform
@@ -143,7 +143,7 @@ class BatchExperimentCompare(BaseTransform):
     name = "batch_experiment_compare"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:c0b2d3f6978d4fd5"
+    source_file_hash: str | None = "sha256:3e8182df238e6842"
     config_model = BatchExperimentCompareConfig
     is_batch_aware = True
     # Not passthrough-capable: a flush reduces the batch to summary rows, not one row per buffered row.
@@ -181,12 +181,27 @@ class BatchExperimentCompare(BaseTransform):
                 issue_code=None,
                 summary="Compares treatment or prompt variants by mean score over an aggregation batch.",
                 composer_hints=(
-                    "Use output_mode: transform; passthrough requires one emitted row per buffered row. A failed batch applies on_error to every buffered input; discard records quarantine outcomes.",
-                    "Use batch_experiment_compare under aggregations with a trigger; it emits one row per non-baseline variant.",
-                    "variant_field and score_field must differ; baseline_variant defaults to the first-seen variant.",
-                    "score_field must be numeric; rows with missing or non-finite scores are counted in the comparison metadata, "
-                    "and a present non-numeric score fails the whole batch.",
-                    "Output fields are experiment metrics such as mean_delta, relative_lift, and confidence bounds.",
+                    ComposerHint(
+                        "Use output_mode: transform; passthrough requires one emitted row per buffered row. A failed batch applies on_error to every buffered input; discard records quarantine outcomes.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use batch_experiment_compare under aggregations with a trigger; it emits one row per non-baseline variant.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "variant_field and score_field must differ; baseline_variant defaults to the first-seen variant.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "score_field must be numeric; rows with missing or non-finite scores are counted in the comparison metadata, "
+                        "and a present non-numeric score fails the whole batch.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Output fields are experiment metrics such as mean_delta, relative_lift, and confidence bounds.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None

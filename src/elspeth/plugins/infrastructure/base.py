@@ -63,7 +63,7 @@ from elspeth.contracts.trust_boundary import trust_boundary
 if TYPE_CHECKING:
     from elspeth.contracts.contexts import LifecycleContext, SinkContext, SourceContext, TransformContext
     from elspeth.contracts.header_modes import HeaderMode
-    from elspeth.contracts.plugin_assistance import PluginAssistance
+    from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
     from elspeth.contracts.plugin_semantics import (
         InputSemanticRequirements,
         OutputSemanticDeclaration,
@@ -2012,9 +2012,13 @@ class BaseTransform(ABC):
         * ``issue_code is None`` — discovery-time guidance for an LLM
           or operator selecting this plugin. Override to return a
           ``PluginAssistance`` with a one-line ``summary`` of what the
-          plugin does and 1-5 short ``composer_hints`` imperatives
-          (≤140 chars each). ``suggested_fixes`` and ``examples`` may
-          be empty.
+          plugin does and ``composer_hints``. Each hint is a short piece
+          of guidance for the composer: a few lines at most. Hint text
+          is fixed when the plugin is written and never includes
+          pipeline or graph content, so a hint's size does not grow
+          with the pipeline. Fuller detail about a plugin belongs in
+          its single-plugin description, never in a listing.
+          ``suggested_fixes`` and ``examples`` may be empty.
         * ``issue_code is not None`` — failure-time guidance. The
           validator attached the code; the plugin owns the prose.
           Return a ``PluginAssistance`` with ``suggested_fixes`` and,
@@ -2032,7 +2036,7 @@ class BaseTransform(ABC):
         *,
         tool_name: str,
         config_snapshot: Mapping[str, object],
-    ) -> tuple[str, ...]:
+    ) -> tuple[ComposerHint, ...]:
         """Return forward-looking hints conditional on the just-set config.
 
         Called by the composer MCP tool layer after a successful
@@ -2048,8 +2052,9 @@ class BaseTransform(ABC):
         in the validator subsystem. Hints are local to the plugin's
         own config.
 
-        Default returns an empty tuple. Same audit-hash discipline as
-        ``get_agent_assistance``: advisory coaching, not contract.
+        Declare every tool a hint needs in ``requires_tools``. Composer
+        withholds the hint unless the recipient can use all of them.
+        The default empty tuple adds no hints.
         """
         return ()
 
@@ -2604,7 +2609,7 @@ class BaseSink(ABC, SinkEffectContract):
         *,
         tool_name: str,
         config_snapshot: Mapping[str, object],
-    ) -> tuple[str, ...]:
+    ) -> tuple[ComposerHint, ...]:
         """Return forward-looking hints conditional on the just-set sink config.
 
         See ``BaseTransform.get_post_call_hints`` for the full contract.
@@ -3017,7 +3022,7 @@ class BaseSource(ABC):
         *,
         tool_name: str,
         config_snapshot: Mapping[str, object],
-    ) -> tuple[str, ...]:
+    ) -> tuple[ComposerHint, ...]:
         """Return forward-looking hints conditional on the just-set source config.
 
         See ``BaseTransform.get_post_call_hints`` for the full contract.

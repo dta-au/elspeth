@@ -4219,6 +4219,10 @@ def _redact_declarative_known_response_value(
     telemetry: RedactionTelemetry,
 ) -> Any:
     """Apply a type/value disposition after declarative key admission."""
+    if field_name == "post_call_hints":
+        # Match the typed envelope's opaque sequence summary. Redacting the
+        # individual fields would leave unreadable hint records in history.
+        return _summarize_external_response_value(value)
     if field_name == "success":
         return value if type(value) is bool else _summarize_external_response_value(value)
     if field_name in _SAFE_PUBLIC_RESPONSE_INTEGER_FIELDS:

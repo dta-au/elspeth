@@ -15,7 +15,7 @@ from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json, stable_hash
 from elspeth.contracts.malformed_response import ResponseRefusedError, ResponseRefusedReason
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.results import ArtifactDescriptor
 from elspeth.contracts.sink_effect_http import (
     HTTPSinkEffectCapability,
@@ -73,7 +73,7 @@ class PowerAutomateSink(BaseSink, MemberSinkEffectCapability, HTTPSinkEffectCapa
 
     name = "power_automate"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:d60dfbf099938ce4"
+    source_file_hash: str | None = "sha256:62c5b4491696a3c6"
     determinism = Determinism.EXTERNAL_CALL
     config_model = PowerAutomateSinkConfig
     idempotent = True
@@ -192,10 +192,19 @@ class PowerAutomateSink(BaseSink, MemberSinkEffectCapability, HTTPSinkEffectCapa
             issue_code=None,
             summary="Publishes selected fields to a recoverable HTTP-triggered Power Automate flow.",
             composer_hints=(
-                "Select explicit required input fields; only these fields are sent.",
-                "Use the documented status/write protocol with atomic delivery-ID deduplication and durable receipts.",
-                "The operator must approve allowed_origin and independently wire credentials; authored origin grants no permission.",
-                "Only a sticky validated row rejection diverts; uncertain responses abort for reconciliation.",
+                ComposerHint("Select explicit required input fields; only these fields are sent.", requires_tools=frozenset()),
+                ComposerHint(
+                    "Use the documented status/write protocol with atomic delivery-ID deduplication and durable receipts.",
+                    requires_tools=frozenset(),
+                ),
+                ComposerHint(
+                    "The operator must approve allowed_origin and independently wire credentials; authored origin grants no permission.",
+                    requires_tools=frozenset(),
+                ),
+                ComposerHint(
+                    "Only a sticky validated row rejection diverts; uncertain responses abort for reconciliation.",
+                    requires_tools=frozenset(),
+                ),
             ),
         )
 

@@ -44,6 +44,7 @@ from elspeth.web.catalog.protocol import PluginKind
 from elspeth.web.composer._producer_resolver import ProducerEntry, ProducerResolver, is_source_producer_id, source_producer_id
 from elspeth.web.composer._validation_probe import prepare_validation_probe_options
 from elspeth.web.composer.error_codes import EXACT_VALIDATION_EXPLANATION_FACTS as EXACT_VALIDATION_EXPLANATION_FACTS
+from elspeth.web.composer.hint_requirements import validate_hint_requirements
 from elspeth.web.composer.redaction import _JsonInteger, _OmittableString
 from elspeth.web.composer.response_contracts import SelectedResponseContract
 from elspeth.web.composer.source_inspection import (
@@ -2379,8 +2380,7 @@ def _execute_get_plugin_assistance(
 
     * ``issue_code is None`` (or absent) — discovery-time guidance. The
       plugin returns a one-line ``summary`` and ``composer_hints``
-      (same surface that list_sources, list_sinks and get_plugin_schema
-      already carry; the list_transforms index does not).
+      (also available from get_plugin_schema for that plugin).
       ``examples`` may also be populated here — it is plugin-defined,
       not exclusive to failure mode (e.g. ``llm`` publishes a worked
       ``queries`` exemplar in discovery mode).
@@ -2440,6 +2440,7 @@ def _get_plugin_assistance_admitted(
         }
         return _discovery_result(state, payload)
 
+    hints = validate_hint_requirements(assistance.composer_hints)
     payload = {
         "plugin_type": plugin_type,
         "plugin_name": assistance.plugin_name,
@@ -2447,7 +2448,7 @@ def _get_plugin_assistance_admitted(
         "summary": assistance.summary,
         "suggested_fixes": list(assistance.suggested_fixes),
         "examples": [_serialize_plugin_assistance_example(ex) for ex in assistance.examples],
-        "composer_hints": [_serialize_plugin_assistance_hint(hint) for hint in assistance.composer_hints],
+        "composer_hints": [_serialize_plugin_assistance_hint(hint) for hint in hints],
     }
     return _discovery_result(state, payload)
 
@@ -2461,9 +2462,8 @@ _GET_PLUGIN_ASSISTANCE_DECLARATION = ToolDeclaration(
         "Retrieve plugin-owned guidance for a source, transform, or sink. "
         "Two modes by ``issue_code``:\n"
         "  * Omit ``issue_code`` (or pass null) to get discovery-time guidance "
-        "    — a `summary` of the plugin and its `composer_hints`. (The same hints "
-        "    are also carried on list_sources / list_sinks / "
-        "    get_plugin_schema responses; this tool is the explicit path.) `examples` "
+        "    — a `summary` of the plugin and its `composer_hints`. "
+        "get_plugin_schema also returns these hints for the chosen plugin. `examples` "
         "    may also be populated in this mode — it is plugin-defined, not exclusive "
         "    to failure mode.\n"
         "  * Pass an ``issue_code`` (validators emit these as requirement_code "

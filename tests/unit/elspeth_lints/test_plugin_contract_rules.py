@@ -600,6 +600,8 @@ def test_plugin_hashes_scans_every_registered_plugin_class() -> None:
     """
     import inspect
 
+    from scripts.cicd.plugin_hash import extract_plugin_attributes as extract_for_update
+
     from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 
     src_root = Path(__file__).resolve().parents[3] / "src" / "elspeth"
@@ -618,3 +620,8 @@ def test_plugin_hashes_scans_every_registered_plugin_class() -> None:
     unscanned = sorted(f"{path.relative_to(src_root)}::{name}" for path, name in registered - scanned)
     assert unscanned == []
     assert len(registered) >= EXPECTED_PLUGIN_COUNT
+    # Every declaration checked by the rule must be visible to the updater.
+    updatable = {
+        (path.resolve(), attributes.class_name) for path in discover_plugin_files(src_root) for attributes in extract_for_update(path)
+    }
+    assert updatable == scanned

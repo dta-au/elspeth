@@ -867,10 +867,10 @@ async def test_six_schema_batch_costs_the_same_with_and_without_producer_labels(
 
 
 @pytest.mark.asyncio
-# The anchor request measures 145,108 bytes and the decision request 162,770 bytes.
-# The 40,000-token anchor yields an estimate of 49,855 tokens and the 100,000-token anchor yields 117,688.
+# The anchor request measures 144,970 bytes and the decision request 162,632 bytes.
+# The 40,000-token anchor yields an estimate of 49,860 tokens and the 100,000-token anchor yields 117,688.
 # At 40,000 tokens the byte arm is cheaper, so its estimate applies even though it exceeds the anchor.
-@pytest.mark.parametrize(("anchor_tokens", "minimum"), [(100_000, 100_000), (40_000, 49_855)])
+@pytest.mark.parametrize(("anchor_tokens", "minimum"), [(100_000, 100_000), (40_000, 49_860)])
 async def test_planner_estimate_is_never_below_the_providers_count_and_uses_the_cheaper_arm(
     tmp_path: Path, tool_context: ToolContext, anchor_tokens: int, minimum: int
 ) -> None:

@@ -30,6 +30,7 @@ from elspeth.contracts.composer_progress import ComposerProgressEvent, ComposerP
 from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.contracts.prompt_guard import (
     PROMPT_GUARD_TOOL_ARGUMENT_PARTS_KEY,
     PromptGuardToolArgumentParts,
@@ -221,6 +222,11 @@ if TYPE_CHECKING:
 
 _MAX_PENDING_PROPOSALS_PER_TURN: Final[int] = 10
 
+# The words the planner recognises a no-op mutation by. The skill's post-call-hint rule names this
+# phrase, and a test binds the two, so the hint and the guidance cannot drift apart.
+NO_CHANGE_HINT_KEY_PHRASE: Final[str] = "pipeline is unchanged"
+NO_CHANGE_HINT_TEXT: Final[str] = f"The {NO_CHANGE_HINT_KEY_PHRASE}; no proposal was submitted for approval."
+
 
 @dataclass(frozen=True, slots=True)
 class _UnappliedAdmission:
@@ -249,7 +255,10 @@ def _unapplied_admission(
             prior_validation=None,
             applied_component=None,
             post_call_hints=(
-                (*result.post_call_hints, "The pipeline is unchanged; no proposal was submitted for approval.")
+                (
+                    *result.post_call_hints,
+                    ComposerHint(NO_CHANGE_HINT_TEXT, requires_tools=frozenset()),
+                )
                 if disposition == "no_change"
                 else result.post_call_hints
             ),
@@ -3377,8 +3386,11 @@ async def run_tool_batch(
                         dispatched_result,
                         post_call_hints=(
                             *dispatched_result.post_call_hints,
-                            f"{len(pending)} proposed change(s) are pending approval and are not applied, "
-                            "so they do not appear in this diff. The user must accept them before they take effect.",
+                            ComposerHint(
+                                f"{len(pending)} proposed change(s) are pending approval and are not applied, "
+                                "so they do not appear in this diff. The user must accept them before they take effect.",
+                                requires_tools=frozenset(),
+                            ),
                         ),
                     )
             if is_discovery_tool(_tool_name) and response_contract_for(_tool_name) is not None:

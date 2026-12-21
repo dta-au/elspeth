@@ -11,7 +11,7 @@ from typing import Any
 
 from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import TransformContext
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.config_base import TransformDataConfig
@@ -41,7 +41,7 @@ class PassThrough(BaseTransform):
     name = "passthrough"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:f8c2fe03ad0bdf86"
+    source_file_hash: str | None = "sha256:2f8642d518624927"
     config_model = PassThroughConfig
     usage_when_to_use: str = (
         "Use as an explicit wiring, schema, or debugging boundary when a pipeline stage should emit an unchanged copy of every input row."
@@ -73,9 +73,17 @@ class PassThrough(BaseTransform):
                 issue_code=None,
                 summary="Deep-copies each row unchanged for wiring or debugging stages.",
                 composer_hints=(
-                    "Use passthrough only when you need a named stage that preserves every input field.",
-                    "It does not rename, drop, coerce, filter, or add fields; choose another transform for data changes.",
-                    "Use schema.mode=observed for flexible wiring, or an explicit schema to enforce upstream shape.",
+                    ComposerHint(
+                        "Use passthrough only when you need a named stage that preserves every input field.", requires_tools=frozenset()
+                    ),
+                    ComposerHint(
+                        "It does not rename, drop, coerce, filter, or add fields; choose another transform for data changes.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use schema.mode=observed for flexible wiring, or an explicit schema to enforce upstream shape.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None

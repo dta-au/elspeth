@@ -24,9 +24,12 @@ import pytest
 from sqlalchemy import event
 
 import elspeth.web.composer.pipeline_planner as planner
+from elspeth.contracts.composer_result_origin import ToolResultVariant
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.web.composer import tool_batch
 from elspeth.web.composer.discovery_response import admit_discovery_result, serialize_admitted_discovery_result
+from elspeth.web.composer.hint_projection import project_wire_result
 from elspeth.web.composer.redaction import redact_tool_call_response
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.tools import _CACHEABLE_DISCOVERY_TOOL_NAMES, blobs
@@ -118,7 +121,7 @@ def _freeform_visible(tool: str, result: ToolResult) -> dict[str, Any]:
     """The JSON the compose loop sends the model as this tool's result."""
     payload = json.loads(serialize_admitted_discovery_result(admit_discovery_result(tool, result)))
     assert type(payload) is dict
-    return payload
+    return project_wire_result(payload, frozenset(), tool, ToolResultVariant.COMPLETED)
 
 
 def _planner_visible(tool: str, result: ToolResult) -> dict[str, Any]:
@@ -127,7 +130,7 @@ def _planner_visible(tool: str, result: ToolResult) -> dict[str, Any]:
         planner._serialize_provider_discovery_result(call=_planner_call(tool), result=admit_discovery_result(tool, result))
     )
     assert type(payload) is dict
-    return payload
+    return project_wire_result(payload, frozenset(), tool, ToolResultVariant.COMPLETED)
 
 
 _VISIBLE = {"freeform": _freeform_visible, "planner": _planner_visible}
@@ -190,7 +193,7 @@ def test_hint_is_written_from_the_count_alone(tool: str) -> None:
 
     hints = _hints(_freeform_visible(tool, _call(tool, engine, session_id)))
 
-    assert hints == [blobs._blob_list_incomplete_hint(total=51, ready_only=tool == "list_composer_blobs")]
+    assert hints == [blobs._blob_list_incomplete_hint(total=51, ready_only=tool == "list_composer_blobs").text]
     assert "prompt-" not in hints[0]
     assert not [blob_id for blob_id in seeded if blob_id in hints[0]]
 
@@ -323,13 +326,15 @@ def test_planner_keys_on_the_marker_and_not_on_the_sentence(tool: str) -> None:
     key = (_INFORMATION_KEY[tool],)
 
     assert _closed_keys(tool, capped) == ()
-    assert _closed_keys(tool, replace(capped, post_call_hints=(f"{blobs._BLOB_LIST_INCOMPLETE_PREFIX}reworded entirely.",))) == ()
-    assert _closed_keys(tool, replace(capped, post_call_hints=("Unrelated note.", f"{blobs._BLOB_LIST_INCOMPLETE_PREFIX}x"))) == ()
+    marker = ComposerHint(f"{blobs._BLOB_LIST_INCOMPLETE_PREFIX}reworded entirely.", requires_tools=frozenset())
+    unrelated = ComposerHint("Unrelated note.", requires_tools=frozenset())
+    assert _closed_keys(tool, replace(capped, post_call_hints=(marker,))) == ()
+    assert _closed_keys(tool, replace(capped, post_call_hints=(unrelated, marker))) == ()
     assert _closed_keys(tool, replace(capped, post_call_hints=())) == key
-    assert (
-        _closed_keys(tool, replace(capped, post_call_hints=("The pipeline is unchanged; no proposal was submitted for approval.",))) == key
-    )
-    assert _closed_keys(tool, replace(capped, post_call_hints=("This is an incomplete list: 1 older file is not listed.",))) == key
+    unchanged = ComposerHint("The pipeline is unchanged; no proposal was submitted for approval.", requires_tools=frozenset())
+    partial = ComposerHint("This is an incomplete list: 1 older file is not listed.", requires_tools=frozenset())
+    assert _closed_keys(tool, replace(capped, post_call_hints=(unchanged,))) == key
+    assert _closed_keys(tool, replace(capped, post_call_hints=(partial,))) == key
 
 
 @pytest.mark.parametrize("tool", _TOOLS)
@@ -337,7 +342,7 @@ def test_capped_listing_persists_the_same_redacted_audit_row_as_before(tool: str
     """The hint adds no new persisted surface: the redacted row is the one a hint-free result produces."""
     engine, session_id = _session_engine_with_session()
     _seed(engine, session_id, 51)
-    visible = _freeform_visible(tool, _call(tool, engine, session_id))
+    visible = admit_discovery_result(tool, _call(tool, engine, session_id)).to_dict()
     without_hint = {key: value for key, value in visible.items() if key != "post_call_hints"}
 
     redacted = redact_tool_call_response(tool, visible, telemetry=NoopRedactionTelemetry())
@@ -348,7 +353,7 @@ def test_capped_listing_persists_the_same_redacted_audit_row_as_before(tool: str
 
 
 def test_skill_wordings_that_identify_a_hint_match_what_the_producers_emit() -> None:
-    """The skill says two ``post_call_hints`` entries are recognised by their wording.
+    """Check the incomplete-list and no-change notices against their producers.
 
     Each wording is pinned here to the string its producer really emits, so an
     edit to either producer string turns the skill's claim red. Both producer
@@ -368,10 +373,10 @@ def test_skill_wordings_that_identify_a_hint_match_what_the_producers_emit() -> 
 
     assert skill.count("`Incomplete list:`") == 2
     assert blobs._BLOB_LIST_INCOMPLETE_PREFIX.rstrip() == "Incomplete list:"
-    assert incomplete.startswith(blobs._BLOB_LIST_INCOMPLETE_PREFIX)
-    assert "one that says the pipeline is unchanged means the call was a no-op" in skill
-    assert len(no_change.result.post_call_hints) == 1
-    assert "pipeline is unchanged" in no_change.result.post_call_hints[0].lower()
+    assert incomplete.text.startswith(blobs._BLOB_LIST_INCOMPLETE_PREFIX)
+    assert "If an entry says the pipeline is unchanged, the call was a no-op." in skill
+    (notice,) = no_change.result.post_call_hints
+    assert "pipeline is unchanged" in notice.text.lower()
 
 
 async def _run_planner_listing(

@@ -12,13 +12,19 @@ from sqlalchemy import select, update
 from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
 from elspeth.contracts.composer_result_origin import ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.core.canonical import canonical_json
 from elspeth.web.composer.advisor_transcript import AdvisorTranscriptHistory, AdvisorTranscriptOwner
 from elspeth.web.composer.audit import begin_dispatch, finish_arg_error
 from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.diagnostic_evidence import build_private_tool_evidence
-from elspeth.web.composer.hint_projection import project_advisor_transcript, project_hatch_transcript
+from elspeth.web.composer.hint_projection import (
+    CorruptDiscoveryResultError,
+    project_advisor_transcript,
+    project_hatch_transcript,
+    project_wire_result,
+)
 from elspeth.web.composer.planner_authoring_aids import planner_plugin_contract
 from elspeth.web.composer.stored_tool_invocation import EarlierReleaseStoredToolInvocationError
 from elspeth.web.composer.tool_error_payloads import unknown_tool_response_redaction
@@ -111,6 +117,11 @@ def _kwargs(session, context, *, retain_selected=True):
 
 
 async def _history(service, session, context):
+    rows, transcript = await _stored_transcript(service, session, context)
+    return rows, json.loads(transcript.provider_json)
+
+
+async def _stored_transcript(service, session, context):
     current = await service.add_message(
         session.id, "user", "Continue", writer_principal="route_user_message", session_operation_context=context
     )
@@ -122,7 +133,162 @@ async def _history(service, session, context):
         request="Continue",
         records=rows,
     )
-    return rows, json.loads(AdvisorTranscriptOwner(request="Continue", history=history).snapshot().provider_json)
+    return rows, AdvisorTranscriptOwner(request="Continue", history=history).snapshot()
+
+
+async def _stored_guidance(visible_writer, name, *, earlier_copy=None):
+    from tests.unit.web.composer.test_operation_outcome_persistence import _web_dispatch
+
+    service, session, _, holder = visible_writer
+    context = holder["context"]
+    result, invocation = await _web_dispatch(name)
+    assert result.success
+    if name == "set_metadata":
+        hints = (ComposerHint("Always"), ComposerHint("Inspect", frozenset({"inspect_source"})))
+        selected = replace(result, post_call_hints=hints).to_dict()
+        if earlier_copy == "selected":
+            selected["post_call_hints"] = [hint.text for hint in hints]
+    else:
+        # The dispatcher encodes live PluginSummary objects at the wire boundary.
+        assert invocation.result_canonical is not None
+        selected = json.loads(invocation.result_canonical)
+        # Keep a real row without unrelated example UUIDs rewritten during capture.
+        csv = next(row for row in selected["data"]["available"] if row["name"] == "csv")
+        selected["data"]["available"] = [csv | {"composer_hints": []}]
+    canonical = canonical_json(selected)
+    invocation = replace(invocation, result_canonical=canonical, result_hash=hashlib.sha256(canonical.encode()).hexdigest())
+    display, public = redacted_tool_invocation_content_and_envelope(invocation)
+    assert display != canonical
+    if name == "set_metadata":
+        assert json.loads(display)["post_call_hints"] == "<redacted-response-sequence>"
+    else:
+        assert "data" not in json.loads(display)
+    arguments = public["invocation"]["arguments_canonical"]
+    # The turn writer binds visible evidence to its own assistant. An
+    # invocation-only tool row belongs to a separate assistant and call.
+    call_id = "visible-call"
+    companion = VisibleToolEvent.capture(
+        context=context,
+        request_id=None,
+        tool_call_id=call_id,
+        tool_name=name,
+        received_arguments=invocation.arguments_canonical,
+        effective_arguments=invocation.arguments_canonical,
+        selected_result=canonical,
+        result_variant=ToolResultVariant.COMPLETED,
+        display_arguments=arguments,
+        display_result=display,
+    )
+    private = build_private_tool_evidence(
+        session_id=str(session.id),
+        operation_id=context.fence.operation_id,
+        operation_epoch=context.fence.operation_epoch,
+        tool_call_id=call_id,
+        tool_name=name,
+        status="success",
+        arguments_canonical=invocation.arguments_canonical,
+        result_canonical=canonical,
+        raw_arguments=invocation.arguments_canonical,
+    )
+    function = {"name": name, "arguments": arguments}
+    await service.persist_compose_turn_async(
+        session_id=str(session.id),
+        assistant_content="Inspect the tool result",
+        raw_content=None,
+        redacted_assistant_tool_calls=({"id": call_id, "type": "function", "function": function},),
+        redacted_tool_rows=(RedactedToolRow(call_id, display, None, companion),),
+        private_tool_evidence=(private,),
+        parent_composition_state_id=None,
+        expected_current_state_id=None,
+        writer_principal="compose_loop",
+        plugin_crash_pending=False,
+        session_operation_context=context,
+    )
+    if earlier_copy == "public":
+        # The earlier declarative redactor replaced each string separately.
+        display = canonical_json(json.loads(display) | {"post_call_hints": ["<redacted-response-text>"] * 2})
+        public["invocation"]["result_canonical"] = display
+        public["invocation"]["result_hash"] = hashlib.sha256(display.encode()).hexdigest()
+    assistant = await service.add_message(
+        session.id,
+        "assistant",
+        "Inspect the public result",
+        writer_principal="compose_loop",
+        tool_calls=[{"id": invocation.tool_call_id, "type": "function", "function": function}],
+        session_operation_context=context,
+    )
+    await service.add_message(
+        session.id,
+        "tool",
+        display,
+        writer_principal="compose_loop",
+        tool_calls=[public],
+        tool_call_id=invocation.tool_call_id,
+        parent_assistant_id=assistant.id,
+        session_operation_context=context,
+    )
+    rows, transcript = await _stored_transcript(service, session, context)
+    row, audit_row = (row for row in rows if row.role == "tool")
+    event, audit_event = (event for event in json.loads(transcript.provider_json)["events"] if event["role"] == "tool")
+    assert event["content"] == canonical
+    assert audit_event["legacy_invocations"][0]["result_canonical"] == display
+    return row, audit_row, transcript
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "earlier_copy", "reason"),
+    [
+        ("set_metadata", "selected", "invalid post-call hints"),
+        ("set_metadata", "public", "invalid post-call hints"),
+        ("list_sources", "selected", "inventory outside"),
+        ("list_sinks", "selected", "inventory outside"),
+    ],
+)
+async def test_completed_guidance_refuses_earlier_stored_shapes(visible_writer, name, earlier_copy, reason):
+    row, audit_row, transcript = await _stored_guidance(visible_writer, name, earlier_copy=earlier_copy)
+    _message_response(row if earlier_copy == "public" else audit_row)
+    with pytest.raises(CorruptDiscoveryResultError, match=reason):
+        _message_response(audit_row if earlier_copy == "public" else row)
+    with pytest.raises(CorruptDiscoveryResultError, match=reason):
+        project_advisor_transcript(transcript)
+    with pytest.raises(CorruptDiscoveryResultError, match=reason):
+        project_hatch_transcript(transcript, frozenset({"inspect_source"}))
+
+
+@pytest.mark.asyncio
+async def test_completed_guidance_projects_detached_views_of_stored_evidence(visible_writer):
+    row, audit_row, transcript = await _stored_guidance(visible_writer, "set_metadata")
+    (public,) = audit_row.tool_calls
+    (companion,) = row.tool_calls
+    selected = json.loads(json.loads(companion["payload_json"])["selected_result"])
+    assert selected["post_call_hints"] == [
+        {"text": "Always", "requires_tools": []},
+        {"text": "Inspect", "requires_tools": ["inspect_source"]},
+    ]
+    listed = _message_response(row)
+    (visible,) = listed.tool_calls
+    (audit,) = _message_response(audit_row).tool_calls
+    assert visible["stored_payload_hash"] == companion["payload_hash"]
+    assert visible["stored_display_result_hash"] == companion["display_result_hash"]
+    assert audit["invocation"]["stored_result_hash"] == public["invocation"]["result_hash"]
+    assert "post_call_hints" not in json.loads(listed.content)
+    assert "post_call_hints" not in json.loads(audit["invocation"]["result_canonical"])
+    assert json.loads(json.loads(visible["payload_json"])["selected_result"])["post_call_hints"] == ["Always", "Inspect"]
+    offered = frozenset({"inspect_source"})
+    for tools, projected, expected in (
+        (frozenset(), project_advisor_transcript(transcript), ["Always"]),
+        (offered, project_hatch_transcript(transcript, offered), ["Always", "Inspect"]),
+    ):
+        event, audit_event = (event for event in json.loads(projected.provider_json)["events"] if event["role"] == "tool")
+        assert json.loads(event["content"])["post_call_hints"] == expected
+        assert "post_call_hints" not in json.loads(audit_event["legacy_invocations"][0]["result_canonical"])
+        mcp = project_wire_result(selected, tools, "set_metadata", ToolResultVariant.COMPLETED)
+        assert mcp["post_call_hints"] == expected
+    service, session, _, _ = visible_writer
+    rows = await service.get_messages(session.id, limit=None, include_private_evidence=False)
+    for original in (row, audit_row):
+        assert next(stored for stored in rows if stored.id == original.id).tool_calls == original.tool_calls
 
 
 @pytest.mark.asyncio
@@ -979,11 +1145,14 @@ async def test_actual_planner_tools_and_public_call_gaps_survive_joined_cohort_r
         if "legacy_invocations" in event
     )
     data = json.loads(filtered["content"])["data"]
-    card = data if compact else next(card for card in data["available"] if card["name"] == "csv")
-    assert card["composer_hints"]
     stored_data = json.loads(restored["content"])["data"]
-    stored_card = stored_data if compact else next(card for card in stored_data["available"] if card["name"] == "csv")
-    assert card["composer_hints"] == [hint["text"] for hint in stored_card["composer_hints"] if not hint["requires_tools"]]
+    if compact:
+        assert data["composer_hints"]
+        assert data["composer_hints"] == [hint["text"] for hint in stored_data["composer_hints"] if not hint["requires_tools"]]
+    else:
+        assert data == stored_data
+        assert any(card["name"] == "csv" for card in data["available"])
+        assert all("composer_hints" not in card for card in data["available"])
     assert filtered["legacy_invocations"][0]["result_hash"] == restored["legacy_invocations"][0]["result_hash"]
     evidence = TurnEvidence(
         session_id=str(session.id),

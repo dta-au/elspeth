@@ -329,7 +329,7 @@ class FieldMapper(BaseTransform):
     determinism = Determinism.DETERMINISTIC
     preserves_input_values = True
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:5494c55ad96717c4"
+    source_file_hash: str | None = "sha256:f5cdf485b6e06808"
     config_model = FieldMapperConfig
     usage_when_to_use: str = (
         "Use to rename, select, or drop known row fields into a stable downstream shape, including "
@@ -930,37 +930,106 @@ class FieldMapper(BaseTransform):
                 issue_code=None,
                 summary="Rename, drop, or reorder row fields. Stateless and shape-changing; schema can declare created target output types.",
                 composer_hints=(
-                    "Config keys are 'mapping' (dict of source->target), 'select_only' (bool, default false), plus 'schema'. Rename with {old: new}; keep a field with {x: x}; drop a field by omitting it under select_only: true.",
-                    "Every mapping source is required: a row missing one routes to on_error as missing_field.",
-                    "The strict option is gone; remove it. Mapping keys locate existing inputs, including reachable source header aliases; values create new row names. A target-only schema declaration types its output but never converts a value.",
-                    "A dotted mapping source extracts a nested result typed any unless the target has an explicit output declaration; any conflicts with a concrete shared field type at a union coalesce.",
-                    "field_mapper has no 'drop'/'include'/'rename_only' keys — dropping is done by omitting the field under select_only: true.",
-                    "Use select_only: true when cleanup means 'save only these fields'; with select_only true, mapping should whitelist exactly the saved output fields.",
-                    "A select_only whitelist must preserve every field required by the downstream sink; include each required field as a mapping target before routing the mapper to that sink.",
-                    "For scraped-content cleanup before a user-facing sink, field_mapper is the only utility transform that actually removes raw fields. Place it immediately before the sink and omit raw content and fingerprint fields from mapping.",
-                    "For web_scrape content enriched by an LLM and saved without raw page bodies, the final topology is source -> web_scrape -> llm -> field_mapper(cleanup) -> sink. A JSON sink named cleanup is not a cleanup transform.",
-                    "A validator-valid direct route from web_scrape or an LLM to the sink is still incomplete when raw scraped-content cleanup is required; insert or restore this field_mapper immediately before the sink.",
-                    "A cleanup stream name is not a cleanup node; if an upstream producer points to a cleanup stream, create a field_mapper that consumes it before stopping, and do not offer to repair it later.",
-                    "For final cleanup routing, set the upstream LLM or scraper on_success to the cleanup mapper, and set the cleanup mapper on_success to the sink.",
-                    "If an LLM routes directly to a JSON sink whose name sounds like cleanup, cleanup is still missing; the LLM passes through raw scrape fields until this field_mapper whitelists them.",
-                    "If a final cleanup field_mapper points to an intermediate stream with no downstream node, route the mapper directly to the existing sink by setting on_success to the sink name or by using an on_success edge.",
-                    "When a final cleanup field_mapper points to an intermediate stream with no downstream node, do not remove the cleanup mapper or output to clear the validation error.",
-                    "A field_mapper before web_scrape or before raw scraped fields exist cannot satisfy scraped-content cleanup; source-shaping mappers are separate from final cleanup.",
-                    "Final cleanup should preserve requested enrichment, extraction, scoring, or LLM response fields unless the user explicitly asked to drop them.",
-                    "If the user already asked to remove, drop, exclude, or avoid saving raw scrape fields, that request is the authorization and requirement to add the cleanup field_mapper; do not ask whether to add cleanup later.",
-                    "For scraped-content cleanup review, use user_term 'drop_raw_html_fields' even when the configured raw body field is named content, html, raw_html, or another page-body field.",
                     ComposerHint(
-                        "When field_mapper implements a cleanup, retention, drop, or output-shaping choice that the user did not spell out mechanically, stage a pipeline_decision interpretation requirement on that field_mapper node before set_pipeline.",
-                        frozenset({"set_pipeline"}),
+                        "Config keys are 'mapping' (dict of source->target), 'select_only' (bool, default false), plus 'schema'. Rename with {old: new}; keep a field with {x: x}; drop a field by omitting it under select_only: true.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Every mapping source is required: a row missing one routes to on_error as missing_field.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "The strict option is gone; remove it. Mapping keys locate existing inputs, including reachable source header aliases; values create new row names. A target-only schema declaration types its output but never converts a value.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "A dotted mapping source extracts a nested result typed any unless the target has an explicit output declaration; any conflicts with a concrete shared field type at a union coalesce.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "field_mapper has no 'drop'/'include'/'rename_only' keys — dropping is done by omitting the field under select_only: true.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use select_only: true when cleanup means 'save only these fields'; with select_only true, mapping should whitelist exactly the saved output fields.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "A select_only whitelist must preserve every field required by the downstream sink; include each required field as a mapping target before routing the mapper to that sink.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "For scraped-content cleanup before a user-facing sink, field_mapper is the only utility transform that actually removes raw fields. Place it immediately before the sink and omit raw content and fingerprint fields from mapping.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "For web_scrape content enriched by an LLM and saved without raw page bodies, the final topology is source -> web_scrape -> llm -> field_mapper(cleanup) -> sink. A JSON sink named cleanup is not a cleanup transform.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "A validator-valid direct route from web_scrape or an LLM to the sink is still incomplete when raw scraped-content cleanup is required; insert or restore this field_mapper immediately before the sink.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "A cleanup stream name is not a cleanup node; if an upstream producer points to a cleanup stream, create a field_mapper that consumes it before stopping, and do not offer to repair it later.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "For final cleanup routing, set the upstream LLM or scraper on_success to the cleanup mapper, and set the cleanup mapper on_success to the sink.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "If an LLM routes directly to a JSON sink whose name sounds like cleanup, cleanup is still missing; the LLM passes through raw scrape fields until this field_mapper whitelists them.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "If a final cleanup field_mapper points to an intermediate stream with no downstream node, route the mapper directly to the existing sink by setting on_success to the sink name or by using an on_success edge.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "When a final cleanup field_mapper points to an intermediate stream with no downstream node, do not remove the cleanup mapper or output to clear the validation error.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "A field_mapper before web_scrape or before raw scraped fields exist cannot satisfy scraped-content cleanup; source-shaping mappers are separate from final cleanup.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Final cleanup should preserve requested enrichment, extraction, scoring, or LLM response fields unless the user explicitly asked to drop them.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "If the user already asked to remove, drop, exclude, or avoid saving raw scrape fields, that request is the authorization and requirement to add the cleanup field_mapper; do not ask whether to add cleanup later.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "For scraped-content cleanup review, use user_term 'drop_raw_html_fields' even when the configured raw body field is named content, html, raw_html, or another page-body field.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "When field_mapper implements a cleanup, retention, drop, or output-shaping choice that the user did not spell out mechanically, stage a pipeline_decision interpretation requirement on that field_mapper node before you submit the pipeline.",
+                        frozenset(),
                     ),
                     ComposerHint(
                         "Request the staged pipeline_decision review after the mutation succeeds.",
                         frozenset({"request_interpretation_review"}),
                     ),
-                    "The pipeline_decision review records the row-shaping decision for audit; it is not permission to omit the cleanup node.",
-                    "naming a sink or output like cleanup, filtered, or final does not clean data; only a field_mapper row-shaping transform changes which fields reach the sink.",
-                    "Renames are pure transformations — no coercion happens here. Use type_coerce for type changes.",
-                    "If the downstream consumer expects a specific field name not in the source, field_mapper is the right tool.",
+                    ComposerHint(
+                        "The pipeline_decision review records the row-shaping decision for audit; it is not permission to omit the cleanup node.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "naming a sink or output like cleanup, filtered, or final does not clean data; only a field_mapper row-shaping transform changes which fields reach the sink.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Renames are pure transformations — no coercion happens here. Use type_coerce for type changes.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "If the downstream consumer expects a specific field name not in the source, field_mapper is the right tool.",
+                        frozenset(),
+                    ),
                 ),
             )
         return None

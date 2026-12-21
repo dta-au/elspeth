@@ -163,7 +163,7 @@ class CSVSource(BaseSource):
     name = "csv"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:4c5a891d56eaf295"
+    source_file_hash: str | None = "sha256:b54b68b32f2547b5"
     # Structural observed-cell fact (elspeth-e6e552ce34): csv.reader yields
     # strings, and observed schemas preserve parsed cells untouched (module
     # docstring), so under mode: observed EVERY emitted cell is str by
@@ -726,43 +726,105 @@ class CSVSource(BaseSource):
                     "schemas coerce declared fields at the Tier-3 boundary. Malformed rows can be quarantined."
                 ),
                 composer_hints=(
-                    "Use schema.mode 'observed' when no explicit runtime field contract is required; if downstream transforms require uploaded columns, prefer 'flexible' with non-optional schema.fields.",
-                    "Use 'fixed' only for an explicitly required closed schema. To keep fewer columns, use a field_mapper downstream — a fixed source schema rejects extras rather than projecting them away.",
                     ComposerHint(
-                        "Call inspect_source before declaring schema.mode: 'fixed' — fixed mode rejects rows that don't match, including unexpected columns; on_validation_failure routes them to quarantine or discards them with audit.",
+                        "Use schema.mode 'observed' when no explicit runtime field contract is required; if downstream transforms require uploaded columns, prefer 'flexible' with non-optional schema.fields.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use 'fixed' only for an explicitly required closed schema. To keep fewer columns, use a field_mapper downstream — a fixed source schema rejects extras rather than projecting them away.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Call inspect_source before declaring schema.mode: 'fixed'.",
                         frozenset({"inspect_source"}),
                     ),
-                    "Decide whether the CSV is headered: without columns CSVSource treats the first non-skipped row as headers; for headerless data set columns=[...] so the first data row stays data. Do not copy a header row into inline source data unless it is real headered CSV.",
-                    "If you have been asked to generate CSV rows yourself (the invented_source path): always emit a header row as the first non-skipped line of the generated CSV, and always leave the `columns` option unset so CSVSource treats your first row as headers.",
-                    "CSV headers are normalized to lowercase identifiers at the source boundary (TicketID -> ticketid, 'User ID' -> user_id, case_study_ -> case_study). Leading/trailing underscores are stripped.",
-                    "inspect_source returns raw observed_headers, runtime_headers and field_name_mapping; declare the runtime name, or preserve an identifier via field_mapping: {case_study: case_study_}. Other declared names are rejected at config time.",
-                    "When generating CSV rows yourself, declare the NORMALIZED form of those generated column names in `schema.fields` (or `schema.guaranteed_fields`) — or generate already-lowercase headers. The header row, the `columns` decision, and the schema must all agree.",
-                    "Never generate headerless CSV — the audit trail and downstream contracts need the header to be self-describing.",
-                    "columns tells CSVSource how to parse headerless rows, but downstream DAG validation still needs a field contract.",
-                    "For uploaded/path-bound CSV, an inspected header is only a sample: you must not author schema.guaranteed_fields.",
-                    "Declare a flexible/fixed runtime contract with non-optional schema.fields.",
                     ComposerHint(
-                        "In observed mode, call request_interpretation_review with affected_node_id='source', "
+                        "Fixed mode rejects rows that don't match; on_validation_failure routes them to quarantine or discards them with audit.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Decide whether the CSV is headered: without columns CSVSource treats the first non-skipped row as headers; for headerless data set columns=[...] so the first data row stays data. Do not copy a header row into inline source data unless it is real headered CSV.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "If you have been asked to generate CSV rows yourself (the invented_source path): always emit a header row as the first non-skipped line of the generated CSV, and always leave the `columns` option unset so CSVSource treats your first row as headers.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "CSV headers are normalized to lowercase identifiers at the source boundary (TicketID -> ticketid, 'User ID' -> user_id, case_study_ -> case_study). Leading/trailing underscores are stripped.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "inspect_source returns raw observed_headers, runtime_headers and field_name_mapping.",
+                        frozenset({"inspect_source"}),
+                    ),
+                    ComposerHint(
+                        "Declare the runtime (normalized) header name, or preserve an identifier via field_mapping: {case_study: case_study_}. Other declared names are rejected at config time.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "When generating CSV rows yourself, declare the NORMALIZED form of those generated column names in `schema.fields` (or `schema.guaranteed_fields`) — or generate already-lowercase headers. The header row, the `columns` decision, and the schema must all agree.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Never generate headerless CSV — the audit trail and downstream contracts need the header to be self-describing.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "columns tells CSVSource how to parse headerless rows, but downstream DAG validation still needs a field contract.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "For uploaded/path-bound CSV, an inspected header is only a sample: you must not author schema.guaranteed_fields.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Declare a flexible/fixed runtime contract with non-optional schema.fields.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "In observed mode, call request_interpretation_review with affected_node_id='source' (or 'source:<name>' for a named source), "
                         "kind='source_data_contract', user_term='source_data_contract'; let the server supply the draft the user acknowledges.",
                         frozenset({"request_interpretation_review"}),
                     ),
-                    "This review requires the intended source and demanding consumers to be saved already; it cannot review a rejected candidate or a scaffold without those consumers.",
-                    "For a rejected full replacement, prefer an explicit runtime contract.",
-                    "Composer-authored content receives verified guarantees through source binding.",
-                    "CSV source options do not have url_field; if a downstream web_scrape needs URLs, keep the URL column in the CSV schema and set url_field on the web_scrape node.",
-                    "If you authored CSV rows or chose source values for this CSV, bind the exact artifact as a blob-backed source, stage invented_source on source.options.interpretation_requirements.",
                     ComposerHint(
-                        "Then call request_interpretation_review with affected_node_id='source', kind='invented_source', the "
-                        "staged source's exact user_term, and let the server supply the draft; the server uses the exact "
-                        "staged source draft, avoiding newline or escaping drift.",
+                        "This review requires the intended source and demanding consumers to be saved already; it cannot review a rejected candidate or a scaffold without those consumers.",
                         frozenset({"request_interpretation_review"}),
                     ),
-                    "For source-level interpretation reviews, source is not a transform node; do not search nodes[] for source before calling the review tool.",
-                    "Excel-exported CSVs are often cp1252 or have a UTF-16 BOM — verify encoding before pinning schema.",
                     ComposerHint(
-                        "Raw CSV config submitted through set_pipeline requires on_validation_failure "
+                        "For a rejected full replacement, prefer an explicit runtime contract.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Composer-authored content receives verified guarantees through source binding.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "CSV source options do not have url_field; if a downstream web_scrape needs URLs, keep the URL column in the CSV schema and set url_field on the web_scrape node.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "If you authored CSV rows or chose source values for this CSV, bind the exact artifact as a blob-backed source and keep the invented_source requirement the server stages on source.options.interpretation_requirements; never author that row yourself.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Then call request_interpretation_review with affected_node_id='source' (or 'source:<name>' for a named source), "
+                        "kind='invented_source', the staged source's exact user_term, and let the server supply the draft; "
+                        "the server uses the exact staged source draft, avoiding newline or escaping drift.",
+                        frozenset({"request_interpretation_review"}),
+                    ),
+                    ComposerHint(
+                        "For source-level interpretation reviews, source is not a transform node; do not search nodes[] for source before calling the review tool.",
+                        frozenset({"request_interpretation_review"}),
+                    ),
+                    ComposerHint(
+                        "Excel-exported CSVs are often cp1252 or have a UTF-16 BOM — verify encoding before pinning schema.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Raw CSV config in a submitted pipeline requires on_validation_failure "
                         "(a quarantine sink name or 'discard' for audited drops).",
-                        frozenset({"set_pipeline"}),
+                        frozenset(),
                     ),
                     ComposerHint(
                         "With set_source_from_blob, provide on_validation_failure for a new source or omit it "
@@ -779,7 +841,7 @@ class CSVSource(BaseSource):
         *,
         tool_name: str,
         config_snapshot: Mapping[str, object],
-    ) -> tuple[str, ...]:
+    ) -> tuple[ComposerHint, ...]:
         # Trigger: operator/LLM declared a fixed schema without first
         # observing the actual columns. The validator can't catch this
         # because the schema is *structurally* valid — it's just likely
@@ -791,8 +853,14 @@ class CSVSource(BaseSource):
             return ()
         if "mode" in schema and schema["mode"] == "fixed":
             return (
-                "You declared schema.mode: 'fixed'. Did you call inspect_source first? "
-                "Fixed mode rejects nonconforming rows, including unexpected columns; "
-                "on_validation_failure selects quarantine or audited discard. It does not project columns away.",
+                ComposerHint(
+                    "You declared schema.mode: 'fixed'. Did you call inspect_source first?",
+                    requires_tools=frozenset({"inspect_source"}),
+                ),
+                ComposerHint(
+                    "Fixed mode rejects nonconforming rows, including unexpected columns; "
+                    "on_validation_failure selects quarantine or audited discard. It does not project columns away.",
+                    requires_tools=frozenset(),
+                ),
             )
         return ()

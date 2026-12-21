@@ -18,6 +18,7 @@ import pytest
 from pydantic import BaseModel
 
 from elspeth.contracts.errors import FrameworkBugError
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.contracts.plugin_semantics import FieldSemanticRequirement, SemanticEdgeContract, SemanticOutcome
 from elspeth.contracts.provider_rejection import SafeRequestRejection
 from elspeth.web.composer import tool_result_envelope as env
@@ -168,7 +169,7 @@ def test_full_result_orders_the_bounded_display_and_full_delta_independently() -
         data={"rows": (model,)},
         prior_validation=before,
         runtime_preflight=preflight,
-        post_call_hints=("inspect",),
+        post_call_hints=(ComposerHint("inspect", requires_tools=frozenset({"inspect_source"})),),
         plugin_schemas={"transform/example": {"type": "object"}},
         validation_guidance={"codes": {}, "explain_tool": "explain_validation_error"},
         applied_component={"nodes": []},
@@ -241,7 +242,7 @@ def test_full_result_orders_the_bounded_display_and_full_delta_independently() -
             "new_warnings": [{"component": "node:new", "message": "new warning", "severity": "medium"}],
             "resolved_warnings": [{"component": "node:old", "message": "old warning", "severity": "low"}],
         },
-        "post_call_hints": ["inspect"],
+        "post_call_hints": [{"text": "inspect", "requires_tools": ["inspect_source"]}],
         "plugin_schemas": {"transform/example": {"type": "object"}},
         "validation_guidance": {"codes": {}, "explain_tool": "explain_validation_error"},
         "applied_component": {"nodes": []},

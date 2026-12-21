@@ -2,6 +2,18 @@
  "_doc": "Tool-result envelope keys deliberately left untaught, each with a checkable reason. Read by tests/unit/web/composer/test_tool_result_envelope_gate.py, which fails on any 'pending' reason: every entry is an adjudicated decision (elspeth-e405ad7cd2). A fence must not outlive what it fences — the gate also fails when a fenced key becomes taught or stops shipping.",
  "fenced": [
   {
+   "surface": "envelope",
+   "tool": "*",
+   "key": "post_call_hints[].text",
+   "reason": "The stored ComposerHintWire carries this field. hint_projection._project_post_call_hints delivers its value directly as a string in post_call_hints, so the model never reads a text key."
+  },
+  {
+   "surface": "envelope",
+   "tool": "*",
+   "key": "post_call_hints[].requires_tools",
+   "reason": "The server checks this stored field against the current tool offer in hint_projection._project_offered_result. Only the selected strings reach the model through _project_post_call_hints."
+  },
+  {
    "surface": "plugin-schema",
    "tool": "*",
    "key": "plugin_schemas.<kind/plugin>.policy_capabilities",

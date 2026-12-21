@@ -20,7 +20,7 @@ from pydantic import Field, field_validator, model_validator
 from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.emitted_option import EmittedToOutput
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.config_base import TransformDataConfig
@@ -96,7 +96,7 @@ class Truncate(BaseTransform):
     name = "truncate"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:ad81c95b6ead6493"
+    source_file_hash: str | None = "sha256:8e56c776dee5009e"
     config_model = TruncateConfig
     usage_when_to_use: str = (
         "Use for a deterministic character-length cap on selected text fields, optionally reserving "
@@ -229,11 +229,23 @@ class Truncate(BaseTransform):
                 issue_code=None,
                 summary="Truncate string fields to max_length with optional suffix marker. Non-destructive on shorter values.",
                 composer_hints=(
-                    "Each fields key must be a string field every row carries, named as rows carry it (normalized, "
-                    "e.g. notes not Notes); a missing or non-string field fails the row, so route on_error.",
-                    "max_length is character count (Python len()), not bytes. Multi-byte content may exceed byte limits even after truncation.",
-                    "suffix (e.g. '…') counts toward max_length; the truncated portion is shorter than max_length when suffix is set.",
-                    "Use for display preparation, audit-summary fields, or controlling downstream LLM prompt size — not for security boundaries.",
+                    ComposerHint(
+                        "Each fields key must be a string field every row carries, named as rows carry it (normalized, "
+                        "e.g. notes not Notes); a missing or non-string field fails the row, so route on_error.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "max_length is character count (Python len()), not bytes. Multi-byte content may exceed byte limits even after truncation.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "suffix (e.g. '…') counts toward max_length; the truncated portion is shorter than max_length when suffix is set.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use for display preparation, audit-summary fields, or controlling downstream LLM prompt size — not for security boundaries.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None

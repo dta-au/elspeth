@@ -3,7 +3,7 @@
 from typing import Final
 
 from elspeth.composer_mcp.session_tools import SESSION_TOOL_NAMES
-from elspeth.contracts.plugin_assistance import ComposerHint
+from elspeth.contracts.plugin_assistance import ComposerHint, normalize_composer_hints
 from elspeth.web.composer.capability_skill import (
     PLANNER_DISCOVERY_TOOL_NAMES,
     PLANNER_RECOVERY_TOOL_NAMES,
@@ -49,9 +49,11 @@ COMPOSER_TOOL_NAMES: Final = frozenset(
 )
 
 
-def validate_hint_requirements(hints: tuple[ComposerHint, ...]) -> None:
-    """Fail catalog startup when a plugin declares an unavailable tool."""
-    for hint in hints:
+def validate_hint_requirements(hints: tuple[ComposerHint, ...] | list[ComposerHint]) -> tuple[ComposerHint, ...]:
+    """Freeze plugin guidance and reject requirements outside the Composer tool registry."""
+    normalized = normalize_composer_hints(hints)
+    for hint in normalized:
         unknown = hint.requires_tools - COMPOSER_TOOL_NAMES
         if unknown:
             raise ValueError(f"unknown composer tool in hint requirements: {sorted(unknown)}")
+    return normalized

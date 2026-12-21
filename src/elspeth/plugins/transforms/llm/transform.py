@@ -1401,7 +1401,7 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
     policy_capabilities = frozenset({CapabilityDeclaration(PluginCapability.LLM)})
     requires_runtime_preflight = True
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:7be0bf536e2a3be2"
+    source_file_hash: str | None = "sha256:a00b199d8f99f661"
     determinism: Determinism = Determinism.NON_DETERMINISTIC
     config_model = LLMConfig  # Base; get_config_model dispatches to provider-specific
     passes_through_input = True
@@ -2345,61 +2345,210 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
                         "Call list_models before pinning 'model:' — deployments don't all ship the same providers.",
                         frozenset({"list_models"}),
                     ),
-                    "Interpolate every row field your prompt needs with `{{ row.<field> }}`. A template naming no varying field sends identical input to every row and identical output; to score, classify, or summarize content, inject the content field (e.g. `{{ row.content }}`), not an identifier.",
-                    "Never ask the model to judge a page or record from its URL or identifier alone — with no content interpolated it fabricates a plausible answer instead of reading anything. When the judgement needs fetched text, interpolate the fetch/scrape field into the prompt_template.",
-                    "Identical answers across rows are only wrong when the inputs genuinely differ. A discriminating prompt injects the per-row data; do not pad prompts for artificial variety. The defect to avoid is one that CANNOT discriminate because it never interpolated the per-row field.",
-                    "The backend automatically stages and surfaces llm_prompt_template reviews; do not author or request that review. Keep the authored prompt exact for user review.",
                     ComposerHint(
-                        "When you author LLM judgment semantics — a scoring scale, rubric, category meaning, threshold, signal weighting, cutoff, comparison set, or subjective criterion definition — stage a vague_term review on the LLM node before set_pipeline.",
-                        frozenset({"set_pipeline"}),
+                        "Interpolate every row field your prompt needs with `{{ row.<field> }}`. A template naming no varying field sends identical input to every row and identical output; to score, classify, or summarize content, inject the content field (e.g. `{{ row.content }}`), not an identifier.",
+                        frozenset(),
                     ),
-                    "Measurable adjectives are not exempt: if the user gives the metric/cutoff, use it; if you choose a cutoff such as 'over 6 ft' or a ranking rule such as 'top quartile', review that authored threshold semantics.",
                     ComposerHint(
-                        "Prompt-template review is not enough for authored judgment semantics: put the vague_term requirement in interpretation_requirements before set_pipeline for the rubric, definition, threshold, or category semantics; the backend owns the raw-prompt review.",
-                        frozenset({"set_pipeline"}),
+                        "Never ask the model to judge a page or record from its URL or identifier alone — with no content interpolated it fabricates a plausible answer instead of reading anything. When the judgement needs fetched text, interpolate the fetch/scrape field into the prompt_template.",
+                        frozenset(),
                     ),
-                    "Use a stable user_term preserving the user's criterion phrase, not the whole task phrase; for an adjective embedded in prose, use the adjective or noun phrase that names the criterion.",
-                    "llm_draft must equal the semantics you wrote; only an llm_prompt_template review is incomplete.",
-                    "When repairing or upserting an LLM node, repeat the review preflight; carry forward existing pending LLM interpretation requirements and add missing vague_term or prompt shield requirements before stopping.",
-                    "Do not stop by saying the rubric is part of the reviewed prompt. If you wrote the scale, label meanings, thresholds, cutoff, comparison rule, tie break, or signals, add the separate vague_term requirement and request its review.",
-                    "If the prompt asks the model to return a score, rating, rank, class, or pass/fail result, that output shape is authored judgement semantics when you chose the scale, class meaning, threshold, or ranking rule.",
-                    "Objective extraction such as identifying primary colours used does not by itself need a vague_term review unless you add subjective scoring, ranking, thresholds, or category semantics.",
-                    "For how <adjective> phrasing, use the adjective itself as user_term unless the user supplied a more specific criterion phrase; do not use the whole how-phrase.",
-                    "Token-usage and model-ID fields are appended automatically as <response_field>_usage / _model — don't hand-add them.",
-                    "required_input_fields names upstream columns and bounds template visibility (ADR-051). Never require this node's generated fields as upstream inputs. options.schema.fields may declare output types (ADR-050); it does not extract fields from the reply.",
-                    "Declared inputs reject empty/whitespace strings before provider dispatch by default. For a prompt that must classify unavailable text, set allow_blank_input_fields to only the relevant required_input_fields.",
-                    "allow_blank_input_fields preserves the original string, declared visibility, field presence and types; non-nullable nulls and other blank fields still fail. It does not generate an unavailable result or waive input/result checks.",
-                    "The plugin derives generated outputs from response_field and output_fields; pass-through guarantees come from upstream.",
-                    "Optional input_checks are named strict-Boolean expressions on the entry row, before any per-row model request. False/non-Boolean/evaluation errors route a nonretryable failure via on_error without widening prompt visibility.",
-                    "input_checks do not replace operation startup preflight. Keep detailed admission causes in the incoming row for error-sink row_json retention.",
-                    "Multi-query input_fields maps variables to upstream columns by default. Explicit query_input_mode=ordered needs list-form named queries and pool_size=1; exact bindings may name earlier validated generated fields, never self/forward.",
-                    "Per-query output_fields default to <queryname>_<suffix>.",
-                    "Per-query structured_output_prefix: null/omitted retains the query-name stem; empty string emits bare suffixes; a nonempty ASCII identifier (at most 64 characters) emits <stem>_<suffix>.",
-                    "structured_output_prefix leaves JSON response keys and raw/usage/model names unchanged. Final generated names, including raw/usage/model fields, must be unique across every query in every query_input_mode.",
-                    "A separate semantic reviewer query must bind the actual earlier generated fields and relevant original evidence explicitly. A Boolean verdict plus result_checks can reject before downstream release.",
-                    "Separate model calls are not a certification of semantic correctness; both prompts and authored judgment semantics still need ordinary review.",
-                    "Ordered mode preserves original-only source_row/images and atomic final output. Later failure routes the original entry row; prior calls/charges remain. Node-level restart may repeat calls; no durable mid-node resume or exactly-once guarantee.",
-                    "Optional chain compaction is an operator choice. Inspect all consumers, exact output names/types, rendered prompts, effective provider/profile/settings, intermediate shields/gates/mappers/branches and failure policies.",
-                    "For optional chain compaction, independent entry-row queries can qualify; dependent queries require ordered mode. Never promise fewer calls/tokens. Disclose changed quarantine/audit/checkpoint boundaries.",
-                    "Before optional chain compaction, obtain the operator's choice before ordinary provider-authored node/edge mutations; decline changes nothing. Preserve interpretation tokens and prompt/semantics review.",
-                    "For the colour example, require colour on the LLM and good_colour_pair_answer / approximate_hex_answer downstream.",
-                    "Single-query LLM output is written to response_field as raw text. Prompt wording alone does not create separate JSON fields; preserve response_field through cleanup when no output_fields are configured.",
-                    "Configure single-query output_fields to parse JSON into typed, unprefixed row fields within the LLM transform; no downstream parser is needed. The raw response_field and automatic usage/model fields remain available.",
-                    "Each output_fields type is the row type downstream nodes receive: integer -> int (5.0 arrives as 5; 5.5 fails the row), number -> float (7 arrives as 7.0), boolean -> bool, string and enum -> str.",
-                    "An authored node schema output type must admit the bound model type; number cannot narrow to int. If you declare <response_field>_usage, type it any.",
-                    "Keep downstream requirements for every field the consumer uses. Do not erase them or widen to any/flexible to silence a contradictory plugin output contract; report that contradiction.",
-                    "Read declared template fields by carried name; use get, row | list for names, row | items for pairs, and dict(row) or row | tojson for the whole row. Read a method-named column with row['keys']. Source header aliases resolve only when that header reaches the node.",
-                    "The LLM transform preserves upstream row fields while adding response_field; it does not remove raw scrape fields. If a web_scrape-to-LLM workflow must save results without raw HTML or fingerprints, put a field_mapper cleanup node between the LLM and the sink.",
-                    "The prompt-injection shield advisory covers LLM nodes consuming externally-fetched remote content (a web_scrape-family producer upstream) without an authorized shield between them; it is always advisory (never blocking).",
-                    "Recommend an available authorized prompt-injection shield before the LLM; use azure_prompt_shield only when discovery lists it.",
-                    "Use the deployment's equivalent when available; recommendation is not permission to add a node, so do not insert it automatically unless requested, policy-required, or explicitly high-risk.",
-                    "Stage a pipeline_decision review on the LLM node with user_term prompt_injection_shield_recommendation whenever no authorized shield is upstream (State B/C). Skip it only when an authorized shield is already wired upstream (State A).",
-                    "Pick the state-appropriate draft: State B (an authorized shield is available in this deployment) recommends wiring it in; State C (no shield available) is the high-risk reconsider advisory. Default to the State-C draft when availability is unknown.",
-                    "LLM-node reviews stack: an authored web-content scoring prompt can need llm_prompt_template, vague_term, and prompt_injection_shield_recommendation requirements on the same LLM node.",
-                    "Interpretation reviews are not transform stages. Do not create passthrough, review, recommendation, or placeholder nodes for LLM reviews; put caller-owned review objects in this LLM node's interpretation_requirements list.",
-                    "For prompt-injection shielding recommendations, do not add passthrough, placeholder, no-op, or renamed utility nodes to imply protection; recommendation prose is not a graph step.",
-                    "This is prompt-injection defense; do not substitute azure_content_safety. Use azure_content_safety only for harmful-content moderation or safety classification.",
-                    "Concurrency is pool_size (1 = sequential, no pooling). Tune dispatch pacing with min_dispatch_delay_ms / max_dispatch_delay_ms and bound capacity retries with max_capacity_retry_seconds; there is no max_concurrency or per_minute_rate_limit field.",
+                    ComposerHint(
+                        "Identical answers across rows are only wrong when the inputs genuinely differ. A discriminating prompt injects the per-row data; do not pad prompts for artificial variety. The defect to avoid is one that CANNOT discriminate because it never interpolated the per-row field.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "The backend automatically stages and surfaces llm_prompt_template reviews; do not author or request that review. Keep the authored prompt exact for user review.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "When you author LLM judgment semantics — a scoring scale, rubric, category meaning, threshold, signal weighting, cutoff, comparison set, or subjective criterion definition — stage a vague_term review on the LLM node before you submit the pipeline.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Measurable adjectives are not exempt: if the user gives the metric/cutoff, use it; if you choose a cutoff such as 'over 6 ft' or a ranking rule such as 'top quartile', review that authored threshold semantics.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Prompt-template review is not enough for authored judgment semantics: put the vague_term requirement in interpretation_requirements before you submit the pipeline for the rubric, definition, threshold, or category semantics; the backend owns the raw-prompt review.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use a stable user_term preserving the user's criterion phrase, not the whole task phrase; for an adjective embedded in prose, use the adjective or noun phrase that names the criterion.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "llm_draft must equal the semantics you wrote; only an llm_prompt_template review is incomplete.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "When repairing or upserting an LLM node, repeat the review preflight; carry forward existing pending LLM interpretation requirements and add missing vague_term or prompt shield requirements before stopping.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Do not stop by saying the rubric is part of the reviewed prompt. If you wrote the scale, label meanings, thresholds, cutoff, comparison rule, tie break, or signals, add the separate vague_term requirement.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Then request its review.",
+                        frozenset({"request_interpretation_review"}),
+                    ),
+                    ComposerHint(
+                        "If the prompt asks the model to return a score, rating, rank, class, or pass/fail result, that output shape is authored judgement semantics when you chose the scale, class meaning, threshold, or ranking rule.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Objective extraction such as identifying primary colours used does not by itself need a vague_term review unless you add subjective scoring, ranking, thresholds, or category semantics.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "For how <adjective> phrasing, use the adjective itself as user_term unless the user supplied a more specific criterion phrase; do not use the whole how-phrase.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Token-usage and model-ID fields are appended automatically as <response_field>_usage / _model — don't hand-add them.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "required_input_fields names upstream columns and bounds template visibility (ADR-051). Never require this node's generated fields as upstream inputs. options.schema.fields may declare output types (ADR-050); it does not extract fields from the reply.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Declared inputs reject empty/whitespace strings before provider dispatch by default. For a prompt that must classify unavailable text, set allow_blank_input_fields to only the relevant required_input_fields.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "allow_blank_input_fields preserves the original string, declared visibility, field presence and types; non-nullable nulls and other blank fields still fail. It does not generate an unavailable result or waive input/result checks.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "The plugin derives generated outputs from response_field and output_fields; pass-through guarantees come from upstream.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Optional input_checks are named strict-Boolean expressions on the entry row, before any per-row model request. False/non-Boolean/evaluation errors route a nonretryable failure via on_error without widening prompt visibility.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "input_checks do not replace operation startup preflight. Keep detailed admission causes in the incoming row for error-sink row_json retention.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Multi-query input_fields maps variables to upstream columns by default. Explicit query_input_mode=ordered needs list-form named queries and pool_size=1; exact bindings may name earlier validated generated fields, never self/forward.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Per-query output_fields default to <queryname>_<suffix>.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Per-query structured_output_prefix: null/omitted retains the query-name stem; empty string emits bare suffixes; a nonempty ASCII identifier (at most 64 characters) emits <stem>_<suffix>.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "structured_output_prefix leaves JSON response keys and raw/usage/model names unchanged. Final generated names, including raw/usage/model fields, must be unique across every query in every query_input_mode.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "A separate semantic reviewer query must bind the actual earlier generated fields and relevant original evidence explicitly. A Boolean verdict plus result_checks can reject before downstream release.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Separate model calls are not a certification of semantic correctness; both prompts and authored judgment semantics still need ordinary review.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Ordered mode preserves original-only source_row/images and atomic final output. Later failure routes the original entry row; prior calls/charges remain. Node-level restart may repeat calls; no durable mid-node resume or exactly-once guarantee.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Optional chain compaction is an operator choice. Inspect all consumers, exact output names/types, rendered prompts, effective provider/profile/settings, intermediate shields/gates/mappers/branches and failure policies.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "For optional chain compaction, independent entry-row queries can qualify; dependent queries require ordered mode. Never promise fewer calls/tokens. Disclose changed quarantine/audit/checkpoint boundaries.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Before optional chain compaction, obtain the operator's choice before ordinary provider-authored node/edge mutations; decline changes nothing. Preserve interpretation tokens and prompt/semantics review.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "For the colour example, require colour on the LLM and good_colour_pair_answer / approximate_hex_answer downstream.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Single-query LLM output is written to response_field as raw text. Prompt wording alone does not create separate JSON fields; preserve response_field through cleanup when no output_fields are configured.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Configure single-query output_fields to parse JSON into typed, unprefixed row fields within the LLM transform; no downstream parser is needed. The raw response_field and automatic usage/model fields remain available.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Each output_fields type is the row type downstream nodes receive: integer -> int (5.0 arrives as 5; 5.5 fails the row), number -> float (7 arrives as 7.0), boolean -> bool, string and enum -> str.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "An authored node schema output type must admit the bound model type; number cannot narrow to int. If you declare <response_field>_usage, type it any.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Keep downstream requirements for every field the consumer uses. Do not erase them or widen to any/flexible to silence a contradictory plugin output contract; report that contradiction.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Read declared template fields by carried name; use get, row | list for names, row | items for pairs, and dict(row) or row | tojson for the whole row. Read a method-named column with row['keys']. Source header aliases resolve only when that header reaches the node.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "The LLM transform preserves upstream row fields while adding response_field; it does not remove raw scrape fields. If a web_scrape-to-LLM workflow must save results without raw HTML or fingerprints, put a field_mapper cleanup node between the LLM and the sink.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "The prompt-injection shield advisory covers LLM nodes consuming externally-fetched remote content (a web_scrape-family producer upstream) without an authorized shield between them; it is always advisory (never blocking).",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Recommend an available authorized prompt-injection shield before the LLM.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use azure_prompt_shield only when discovery lists it.",
+                        frozenset({"list_transforms"}),
+                    ),
+                    ComposerHint(
+                        "Use the deployment's equivalent when available; recommendation is not permission to add a node, so do not insert it automatically unless requested, policy-required, or explicitly high-risk.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Stage a pipeline_decision review on the LLM node with user_term prompt_injection_shield_recommendation whenever no authorized shield is upstream (State B/C). Skip it only when an authorized shield is already wired upstream (State A).",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Pick the state-appropriate draft: State B (an authorized shield is available in this deployment) recommends wiring it in; State C (no shield available) is the high-risk reconsider advisory. Default to the State-C draft when availability is unknown.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "LLM-node reviews stack: an authored web-content scoring prompt can need llm_prompt_template (the server stages llm_prompt_template), vague_term, and prompt_injection_shield_recommendation requirements on the same LLM node.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Interpretation reviews are not transform stages. Do not create passthrough, review, recommendation, or placeholder nodes for LLM reviews; put caller-owned review objects in this LLM node's interpretation_requirements list.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "For prompt-injection shielding recommendations, do not add passthrough, placeholder, no-op, or renamed utility nodes to imply protection; recommendation prose is not a graph step.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "This is prompt-injection defense; do not substitute azure_content_safety. Use azure_content_safety only for harmful-content moderation or safety classification.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Concurrency is pool_size (1 = sequential, no pooling). Tune dispatch pacing with min_dispatch_delay_ms / max_dispatch_delay_ms and bound capacity retries with max_capacity_retry_seconds; there is no max_concurrency or per_minute_rate_limit field.",
+                        frozenset(),
+                    ),
                 ),
             )
         return None
@@ -2424,7 +2573,7 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
         *,
         tool_name: str,
         config_snapshot: Mapping[str, object],
-    ) -> tuple[str, ...]:
+    ) -> tuple[ComposerHint, ...]:
         # Manual _usage / _model field declared by hand → tell them it's automatic.
         if "response_field" not in config_snapshot:
             return ()
@@ -2435,7 +2584,7 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
         # The first schema alias that carries a `fields` member is the one the
         # author wrote; every read stays inside this loop body so the snapshot
         # is parsed where it is still the boundary's own input.
-        for schema_key, fields_location in (("schema", "schema.fields"), ("output_schema", "output_schema.fields")):
+        for schema_key in ("schema", "output_schema"):
             if schema_key not in config_snapshot:
                 continue
             schema_snapshot = config_snapshot[schema_key]
@@ -2446,7 +2595,10 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
                 declared = {field.split(":", 1)[0].strip() if isinstance(field, str) else "" for field in fields}
                 if manual_appendix & declared:
                     return (
-                        f"You declared {sorted(manual_appendix & declared)!r} in the schema, but token-usage and model-ID fields are appended automatically. Remove them from {fields_location}.",
+                        ComposerHint(
+                            "The _usage and _model fields are appended automatically to the response field; remove any you declared by hand from the schema's fields.",
+                            requires_tools=frozenset(),
+                        ),
                     )
             return ()
         return ()

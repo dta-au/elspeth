@@ -17,7 +17,7 @@ from elspeth.contracts.contract_propagation import narrow_contract_to_output
 from elspeth.contracts.errors import FrameworkBugError, TransformErrorReason
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.payload_store import IntegrityError, PayloadNotFoundError
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.base import BaseTransform
@@ -293,7 +293,7 @@ class BlobCSVExpand(BaseTransform):
     name = "blob_csv_expand"
     determinism = Determinism.IO_READ
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:92ce0032bdc9635e"
+    source_file_hash: str | None = "sha256:ccb8a3ec9ea80dda"
     config_model = BlobCSVExpandConfig
     usage_when_to_use: str = (
         "Use when each input row carries a payload-store reference to a CSV blob and you need to "
@@ -397,10 +397,22 @@ class BlobCSVExpand(BaseTransform):
                 issue_code=None,
                 summary="Expand a payload-store CSV blob into one output row per CSV data row while preserving upstream fields.",
                 composer_hints=(
-                    "Use blob_csv_expand after blob_fetch or another transform that emits a payload-store blob_ref.",
-                    "The upstream URL or document id field is preserved on every emitted row for disambiguation.",
-                    "CSV headers are normalized like the csv source; use columns for headerless blobs and field_mapping for overrides.",
-                    "If a CSV column collides with an existing input field such as url, rename upstream or use field_mapping before expanding.",
+                    ComposerHint(
+                        "Use blob_csv_expand after blob_fetch or another transform that emits a payload-store blob_ref.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "The upstream URL or document id field is preserved on every emitted row for disambiguation.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "CSV headers are normalized like the csv source; use columns for headerless blobs and field_mapping for overrides.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "If a CSV column collides with an existing input field such as url, rename upstream or use field_mapping before expanding.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None

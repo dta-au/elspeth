@@ -5,6 +5,7 @@ from typing import Literal
 
 import pytest
 
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.contracts.plugin_capabilities import CapabilityDeclaration, PluginCapability, WebConfigAuthority
 from elspeth.plugins.infrastructure.discovery import create_dynamic_hookimpl
 from elspeth.plugins.infrastructure.manager import PluginManager
@@ -152,7 +153,7 @@ class _InternalLLMSourceCatalog:
         plugin_name: str,
         tool_name: str,
         config_snapshot: object,
-    ) -> tuple[str, ...]:
+    ) -> tuple[ComposerHint, ...]:
         del plugin_type, plugin_name, tool_name, config_snapshot
         return ()
 

@@ -90,7 +90,7 @@ def _tool_result_canary_response(*, success: bool) -> dict[str, Any]:
         "validation_delta": {
             "new_errors": [{"message": _EXTERNAL_SCALAR_CANARY}],
         },
-        "post_call_hints": [_EXTERNAL_SCALAR_CANARY],
+        "post_call_hints": [{"text": _EXTERNAL_SCALAR_CANARY, "requires_tools": ["inspect_source"]}],
         "plugin_schemas": {
             _EXTERNAL_SCALAR_CANARY: {
                 "description": _EXTERNAL_SCALAR_CANARY,
@@ -963,6 +963,18 @@ def test_declarative_tool_result_redacts_nested_repair_arguments() -> None:
     assert sentinel not in json.dumps(result, sort_keys=True)
 
 
+@pytest.mark.parametrize("tool", ["set_source", "upsert_node"])
+def test_redacted_post_call_hints_have_no_deliverable_text(tool: str) -> None:
+    from elspeth.contracts.composer_result_origin import ToolResultVariant
+    from elspeth.web.composer.hint_projection import project_wire_result
+
+    response = _tool_result_canary_response(success=True)
+    del response["plugin_schemas"]
+    result = redact_tool_call_response(tool, response, telemetry=NoopRedactionTelemetry())
+    assert result["post_call_hints"] == "<redacted-response-sequence>"
+    assert "post_call_hints" not in project_wire_result(result, frozenset(), tool, ToolResultVariant.COMPLETED)
+
+
 def test_declarative_tool_result_preserves_shared_optional_envelope_keys() -> None:
     """Declarative ToolResult policies share the full ``ToolResult.to_dict`` envelope."""
     response = {
@@ -978,7 +990,7 @@ def test_declarative_tool_result_preserves_shared_optional_envelope_keys() -> No
         "affected_nodes": [],
         "version": 7,
         "data": {"error": "invalid options"},
-        "post_call_hints": ["Call get_plugin_schema for source/csv before retrying."],
+        "post_call_hints": [{"text": "Call get_plugin_schema for source/csv before retrying.", "requires_tools": ["get_plugin_schema"]}],
         "plugin_schemas": {
             "source/csv": {
                 "type": "object",
@@ -990,7 +1002,7 @@ def test_declarative_tool_result_preserves_shared_optional_envelope_keys() -> No
 
     result = redact_tool_call_response("upsert_node", response, telemetry=NoopRedactionTelemetry())
 
-    assert result["post_call_hints"] == ["<redacted-response-text>"]
+    assert result["post_call_hints"] == "<redacted-response-sequence>"
     assert "source/csv" not in result["plugin_schemas"]
     assert result["plugin_schemas"]["_redacted_response_field_1"]["type"] == "<redacted-response-text>"
     assert REDACTED_UNKNOWN_RESPONSE_KEY not in json.dumps(result, sort_keys=True)

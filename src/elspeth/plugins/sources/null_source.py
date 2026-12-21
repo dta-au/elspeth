@@ -48,7 +48,7 @@ class NullSource(BaseSource):
 
     name = "null"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:b7fa52e1c4a025fe"
+    source_file_hash: str | None = "sha256:75b441d9065e9935"
     config_model = None  # NullSource requires no config (resume-only)
     determinism = Determinism.DETERMINISTIC
     output_schema: type[PluginSchema] = NullSourceSchema
@@ -77,12 +77,28 @@ class NullSource(BaseSource):
                 issue_code=None,
                 summary="Resume-only source placeholder that emits no rows.",
                 composer_hints=(
-                    "Do not choose null for new ingestion; it yields zero rows by design.",
-                    "Use null only for resume/internal workflows where rows come from stored payloads.",
-                    "Downstream schemas are restored from the original audit trail, not from NullSource output.",
-                    "If you have been asked to generate source rows yourself, do not pick `null` — this source emits zero rows and is reserved for resume operations that read from the payload store.",
                     ComposerHint(
-                        "Choose `csv`, `json`, or `text` instead and bind a generated blob via `create_blob` plus `set_source_from_blob`.",
+                        "Do not choose null for new ingestion; it yields zero rows by design.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use null only for resume/internal workflows where rows come from stored payloads.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Downstream schemas are restored from the original audit trail, not from NullSource output.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "If you have been asked to generate source rows yourself, do not pick `null` — this source emits zero rows and is reserved for resume operations that read from the payload store.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Choose `csv`, `json`, or `text` instead.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Bind a generated blob to it via `create_blob` plus `set_source_from_blob`.",
                         frozenset({"create_blob", "set_source_from_blob"}),
                     ),
                 ),

@@ -43,7 +43,7 @@ from elspeth.contracts.errors import FrameworkBugError, TransformErrorReason
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.json_parser import check_json_depth
 from elspeth.contracts.payload_store import IntegrityError, PayloadNotFoundError
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.contracts.source_read_verification import MAX_JSON_DEPTH
@@ -397,7 +397,7 @@ class BlobJSONExpand(BaseTransform):
     name = "blob_json_expand"
     determinism = Determinism.IO_READ
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:7cf76c4cf5b55de5"
+    source_file_hash: str | None = "sha256:3301f67d67fb1189"
     config_model = BlobJSONExpandConfig
     usage_when_to_use: str = (
         "Use when a row carries a JSON document — either a payload-store reference from blob_fetch or JSON text in a "
@@ -530,13 +530,28 @@ class BlobJSONExpand(BaseTransform):
                 issue_code=None,
                 summary="Expand a JSON document into one output row per record while preserving upstream fields and nested values.",
                 composer_hints=(
-                    "Use blob_json_expand after blob_fetch (source: blob) for a fetched JSON document, or source: field with "
-                    "text_field to parse JSON text already sitting in a row field.",
-                    "fields is required and lists the record keys to emit; each becomes a required output field typed 'any'.",
-                    "A nested array survives as a real list, so json_explode can be chained after this transform to fan out over it.",
-                    "With source: blob the format is inferred from the stored content type; set format explicitly for anything else, "
-                    "and format is always required with source: field.",
-                    "data_key selects a top-level object key holding the record array; omit it when the document's top level is the array.",
+                    ComposerHint(
+                        "Use blob_json_expand after blob_fetch (source: blob) for a fetched JSON document, or source: field with "
+                        "text_field to parse JSON text already sitting in a row field.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "fields is required and lists the record keys to emit; each becomes a required output field typed 'any'.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "A nested array survives as a real list, so json_explode can be chained after this transform to fan out over it.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "With source: blob the format is inferred from the stored content type; set format explicitly for anything else, "
+                        "and format is always required with source: field.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "data_key selects a top-level object key holding the record array; omit it when the document's top level is the array.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None

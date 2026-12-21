@@ -14,7 +14,7 @@ from pydantic import Field, field_validator, model_validator
 from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.errors import RowErrorEntry, TransformErrorReason
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.base import BaseTransform
@@ -185,7 +185,7 @@ class BatchPairedPreference(BaseTransform):
     name = "batch_paired_preference"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:e9964cae7362dc68"
+    source_file_hash: str | None = "sha256:e7548bec4cfa779e"
     config_model = BatchPairedPreferenceConfig
     is_batch_aware = True
     max_batch_rows: int = MAX_BATCH_ROWS
@@ -227,14 +227,26 @@ class BatchPairedPreference(BaseTransform):
                 issue_code=None,
                 summary="Compares paired variant scores and emits win/loss/tie preference metrics.",
                 composer_hints=(
-                    "Use output_mode: transform; passthrough requires one emitted row per buffered row. A failed batch applies on_error to every buffered input; discard records quarantine outcomes.",
-                    "Use batch_paired_preference under aggregations with a trigger; it compares variants within pair_field groups.",
-                    f"An aggregation trigger count above {MAX_BATCH_ROWS} is refused before the run; a flush over "
-                    f"{MAX_BATCH_ROWS} buffered rows fails the whole batch (batch_too_large), so do not rely on an "
-                    "end-of-source flush (omitted trigger) when the input can exceed it.",
-                    "pair_field, variant_field, and score_field must be three distinct fields.",
-                    "baseline_variant defaults to the first-seen variant; incomplete pairs are counted but not compared.",
-                    "Output is paired preference metrics, not the original rows.",
+                    ComposerHint(
+                        "Use output_mode: transform; passthrough requires one emitted row per buffered row. A failed batch applies on_error to every buffered input; discard records quarantine outcomes.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use batch_paired_preference under aggregations with a trigger; it compares variants within pair_field groups.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        f"An aggregation trigger count above {MAX_BATCH_ROWS} is refused before the run; a flush over "
+                        f"{MAX_BATCH_ROWS} buffered rows fails the whole batch (batch_too_large), so do not rely on an "
+                        "end-of-source flush (omitted trigger) when the input can exceed it.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint("pair_field, variant_field, and score_field must be three distinct fields.", requires_tools=frozenset()),
+                    ComposerHint(
+                        "baseline_variant defaults to the first-seen variant; incomplete pairs are counted but not compared.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint("Output is paired preference metrics, not the original rows.", requires_tools=frozenset()),
                 ),
             )
         return None

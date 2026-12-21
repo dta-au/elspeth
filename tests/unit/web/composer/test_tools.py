@@ -249,6 +249,7 @@ def _mock_catalog() -> MagicMock:
     not plain dicts. Mock return types must match the CatalogService protocol.
     """
     catalog = MagicMock(spec=CatalogService)
+    catalog.post_call_hints.return_value = ()
     catalog.list_sources.return_value = [
         PluginSummary(
             name="csv",
@@ -3310,7 +3311,9 @@ class TestGetPluginAssistance:
         assert "set url_field on the web_scrape node" in hints
         assert "If you authored CSV rows or chose source values" in hints
         assert "blob-backed source" in hints
-        assert "stage invented_source on source.options.interpretation_requirements" in hints
+        assert "keep the invented_source requirement the server stages" in hints
+        assert "never author that row yourself" in hints
+        assert "stage invented_source" not in hints
         assert "request_interpretation_review" in hints
         assert "affected_node_id='source'" in hints
         assert "let the server supply the draft" in hints
@@ -3501,7 +3504,7 @@ class TestGetPluginAssistance:
         assert "over 6 ft" in hints
         assert "top quartile" in hints
         assert "Prompt-template review is not enough" in hints
-        assert "put the vague_term requirement in interpretation_requirements before set_pipeline" in hints
+        assert "put the vague_term requirement in interpretation_requirements before you submit the pipeline" in hints
         assert "When repairing or upserting an LLM node, repeat the review preflight" in hints
         assert (
             "carry forward existing pending LLM interpretation requirements and add missing vague_term or prompt shield requirements"

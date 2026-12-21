@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field, PrivateAttr, model_validator
 from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.emitted_option import EmittedToOutput
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition
 from elspeth.contracts.schema_contract import FieldContract, PipelineRow, SchemaContract
 from elspeth.contracts.union_merge import join_batch_contracts
@@ -112,7 +112,7 @@ class BatchDuplicateAnnotator(BaseTransform):
     name = "batch_duplicate_annotator"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:8355140f7e1278df"
+    source_file_hash: str | None = "sha256:59cd515ecd64e38d"
     config_model = BatchDuplicateConfig
     is_batch_aware = True
     max_batch_rows: int = MAX_BATCH_ROWS
@@ -173,13 +173,34 @@ class BatchDuplicateAnnotator(BaseTransform):
             issue_code=None,
             summary="Exact duplicate membership across all selected cells of one complete finite source window.",
             composer_hints=(
-                "Use an aggregation with omitted/empty trigger and output_mode: passthrough before any report writer/fork. Every original member continues in order; no filtering or survivor selection.",
-                "Each rule compares all its cells together across all rows, including different fields in the same row. Strings are exact: no trimming, case folding, Unicode normalization or semantic matching.",
-                "Cells require canonical ASCII field names and actual strings. Optional when expressions use literal row keys and must return bool. False exempts valid text; missing/non-string data or invalid eligibility marks only its member invalid.",
-                "Use observed/nonrestrictive batch schema for per-member error isolation. Explicit typed/required batch input schemas retain existing whole-batch failure behavior.",
-                "The output Boolean <prefix>_valid and JSON-string <prefix>_causes carry all static causes without copied text. An LLM input_checks predicate can reject invalid members before row model calls; retain row_json in its error sink for all causes.",
-                f"Bounds: {MAX_BATCH_ROWS} buffered rows, 16 rules, 256 selected cells total, 4 Mi characters inspected, 128 Ki characters of causes per member. Capacity refusal never splits the source. These caps do not bound memory already buffered before EOF.",
-                "Finite serial one-member-per-source-case flow only for unchanged source identity; no append/cross-run or arbitrary forked/partitioned completeness claim. Transform output mode instead creates ordinary child tokens.",
+                ComposerHint(
+                    "Use an aggregation with omitted/empty trigger and output_mode: passthrough before any report writer/fork. Every original member continues in order; no filtering or survivor selection.",
+                    requires_tools=frozenset(),
+                ),
+                ComposerHint(
+                    "Each rule compares all its cells together across all rows, including different fields in the same row. Strings are exact: no trimming, case folding, Unicode normalization or semantic matching.",
+                    requires_tools=frozenset(),
+                ),
+                ComposerHint(
+                    "Cells require canonical ASCII field names and actual strings. Optional when expressions use literal row keys and must return bool. False exempts valid text; missing/non-string data or invalid eligibility marks only its member invalid.",
+                    requires_tools=frozenset(),
+                ),
+                ComposerHint(
+                    "Use observed/nonrestrictive batch schema for per-member error isolation. Explicit typed/required batch input schemas retain existing whole-batch failure behavior.",
+                    requires_tools=frozenset(),
+                ),
+                ComposerHint(
+                    "The output Boolean <prefix>_valid and JSON-string <prefix>_causes carry all static causes without copied text. An LLM input_checks predicate can reject invalid members before row model calls; retain row_json in its error sink for all causes.",
+                    requires_tools=frozenset(),
+                ),
+                ComposerHint(
+                    f"Bounds: {MAX_BATCH_ROWS} buffered rows, 16 rules, 256 selected cells total, 4 Mi characters inspected, 128 Ki characters of causes per member. Capacity refusal never splits the source. These caps do not bound memory already buffered before EOF.",
+                    requires_tools=frozenset(),
+                ),
+                ComposerHint(
+                    "Finite serial one-member-per-source-case flow only for unchanged source identity; no append/cross-run or arbitrary forked/partitioned completeness claim. Transform output mode instead creates ordinary child tokens.",
+                    requires_tools=frozenset(),
+                ),
             ),
         )
 

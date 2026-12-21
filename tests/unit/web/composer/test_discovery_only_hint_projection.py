@@ -1,4 +1,4 @@
-"""Only server-attributed discovery results receive offer projection."""
+"""Offer projection uses server-attributed cards and post-call envelopes."""
 
 from __future__ import annotations
 
@@ -91,6 +91,69 @@ def _transcript(name: str, result: object, variant: ToolResultVariant = ToolResu
     return AdvisorVisibleTranscript(
         request="request", binding="binding", provider_json=json.dumps({"events": [event]}), semantic_binding="semantic"
     )
+
+
+@pytest.mark.parametrize("tool", ["set_source", "diff_pipeline"])
+def test_post_call_hints_follow_each_offer_without_changing_nested_data(tool: str) -> None:
+    nested = {"post_call_hints": ["user data"]}
+    result = _completed(success=True, data=nested)
+    result["post_call_hints"] = [
+        {"text": "Always", "requires_tools": []},
+        {"text": "Both", "requires_tools": ["inspect_source", "preview_pipeline"]},
+    ]
+    message = _message(tool, result)
+    transcript = _transcript(tool, result)
+    partial = frozenset({"inspect_source"})
+    full = partial | {"preview_pipeline"}
+    [delivered] = project_request_messages([message], partial)
+    assert json.loads(delivered["content"]) == {**result, "post_call_hints": ["Always"]}
+    for projected, expected in (
+        (project_advisor_transcript(transcript), ["Always"]),
+        (project_hatch_transcript(transcript, full), ["Always", "Both"]),
+    ):
+        [event] = json.loads(projected.provider_json)["events"]
+        assert json.loads(event["content"]) == {**result, "post_call_hints": expected}
+    assert message == _message(tool, result)
+    assert transcript == _transcript(tool, result)
+
+
+@pytest.mark.parametrize("card_type", ["schema", "planner", "assistance"])
+@pytest.mark.parametrize("surface", ["provider", "listing"])
+def test_unknown_tool_requirement_is_invalid_even_when_hint_would_be_hidden(card_type: str, surface: str) -> None:
+    tool = "get_plugin_schema"
+    variant = ToolResultVariant.COMPLETED
+    if card_type == "schema":
+        card = _stored_csv_schema()
+    elif card_type == "planner":
+        variant = ToolResultVariant.PLANNER_SCHEMA
+        card = PlannerPluginContract("source/csv", "schema", {}, {"fields": []}, ()).to_dict()
+    else:
+        tool = "get_plugin_assistance"
+        card = {
+            "plugin_type": "source",
+            "plugin_name": "csv",
+            "issue_code": "columns",
+            "summary": "Check column names.",
+            "suggested_fixes": [],
+            "examples": [],
+        }
+
+    def render(required: str) -> list[str]:
+        card["composer_hints"] = [{"text": "Inspect the columns.", "requires_tools": [required]}]
+        result = _completed(success=True, data=card)
+        if surface == "provider":
+            message = _message(tool, result, variant)
+            projected = project_request_messages([message], frozenset())[0]
+            content = projected["content"]
+            assert type(content) is str
+        else:
+            content = hint_projection._project_listed_content(json.dumps(result), tool, variant)
+        return json.loads(content)["data"]["composer_hints"]
+
+    assert render("inspect_source") == ([] if surface == "provider" else ["Inspect the columns."])
+    with pytest.raises(CorruptDiscoveryResultError) as caught:
+        render("unknown_tool")
+    assert "unknown_tool" not in str(caught.value)
 
 
 @pytest.mark.parametrize("position", ["top", "nested", "content_string"])
@@ -800,19 +863,15 @@ async def test_mcp_schema_hints_follow_advertised_offer(
     assert visible == [hint.text for hint in schema.composer_hints if hint.requires_tools <= offered]
 
 
-@pytest.mark.parametrize(("tool", "kind"), [("list_sources", "source"), ("list_sinks", "sink")])
-def test_mcp_dispatch_projects_inventory_hints(tmp_path: Path, tool: str, kind: PluginKind) -> None:
+@pytest.mark.parametrize("tool", ["list_sources", "list_sinks", "list_transforms"])
+def test_mcp_inventory_omits_hints_before_and_after_projection(tmp_path: Path, tool: str) -> None:
     from elspeth.composer_mcp.server import _dispatch_tool
 
     catalog = create_catalog_service()
-    schema = catalog.get_schema(kind, "csv")
-    offer = frozenset()
     wire = _dispatch_tool(tool, {}, _empty_state(), catalog, tmp_path)
-    projected = project_wire_result(json.loads(json.dumps(wire)), offer, tool, ToolResultVariant.COMPLETED)
-    csv = next(card for card in projected["data"]["available"] if card["name"] == "csv")
-    expected = [hint.text for hint in schema.composer_hints if hint.requires_tools <= offer]
-    assert expected
-    assert csv["composer_hints"] == expected
+    assert wire["data"]["available"]
+    assert all("composer_hints" not in row for row in wire["data"]["available"])
+    assert project_wire_result(json.loads(json.dumps(wire)), frozenset(), tool, ToolResultVariant.COMPLETED) == wire
 
 
 def test_mcp_attributed_corrupt_result_fails_closed() -> None:

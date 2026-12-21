@@ -29,7 +29,7 @@ from elspeth.contracts.contexts import SinkContext
 from elspeth.contracts.diversion import SinkWriteResult
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.header_modes import HeaderMode, parse_header_mode
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.sink_effects import (
     SINK_EFFECT_PROTOCOL_VERSION,
     ResolvedSinkEffectMode,
@@ -389,7 +389,7 @@ class AzureBlobSink(BaseSink, RestagingSinkEffectCapability):
     name = "azure_blob"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:362c6fffeca8ccad"
+    source_file_hash: str | None = "sha256:3e9f38b964e69671"
     config_model = AzureBlobSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.HTTP
@@ -441,11 +441,25 @@ class AzureBlobSink(BaseSink, RestagingSinkEffectCapability):
                 issue_code=None,
                 summary="Writes pipeline rows to Azure Blob Storage as CSV, JSON, or JSONL.",
                 composer_hints=(
-                    "Configure exactly one auth path: connection_string, sas_token+account_url, managed identity+account_url, or service principal+account_url.",
-                    "blob_path is a Jinja2 template; use stable run metadata such as run_id or timestamp instead of row values.",
-                    "For CSV output, csv_options.include_header controls whether a header row is written.",
-                    "Set headers to normalized, original, or an explicit mapping when downstream consumers need display names.",
-                    "Azure Blob sink cannot resume append writes; choose unique blob paths for reruns or resumable workflows.",
+                    ComposerHint(
+                        "Configure exactly one auth path: connection_string, sas_token+account_url, managed identity+account_url, or service principal+account_url.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "blob_path is a Jinja2 template; use stable run metadata such as run_id or timestamp instead of row values.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "For CSV output, csv_options.include_header controls whether a header row is written.", requires_tools=frozenset()
+                    ),
+                    ComposerHint(
+                        "Set headers to normalized, original, or an explicit mapping when downstream consumers need display names.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Azure Blob sink cannot resume append writes; choose unique blob paths for reruns or resumable workflows.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None

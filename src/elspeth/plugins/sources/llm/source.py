@@ -20,7 +20,7 @@ from elspeth.contracts.chat_parts import ChatMessage
 from elspeth.contracts.contexts import LifecycleContext, SourceContext
 from elspeth.contracts.contract_builder import ContractBuilder, ContractRowRejected
 from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.plugin_capabilities import CapabilityDeclaration, PluginCapability, WebConfigAuthority
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
 from elspeth.contracts.schema import SchemaConfig
@@ -125,7 +125,7 @@ class LLMSource(BaseSource):
     name = "llm"
     determinism = Determinism.NON_DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:eee2c61d8ae57639"
+    source_file_hash: str | None = "sha256:803ae4c68154b715"
     web_config_authority = WebConfigAuthority.OPERATOR_PROFILED
     policy_capabilities = frozenset({CapabilityDeclaration(PluginCapability.LLM)})
     capability_tags: tuple[str, ...] = ("llm", "generation", "single-row")
@@ -758,9 +758,17 @@ class LLMSource(BaseSource):
             issue_code=None,
             summary="Call one operator-profiled LLM with a static prompt and emit at most one validated source row.",
             composer_hints=(
-                "Use this source only when the prompt needs no incoming row data; use the LLM transform for row-dependent prompts.",
-                "The response field and its usage/model diagnostic fields are emitted automatically.",
-                "Choose quarantine when an invalid generated row must remain inspectable; choose discard only for intentional dropping.",
+                ComposerHint(
+                    "Use this source only when the prompt needs no incoming row data; use the LLM transform for row-dependent prompts.",
+                    requires_tools=frozenset(),
+                ),
+                ComposerHint(
+                    "The response field and its usage/model diagnostic fields are emitted automatically.", requires_tools=frozenset()
+                ),
+                ComposerHint(
+                    "Choose quarantine when an invalid generated row must remain inspectable; choose discard only for intentional dropping.",
+                    requires_tools=frozenset(),
+                ),
             ),
         )
 

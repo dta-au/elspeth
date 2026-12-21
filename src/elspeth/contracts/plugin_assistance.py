@@ -76,10 +76,13 @@ def admit_composer_hint(value: object) -> ComposerHint:
 
 
 def normalize_composer_hints(value: object) -> tuple[ComposerHint, ...]:
-    """Normalize plugin-authored plain hints and current annotated hints."""
+    """Validate and freeze a tuple or list of plugin-authored ComposerHint values."""
     if type(value) not in (tuple, list):
         raise TypeError("composer_hints must be a sequence")
-    return tuple(ComposerHint(hint) if type(hint) is str else admit_composer_hint(hint) for hint in cast(Sequence[object], value))
+    hints = tuple(cast(Sequence[object], value))
+    if any(type(hint) is not ComposerHint for hint in hints):
+        raise TypeError("composer_hints must contain only ComposerHint values")
+    return cast(tuple[ComposerHint, ...], hints)
 
 
 _UNSAFE_TEXT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -196,7 +199,7 @@ class PluginAssistance:
         summary: str,
         suggested_fixes: tuple[str, ...] = (),
         examples: tuple[PluginAssistanceExample, ...] = (),
-        composer_hints: tuple[ComposerHint | str, ...] | list[ComposerHint | str] = (),
+        composer_hints: tuple[ComposerHint, ...] | list[ComposerHint] = (),
     ) -> None:
         _assert_safe_assistance_value(plugin_name, "PluginAssistance.plugin_name")
         _assert_safe_assistance_value(issue_code, "PluginAssistance.issue_code")

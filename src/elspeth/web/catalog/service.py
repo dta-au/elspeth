@@ -268,7 +268,7 @@ class CatalogServiceImpl:
         plugin_name: str,
         tool_name: str,
         config_snapshot: Mapping[str, object],
-    ) -> tuple[str, ...]:
+    ) -> tuple[ComposerHint, ...]:
         """Dispatch postscript-hint resolution to the plugin's classmethod.
 
         ``_get_plugin_class`` raises ``ValueError`` for unknown plugins;
@@ -276,10 +276,11 @@ class CatalogServiceImpl:
         ``get_schema``.
         """
         plugin_cls = self._get_plugin_class(plugin_type, plugin_name)
-        return plugin_cls.get_post_call_hints(
+        hints = plugin_cls.get_post_call_hints(
             tool_name=tool_name,
             config_snapshot=config_snapshot,
         )
+        return validate_hint_requirements(hints)
 
     # -- Private helpers --
 
@@ -346,9 +347,7 @@ class CatalogServiceImpl:
         if assistance is None:
             return ()
 
-        hints = assistance.composer_hints
-        validate_hint_requirements(hints)
-        return hints
+        return validate_hint_requirements(assistance.composer_hints)
 
     def _knob_schema(self, plugin_cls: PluginClass, *, plugin_type: PluginKind, name: str) -> KnobSchema:
         try:

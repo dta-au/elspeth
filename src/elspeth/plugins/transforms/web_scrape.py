@@ -135,7 +135,7 @@ from elspeth.plugins.transforms.web_scrape_request_headers import build_request_
 from elspeth.plugins.transforms.web_scrape_response import AdmittedResponseContent, ResponseContentError, admit_response_content
 
 if TYPE_CHECKING:
-    from elspeth.contracts.plugin_assistance import PluginAssistance
+    from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
     from elspeth.contracts.plugin_semantics import OutputSemanticDeclaration
 
 # Audit-only fields — provenance metadata that lives in success_reason["metadata"],
@@ -903,7 +903,7 @@ class WebScrapeTransform(BaseTransform):
     name = "web_scrape"
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:65233786425f7ca6"
+    source_file_hash: str | None = "sha256:60c5653d8dac6b64"
     config_model = WebScrapeConfig
     passes_through_input = True
     fetches_http = True
@@ -1080,6 +1080,7 @@ class WebScrapeTransform(BaseTransform):
         issue_code: str | None = None,
     ) -> "PluginAssistance | None":
         from elspeth.contracts.plugin_assistance import (
+            ComposerHint,
             PluginAssistance,
             PluginAssistanceExample,
         )
@@ -1090,26 +1091,86 @@ class WebScrapeTransform(BaseTransform):
                 issue_code=None,
                 summary="Fetch a fixed or row-provided URL with SSRF protection, audit recording, and content-fingerprinting. GET can map row fields into query parameters and safe headers; POST sends JSON, URL-encoded form, or bounded multipart fields from a row. Output formats: raw, text, markdown.",
                 composer_hints=(
-                    "web_scrape is a transform, not a source: set exactly one of url (fixed node address) or url_field (row URL); it writes content_field.",
-                    "For read-only POST data retrieval, set method: POST and exactly one of request_json_field, request_form_field, or request_multipart_field. Multipart entries are ordered text values or payload-store blob references; use format: raw for application/json responses.",
-                    "For a public search endpoint, set url to the fixed HTTP(S) address and query_fields to a mapping from query parameter names to input row fields; query holds static parameters. Do not put credentials in URLs or row query values.",
-                    "Use headers for fixed Accept, Accept-Language, User-Agent, or X-Requested-With values and header_fields to bind those generic names to row fields. Authentication and Cookie headers are forbidden; configured values are fingerprinted in audit evidence.",
-                    "POST bodies are retained in HTTP audit evidence; do not put credentials in them. POST redirects are rejected and POST failures are not automatically retried.",
-                    "If you saw Unknown source plugin: web_scrape, use a URL row source first, then add web_scrape as a transform.",
-                    "URLs MUST include explicit scheme (http:// or https://). Bare hostnames are rejected by the SSRF guard at fetch time.",
-                    "schema is required; use schema: {mode: observed} unless you need fixed/flexible field contracts. For raw HTML, set format to raw, not html.",
-                    "web_scrape passes through upstream row fields that the input schema guarantees, and also guarantees content_field, fingerprint_field, fetch_status, fetch_url_final, and fetch_url_final_ip.",
-                    "Do not make downstream LLM templates require a URL field unless the upstream source schema or web_scrape schema guarantees that field; if the original URL is required, preserve and guarantee that source field upstream.",
-                    "fetch_url_final is a persistence-safe rendering of the final URL (userinfo/fragment stripped, known-sensitive query values fingerprinted, query re-encoded) — use it to identify the fetched resource, not to re-fetch it.",
-                    "If validation says a downstream URL field is missing, do not patch web_scrape guaranteed_fields by guess; repair the producer schema, add an explicit mapper, or narrow the downstream template requirements.",
-                    "http.abuse_contact and http.scraping_reason are mandatory and recorded in the audit trail — operator must declare them, not the model.",
-                    "If the user-facing output should exclude raw scraped content, route the final path through field_mapper with select_only: true before the sink; a sink name or output name is not cleanup.",
-                    "A validator-valid direct route from web_scrape or an LLM to the sink is still incomplete when raw scraped-content cleanup is required; insert or restore the final field_mapper before the sink.",
-                    "If scraped public internet content flows into an LLM, surface prompt-injection shielding as an important recommendation.",
-                    "Recommend an available authorized prompt-injection shield; use azure_prompt_shield only when discovery lists it, or use the deployment's equivalent when available.",
-                    "Recommendation is not permission to add a node; do not substitute azure_content_safety; do not insert it automatically unless requested or policy-required.",
-                    "If no prompt shield is authorized, make the direct public-content-to-LLM routing reviewable with a pipeline_decision requirement on the LLM node using user_term prompt_injection_shield_recommendation.",
-                    "For prompt-injection shielding recommendations, do not add passthrough, placeholder, no-op, or renamed utility nodes to imply protection; recommendation prose is not a graph step.",
+                    ComposerHint(
+                        "web_scrape is a transform, not a source: set exactly one of url (fixed node address) or url_field (row URL); it writes content_field.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "For read-only POST data retrieval, set method: POST and exactly one of request_json_field, request_form_field, or request_multipart_field. Multipart entries are ordered text values or payload-store blob references; use format: raw for application/json responses.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "For a public search endpoint, set url to the fixed HTTP(S) address and query_fields to a mapping from query parameter names to input row fields; query holds static parameters. Do not put credentials in URLs or row query values.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use headers for fixed Accept, Accept-Language, User-Agent, or X-Requested-With values and header_fields to bind those generic names to row fields. Authentication and Cookie headers are forbidden; configured values are fingerprinted in audit evidence.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "POST bodies are retained in HTTP audit evidence; do not put credentials in them. POST redirects are rejected and POST failures are not automatically retried.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "If you saw Unknown source plugin: web_scrape, use a URL row source first, then add web_scrape as a transform.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "URLs MUST include explicit scheme (http:// or https://). Bare hostnames are rejected by the SSRF guard at fetch time.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "schema is required; use schema: {mode: observed} unless you need fixed/flexible field contracts. For raw HTML, set format to raw, not html.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "web_scrape passes through upstream row fields that the input schema guarantees, and also guarantees content_field, fingerprint_field, fetch_status, fetch_url_final, and fetch_url_final_ip.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Do not make downstream LLM templates require a URL field unless the upstream source schema or web_scrape schema guarantees that field; if the original URL is required, preserve and guarantee that source field upstream.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "fetch_url_final is a persistence-safe rendering of the final URL (userinfo/fragment stripped, known-sensitive query values fingerprinted, query re-encoded) — use it to identify the fetched resource, not to re-fetch it.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "If validation says a downstream URL field is missing, do not patch web_scrape guaranteed_fields by guess; repair the producer schema, add an explicit mapper, or narrow the downstream template requirements.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "http.abuse_contact and http.scraping_reason are mandatory and recorded in the audit trail — operator must declare them, not the model.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "If the user-facing output should exclude raw scraped content, route the final path through field_mapper with select_only: true before the sink; a sink name or output name is not cleanup.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "A validator-valid direct route from web_scrape or an LLM to the sink is still incomplete when raw scraped-content cleanup is required; insert or restore the final field_mapper before the sink.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "If scraped public internet content flows into an LLM, surface prompt-injection shielding as an important recommendation.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Recommend an available authorized prompt-injection shield; use azure_prompt_shield only when discovery lists it, or use the deployment's equivalent when available.",
+                        requires_tools=frozenset({"list_transforms"}),
+                    ),
+                    ComposerHint(
+                        "Recommendation is not permission to add a node; do not substitute azure_content_safety; do not insert it automatically unless requested or policy-required.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "If no prompt shield is authorized, make the direct public-content-to-LLM routing reviewable with a pipeline_decision requirement on the LLM node using user_term prompt_injection_shield_recommendation.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "For prompt-injection shielding recommendations, do not add passthrough, placeholder, no-op, or renamed utility nodes to imply protection; recommendation prose is not a graph step.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         if issue_code != "web_scrape.content.compact_text":
@@ -1146,8 +1207,10 @@ class WebScrapeTransform(BaseTransform):
         *,
         tool_name: str,
         config_snapshot: Mapping[str, object],
-    ) -> tuple[str, ...]:
-        hints: list[str] = []
+    ) -> tuple[ComposerHint, ...]:
+        from elspeth.contracts.plugin_assistance import ComposerHint
+
+        hints: list[ComposerHint] = []
         # format=text with whitespace separator → flag the compact_text issue.
         if "format" not in config_snapshot or "text_separator" not in config_snapshot:
             return ()
@@ -1157,8 +1220,11 @@ class WebScrapeTransform(BaseTransform):
         # text_separator is str per WebScrapeConfig schema (Tier-2 type contract)
         if "\n" not in sep:  # type: ignore[operator]
             hints.append(
-                "format: 'text' with a non-newline text_separator collapses page lines into one string. "
-                "Downstream line_explode cannot recover boundaries. Either set text_separator: '\\n' or switch format: 'markdown'."
+                ComposerHint(
+                    "format: 'text' with a non-newline text_separator collapses page lines into one string. "
+                    "Downstream line_explode cannot recover boundaries. Either set text_separator: '\\n' or switch format: 'markdown'.",
+                    requires_tools=frozenset(),
+                )
             )
         return tuple(hints)
 

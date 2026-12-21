@@ -308,12 +308,12 @@ class TestStep3DiscoveryTierMigration:
             "description": (
                 "List available source plugins. Each entry carries its full `config_fields` "
                 "(name, type, required, description, default per option), usage guidance, "
-                "`composer_hints`, and `secret_requirements` — not just a name and blurb. "
+                "and `secret_requirements`. "
                 "The result's `prohibited` array names any source categorically banned from "
                 "the web authoring surface by security policy, with its closed reason and "
                 "explanation — cite it when a user asks why a specific plugin is unavailable. "
                 "The request's `authoring_aids.discovery_digest` is the plugin index: call this listing "
-                "only for a fact it lacks. get_plugin_schema gives a chosen plugin's option contract."
+                "only for a fact it lacks. Call get_plugin_schema for a chosen plugin's option contract and hints."
             ),
             "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
         }
@@ -354,12 +354,12 @@ class TestStep3DiscoveryTierMigration:
             "description": (
                 "List available sink plugins. Each entry carries its full `config_fields` "
                 "(name, type, required, description, default per option), usage guidance, "
-                "`composer_hints`, and `secret_requirements` — not just a name and blurb. "
+                "and `secret_requirements`. "
                 "The result's `prohibited` array names any sink categorically banned from "
                 "the web authoring surface by security policy, with its closed reason and "
                 "explanation — cite it when a user asks why a specific plugin is unavailable. "
                 "The request's `authoring_aids.discovery_digest` is the plugin index: call this listing "
-                "only for a fact it lacks. get_plugin_schema gives a chosen plugin's option contract."
+                "only for a fact it lacks. Call get_plugin_schema for a chosen plugin's option contract and hints."
             ),
             "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
         }
@@ -435,9 +435,8 @@ class TestStep3DiscoveryTierMigration:
                 "Retrieve plugin-owned guidance for a source, transform, or sink. "
                 "Two modes by ``issue_code``:\n"
                 "  * Omit ``issue_code`` (or pass null) to get discovery-time guidance "
-                "    — a `summary` of the plugin and its `composer_hints`. (The same hints "
-                "    are also carried on list_sources / list_sinks / "
-                "    get_plugin_schema responses; this tool is the explicit path.) `examples` "
+                "    — a `summary` of the plugin and its `composer_hints`. "
+                "get_plugin_schema also returns these hints for the chosen plugin. `examples` "
                 "    may also be populated in this mode — it is plugin-defined, not exclusive "
                 "    to failure mode.\n"
                 "  * Pass an ``issue_code`` (validators emit these as requirement_code "

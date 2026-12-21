@@ -13,7 +13,7 @@ from elspeth.contracts import CallType, Determinism, PluginSchema
 from elspeth.contracts.contexts import SinkContext
 from elspeth.contracts.diversion import SinkWriteResult
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.plugin_semantics import InputSemanticRequirements
 from elspeth.contracts.sink import OutputValidationResult
 from elspeth.contracts.sink_effects import (
@@ -82,7 +82,7 @@ class TextSink(BaseSink):
     name = "text"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:e1f45b3dd430936a"
+    source_file_hash: str | None = "sha256:ae7267acdd4eb477"
     config_model = TextSinkConfig
     supports_resume = True
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
@@ -368,12 +368,30 @@ class TextSink(BaseSink):
                 issue_code=None,
                 summary="Write one configured string field per row as canonical LF-delimited text.",
                 composer_hints=(
-                    "Set field to the configured field whose value should become each output line; every accepted value must be a string.",
-                    "Text values containing CR or LF are rejected rather than escaped, so one input row always maps to exactly one output record.",
-                    "To write multiline values, put line_explode in front and set field to its output_field; values containing CR or LF divert, while single-line values can still publish.",
-                    "Choose only utf-8, ascii, latin-1, or cp1252; values not representable in the configured encoding are diverted without leaking their content.",
-                    "Use mode: append with collision_policy: append_or_create for append/resume; existing bytes must decode cleanly and end with canonical LF.",
-                    "Text is not a generic failure sink because it deliberately writes only one configured field and cannot preserve a rejected row losslessly.",
+                    ComposerHint(
+                        "Set field to the configured field whose value should become each output line; every accepted value must be a string.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Text values containing CR or LF are rejected rather than escaped, so one input row always maps to exactly one output record.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "To write multiline values, put line_explode in front and set field to its output_field; values containing CR or LF divert, while single-line values can still publish.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Choose only utf-8, ascii, latin-1, or cp1252; values not representable in the configured encoding are diverted without leaking their content.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use mode: append with collision_policy: append_or_create for append/resume; existing bytes must decode cleanly and end with canonical LF.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Text is not a generic failure sink because it deliberately writes only one configured field and cannot preserve a rejected row losslessly.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None

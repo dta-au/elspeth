@@ -2933,7 +2933,7 @@ async def test_auto_equal_shaped_candidate_with_profile_objection_retains_valida
     assert response.success
     assert not response.validation.is_valid
     assert any(entry.error_code == "profile_complete_state_rejected" for entry in response.validation.errors)
-    assert not any("unchanged" in hint for hint in response.post_call_hints)
+    assert not any("unchanged" in hint.text for hint in response.post_call_hints)
     assert await harness.sessions.list_composition_proposals(UUID(harness.session_id)) == []
 
 
@@ -3004,7 +3004,7 @@ async def test_semantic_admission_across_incremental_mutation_families(
         assert payload["affected_nodes"] == []
         assert "validation_delta" not in payload
         assert "applied_component" not in payload
-        assert any("unchanged" in hint for hint in payload["post_call_hints"])
+        assert any("unchanged" in hint["text"] for hint in payload["post_call_hints"])
 
 
 @pytest.mark.asyncio
@@ -3672,10 +3672,10 @@ async def test_complete_auto_same_bytes_new_source_authority_is_published(tmp_pa
     assert invocation.status is ComposerToolStatus.SUCCESS
     response = batches[0][0].response
     assert response.updated_state is result.state
-    assert not any("unchanged" in hint for hint in response.post_call_hints)
+    assert not any("unchanged" in hint.text for hint in response.post_call_hints)
     feedback = json.loads(_persisted_tool_content(harness, invocation.tool_call_id))
     assert feedback["version"] == current.version + 1
-    assert not any("unchanged" in hint for hint in feedback.get("post_call_hints", ()))
+    assert "post_call_hints" not in feedback
     with harness.engine.connect() as conn:
         blobs = conn.execute(select(blobs_table)).all()
     assert len(blobs) == 2
