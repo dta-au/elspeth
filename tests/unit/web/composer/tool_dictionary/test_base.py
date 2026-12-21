@@ -12,7 +12,7 @@ import pytest
 from scripts.cicd.check_composer_tool_dictionary import base_witness_reader, compare_named_base
 
 from elspeth.web.composer.tool_dictionary.checker import BacklogMismatch, RegistrarSnapshot, check_inventory
-from elspeth.web.composer.tool_dictionary.owners import PythonOwnerRef, SymbolRef, ToolId
+from elspeth.web.composer.tool_dictionary.owners import REGISTRAR_OWNERS, PythonOwnerRef, SymbolRef, ToolId
 from elspeth.web.composer.tool_dictionary.records import ClaimRef, InventoryVerdict, RequirementKind, evaluate_inventory
 from elspeth.web.composer.tool_dictionary.yaml_contracts import (
     EntryDocument,
@@ -66,19 +66,23 @@ def _envelope(*variants: str, tool: str = "set_metadata", case_id: str = "empty_
 
 
 def _metadata_snapshot() -> RegistrarSnapshot:
-    owner = PythonOwnerRef(SymbolRef("elspeth.web.composer.tools._dispatch", "get_tool_definitions"))
     return RegistrarSnapshot(
         declared=("set_metadata",),
         async_names=(),
-        mcp=(),
+        mcp=("set_metadata",),
         planner=(),
         declared_kinds=(("set_metadata", ToolKind.MUTATION),),
         discovery=(),
-        web_none=(),
-        web_strict=(),
+        web_none=("set_metadata",),
+        web_strict=("set_metadata",),
         planner_none=(),
         planner_strict=(),
-        owner_refs=(owner, owner, owner, owner),
+        owner_refs=REGISTRAR_OWNERS,
+        flat=("set_metadata",),
+        dispatch_kinds=(("set_metadata", ToolKind.MUTATION),),
+        mcp_management=(),
+        planner_discovery=(),
+        proposal=("set_metadata",),
     )
 
 

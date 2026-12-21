@@ -8,8 +8,8 @@ from enum import StrEnum
 from pathlib import Path, PurePosixPath
 
 from elspeth.composer_mcp import server
-from elspeth.web.composer import pipeline_planner
-from elspeth.web.composer.tools import _dispatch, _registry
+from elspeth.web.composer import pipeline_commit, pipeline_planner, provider_gateway, tool_batch
+from elspeth.web.composer.tools import _dispatch, _registry, discovery, sessions
 
 
 class Registrar(StrEnum):
@@ -123,7 +123,35 @@ class NestedAstOwner:
     line: int
 
 
+REGISTRAR_OWNERS = (
+    PythonOwnerRef(SymbolRef("elspeth.web.composer.tools._registry", "_REGISTERED_TOOLS")),
+    PythonOwnerRef(SymbolRef("elspeth.web.composer.tools._dispatch", "get_tool_definitions")),
+    PythonOwnerRef(SymbolRef("elspeth.composer_mcp.server", "_build_tool_defs")),
+    PythonOwnerRef(SymbolRef("elspeth.web.composer.pipeline_planner", "planner_terminal_tool_definition")),
+)
+
+DIRECT = PythonOwnerRef(SymbolRef(_dispatch.__name__, "execute_tool"))
+DISCOVERY = PythonOwnerRef(SymbolRef(_dispatch.__name__, "execute_discovery_tool_with_context"))
+WEB_LIST = PythonOwnerRef(SymbolRef(provider_gateway.__name__, "composer_loop_tool_definitions"))
+WEB_CALL = PythonOwnerRef(SymbolRef(tool_batch.__name__, "run_tool_batch"))
+PLANNER_LIST = PythonOwnerRef(SymbolRef(pipeline_planner.__name__, "planner_tool_definitions"))
+PLANNER_CALL = PythonOwnerRef(SymbolRef(pipeline_planner.__name__, "_plan_pipeline_inner"))
+MCP_CALL = PythonOwnerRef(SymbolRef(server.__name__, "_dispatch_tool"))
+PROPOSAL = PythonOwnerRef(SymbolRef(discovery.__name__, "is_proposal_eligible_tool"))
+COMMIT = PythonOwnerRef(SymbolRef(pipeline_commit.__name__, "prepare_pipeline_proposal_commit"))
+RETRY = PythonOwnerRef(SymbolRef(sessions.__name__, "_execute_set_pipeline"))
+
 _CLOSED_OWNERS: dict[SymbolRef, object] = {
+    DIRECT.symbol: _dispatch.execute_tool,
+    DISCOVERY.symbol: _dispatch.execute_discovery_tool_with_context,
+    WEB_LIST.symbol: provider_gateway.composer_loop_tool_definitions,
+    WEB_CALL.symbol: tool_batch.run_tool_batch,
+    PLANNER_LIST.symbol: pipeline_planner.planner_tool_definitions,
+    PLANNER_CALL.symbol: pipeline_planner._plan_pipeline_inner,
+    MCP_CALL.symbol: server._dispatch_tool,
+    PROPOSAL.symbol: discovery.is_proposal_eligible_tool,
+    COMMIT.symbol: pipeline_commit.prepare_pipeline_proposal_commit,
+    RETRY.symbol: sessions._execute_set_pipeline,
     SymbolRef("elspeth.web.composer.tools._registry", "_REGISTERED_TOOLS"): _registry._REGISTERED_TOOLS,
     SymbolRef("elspeth.web.composer.tools._dispatch", "get_tool_definitions"): _dispatch.get_tool_definitions,
     SymbolRef("elspeth.composer_mcp.server", "_build_tool_defs"): server._build_tool_defs,

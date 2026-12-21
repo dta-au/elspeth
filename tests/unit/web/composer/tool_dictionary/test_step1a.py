@@ -146,6 +146,39 @@ def test_g4_duplicate_registrar_name() -> None:
         check_inventory(changed, _entries(), parse_backlog(BACKLOG))
 
 
+def test_g4_rejects_surface_drift_even_when_all_entries_still_exist() -> None:
+    snapshot = snapshot_live_registrars()
+    entries = _entries()
+    backlog = parse_backlog(BACKLOG)
+    check_inventory(snapshot, entries, backlog)
+    for field, names in {
+        "web_none": snapshot.web_none,
+        "web_strict": snapshot.web_strict,
+        "planner_none": snapshot.planner_none,
+        "planner_strict": snapshot.planner_strict,
+        "mcp": snapshot.mcp,
+        "discovery": snapshot.discovery,
+        "proposal": snapshot.proposal,
+    }.items():
+        foreign = "request_advisor_hint" if field == "mcp" else "foreign_tool"
+        for drift in (names[1:], (*names, foreign), (*names, names[0]), names[::-1], (foreign, *names[1:])):
+            with pytest.raises(ValueError, match=field):
+                check_inventory(replace(snapshot, **{field: drift}), entries, backlog)
+
+
+def test_g4_rejects_conflicting_origins_and_swapped_owner_refs() -> None:
+    snapshot = snapshot_live_registrars()
+    a, b, c, d = snapshot.owner_refs
+    for changed in (
+        replace(snapshot, owner_refs=(b, a, c, d)),
+        replace(snapshot, owner_refs=(a, b, c, replace(d, selector=("other",)))),
+        replace(snapshot, async_names=(*snapshot.async_names, "set_metadata")),
+        replace(snapshot, planner=(*snapshot.planner, "request_advisor_hint")),
+    ):
+        with pytest.raises(ValueError, match=r"owner|origin"):
+            check_inventory(changed, _entries(), parse_backlog(BACKLOG))
+
+
 def test_g4_omitted_registrar() -> None:
     snapshot = snapshot_live_registrars()
     changed = replace(snapshot, planner=())

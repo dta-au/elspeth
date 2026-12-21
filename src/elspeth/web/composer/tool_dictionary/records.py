@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Literal
 
-from elspeth.web.composer.tool_dictionary.eligibility import EntryMember, SurfaceKey, ToolEligibility
+from elspeth.web.composer.tool_dictionary.eligibility import EntryMember, SurfaceCapability, SurfaceKey, ToolEligibility
 from elspeth.web.composer.tool_dictionary.owners import (
     FactOwner,
     PassageOwnerRef,
@@ -173,6 +173,64 @@ class RequirementAssessment:
     requirement: Requirement
     outcome: ProofOutcome
     observations: tuple[ObservationRef, ...]
+
+
+class Scenario(StrEnum):
+    PARTICIPATION = "participation"
+    EXCLUDED = "excluded"
+    SIBLING = "sibling"
+    ADMITTED = "admitted"
+    CONSTRAINT = "constraint"
+    REFUSAL = "refusal"
+    PRESENT = "present"
+    ABSENT = "absent"
+    SUCCESS = "success"
+    EQUAL_CONTENT = "equal-content"
+    LIFECYCLE = "lifecycle"
+    AUDIT = "audit"
+    IDENTITY = "identity"
+    TEACHING = "teaching"
+    WIDENING = "widening"
+    REVIEWED = "reviewed"
+
+
+@dataclass(frozen=True, slots=True)
+class ProofCell:
+    """One independently derived obligation, including its projection or constraint path."""
+
+    tool: ToolId
+    surface: SurfaceKey
+    capability: SurfaceCapability
+    kind: RequirementKind
+    scenario: Scenario
+    subject: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class Binding:
+    cell: ProofCell
+    requirement: Requirement
+
+
+@dataclass(frozen=True, slots=True)
+class WitnessAssessment:
+    witness: DivergenceWitness
+    reproduced: bool
+    conforms: bool
+
+
+@dataclass(frozen=True, slots=True)
+class FloorAssessment:
+    """Coverage of the submitted evidence only. No production qualification authority."""
+
+    missing: tuple[ProofCell, ...]
+    outstanding: tuple[ClaimRef, ...]
+    divergent: bool
+    shared_framing: bool
+
+    @property
+    def complete(self) -> bool:
+        return not (self.missing or self.outstanding or self.divergent)
 
 
 @dataclass(frozen=True, slots=True)
