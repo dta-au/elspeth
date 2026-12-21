@@ -1718,6 +1718,48 @@ def test_sdk_image_echo_cannot_be_copied_by_replay_or_verify(mode: RunMode, echo
         assert encoded not in "".join(json.dumps(comparisons[0]["live_error_data"]).split())
 
 
+def test_sdk_image_noncanonical_metadata_records_bounded_refusal() -> None:
+    image = ImagePart.from_bytes(format="png", data=PNG_BYTES, blob_ref=None)
+    # SDK Python dumps can include native bytes. The general recorder can encode
+    # them, but the image policy must first admit the exact submitted evidence.
+    response = ModelResponse(
+        model="provider-model",
+        choices=[
+            {
+                "message": {"role": "assistant", "content": "answer"},
+                "finish_reason": "stop",
+                "provider_specific_fields": {"signature": b"private-provider-marker"},
+            }
+        ],
+        usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "cost": 0.25},
+    )
+    assert response.model_dump()["choices"][0]["provider_specific_fields"]["signature"] == b"private-provider-marker"
+    sdk = FakeOpenAIClient(response=response)
+    execution = FakeExecutionRepository()
+    events: list[ExternalCallCompleted] = []
+    client = AuditedLLMClient(
+        **mock_audit_authority(),
+        execution=execution,
+        state_id="state_123",
+        run_id="run_abc",
+        telemetry_emit=events.append,
+        underlying_client=sdk,
+        pricing_model="azure/gpt-4o",
+    )
+    with pytest.raises(LLMClientError) as caught:
+        client.chat_completion(model="gpt-4", messages=[ChatMessage(role="user", content=(image,))])
+    assert len(sdk.create_calls) == 1 and caught.value.call_id == "call-1" and not caught.value.retryable
+    (call,) = execution.recorded_calls
+    assert call["status"] is CallStatus.ERROR and call.get("response_data") is None
+    assert call["token_usage"] == TokenUsage(prompt_tokens=10, completion_tokens=5, reported_total=15)
+    error = call["error"].to_dict()
+    assert error["type"] == "ImageResponsePolicyError" and error["category"] == "response_processing"
+    assert error["pricing_model"] == "azure/gpt-4o" and error["provider_cost"] == 0.25
+    assert "private-provider-marker" not in json.dumps(error) + str(caught.value)
+    (event,) = events
+    assert event.status is CallStatus.ERROR and event.response_payload is None
+
+
 @pytest.mark.parametrize("unsafe_pricing_model", [False, True])
 def test_sdk_image_refusal_preserves_safe_pricing_evidence(unsafe_pricing_model: bool) -> None:
     image = ImagePart.from_bytes(format="png", data=PNG_BYTES, blob_ref=None)

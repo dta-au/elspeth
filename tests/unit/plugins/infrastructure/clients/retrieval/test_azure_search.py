@@ -389,6 +389,47 @@ class TestParseResponse:
         with pytest.raises(MalformedResponseError, match="missing 'value'"):
             provider._parse_response({}, min_score=0.0)
 
+    def test_skips_use_bounded_identifier_evidence_in_response_order(self) -> None:
+        data = {
+            "value": [
+                False,
+                {"id": {"nested": "provider-only"}},
+                {"id": ["provider-only"], "@search.score": "bad"},
+                {"id": "\ud800", "@search.score": 5},
+                {"id": 2**53, "@search.score": 5, "content": {}},
+                {"id": "Ω" * 128, "@search.score": 5, "content": ""},
+                {"@search.score": 5, "content": "unused", "\ud800": None},
+                {"id": "Ω" * 128, "content": "usable", "@search.score": 5, "section": "second"},
+            ]
+        }
+        with closing(self._make_provider()) as provider:
+            chunks, skipped = provider._parse_response(data, min_score=0.0)
+        (chunk,) = chunks
+        assert (chunk.source_id, chunk.content, chunk.metadata) == ("Ω" * 128, "usable", {"section": "second"})
+        assert skipped == [
+            {"reason": "invalid_item_type", "type": "bool"},
+            {"reason": "missing_score", "id_status": "invalid"},
+            {"reason": "invalid_score_type", "type": "str", "id_status": "invalid"},
+            {"reason": "missing_content", "id_status": "invalid"},
+            {"reason": "invalid_content_type", "type": "dict", "id_status": "invalid"},
+            {"reason": "empty_content", "id_status": "oversize"},
+            {"reason": "missing_id", "key_count": 3},
+        ]
+
+    def test_skip_identifier_budget_is_canonical_bytes_and_scrubs_whole_values(self) -> None:
+        identifiers = [None, 2**53 - 1, "Ω" * 127, "Ω" * 128, "\n" * 128, "https://example.invalid/?access_token=fixture"]
+        with closing(self._make_provider()) as provider:
+            chunks, skipped = provider._parse_response({"value": [{"id": item} for item in identifiers]}, min_score=0.0)
+        assert not chunks
+        assert skipped == [
+            {"reason": "missing_score", "id": None},
+            {"reason": "missing_score", "id": 2**53 - 1},
+            {"reason": "missing_score", "id": "Ω" * 127},
+            {"reason": "missing_score", "id_status": "oversize"},
+            {"reason": "missing_score", "id_status": "oversize"},
+            {"reason": "missing_score", "id_status": "redacted"},
+        ]
+
     def test_skips_items_without_score(self):
         provider = self._make_provider()
         response = {"value": [{"content": "text", "id": "doc1"}]}

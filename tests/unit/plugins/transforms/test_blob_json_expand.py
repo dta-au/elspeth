@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -936,6 +937,84 @@ def test_malformed_jsonl_line_names_the_line_number() -> None:
     assert result.reason["reason"] == "invalid_json"
     assert result.reason["phase"] == "jsonl_line"
     assert result.reason["line_number"] == 2
+
+
+@pytest.mark.parametrize("fmt", ["json", "jsonl"])
+def test_integer_digit_limit_is_a_value_level_error(fmt: str) -> None:
+    previous = sys.get_int_max_str_digits()
+    limit = sys.int_info.str_digits_check_threshold
+    record = b'{"value":' + b"7" * (limit + 1) + b"}"
+    body = b"[" + record + b"]" if fmt == "json" else b'{"value":1}\n\n' + record
+    try:
+        sys.set_int_max_str_digits(limit)
+        result = _run_blob(body, format=fmt, fields=["value"])
+    finally:
+        sys.set_int_max_str_digits(previous)
+
+    assert result.status == "error"
+    assert result.retryable is False
+    assert result.reason["reason"] == "invalid_json"
+    assert result.reason["error_type"] == "integer_digit_limit"
+    assert result.reason["error"] == "JSON integer exceeds the decoder digit limit"
+    if fmt == "jsonl":
+        assert result.reason["phase"] == "jsonl_line"
+        assert result.reason["line_number"] == 3
+    else:
+        assert result.reason["phase"] == "document"
+        assert "line_number" not in result.reason
+
+
+@pytest.mark.parametrize("fmt", ["json", "jsonl"])
+@pytest.mark.parametrize("number", ["1e999", "-1e999", "9007199254740992", "-9007199254740992"])
+def test_noncanonical_number_is_refused_only_when_projected(fmt: str, number: str) -> None:
+    record = ('{"keep":1,"extra":[{"nested":' + number + "}]}").encode()
+    body = b"[" + record + b"]" if fmt == "json" else record
+    ignored = _run_blob(body, format=fmt, fields=["keep"])
+    assert ignored.status == "success"
+    assert ignored.rows[0].to_dict()["keep"] == 1
+    assert "extra" not in ignored.rows[0].to_dict()
+
+    result = _run_blob(body, format=fmt, fields=["extra"])
+    assert result.status == "error"
+    assert result.retryable is False
+    assert result.reason["reason"] == "invalid_json"
+    assert result.reason["error_type"] == "number_out_of_range"
+    assert result.reason["error"] == "Projected JSON number is outside the canonical range"
+    assert result.reason["row_number"] == 1
+
+
+@pytest.mark.parametrize("fmt", ["json", "jsonl"])
+@pytest.mark.parametrize("extra", [rb'"\ud800"', rb'{"\udfff":1}', rb'["\udfff"]'])
+def test_noncanonical_text_is_refused_only_when_projected(fmt: str, extra: bytes) -> None:
+    record = rb'{"keep":"\ud83c\udf0d","extra":' + extra + b"}"
+    body = b"[" + record + b"]" if fmt == "json" else record
+    result = _run_blob(body, format=fmt, fields=["keep"])
+    assert result.status == "success"
+    assert result.rows[0].to_dict()["keep"] == "\U0001f30d"
+
+    refused = _run_blob(body, format=fmt, fields=["extra"])
+    assert refused.status == "error"
+    assert refused.retryable is False
+    assert refused.reason == {
+        "reason": "invalid_json",
+        "field": "blob_ref",
+        "blob_ref": _hash(body),
+        "error_type": "unencodable_text",
+        "error": "Projected JSON text cannot be encoded as UTF-8",
+        "row_number": 1,
+    }
+
+
+@pytest.mark.parametrize("fmt", ["json", "jsonl"])
+def test_canonical_numeric_boundaries_are_preserved(fmt: str) -> None:
+    record = b'{"low":-9007199254740991,"high":9007199254740991,"large":1e308}'
+    body = b"[" + record + b"]" if fmt == "json" else record
+    result = _run_blob(body, format=fmt, fields=["low", "high", "large"])
+    assert result.status == "success"
+    row = result.rows[0].to_dict()
+    assert type(row["low"]) is int and row["low"] == -(2**53 - 1)
+    assert type(row["high"]) is int and row["high"] == 2**53 - 1
+    assert type(row["large"]) is float and row["large"] == 1e308
 
 
 def test_undecodable_bytes_are_a_value_level_error() -> None:

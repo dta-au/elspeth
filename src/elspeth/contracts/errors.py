@@ -735,6 +735,7 @@ class TransformErrorReason(TypedDict):
         operation: Computation step that failed within a batch transform
         queries_completed: Number of queries completed before failure
         row_errors: List of per-row error entries
+        row_errors_omitted: Number of additional per-row errors beyond the retained entries
 
     Example usage:
         # API error with exception details
@@ -896,6 +897,7 @@ class TransformErrorReason(TypedDict):
     valid_count: NotRequired[int]  # Rows that passed validation within batch
     queries_completed: NotRequired[int]
     row_errors: NotRequired[list[RowErrorEntry]]
+    row_errors_omitted: NotRequired[int]
     output_file_id: NotRequired[str]  # Batch output file reference
     malformed_count: NotRequired[int]  # Count of malformed batch lines
     errors: NotRequired[list[str | ErrorDetail]]  # Error messages or structured errors

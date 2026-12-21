@@ -6,7 +6,7 @@ import math
 import re
 import urllib.parse
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, Self, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, Self, TypedDict, cast
 
 import httpx
 from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
@@ -15,10 +15,12 @@ from elspeth.contracts.call_data import HTTPCallRequest, RawCallPayload
 from elspeth.contracts.call_mode import CallModeSession, ReplaySSRFRequest
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import CallType, RunMode
+from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue, require_bearer_token, require_http_header_value
 from elspeth.contracts.malformed_response import MalformedResponseError, MalformedResponseReason, ResponseRefusedError
 from elspeth.contracts.probes import CollectionReadinessResult
 from elspeth.contracts.scheduler import TokenWorkItem
+from elspeth.contracts.secret_scrub import REDACTED_SECRET_TEXT, scrub_text_for_audit
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.core.security.web import (
     NetworkError,
@@ -44,6 +46,7 @@ if TYPE_CHECKING:
 _AZURE_SEARCH_MANAGED_IDENTITY_SUFFIX = ".search.windows.net"
 _AZURE_SEARCH_TOKEN_SCOPE = "https://search.azure.com/.default"
 _AZURE_FIELD_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
+_SKIP_ID_MAX_BYTES = 256
 
 AzureSearchAuthMode = Literal["api_key", "managed_identity"]
 
@@ -51,6 +54,36 @@ AzureSearchAuthMode = Literal["api_key", "managed_identity"]
 class _SearchAdmission(NamedTuple):
     chunks: list[RetrievalChunk]
     skipped_items: list[dict[str, Any]]
+
+
+class _RetainedSkipId(TypedDict):
+    id: str | int | None
+
+
+class _OmittedSkipId(TypedDict):
+    id_status: Literal["invalid", "oversize", "redacted"]
+
+
+def _skip_id(value: object) -> _RetainedSkipId | _OmittedSkipId:
+    """Keep a complete, safe identifier or explain its absence. Never persist a prefix."""
+    if value is None:
+        return {"id": None}
+    if type(value) is int and -(2**53) < value < 2**53:
+        return {"id": value}
+    if type(value) is not str or not value:
+        return {"id_status": "invalid"}
+    # Each code point costs at least one byte plus the enclosing quotes.
+    if len(value) > _SKIP_ID_MAX_BYTES - 2:
+        return {"id_status": "oversize"}
+    try:
+        size = len(canonical_json(value).encode("utf-8"))
+    except ValueError:
+        return {"id_status": "invalid"}
+    if size > _SKIP_ID_MAX_BYTES:
+        return {"id_status": "oversize"}
+    if scrub_text_for_audit(value) == REDACTED_SECRET_TEXT:
+        return {"id_status": "redacted"}
+    return {"id": value}
 
 
 def _search_results(response: Mapping[str, object]) -> list[object]:
@@ -586,14 +619,14 @@ class AzureSearchProvider:
             # not score is a recorded skip, never ranked on its BM25 score.
             raw_score = item.get(self._score_key)
             if raw_score is None:
-                skipped_items.append({"reason": "missing_score", "id": item_id})
+                skipped_items.append({"reason": "missing_score", **_skip_id(item_id)})
                 continue
 
             # Tier 3 boundary: validate score type before arithmetic.
             # Azure returns JSON — score could be string, bool, list, etc.
             # bool check required because isinstance(True, int) is True in Python.
             if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
-                skipped_items.append({"reason": "invalid_score_type", "id": item_id, "type": type(raw_score).__name__})
+                skipped_items.append({"reason": "invalid_score_type", **_skip_id(item_id), "type": type(raw_score).__name__})
                 continue
 
             normalized_score = self._normalize_score(raw_score)
@@ -602,13 +635,13 @@ class AzureSearchProvider:
 
             content = item.get(content_field)
             if content is None:
-                skipped_items.append({"reason": "missing_content", "id": item_id})
+                skipped_items.append({"reason": "missing_content", **_skip_id(item_id)})
                 continue
             if not isinstance(content, str):
-                skipped_items.append({"reason": "invalid_content_type", "id": item_id, "type": type(content).__name__})
+                skipped_items.append({"reason": "invalid_content_type", **_skip_id(item_id), "type": type(content).__name__})
                 continue
             if not content:
-                skipped_items.append({"reason": "empty_content", "id": item_id})
+                skipped_items.append({"reason": "empty_content", **_skip_id(item_id)})
                 continue
 
             source_id = item_id or item.get("@search.documentId")
@@ -616,7 +649,7 @@ class AzureSearchProvider:
                 # No identifier available — skip rather than fabricate "unknown".
                 # "record what we didn't get": absence is captured by the count
                 # gap between results returned and chunks emitted.
-                skipped_items.append({"reason": "missing_id", "keys": list(item.keys())})
+                skipped_items.append({"reason": "missing_id", "key_count": len(item)})
                 continue
 
             # The embedding (vector_field) and Azure's @search.* annotations are

@@ -526,7 +526,7 @@ files:
   src/elspeth/plugins/transforms/batch_rank.py:
     dict[str, Any]: 2
   src/elspeth/plugins/transforms/batch_replicate.py:
-    dict[str, Any]: 4
+    dict[str, Any]: 3
   src/elspeth/plugins/transforms/batch_stats.py:
     dict[str, Any]: 2
   src/elspeth/plugins/transforms/batch_threshold_summary.py:
@@ -1073,6 +1073,6 @@ totals:
   Mapping[str, object]: 321
   MutableMapping[str, Any]: 9
   boundary: 67
-  dict[str, Any]: 891
+  dict[str, Any]: 890
   dict[str, object]: 393
-  soft: 2346
+  soft: 2345
