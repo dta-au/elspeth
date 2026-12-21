@@ -156,7 +156,7 @@ def test_output_omitted_options_and_empty_object_take_distinct_paths(
         assert omitted.value.category is ToolArgumentErrorCategory.SCHEMA_SHAPE
         assert (omitted.value.actual_type, omitted.value.code, omitted.value.schema_violations) == (
             "invalid_schema",
-            "SCHEMA_VALIDATION",
+            "schema_validation",
             (SchemaViolation((field,), SchemaViolationCode.MISSING),),
         )
     else:

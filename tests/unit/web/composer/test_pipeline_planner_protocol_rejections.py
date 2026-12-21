@@ -126,7 +126,7 @@ def test_parser_classifies_over_cap_batch_as_tool_calls_exhausted() -> None:
     with pytest.raises(PipelinePlannerError, match="per-turn tool call limit") as caught:
         _parse_response_tool_calls(response, max_tool_calls=3, dialect=ToolContractDialect.NONE, sent_tool_names=frozenset())
 
-    assert caught.value.code == "TOOL_CALLS_EXHAUSTED"
+    assert caught.value.code == "tool_calls_exhausted"
 
 
 @pytest.mark.asyncio
@@ -151,7 +151,7 @@ async def test_over_cap_batch_reaches_the_tool_call_cap_disposition(
             model_overrides=overrides,
         )
 
-    assert caught.value.code == "TOOL_CALLS_EXHAUSTED"
+    assert caught.value.code == "tool_calls_exhausted"
     assert freeform_planner_progress_reason(caught.value.code) == "tool_call_cap_exceeded"
     assert len(completion.requests) == 1
     # The provider call is still audited even though the loop never runs.
@@ -205,7 +205,7 @@ async def test_terminal_batched_with_discovery_is_repaired_without_dispatch(
     for reply in replies:
         content = json.loads(reply["content"])
         assert content["success"] is False
-        assert content["error_code"] == "TERMINAL_CALL_NOT_ALONE"
+        assert content["error_code"] == "terminal_call_not_alone"
         assert "emit_pipeline_proposal must be the only tool call" in content["message"]
     first_attempt = recorder.planner_attempts[0]
     assert first_attempt.outcome is ComposerPlannerAttemptOutcome.GUARD_FIRED
@@ -230,7 +230,7 @@ async def test_terminal_batched_with_discovery_spends_repair_budget_then_termina
             repair_budget=0,
         )
 
-    assert caught.value.code == "REPAIR_EXHAUSTED"
+    assert caught.value.code == "repair_exhausted"
     assert len(completion.requests) == 1
     (candidate,) = recorder.private_candidates
     assert type(candidate.status) is str and candidate.status == "received_not_dispatched"
@@ -309,7 +309,7 @@ async def test_unusable_hatch_turn_reraises_the_original_exhaustion(
             model_overrides=model_overrides,
         )
 
-    assert caught.value.code == "REPAIR_EXHAUSTED"
+    assert caught.value.code == "repair_exhausted"
     assert len(completion.requests) == 2
     assert completion.requests[1]["model"] == "openrouter/advisor-under-test"
     assert recorder.invocations == ()
@@ -730,7 +730,7 @@ async def test_terminal_text_block_with_extra_metadata_requests_a_fresh_proposal
     assert retried["messages"] == [*initial["messages"], {"role": "user", "content": _MALFORMED_NOTICE}]
     refused_call, accepted_call = recorder.llm_calls
     assert refused_call.status is ComposerLLMCallStatus.MALFORMED_RESPONSE
-    assert refused_call.error_message == "MALFORMED_RESPONSE"
+    assert refused_call.error_message == "malformed_response"
     refused, accepted = recorder.planner_attempts
     assert refused.phase is ComposerPlannerAttemptPhase.RESPONSE
     assert refused.outcome is ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE
@@ -1078,7 +1078,7 @@ async def test_parse_time_malformed_response_is_audited_and_rerequested_without_
     assert first_call.planner_policy_hash == _budget().audit_hash
     assert first_call.planner_call_ordinal == 1
     assert first_call.error_class == "PipelinePlannerError"
-    assert first_call.error_message == "MALFORMED_RESPONSE"
+    assert first_call.error_message == "malformed_response"
     assert second_call.planner_call_ordinal == 2
     assert second_call.status is ComposerLLMCallStatus.SUCCESS
 
@@ -1154,7 +1154,7 @@ async def test_length_finish_below_cap_with_unparseable_arguments_is_repaired_as
     assert first_call.max_completion_tokens_requested == 800
     assert first_call.completion_tokens == 640
     assert first_call.finish_reason == "length"
-    assert first_call.error_message == "RESPONSE_TRUNCATED"
+    assert first_call.error_message == "response_truncated"
     notices = [message["content"] for message in completion.requests[1]["messages"] if message["role"] == "user"]
     assert any("cut off at the output token limit" in notice for notice in notices)
     assert recorder.planner_attempts[0].outcome is ComposerPlannerAttemptOutcome.TRUNCATED
@@ -1185,7 +1185,7 @@ async def test_at_cap_tool_call_parse_failure_keeps_visible_reply_and_repairs(tm
         first_call = recorder.llm_calls[0]
         assert first_call.completion_tokens == first_call.max_completion_tokens_requested == 800
         assert first_call.finish_reason == "tool_calls"
-        assert first_call.error_message == "RESPONSE_TRUNCATED"
+        assert first_call.error_message == "response_truncated"
         attempt = recorder.planner_attempts[0]
         assert attempt.phase is ComposerPlannerAttemptPhase.REPAIR
         assert attempt.outcome is ComposerPlannerAttemptOutcome.TRUNCATED
@@ -1212,10 +1212,10 @@ async def test_unparseable_arguments_below_cap_without_length_finish_are_rereque
     with pytest.raises(PipelinePlannerError) as caught:
         await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder)
 
-    assert caught.value.code == "MALFORMED_RESPONSE"
+    assert caught.value.code == "malformed_response"
     assert len(completion.requests) == 3
     assert len(completion.requests) == pipeline_planner._RESPONSE_REREQUEST_BUDGET + 1
-    assert [call.error_message for call in recorder.llm_calls] == ["MALFORMED_RESPONSE"] * 3
+    assert [call.error_message for call in recorder.llm_calls] == ["malformed_response"] * 3
     assert [attempt.led_to for attempt in recorder.planner_attempts] == [
         ComposerPlannerAttemptLedTo.CONTINUE,
         ComposerPlannerAttemptLedTo.CONTINUE,
@@ -1316,7 +1316,7 @@ async def test_prose_and_malformed_responses_spend_one_rerequest_budget(tmp_path
         assert _UNADMITTED_ARGUMENT_TEXT not in hatch_messages
     else:
         assert caught is not None
-        assert caught.value.code == "MALFORMED_RESPONSE"
+        assert caught.value.code == "malformed_response"
 
 
 @pytest.mark.asyncio
@@ -1328,7 +1328,7 @@ async def test_malformed_response_exhaustion_retains_terminal_code(tmp_path: Pat
     with pytest.raises(PipelinePlannerError) as caught:
         await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion)
 
-    assert caught.value.code == "MALFORMED_RESPONSE"
+    assert caught.value.code == "malformed_response"
 
 
 def _length_stopped_tool_response(tmp_path: Path, *, discovery: bool = False) -> _Response:
@@ -1357,7 +1357,7 @@ async def test_length_stopped_parseable_calls_are_discarded_before_dispatch(
     assert [call.planner_call_ordinal for call in recorder.llm_calls] == [1, 2]
     assert recorder.llm_calls[0].finish_reason == "length"
     assert recorder.llm_calls[0].status is ComposerLLMCallStatus.MALFORMED_RESPONSE
-    assert recorder.llm_calls[0].error_message == "RESPONSE_TRUNCATED"
+    assert recorder.llm_calls[0].error_message == "response_truncated"
     assert recorder.planner_attempts[0].outcome is ComposerPlannerAttemptOutcome.TRUNCATED
     assert recorder.planner_attempts[0].led_to is ComposerPlannerAttemptLedTo.REPAIR
     assert recorder.planner_attempts[-1].outcome is ComposerPlannerAttemptOutcome.ACCEPTED
@@ -1387,7 +1387,7 @@ async def test_length_stopped_parseable_proposal_never_reaches_the_finalizer_wit
             candidate_finalizer=finalize,
         )
 
-    assert caught.value.code == "REPAIR_EXHAUSTED"
+    assert caught.value.code == "repair_exhausted"
     assert finalized == []
     assert len(recorder.llm_calls) == 1
     assert recorder.invocations == ()
@@ -1432,12 +1432,12 @@ async def test_length_stop_repair_keeps_the_original_deadline_and_audits_every_a
             lifecycle=_lifecycle(events),
         )
 
-    assert caught.value.code == "TIMEOUT"
+    assert caught.value.code == "timeout"
     assert events[-1] == "settled:failed"
     assert calls == (1 if expired_on_reply else 2)
     assert len(recorder.llm_calls) == calls
     assert [call.planner_call_ordinal for call in recorder.llm_calls] == list(range(1, calls + 1))
-    assert recorder.llm_calls[0].error_message == "RESPONSE_TRUNCATED"
+    assert recorder.llm_calls[0].error_message == "response_truncated"
     if not expired_on_reply:
         assert recorder.llm_calls[1].status is ComposerLLMCallStatus.TIMEOUT
     assert recorder.invocations == ()
@@ -1481,10 +1481,10 @@ async def test_reasoning_only_length_stop_spends_the_shared_repair_budget(
             model_overrides={"timeout_seconds": 300.0},
         )
 
-    assert caught.value.code == "REPAIR_EXHAUSTED"
+    assert caught.value.code == "repair_exhausted"
     assert len(completion.requests) == 2
     assert [call.planner_call_ordinal for call in recorder.llm_calls] == [1, 2]
     assert all(call.completion_tokens == 800 for call in recorder.llm_calls)
     assert all(call.reasoning_tokens == 800 for call in recorder.llm_calls)
-    assert all(call.error_message == "RESPONSE_TRUNCATED" for call in recorder.llm_calls)
+    assert all(call.error_message == "response_truncated" for call in recorder.llm_calls)
     assert recorder.invocations == ()

@@ -45,7 +45,7 @@ def _unsuccessful_invocation(audit: DispatchAudit, state: CompositionState, stat
                 argument="set_pipeline arguments",
                 expected="pipeline arguments object",
                 actual_type="invalid_schema",
-                code="SCHEMA_VALIDATION",
+                code="schema_validation",
                 category=ToolArgumentErrorCategory.SCHEMA_SHAPE,
             )
             return finish_arg_error(

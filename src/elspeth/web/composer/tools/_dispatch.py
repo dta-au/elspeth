@@ -618,7 +618,7 @@ def _schema_tool_argument_error(tool_name: str, errors: list[ValidationError], s
         argument=f"{tool_name} arguments",
         expected=f"object conforming to {_schema_argument_model_name(tool_name)} ({_schema_error_summary(error)})",
         actual_type="invalid_schema",
-        code="SCHEMA_VALIDATION",
+        code="schema_validation",
         category=_schema_error_category(error),
         schema_violations=_schema_violations(schema, errors),
     )
@@ -1063,7 +1063,7 @@ def execute_discovery_tool_with_context(
             argument="tool_name",
             expected="a declared read-only discovery tool",
             actual_type="mutation_or_unknown",
-            code="DISCOVERY_ONLY",
+            code=ToolArgumentErrorCategory.DISCOVERY_ONLY.value,
         )
     argument_error = _validate_tool_arguments(tool_name, arguments, state, raise_on_error=True)
     assert argument_error is None

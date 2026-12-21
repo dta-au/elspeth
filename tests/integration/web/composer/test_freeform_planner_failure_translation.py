@@ -878,12 +878,12 @@ def test_complete_multi_clause_request_enters_empty_pipeline_planner(
         # malformed reply spends it — so every nudged attempt AND the hatch
         # call land as durable audit evidence alongside the terminal
         # MALFORMED_RESPONSE.
-        (_malformed_completion, 502, "invalid_provider_response", "MALFORMED_RESPONSE", _RESPONSE_REREQUEST_BUDGET + 2, 0),
-        (_timeout_completion, 504, "provider_timeout", "TIMEOUT", 1, 0),
+        (_malformed_completion, 502, "invalid_provider_response", "malformed_response", _RESPONSE_REREQUEST_BUDGET + 2, 0),
+        (_timeout_completion, 504, "provider_timeout", "timeout", 1, 0),
         # LiteLLM API errors are the declared retryable provider failure, so
         # every configured physical attempt must be present in the audit.
-        (_provider_error_completion, 503, "provider_unavailable", "PROVIDER_ERROR", 3, 0),
-        (_cost_unavailable_completion, 503, "cost_unavailable", "COST_UNAVAILABLE", 1, 0),
+        (_provider_error_completion, 503, "provider_unavailable", "provider_error", 3, 0),
+        (_cost_unavailable_completion, 503, "cost_unavailable", "cost_unavailable", 1, 0),
     ],
     ids=["malformed", "timeout", "provider_error", "cost_unavailable"],
 )
@@ -943,8 +943,8 @@ def test_send_message_freeform_planner_failure_is_translated(
     assert len(_llm_audit_rows(engine)) == expected_llm_audit_rows
 
     # (d) refused prose and nonsensitive failure facts retain dedicated private custody.
-    expected_provider_failures = expected_llm_audit_rows if expected_planner_code in {"PROVIDER_ERROR", "TIMEOUT"} else 0
-    expected_failure_class = "TimeoutError" if expected_planner_code == "TIMEOUT" else "APIError"
+    expected_provider_failures = expected_llm_audit_rows if expected_planner_code in {"provider_error", "timeout"} else 0
+    expected_failure_class = "TimeoutError" if expected_planner_code == "timeout" else "APIError"
     _assert_no_sentinel_leak(
         engine,
         settled.final.text,
@@ -1467,7 +1467,7 @@ def test_send_message_planner_context_budget_refusal_names_its_cause_on_the_oper
     assert status == 422, settled.final.text
     assert detail["error_type"] == "composer_planner_failure"
     assert detail["failure_code"] == "context_budget_exceeded"
-    assert detail["planner_code"] == "CONTEXT_BUDGET_EXHAUSTED"
+    assert detail["planner_code"] == "context_budget_exhausted"
     assert detail["detail"] == _CONTEXT_BUDGET_DETAIL
     assert detail["detail_codes"] == ["context_ceiling_bytes", "largest_component_system"]
     provider.assert_not_awaited()
@@ -1599,7 +1599,7 @@ def test_openrouter_environment_header_refusal_on_real_turn(tmp_path: Path, monk
         assert key in str(failure)
         assert failure.__cause__ is failure.__context__ is None
         status, body = settled.error()
-        assert status == 503 and body["detail"]["planner_code"] == "PROVIDER_ERROR"
+        assert status == 503 and body["detail"]["planner_code"] == "provider_error"
         assert marker not in repr((body, settled.final.text))
         (call,) = calls
         assert call["call_id"] and call["status"] == "api_error"
@@ -1639,9 +1639,9 @@ def test_changed_provider_configuration_cancels_one_attempt_and_translates_failu
         detail = body["detail"]
         if route == "planner":
             assert detail["error_type"] == "composer_planner_failure"
-            assert detail["planner_code"] == "PROVIDER_ERROR"
+            assert detail["planner_code"] == "provider_error"
             [disposition] = _disposition_rows(engine)
-            assert disposition.tool_calls[0]["planner_code"] == "PROVIDER_ERROR"
+            assert disposition.tool_calls[0]["planner_code"] == "provider_error"
         else:
             assert detail["error_type"] == "llm_unavailable"
             assert detail["detail"] == ("ProviderCredentialConflict" if failure == "identity" else "ProviderRouteMismatch")
@@ -1753,7 +1753,7 @@ def test_planner_transport_encoding_failure(tmp_path: Path, monkeypatch: pytest.
             body={"content": _EMPTY_INTENT, "operation_id": str(uuid4()), "state_id": None},
         )
         status, body = settled.error()
-        assert status == 503 and body["detail"]["planner_code"] == "PROVIDER_ERROR"
+        assert status == 503 and body["detail"]["planner_code"] == "provider_error"
         provider.assert_awaited_once()
         (call,) = _llm_call_records(engine)
         assert call["status"] == "api_error" and call["error_class"] == "ProviderTransportEncodingFailure"
@@ -1805,7 +1805,7 @@ def test_send_message_planner_request_over_the_token_estimate_is_sent_and_its_re
     status, body = settled.error()
     assert status == 503, settled.final.text
     assert body["detail"]["failure_code"] == "provider_unavailable"
-    assert body["detail"]["planner_code"] == "PROVIDER_ERROR"
+    assert body["detail"]["planner_code"] == "provider_error"
     assert provider.await_count == 1
     (call,) = _llm_call_records(engine)
     assert call["status"] == "bad_request_error"
@@ -1865,7 +1865,7 @@ def test_send_message_planner_gateway_length_rejection_is_the_provider_size_refu
     assert status == 422, settled.final.text
     assert detail["error_type"] == "composer_planner_failure"
     assert detail["failure_code"] == "context_budget_exceeded"
-    assert detail["planner_code"] == "CONTEXT_BUDGET_EXHAUSTED"
+    assert detail["planner_code"] == "context_budget_exhausted"
     assert detail["detail"] == _PROVIDER_CAPACITY_DETAIL
     assert detail["detail_codes"][0] == "context_ceiling_provider"
     assert "provider_detail" not in detail

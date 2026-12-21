@@ -60,15 +60,18 @@ class TestConstruction:
     @pytest.mark.parametrize(
         ("code", "category"),
         [
-            ("DISCOVERY_ONLY", ToolArgumentErrorCategory.DISCOVERY_ONLY),
-            ("DUPLICATE_RESOLVED_INTERPRETATION", ToolArgumentErrorCategory.DUPLICATE_RESOLVED_INTERPRETATION),
-            ("RATE_CAP_PER_SESSION_DAY", ToolArgumentErrorCategory.RATE_CAP_PER_SESSION_DAY),
-            ("RATE_CAP_PER_TERM", ToolArgumentErrorCategory.RATE_CAP_PER_TERM),
+            ("discovery_only", ToolArgumentErrorCategory.DISCOVERY_ONLY),
+            ("duplicate_resolved_interpretation", ToolArgumentErrorCategory.DUPLICATE_RESOLVED_INTERPRETATION),
+            ("rate_cap_per_session_day", ToolArgumentErrorCategory.RATE_CAP_PER_SESSION_DAY),
+            ("rate_cap_per_term", ToolArgumentErrorCategory.RATE_CAP_PER_TERM),
         ],
     )
     def test_value_codes_carry_their_category_one_to_one(self, code: str, category: ToolArgumentErrorCategory) -> None:
+        assert code == category.value
         assert _error(code=code).category is category
         assert _error(code=code, category=category).category is category
+        with pytest.raises(ValueError, match="unsupported code"):
+            _error(code=category.name)
 
     def test_explicit_category_is_kept(self) -> None:
         exc = _error(category=ToolArgumentErrorCategory.MODEL_VALIDATION)
@@ -76,18 +79,20 @@ class TestConstruction:
 
     @pytest.mark.parametrize("category", [ToolArgumentErrorCategory.SCHEMA_SHAPE, ToolArgumentErrorCategory.SCHEMA_BOUND])
     def test_schema_validation_code_takes_shape_or_bound(self, category: ToolArgumentErrorCategory) -> None:
-        assert _error(code="SCHEMA_VALIDATION", category=category).category is category
+        assert _error(code="schema_validation", category=category).category is category
+        with pytest.raises(ValueError, match="unsupported code"):
+            _error(code="SCHEMA_VALIDATION", category=category)
 
     def test_schema_validation_code_without_a_split_category_is_rejected(self) -> None:
         with pytest.raises(ValueError, match="category"):
-            _error(code="SCHEMA_VALIDATION")
+            _error(code="schema_validation")
         with pytest.raises(ValueError, match="category"):
-            _error(code="SCHEMA_VALIDATION", category=ToolArgumentErrorCategory.MODEL_VALIDATION)
+            _error(code="schema_validation", category=ToolArgumentErrorCategory.MODEL_VALIDATION)
 
     @pytest.mark.parametrize(
         ("code", "category"),
         [
-            ("DISCOVERY_ONLY", ToolArgumentErrorCategory.SEMANTIC_RULE),
+            ("discovery_only", ToolArgumentErrorCategory.SEMANTIC_RULE),
             (None, ToolArgumentErrorCategory.DISCOVERY_ONLY),
             (None, ToolArgumentErrorCategory.SCHEMA_SHAPE),
             (None, ToolArgumentErrorCategory.RATE_CAP_PER_TERM),
@@ -172,7 +177,7 @@ class TestSchemaShapeBoundSplit:
 
     def test_schema_error_carries_code_and_split_category(self) -> None:
         exc = _schema_error("set_metadata", {"patch": {}, "stray": 1})
-        assert exc.code == "SCHEMA_VALIDATION"
+        assert exc.code == "schema_validation"
         assert exc.category is ToolArgumentErrorCategory.SCHEMA_SHAPE
 
     def test_extra_key_on_a_live_tool_is_schema_shape(self) -> None:
@@ -232,7 +237,7 @@ class TestClosedRootLookup:
     def test_carve_out_extra_key_fails_schema_shape_before_pydantic(self, tool_name: str, arguments: dict[str, Any]) -> None:
         with pytest.raises(ToolArgumentError) as caught:
             require_schema_valid_arguments(tool_name, arguments)
-        assert caught.value.code == "SCHEMA_VALIDATION"
+        assert caught.value.code == "schema_validation"
         assert caught.value.category is ToolArgumentErrorCategory.SCHEMA_SHAPE
         # Raised by the S gate itself, not wrapped from a pydantic cause.
         assert caught.value.__cause__ is None
@@ -551,4 +556,4 @@ def test_every_closed_code_has_a_category_rule() -> None:
     """A new ToolArgumentError code must be given its category, not hit a KeyError."""
     from elspeth.web.composer.protocol import _TOOL_ARGUMENT_CATEGORY_BY_CODE, _TOOL_ARGUMENT_ERROR_CODES
 
-    assert {"SCHEMA_VALIDATION", *_TOOL_ARGUMENT_CATEGORY_BY_CODE} == _TOOL_ARGUMENT_ERROR_CODES
+    assert {"schema_validation", *_TOOL_ARGUMENT_CATEGORY_BY_CODE} == _TOOL_ARGUMENT_ERROR_CODES

@@ -119,5 +119,5 @@ async def test_assistant_history_obeys_the_request_byte_limit_before_dispatch(tm
     completion = _ScriptedCompletion(_text_response("Must not dispatch."))
     with pytest.raises(PipelinePlannerError) as caught:
         await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, conversation_context=context)
-    assert caught.value.code == "REQUEST_BYTES_EXHAUSTED"
+    assert caught.value.code == "request_bytes_exhausted"
     assert completion.requests == []

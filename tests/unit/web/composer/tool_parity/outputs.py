@@ -53,7 +53,7 @@ def _paths(name: str, model: str, missing: str) -> dict[ParitySurface, PathOutco
                     expected,
                     "invalid_schema",
                     ToolArgumentErrorCategory.SCHEMA_SHAPE,
-                    "SCHEMA_VALIDATION",
+                    "schema_validation",
                     (SchemaViolation((missing,), SchemaViolationCode.MISSING),),
                 ),
             ),

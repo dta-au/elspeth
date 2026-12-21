@@ -72,7 +72,7 @@ def _extra_field_paths(
             model_error.expected if model_error is not None else "an object conforming to the declared argument schema",
             "invalid_schema",
             ToolArgumentErrorCategory.SCHEMA_SHAPE,
-            "SCHEMA_VALIDATION",
+            "schema_validation",
             (SchemaViolation((), SchemaViolationCode.UNEXPECTED),),
         ),
     )

@@ -7957,7 +7957,7 @@ class TestToolArgumentError:
             argument="pipeline",
             expected="a mapping",
             actual_type="str",
-            code="SCHEMA_VALIDATION",
+            code="schema_validation",
             category=ToolArgumentErrorCategory.SCHEMA_SHAPE,
         )
         if replacement is None:

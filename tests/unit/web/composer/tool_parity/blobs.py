@@ -107,7 +107,7 @@ def argument_paths(
                 expected,
                 "invalid_schema",
                 ToolArgumentErrorCategory.SCHEMA_SHAPE,
-                "SCHEMA_VALIDATION",
+                "schema_validation",
                 (schema_violation,),
             ),
         )

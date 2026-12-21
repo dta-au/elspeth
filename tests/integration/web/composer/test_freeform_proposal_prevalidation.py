@@ -979,7 +979,7 @@ async def test_set_pipeline_custody_is_bound_to_its_tool_call(
     assert bool(checkpoints) is (not fail_audit and trust_mode == "auto_commit" and not prompt_quota_failure)
     if prompt_quota_failure:
         persisted = json.loads(_persisted_tool_content(harness, call_id))
-        assert persisted["validation"]["errors"][0]["error_code"] == "BLOB_QUOTA_EXCEEDED"
+        assert persisted["validation"]["errors"][0]["error_code"] == "blob_quota_exceeded"
     await assert_effect_receipts(
         harness.sessions,
         context=context,
@@ -1601,11 +1601,11 @@ async def test_postbuilder_inline_custody_quota_refusal_preserves_state_and_cand
     assert payload["affected_nodes"] == []
     assert "validation_delta" not in payload
     assert [(entry["error_code"], entry["rejected_component"]) for entry in payload["validation"]["errors"]] == [
-        ("BLOB_QUOTA_EXCEEDED", "source")
+        ("blob_quota_exceeded", "source")
     ]
     assert payload["data"]["status"] == "PREVALIDATION_REJECTED"
     persisted = json.loads(_persisted_tool_content(harness, "call_quota"))
-    assert persisted["validation"]["errors"][0]["error_code"] == "BLOB_QUOTA_EXCEEDED"
+    assert persisted["validation"]["errors"][0]["error_code"] == "blob_quota_exceeded"
 
 
 @pytest.mark.asyncio

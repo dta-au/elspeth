@@ -2159,7 +2159,7 @@ async def run_tool_batch(
                                     _candidate_rejection_result(
                                         state,
                                         "Session blob quota exceeded while reserving inline proposal custody.",
-                                        error_code="BLOB_QUOTA_EXCEEDED",
+                                        error_code="blob_quota_exceeded",
                                         rejected_component="source",
                                     ),
                                     tool_name=tool_name,

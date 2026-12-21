@@ -428,7 +428,7 @@ async def test_planner_received_tool_category_is_persisted(tmp_path, monkeypatch
             with pytest.raises(HTTPException) as refused:
                 await _run(app, job)
             assert refused.value.status_code == 502
-            assert refused.value.detail["planner_code"] == "DISCOVERY_ONLY"
+            assert refused.value.detail["planner_code"] == "discovery_only"
         else:
             await _run(app, job)
         assert job.observation.audit_cohort_durable

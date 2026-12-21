@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictInt, field_v
 from pydantic import ValidationError as PydanticValidationError
 
 from elspeth.contracts.blobs import ALLOWED_MIME_TYPES
+from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
 from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, ProposalAcceptance
 from elspeth.contracts.composer_interpretation import (
     InterpretationChoice,
@@ -727,7 +728,7 @@ def _build_set_pipeline_candidate(
                 _candidate_rejection_result(
                     state,
                     size_refusal,
-                    error_code="BLOB_QUOTA_EXCEEDED",
+                    error_code="blob_quota_exceeded",
                     rejected_component=None,
                 ),
                 context.catalog,
@@ -2385,7 +2386,7 @@ def _execute_set_pipeline(
             session_operation_authority=context.session_operation_authority,
         )
         if quota_error is not None:
-            return _candidate_rejection_result(state, quota_error, error_code="BLOB_QUOTA_EXCEEDED", rejected_component="source")
+            return _candidate_rejection_result(state, quota_error, error_code="blob_quota_exceeded", rejected_component="source")
     if preparation is None:
         if prepared_inline_blob is None:
             raise AuditIntegrityError("inline source preparation missing after candidate acceptance")
@@ -2411,7 +2412,7 @@ def _execute_set_pipeline(
         return _candidate_rejection_result(
             state,
             f"Session blob quota exceeded: {exc.current_bytes} bytes would exceed {exc.limit_bytes} byte limit.",
-            error_code="BLOB_QUOTA_EXCEEDED",
+            error_code="blob_quota_exceeded",
             rejected_component=None,
         )
     safe_candidate = build_set_pipeline_candidate(preparation.arguments, state, context)
@@ -3317,9 +3318,9 @@ def _detect_unresolved_interpretation_placeholders_typed(
     return list(transform_vague_term_site_tuples(tuple(nodes)))
 
 
-RATE_CAP_PER_TERM_CODE: Final[str] = "RATE_CAP_PER_TERM"
+RATE_CAP_PER_TERM_CODE: Final[str] = ToolArgumentErrorCategory.RATE_CAP_PER_TERM.value
 
-RATE_CAP_PER_SESSION_DAY_CODE: Final[str] = "RATE_CAP_PER_SESSION_DAY"
+RATE_CAP_PER_SESSION_DAY_CODE: Final[str] = ToolArgumentErrorCategory.RATE_CAP_PER_SESSION_DAY.value
 
 # Dispatch discriminant for the dedup-on-resolved branch. Mirrors the
 # RATE_CAP_* code constants: the compose loop and downstream telemetry
@@ -3327,7 +3328,7 @@ RATE_CAP_PER_SESSION_DAY_CODE: Final[str] = "RATE_CAP_PER_SESSION_DAY"
 # the message string. Set when the LLM tries to re-stage a logical review
 # (same kind + user_term + affected_node_id) that the user has already
 # resolved in this composition branch.
-DUPLICATE_RESOLVED_INTERPRETATION_CODE: Final[str] = "DUPLICATE_RESOLVED_INTERPRETATION"
+DUPLICATE_RESOLVED_INTERPRETATION_CODE: Final[str] = ToolArgumentErrorCategory.DUPLICATE_RESOLVED_INTERPRETATION.value
 
 RATE_CAP_CODE_TO_TELEMETRY_CAP_TYPE: Final[Mapping[str, str]] = MappingProxyType(
     {

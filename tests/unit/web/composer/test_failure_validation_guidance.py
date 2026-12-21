@@ -25,6 +25,8 @@ from typing import Any
 import pytest
 
 from elspeth.composer_mcp.server import create_server
+from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
+from elspeth.contracts.composer_planner_audit import ComposerPlannerCode
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.composer.error_codes import NON_EMITTING_REGISTERED_ERROR_CODES, REGISTERED_ERROR_CODES
@@ -49,6 +51,14 @@ from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from tests.unit.composer_mcp.test_call_tool_audit import _call_handler
 from tests.unit.web.composer.test_tools import _mock_catalog
+
+
+def test_only_shared_discovery_codes_cross_the_planner_and_public_registries() -> None:
+    assert ComposerPlannerCode.DISCOVERY_ONLY.value == ToolArgumentErrorCategory.DISCOVERY_ONLY.value
+    assert REGISTERED_ERROR_CODES.intersection(code.value for code in ComposerPlannerCode) == {"discovery_only", "discovery_no_gain"}
+    assert ComposerPlannerCode.DISCOVERY_NO_GAIN.value in NON_EMITTING_REGISTERED_ERROR_CODES
+    assert ComposerPlannerCode.DISCOVERY_ONLY.value not in NON_EMITTING_REGISTERED_ERROR_CODES
+    assert all(code == code.lower() for code in REGISTERED_ERROR_CODES)
 
 
 def _trained_context(view: PolicyCatalogView, snapshot: PluginAvailabilitySnapshot) -> ToolContext:

@@ -1190,7 +1190,7 @@ async def test_a_dispatched_request_never_exceeds_either_ceiling(tmp_path: Path,
                 assert call.context_budget.shed_history_indices == (0, 1, 2), policy
         else:
             # Only the byte maximum may refuse, and only before dispatch.
-            assert outcome.code == "CONTEXT_BUDGET_EXHAUSTED", (policy, outcome.code)
+            assert outcome.code == "context_budget_exhausted", (policy, outcome.code)
             assert outcome.detail_codes[0] == "context_ceiling_bytes", (policy, outcome.detail_codes)
             assert completion.requests == [] and recorder.llm_calls == ()
     assert sent_count >= len(policies) - 2  # the two tightest byte ceilings may refuse; the rest are sent
@@ -1223,7 +1223,7 @@ async def test_a_later_call_whose_protected_content_cannot_fit_is_refused(tmp_pa
             model_overrides={"model_identifier": _UNMARKED, "max_discovery_turns": 5},
         )
 
-    assert caught.value.code == "CONTEXT_BUDGET_EXHAUSTED"
+    assert caught.value.code == "context_budget_exhausted"
     assert caught.value.detail_codes == ("context_ceiling_bytes", "largest_component_reference")
     assert len(completion.requests) == len(recorder.llm_calls) == 2
 
@@ -1578,7 +1578,7 @@ def test_a_fitted_hatch_request_shedding_a_lone_event_never_exceeds_the_byte_cei
         try:
             applied, record, _ = _fit_hatch_request(transcript, earlier_calls=(), policy=policy)
         except PipelinePlannerError as refusal:
-            assert refusal.code == "CONTEXT_BUDGET_EXHAUSTED"
+            assert refusal.code == "context_budget_exhausted"
             continue
         sent += 1
         assert record.shed_hatch_event_indices == (0,)
@@ -1704,7 +1704,7 @@ async def test_a_dispatched_hatch_request_never_exceeds_either_ceiling(tmp_path:
             assert _sent_bytes(completion.requests[2]) == whole
         else:
             # Only the budget may refuse, only before dispatch, and only on bytes.
-            assert outcome.code == "CONTEXT_BUDGET_EXHAUSTED", (policy, outcome.code)
+            assert outcome.code == "context_budget_exhausted", (policy, outcome.code)
             assert policy in byte_policies and policy.max_request_bytes < whole, policy
     # Every ceiling on tokens sends the hatch whole; every byte maximum at or above it does too.
     assert hatch_sent == len(token_policies) + sum(1 for policy in byte_policies if policy.max_request_bytes >= whole)
@@ -1730,7 +1730,7 @@ async def test_a_hatch_request_whose_protected_content_cannot_fit_is_refused(tmp
     completion, recorder, outcome = await _hatch_run_or_refusal(tmp_path, tool_context, _context_policy(max_request_bytes=cap_bytes))
 
     # The refusal surfaces as itself, not as the exhaustion that engaged the hatch.
-    assert outcome.code == "CONTEXT_BUDGET_EXHAUSTED"
+    assert outcome.code == "context_budget_exhausted"
     assert outcome.detail_codes == ("context_ceiling_bytes", "largest_component_reference")
     assert len(completion.requests) == len(recorder.llm_calls) == 2
 
@@ -1762,7 +1762,7 @@ async def test_another_hatch_turn_failure_still_surfaces_as_the_exhaustion_that_
             },
         )
 
-    assert caught.value.code == "DISCOVERY_EXHAUSTED"
+    assert caught.value.code == "discovery_exhausted"
     assert type(caught.value.__context__) is PipelinePlannerError
-    assert caught.value.__context__.code == "PROVIDER_CALLS_EXHAUSTED"
+    assert caught.value.__context__.code == "provider_calls_exhausted"
     assert len(completion.requests) == len(recorder.llm_calls) == 2

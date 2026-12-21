@@ -318,7 +318,7 @@ async def test_control_an_ordinary_bad_request_on_the_planner_path_stays_a_provi
 
     failure = await _plan_once(tmp_path, tool_context, completion, recorder)
 
-    assert failure.code == "PROVIDER_ERROR"
+    assert failure.code == "provider_error"
     assert failure.detail_codes == ()
     (call,) = recorder.llm_calls
     assert call.status is ComposerLLMCallStatus.BAD_REQUEST_ERROR
@@ -342,7 +342,7 @@ async def test_a_request_sent_over_the_estimate_and_rejected_for_another_reason_
 
     failure = await _plan_once(tmp_path, tool_context, completion, recorder, policy=policy, intent=_OVERSIZED_INTENT)
 
-    assert failure.code == "PROVIDER_ERROR"
+    assert failure.code == "provider_error"
     assert _FREEFORM_PLANNER_FAILURE_HTTP[_freeform_planner_failure_code(failure)][0] == 503
     assert len(completion.requests) == 1
     (call,) = recorder.llm_calls

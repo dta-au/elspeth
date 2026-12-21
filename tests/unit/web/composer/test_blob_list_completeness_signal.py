@@ -463,7 +463,7 @@ async def test_planner_loop_never_announces_gaps_closed_after_a_capped_listing(t
 
     completion, code = await _run_planner_listing(tool, 51, tmp_path, tool_context, budget=budget)
 
-    assert code == "DISCOVERY_EXHAUSTED"
+    assert code == "discovery_exhausted"
     assert len(completion.requests) == budget + 1
     results = _tool_results(completion.requests[-1])
     assert len(results) == budget

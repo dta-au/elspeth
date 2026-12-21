@@ -62,7 +62,7 @@ def _schema_refusal_paths(
             _TYPE_EXPECTATION if invalid_field is not None else _GENERIC_EXPECTATION,
             "invalid_schema",
             ToolArgumentErrorCategory.SCHEMA_SHAPE,
-            code="SCHEMA_VALIDATION",
+            code="schema_validation",
             schema_violations=(violation,),
         ),
     )

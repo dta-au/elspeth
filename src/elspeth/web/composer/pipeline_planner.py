@@ -1514,7 +1514,12 @@ class _PlannerAttemptTrail:
         active = self._active
         if active is None:
             raise AuditIntegrityError("planner semantic attempt settled without an active attempt")
-        # Preserve value validation for dynamic callers before settling the attempt.
+        # Dynamic callers can supply wire strings. A different StrEnum can have
+        # the same value (e.g. "declined") without belonging to this field.
+        if type(outcome) not in (str, ComposerPlannerAttemptOutcome):
+            raise ValueError("Foreign type is not a valid ComposerPlannerAttemptOutcome")
+        if planner_code is not None and type(planner_code) not in (str, ComposerPlannerCode):
+            raise ValueError("Foreign type is not a valid ComposerPlannerCode")
         phase_value = ComposerPlannerAttemptPhase(phase)
         outcome_value = ComposerPlannerAttemptOutcome(outcome)
         led_to_value = ComposerPlannerAttemptLedTo(led_to)
@@ -2069,7 +2074,7 @@ def _terminal_call_not_alone_feedback() -> dict[str, object]:
     # that batched emit_pipeline_proposal with other calls.
     return {
         "success": False,
-        "error_code": "TERMINAL_CALL_NOT_ALONE",
+        "error_code": "terminal_call_not_alone",
         "message": (
             "emit_pipeline_proposal must be the only tool call in its turn. No call in that turn was executed. "
             "Finish discovery in earlier turns, then call emit_pipeline_proposal alone."

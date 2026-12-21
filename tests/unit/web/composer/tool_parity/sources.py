@@ -100,7 +100,7 @@ def _paths(
         False,
         Admission.NOT_REACHED,
         None,
-        argument_error=ArgumentErrorFields(argument, expected, "invalid_schema", schema_category, "SCHEMA_VALIDATION", (violation,)),
+        argument_error=ArgumentErrorFields(argument, expected, "invalid_schema", schema_category, "schema_validation", (violation,)),
     )
     replay_refusal = ExpectedOutcome(
         False, Admission.NOT_REACHED, None, error_message=f"Invalid arguments for tool '{name}': {replay_reason}."

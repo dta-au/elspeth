@@ -1744,6 +1744,24 @@ def test_unregistered_code_is_still_redacted(tool_name: str) -> None:
     assert entry["error_code"] == _REDACTED_TEXT
 
 
+@pytest.mark.parametrize(
+    "code",
+    [
+        "schema_validation",
+        "discovery_only",
+        "duplicate_resolved_interpretation",
+        "rate_cap_per_session_day",
+        "rate_cap_per_term",
+        "blob_quota_exceeded",
+        "discovery_no_gain",
+        "terminal_call_not_alone",
+    ],
+)
+def test_public_code_redaction_admits_only_the_current_spelling(code: str) -> None:
+    assert _persisted_first_error("set_pipeline", code)["error_code"] == code
+    assert _persisted_first_error("set_pipeline", code.upper())["error_code"] == _REDACTED_TEXT
+
+
 def test_invalid_connection_label_survives_mutation_audit_redaction() -> None:
     state = CompositionState(
         source=SourceSpec(plugin="csv", on_success="has space", options={}, on_validation_failure="discard"),

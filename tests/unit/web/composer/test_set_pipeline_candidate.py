@@ -516,7 +516,7 @@ def test_postbuilder_inline_quota_refusal_has_no_candidate_effects(tmp_path: Pat
     assert result.updated_state.version == state.version
     assert result.affected_nodes == ()
     assert result.prior_validation is None
-    assert [(entry.error_code, entry.rejected_component) for entry in result.validation.errors] == [("BLOB_QUOTA_EXCEEDED", "source")]
+    assert [(entry.error_code, entry.rejected_component) for entry in result.validation.errors] == [("blob_quota_exceeded", "source")]
     assert "validation_delta" not in result.to_dict()
 
 

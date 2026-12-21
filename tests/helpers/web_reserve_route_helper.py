@@ -90,7 +90,7 @@ GRAMMARS = {
     "_handle_convergence_error": "829a9f5cde2707ab04fb6a898a6a9e267246373a30f6f27a13974dda48f81058",
     "_handle_plugin_crash": "c0345259ed743d014249dfc660177a0f614e7d48572bd85107b2dbf1cc33aa25",
     "_handle_runtime_preflight_failure": "fd3578fce1748f626a5c0e09fab7f7f60f15c1e8ee0e8c950f580c378f553865",
-    "_run_composer_turn": "c32113527faddf2a60e87941647b127231941f60783982f986f72bd42be899fe",
+    "_run_composer_turn": "b62b1844f0c630d6ca691f743278f65eff07a3e7bf415e9534782617e730025c",
 }
 IMPORT_GRAMMARS = {
     "src/elspeth/web/sessions/routes/_helpers.py|elspeth.web.required_work": "24c410aedf7d87072b30e0483a70191b9729d6d67166d1ef15b55ff0013b5199",

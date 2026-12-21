@@ -167,7 +167,7 @@ async def test_senior_discovery_does_not_extend_total_provider_allowance(tmp_pat
             budget=replace(_budget(), max_total_provider_calls=3),
             model_overrides={"max_discovery_turns": 1, "escape_hatch_model": "openrouter/senior", "escape_hatch_provider": "openrouter"},
         )
-    assert failure.value.code == "DISCOVERY_EXHAUSTED"
+    assert failure.value.code == "discovery_exhausted"
     assert len(completion.requests) == len(recorder.llm_calls) == 3
 
 
@@ -180,7 +180,7 @@ async def test_oversized_authored_history_refuses_before_any_provider_call(tmp_p
     completion = _ScriptedCompletion()
     with pytest.raises(PipelinePlannerError) as failure:
         await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, conversation_context=context)
-    assert failure.value.code == "REQUEST_BYTES_EXHAUSTED"
+    assert failure.value.code == "request_bytes_exhausted"
     assert completion.requests == []
 
 
@@ -217,7 +217,7 @@ async def test_schema_not_marked_loaded_when_whole_request_refuses_delivery(
             budget=replace(_budget(), max_request_bytes=initial_bytes + 10_000),
             mark_schema_loaded=lambda kind, name: loaded.append((kind, name)),
         )
-    assert failure.value.code == "REQUEST_BYTES_EXHAUSTED"
+    assert failure.value.code == "request_bytes_exhausted"
     assert len(completion.requests) == 1
     assert loaded == []
 

@@ -878,27 +878,21 @@ class ComposerRuntimePreflightError(ComposerServiceError):
         )
 
 
-_TOOL_ARGUMENT_ERROR_CODES = frozenset(
-    {
-        "DISCOVERY_ONLY",
-        "DUPLICATE_RESOLVED_INTERPRETATION",
-        "RATE_CAP_PER_SESSION_DAY",
-        "RATE_CAP_PER_TERM",
-        "SCHEMA_VALIDATION",
-    }
-)
-
-# Closed-code value rejections carry their category 1:1. ``SCHEMA_VALIDATION``
+# Closed-code value rejections carry their category 1:1. ``schema_validation``
 # is split by the failing schema keyword, so its constructor must name one of
 # the two schema categories explicitly.
 _TOOL_ARGUMENT_CATEGORY_BY_CODE: Final[Mapping[str, ToolArgumentErrorCategory]] = MappingProxyType(
     {
-        "DISCOVERY_ONLY": ToolArgumentErrorCategory.DISCOVERY_ONLY,
-        "DUPLICATE_RESOLVED_INTERPRETATION": ToolArgumentErrorCategory.DUPLICATE_RESOLVED_INTERPRETATION,
-        "RATE_CAP_PER_SESSION_DAY": ToolArgumentErrorCategory.RATE_CAP_PER_SESSION_DAY,
-        "RATE_CAP_PER_TERM": ToolArgumentErrorCategory.RATE_CAP_PER_TERM,
+        category.value: category
+        for category in (
+            ToolArgumentErrorCategory.DISCOVERY_ONLY,
+            ToolArgumentErrorCategory.DUPLICATE_RESOLVED_INTERPRETATION,
+            ToolArgumentErrorCategory.RATE_CAP_PER_SESSION_DAY,
+            ToolArgumentErrorCategory.RATE_CAP_PER_TERM,
+        )
     }
 )
+_TOOL_ARGUMENT_ERROR_CODES = frozenset({"schema_validation", *_TOOL_ARGUMENT_CATEGORY_BY_CODE})
 _SCHEMA_VALIDATION_CATEGORIES: Final[frozenset[ToolArgumentErrorCategory]] = frozenset(
     {ToolArgumentErrorCategory.SCHEMA_SHAPE, ToolArgumentErrorCategory.SCHEMA_BOUND}
 )
@@ -918,9 +912,9 @@ def _resolve_tool_argument_category(code: str | None, category: object) -> ToolA
         requested = category
     else:
         raise ValueError("ToolArgumentError received an unsupported category")
-    if code == "SCHEMA_VALIDATION":
+    if code == "schema_validation":
         if requested is None or requested not in _SCHEMA_VALIDATION_CATEGORIES:
-            raise ValueError("ToolArgumentError code SCHEMA_VALIDATION requires the schema_shape or schema_bound category")
+            raise ValueError("ToolArgumentError code schema_validation requires the schema_shape or schema_bound category")
         return requested
     if code is not None:
         coded = _TOOL_ARGUMENT_CATEGORY_BY_CODE[code]

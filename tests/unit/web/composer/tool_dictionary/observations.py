@@ -363,7 +363,17 @@ class VariantObservation:
                     or wire.sdk_is_error is not None
                     or not wire.next_provider_request_count
                     or any(block.role == "text" for block in wire.blocks)
-                    or (surface.member.dialect is ToolContractDialect.OPENAI_STRICT) != (wire.strict_stamp is not None)
+                    or (
+                        (wire.strict_stamp is not None)
+                        != (
+                            surface.member.dialect is ToolContractDialect.OPENAI_STRICT
+                            and not (
+                                path is EntryPath.PLANNER
+                                and surface.offer_profile is OfferProfile.NARROWED
+                                and wire.wire_conformant is None
+                            )
+                        )
+                    )
                 ):
                     raise ValueError("provider step requires wire or terminal outcome")
             elif wire is not None:

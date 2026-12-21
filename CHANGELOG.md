@@ -286,6 +286,50 @@ or an image.
   command line that passes it (passing it is now a usage error, exit 2). Rule selection is unchanged: `--rules`.
 - A stored planner contract card written by a 0.8.21 release candidate is refused; start a new session.
 
+#### Composer tool and planner codes
+
+Use the exact wire values below when reading new tool refusals and planner
+attempts. The Python enum member names stay the same. Update comparisons,
+dashboards and saved filters before upgrading. Four tool codes now share
+the existing spelling for the same refusal. Schema shape and bound errors
+still have distinct audit categories.
+
+Current typed readers reject the previous spellings. Archived chat evidence
+and evaluation captures keep the strings as written. Group reports by
+release when comparing them. Current planner triage groups unfamiliar
+historical codes under `other`. HTTP status and progress reasons are unchanged.
+
+| Scope | Previous value | 0.8.21 value |
+|---|---|---|
+| Tool | `SCHEMA_VALIDATION` | `schema_validation` |
+| Tool and planner | `DISCOVERY_ONLY` | `discovery_only` |
+| Tool | `DUPLICATE_RESOLVED_INTERPRETATION` | `duplicate_resolved_interpretation` |
+| Tool | `RATE_CAP_PER_TERM` | `rate_cap_per_term` |
+| Tool | `RATE_CAP_PER_SESSION_DAY` | `rate_cap_per_session_day` |
+| Tool | `BLOB_QUOTA_EXCEEDED` | `blob_quota_exceeded` |
+| Tool and planner | `DISCOVERY_NO_GAIN` | `discovery_no_gain` |
+| Tool | `TERMINAL_CALL_NOT_ALONE` | `terminal_call_not_alone` |
+| Planner | `CANDIDATE_CONSTRUCTION_ERROR` | `candidate_construction_error` |
+| Planner | `COMPLETION_TOKENS_EXCEEDED` | `completion_tokens_exceeded` |
+| Planner | `COMPOSITION_EXHAUSTED` | `composition_exhausted` |
+| Planner | `CONTEXT_BUDGET_EXHAUSTED` | `context_budget_exhausted` |
+| Planner | `COST_CAP_EXCEEDED` | `cost_cap_exceeded` |
+| Planner | `COST_UNAVAILABLE` | `cost_unavailable` |
+| Planner | `DECLINED` | `declined` |
+| Planner | `DISCOVERY_CYCLE` | `discovery_cycle` |
+| Planner | `DISCOVERY_EXHAUSTED` | `discovery_exhausted` |
+| Planner | `MALFORMED_RESPONSE` | `malformed_response` |
+| Planner | `PROSE_REPLY` | `prose_reply` |
+| Planner | `PROVIDER_CALLS_EXHAUSTED` | `provider_calls_exhausted` |
+| Planner | `PROVIDER_ERROR` | `provider_error` |
+| Planner | `REPAIR_BLIND_REPEAT` | `repair_blind_repeat` |
+| Planner | `REPAIR_EXHAUSTED` | `repair_exhausted` |
+| Planner | `REQUEST_BYTES_EXHAUSTED` | `request_bytes_exhausted` |
+| Planner | `RESPONSE_TRUNCATED` | `response_truncated` |
+| Planner | `TIMEOUT` | `timeout` |
+| Planner | `TOOL_CALLS_EXHAUSTED` | `tool_calls_exhausted` |
+| Planner | `VALIDATION_FAILED` | `validation_failed` |
+
 ### Changed
 
 - LLM transforms record rejected attempts by call ID and reason on recovery

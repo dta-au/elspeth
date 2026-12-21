@@ -1653,7 +1653,7 @@ async def test_unguarded_candidate_error_becomes_typed_planner_failure(
     with require_stage_entry() as entered, pytest.raises(PipelinePlannerError) as caught:
         await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion)
 
-    assert caught.value.code == "CANDIDATE_CONSTRUCTION_ERROR"
+    assert caught.value.code == "candidate_construction_error"
     assert "KeyError" in str(caught.value)
     assert "status" in str(caught.value)
 
@@ -2260,7 +2260,7 @@ async def test_digest_omission_keeps_inventory_available_after_details_close(
     assert second_names == initial_names
     tool_result = next(json.loads(message["content"]) for message in completion.requests[1]["messages"] if message["role"] == "tool")
     assert tool_result["success"] is True
-    assert tool_result.get("error_code") != "DISCOVERY_NO_GAIN"
+    assert tool_result.get("error_code") != "discovery_no_gain"
     assert [invocation.tool_name for invocation in recorder.invocations] == ["list_sources"]
 
 
@@ -3956,7 +3956,7 @@ async def test_profile_rejection_keeps_diagnosis_through_feedback_and_attempt_au
             repair_budget=1,
             model_overrides={"escape_hatch_model": None},
         )
-    assert excinfo.value.code == "REPAIR_EXHAUSTED"
+    assert excinfo.value.code == "repair_exhausted"
     assert excinfo.value.detail_codes == ("profile_unavailable",)
     assert len(completion.requests) == 2
     feedback = json.loads(completion.requests[1]["messages"][-1]["content"])
@@ -4138,7 +4138,7 @@ async def test_repeated_rejection_with_full_disclosure_burns_budget_normally(
             repair_budget=2,
         )
 
-    assert excinfo.value.code == "REPAIR_EXHAUSTED"
+    assert excinfo.value.code == "repair_exhausted"
     assert "short-circuited" not in str(excinfo.value)
     assert len(completion.requests) == 3, "repair_budget + 1 attempts despite the repeated fingerprint"
 
@@ -4922,7 +4922,7 @@ async def test_missing_completion_token_metadata_is_audited_then_rejected(
     with pytest.raises(PipelinePlannerError) as caught:
         await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder)
 
-    assert caught.value.code == "MALFORMED_RESPONSE"
+    assert caught.value.code == "malformed_response"
     assert len(recorder.llm_calls) == 1
     assert recorder.llm_calls[0].status is ComposerLLMCallStatus.MALFORMED_RESPONSE
     assert recorder.llm_calls[0].completion_tokens is None
@@ -4956,7 +4956,7 @@ def test_planner_rejects_over_budget_tool_json_as_malformed_response(raw_argumen
     with pytest.raises(PipelinePlannerError) as caught:
         _parse_response_tool_calls(response, max_tool_calls=3, dialect=ToolContractDialect.NONE, sent_tool_names=frozenset())
 
-    assert caught.value.code == "MALFORMED_RESPONSE"
+    assert caught.value.code == "malformed_response"
 
 
 def test_planner_rejects_excessive_tool_call_container_before_argument_parsing() -> None:
@@ -4971,7 +4971,7 @@ def test_planner_rejects_excessive_tool_call_container_before_argument_parsing()
 
     # The cap is the per-turn tool-call budget, not a malformed response
     # (see test_pipeline_planner_protocol_rejections.py for the loop path).
-    assert caught.value.code == "TOOL_CALLS_EXHAUSTED"
+    assert caught.value.code == "tool_calls_exhausted"
 
 
 def test_planner_rejects_duplicate_provider_tool_call_ids() -> None:
@@ -4993,7 +4993,7 @@ def test_planner_rejects_duplicate_provider_tool_call_ids() -> None:
     with pytest.raises(PipelinePlannerError, match="duplicate") as caught:
         _parse_response_tool_calls(response, max_tool_calls=3, dialect=ToolContractDialect.NONE, sent_tool_names=frozenset())
 
-    assert caught.value.code == "MALFORMED_RESPONSE"
+    assert caught.value.code == "malformed_response"
 
 
 @pytest.mark.parametrize(
@@ -5009,7 +5009,7 @@ def test_planner_rejects_invalid_provider_tool_call_ids(call_id: str) -> None:
     with pytest.raises(PipelinePlannerError, match="tool call metadata") as caught:
         _parse_response_tool_calls(response, max_tool_calls=3, dialect=ToolContractDialect.NONE, sent_tool_names=frozenset())
 
-    assert caught.value.code == "MALFORMED_RESPONSE"
+    assert caught.value.code == "malformed_response"
 
 
 @pytest.mark.parametrize("field", ["call_id", "function_name"])
@@ -5043,7 +5043,7 @@ def test_planner_rejects_blank_provider_tool_names(name: str) -> None:
     with pytest.raises(PipelinePlannerError, match="tool call metadata") as caught:
         _parse_response_tool_calls(response, max_tool_calls=3, dialect=ToolContractDialect.NONE, sent_tool_names=frozenset())
 
-    assert caught.value.code == "MALFORMED_RESPONSE"
+    assert caught.value.code == "malformed_response"
 
 
 def test_planner_preserves_valid_distinct_provider_tool_call_order() -> None:
@@ -5460,7 +5460,7 @@ async def test_planner_rate_limit_retries_after_header_and_records_both_physical
                     recorder=recorder,
                     model_overrides=model_overrides,
                 )
-            assert caught.value.code == "PROVIDER_ERROR"
+            assert caught.value.code == "provider_error"
     assert len(completion.requests) == calls
     assert [call.args[0] for call in retry_sleep.await_args_list] == delays
     expected_statuses = [ComposerLLMCallStatus.API_ERROR] * calls
@@ -5495,7 +5495,7 @@ async def test_planner_failure_that_may_follow_a_billed_response_is_not_retried(
             recorder=recorder,
             model_overrides={"max_api_attempts": 2, "api_retry_base_seconds": 1.0},
         )
-    assert caught.value.code == "PROVIDER_ERROR"
+    assert caught.value.code == "provider_error"
     assert len(completion.requests) == len(recorder.llm_calls) == 1
     retry_sleep.assert_not_awaited()
 
@@ -5504,8 +5504,8 @@ async def test_planner_failure_that_may_follow_a_billed_response_is_not_retried(
 @pytest.mark.parametrize(
     ("timeout_seconds", "code"),
     [
-        pytest.param(60.0, "PROVIDER_CALLS_EXHAUSTED", id="delay-fits"),
-        pytest.param(10.0, "PROVIDER_ERROR", id="delay-does-not-fit"),
+        pytest.param(60.0, "provider_calls_exhausted", id="delay-fits"),
+        pytest.param(10.0, "provider_error", id="delay-does-not-fit"),
     ],
 )
 async def test_planner_does_not_wait_out_a_retry_delay_before_a_certain_call_budget_refusal(
@@ -5531,7 +5531,7 @@ async def test_planner_does_not_wait_out_a_retry_delay_before_a_certain_call_bud
             model_overrides={"max_api_attempts": 2, "api_retry_base_seconds": 1.0, "timeout_seconds": timeout_seconds},
         )
     assert caught.value.code == code
-    if code == "PROVIDER_CALLS_EXHAUSTED":
+    if code == "provider_calls_exhausted":
         # Raised by the loop head, so it carries no provider exception.
         assert caught.value.__context__ is None
     assert len(completion.requests) == len(recorder.llm_calls) == 1
@@ -5551,51 +5551,51 @@ _SUCCEEDED = [ComposerLLMCallStatus.SUCCESS]
     [
         # The 1 s delay exceeds the time left: the planner sleeps to the deadline
         # and its loop head refuses there.
-        pytest.param(False, (0.5,), 4, 3, "TIMEOUT", [0.5], _FAILED, id="delay-past-deadline"),
+        pytest.param(False, (0.5,), 4, 3, "timeout", [0.5], _FAILED, id="delay-past-deadline"),
         # The call budget is spent: the certain refusal comes without a wait.
-        pytest.param(False, (0.5,), 1, 3, "PROVIDER_CALLS_EXHAUSTED", [], _FAILED, id="delay-past-deadline-at-call-cap"),
-        pytest.param(False, (None,), 1, 3, "PROVIDER_CALLS_EXHAUSTED", [], _FAILED, id="delay-fits-at-call-cap"),
+        pytest.param(False, (0.5,), 1, 3, "provider_calls_exhausted", [], _FAILED, id="delay-past-deadline-at-call-cap"),
+        pytest.param(False, (None,), 1, 3, "provider_calls_exhausted", [], _FAILED, id="delay-fits-at-call-cap"),
         # The refusal comes from the final attempt's loop head, not past the loop.
-        pytest.param(False, (0.5,), 1, 2, "PROVIDER_CALLS_EXHAUSTED", [], _FAILED, id="call-cap-before-final-attempt"),
+        pytest.param(False, (0.5,), 1, 2, "provider_calls_exhausted", [], _FAILED, id="call-cap-before-final-attempt"),
         # The cap is reached by the second failing call: the refusal still comes from the loop head.
         pytest.param(
-            False, (None, None), 2, 3, "PROVIDER_CALLS_EXHAUSTED", [1.0], [*_FAILED, *_FAILED], id="attempt-2-delay-fits-at-call-cap"
+            False, (None, None), 2, 3, "provider_calls_exhausted", [1.0], [*_FAILED, *_FAILED], id="attempt-2-delay-fits-at-call-cap"
         ),
         pytest.param(
             False,
             (None, 4.0),
             2,
             3,
-            "PROVIDER_CALLS_EXHAUSTED",
+            "provider_calls_exhausted",
             [1.0],
             [*_FAILED, *_FAILED],
             id="attempt-2-delay-past-deadline-at-call-cap",
         ),
         # The delay fits but the 5 s call margin does not: no call is started.
-        pytest.param(False, (5.99,), 4, 3, "TIMEOUT", [5.99], _FAILED, id="inside-call-margin"),
+        pytest.param(False, (5.99,), 4, 3, "timeout", [5.99], _FAILED, id="inside-call-margin"),
         # Exactly the delay plus the call margin: the retry is made.
         pytest.param(False, (6.0,), 4, 3, None, [1.0], [*_FAILED, *_SUCCEEDED], id="delay-plus-margin-fits"),
         # The last attempt is never retried, so the provider error stands.
-        pytest.param(False, (0.5,), 4, 1, "PROVIDER_ERROR", [], _FAILED, id="last-attempt"),
+        pytest.param(False, (0.5,), 4, 1, "provider_error", [], _FAILED, id="last-attempt"),
         # The second attempt waits 2 s, so its call margin ends 7 s before the deadline.
-        pytest.param(False, (None, 4.0), 4, 3, "TIMEOUT", [1.0, 4.0], _FAILED * 2, id="attempt-2-inside-call-margin"),
-        pytest.param(False, (None, 6.99), 4, 3, "TIMEOUT", [1.0, 6.99], _FAILED * 2, id="attempt-2-margin-edge"),
+        pytest.param(False, (None, 4.0), 4, 3, "timeout", [1.0, 4.0], _FAILED * 2, id="attempt-2-inside-call-margin"),
+        pytest.param(False, (None, 6.99), 4, 3, "timeout", [1.0, 6.99], _FAILED * 2, id="attempt-2-margin-edge"),
         pytest.param(False, (None, 7.0), 4, 3, None, [1.0, 2.0], [*_FAILED, *_FAILED, *_SUCCEEDED], id="attempt-2-fits"),
         # On an escape-hatch turn the spent deadline is a time-out, not the
         # hatch's original exhaustion.
-        pytest.param(True, (0.5,), 10, 3, "TIMEOUT", [0.5], [*_DISCOVERY, *_FAILED], id="hatch-delay-past-deadline"),
-        pytest.param(True, (3.0,), 10, 3, "TIMEOUT", [3.0], [*_DISCOVERY, *_FAILED], id="hatch-inside-call-margin"),
+        pytest.param(True, (0.5,), 10, 3, "timeout", [0.5], [*_DISCOVERY, *_FAILED], id="hatch-delay-past-deadline"),
+        pytest.param(True, (3.0,), 10, 3, "timeout", [3.0], [*_DISCOVERY, *_FAILED], id="hatch-inside-call-margin"),
         pytest.param(
-            True, (None, 4.0), 10, 3, "TIMEOUT", [1.0, 4.0], [*_DISCOVERY, *_FAILED, *_FAILED], id="hatch-attempt-2-inside-call-margin"
+            True, (None, 4.0), 10, 3, "timeout", [1.0, 4.0], [*_DISCOVERY, *_FAILED, *_FAILED], id="hatch-attempt-2-inside-call-margin"
         ),
-        pytest.param(True, (0.5,), 3, 3, "DISCOVERY_EXHAUSTED", [], [*_DISCOVERY, *_FAILED], id="hatch-at-call-cap"),
-        pytest.param(True, (None,), 3, 3, "DISCOVERY_EXHAUSTED", [], [*_DISCOVERY, *_FAILED], id="hatch-delay-fits-at-call-cap"),
+        pytest.param(True, (0.5,), 3, 3, "discovery_exhausted", [], [*_DISCOVERY, *_FAILED], id="hatch-at-call-cap"),
+        pytest.param(True, (None,), 3, 3, "discovery_exhausted", [], [*_DISCOVERY, *_FAILED], id="hatch-delay-fits-at-call-cap"),
         pytest.param(
             True,
             (None, None),
             4,
             3,
-            "DISCOVERY_EXHAUSTED",
+            "discovery_exhausted",
             [1.0],
             [*_DISCOVERY, *_FAILED, *_FAILED],
             id="hatch-attempt-2-delay-fits-at-call-cap",
@@ -5605,7 +5605,7 @@ _SUCCEEDED = [ComposerLLMCallStatus.SUCCESS]
             (None, 4.0),
             4,
             3,
-            "DISCOVERY_EXHAUSTED",
+            "discovery_exhausted",
             [1.0],
             [*_DISCOVERY, *_FAILED, *_FAILED],
             id="hatch-attempt-2-delay-past-deadline-at-call-cap",
@@ -5681,13 +5681,13 @@ async def test_planner_503_whose_retry_does_not_fit_ends_with_the_loop_head_outc
             with pytest.raises(PipelinePlannerError) as caught:
                 await planning
             assert caught.value.code == code
-            if code == "PROVIDER_CALLS_EXHAUSTED" or (hatch and code == "DISCOVERY_EXHAUSTED"):
+            if code == "provider_calls_exhausted" or (hatch and code == "discovery_exhausted"):
                 # The call-budget refusal is raised by the loop head, outside the
                 # provider failure's handler, so it carries no provider exception.
                 # On a hatch turn it is the context of the hatch's own exhaustion.
                 refusal = caught.value.__context__ if hatch else caught.value
                 assert isinstance(refusal, PipelinePlannerError)
-                assert refusal.code == "PROVIDER_CALLS_EXHAUSTED"
+                assert refusal.code == "provider_calls_exhausted"
                 assert refusal.__context__ is None
     assert slept == pytest.approx(sleeps)
     assert len(completion.requests) == len(statuses)
@@ -5716,7 +5716,7 @@ async def test_service_unavailable_on_second_planning_call_audits_each_retry(
             model_overrides={"max_api_attempts": 2},
         )
 
-    assert caught.value.code == "PROVIDER_ERROR"
+    assert caught.value.code == "provider_error"
     assert len(completion.requests) == 3
     assert [call.planner_call_ordinal for call in recorder.llm_calls] == [1, 2, 3]
     assert [call.status for call in recorder.llm_calls] == [
@@ -5750,7 +5750,7 @@ async def test_bad_gateway_is_not_retried_and_is_audited(
             model_overrides={"max_api_attempts": 3},
         )
 
-    assert caught.value.code == "PROVIDER_ERROR"
+    assert caught.value.code == "provider_error"
     assert len(completion.requests) == 1
     assert [call.status for call in recorder.llm_calls] == [ComposerLLMCallStatus.API_ERROR]
     assert recorder.llm_calls[0].error_class == "BadGatewayError"
@@ -5769,7 +5769,7 @@ async def test_sdk_timeout_records_timeout_instead_of_provider_outage(
     with pytest.raises(PipelinePlannerError) as caught:
         await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder)
 
-    assert caught.value.code == "TIMEOUT"
+    assert caught.value.code == "timeout"
     assert len(completion.requests) == 1
     assert [call.status for call in recorder.llm_calls] == [ComposerLLMCallStatus.TIMEOUT]
     assert recorder.llm_calls[0].error_class == "Timeout"
@@ -5840,7 +5840,7 @@ async def test_repeated_successful_discovery_redispatches_until_physical_call_bo
             budget=_budget(max_total_provider_calls=3),
         )
 
-    assert excinfo.value.code == "PROVIDER_CALLS_EXHAUSTED"
+    assert excinfo.value.code == "provider_calls_exhausted"
     assert len(recorder.llm_calls) == 3
     assert [invocation.tool_name for invocation in recorder.invocations] == ["list_sources"] * 3
     discovery_attempts = [attempt for attempt in recorder.planner_attempts if attempt.phase is ComposerPlannerAttemptPhase.DISCOVERY]
@@ -6049,7 +6049,7 @@ async def test_planner_provider_accounting_does_not_supply_missing_inline_custod
             custody_config=custody,
             repair_budget=0,
         )
-    assert caught.value.code == "REPAIR_EXHAUSTED"
+    assert caught.value.code == "repair_exhausted"
     assert caught.value.detail_codes == ("source_binding_context_unavailable",)
     assert len(completion.requests) == len(recorder.llm_calls) == 1
     assert recorder.llm_calls[0].call_id is not None
@@ -6611,7 +6611,7 @@ async def test_multiturn_authoring_settles_with_deployed_deadline(
         if timeout_seconds == 85.0:
             with pytest.raises(PipelinePlannerError, match="wall-clock") as error:
                 await operation
-            assert error.value.code == "TIMEOUT"
+            assert error.value.code == "timeout"
             assert events[-1] == "settled:failed"
         else:
             result = await operation
@@ -6780,7 +6780,7 @@ async def test_absolute_deadline_audits_slow_provider_timeout_and_settles(
     assert target_timer.started_with == pytest.approx(1.0)
     assert len(completion.requests) == 1
     assert provider_cancelled
-    assert error.value.code == "TIMEOUT"
+    assert error.value.code == "timeout"
     (call,) = recorder.llm_calls
     assert call.status is ComposerLLMCallStatus.TIMEOUT
     assert events[-1] == "settled:failed"
@@ -6950,7 +6950,7 @@ async def test_guard_deadline_preserves_operation_timeout_without_provider_attem
             assert failure.disposition == "unavailable"
         else:
             assert isinstance(failure, PipelinePlannerError)
-            assert failure.code == "TIMEOUT"
+            assert failure.code == "timeout"
     finally:
         engine.dispose()
 
@@ -6982,7 +6982,7 @@ async def test_hatch_provider_weather_keeps_original_exhaustion_while_operation_
                 "escape_hatch_provider": "test-provider",
             },
         )
-    assert caught.value.code == "DISCOVERY_EXHAUSTED"
+    assert caught.value.code == "discovery_exhausted"
     assert len(completion.requests) == 3
     assert [call.status for call in recorder.llm_calls] == [
         ComposerLLMCallStatus.SUCCESS,
@@ -7056,7 +7056,7 @@ async def test_settlement_failure_does_not_replace_primary_provider_failure(
             lifecycle=lifecycle,
         )
 
-    assert caught.value.code == "PROVIDER_ERROR"
+    assert caught.value.code == "provider_error"
     assert raw_provider_canary not in str(caught.value)
     # Direct access, not a probe: a settlement failure MUST have attached a
     # note via ``add_note``, so a missing ``__notes__`` is a defect to raise
@@ -8032,7 +8032,7 @@ async def test_escape_hatch_text_reply_is_honest_decline(
             },
         )
 
-    assert excinfo.value.code == "DECLINED"
+    assert excinfo.value.code == "declined"
     assert "streaming join" in excinfo.value.decline_text
     assert isinstance(excinfo.value, PipelinePlannerError)
 
@@ -8060,7 +8060,7 @@ async def test_escape_hatch_non_terminal_reply_reraises_original_exhaustion(
             },
         )
 
-    assert excinfo.value.code == "DISCOVERY_EXHAUSTED"
+    assert excinfo.value.code == "discovery_exhausted"
     assert not isinstance(excinfo.value, PlannerDeclined)
 
 
@@ -8104,7 +8104,7 @@ async def test_escape_hatch_internal_finalizer_failure_records_internal_error_be
             },
         )
 
-    assert caught.value.code == "REPAIR_EXHAUSTED"
+    assert caught.value.code == "repair_exhausted"
     hatch_attempt = recorder.planner_attempts[-1]
     assert hatch_attempt.phase is ComposerPlannerAttemptPhase.HATCH
     assert hatch_attempt.outcome is ComposerPlannerAttemptOutcome.INTERNAL_ERROR
@@ -8136,7 +8136,7 @@ async def test_escape_hatch_undeclared_tool_records_guard_classification_before_
             },
         )
 
-    assert caught.value.code == "REPAIR_EXHAUSTED"
+    assert caught.value.code == "repair_exhausted"
     hatch_attempt = recorder.planner_attempts[-1]
     assert hatch_attempt.phase is ComposerPlannerAttemptPhase.HATCH
     assert hatch_attempt.outcome is ComposerPlannerAttemptOutcome.GUARD_FIRED
@@ -8394,7 +8394,7 @@ async def test_invalid_escape_hatch_candidate_preserves_original_exhaustion(
             },
         )
 
-    assert excinfo.value.code == "REPAIR_EXHAUSTED"
+    assert excinfo.value.code == "repair_exhausted"
     assert excinfo.value.detail_codes == ("source_on_success_dangling",)
     events = _hatch_visible_events(completion.requests[1])
     retained_call = next(call for event in events for call in event.get("tool_calls", ()) if call["tool_call_id"] == "rejected-proposal")
@@ -8513,7 +8513,7 @@ async def test_escape_hatch_propagates_provider_outage_and_quota_audit_write_fai
     assert hatch.status is ComposerLLMCallStatus.API_ERROR
     provider_error, settlement_error = caught.value.exceptions
     assert isinstance(provider_error, PipelinePlannerError)
-    assert provider_error.code == "PROVIDER_ERROR"
+    assert provider_error.code == "provider_error"
     assert settlement_error is audit_failure
 
 
@@ -8655,7 +8655,7 @@ async def test_escape_hatch_provider_failure_preserves_original_exhaustion(
             },
         )
 
-    assert caught.value.code == "REPAIR_EXHAUSTED"
+    assert caught.value.code == "repair_exhausted"
     assert caught.value.detail_codes == ("source_on_success_dangling",)
     assert completion.requests[1]["model"] == "openrouter/advisor-under-test"
 
@@ -8829,7 +8829,7 @@ async def test_escape_hatch_retains_truncated_visible_responses_without_executin
     assert all(event["admission"] == "received_unadmitted" and event["tool_calls"] == [] for event in received)
     assert not any(event["role"] == "tool" for event in events)
     assert recorder.invocations == ()
-    assert [call.error_message for call in recorder.llm_calls[:2]] == ["RESPONSE_TRUNCATED", "RESPONSE_TRUNCATED"]
+    assert [call.error_message for call in recorder.llm_calls[:2]] == ["response_truncated", "response_truncated"]
     notice = next(
         message["content"] for message in hatch_messages if message["role"] == "user" and "senior advisor model" in message["content"]
     )
@@ -9447,7 +9447,7 @@ async def test_no_hatch_configured_preserves_discovery_exhaustion(
             model_overrides={"max_discovery_turns": 1},
         )
 
-    assert excinfo.value.code == "DISCOVERY_EXHAUSTED"
+    assert excinfo.value.code == "discovery_exhausted"
     assert len(completion.requests) == 2
 
 
@@ -9567,7 +9567,7 @@ async def test_repeated_successful_discovery_without_hatch_preserves_physical_bo
             budget=_budget(max_total_provider_calls=3),
         )
 
-    assert excinfo.value.code == "PROVIDER_CALLS_EXHAUSTED"
+    assert excinfo.value.code == "provider_calls_exhausted"
     assert len(completion.requests) == 3
 
 
@@ -9596,7 +9596,7 @@ async def test_discovery_reread_after_candidate_rejection_is_not_a_cycle(
     assert deep_thaw(proposal.proposal.pipeline) == _pipeline(tmp_path)
     assert [inv.tool_name for inv in recorder.invocations if inv.tool_name == "list_sources"] == ["list_sources", "list_sources"]
     assert not any(
-        json.loads(message["content"]).get("error_code") == "DISCOVERY_NO_GAIN"
+        json.loads(message["content"]).get("error_code") == "discovery_no_gain"
         for message in completion.requests[-1]["messages"]
         if message["role"] == "tool"
     )
@@ -9619,7 +9619,7 @@ async def test_successful_rereads_in_one_repair_round_preserve_physical_bound(
     with pytest.raises(PipelinePlannerError) as excinfo:
         await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion)
 
-    assert excinfo.value.code == "PROVIDER_CALLS_EXHAUSTED"
+    assert excinfo.value.code == "provider_calls_exhausted"
     assert len(completion.requests) == 4
 
 
@@ -9654,7 +9654,7 @@ async def test_truncated_response_gets_compactness_repair(
     ]
     assert len(notices) == 1
     # The truncated call is audited with its own discriminant.
-    assert recorder.llm_calls[0].error_message == "RESPONSE_TRUNCATED"
+    assert recorder.llm_calls[0].error_message == "response_truncated"
 
 
 @pytest.mark.asyncio
@@ -9689,7 +9689,7 @@ async def test_truncated_responses_exhaust_repair_budget_without_hatch(
     with pytest.raises(PipelinePlannerError) as excinfo:
         await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, repair_budget=1)
 
-    assert excinfo.value.code == "REPAIR_EXHAUSTED"
+    assert excinfo.value.code == "repair_exhausted"
     assert len(completion.requests) == 2
 
 
@@ -9716,7 +9716,7 @@ async def test_empty_reply_gets_bounded_nudge_then_converges(
     ]
     assert len(notices) == 1
     # The empty reply is audited with its own discriminant.
-    assert recorder.llm_calls[0].error_message == "PROSE_REPLY"
+    assert recorder.llm_calls[0].error_message == "prose_reply"
 
 
 @pytest.mark.asyncio
@@ -9775,7 +9775,7 @@ async def test_empty_replies_exhaust_nudge_budget_then_terminate_malformed(
     with pytest.raises(PipelinePlannerError) as excinfo:
         await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, repair_budget=1)
 
-    assert excinfo.value.code == "MALFORMED_RESPONSE"
+    assert excinfo.value.code == "malformed_response"
     assert len(completion.requests) == 3
 
 
@@ -9895,7 +9895,7 @@ async def test_plain_text_exit_preserves_model_text_and_terminal_audit(
             information_aware=True,
         )
 
-    assert excinfo.value.code == "DECLINED"
+    assert excinfo.value.code == "declined"
     assert excinfo.value.decline_text == body
     assert len(completion.requests) == 1
     payload = json.loads(completion.requests[0]["messages"][2]["content"])
@@ -10553,11 +10553,11 @@ async def test_malformed_tool_call_exhaustion_preserves_physical_and_semantic_au
     with pytest.raises(PipelinePlannerError) as excinfo:
         await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder)
 
-    assert type(excinfo.value.code) is str and excinfo.value.code == "MALFORMED_RESPONSE"
+    assert type(excinfo.value.code) is str and excinfo.value.code == "malformed_response"
     assert len(completion.requests) == 3
     assert [call.planner_call_ordinal for call in recorder.llm_calls] == [1, 2, 3]
     assert all(call.status is ComposerLLMCallStatus.MALFORMED_RESPONSE for call in recorder.llm_calls)
-    assert all(type(call.error_message) is str and call.error_message == "MALFORMED_RESPONSE" for call in recorder.llm_calls)
+    assert all(type(call.error_message) is str and call.error_message == "malformed_response" for call in recorder.llm_calls)
     attempts = recorder.planner_attempts
     assert [attempt.ordinal for attempt in attempts] == [1, 2, 3]
     assert [attempt.planner_call_ordinal for attempt in attempts] == [1, 2, 3]
@@ -10647,7 +10647,7 @@ async def test_discovery_argument_error_is_recoverable_not_fatal(
     assert len(repaired_messages) == 2
     repaired_payload = json.loads(repaired_messages[-1]["content"])
     assert repaired_payload["success"] is True
-    assert repaired_payload.get("error_code") != "DISCOVERY_NO_GAIN"
+    assert repaired_payload.get("error_code") != "discovery_no_gain"
     closure_notice = "All declared information gaps are closed; emit the terminal proposal now."
     assert not any(message.get("content") == closure_notice for message in completion.requests[1]["messages"])
     assert sum(message.get("content") == closure_notice for message in completion.requests[2]["messages"]) == 1
@@ -10727,7 +10727,7 @@ async def test_argument_error_discovery_call_leaves_decline_eligibility_intact(
             model_overrides={"escape_hatch_model": None},
         )
 
-    assert excinfo.value.code == "DECLINED"
+    assert excinfo.value.code == "declined"
     assert excinfo.value.decline_text == body
     # Exactly two provider calls: the arg-error turn, then the decline. A
     # revoked affordance spends nudge turns here instead of declining.
@@ -10770,7 +10770,7 @@ async def test_argument_error_does_not_poison_a_corrected_retry_of_the_same_key(
     retried = [message for message in completion.requests[2]["messages"] if message["role"] == "tool"][-1]
     retried_payload = json.loads(retried["content"])
     assert retried_payload["success"] is True
-    assert retried_payload.get("error_code") != "DISCOVERY_NO_GAIN"
+    assert retried_payload.get("error_code") != "discovery_no_gain"
     # The manifest genuinely learned the key: the closure notice fires only
     # when every pending key is SUPPLIED, never merely covered.
     closure_notice = "All declared information gaps are closed; emit the terminal proposal now."
@@ -10827,7 +10827,7 @@ async def test_repair_exhaustion_records_last_rejection_codes(
             model_overrides={"escape_hatch_model": None},
         )
 
-    assert excinfo.value.code == "REPAIR_EXHAUSTED"
+    assert excinfo.value.code == "repair_exhausted"
     assert excinfo.value.detail_codes, "exhaustion must carry the last rejection's codes"
     # A genuinely-unrepairable candidate still exhausts honestly: the terminal
     # error names the wall, and no fake success escapes the loop.
@@ -11015,17 +11015,17 @@ async def test_planner_summary_on_exhaustion_carries_the_full_code_history(
             model_overrides={"escape_hatch_model": None},
         )
 
-    assert excinfo.value.code == "REPAIR_EXHAUSTED"
+    assert excinfo.value.code == "repair_exhausted"
     attempts = [entry for entry in logs if entry["event"] == "composer.planner_attempt"]
     assert [entry["outcome"] for entry in attempts] == ["candidate_rejected", "candidate_rejected"]
     assert attempts[0]["led_to"] == "repair"
     assert attempts[1]["led_to"] == "terminal"
-    assert attempts[1]["planner_code"] == "REPAIR_EXHAUSTED"
+    assert attempts[1]["planner_code"] == "repair_exhausted"
 
     summaries = [entry for entry in logs if entry["event"] == "composer.planner_summary"]
     assert len(summaries) == 1
     summary = summaries[0]
-    assert summary["final_outcome"] == "REPAIR_EXHAUSTED"
+    assert summary["final_outcome"] == "repair_exhausted"
     assert summary["total_attempts"] == 2
     # BOTH rounds' codes survive — the blindspot this trail exists to close.
     assert [entry["attempt"] for entry in summary["rejection_history"]] == [1, 2]
@@ -11881,7 +11881,7 @@ def test_argument_rejection_projections_split_by_surface() -> None:
     missing from the other; the entry's own key ORDER is pinned because it is
     the wire order on both surfaces.
     """
-    error = ToolArgumentError(argument="plugin_type", expected="a plugin kind", actual_type="str", code="DISCOVERY_ONLY")
+    error = ToolArgumentError(argument="plugin_type", expected="a plugin kind", actual_type="str", code="discovery_only")
     entry = pipeline_planner._allowlisted_argument_error_entry(error)
     assert tuple(entry) == ("component", "severity", "error_code", "error_class", "error_category")
     assert entry == {
@@ -11890,7 +11890,7 @@ def test_argument_rejection_projections_split_by_surface() -> None:
         # operator-owned whatever the raiser passed.
         "component": "tool argument",
         "severity": "high",
-        "error_code": "DISCOVERY_ONLY",
+        "error_code": "discovery_only",
         "error_class": "ToolArgumentError",
         "error_category": "discovery_only",
     }
@@ -11912,7 +11912,7 @@ def test_argument_rejection_projections_split_by_surface() -> None:
 def test_discovery_argument_rejection_uses_owned_snapshot() -> None:
     """Exception fields stay frozen and original data cannot control disclosure."""
     state = _empty_state()
-    error = ToolArgumentError(argument="plugin_type", expected="kind", actual_type="str", code="DISCOVERY_ONLY")
+    error = ToolArgumentError(argument="plugin_type", expected="kind", actual_type="str", code="discovery_only")
     response = pipeline_planner.argument_error_response(error)
     expected = response.to_wire()
     with pytest.raises(AttributeError):

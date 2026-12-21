@@ -1,4 +1,4 @@
-"""G4 named-base inventory check; requires an explicit integration base."""
+"""Check the Composer tool inventory and observation files against an explicit base."""
 
 from __future__ import annotations
 
@@ -204,6 +204,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     root: Path = args.root.resolve()
     sys.path.insert(0, str(root))
+    from tests.unit.web.composer.tool_dictionary.capture import audit_observations
     from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
 
     from elspeth.web.composer.tool_dictionary.checker import check_inventory
@@ -216,12 +217,16 @@ def main(argv: list[str] | None = None) -> int:
         parse_shared(entries_dir / "shared.yaml")
         entries = tuple(parse_entry(path) for path in sorted(entries_dir.glob("*.yaml")) if path.name != "shared.yaml")
         records = check_inventory(snapshot_live_registrars(), entries, current)
+        observations = audit_observations(root, entries)
         comparison = compare_named_base(root, args.dictionary_base, current_path.read_bytes(), current_entries=entries)
-    except (OSError, ValueError, yaml.YAMLError) as exc:
-        print(f"dictionary G4 failed: {exc}", file=sys.stderr)
+    except (OSError, ValueError, subprocess.CalledProcessError, yaml.YAMLError) as exc:
+        print(f"Composer tool dictionary check failed: {exc}", file=sys.stderr)
         return 1
     print(f"named_ref={comparison.named_ref} resolved={comparison.base_commit} merge_base={comparison.merge_base}")
-    print(f"inventory_only={len(records)} bootstrap={comparison.bootstrap} added={len(comparison.added)} removed={len(comparison.removed)}")
+    print(
+        f"inventory_only={len(records)} observations={len(observations)} bootstrap={comparison.bootstrap} "
+        f"added={len(comparison.added)} removed={len(comparison.removed)}"
+    )
     return 0
 
 

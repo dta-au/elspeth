@@ -465,7 +465,7 @@ async def test_executor_argument_error_persists_its_category_as_the_error_code(
     """The commit dispatch's ARG_ERROR payload carries the closed category.
 
     ``error_code`` is the ``ToolArgumentErrorCategory`` value (a registered
-    code), not the exception's own ``code`` (``SCHEMA_VALIDATION``) or a
+    code), not the exception's own ``code`` (``schema_validation``) or a
     generic ``argument_error``; ``error_class`` is the class raised.
     """
 
@@ -475,7 +475,7 @@ async def test_executor_argument_error_persists_its_category_as_the_error_code(
             argument="set_pipeline arguments",
             expected="object conforming to SetPipelineArgumentsModel (arguments contains unsupported properties)",
             actual_type="invalid_schema",
-            code="SCHEMA_VALIDATION",
+            code="schema_validation",
             category=ToolArgumentErrorCategory.SCHEMA_SHAPE,
         )
 
@@ -511,7 +511,7 @@ def reject_schema_error_message() -> str:
         argument="set_pipeline arguments",
         expected="object conforming to SetPipelineArgumentsModel (arguments contains unsupported properties)",
         actual_type="invalid_schema",
-        code="SCHEMA_VALIDATION",
+        code="schema_validation",
         category=ToolArgumentErrorCategory.SCHEMA_SHAPE,
     ).safe_message
 

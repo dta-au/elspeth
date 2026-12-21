@@ -59,6 +59,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from elspeth.contracts.chargeable_admission import ChargeableAdmissionRefused
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall
+from elspeth.contracts.composer_planner_audit import ComposerPlannerCode
 from elspeth.contracts.composer_progress import ComposerProgressEvent, ComposerProgressSink
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationContext
@@ -1774,12 +1775,12 @@ async def _run_composer_turn(
                     headline=f"The composer could not build a pipeline for this {labels.noun}.",
                     evidence=(
                         "Cost accounting could not admit the model response."
-                        if exc.code == "COST_UNAVAILABLE"
+                        if exc.code == ComposerPlannerCode.COST_UNAVAILABLE.value
                         else "The composer model did not return a usable pipeline plan.",
                     ),
                     likely_next=(
                         "Ask an administrator to configure or correct model pricing before trying again."
-                        if exc.code == "COST_UNAVAILABLE"
+                        if exc.code == ComposerPlannerCode.COST_UNAVAILABLE.value
                         else "Retry the request; if it keeps failing, simplify it or check the composer provider."
                     ),
                     reason=planner_progress_reason,

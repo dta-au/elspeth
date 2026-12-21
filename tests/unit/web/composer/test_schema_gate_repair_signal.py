@@ -775,7 +775,7 @@ def test_planner_discovery_argument_error_preserves_closed_schema_facts() -> Non
     assert caught.value.schema_violations  # the exception does carry them
     assert json.dumps(argument_error_response(caught.value).to_wire()) == (
         '{"argument_error": {"component": "tool arguments", "severity": "high", '
-        '"error_code": "SCHEMA_VALIDATION", "error_class": "ToolArgumentError", '
+        '"error_code": "schema_validation", "error_class": "ToolArgumentError", '
         '"error_category": "schema_shape", "validation_errors": [{"loc": ["limit"], '
         '"msg": "Value is outside allowed bounds", "type": "out_of_bounds"}]}}'
     )

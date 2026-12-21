@@ -81,7 +81,7 @@ async def test_repeated_invalid_marker_stops_at_discovery_budget_without_dispatc
                 "escape_hatch_model": None,
             },
         )
-    assert caught.value.code == "DISCOVERY_EXHAUSTED"
+    assert caught.value.code == "discovery_exhausted"
     assert len(completion.requests) == 3
     execute.assert_not_called()
     assert len(recorder.invocations) == 2
@@ -141,7 +141,7 @@ async def test_six_identical_argument_rejections_stop_before_global_budget(tmp_p
             },
         )
 
-    assert caught.value.code == "DISCOVERY_CYCLE"
+    assert caught.value.code == "discovery_cycle"
     assert len(completion.requests) == len(recorder.invocations) == 6
     assert all(invocation.status.value == "arg_error" for invocation in recorder.invocations)
 

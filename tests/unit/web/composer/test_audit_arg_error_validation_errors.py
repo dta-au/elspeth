@@ -438,7 +438,7 @@ def test_tool_argument_error_code_still_reads_constructed_instances() -> None:
         argument="pipeline",
         expected="a mapping",
         actual_type="str",
-        code="SCHEMA_VALIDATION",
+        code="schema_validation",
         category=ToolArgumentErrorCategory.SCHEMA_SHAPE,
     )
-    assert exc.code == "SCHEMA_VALIDATION"
+    assert exc.code == "schema_validation"

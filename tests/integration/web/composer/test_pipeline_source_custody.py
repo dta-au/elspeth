@@ -254,7 +254,7 @@ def test_malformed_source_rejected_at_dispatch(tmp_path: Path, member: str) -> N
         )
     assert exc.value.argument == "set_pipeline arguments"
     assert exc.value.actual_type == "invalid_schema"
-    assert exc.value.code == "SCHEMA_VALIDATION"
+    assert exc.value.code == "schema_validation"
     assert "rejected_source_value" not in str(exc.value)
     assert not (tmp_path / "blobs").exists()
 

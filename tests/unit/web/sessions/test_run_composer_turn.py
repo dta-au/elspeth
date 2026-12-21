@@ -3393,7 +3393,7 @@ async def test_recompose_planner_failure_progress_uses_the_send_copy(tmp_path: P
     assert snapshot.headline == "The composer could not build a pipeline for this retry."
     assert snapshot.evidence == ("Cost accounting could not admit the model response.",)
     assert snapshot.likely_next == "Ask an administrator to configure or correct model pricing before trying again."
-    assert snapshot.reason == _helpers.freeform_planner_progress_reason("COST_UNAVAILABLE")
+    assert snapshot.reason == _helpers.freeform_planner_progress_reason("cost_unavailable")
 
 
 @pytest.mark.asyncio

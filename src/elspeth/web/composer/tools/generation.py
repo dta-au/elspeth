@@ -1897,7 +1897,7 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "marker in the rejected call. Do not echo credential values or rebuild unrelated pipeline components.",
     ),
     DirectValidationGuidance(
-        "BLOB_QUOTA_EXCEEDED",
+        "blob_quota_exceeded",
         "The call needed more stored content than a limit allows, and the message names which: an inline file over the "
         "per-file limit, the call's inline files over the pipeline total for file-held text, or the session's blob "
         "storage quota. The change was not applied.",

@@ -35,7 +35,7 @@ def test_planner_plugin_contract_rejects_string_hints_at_construction() -> None:
 
 @pytest.mark.parametrize(
     ("code", "category"),
-    [(None, None), ("SCHEMA_VALIDATION", ToolArgumentErrorCategory.SCHEMA_SHAPE)],
+    [(None, None), ("schema_validation", ToolArgumentErrorCategory.SCHEMA_SHAPE)],
 )
 def test_argument_error_projection_preserves_exact_bytes(code, category):
     error = ToolArgumentError(argument="content", expected="a string", actual_type="int", code=code, category=category)

@@ -1,0 +1,414 @@
+"""Observe real Web compose calls, with only the provider and advisor scripted."""
+
+from __future__ import annotations
+
+import json
+from copy import deepcopy
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from hashlib import sha256
+from itertools import count
+from types import SimpleNamespace
+from typing import Any
+from uuid import UUID
+
+import pytest
+from sqlalchemy import func, select
+
+from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, ToolArgumentErrorCategory
+from elspeth.contracts.composer_llm_audit import ToolContractDialect
+from elspeth.contracts.freeze import deep_thaw
+from elspeth.web.composer import audit, tool_batch
+from elspeth.web.composer._compose_loop_carriers import _DispatchOutcome
+from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence
+from elspeth.web.composer.protocol import SchemaViolation, SchemaViolationCode, ToolArgumentError
+from elspeth.web.composer.service import ComposerServiceImpl
+from elspeth.web.composer.state import CompositionState, PipelineMetadata
+from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
+from elspeth.web.composer.tool_dictionary.eligibility import Carrier, Lifecycle, SurfaceKey, eligibility_for
+from elspeth.web.composer.tool_dictionary.owners import ToolId
+from elspeth.web.composer.tool_dictionary.records import InventoryRecord, ObservationRef
+from elspeth.web.composer.tools._common import ToolResult
+from elspeth.web.composer.tools.binding import BoundToolCall, ToolArgumentBinding
+from elspeth.web.sessions.models import composition_proposals_table
+from tests.fixtures.identities import grant_test_pipeline_user
+from tests.helpers.session_fences import acquire_compose_context, seed_session_operation_fence
+from tests.unit.web.composer._helpers import (
+    _clean_advisor_checkpoint,
+    _make_llm_response,
+    _mock_catalog,
+    _persisted_tool_responses,
+)
+from tests.unit.web.composer.conftest import build_test_sessions_service
+from tests.unit.web.composer.test_compose_loop_persistence import _patch_auto_commit_preferences, _tool_batch_response
+from tests.unit.web.composer.test_compose_loop_wire_decode import _persisted_assistant_entries, _settings_for
+from tests.unit.web.composer.test_private_evidence_persistence import _private_rows
+from tests.unit.web.composer.test_prompt_patch_reviews import _amended_approved_state
+from tests.unit.web.composer.test_tools import _stage1_valid_preview_state
+from tests.unit.web.composer.tool_dictionary.facts import surface_facts
+from tests.unit.web.composer.tool_dictionary.observations import (
+    EvidenceObservation,
+    Missing,
+    Receipt,
+    ResourceObservation,
+    StepObservation,
+    VariantObservation,
+    WireBlock,
+    WireObservation,
+    capture_step,
+)
+from tests.unit.web.composer.tool_dictionary.reference_cases import _INPUTS
+from tests.unit.web.conftest import _make_session
+
+_STRICT = ToolContractDialect.OPENAI_STRICT
+_REPAIR = {
+    "set_metadata": "rename",
+    "inspect_prompt_targets": "multipart",
+    "get_expression_grammar": "read",
+}
+
+
+def _instruction(name: str, strict: bool) -> str:
+    if name == "get_expression_grammar":
+        if strict:
+            return "Tool 'get_expression_grammar' takes no semantic arguments. Call it with {\"_elspeth_no_arguments\": true} exactly."
+        return "This tool takes no arguments. Call it with {}."
+    key = "patch" if name == "set_metadata" else "node_id"
+    return f"Remove unsupported root properties. Allowed properties: {key}."
+
+
+def _arguments(name: str, case: str, strict: bool) -> dict[str, Any]:
+    arguments = json.loads(_INPUTS[name, case])
+    if strict and name == "set_metadata":
+        arguments["patch"]["description"] = None
+    if strict and name == "get_expression_grammar" and case == "read":
+        return {"_elspeth_no_arguments": True}
+    return arguments
+
+
+def _feedback(messages: list[dict[str, Any]], call_id: str) -> tuple[WireBlock, ...]:
+    (start,) = [i for i, message in enumerate(messages) if message["role"] == "tool" and message["tool_call_id"] == call_id]
+    return tuple(WireBlock(m["role"], m.get("tool_call_id"), m["content"]) for m in messages[start:])
+
+
+@dataclass(frozen=True, slots=True)
+class WebStep:
+    before: CompositionState
+    after: CompositionState
+    actual: ToolResult | ToolArgumentError
+    admitted: str | None
+    invocation: ComposerToolInvocation
+    stored: ComposerDiagnosticEvidence
+    wire: WireObservation
+    resources: ResourceObservation
+
+    def check_reload(self) -> None:
+        inv = self.invocation
+        stored = self.stored
+        authoring = inv.private_authoring
+        assert authoring is not None
+        assert stored.tool_name == inv.tool_name and stored.tool_call_id == inv.tool_call_id
+        assert stored.status == inv.status.value
+        assert stored.arguments.disposition == stored.result.disposition == "retained"
+        if inv.strict_sent and (inv.tool_name == "set_metadata" or (inv.tool_name == "get_expression_grammar" and inv.wire_conformant)):
+            # Strict padding and the no-argument marker are decoded before P4 compares
+            # wire to semantic bytes. P4 explicitly omits that wire text today.
+            assert stored.wire_arguments.disposition == "unavailable"
+            assert stored.wire_arguments.reasons == ("semantic_mismatch",)
+            assert stored.wire_arguments.content is None
+        else:
+            assert stored.wire_arguments.disposition == "retained"
+            assert stored.wire_arguments.content == authoring.raw_arguments
+        assert stored.arguments.content == authoring.arguments_canonical
+        if inv.error_category is ToolArgumentErrorCategory.WIRE_ENVELOPE:
+            # The strict marker rejection retains raw authoring privately and audits a sentinel.
+            assert json.loads(inv.arguments_canonical) == {
+                "_redaction_status": "invalid_tool_arguments",
+                "error_class": "ToolArgumentError",
+            }
+        else:
+            assert (stored.arguments.content, stored.arguments.retained_sha256) == (inv.arguments_canonical, inv.arguments_hash)
+        assert (stored.result.content, stored.result.retained_sha256) == (inv.result_canonical, inv.result_hash)
+        assert self.wire.strict_stamp is inv.strict_sent and self.wire.wire_conformant is inv.wire_conformant
+
+    def observation(self) -> StepObservation:
+        self.check_reload()
+        inv = self.invocation
+        assert inv.result_canonical is not None and inv.result_hash is not None
+        assert inv.private_authoring is not None and inv.private_authoring.raw_arguments is not None
+        arguments = json.loads(self.admitted) if self.admitted is not None else {}
+        return capture_step(
+            call_id=inv.tool_call_id,
+            actual=self.actual,
+            before=self.before,
+            after=self.after,
+            received_arguments_json=inv.private_authoring.raw_arguments,
+            admitted_arguments_json=self.admitted,
+            meaningful_fields=tuple(arguments["patch"] if "patch" in arguments else arguments),
+            wire=self.wire,
+            resources=self.resources,
+            evidence=EvidenceObservation(
+                Receipt(inv.arguments_canonical, inv.arguments_hash, inv),
+                Missing.ABSENT,
+                Missing.NOT_APPLICABLE,
+                Receipt(inv.result_canonical, inv.result_hash, inv),
+            ),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class WebExecution:
+    ref: ObservationRef
+    surface: SurfaceKey
+    steps: tuple[WebStep, ...]
+
+    def observation(self) -> VariantObservation:
+        return VariantObservation(self.ref, self.surface, tuple(step.observation() for step in self.steps))
+
+
+async def _execute(ref: ObservationRef, surface: SurfaceKey) -> WebExecution:
+    name = ref.tool.value
+    dialect = surface.member.dialect
+    assert dialect is not None
+    strict = dialect is _STRICT
+    cases = ("extra", _REPAIR[name]) if ref.case_id == "root-repair" else (ref.case_id,)
+    session_id = UUID(int=1, version=4)
+    sid = str(session_id)
+    settings = _settings_for(dialect)
+    sessions = build_test_sessions_service(data_dir=settings.data_dir)
+    with sessions._engine.begin() as connection:
+        _make_session(connection, session_id=sid, user_id="test-user")
+        grant_test_pipeline_user(connection, identity_id="test-user")
+        seed_session_operation_fence(connection, sid, owner_instance_id=sessions.session_operation_owner_instance_id)
+    composer = ComposerServiceImpl.for_trained_operator(catalog=_mock_catalog(), settings=settings, sessions_service=sessions)
+    assert composer._planner_dialect is dialect
+    if name == "inspect_prompt_targets":
+        before = _amended_approved_state(literal_prefix="Ω ")
+    else:
+        draft = _stage1_valid_preview_state()
+        source = draft.sources["source"]
+        (sink,) = draft.outputs
+        before = replace(
+            draft,
+            sources={"source": replace(source, options={**source.options, "path": f"/data/blobs/{sid}/input.csv"})},
+            outputs=(replace(sink, options={**sink.options, "path": f"/data/outputs/{sid}/out.csv"}),),
+            metadata=PipelineMetadata(name="Orders", description="Saved description"),
+        )
+    requests: list[dict[str, Any]] = []
+    batches: list[tuple[CompositionState, _DispatchOutcome]] = []
+    outcomes: list[ToolResult | ToolArgumentError] = []
+    admissions: dict[int, str] = {}
+    ids = tuple(f"call_{index}" for index in range(len(cases)))
+    pending: list[int] = []
+
+    async def completion(**kwargs: Any) -> Any:
+        index = len(requests)
+        requests.append(deepcopy({"messages": kwargs["messages"], "tools": kwargs["tools"]}))
+        with sessions._engine.connect() as connection:
+            proposals = composition_proposals_table
+            pending.append(connection.scalar(select(func.count()).select_from(proposals).where(proposals.c.session_id == sid)))
+        if index >= len(cases):
+            assert index <= len(cases) + 2, kwargs["messages"][-1]
+            return _make_llm_response(content="Done.")
+        if index:
+            feedback = json.loads(_feedback(kwargs["messages"], ids[index - 1])[0].text)
+            field = "error" if strict and name == "get_expression_grammar" else "repair_instruction"
+            assert feedback[field] == _instruction(name, strict)
+        return _tool_batch_response((ids[index], name, _arguments(name, cases[index], strict)))
+
+    batch = tool_batch.run_tool_batch
+    admit = ToolArgumentBinding.admit
+    execute = tool_batch.execute_tool
+    decode = tool_batch.decode_wire_arguments
+
+    async def observe_batch(*, acc: tool_batch.BatchAccumulator, **kwargs: Any) -> tuple[_DispatchOutcome, int]:
+        initial = acc.state
+        dispatch, used = await batch(acc=acc, **kwargs)
+        batches.append((initial, dispatch))
+        return dispatch, used
+
+    def observe_admit(self: ToolArgumentBinding, tool_name: str, *args: Any, **kwargs: Any) -> BoundToolCall:
+        bound = admit(self, tool_name, *args, **kwargs)
+        assert tool_name == name and bound.arguments is not None
+        assert len(outcomes) not in admissions
+        admissions[len(outcomes)] = bound.arguments.model_dump_json(exclude_unset=True)
+        return bound
+
+    def observe_decode(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return decode(*args, **kwargs)
+        except ToolArgumentError as error:
+            outcomes.append(error)
+            raise
+
+    def observe_dispatch(*args: Any, **kwargs: Any) -> ToolResult:
+        try:
+            actual = execute(*args, **kwargs)
+        except ToolArgumentError as error:
+            outcomes.append(error)
+            raise
+        outcomes.append(actual)
+        return actual
+
+    with pytest.MonkeyPatch.context() as patch:
+        # Deterministic clock inputs only for the invocation recorder, leaving leases on real time.
+        ticks = count(0, 1_000_000)
+        patch.setattr(audit, "datetime", SimpleNamespace(now=lambda tz: datetime(2026, 1, 1, tzinfo=UTC).astimezone(tz)))
+        patch.setattr(audit, "time", SimpleNamespace(monotonic_ns=lambda: next(ticks)))
+        _patch_auto_commit_preferences(patch, sessions)
+        patch.setattr(composer._advisor_checkpoint, "_run_advisor_checkpoint", _clean_advisor_checkpoint)
+        patch.setattr("litellm.acompletion", completion)
+        patch.setattr(tool_batch, "run_tool_batch", observe_batch)
+        patch.setattr(ToolArgumentBinding, "admit", observe_admit)
+        patch.setattr(tool_batch, "execute_tool", observe_dispatch)
+        patch.setattr(tool_batch, "decode_wire_arguments", observe_decode)
+        async with acquire_compose_context(sessions, session_id) as context:
+            message = await sessions.add_message(
+                session_id, "user", "Edit this draft.", writer_principal="route_user_message", session_operation_context=context
+            )
+            result = await composer.compose(
+                message.content, [], before, session_id=sid, user_message_id=str(message.id), session_operation_context=context
+            )
+
+    assert len(requests) == len(ids) + 1, [request["messages"][-1] for request in requests[len(ids) + 1 :]]
+    assert len(outcomes) == len(batches) == len(ids)
+    assert batches[0][0] == before and batches[-1][1].state == result.state
+    rows = await sessions.get_messages(session_id, limit=None)
+    evidence = [ComposerDiagnosticEvidence.from_envelope(row.tool_calls[0], expected_session_id=sid) for row in _private_rows(rows)]
+    stored = [item for item in evidence if item.status != "provider_request"]
+    checkpoints = [item for item in evidence if item.status == "provider_request"]
+    for checkpoint, request in zip(checkpoints, requests, strict=True):
+        assert checkpoint.arguments.content is not None
+        prepared = json.loads(checkpoint.arguments.content)
+        assert prepared["capture_boundary"] == "prepared_litellm_messages_and_tools"
+        assert prepared["messages"] == request["messages"] and prepared["tools"] == request["tools"]
+    entries = _persisted_assistant_entries(composer, sid)
+    responses = _persisted_tool_responses(composer, sid)
+    assert tuple(entries) == tuple(item.tool_call_id for item in stored) == tuple(row["tool_call_id"] for row in responses) == ids
+    steps = []
+    for index, call_id in enumerate(ids):
+        initial, dispatch = batches[index]
+        (invocation,) = dispatch.private_invocations
+        (function,) = [tool["function"] for tool in requests[index]["tools"] if tool["function"]["name"] == name]
+        entry = entries[call_id]
+        assert entry["function"]["name"] == responses[index]["tool_name"] == name
+        assert entry["strict_sent"] is function.get("strict")
+        blocks = _feedback(requests[index + 1]["messages"], call_id)
+        wire = WireObservation(blocks, entry["strict_sent"], entry["wire_conformant"], None, 1)
+        steps.append(
+            WebStep(
+                initial,
+                dispatch.state,
+                outcomes[index],
+                admissions.get(index),
+                invocation,
+                stored[index],
+                wire,
+                ResourceObservation((pending[index], pending[index + 1]), None, None),
+            )
+        )
+    if name == "set_metadata" and cases[-1] == "rename":
+        head = await sessions.get_current_state(session_id)
+        assert head is not None and str(head.id) == responses[-1]["composition_state_id"]
+        assert head.metadata_ == {"name": "Dispatch", "description": "Saved description"}
+    return WebExecution(ref, surface, tuple(steps))
+
+
+async def run_web_case(snapshot: RegistrarSnapshot, tool: ToolId, case_id: str) -> tuple[WebExecution, ...]:
+    name = tool.value
+    if name not in _REPAIR or (case_id != "root-repair" and (name, case_id) not in _INPUTS):
+        raise ValueError(f"unknown Web case: {name}/{case_id}")
+    record = InventoryRecord(
+        tool, snapshot.origins()[name], dict(snapshot.declared_kinds)[name], (), eligibility_for(snapshot, name).members
+    )
+    runs = []
+    for fact in surface_facts(snapshot, record):
+        surface = fact.surface
+        if surface.carrier is Carrier.WEB_TURN and surface.lifecycle is Lifecycle.CALL:
+            assert surface.member.dialect is not None
+            runs.append(await _execute(ObservationRef(tool, case_id, f"web.{surface.member.dialect.value}"), surface))
+    return tuple(runs)
+
+
+def _assert_targets(state: CompositionState, data: dict[str, Any]) -> None:
+    node = next(item for item in state.nodes if item.id == "code_themes")
+    expected = []
+    texts = [({"kind": "node_option", "option": "system_prompt"}, node.options["system_prompt"])]
+    texts.extend(
+        ({"kind": "prompt_part", "part_index": index}, part["text"])
+        for index, part in enumerate(node.options["prompt_template_parts"])
+        if part["kind"] == "text"
+    )
+    for address, text in texts:
+        raw = text.encode("utf-8")
+        expected.append(
+            {
+                "target": {"node_id": node.id, **address},
+                "size_bytes": len(raw),
+                "length_chars": len(text),
+                "sha256": sha256(raw).hexdigest(),
+            }
+        )
+    assert any(item["size_bytes"] > item["length_chars"] for item in expected)
+    assert data == {"state_id": None, "targets": expected}
+
+
+def assert_web_meaning(run: WebExecution) -> None:
+    name, case = run.ref.tool.value, run.ref.case_id
+    strict = run.surface.member.dialect is _STRICT
+    cases = ("extra", _REPAIR[name]) if case == "root-repair" else (case,)
+    for index, (step, expected) in enumerate(zip(run.steps, cases, strict=True)):
+        step.check_reload()
+        inv = step.invocation
+        actual = step.actual
+        assert inv.tool_call_id == f"call_{index}" and inv.tool_name == name
+        assert inv.version_before == step.before.version
+        assert step.before == run.steps[0].before
+        assert step.resources.pending_proposals == (0, 0)
+        assert step.wire.wire_conformant is (expected != "extra")
+        assert step.wire.strict_stamp is (True if strict else None)
+        assert inv.private_authoring is not None and inv.private_authoring.raw_arguments == json.dumps(_arguments(name, expected, strict))
+        assert step.stored.arguments.content is not None
+        assert json.loads(step.stored.arguments.content) == json.loads(_INPUTS[name, expected])
+        tool = step.wire.blocks[0]
+        assert tool.role == "tool" and tool.call_id == inv.tool_call_id
+        payload = json.loads(tool.text)
+        if expected == "extra":
+            assert type(actual) is ToolArgumentError and step.admitted is None
+            assert step.after == step.before and inv.version_after is None
+            assert inv.status is ComposerToolStatus.ARG_ERROR and inv.error_category is actual.category
+            if strict and name == "get_expression_grammar":
+                assert actual.category is ToolArgumentErrorCategory.WIRE_ENVELOPE
+                assert payload == {"error": _instruction(name, strict)}
+            else:
+                assert actual.category is ToolArgumentErrorCategory.SCHEMA_SHAPE and actual.code == "schema_validation"
+                assert actual.schema_violations == (SchemaViolation((), SchemaViolationCode.UNEXPECTED),)
+                assert payload["repair_instruction"] == _instruction(name, strict)
+            assert inv.result_canonical is not None and json.loads(inv.result_canonical) == payload
+            continue
+        assert type(actual) is ToolResult and actual.updated_state == step.after
+        assert step.admitted is not None and json.loads(step.admitted) == json.loads(_INPUTS[name, expected])
+        assert inv.version_after == step.after.version
+        assert type(payload["version"]) is int and payload["version"] == step.after.version
+        assert payload["success"] is actual.success
+        if expected == "missing":
+            assert inv.status is ComposerToolStatus.FAILED and actual.success is False
+            assert actual.data is None and actual.validation.errors[0].error_code == "node_not_found"
+            assert step.after == step.before
+            assert payload["validation"]["errors"][0]["error_code"] == "node_not_found"
+            continue
+        assert actual.success is True and inv.status is ComposerToolStatus.SUCCESS
+        data = deep_thaw(actual.data)
+        assert payload["data"] == data
+        if name == "set_metadata":
+            assert step.after == replace(
+                step.before, version=step.before.version + 1, metadata=PipelineMetadata(name="Dispatch", description="Saved description")
+            )
+            assert data == {"changed_fields": ["name"]}
+        else:
+            assert step.after == step.before and actual.affected_nodes == ()
+            if name == "inspect_prompt_targets":
+                _assert_targets(step.before, data)
+            else:
+                assert name == "get_expression_grammar" and set(data) == {"grammar"}
+                assert "row['confidence'] >= 0.85" in data["grammar"].split("Examples:")[-1].split("Forbidden:")[0]

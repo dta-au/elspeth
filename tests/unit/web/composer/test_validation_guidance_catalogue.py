@@ -335,8 +335,8 @@ def test_direct_exact_and_noisy_lookup_and_help_derive_from_records() -> None:
 
 
 @pytest.mark.parametrize("noisy", ["LOG BLOB_QUOTA_EXCEEDED END", "log blob_quota_exceeded end", "Log Blob_Quota_Exceeded End"])
-def test_noisy_uppercase_canonical_code_retains_its_owned_guidance(noisy: str) -> None:
-    code = "BLOB_QUOTA_EXCEEDED"
+def test_noisy_quota_text_returns_the_canonical_code_and_its_guidance(noisy: str) -> None:
+    code = "blob_quota_exceeded"
     expected = generation.explain_validation_code(code)
     assert expected is not None
     exact = execute_tool("explain_validation_error", {"error_text": code}, _empty_state(), _mock_catalog())
