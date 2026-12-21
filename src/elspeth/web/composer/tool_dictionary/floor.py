@@ -1,0 +1,283 @@
+"""Compile proof obligations independently of submitted cases and assess their coverage."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterator
+from dataclasses import dataclass
+from types import MappingProxyType
+
+from jsonschema import Draft202012Validator
+from pydantic import JsonValue
+
+from elspeth.web.composer.tool_dictionary.eligibility import Carrier, EntryPath, Reach, SurfaceCapability, SurfaceKey, ToolEligibility
+from elspeth.web.composer.tool_dictionary.owners import Registrar
+from elspeth.web.composer.tool_dictionary.records import (
+    Binding,
+    ClaimRef,
+    FloorAssessment,
+    InventoryRecord,
+    ProofCell,
+    ProofOutcome,
+    RequirementAssessment,
+    RequirementKind,
+    Scenario,
+    SchemaDocument,
+    SharedNamespace,
+    WitnessAssessment,
+)
+from elspeth.web.composer.tools.declarations import ToolKind
+
+_EXECUTABLE = frozenset({SurfaceCapability.CALLABLE, SurfaceCapability.STAGEABLE, SurfaceCapability.REPLAYABLE})
+_COMMON = (
+    (RequirementKind.ARGUMENTS, Scenario.ADMITTED),
+    (RequirementKind.REFUSAL, Scenario.REFUSAL),
+    (RequirementKind.EFFECTS, Scenario.SUCCESS),
+    (RequirementKind.EFFECTS, Scenario.REFUSAL),
+    (RequirementKind.EVIDENCE, Scenario.AUDIT),
+    (RequirementKind.IDENTITY, Scenario.IDENTITY),
+)
+_MUTATION = ((RequirementKind.EFFECTS, Scenario.EQUAL_CONTENT), (RequirementKind.EFFECTS, Scenario.LIFECYCLE))
+MANDATORY_FLOOR = MappingProxyType(
+    {
+        (Registrar.DECLARED, ToolKind.DISCOVERY): _COMMON,
+        (Registrar.DECLARED, ToolKind.BLOB_DISCOVERY): _COMMON,
+        (Registrar.DECLARED, ToolKind.SECRET_DISCOVERY): _COMMON,
+        (Registrar.DECLARED, ToolKind.MUTATION): _COMMON + _MUTATION,
+        (Registrar.DECLARED, ToolKind.BLOB_MUTATION): _COMMON + _MUTATION,
+        (Registrar.DECLARED, ToolKind.SECRET_MUTATION): _COMMON + _MUTATION,
+        (Registrar.ASYNC, None): _COMMON,
+        (Registrar.MCP_MANAGEMENT, None): _COMMON,
+        (Registrar.PLANNER_CONTROL, None): _COMMON,
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ResultLeaf:
+    projection: str
+    path: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class SurfaceFacts:
+    """Resolved owner inputs for one executable surface. Never populated from the reviewed cases."""
+
+    surface: SurfaceKey
+    arguments: SchemaDocument
+    result_leaves: tuple[ResultLeaf, ...]
+    teaching: tuple[str, ...]
+    audited: bool
+    cacheable: bool
+    credit_bearing: bool
+    mutating: bool
+    model_schema: SchemaDocument | None = None
+    wire_schema: SchemaDocument | None = None
+    widenings: tuple[str, ...] = ()
+
+
+def _constraint_paths(document: SchemaDocument, layer: str) -> Iterator[tuple[str, ...]]:
+    """Walk resolved schema positions. Keep each use of a shared definition at its own path."""
+    root: JsonValue = json.loads(document.json_text)
+    if not isinstance(root, dict):
+        raise ValueError("argument schema must be an object")
+    Draft202012Validator.check_schema(root)
+    definitions = root.get("$defs", {})
+
+    def walk(node: JsonValue, path: tuple[str, ...], refs: frozenset[str]) -> Iterator[tuple[str, ...]]:
+        if not isinstance(node, dict):
+            if node is False:
+                yield (*path, "forbidden")
+            return
+        for key, value in node.items():
+            here = (*path, key)
+            if key == "$ref":
+                if not isinstance(value, str) or not value.startswith("#/$defs/") or value in refs:
+                    raise ValueError(f"unsupported schema reference: {value}")
+                name = value.removeprefix("#/$defs/")
+                if not isinstance(definitions, dict) or name not in definitions:
+                    raise ValueError(f"missing schema reference: {value}")
+                yield from walk(definitions[name], path, refs | {value})
+            elif key in {"properties", "patternProperties", "dependentSchemas"} and isinstance(value, dict):
+                for field, child in value.items():
+                    yield from walk(child, (*here, field), refs)
+            elif key == "required" and isinstance(value, list):
+                for required_name in value:
+                    yield (*here, str(required_name))
+            elif key in {"oneOf", "anyOf", "allOf", "prefixItems"} and isinstance(value, list):
+                yield here
+                for index, branch in enumerate(value):
+                    yield from walk(branch, (*here, str(index)), refs)
+            elif key in {"items", "contains", "not", "if", "then", "else", "propertyNames"}:
+                yield from walk(value, here, refs)
+            elif key in {"additionalProperties", "unevaluatedProperties"}:
+                if value is False:
+                    yield here
+                elif isinstance(value, dict):
+                    yield from walk(value, here, refs)
+            elif key not in {"$defs", "$schema", "$id", "title", "description", "examples", "default", "deprecated", "$comment"}:
+                yield here
+
+    yield from walk(root, (layer,), frozenset())
+
+
+def _obligations(facts: SurfaceFacts, record: InventoryRecord) -> Iterator[tuple[RequirementKind, Scenario, tuple[str, ...]]]:
+    if not facts.result_leaves or not facts.teaching:
+        raise ValueError("missing projection or teaching inventory")
+    if (facts.surface.member.dialect is not None) != (facts.wire_schema is not None):
+        raise ValueError("wire schema must match the provider surface")
+    # A negative participation claim needs proof, too. Changing a fact changes the bound subject.
+    required = MANDATORY_FLOOR[record.registrar, record.kind]
+    for kind, scenario in required:
+        if scenario is Scenario.AUDIT:
+            audited = facts.audited or facts.surface.carrier is not Carrier.DIRECT
+            yield kind, scenario, ("audited" if audited else "unaudited",)
+        elif scenario is Scenario.IDENTITY:
+            yield kind, scenario, ("cache" if facts.cacheable else "no-cache", "credit" if facts.credit_bearing else "no-credit")
+        else:
+            yield kind, scenario, ()
+    if record.kind is None or (facts.mutating and _MUTATION[0] not in required):
+        # External registrars have no ToolKind. Require the negative applicability proof
+        # for each mutation scenario when their resolved operation is read-only.
+        for kind, scenario in _MUTATION:
+            yield kind, scenario, () if facts.mutating else ("read-only",)
+    for layer, schema in (("semantic", facts.arguments), ("model", facts.model_schema), ("wire", facts.wire_schema)):
+        if schema is not None:
+            for path in _constraint_paths(schema, layer):
+                yield RequirementKind.ARGUMENTS, Scenario.CONSTRAINT, path
+    for leaf in facts.result_leaves:
+        if not leaf.projection or not leaf.path or not all(leaf.path):
+            raise ValueError("invalid projection leaf")
+        for scenario in (Scenario.PRESENT, Scenario.ABSENT):
+            yield RequirementKind.RESULT, scenario, (leaf.projection, *leaf.path)
+    for span in facts.teaching:
+        yield RequirementKind.TEACHING, Scenario.TEACHING, (span,)
+    for address in facts.widenings:
+        yield RequirementKind.WIDENING, Scenario.WIDENING, (address,)
+
+
+def compile_floor(record: InventoryRecord, eligibility: ToolEligibility, facts: tuple[SurfaceFacts, ...]) -> tuple[ProofCell, ...]:
+    """Expand obligations for the actual surface matrix before considering reviewed claims."""
+    key = (record.registrar, record.kind)
+    if key not in MANDATORY_FLOOR:
+        raise ValueError("unsupported registrar and tool kind")
+    surfaces = {row.surface for row in eligibility.rows if row.reach is Reach.ELIGIBLE and row.capability in _EXECUTABLE}
+    if not surfaces or eligibility.members != record.members:
+        raise ValueError("executable surfaces differ from inventory members")
+    by_surface = {fact.surface: fact for fact in facts}
+    if len(by_surface) != len(facts) or len({(r.surface, r.capability) for r in eligibility.rows}) != len(eligibility.rows):
+        raise ValueError("duplicate surface facts or eligibility")
+    if by_surface.keys() != surfaces:
+        raise ValueError("surface facts differ from executable eligibility")
+    cells: list[ProofCell] = []
+    for row in eligibility.rows:
+        if row.reach is Reach.EXCLUDED:
+            for scenario in (Scenario.EXCLUDED, Scenario.SIBLING):
+                cells.append(ProofCell(record.tool, row.surface, row.capability, RequirementKind.REACH, scenario))
+        elif row.capability in _EXECUTABLE:
+            for kind, scenario, subject in _obligations(by_surface[row.surface], record):
+                cells.append(ProofCell(record.tool, row.surface, row.capability, kind, scenario, subject))
+        else:
+            cells.append(ProofCell(record.tool, row.surface, row.capability, RequirementKind.REACH, Scenario.PARTICIPATION))
+    if len(cells) != len(set(cells)) or any(not all(cell.subject) for cell in cells):
+        raise ValueError("duplicate or empty obligation subject")
+    return tuple(cells)
+
+
+def _validate_binding(record: InventoryRecord, binding: Binding, claims: set[ClaimRef]) -> None:
+    cell, requirement = binding.cell, binding.requirement
+    if cell.tool != record.tool or cell.surface != requirement.surface or cell.kind is not requirement.kind:
+        raise ValueError("requirement does not match its proof cell")
+    if requirement.claim not in claims or requirement.case.claim != requirement.claim:
+        raise ValueError("requirement outside the resolved claim set")
+    if requirement.claim.claim_id == "qualification.complete":
+        raise ValueError("inventory placeholder cannot bind proof")
+    if not requirement.case.case_id or not requirement.assertion_id:
+        raise ValueError("missing case or assertion")
+    refs = requirement.observations
+    if len(set(refs)) != len(refs) or any(
+        ref.tool != record.tool or ref.case_id != requirement.case.case_id or not ref.variant_id for ref in refs
+    ):
+        raise ValueError("duplicate or mismatched observation identity")
+
+
+def assess_floor(
+    record: InventoryRecord,
+    eligibility: ToolEligibility,
+    facts: tuple[SurfaceFacts, ...],
+    bindings: tuple[Binding, ...],
+    assessments: tuple[RequirementAssessment, ...],
+    witnesses: tuple[WitnessAssessment, ...] = (),
+    *,
+    shared_claims: tuple[ClaimRef, ...] = (),
+) -> FloorAssessment:
+    """Require an independent assessment for every obligation, including reviewed additions."""
+    floor = compile_floor(record, eligibility, facts)
+    if any(claim.namespace != record.tool for claim in record.claims) or any(
+        claim.namespace is not SharedNamespace.SHARED for claim in shared_claims
+    ):
+        raise ValueError("invalid claim namespace")
+    claims = (*record.claims, *shared_claims)
+    allowed = set(claims)
+    required = dict.fromkeys(floor)
+    surfaces = {(cell.surface, cell.capability) for cell in floor}
+    by_requirement = {binding.requirement: binding.cell for binding in bindings}
+    if len(by_requirement) != len(bindings):
+        raise ValueError("duplicate requirement binding")
+    for binding in bindings:
+        _validate_binding(record, binding, allowed)
+        cell = binding.cell
+        if cell not in required:
+            if cell.scenario is not Scenario.REVIEWED or not cell.subject or (cell.surface, cell.capability) not in surfaces:
+                raise ValueError("unrecognized proof cell")
+            required[cell] = None
+
+    proofs = {assessment.requirement: assessment for assessment in assessments}
+    if len(proofs) != len(assessments) or not proofs.keys() <= by_requirement.keys():
+        raise ValueError("duplicate or unbound assessment")
+    active = {(item.witness.case, item.witness.observations): item for item in witnesses}
+    if len(active) != len(witnesses):
+        raise ValueError("duplicate witness")
+    missing = set(required) - set(by_requirement.values())
+    outstanding = allowed - {requirement.claim for requirement in by_requirement}
+    divergent = shared_framing = False
+    for requirement, cell in by_requirement.items():
+        proof = proofs.get(requirement)
+        if proof is not None and proof.observations and proof.observations != requirement.observations:
+            raise ValueError("assessment observations differ from the binding")
+        if proof is None or proof.outcome is ProofOutcome.MISSING:
+            missing.add(cell)
+            outstanding.add(requirement.claim)
+            continue
+        if not proof.observations:
+            raise ValueError("assessment must supply exactly its bound observations")
+        if proof.outcome is ProofOutcome.CONFORMS:
+            continue
+        if proof.outcome is not ProofOutcome.CONTRADICTS:
+            raise ValueError("unknown proof outcome")
+        item = active.pop((requirement.case, proof.observations), None)
+        if item is None or item.witness.claim != requirement.claim or not item.witness.predicate_id or not item.witness.retirement_id:
+            raise ValueError("contradiction requires a matching witness and retirement assertion")
+        if item.conforms:
+            raise ValueError("stale divergence witness")
+        if not item.reproduced:
+            raise ValueError("unexplained change to divergence witness")
+        if item.witness.shared_framing:
+            if cell.scenario is not Scenario.REVIEWED or cell.surface.member.path not in {EntryPath.WEB, EntryPath.PLANNER}:
+                raise ValueError("shared framing applies only to separate Web and planner claims")
+            shared_framing = True
+        else:
+            divergent = True
+            outstanding.add(requirement.claim)
+    if any(item.conforms for item in active.values()):
+        raise ValueError("stale divergence witness")
+    if active:
+        raise ValueError("witness lacks a matching contradiction")
+    if missing and not outstanding:
+        outstanding.update(record.claims)
+    return FloorAssessment(
+        tuple(cell for cell in required if cell in missing),
+        tuple(claim for claim in claims if claim in outstanding),
+        divergent,
+        shared_framing,
+    )

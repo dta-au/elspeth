@@ -222,7 +222,7 @@ async def test_real_canonical_terminal_refusal_http_rejects_once_without_state_p
         argument="set_pipeline arguments",
         expected="object conforming to SetPipelineArgumentsModel",
         actual_type="invalid_schema",
-        code="SCHEMA_VALIDATION",
+        code="schema_validation",
         category=ToolArgumentErrorCategory.SCHEMA_SHAPE,
     )
 

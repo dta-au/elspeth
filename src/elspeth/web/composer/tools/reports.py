@@ -24,7 +24,6 @@ from uuid import uuid4
 
 from sqlalchemy import Engine, func, select
 
-from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
 from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest
 from elspeth.web.composer.protocol import (
     COMPOSER_BUG_REPORT_MAX_BYTES,
@@ -48,6 +47,7 @@ from elspeth.web.composer.tools._common import (
     _failure_result,
 )
 from elspeth.web.composer.tools.binding import bind_arguments
+from elspeth.web.composer.tools.blob_mutation_responses import REPORT_COMPOSER_BUG_RESPONSE
 from elspeth.web.composer.tools.blobs import (
     _blob_creation_provenance,
     _persist_prepared_blob_create,
@@ -165,7 +165,7 @@ def _execute_report_composer_bug(
             argument="report_composer_bug arguments",
             expected=COMPOSER_BUG_REPORT_TOO_LARGE_EXPECTATION,
             actual_type=COMPOSER_BUG_REPORT_TOO_LARGE_ACTUAL_TYPE,
-            category=ToolArgumentErrorCategory.SEMANTIC_RULE,
+            code="semantic_rule",
         )
 
     session_engine = context.session_engine
@@ -219,6 +219,7 @@ def _execute_report_composer_bug(
 
 _REPORT_COMPOSER_BUG_DECLARATION: Final = ToolDeclaration(
     name="report_composer_bug",
+    response_contract=REPORT_COMPOSER_BUG_RESPONSE,
     binding=bind_arguments(ReportComposerBugArgumentsModel, _execute_report_composer_bug, label="report_composer_bug arguments"),
     kind=ToolKind.BLOB_MUTATION,
     blob_store_only=True,

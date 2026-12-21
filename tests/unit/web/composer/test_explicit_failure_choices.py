@@ -7,11 +7,12 @@ import pytest
 import yaml
 
 from elspeth.config_loading import load_settings_from_yaml_string
+from elspeth.contracts.composer_audit import SchemaViolationCode
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.plugins.sources.csv_source import CSVSource
 from elspeth.plugins.sources.null_source import NullSource
-from elspeth.web.composer.protocol import SchemaViolationCode, ToolArgumentError
+from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.redaction import redact_tool_call_arguments
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.state import NodeSpec, OutputSpec, SourceSpec

@@ -43,7 +43,10 @@ def test_splice_arguments_fixture_is_valid() -> None:
 def _raise_from_cause(cause: PydanticValidationError, argument: str, model_name: str) -> ToolArgumentError:
     try:
         raise ToolArgumentError(
-            argument=argument, expected=f"object conforming to {model_name}", actual_type=type(cause).__name__
+            code="semantic_rule",
+            argument=argument,
+            expected=f"object conforming to {model_name}",
+            actual_type=type(cause).__name__,
         ) from cause
     except ToolArgumentError as exc:
         return exc
@@ -109,6 +112,7 @@ def test_length_cap_failure_drops_json_type_guidance() -> None:
         assert error["type"] == "string_too_long"
         with pytest.raises(ToolArgumentError) as caught:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="set_pipeline arguments",
                 expected="object conforming to SetPipelineArgumentsModel",
                 actual_type=type(cause).__name__,
@@ -150,6 +154,7 @@ def test_mixed_type_and_value_failures_keep_json_type_guidance() -> None:
 
 def test_error_without_a_classifiable_cause_keeps_json_type_guidance() -> None:
     exc = ToolArgumentError(
+        code="semantic_rule",
         argument="splice_transform arguments",
         expected="object conforming to SpliceTransformArgumentsModel",
         actual_type="ValidationError",

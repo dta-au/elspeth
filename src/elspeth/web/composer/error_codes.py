@@ -26,6 +26,7 @@ from types import MappingProxyType
 from typing import Final
 
 from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
+from elspeth.contracts.composer_planner_audit import ComposerPlannerCode
 from elspeth.web.plugin_policy.models import PluginUnavailableReason
 
 REQUIRED_CONTROL_COVERAGE_CODE: Final[str] = "required_control_coverage"
@@ -50,9 +51,9 @@ REQUIRED_CONTROL_MODE_FACT: Final[str] = "the control mode is an operator settin
 
 _EMITTED_VALIDATION_ERROR_CODES: Final[frozenset[str]] = frozenset(
     {
-        "BLOB_QUOTA_EXCEEDED",
-        "DISCOVERY_NO_GAIN",
-        "TERMINAL_CALL_NOT_ALONE",
+        "blob_quota_exceeded",
+        ComposerPlannerCode.DISCOVERY_NO_GAIN.value,
+        "terminal_call_not_alone",
         "advisor_signoff_blocked",
         "aggregation_expected_output_count_mode_invalid",
         "aggregation_missing_on_error",
@@ -358,6 +359,25 @@ _EMITTED_POLICY_AND_EXECUTION_ERROR_CODES: Final[frozenset[str]] = frozenset(
     }
 )
 
+# Argument codes describe an actionable refusal. The audit category records
+# the stage that refused it. Only the schema gate splits a code by keyword.
+ARGUMENT_CATEGORY_BY_CODE: Final = MappingProxyType(
+    {
+        "invalid_metadata_name": ToolArgumentErrorCategory.MODEL_VALIDATION,
+        "invalid_wire_envelope": ToolArgumentErrorCategory.WIRE_ENVELOPE,
+        "wire_not_object": ToolArgumentErrorCategory.WIRE_NOT_OBJECT,
+        "argument_canonicalization_failed": ToolArgumentErrorCategory.CANONICALIZATION,
+        "model_validation": ToolArgumentErrorCategory.MODEL_VALIDATION,
+        "prompt_budget": ToolArgumentErrorCategory.PROMPT_BUDGET,
+        "semantic_rule": ToolArgumentErrorCategory.SEMANTIC_RULE,
+        "discovery_only": ToolArgumentErrorCategory.DISCOVERY_ONLY,
+        "duplicate_resolved_interpretation": ToolArgumentErrorCategory.DUPLICATE_RESOLVED_INTERPRETATION,
+        "rate_cap_per_session_day": ToolArgumentErrorCategory.RATE_CAP_PER_SESSION_DAY,
+        "rate_cap_per_term": ToolArgumentErrorCategory.RATE_CAP_PER_TERM,
+    }
+)
+TOOL_ARGUMENT_ERROR_CODES: Final = frozenset({"schema_validation", *ARGUMENT_CATEGORY_BY_CODE})
+
 REGISTERED_ERROR_CODES: Final[frozenset[str]] = frozenset(
     {
         *_EMITTED_VALIDATION_ERROR_CODES,
@@ -368,17 +388,10 @@ REGISTERED_ERROR_CODES: Final[frozenset[str]] = frozenset(
         "not_ready_inline_blob_content",
         "hash_mismatch_inline_blob_content",
         "malformed_inline_blob_content",
-        # The closed ``ToolArgumentError.code`` values, forwarded as
-        # ``error_code`` by planner and discovery argument feedback.
-        "DISCOVERY_ONLY",
-        "DUPLICATE_RESOLVED_INTERPRETATION",
-        "RATE_CAP_PER_SESSION_DAY",
-        "RATE_CAP_PER_TERM",
-        "SCHEMA_VALIDATION",
+        *TOOL_ARGUMENT_ERROR_CODES,
         # Plugin-policy rejections carry the unavailability reason as their code.
         *(reason.value for reason in PluginUnavailableReason),
-        # Argument-rejection categories are the pipeline planner's rejection
-        # codes and the planner-facing argument-error code.
+        # The planner and audit readers also recognize the category vocabulary.
         *(category.value for category in ToolArgumentErrorCategory),
     }
 )
@@ -387,7 +400,7 @@ REGISTERED_ERROR_CODES: Final[frozenset[str]] = frozenset(
 # readers without promising a current diagnosis for them.
 NON_EMITTING_REGISTERED_ERROR_CODES: Final[frozenset[str]] = frozenset(
     {
-        "DISCOVERY_NO_GAIN",  # Planner enum and reader only.
+        ComposerPlannerCode.DISCOVERY_NO_GAIN.value,  # Planner enum and reader only.
         "deferred_intent_claim",  # Planner information classifier only.
         "node_options_invalid",  # Exact-edit fallback cannot win over the patch handler's coded refusals.
         "surface_projection_unavailable",  # Registry only.
@@ -399,7 +412,7 @@ NON_EMITTING_REGISTERED_ERROR_CODES: Final[frozenset[str]] = frozenset(
 EXACT_VALIDATION_EXPLANATION_FACTS: Final = MappingProxyType(
     {
         # Planner, tool batch and advisor feedback.
-        "TERMINAL_CALL_NOT_ALONE": "A terminal pipeline proposal was batched with other tool calls. No call in that turn ran.",
+        "terminal_call_not_alone": "A terminal pipeline proposal was batched with other tool calls. No call in that turn ran.",
         "advisor_signoff_blocked": "Required advisor sign-off has not been established for this pipeline.",
         "approval_batch_not_atomic": "An explicit-approval batch contains multiple calls for staging composition proposals.",
         "approval_proposal_pending": "A composition proposal is already awaiting explicit approval.",
@@ -517,11 +530,10 @@ EXACT_VALIDATION_EXPLANATION_FACTS: Final = MappingProxyType(
         "source_inspection_failed": "Preview could not complete the required source inspection or source-backed proof.",
         "text_source_url_without_web_scrape": "A text source supplies URL text, but no compatible downstream fetch step reads the URLs' contents.",
         # Closed argument codes and their distinct audit category values.
-        "DISCOVERY_ONLY": "A discovery-only path was asked to run a tool it does not declare as read-only discovery.",
-        "DUPLICATE_RESOLVED_INTERPRETATION": "The requested interpretation already has a resolved review.",
-        "RATE_CAP_PER_SESSION_DAY": "The session reached its daily interpretation request limit.",
-        "RATE_CAP_PER_TERM": "The term reached its interpretation request limit.",
-        "SCHEMA_VALIDATION": "The tool arguments did not pass the tool's declared schema.",
+        "schema_validation": "The tool arguments did not pass the tool's declared schema.",
+        "invalid_metadata_name": "The metadata patch must supply a nonblank name when the name is present.",
+        "invalid_wire_envelope": "The tool arguments do not use the required wrapper or empty-argument marker.",
+        "argument_canonicalization_failed": "The supplied arguments could not be represented as canonical JSON.",
         ToolArgumentErrorCategory.CANONICALIZATION.value: "The tool arguments could not be represented as canonical JSON.",
         ToolArgumentErrorCategory.CREDENTIAL_MATERIAL.value: "The credential material check refused the tool arguments before the handler ran.",
         ToolArgumentErrorCategory.DISCOVERY_ONLY.value: "A discovery-only path was asked to run a tool it does not declare as read-only discovery.",

@@ -24,6 +24,7 @@ from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.tools import blobs, execute_tool
 from elspeth.web.composer.tools._common import ToolContext
+from elspeth.web.composer.tools.binding import ReceivedToolArguments
 from elspeth.web.coordination.contracts import SessionOperationFenceLost
 from elspeth.web.coordination.repository import _RepositoryBlobMutations
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
@@ -202,7 +203,7 @@ async def test_admission_is_stageable_without_any_resource_effect(
     with monkeypatch.context() as guards:
         listener = _forbid_effects(guards, db_engine)
         try:
-            result = blobs.admit_blob_mutation(tool_name, arguments, _empty_state(), context)
+            result = blobs.admit_blob_mutation(tool_name, ReceivedToolArguments(arguments), _empty_state(), context)
         finally:
             event.remove(db_engine, "before_cursor_execute", listener)
     assert result is None
@@ -471,7 +472,7 @@ async def test_admission_refuses_actual_interrupted_debt_without_recovery(
         try:
             result = blobs.admit_blob_mutation(
                 tool_name,
-                {"blob_id": str(record.id), **({"content": "new"} if tool_name == "update_blob" else {})},
+                ReceivedToolArguments({"blob_id": str(record.id), **({"content": "new"} if tool_name == "update_blob" else {})}),
                 _empty_state(),
                 _context(blob_service, db_engine, compose_context, tmp_path),
             )
@@ -578,7 +579,10 @@ async def test_admission_keeps_corrupt_interrupted_evidence_an_integrity_fault(
         try:
             with pytest.raises(BlobIntegrityError if fault == "corrupt_bytes" else AuditIntegrityError):
                 blobs.admit_blob_mutation(
-                    "delete_blob", {"blob_id": str(record.id)}, _empty_state(), _context(blob_service, db_engine, compose_context, tmp_path)
+                    "delete_blob",
+                    ReceivedToolArguments({"blob_id": str(record.id)}),
+                    _empty_state(),
+                    _context(blob_service, db_engine, compose_context, tmp_path),
                 )
         finally:
             event.remove(db_engine, "before_cursor_execute", listener)
@@ -625,11 +629,11 @@ async def test_admission_preserves_source_specific_file_and_readiness_contracts(
         listener = _forbid_effects(guards, db_engine)
         try:
             if fault in {"missing", "pending"} or (fault == "absent" and tool_name == "delete_blob"):
-                result = blobs.admit_blob_mutation(tool_name, arguments, _empty_state(), context)
+                result = blobs.admit_blob_mutation(tool_name, ReceivedToolArguments(arguments), _empty_state(), context)
                 assert (result is None) is (fault == "absent")
             else:
                 with pytest.raises(expected_error):
-                    blobs.admit_blob_mutation(tool_name, arguments, _empty_state(), context)
+                    blobs.admit_blob_mutation(tool_name, ReceivedToolArguments(arguments), _empty_state(), context)
         finally:
             event.remove(db_engine, "before_cursor_execute", listener)
     assert _resources(db_engine, tmp_path) == before
@@ -650,7 +654,10 @@ async def test_proposal_readiness_does_not_remove_direct_nonready_deletion(
         Path(record.storage_path).unlink()
     before = _resources(db_engine, tmp_path)
     result = blobs.admit_blob_mutation(
-        "delete_blob", {"blob_id": str(record.id)}, _empty_state(), _context(blob_service, db_engine, compose_context, tmp_path)
+        "delete_blob",
+        ReceivedToolArguments({"blob_id": str(record.id)}),
+        _empty_state(),
+        _context(blob_service, db_engine, compose_context, tmp_path),
     )
     assert result is not None
     assert not result.success
@@ -698,7 +705,7 @@ async def test_admission_requires_exact_live_mutation_authority_before_reading_f
         with pytest.raises(SessionOperationFenceLost if fence in {"expired", "released", "forged"} else AuditIntegrityError):
             blobs.admit_blob_mutation(
                 tool_name,
-                {"blob_id": str(record.id), **({"content": "new"} if tool_name == "update_blob" else {})},
+                ReceivedToolArguments({"blob_id": str(record.id), **({"content": "new"} if tool_name == "update_blob" else {})}),
                 _empty_state(),
                 context,
             )
@@ -765,7 +772,7 @@ async def test_final_admission_rechecks_metadata_and_live_fence_after_file_io(
             with pytest.raises(SessionOperationFenceLost if race == "release" else AuditIntegrityError):
                 blobs.admit_blob_mutation(
                     tool_name,
-                    {"blob_id": str(record.id), **({"content": "new"} if tool_name == "update_blob" else {})},
+                    ReceivedToolArguments({"blob_id": str(record.id), **({"content": "new"} if tool_name == "update_blob" else {})}),
                     _empty_state(),
                     _context(blob_service, db_engine, compose_context, tmp_path),
                 )
@@ -845,7 +852,7 @@ async def test_admission_retains_every_relational_edge_and_admits_settled_edges(
     before = _resources(db_engine, tmp_path)
     result = blobs.admit_blob_mutation(
         tool_name,
-        {"blob_id": str(record.id), **({"content": "new"} if tool_name == "update_blob" else {})},
+        ReceivedToolArguments({"blob_id": str(record.id), **({"content": "new"} if tool_name == "update_blob" else {})}),
         _empty_state(),
         _context(blob_service, db_engine, compose_context, tmp_path),
     )
@@ -892,14 +899,17 @@ async def test_admission_preserves_pending_proposal_retention_without_invented_e
     before = _resources(db_engine, tmp_path)
     context = _context(blob_service, db_engine, compose_context, tmp_path)
     result = blobs.admit_blob_mutation(
-        tool_name, {"blob_id": str(record.id), **({"content": "new"} if tool_name == "update_blob" else {})}, _empty_state(), context
+        tool_name,
+        ReceivedToolArguments({"blob_id": str(record.id), **({"content": "new"} if tool_name == "update_blob" else {})}),
+        _empty_state(),
+        context,
     )
     assert (result is None) is not pending
     assert _resources(db_engine, tmp_path) == before
     with pytest.raises(AuditIntegrityError, match="retention exclusion"):
         blobs.admit_blob_mutation(
             tool_name,
-            {"blob_id": str(record.id), **({"content": "new"} if tool_name == "update_blob" else {})},
+            ReceivedToolArguments({"blob_id": str(record.id), **({"content": "new"} if tool_name == "update_blob" else {})}),
             _empty_state(),
             replace(context, effect_origin=ProposalAcceptance(proposal.id)),
         )
@@ -980,7 +990,10 @@ async def test_admission_faults_if_both_incompatible_real_producer_ledgers_exist
     before = _resources(db_engine, tmp_path)
     with pytest.raises(AuditIntegrityError, match="mutually exclusive"):
         blobs.admit_blob_mutation(
-            "delete_blob", {"blob_id": str(record.id)}, _empty_state(), _context(blob_service, db_engine, compose_context, tmp_path)
+            "delete_blob",
+            ReceivedToolArguments({"blob_id": str(record.id)}),
+            _empty_state(),
+            _context(blob_service, db_engine, compose_context, tmp_path),
         )
     assert _resources(db_engine, tmp_path) == before
 
@@ -1022,7 +1035,10 @@ async def test_recovery_needed_disposition_rechecks_exact_debt_after_observation
         faults.setattr(BlobServiceImpl, "_require_blob_deletion_recovery_content", deletion_observation)
         with pytest.raises(SessionOperationFenceLost if race == "fence" else AuditIntegrityError):
             blobs.admit_blob_mutation(
-                "delete_blob", {"blob_id": str(record.id)}, _empty_state(), _context(blob_service, db_engine, compose_context, tmp_path)
+                "delete_blob",
+                ReceivedToolArguments({"blob_id": str(record.id)}),
+                _empty_state(),
+                _context(blob_service, db_engine, compose_context, tmp_path),
             )
     assert expected_after_injection is not None
     assert _resources(db_engine, tmp_path) == expected_after_injection
@@ -1090,7 +1106,10 @@ async def test_admission_accepts_driver_supported_interrupted_artifact_alternati
         listener = _forbid_effects(guards, db_engine)
         try:
             result = blobs.admit_blob_mutation(
-                "delete_blob", {"blob_id": str(record.id)}, _empty_state(), _context(blob_service, db_engine, compose_context, tmp_path)
+                "delete_blob",
+                ReceivedToolArguments({"blob_id": str(record.id)}),
+                _empty_state(),
+                _context(blob_service, db_engine, compose_context, tmp_path),
             )
         finally:
             event.remove(db_engine, "before_cursor_execute", listener)
@@ -1136,11 +1155,17 @@ async def test_absent_file_deletion_debt_never_acquires_unrecorded_bytes(
     if corrupt:
         with pytest.raises(AuditIntegrityError):
             blobs.admit_blob_mutation(
-                "delete_blob", {"blob_id": str(record.id)}, _empty_state(), _context(blob_service, db_engine, compose_context, tmp_path)
+                "delete_blob",
+                ReceivedToolArguments({"blob_id": str(record.id)}),
+                _empty_state(),
+                _context(blob_service, db_engine, compose_context, tmp_path),
             )
     else:
         result = blobs.admit_blob_mutation(
-            "delete_blob", {"blob_id": str(record.id)}, _empty_state(), _context(blob_service, db_engine, compose_context, tmp_path)
+            "delete_blob",
+            ReceivedToolArguments({"blob_id": str(record.id)}),
+            _empty_state(),
+            _context(blob_service, db_engine, compose_context, tmp_path),
         )
         assert result is not None
         assert not result.success
@@ -1183,4 +1208,6 @@ def test_admission_refuses_a_foreign_tool_name_as_an_owned_invariant_breach(
 ) -> None:
     """The caller routes only update/delete here; anything else is our own bug, not tool feedback."""
     with pytest.raises(AuditIntegrityError, match="blob admission requires update_blob or delete_blob"):
-        blobs.admit_blob_mutation(tool_name, {}, _empty_state(), _context(blob_service, db_engine, compose_context, tmp_path))
+        blobs.admit_blob_mutation(
+            tool_name, ReceivedToolArguments({}), _empty_state(), _context(blob_service, db_engine, compose_context, tmp_path)
+        )

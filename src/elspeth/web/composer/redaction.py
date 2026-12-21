@@ -2525,6 +2525,12 @@ def _redact_via_policy(
     redacted: dict[str, Any] = dict(arguments)
     if policy_closes_unknown_arguments(policy):
         known_argument_keys = set(policy.known_argument_keys)
+        # Failed listing calls can reach audit before argument validation.
+        # Only a valid numeric position may survive under the offset key.
+        if tool_name in {"list_blobs", "list_composer_blobs"} and "offset" in arguments:
+            offset = arguments["offset"]
+            if type(offset) is not int or not 0 <= offset <= 2**53 - 1:
+                known_argument_keys.discard("offset")
         unknown_keys = [key for key in arguments if key not in known_argument_keys]
         for key in unknown_keys:
             # ``redacted`` is a fresh copy of ``arguments`` and ``unknown_keys``
@@ -3056,9 +3062,8 @@ _LIST_BLOBS_REASON = HandlesNoSensitiveDataReason(
         "session blob inventory — id/filename/mime_type/size_bytes/created_by/creation_modality per blob, no raw content",
     ),
     why_arguments_safe=(
-        "list_blobs accepts no arguments — the JSON schema declares an empty properties "
-        "object with additionalProperties=false, and redaction strips any unknown keys "
-        "before persistence; the handler enumerates the session inventory directly."
+        "list_blobs accepts only a nonnegative safe integer offset into the session inventory. "
+        "Redaction strips malformed offsets and unknown keys before persistence."
     ),
     why_responses_safe=(
         "Response is the blob-inventory list — operator-uploaded filenames, mime_types, "
@@ -3073,10 +3078,8 @@ _LIST_BLOBS_REASON = HandlesNoSensitiveDataReason(
 _LIST_COMPOSER_BLOBS_REASON = HandlesNoSensitiveDataReason(
     sensitive_data_locations=("session blob inventory — id/filename/mime_type/size_bytes/content_hash per ready blob, no raw content",),
     why_arguments_safe=(
-        "list_composer_blobs accepts no arguments — its JSON schema declares an "
-        "empty properties object with additionalProperties=false, and redaction strips "
-        "any unknown keys before persistence; the handler enumerates ready blobs from "
-        "the session-scoped inventory."
+        "list_composer_blobs accepts only a nonnegative safe integer offset into the ready session files. "
+        "Redaction strips malformed offsets and unknown keys before persistence."
     ),
     why_responses_safe=(
         "Response is the ADR-034 H4 visibility shape — blob_id, mime_type, "
@@ -4051,6 +4054,7 @@ MANIFEST: Mapping[str, ToolRedaction] = MappingProxyType(
         # _BLOB_DISCOVERY_TOOLS, 5 entries (4 declarative + 1 type-driven).
         "list_blobs": ToolRedaction(
             policy=ToolRedactionPolicy(
+                known_argument_keys=("offset",),
                 redact_unknown_argument_keys=True,
                 handles_no_sensitive_data=True,
                 handles_no_sensitive_data_reason_struct=_LIST_BLOBS_REASON,
@@ -4058,6 +4062,7 @@ MANIFEST: Mapping[str, ToolRedaction] = MappingProxyType(
         ),
         "list_composer_blobs": ToolRedaction(
             policy=ToolRedactionPolicy(
+                known_argument_keys=("offset",),
                 redact_unknown_argument_keys=True,
                 handles_no_sensitive_data=True,
                 handles_no_sensitive_data_reason_struct=_LIST_COMPOSER_BLOBS_REASON,

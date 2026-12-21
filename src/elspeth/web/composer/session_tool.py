@@ -222,6 +222,7 @@ class SessionToolOwner:
                     "then call request_interpretation_review"
                 ),
                 actual_type="missing current_state_id",
+                code="semantic_rule",
             )
             error_message = str(exc.args[0] if exc.args else "ToolArgumentError")
             arg_error_payload = _arg_error_payload(exc, tool_name)

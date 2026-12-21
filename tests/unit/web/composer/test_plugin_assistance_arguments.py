@@ -119,7 +119,7 @@ def test_plugin_assistance_preserves_schema_and_model_refusals(
         )
     with pytest.raises(ToolArgumentError) as mcp:
         _dispatch_tool(_TOOL, arguments, state, create_catalog_service(), tmp_path)
-    assert web.value.code == mcp.value.code == "SCHEMA_VALIDATION"
+    assert web.value.code == mcp.value.code == "schema_validation"
     assert web.value.category is mcp.value.category is ToolArgumentErrorCategory.SCHEMA_SHAPE
     assert web.value.safe_message == mcp.value.safe_message
     assert web.value.schema_violations == mcp.value.schema_violations

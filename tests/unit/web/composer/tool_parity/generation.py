@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
-from elspeth.web.composer.protocol import SchemaViolation, SchemaViolationCode
+from elspeth.contracts.composer_audit import SchemaViolation, SchemaViolationCode
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools import generation
 from elspeth.web.composer.tools._common import ToolContext
@@ -14,11 +13,12 @@ from tests.unit.web.composer.test_output_rejection_contracts import _context
 from tests.unit.web.composer.test_tools import _empty_state
 from tests.unit.web.composer.tool_parity import (
     Admission,
-    ArgumentErrorFields,
     ExpectedOutcome,
+    ParitySurface,
     PathOutcomes,
     ToolParityFixture,
-    ToolPath,
+    argument_paths,
+    model_error,
 )
 
 _GENERIC_EXPECTATION = "an object conforming to the declared argument schema"
@@ -45,49 +45,21 @@ def _schema_refusal_paths(
     invalid_field: str | None,
     *,
     model_type_hint: bool,
-) -> dict[ToolPath, PathOutcomes]:
+) -> dict[ParitySurface, PathOutcomes]:
     success = ExpectedOutcome(True, Admission.MODEL_ADMITTED, ToolEffects())
-    if invalid_field is None:
-        violation = SchemaViolation(loc=(), code=SchemaViolationCode.UNEXPECTED)
-        reason = "arguments contains unsupported properties"
-    else:
-        violation = SchemaViolation(loc=(invalid_field,), code=SchemaViolationCode.INVALID_TYPE)
-        reason = f"arguments.{invalid_field} must be of type string"
-    schema_error = ExpectedOutcome(
-        False,
-        Admission.NOT_REACHED,
-        None,
-        argument_error=ArgumentErrorFields(
-            "tool arguments",
-            _TYPE_EXPECTATION if invalid_field is not None else _GENERIC_EXPECTATION,
-            "invalid_schema",
-            ToolArgumentErrorCategory.SCHEMA_SHAPE,
-            code="SCHEMA_VALIDATION",
-            schema_violations=(violation,),
-        ),
+    violation = (
+        SchemaViolation((), SchemaViolationCode.UNEXPECTED, remove_root_extras=True)
+        if invalid_field is None
+        else SchemaViolation((invalid_field,), SchemaViolationCode.INVALID_TYPE)
     )
-    return {
-        ToolPath.DIRECT: PathOutcomes(
-            success,
-            ExpectedOutcome(
-                False,
-                Admission.MODEL_REJECTED,
-                None,
-                argument_error=ArgumentErrorFields(
-                    "tool arguments",
-                    _TYPE_EXPECTATION if model_type_hint else _GENERIC_EXPECTATION,
-                    "ValidationError",
-                    ToolArgumentErrorCategory.MODEL_VALIDATION,
-                ),
-            ),
-        ),
-        ToolPath.AUDITED: PathOutcomes(success, schema_error),
-        ToolPath.DISCOVERY: PathOutcomes(success, schema_error),
-        ToolPath.APPROVAL_REPLAY: PathOutcomes(
-            success,
-            ExpectedOutcome(False, Admission.NOT_REACHED, None, error_message=f"Invalid arguments for tool '{name}': {reason}."),
-        ),
-    }
+    return argument_paths(
+        name,
+        success,
+        model_error("tool arguments", _TYPE_EXPECTATION if model_type_hint else _GENERIC_EXPECTATION),
+        discovery=True,
+        schema_violation=violation,
+        schema_diagnostic=("tool arguments", _TYPE_EXPECTATION if invalid_field is not None else _GENERIC_EXPECTATION),
+    )
 
 
 def _no_args(name: str) -> ToolParityFixture:

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -20,7 +19,7 @@ from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
-from elspeth.core.canonical import stable_hash
+from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer import pipeline_commit
@@ -458,16 +457,11 @@ async def test_preparation_rejects_proposal_whose_coalesce_order_differs_from_th
 
 
 @pytest.mark.asyncio
-async def test_executor_argument_error_persists_its_category_as_the_error_code(
+async def test_executor_argument_error_records_public_code_and_private_category(
     proposal: _Proposal,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The commit dispatch's ARG_ERROR payload carries the closed category.
-
-    ``error_code`` is the ``ToolArgumentErrorCategory`` value (a registered
-    code), not the exception's own ``code`` (``SCHEMA_VALIDATION``) or a
-    generic ``argument_error``; ``error_class`` is the class raised.
-    """
+    """The invocation retains the private category alongside the public refusal."""
 
     def reject_schema(*_args: Any, **_kwargs: Any) -> Any:
         entered()
@@ -475,7 +469,7 @@ async def test_executor_argument_error_persists_its_category_as_the_error_code(
             argument="set_pipeline arguments",
             expected="object conforming to SetPipelineArgumentsModel (arguments contains unsupported properties)",
             actual_type="invalid_schema",
-            code="SCHEMA_VALIDATION",
+            code="schema_validation",
             category=ToolArgumentErrorCategory.SCHEMA_SHAPE,
         )
 
@@ -502,8 +496,14 @@ async def test_executor_argument_error_persists_its_category_as_the_error_code(
     invocation = recorder.invocations[0]
     assert invocation.status is ComposerToolStatus.ARG_ERROR
     assert (invocation.error_class, invocation.error_category) == ("ToolArgumentError", ToolArgumentErrorCategory.SCHEMA_SHAPE)
-    assert invocation.result_canonical is not None
-    assert json.loads(invocation.result_canonical) == {"error_class": "ToolArgumentError", "error_code": "schema_shape"}
+    assert invocation.version_after is None
+    expected = {
+        "success": False,
+        "error_code": "schema_validation",
+        "error": "Tool 'set_pipeline' arguments do not match the declared schema.",
+    }
+    assert invocation.result_canonical == canonical_json(expected)
+    assert invocation.result_hash == stable_hash(expected)
 
 
 def reject_schema_error_message() -> str:
@@ -511,14 +511,14 @@ def reject_schema_error_message() -> str:
         argument="set_pipeline arguments",
         expected="object conforming to SetPipelineArgumentsModel (arguments contains unsupported properties)",
         actual_type="invalid_schema",
-        code="SCHEMA_VALIDATION",
+        code="schema_validation",
         category=ToolArgumentErrorCategory.SCHEMA_SHAPE,
     ).safe_message
 
 
 @pytest.mark.asyncio
 async def test_candidate_argument_error_has_no_executor_or_success_binding(proposal: _Proposal, monkeypatch: pytest.MonkeyPatch) -> None:
-    original = ToolArgumentError(argument="source", expected="an object", actual_type="str")
+    original = ToolArgumentError(argument="source", expected="an object", actual_type="str", code="semantic_rule")
 
     def invalid_candidate(*_args: Any, **_kwargs: Any) -> Any:
         entered()

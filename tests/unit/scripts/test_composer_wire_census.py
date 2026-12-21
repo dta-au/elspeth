@@ -114,8 +114,11 @@ def test_live_catalog_includes_zero_knob_tools_and_absence() -> None:
 
     rows = census_model_wire()
     assert set(rows) == {definition["name"] for definition in get_tool_definitions()}
-    assert rows["list_blobs"].shipped == frozenset()
-    assert rows["list_blobs"].model_class is not None
+    assert rows["list_sources"].shipped == frozenset()
+    assert rows["list_sources"].model_class is not None
+    for name in ("list_blobs", "list_composer_blobs"):
+        assert rows[name].shipped == {"offset"}
+        assert rows[name].model_class is not None
     assert rows["get_pipeline_state"].model_class is not None
     assert rows["set_pipeline"].model_class is not None
     assert rows["request_advisor_hint"].model_class is not None
@@ -275,7 +278,9 @@ def test_taught_census_matches_live_argument_schemas() -> None:
     assert {name: row.shipped for name, row in rows.items()} == {
         definition["name"]: frozenset(definition["parameters"]["properties"]) for definition in get_tool_definitions()
     }
-    assert rows["list_blobs"].shipped == frozenset()
+    assert rows["list_sources"].shipped == frozenset()
+    for name in ("list_blobs", "list_composer_blobs"):
+        assert rows[name].shipped == rows[name].taught == {"offset"}
     assert rows["upsert_node"].taught == rows["upsert_node"].shipped
 
 

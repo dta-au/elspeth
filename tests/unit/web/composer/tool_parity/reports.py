@@ -1,8 +1,8 @@
 """Argument path specimens for the reports tool plane."""
 
 from elspeth.web.composer.tools.declarations import EffectDomain, ToolEffects
-from tests.unit.web.composer.tool_parity import Admission, ExpectedOutcome, ToolParityFixture
-from tests.unit.web.composer.tool_parity.blobs import argument_paths, blob_context, model_error
+from tests.unit.web.composer.tool_parity import Admission, ExpectedOutcome, ToolParityFixture, argument_paths, model_error
+from tests.unit.web.composer.tool_parity.blobs import blob_context
 
 _REPORT: dict[str, object] = {
     "summary": "Observed a guidance mismatch",
@@ -13,6 +13,7 @@ FIXTURES: tuple[ToolParityFixture, ...] = (
     ToolParityFixture(
         "report_composer_bug",
         argument_paths(
+            "report_composer_bug",
             ExpectedOutcome(True, Admission.MODEL_ADMITTED, ToolEffects((EffectDomain.BLOB_STORE,))),
             model_error("report_composer_bug arguments", "object conforming to ReportComposerBugArgumentsModel"),
             schema_violation=None,

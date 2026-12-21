@@ -9,15 +9,21 @@ from pathlib import Path
 
 import pytest
 
-from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
-from elspeth.web.composer.protocol import SchemaViolation, SchemaViolationCode
+from elspeth.contracts.composer_audit import SchemaViolation, SchemaViolationCode
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools._common import ToolContext
 from elspeth.web.composer.tools.declarations import GRAPH_EFFECTS, EffectDomain, ToolEffects
 from elspeth.web.sessions.models import blobs_table
 from tests.unit.web.composer.test_set_pipeline_candidate import _trained_context
 from tests.unit.web.composer.test_tools import _blob_operation, _empty_state, _insert_user_message, _session_engine_with_session
-from tests.unit.web.composer.tool_parity import Admission, ArgumentErrorFields, ExpectedOutcome, PathOutcomes, ToolParityFixture, ToolPath
+from tests.unit.web.composer.tool_parity import (
+    Admission,
+    ArgumentErrorFields,
+    ExpectedOutcome,
+    ToolParityFixture,
+    argument_paths,
+    model_error,
+)
 
 _BLOB_ID = "00000000-0000-4000-8000-000000000001"
 _MISSING_BLOB_ID = "00000000-0000-4000-8000-000000000002"
@@ -25,7 +31,8 @@ _BLOB_SELECTOR: dict[str, object] = {"blob_id": _BLOB_ID}
 _NEW_BLOB: dict[str, object] = {"filename": "new.txt", "mime_type": "text/plain", "content": "new text"}
 _BLOB_EFFECTS = ToolEffects((EffectDomain.BLOB_STORE,))
 _GENERIC_DIAGNOSTIC = ("tool arguments", "an object conforming to the declared argument schema")
-_EXTRA_PROPERTY = SchemaViolation((), SchemaViolationCode.UNEXPECTED)
+# Both blob inventories accept an optional offset even when the specimen sends {}.
+_EXTRA_PROPERTY = SchemaViolation((), SchemaViolationCode.UNEXPECTED, remove_root_extras=False)
 
 
 def blob_context(request: pytest.FixtureRequest) -> tuple[CompositionState, ToolContext]:
@@ -70,50 +77,6 @@ def blob_context(request: pytest.FixtureRequest) -> tuple[CompositionState, Tool
     )
 
 
-def model_error(argument: str, expected: str, *, actual_type: str = "ValidationError") -> ArgumentErrorFields:
-    return ArgumentErrorFields(argument, expected, actual_type, ToolArgumentErrorCategory.MODEL_VALIDATION)
-
-
-def argument_paths(
-    valid: ExpectedOutcome,
-    diagnostic: ArgumentErrorFields,
-    *,
-    discovery: bool = False,
-    schema_violation: SchemaViolation | None = _EXTRA_PROPERTY,
-    schema_diagnostic: tuple[str, str] | None = None,
-) -> dict[ToolPath, PathOutcomes]:
-    model_rejection = ExpectedOutcome(False, Admission.MODEL_REJECTED, None, argument_error=diagnostic)
-    direct = PathOutcomes(valid, model_rejection)
-    paths = {ToolPath.DIRECT: direct}
-    if schema_violation is None:
-        schema_paths = {ToolPath.AUDITED: direct, ToolPath.APPROVAL_REPLAY: direct}
-        if discovery:
-            schema_paths[ToolPath.DISCOVERY] = direct
-    else:
-        label, expected = schema_diagnostic or (diagnostic.argument, diagnostic.expected)
-        schema = ExpectedOutcome(
-            False,
-            Admission.NOT_REACHED,
-            None,
-            argument_error=ArgumentErrorFields(
-                label,
-                expected,
-                "invalid_schema",
-                ToolArgumentErrorCategory.SCHEMA_SHAPE,
-                "SCHEMA_VALIDATION",
-                (schema_violation,),
-            ),
-        )
-        schema_paths = {
-            ToolPath.AUDITED: PathOutcomes(valid, schema),
-            ToolPath.APPROVAL_REPLAY: PathOutcomes(valid, ExpectedOutcome(False, Admission.NOT_REACHED, None)),
-        }
-        if discovery:
-            schema_paths[ToolPath.DISCOVERY] = PathOutcomes(valid, schema)
-    paths.update(schema_paths)
-    return paths
-
-
 def _blob_fixture(
     name: str,
     arguments: dict[str, object],
@@ -128,6 +91,7 @@ def _blob_fixture(
     return ToolParityFixture(
         name,
         argument_paths(
+            name,
             outcome,
             diagnostic or model_error(label, expected),
             discovery=outcome.effects == ToolEffects(),

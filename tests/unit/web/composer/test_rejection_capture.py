@@ -169,7 +169,7 @@ async def test_argument_error_persists_rejection_row_with_raw_message(
     ) -> Any:
         return responses.pop(0)
 
-    arg_error = ToolArgumentError(argument="patch", expected="valid metadata patch", actual_type="int")
+    arg_error = ToolArgumentError(argument="patch", expected="valid metadata patch", actual_type="int", code="semantic_rule")
     with patch("elspeth.web.composer.tool_batch.execute_tool", side_effect=arg_error):
         await _run_one_turn(service, llm=_fake_llm, session_id=result_session_id)
 

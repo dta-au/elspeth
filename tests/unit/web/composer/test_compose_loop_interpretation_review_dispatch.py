@@ -3929,15 +3929,15 @@ def test_tool_argument_error_code_field_is_frozen_after_construction() -> None:
         exc.code = "TAMPERED"  # type: ignore[misc]
 
 
-def test_tool_argument_error_code_defaults_to_none() -> None:
-    """Existing call sites do not pass ``code``; the default is ``None``
-    so the dispatcher's rate-cap discriminant path is opt-in."""
+def test_semantic_argument_error_retains_its_non_rate_cap_code() -> None:
+    """Only an explicit rate-cap code selects the rate-cap path."""
     exc = ToolArgumentError(
         argument="any_arg",
         expected="any expected description",
         actual_type="any actual type",
+        code="semantic_rule",
     )
-    assert exc.code is None
+    assert exc.code == "semantic_rule"
 
 
 # ---------------------------------------------------------------------------

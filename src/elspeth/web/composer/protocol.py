@@ -11,7 +11,6 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
-from enum import StrEnum
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Protocol, TypeGuard, final
 from uuid import UUID
@@ -35,7 +34,12 @@ if TYPE_CHECKING:
     from elspeth.web.required_work import RequiredWorkBinding
     from elspeth.web.sessions._persist_payload import AuditMessageDraft
 
-from elspeth.contracts.composer_audit import ComposerToolInvocation, ToolArgumentErrorCategory
+from elspeth.contracts.composer_audit import (
+    MAX_TOOL_ARGUMENT_DIAGNOSTIC_CHARS,
+    ComposerToolInvocation,
+    SchemaViolation,
+    ToolArgumentErrorCategory,
+)
 from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall
 from elspeth.contracts.composer_messages import AssistantMessage, SystemMessage, UserMessage
@@ -48,6 +52,7 @@ from elspeth.contracts.composer_progress import (
 from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata, FrameworkBugError
 from elspeth.web.composer.advisor_audit import AdvisorGraphReviewIdentity, AdvisorTerminalPublication
 from elspeth.web.composer.advisor_decision import AdvisorGateDecision
+from elspeth.web.composer.error_codes import ARGUMENT_CATEGORY_BY_CODE, TOOL_ARGUMENT_ERROR_CODES
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.execution.schemas import ValidationResult
 from elspeth.web.secrets.wiring_policy import SecretWiringRuleSettings
@@ -878,38 +883,12 @@ class ComposerRuntimePreflightError(ComposerServiceError):
         )
 
 
-_TOOL_ARGUMENT_ERROR_CODES = frozenset(
-    {
-        "DISCOVERY_ONLY",
-        "DUPLICATE_RESOLVED_INTERPRETATION",
-        "RATE_CAP_PER_SESSION_DAY",
-        "RATE_CAP_PER_TERM",
-        "SCHEMA_VALIDATION",
-    }
-)
-
-# Closed-code value rejections carry their category 1:1. ``SCHEMA_VALIDATION``
-# is split by the failing schema keyword, so its constructor must name one of
-# the two schema categories explicitly.
-_TOOL_ARGUMENT_CATEGORY_BY_CODE: Final[Mapping[str, ToolArgumentErrorCategory]] = MappingProxyType(
-    {
-        "DISCOVERY_ONLY": ToolArgumentErrorCategory.DISCOVERY_ONLY,
-        "DUPLICATE_RESOLVED_INTERPRETATION": ToolArgumentErrorCategory.DUPLICATE_RESOLVED_INTERPRETATION,
-        "RATE_CAP_PER_SESSION_DAY": ToolArgumentErrorCategory.RATE_CAP_PER_SESSION_DAY,
-        "RATE_CAP_PER_TERM": ToolArgumentErrorCategory.RATE_CAP_PER_TERM,
-    }
-)
 _SCHEMA_VALIDATION_CATEGORIES: Final[frozenset[ToolArgumentErrorCategory]] = frozenset(
     {ToolArgumentErrorCategory.SCHEMA_SHAPE, ToolArgumentErrorCategory.SCHEMA_BOUND}
 )
-# Categories that belong to a closed code: a rejection may only claim one of
-# these when it also carries that code.
-_CODE_OWNED_TOOL_ARGUMENT_CATEGORIES: Final[frozenset[ToolArgumentErrorCategory]] = frozenset(
-    {*_TOOL_ARGUMENT_CATEGORY_BY_CODE.values(), *_SCHEMA_VALIDATION_CATEGORIES}
-)
 
 
-def _resolve_tool_argument_category(code: str | None, category: object) -> ToolArgumentErrorCategory:
+def _resolve_tool_argument_category(code: str, category: object) -> ToolArgumentErrorCategory:
     """Return the closed category for a ``(code, category)`` pair, or raise."""
     requested: ToolArgumentErrorCategory | None
     if category is None:
@@ -918,23 +897,15 @@ def _resolve_tool_argument_category(code: str | None, category: object) -> ToolA
         requested = category
     else:
         raise ValueError("ToolArgumentError received an unsupported category")
-    if code == "SCHEMA_VALIDATION":
+    if code == "schema_validation":
         if requested is None or requested not in _SCHEMA_VALIDATION_CATEGORIES:
-            raise ValueError("ToolArgumentError code SCHEMA_VALIDATION requires the schema_shape or schema_bound category")
+            raise ValueError("ToolArgumentError code schema_validation requires the schema_shape or schema_bound category")
         return requested
-    if code is not None:
-        coded = _TOOL_ARGUMENT_CATEGORY_BY_CODE[code]
-        if requested is not None and requested is not coded:
-            raise ValueError("ToolArgumentError category disagrees with its code")
-        return coded
-    if requested is None:
-        return ToolArgumentErrorCategory.SEMANTIC_RULE
-    if requested in _CODE_OWNED_TOOL_ARGUMENT_CATEGORIES:
-        raise ValueError("ToolArgumentError category requires its closed code")
-    return requested
+    coded = ARGUMENT_CATEGORY_BY_CODE[code]
+    if requested is not None and requested is not coded:
+        raise ValueError("ToolArgumentError category disagrees with its code")
+    return coded
 
-
-_MAX_TOOL_ARGUMENT_DIAGNOSTIC_CHARS = 4096
 
 _SAFE_TOOL_ARGUMENT_NAMES = frozenset(
     {
@@ -1054,6 +1025,7 @@ _SAFE_TOOL_ARGUMENT_EXPECTATIONS = (
                 "the resolved value forward, do not re-stage)"
             ),
             "a non-empty string",
+            "an object with a nonblank patch.name",
             "a 12-character lowercase hex string",
             (
                 "a persisted composition state; call set_pipeline or another "
@@ -1188,7 +1160,7 @@ _SAFE_TOOL_ARGUMENT_TYPE_NAMES = frozenset(
 
 def _canonical_tool_argument_name(value: object) -> str:
     """Return only a schema-owned argument label."""
-    if type(value) is not str or not value or len(value) > _MAX_TOOL_ARGUMENT_DIAGNOSTIC_CHARS:
+    if type(value) is not str or not value or len(value) > MAX_TOOL_ARGUMENT_DIAGNOSTIC_CHARS:
         return "tool argument"
     if value in _SAFE_TOOL_ARGUMENT_NAMES:
         return value
@@ -1199,7 +1171,7 @@ def _canonical_tool_argument_name(value: object) -> str:
 
 def _canonical_tool_argument_expectation(value: object, argument: str) -> str:
     """Map caller prose to an operator-owned, bounded expectation."""
-    if type(value) is not str or not value or len(value) > _MAX_TOOL_ARGUMENT_DIAGNOSTIC_CHARS:
+    if type(value) is not str or not value or len(value) > MAX_TOOL_ARGUMENT_DIAGNOSTIC_CHARS:
         return "a valid value"
     lowered = value.casefold()
     if "object conforming to" in lowered:
@@ -1252,7 +1224,7 @@ def _canonical_tool_argument_expectation(value: object, argument: str) -> str:
 
 def _canonical_tool_argument_actual_type(value: object) -> str:
     """Map caller diagnostics to a closed, value-free failure category."""
-    if type(value) is not str or not value or len(value) > _MAX_TOOL_ARGUMENT_DIAGNOSTIC_CHARS:
+    if type(value) is not str or not value or len(value) > MAX_TOOL_ARGUMENT_DIAGNOSTIC_CHARS:
         return "invalid value"
     if value in _SAFE_TOOL_ARGUMENT_ACTUAL_TYPES or value in _SAFE_TOOL_ARGUMENT_TYPE_NAMES:
         return value
@@ -1280,49 +1252,6 @@ def _canonical_tool_argument_actual_type(value: object) -> str:
     if "missing" in lowered:
         return "missing value"
     return "invalid value"
-
-
-class SchemaViolationCode(StrEnum):
-    """Closed code for one S-gate violation (S1 T9).
-
-    A subset of the pydantic canonicaliser's codes (``audit.py``), so the
-    compose loop renders both carriers with one fixed-message table. The
-    canonicaliser's ``invalid_value`` has no S-gate source, and ``truncated``
-    is a rendering of a violation count, never a violation.
-    """
-
-    MISSING = "missing"
-    UNEXPECTED = "unexpected"
-    INVALID_CHOICE = "invalid_choice"
-    INVALID_TYPE = "invalid_type"
-    OUT_OF_BOUNDS = "out_of_bounds"
-    INVALID = "invalid"
-
-
-SCHEMA_VIOLATION_MAX_LOC_DEPTH: Final[int] = 4
-
-
-@final
-@dataclass(frozen=True, slots=True)
-class SchemaViolation:
-    """One closed S-gate violation: where (``loc``) and what kind (``code``).
-
-    ``loc`` holds only schema-declared property names or the generic
-    ``field``/``item``/``index`` tokens; the S gate never places a
-    model-authored key in it (plan C10). At most four segments.
-    """
-
-    loc: tuple[str, ...]
-    code: SchemaViolationCode
-
-    def __post_init__(self) -> None:
-        if type(self.loc) is not tuple or len(self.loc) > SCHEMA_VIOLATION_MAX_LOC_DEPTH:
-            raise ValueError("SchemaViolation.loc must be a tuple of at most 4 segments")
-        for segment in self.loc:
-            if type(segment) is not str or not segment or len(segment) > _MAX_TOOL_ARGUMENT_DIAGNOSTIC_CHARS:
-                raise ValueError("SchemaViolation.loc segments must be non-empty strings")
-        if type(self.code) is not SchemaViolationCode:
-            raise ValueError("SchemaViolation.code must be a SchemaViolationCode")
 
 
 def _valid_schema_violations(value: object) -> TypeGuard[tuple[SchemaViolation, ...]]:
@@ -1374,8 +1303,7 @@ class ToolArgumentError(Exception):
     - ``argument`` is reduced to a closed schema-owned label.
     - ``expected`` and ``actual_type`` are reduced to fixed,
       operator-owned descriptions and failure categories.
-    - ``code`` is either ``None`` or one of the closed internal
-      discriminants used by dispatch.
+    - ``code`` is a required member of the public argument-refusal vocabulary.
 
     The projected ``safe_message`` and ``BaseException.args`` are
     composed on every read from private canonical values. Their data
@@ -1405,6 +1333,7 @@ class ToolArgumentError(Exception):
             argument="content",
             expected="a string",
             actual_type=type(content).__name__,
+            code="semantic_rule",
         ) from exc
 
     The ``from exc`` clause preserves the underlying cause on
@@ -1465,7 +1394,7 @@ class ToolArgumentError(Exception):
         argument: str,
         expected: str,
         actual_type: str,
-        code: str | None = None,
+        code: str,
         category: ToolArgumentErrorCategory | None = None,
         schema_violations: tuple[SchemaViolation, ...] = (),
     ) -> None:
@@ -1477,7 +1406,7 @@ class ToolArgumentError(Exception):
             raise ValueError("ToolArgumentError.expected must be a non-empty description")
         if type(actual_type) is not str or not actual_type:
             raise ValueError("ToolArgumentError.actual_type must be a non-empty type name")
-        if code is not None and (type(code) is not str or code not in _TOOL_ARGUMENT_ERROR_CODES):
+        if type(code) is not str or code not in TOOL_ARGUMENT_ERROR_CODES:
             raise ValueError("ToolArgumentError received an unsupported code")
         safe_category = _resolve_tool_argument_category(code, category)
 
@@ -1513,7 +1442,7 @@ class ToolArgumentError(Exception):
             value = BaseException.__getattribute__(self, "_safe_expected")
         except AttributeError:
             return "a valid value"
-        if type(value) is not str or len(value) > _MAX_TOOL_ARGUMENT_DIAGNOSTIC_CHARS or value not in _SAFE_TOOL_ARGUMENT_EXPECTATIONS:
+        if type(value) is not str or len(value) > MAX_TOOL_ARGUMENT_DIAGNOSTIC_CHARS or value not in _SAFE_TOOL_ARGUMENT_EXPECTATIONS:
             return "a valid value"
         # ``raise ... from exc`` binds the Pydantic cause after construction,
         # so the type-shape decision is made on read. The cause can only
@@ -1534,7 +1463,7 @@ class ToolArgumentError(Exception):
             return "invalid value"
         if (
             type(value) is str
-            and len(value) <= _MAX_TOOL_ARGUMENT_DIAGNOSTIC_CHARS
+            and len(value) <= MAX_TOOL_ARGUMENT_DIAGNOSTIC_CHARS
             and (value in _SAFE_TOOL_ARGUMENT_ACTUAL_TYPES or value in _SAFE_TOOL_ARGUMENT_TYPE_NAMES)
         ):
             return value
@@ -1545,14 +1474,12 @@ class ToolArgumentError(Exception):
         del value
 
     @property
-    def code(self) -> str | None:
+    def code(self) -> str:
         try:
             value = BaseException.__getattribute__(self, "_safe_code")
         except AttributeError:
             raise FrameworkBugError("ToolArgumentError classification code is missing") from None
-        if value is None or (
-            type(value) is str and len(value) <= _MAX_TOOL_ARGUMENT_DIAGNOSTIC_CHARS and value in _TOOL_ARGUMENT_ERROR_CODES
-        ):
+        if type(value) is str and len(value) <= MAX_TOOL_ARGUMENT_DIAGNOSTIC_CHARS and value in TOOL_ARGUMENT_ERROR_CODES:
             return value
         raise FrameworkBugError("ToolArgumentError classification code is invalid")
 

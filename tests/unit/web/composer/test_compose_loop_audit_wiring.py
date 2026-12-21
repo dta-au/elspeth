@@ -275,6 +275,7 @@ async def test_compose_loop_records_success_arg_error_plugin_crash_sequence() ->
             side_effect=[
                 success_result,
                 ToolArgumentError(
+                    code="semantic_rule",
                     argument="patch",
                     expected="a string",
                     actual_type="int",

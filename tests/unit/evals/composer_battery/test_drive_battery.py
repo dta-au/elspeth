@@ -233,7 +233,7 @@ def test_a_5xx_carrying_a_planner_terminal_is_a_product_outcome_not_an_instrumen
     product observation, which is how three edge-truncated runs and one COMPLETED planner terminal were filed
     together as a planner regression (elspeth-ad5628ecda). The discriminator is the envelope, not the status.
     """
-    body = {"error_type": "composer_planner_failure", "failure_code": "invalid_provider_response", "planner_code": "MALFORMED_RESPONSE"}
+    body = {"error_type": "composer_planner_failure", "failure_code": "invalid_provider_response", "planner_code": "malformed_response"}
     r = happy_responders([tg.user_row(1)], state=None)
     r["POST /api/sessions/"] = lambda c: (
         ok({"detail": body}, 502) if c.path.endswith("/messages") else ok({"is_valid": False, "errors": []})
@@ -242,14 +242,14 @@ def test_a_5xx_carrying_a_planner_terminal_is_a_product_outcome_not_an_instrumen
     b.run_prompt(label="l", prompt="f", run_dir=b.round_dir / "fork_coalesce/1", case="fork_coalesce", repeat=1)
     meta = json.loads((tmp_path / "runs/r1/fork_coalesce/1/meta.json").read_text())
     assert meta["instrument"]["http_unrecovered"] is None, meta["instrument"]
-    assert meta["server_terminal"] == {"budget_exhausted": None, "reason": "MALFORMED_RESPONSE", "source": "planner_5xx"}
+    assert meta["server_terminal"] == {"budget_exhausted": None, "reason": "malformed_response", "source": "planner_5xx"}
 
     # A 422 carrying a planner envelope (`policy_blocked` does) keeps its MORE SPECIFIC 422_detail terminal:
     # the 5xx branch must not shadow it just because the body shape matches.
     policy = {
         "error_type": "composer_planner_failure",
         "failure_code": "policy_blocked",
-        "planner_code": "VALIDATION_FAILED",
+        "planner_code": "validation_failed",
         # No compose-loop `reason` key: that is the real planner-422 shape (_helpers.py returns
         # error_type/failure_code/planner_code/detail only), which is why the fallback is needed.
     }
@@ -262,7 +262,7 @@ def test_a_5xx_carrying_a_planner_terminal_is_a_product_outcome_not_an_instrumen
     t3 = json.loads((tmp_path / "b3" / "runs/r1/fork_coalesce/1/meta.json").read_text())["server_terminal"]
     # ...and still recovers a reason: a planner 422 carries `planner_code`, not the compose loop's `reason`,
     # so reading only the latter would record a terminal with `source` set and nothing in it.
-    assert t3 == {"budget_exhausted": None, "reason": "VALIDATION_FAILED", "source": "422_detail"}
+    assert t3 == {"budget_exhausted": None, "reason": "validation_failed", "source": "422_detail"}
 
     # A 5xx WITHOUT a planner envelope is still a substrate fault — the rule narrows, it does not vanish.
     r2 = happy_responders([tg.user_row(1)], state=None)

@@ -23,7 +23,7 @@ from uuid import UUID, uuid4
 
 from pydantic import JsonValue
 
-from elspeth.contracts.composer_audit import PrivateToolAuthoring, ToolArgumentErrorCategory
+from elspeth.contracts.composer_audit import ComposerArgErrorPayload, PrivateToolAuthoring, ToolArgumentErrorCategory
 from elspeth.contracts.composer_effect_receipts import ComposerToolCall, ToolEffectBinding
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.composer_messages import AssistantMessage, ComposerMessage, ToolCallRecord, ToolResultMessage
@@ -52,10 +52,6 @@ from elspeth.web.composer._compose_loop_carriers import (
     _PluginCrash,
     _ToolBatchCancellationRequested,
     _ToolOutcome,
-)
-from elspeth.web.composer._required_paths_validator import (
-    _TOOL_REQUIRED_PATHS,
-    _find_missing_required_paths,
 )
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointOwner
 from elspeth.web.composer.advisor_request import advisor_feedback_payload
@@ -148,8 +144,8 @@ from elspeth.web.composer.schema_disclosure import SchemaDisclosureTracker
 from elspeth.web.composer.state import CompositionState, ValidationSummary
 from elspeth.web.composer.tool_error_payloads import (
     INVALID_TOOL_ARGUMENTS_REDACTION_STATUS,
+    argument_refusal_body,
     unknown_tool_arguments_redaction,
-    wire_argument_repair_message,
 )
 from elspeth.web.composer.tool_error_payloads import (
     arg_error_payload as _arg_error_payload,
@@ -169,7 +165,9 @@ from elspeth.web.composer.tools import (
     normalize_tool_result_validation,
 )
 from elspeth.web.composer.tools._common import _candidate_rejection_result, _saved_graph_rejection_result
+from elspeth.web.composer.tools._dispatch import require_schema_valid_arguments
 from elspeth.web.composer.tools._registry import resolve_tool_effects, response_contract_for
+from elspeth.web.composer.tools.binding import ReceivedToolArguments
 from elspeth.web.composer.tools.blobs import admit_blob_mutation
 from elspeth.web.composer.tools.declarations import EffectDomain
 from elspeth.web.composer.tools.discovery import is_proposal_eligible_tool
@@ -625,22 +623,6 @@ def _prevalidation_feedback_seed(candidate_data: Any) -> Mapping[str, Any]:
     if candidate_data is None:
         return {}
     return {"candidate_data": candidate_data}
-
-
-def _pre_dispatch_argument_error(tool_name: str, category: ToolArgumentErrorCategory) -> ToolArgumentError:
-    """Build the owned rejection a pre-dispatch argument gate records.
-
-    The wire and required-path gates in :func:`run_tool_batch` reject before
-    any handler runs and answer the planner with their own text. They record
-    the ``ToolArgumentError`` built here, so the audit ``error_class`` names a
-    class the site actually constructed, never a hand-written label.
-    """
-    return ToolArgumentError(
-        argument=f"{tool_name} arguments",
-        expected="an object conforming to the declared argument schema",
-        actual_type="invalid_schema",
-        category=category,
-    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1190,7 +1172,7 @@ async def run_tool_batch(
     mutation_success_observed = False
     refused_resources: set[Resource] = set()
     promises_by_call: dict[str, frozenset[Resource]] = {}
-    from elspeth.web.composer.redaction import MANIFEST, redact_tool_call_arguments
+    from elspeth.web.composer.redaction import MANIFEST, redact_tool_call_arguments, safe_arg_error_class
 
     approval_containment_refusal = (
         await _approval_containment_refusal(
@@ -1288,9 +1270,10 @@ async def run_tool_batch(
                 argument="tool_calls",
                 expected="cannot_complete as the only call in its batch",
                 actual_type="mixed tool-call batch",
+                code="model_validation",
                 category=category,
             )
-            payload = {"status": "ARG_ERROR", "error": detail, "error_category": category.value}
+            payload = argument_refusal_body(code=rejection.code, error=detail)
             audit = begin_dispatch(
                 tool_call.id,
                 tool_name,
@@ -1334,7 +1317,7 @@ async def run_tool_batch(
                 turn_has_discovery = True
             else:
                 turn_has_mutation = True
-            # ARG_ERROR pre-dispatch site (1/3): JSON-decode failure.
+            # ARG_ERROR before dispatch on JSON-decode failure.
             # Open the audit envelope with the raw (pre-parse) string
             # so the trail records what the LLM tried, even when it
             # wasn't valid JSON. ``error_message`` is class-name only
@@ -1375,7 +1358,7 @@ async def run_tool_batch(
                 strict_sent=call_wire_facts.strict_sent,
                 wire_conformant=call_wire_facts.wire_conformant,
             )
-            error_payload = {"error": f"Invalid JSON in arguments: {exc}"}
+            error_payload: dict[str, str] | ComposerArgErrorPayload = {"error": f"Invalid JSON in arguments: {exc}"}
             # JsonBoundaryError is ELSPETH's own final-in-practice class (no
             # subclasses); the other three caught classes are decode failures.
             wire_category = (
@@ -1433,7 +1416,7 @@ async def run_tool_batch(
                 turn_has_discovery = True
             else:
                 turn_has_mutation = True
-            # ARG_ERROR pre-dispatch site (2/3): non-dict arguments.
+            # ARG_ERROR before dispatch on non-dict arguments.
             # The LLM produced valid JSON but not a JSON object. The
             # canonicalized record wraps the (possibly scalar/list)
             # value under ``_decoded_non_object`` so the audit trail
@@ -1452,16 +1435,25 @@ async def run_tool_batch(
             error_category: ToolArgumentErrorCategory
             if canonicalization_failed is None:
                 err_msg = f"Tool '{tool_name}' arguments must be a JSON object, got {type(decoded_arguments).__name__}."
-                not_object = _pre_dispatch_argument_error(tool_name, ToolArgumentErrorCategory.WIRE_NOT_OBJECT)
+                error_payload = {"error": err_msg}
+                not_object = ToolArgumentError(
+                    argument=f"{tool_name} arguments",
+                    expected="an object conforming to the declared argument schema",
+                    actual_type="invalid_schema",
+                    category=ToolArgumentErrorCategory.WIRE_NOT_OBJECT,
+                    code="wire_not_object",
+                )
                 error_class = type(not_object).__name__
                 error_category = not_object.category
                 error_message = f"non-object arguments ({type(decoded_arguments).__name__})"
             else:
-                err_msg = f"Tool '{tool_name}' arguments are not canonical JSON ({type(canonicalization_failed).__name__})."
                 error_class = type(canonicalization_failed).__name__
+                error_payload = argument_refusal_body(
+                    code="argument_canonicalization_failed",
+                    error=f"Tool '{tool_name}' arguments are not canonical JSON ({safe_arg_error_class(error_class)}).",
+                )
                 error_category = ToolArgumentErrorCategory.CANONICALIZATION
-                error_message = type(canonicalization_failed).__name__
-            error_payload = {"error": err_msg}
+                error_message = error_class
             recorder.record(
                 finish_arg_error(
                     audit,
@@ -1528,8 +1520,8 @@ async def run_tool_batch(
                     strict_sent=call_wire_facts.strict_sent,
                     wire_conformant=call_wire_facts.wire_conformant,
                 )
-                envelope_error = wire_argument_repair_message(sent_wire_tools[tool_name])
-                error_payload = {"error": envelope_error}
+                error_payload = _arg_error_payload(envelope_rejection, tool_name, wire_tool=sent_wire_tools[tool_name])
+                envelope_error = error_payload["error"]
                 recorder.record(
                     finish_arg_error(
                         audit,
@@ -1588,7 +1580,7 @@ async def run_tool_batch(
         promises_by_call[tool_call.id] = promised_resources(tool_name, arguments)
 
         # Open the audit envelope ONCE per dispatch — the cache,
-        # required-paths, ToolArgumentError, plugin-crash, and
+        # schema, ToolArgumentError, plugin-crash, and
         # success branches below all read from this envelope so
         # ``started_at``/``arguments_canonical``/``version_before``
         # are consistent regardless of which branch fires.
@@ -1617,21 +1609,25 @@ async def run_tool_batch(
                 turn_has_discovery = True
             else:
                 turn_has_mutation = True
-            error_payload = {"error": f"Tool '{tool_name}' arguments are not canonical JSON ({type(canonicalization_failed).__name__})."}
+            error_class = type(canonicalization_failed).__name__
+            error_payload = argument_refusal_body(
+                code="argument_canonicalization_failed",
+                error=f"Tool '{tool_name}' arguments are not canonical JSON ({safe_arg_error_class(error_class)}).",
+            )
             recorder.record(
                 finish_arg_error(
                     audit,
-                    error_class=type(canonicalization_failed).__name__,
+                    error_class=error_class,
                     error_category=ToolArgumentErrorCategory.CANONICALIZATION,
-                    error_message=type(canonicalization_failed).__name__,
+                    error_message=error_class,
                     error_payload=error_payload,
                 )
             )
             _append_tool_outcome(
                 response=None,
-                error_class=type(canonicalization_failed).__name__,
+                error_class=error_class,
                 error_category=ToolArgumentErrorCategory.CANONICALIZATION,
-                error_message=type(canonicalization_failed).__name__,
+                error_message=error_class,
                 post_version=state.version,
             )
             anti_anchor.record_failure(tool_name, audit.arguments_hash)
@@ -1705,6 +1701,46 @@ async def run_tool_batch(
             turn_has_mutation = True
             all_cache_hits = False
             continue
+
+        # Admit the decoded object before cache lookup, preview or staging.
+        # Unknown names still take the ordinary unavailable-tool path.
+        if tool_was_sent:
+            try:
+                require_schema_valid_arguments(tool_name, arguments)
+            except ToolArgumentError as schema_rejection:
+                schema_payload = _arg_error_payload(schema_rejection, tool_name)
+                recorder.record(
+                    finish_arg_error(
+                        audit,
+                        error_class=type(schema_rejection).__name__,
+                        error_category=schema_rejection.category,
+                        error_message=schema_rejection.safe_message,
+                        error_payload=schema_payload,
+                    )
+                )
+                _append_tool_outcome(
+                    response=None,
+                    error_class=type(schema_rejection).__name__,
+                    error_category=schema_rejection.category,
+                    error_message=schema_rejection.safe_message,
+                    post_version=state.version,
+                )
+                anti_anchor.record_failure(tool_name, audit.arguments_hash, category=schema_rejection.category)
+                tool_feedback_json = json.dumps(schema_payload)
+                llm_messages.append(
+                    ToolResultMessage(
+                        tool_call.id,
+                        tool_feedback_json,
+                        json_content_parts(tool_feedback_json),
+                        ToolResultOrigin(tool_name, ToolResultVariant.ARGUMENT_ERROR),
+                    )
+                )
+                all_cache_hits = False
+                if is_discovery_tool(tool_name) or tool_name == "request_advisor_hint":
+                    turn_has_discovery = True
+                else:
+                    turn_has_mutation = True
+                continue
 
         # Check discovery cache before executing
         if is_cacheable_discovery_tool(tool_name):
@@ -1783,56 +1819,6 @@ async def run_tool_batch(
                 continue
 
         all_cache_hits = False
-
-        # Validate schema-declared required arguments at the
-        # Tier 3 boundary BEFORE entering tool handler code.
-        # This walks nested object/array schemas, so malformed
-        # set_pipeline payloads like source.plugin omissions are
-        # caught here; any KeyError that still escapes
-        # execute_tool() is an internal bug and must crash.
-        # Unknown tool names skip validation — execute_tool()
-        # handles them with a failure result downstream.
-        required_paths = _TOOL_REQUIRED_PATHS[tool_name] if tool_name in _TOOL_REQUIRED_PATHS else ()
-        missing = _find_missing_required_paths(arguments, required_paths)
-        if missing:
-            if is_discovery_tool(tool_name):
-                turn_has_discovery = True
-            else:
-                turn_has_mutation = True
-            # ARG_ERROR pre-dispatch site (3/3): schema-required
-            # paths missing. ``missing`` is a list of dotted/indexed
-            # path strings — operator-controlled schema field names,
-            # safe to echo verbatim.
-            err_msg = f"Tool '{tool_name}' missing required argument(s): {', '.join(missing)}"
-            error_payload = {"error": err_msg}
-            missing_paths = _pre_dispatch_argument_error(tool_name, ToolArgumentErrorCategory.MISSING_REQUIRED_PATH)
-            recorder.record(
-                finish_arg_error(
-                    audit,
-                    error_class=type(missing_paths).__name__,
-                    error_category=missing_paths.category,
-                    error_message=f"missing: {', '.join(missing)}",
-                    error_payload=error_payload,
-                )
-            )
-            _append_tool_outcome(
-                response=None,
-                error_class=type(missing_paths).__name__,
-                error_category=missing_paths.category,
-                error_message=f"missing: {', '.join(missing)}",
-                post_version=state.version,
-            )
-            anti_anchor.record_failure(tool_name, audit.arguments_hash)
-            tool_feedback_json = json.dumps(error_payload)
-            llm_messages.append(
-                ToolResultMessage(
-                    tool_call.id,
-                    tool_feedback_json,
-                    json_content_parts(tool_feedback_json),
-                    ToolResultOrigin(tool_name, ToolResultVariant.ARGUMENT_ERROR),
-                )
-            )
-            continue
 
         unapplied_admission: _UnappliedAdmission | None = None
         preproposal_exception: BaseException | None = None
@@ -2158,7 +2144,7 @@ async def run_tool_batch(
                                     _candidate_rejection_result(
                                         state,
                                         "Session blob quota exceeded while reserving inline proposal custody.",
-                                        error_code="BLOB_QUOTA_EXCEEDED",
+                                        error_code="blob_quota_exceeded",
                                         rejected_component="source",
                                     ),
                                     tool_name=tool_name,
@@ -2260,7 +2246,7 @@ async def run_tool_batch(
                     blob_admission = await run_sync_in_worker(
                         admit_blob_mutation,
                         tool_name,
-                        arguments,
+                        ReceivedToolArguments(arguments),
                         state,
                         ToolContext(
                             catalog=ctx.policy_catalog,
@@ -2295,11 +2281,14 @@ async def run_tool_batch(
                 except BaseException as exc:
                     preproposal_exception = exc
                     proposal_redacted_arguments = None
-            if (
-                redacted_arguments is not None
-                and tool_name != "set_pipeline"
-                and EffectDomain.BLOB_STORE not in resolve_tool_effects(tool_name, arguments).domains
-            ):
+            preview_incremental = False
+            if redacted_arguments is not None and tool_name != "set_pipeline":
+                try:
+                    preview_incremental = EffectDomain.BLOB_STORE not in resolve_tool_effects(tool_name, arguments).domains
+                except ToolArgumentError as exc:
+                    preproposal_exception = exc
+                    proposal_redacted_arguments = None
+            if preview_incremental:
                 try:
                     preview_result = await run_sync_in_worker(
                         execute_tool,
@@ -2550,12 +2539,8 @@ async def run_tool_batch(
             # policy/error feedback with no usable guidance is still
             # a non-mutating correction turn, so it consumes discovery
             # budget before the loop asks the primary model again.
-            # F3: validate argument types and total prompt size at the
-            # Tier-3 trust boundary. _TOOL_REQUIRED_PATHS only checks
-            # key presence, not value shape. Without this check the
-            # LLM could send a non-list (silently iterated char-by-
-            # char) or a megabyte-scale value (unbounded provider
-            # cost). ARG_ERRORs do NOT consume advisor budget — no
+            # Validate the advisor model and cap total prompt size
+            # before dispatch. ARG_ERRORs do NOT consume advisor budget — no
             # outbound call is made — but anti-anchor counts them
             # so repeated identical bad-arg calls trigger the §7.7
             # structural hint.
@@ -2579,13 +2564,13 @@ async def run_tool_batch(
                     post_version=state.version,
                 )
                 anti_anchor.record_failure(tool_name, audit.arguments_hash, category=advisor_arg_error.category)
-                tool_feedback_json = json.dumps(advisor_feedback_payload(advisor_rejection_payload))
+                tool_feedback_json = json.dumps(advisor_rejection_payload)
                 llm_messages.append(
                     ToolResultMessage(
                         tool_call.id,
                         tool_feedback_json,
                         json_content_parts(tool_feedback_json),
-                        ToolResultOrigin(tool_name, ToolResultVariant.SUBSTITUTION),
+                        ToolResultOrigin(tool_name, ToolResultVariant.ARGUMENT_ERROR),
                     )
                 )
                 turn_has_discovery = True

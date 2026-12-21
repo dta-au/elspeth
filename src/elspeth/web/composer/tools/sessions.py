@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictInt, field_v
 from pydantic import ValidationError as PydanticValidationError
 
 from elspeth.contracts.blobs import ALLOWED_MIME_TYPES
+from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
 from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, ProposalAcceptance
 from elspeth.contracts.composer_interpretation import (
     InterpretationChoice,
@@ -135,7 +136,6 @@ from elspeth.web.composer.tools._common import (
 from elspeth.web.composer.tools.binding import ReceivedToolArguments, bind_arguments, bind_arguments_with_received
 from elspeth.web.composer.tools.blobs import (
     PROMPT_UNCHANGED_NODE_IDS_KEY,
-    PROMPT_UNCHANGED_NOTE,
     PROMPT_UNCHANGED_NOTE_KEY,
     _blob_create_payload,
     _blob_creation_provenance,
@@ -158,6 +158,8 @@ from elspeth.web.composer.tools.declarations import (
     ToolEffects,
     ToolKind,
 )
+from elspeth.web.composer.tools.mutation_responses import PROMPT_UNCHANGED_NOTE
+from elspeth.web.composer.tools.pipeline_responses import SET_PIPELINE_RESPONSE
 from elspeth.web.composer.tools.sources import (
     _MIME_TO_SOURCE,
     _SOURCE_OPTIONS_OWNERSHIP_SCHEMA_NOTE,
@@ -302,6 +304,7 @@ class _RequestInterpretationReviewArgumentsModel(BaseModel):
     def _draft_length_recovery(cls, value: object) -> object:
         if isinstance(value, str) and len(value) > 8192:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="llm_draft",
                 expected=(
                     "an inline review draft of at most 8192 characters; omit llm_draft to use the exact staged draft, "
@@ -316,6 +319,7 @@ class _RequestInterpretationReviewArgumentsModel(BaseModel):
     def _kind_must_be_requestable(cls, value: InterpretationKind) -> InterpretationKind:
         if value not in REQUEST_INTERPRETATION_REVIEW_KINDS:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="kind",
                 expected=REQUEST_INTERPRETATION_REVIEW_KIND_EXPECTATION,
                 actual_type=("llm_prompt_template — surfaced automatically by the backend at turn finalization; do not request it"),
@@ -359,6 +363,7 @@ def _validate_review_draft_content(kind: InterpretationKind, draft: str) -> None
         reject_credential_shaped_content(draft)
     except ValueError as exc:
         raise ToolArgumentError(
+            code="semantic_rule",
             argument="llm_draft",
             expected="content that does not match a known credential shape",
             actual_type="credential-shaped content rejected at the tool boundary",
@@ -378,6 +383,7 @@ def _validate_review_draft_content(kind: InterpretationKind, draft: str) -> None
             _validate_accepted_value_content(draft)
         except ValueError as exc:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="llm_draft",
                 expected="review content that passes the reported rule; correct that issue and request the review again",
                 actual_type=str(exc),
@@ -387,6 +393,7 @@ def _validate_review_draft_content(kind: InterpretationKind, draft: str) -> None
             _validate_source_artifact_review_content(draft)
         except ValueError as exc:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="llm_draft",
                 expected="review content that passes the reported rule; correct that issue and request the review again",
                 actual_type=str(exc),
@@ -695,8 +702,13 @@ def build_set_pipeline_candidate(
     context: ToolContext,
 ) -> SetPipelineCandidate:
     """Admit raw planner arguments and construct a candidate without persisting it."""
-    validated = _validate_mutation_arguments(SetPipelineArgumentsModel, dict(arguments), "set_pipeline arguments")
-    return _build_set_pipeline_candidate(validated, state, context)
+    declaration = _SET_PIPELINE_DECLARATION
+    bound = declaration.binding.admit(
+        declaration.name, ReceivedToolArguments(arguments), state, context, default_effects=declaration.default_effects()
+    )
+    if not isinstance(bound.arguments, SetPipelineArgumentsModel):
+        raise AuditIntegrityError("set_pipeline candidate requires admitted pipeline arguments")
+    return _build_set_pipeline_candidate(bound.arguments, state, context)
 
 
 def _build_set_pipeline_candidate(
@@ -721,7 +733,7 @@ def _build_set_pipeline_candidate(
                 _candidate_rejection_result(
                     state,
                     size_refusal,
-                    error_code="BLOB_QUOTA_EXCEEDED",
+                    error_code="blob_quota_exceeded",
                     rejected_component=None,
                 ),
                 context.catalog,
@@ -2379,7 +2391,7 @@ def _execute_set_pipeline(
             session_operation_authority=context.session_operation_authority,
         )
         if quota_error is not None:
-            return _candidate_rejection_result(state, quota_error, error_code="BLOB_QUOTA_EXCEEDED", rejected_component="source")
+            return _candidate_rejection_result(state, quota_error, error_code="blob_quota_exceeded", rejected_component="source")
     if preparation is None:
         if prepared_inline_blob is None:
             raise AuditIntegrityError("inline source preparation missing after candidate acceptance")
@@ -2405,7 +2417,7 @@ def _execute_set_pipeline(
         return _candidate_rejection_result(
             state,
             f"Session blob quota exceeded: {exc.current_bytes} bytes would exceed {exc.limit_bytes} byte limit.",
-            error_code="BLOB_QUOTA_EXCEEDED",
+            error_code="blob_quota_exceeded",
             rejected_component=None,
         )
     safe_candidate = build_set_pipeline_candidate(preparation.arguments, state, context)
@@ -2455,6 +2467,7 @@ def _set_pipeline_effects(validated: SetPipelineArgumentsModel) -> ToolEffects:
 
 _SET_PIPELINE_DECLARATION = ToolDeclaration(
     name="set_pipeline",
+    response_contract=SET_PIPELINE_RESPONSE,
     binding=bind_arguments_with_received(
         SetPipelineArgumentsModel, _execute_set_pipeline, label="set_pipeline arguments", effects=_set_pipeline_effects
     ),
@@ -2939,6 +2952,7 @@ def _find_node_or_raise(state: CompositionState, affected_node_id: str) -> NodeS
     if node is None:
         known = sorted(n.id for n in state.nodes)
         raise ToolArgumentError(
+            code="semantic_rule",
             argument="affected_node_id",
             expected=f"id of an existing LLM transform (known ids: {known!r})",
             actual_type=f"unknown id {affected_node_id!r}",
@@ -2957,12 +2971,14 @@ def _matching_interpretation_sites(
         sites = interpretation_sites(state)
     except InterpretationReviewCapacityError as exc:
         raise ToolArgumentError(
+            code="semantic_rule",
             argument="affected_node_id",
             expected="source data-contract analysis within the bounded work limit",
             actual_type="source/required-field combination exceeds the review-analysis limit",
         ) from exc
     except (TypeError, ValueError) as exc:
         raise ToolArgumentError(
+            code="semantic_rule",
             argument="affected_node_id",
             expected="well-formed interpretation authoring metadata",
             actual_type=f"invalid interpretation metadata: {exc}",
@@ -3017,6 +3033,7 @@ def _assert_affected_component(
         source_name = source_name_from_component_id(affected_node_id)
         if source_name is None:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="affected_node_id",
                 expected="'source' for invented_source or 'source:<name>' for a named source",
                 actual_type="node id",
@@ -3024,12 +3041,14 @@ def _assert_affected_component(
         source = state.sources.get(source_name)
         if source is None or SOURCE_AUTHORING_KEY not in source.options:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="affected_node_id",
                 expected="source with composer-authored source metadata",
                 actual_type="source without metadata",
             )
         if INTERPRETATION_REQUIREMENTS_KEY not in source.options:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="affected_node_id",
                 expected=f"source to contain a pending {kind.value} requirement for the requested term",
                 actual_type=f"missing pending {kind.value} review site",
@@ -3037,6 +3056,7 @@ def _assert_affected_component(
         matched_terms = _matching_interpretation_sites(state, affected_node_id, kind, user_term)
         if not matched_terms:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="affected_node_id",
                 expected=f"source to contain a pending {kind.value} requirement for the requested term",
                 actual_type=f"missing pending {kind.value} review site",
@@ -3062,6 +3082,7 @@ def _assert_affected_component(
                     break
         if llm_draft is not None and draft is not None and draft != llm_draft:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="llm_draft",
                 expected="the exact source review requirement draft staged in source.options.interpretation_requirements",
                 actual_type="invented_source event draft does not match the source review requirement draft",
@@ -3072,6 +3093,7 @@ def _assert_affected_component(
         source_name = source_name_from_component_id(affected_node_id)
         if source_name is None:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="affected_node_id",
                 expected=SOURCE_DATA_CONTRACT_TARGET_EXPECTATION,
                 actual_type="node id",
@@ -3079,6 +3101,7 @@ def _assert_affected_component(
         source = state.sources.get(source_name)
         if source is None:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="affected_node_id",
                 expected=SOURCE_DATA_CONTRACT_EXISTING_SOURCE_EXPECTATION,
                 actual_type=SOURCE_DATA_CONTRACT_MISSING_SOURCE_ACTUAL_TYPE,
@@ -3086,6 +3109,7 @@ def _assert_affected_component(
         matched_terms = _matching_interpretation_sites(state, affected_node_id, kind, user_term)
         if not matched_terms:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="affected_node_id",
                 expected=SOURCE_DATA_CONTRACT_DEMAND_EXPECTATION,
                 actual_type=f"missing pending {kind.value} review site",
@@ -3097,6 +3121,7 @@ def _assert_affected_component(
         computed_draft = build_source_data_contract_draft(demand, sample_header_for_source(source))
         if llm_draft is not None and llm_draft != computed_draft:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="llm_draft",
                 expected=SOURCE_DATA_CONTRACT_DRAFT_EXPECTATION,
                 actual_type=SOURCE_DATA_CONTRACT_DRAFT_MISMATCH_ACTUAL_TYPE,
@@ -3108,6 +3133,7 @@ def _assert_affected_component(
         matched_terms = _matching_interpretation_sites(state, affected_node_id, kind, user_term)
         if not matched_terms:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="affected_node_id",
                 expected=f"node {affected_node_id!r} to contain a pending {kind.value} requirement for the requested term",
                 actual_type=f"missing pending {kind.value} review site",
@@ -3127,6 +3153,7 @@ def _assert_affected_component(
                     break
         if llm_draft is not None and draft is not None and draft != llm_draft:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="llm_draft",
                 expected="the exact node review requirement draft staged in options.interpretation_requirements",
                 actual_type="pipeline_decision event draft does not match the node review requirement draft",
@@ -3141,6 +3168,7 @@ def _assert_affected_component(
             )
         except ValueError as exc:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="affected_node_id",
                 expected=str(exc),
                 actual_type="pipeline_decision node that failed semantic review",
@@ -3151,6 +3179,7 @@ def _assert_affected_component(
     plugin = node.plugin
     if plugin != "llm":
         raise ToolArgumentError(
+            code="semantic_rule",
             argument="affected_node_id",
             expected="id of a node whose plugin is 'llm'",
             actual_type=f"node {affected_node_id!r} has plugin={plugin!r}",
@@ -3164,6 +3193,7 @@ def _assert_affected_component(
         prompt_template = options.get("prompt_template")
         if not isinstance(prompt_template, str) or not prompt_template:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="affected_node_id",
                 expected=f"node {affected_node_id!r} to declare non-empty options.prompt_template",
                 actual_type=f"options.prompt_template is {type(prompt_template).__name__}",
@@ -3175,6 +3205,7 @@ def _assert_affected_component(
     if not matched_terms:
         expected_kind = kind.value
         raise ToolArgumentError(
+            code="semantic_rule",
             argument="affected_node_id",
             expected=(f"node {affected_node_id!r} to contain a pending {expected_kind} requirement or placeholder for the requested term"),
             actual_type=f"missing pending {expected_kind} review site",
@@ -3189,6 +3220,7 @@ def _assert_affected_component(
     # the dead event is never created; the LLM can recover by wiring the node.
     if kind is InterpretationKind.VAGUE_TERM and vague_term_wiring_count(options, user_term=user_term) != 1:
         raise ToolArgumentError(
+            code="semantic_rule",
             argument="affected_node_id",
             expected=(
                 f"node {affected_node_id!r} to wire the requested interpretation into the prompt — "
@@ -3215,6 +3247,7 @@ def _assert_affected_component(
                 current_draft = matching[0].get("draft")
                 if llm_draft is not None and (not isinstance(current_draft, str) or current_draft != llm_draft):
                     raise ToolArgumentError(
+                        code="semantic_rule",
                         argument="llm_draft",
                         expected="the exact current vague-term requirement draft",
                         actual_type="stale vague-term draft",
@@ -3227,6 +3260,7 @@ def _assert_affected_component(
         review_draft = prompt_review_draft_from_options(options)
         if llm_draft is not None and llm_draft != review_draft:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="llm_draft",
                 expected=LLM_PROMPT_REVIEW_DRAFT_EXPECTATION,
                 actual_type="stale prompt-template draft",
@@ -3236,12 +3270,14 @@ def _assert_affected_component(
         current_model = options.get("model")
         if not isinstance(current_model, str) or not current_model:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="affected_node_id",
                 expected=f"node {affected_node_id!r} to declare non-empty options.model",
                 actual_type=f"options.model is {type(current_model).__name__}",
             )
         if llm_draft is not None and llm_draft != current_model:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="llm_draft",
                 expected=f"current options.model for node {affected_node_id!r}",
                 actual_type="stale model-choice draft",
@@ -3303,6 +3339,7 @@ def _detect_unresolved_interpretation_placeholders_typed(
         prompt_template = node.options["prompt_template"]
         if not isinstance(prompt_template, str):
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="nodes[].options.prompt_template",
                 expected="a string",
                 actual_type=type(prompt_template).__name__,
@@ -3310,9 +3347,9 @@ def _detect_unresolved_interpretation_placeholders_typed(
     return list(transform_vague_term_site_tuples(tuple(nodes)))
 
 
-RATE_CAP_PER_TERM_CODE: Final[str] = "RATE_CAP_PER_TERM"
+RATE_CAP_PER_TERM_CODE: Final[str] = ToolArgumentErrorCategory.RATE_CAP_PER_TERM.value
 
-RATE_CAP_PER_SESSION_DAY_CODE: Final[str] = "RATE_CAP_PER_SESSION_DAY"
+RATE_CAP_PER_SESSION_DAY_CODE: Final[str] = ToolArgumentErrorCategory.RATE_CAP_PER_SESSION_DAY.value
 
 # Dispatch discriminant for the dedup-on-resolved branch. Mirrors the
 # RATE_CAP_* code constants: the compose loop and downstream telemetry
@@ -3320,7 +3357,7 @@ RATE_CAP_PER_SESSION_DAY_CODE: Final[str] = "RATE_CAP_PER_SESSION_DAY"
 # the message string. Set when the LLM tries to re-stage a logical review
 # (same kind + user_term + affected_node_id) that the user has already
 # resolved in this composition branch.
-DUPLICATE_RESOLVED_INTERPRETATION_CODE: Final[str] = "DUPLICATE_RESOLVED_INTERPRETATION"
+DUPLICATE_RESOLVED_INTERPRETATION_CODE: Final[str] = ToolArgumentErrorCategory.DUPLICATE_RESOLVED_INTERPRETATION.value
 
 RATE_CAP_CODE_TO_TELEMETRY_CAP_TYPE: Final[Mapping[str, str]] = MappingProxyType(
     {
@@ -3625,6 +3662,7 @@ async def _handle_request_interpretation_review(
         reject_credential_shaped_content(parsed.user_term)
     except ValueError as exc:
         raise ToolArgumentError(
+            code="semantic_rule",
             argument="user_term",
             expected="content that does not match a known credential shape",
             actual_type="credential-shaped content rejected at the tool boundary",
@@ -3647,6 +3685,7 @@ async def _handle_request_interpretation_review(
     resolved_draft = _assert_affected_component(state, parsed.affected_node_id, parsed.kind, parsed.user_term, parsed.llm_draft)
     if resolved_draft is None:
         raise ToolArgumentError(
+            code="semantic_rule",
             argument="llm_draft",
             expected=(
                 "a review draft: this site has no staged requirement draft to resolve, so llm_draft is required — "
@@ -3735,6 +3774,7 @@ async def _handle_request_interpretation_review(
         # state instead of letting the typed service conflict fall into
         # the dispatcher's plugin-crash path (elspeth-9c01c943a5).
         raise ToolArgumentError(
+            code="semantic_rule",
             argument="composition_state_id",
             expected="the current composition state with matching reviewed content; reload the latest state and retry",
             actual_type="stale composition state or reviewed content",

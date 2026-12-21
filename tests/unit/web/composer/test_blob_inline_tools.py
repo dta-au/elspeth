@@ -1539,7 +1539,7 @@ def test_tool_definitions_include_inline_blob_authoring_tools() -> None:
     assert "list_composer_blobs" in definitions
     assert definitions["list_composer_blobs"]["parameters"] == {
         "type": "object",
-        "properties": {},
+        "properties": {"offset": {"type": "integer", "minimum": 0, "maximum": 2**53 - 1}},
         "required": [],
         "additionalProperties": False,
     }

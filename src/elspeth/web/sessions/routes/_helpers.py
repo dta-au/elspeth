@@ -43,6 +43,7 @@ from elspeth.contracts.composer_interpretation import (
 )
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall
 from elspeth.contracts.composer_messages import AssistantMessage, SystemMessage, UserMessage
+from elspeth.contracts.composer_planner_audit import ComposerPlannerCode
 from elspeth.contracts.composer_progress import (
     CONTEXT_BUDGET_REFUSAL_DETAIL,
     ComposerProgressEvent,
@@ -3026,16 +3027,16 @@ async def _failed_turn_response_body(
 # forbids this", so the detail-code test runs first.
 _FREEFORM_PLANNER_INVALID_PROVIDER_CODES: Final[frozenset[str]] = frozenset(
     {
-        "COMPLETION_TOKENS_EXCEEDED",
-        "COMPOSITION_EXHAUSTED",
-        "DISCOVERY_CYCLE",
-        "DISCOVERY_EXHAUSTED",
-        "DISCOVERY_ONLY",
-        "MALFORMED_RESPONSE",
-        "PROVIDER_CALLS_EXHAUSTED",
-        "RESPONSE_TRUNCATED",
-        "TOOL_CALLS_EXHAUSTED",
-        "VALIDATION_FAILED",
+        ComposerPlannerCode.COMPLETION_TOKENS_EXCEEDED.value,
+        ComposerPlannerCode.COMPOSITION_EXHAUSTED.value,
+        ComposerPlannerCode.DISCOVERY_CYCLE.value,
+        ComposerPlannerCode.DISCOVERY_EXHAUSTED.value,
+        ComposerPlannerCode.DISCOVERY_ONLY.value,
+        ComposerPlannerCode.MALFORMED_RESPONSE.value,
+        ComposerPlannerCode.PROVIDER_CALLS_EXHAUSTED.value,
+        ComposerPlannerCode.RESPONSE_TRUNCATED.value,
+        ComposerPlannerCode.TOOL_CALLS_EXHAUSTED.value,
+        ComposerPlannerCode.VALIDATION_FAILED.value,
     }
 )
 # The closed validation codes that mean "a deployment policy categorically
@@ -3063,7 +3064,9 @@ PLANNER_POLICY_DETAIL_CODES: Final[frozenset[str]] = frozenset(
 # the provider's rejection of a sent request as too large, for the model's
 # context limit or as a request (HTTP 413);
 # ``REQUEST_BYTES_EXHAUSTED`` is the final byte guard behind it.
-_FREEFORM_PLANNER_CONTEXT_BUDGET_CODES: Final[frozenset[str]] = frozenset({"CONTEXT_BUDGET_EXHAUSTED", "REQUEST_BYTES_EXHAUSTED"})
+_FREEFORM_PLANNER_CONTEXT_BUDGET_CODES: Final[frozenset[str]] = frozenset(
+    {ComposerPlannerCode.CONTEXT_BUDGET_EXHAUSTED.value, ComposerPlannerCode.REQUEST_BYTES_EXHAUSTED.value}
+)
 # ``failure_code -> (http_status, safe static detail)``. The detail text is
 # provider-safe (no exception message, no provider content).
 _FREEFORM_PLANNER_FAILURE_HTTP: Final[dict[str, tuple[int, str]]] = {
@@ -3122,14 +3125,14 @@ def planner_failure_is_policy_blocked(exc: PipelinePlannerError) -> bool:
 # that vocabulary is a frontend/contract change rather than an attribution fix. It therefore
 # still reads ``provider_unavailable`` — a known residual, not an oversight.
 _FREEFORM_PLANNER_PROGRESS_REASONS: Final[dict[str, ComposerProgressReason]] = {
-    "COST_UNAVAILABLE": "service_setup_failed",
-    "REPAIR_EXHAUSTED": "planner_repair_exhausted",
-    "COMPOSITION_EXHAUSTED": "convergence_composition_budget",
-    "DISCOVERY_EXHAUSTED": "convergence_discovery_budget",
-    "TOOL_CALLS_EXHAUSTED": "tool_call_cap_exceeded",
-    "TIMEOUT": "convergence_wall_clock_timeout",
-    "CONTEXT_BUDGET_EXHAUSTED": "context_budget_exceeded",
-    "REQUEST_BYTES_EXHAUSTED": "context_budget_exceeded",
+    ComposerPlannerCode.COST_UNAVAILABLE.value: "service_setup_failed",
+    ComposerPlannerCode.REPAIR_EXHAUSTED.value: "planner_repair_exhausted",
+    ComposerPlannerCode.COMPOSITION_EXHAUSTED.value: "convergence_composition_budget",
+    ComposerPlannerCode.DISCOVERY_EXHAUSTED.value: "convergence_discovery_budget",
+    ComposerPlannerCode.TOOL_CALLS_EXHAUSTED.value: "tool_call_cap_exceeded",
+    ComposerPlannerCode.TIMEOUT.value: "convergence_wall_clock_timeout",
+    ComposerPlannerCode.CONTEXT_BUDGET_EXHAUSTED.value: "context_budget_exceeded",
+    ComposerPlannerCode.REQUEST_BYTES_EXHAUSTED.value: "context_budget_exceeded",
 }
 
 
@@ -3147,13 +3150,13 @@ def _freeform_planner_failure_code(exc: PipelinePlannerError) -> str:
     """
     if planner_failure_is_policy_blocked(exc):
         return "policy_blocked"
-    if exc.code == "TIMEOUT":
+    if exc.code == ComposerPlannerCode.TIMEOUT.value:
         return "provider_timeout"
-    if exc.code == "PROVIDER_ERROR":
+    if exc.code == ComposerPlannerCode.PROVIDER_ERROR.value:
         return "provider_unavailable"
-    if exc.code == "COST_UNAVAILABLE":
+    if exc.code == ComposerPlannerCode.COST_UNAVAILABLE.value:
         return "cost_unavailable"
-    if exc.code == "REPAIR_EXHAUSTED":
+    if exc.code == ComposerPlannerCode.REPAIR_EXHAUSTED.value:
         # The provider answered every repair turn; the planner loop could not
         # converge.
         return "planner_repair_exhausted"

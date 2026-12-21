@@ -256,6 +256,32 @@ def _assert_reconciliation_turn(mock_llm: AsyncMock, tool_response: FakeLLMRespo
     return prompts
 
 
+def _assert_schema_feedback(
+    result: ComposerResult, message: dict[str, Any], tool_name: str, *locations: tuple[str, ...], invalid_type: bool = False
+) -> None:
+    """Check the actual next request against independent diagnostics and the recorded refusal."""
+    expected = {
+        "success": False,
+        "error_code": "schema_validation",
+        "error": f"Tool '{tool_name}' arguments do not match the declared schema.",
+        "validation_errors": [
+            {
+                "loc": list(loc),
+                "msg": "Value has invalid type" if invalid_type else "Required value is missing",
+                "type": "invalid_type" if invalid_type else "missing",
+            }
+            for loc in locations
+        ],
+    }
+    assert message["content"] == json.dumps(expected)
+    (entry,) = result.tool_invocations
+    assert entry.tool_name == tool_name and entry.tool_call_id == message["tool_call_id"]
+    assert entry.status is ComposerToolStatus.ARG_ERROR and entry.version_after is None
+    assert entry.error_class == "ToolArgumentError" and entry.error_category is ToolArgumentErrorCategory.SCHEMA_SHAPE
+    assert entry.result_canonical is not None and json.loads(entry.result_canonical) == expected
+    assert entry.result_hash == stable_hash(expected)
+
+
 class _PlannerPublicationLLMScript:
     """Finite planner/END responses with real provider custody and publication review."""
 
@@ -1334,7 +1360,7 @@ class TestComposerTextOnlyResponse:
                     "id": "call_bad_pipeline",
                     "name": "set_pipeline",
                     "arguments": {
-                        "source": {"on_success": "rows", "options": {}},
+                        "source": {"on_success": "rows", "on_validation_failure": "discard", "options": {}},
                         "nodes": [],
                         "edges": [],
                         "outputs": [],
@@ -1348,7 +1374,8 @@ class TestComposerTextOnlyResponse:
         with patch("litellm.acompletion", side_effect=(failed_set_pipeline, text_response)) as mock_llm:
             result = await service.compose("Build the CSV workflow now.", [], state, session_id=session_id)
 
-        _assert_reconciliation_turn(mock_llm, failed_set_pipeline)
+        prompts = _assert_reconciliation_turn(mock_llm, failed_set_pipeline)
+        _assert_schema_feedback(result, prompts[1][-1], "set_pipeline", ("source", "plugin"))
 
         assert result.state.version == state.version
         assert result.raw_assistant_content == final_prose
@@ -1359,10 +1386,10 @@ class TestComposerTextOnlyResponse:
         assert "[ELSPETH-SYSTEM]" in result.message
         assert "still empty" in result.message
         assert "set_pipeline failed before mutation" in result.message
-        # S0: the required-path gate records the ToolArgumentError it builds
-        # (was the hand label "MissingRequiredPaths", a class that never existed).
-        assert "(ToolArgumentError: missing: " in result.message
-        assert "source.plugin" in result.message
+        assert (
+            "(ToolArgumentError: 'set_pipeline arguments' must be object conforming to SetPipelineArgumentsModel, got invalid_schema)"
+            in (result.message)
+        )
 
 
 class TestComposerSingleToolCall:
@@ -3755,7 +3782,7 @@ class TestComposerErrorHandling:
         declared_required = tuple(tool_registry._DECLARATIONS_BY_NAME["set_source"].json_schema["required"])
         missing = tuple(name for name in declared_required if name not in supplied_arguments)
         assert missing == ("on_success", "options")
-        missing_detail = ", ".join(missing)
+        blocker = "'set_source arguments' must be object conforming to SetSourceArgumentsModel, got invalid_schema"
 
         # Turn 1: set_source with missing required field
         bad_call = _make_raw_llm_response(
@@ -3773,20 +3800,16 @@ class TestComposerErrorHandling:
         with patch("litellm.acompletion", side_effect=(bad_call, text)) as mock_llm:
             result = await service.compose("Set up the pipeline.", [], state, session_id=session_id)
 
-        _assert_reconciliation_turn(mock_llm, bad_call)
-
-        _assert_no_mutation_empty_state_blocker(
-            result,
-            tool_name="set_source",
-            expected_detail=missing_detail,
-        )
+        prompts = _assert_reconciliation_turn(mock_llm, bad_call)
+        _assert_schema_feedback(result, prompts[1][-1], "set_source", *((name,) for name in missing))
+        _assert_no_mutation_empty_state_blocker(result, tool_name="set_source", expected_detail=blocker)
         assert len(result.tool_invocations) == 1
         invocation = result.tool_invocations[0]
         assert invocation.error_class == "ToolArgumentError"
-        assert invocation.error_message == f"missing: {missing_detail}"
+        assert invocation.error_message == blocker
         assert result.runtime_preflight.checks[0].detail == (
             "No composition-state mutation completed successfully; state_exists=false. Blocking result: "
-            f"set_source failed before mutation (ToolArgumentError: missing: {missing_detail})."
+            f"set_source failed before mutation (ToolArgumentError: {blocker})."
         )
 
     @pytest.mark.asyncio
@@ -3826,6 +3849,7 @@ class TestComposerErrorHandling:
             patch(
                 "elspeth.web.composer.tool_batch.execute_tool",
                 side_effect=ToolArgumentError(
+                    code="semantic_rule",
                     argument="content",
                     expected="a string",
                     actual_type="int",
@@ -3866,6 +3890,7 @@ class TestComposerErrorHandling:
                     "arguments": {
                         "source": {
                             "on_success": "source_out",
+                            "on_validation_failure": "discard",
                             "options": {"path": "/data/in.csv", "schema": {"mode": "observed"}},
                         },
                         "nodes": [
@@ -3890,6 +3915,7 @@ class TestComposerErrorHandling:
                             {
                                 "sink_name": "main",
                                 "plugin": "csv",
+                                "on_write_failure": "discard",
                                 "options": {"path": "/data/out.csv", "schema": {"mode": "observed"}},
                             }
                         ],
@@ -3907,16 +3933,10 @@ class TestComposerErrorHandling:
         _assert_no_mutation_empty_state_blocker(
             result,
             tool_name="set_pipeline",
-            expected_detail="source.plugin",
+            expected_detail="'set_pipeline arguments' must be object conforming to SetPipelineArgumentsModel, got invalid_schema",
         )
-        tool_msg = prompts[1][-1]
-        error_content = json.loads(tool_msg["content"])
-        assert "source.plugin" in error_content["error"]
-        assert "missing required" in error_content["error"].lower()
-        # Regression guard: the conditional-on-presence walker must NOT
-        # surface false-positive errors for the optional ``source.inline_blob``
-        # branch when no inline blob was supplied. See elspeth-4e79436719 §Bug A.
-        assert "inline_blob" not in error_content["error"]
+        # The absent optional inline_blob must generate no diagnostics.
+        _assert_schema_feedback(result, prompts[1][-1], "set_pipeline", ("source", "plugin"))
 
     @pytest.mark.asyncio
     async def test_set_pipeline_without_inline_blob_passes_predispatch_validation(self) -> None:
@@ -4032,6 +4052,7 @@ class TestComposerErrorHandling:
                         "source": {
                             "plugin": "csv",
                             "on_success": "t1",
+                            "on_validation_failure": "discard",
                             "options": {"path": "/data/blobs/in.csv", "schema": {"mode": "observed"}},
                             "inline_blob": {"filename": "data.csv"},
                         },
@@ -4057,6 +4078,7 @@ class TestComposerErrorHandling:
                             {
                                 "sink_name": "main",
                                 "plugin": "csv",
+                                "on_write_failure": "discard",
                                 "options": {"path": "/data/out.csv", "schema": {"mode": "observed"}},
                             }
                         ],
@@ -4074,14 +4096,12 @@ class TestComposerErrorHandling:
         _assert_no_mutation_empty_state_blocker(
             result,
             tool_name="set_pipeline",
-            expected_detail="source.inline_blob.mime_type, source.inline_blob.content",
+            expected_detail="'set_pipeline arguments' must be object conforming to SetPipelineArgumentsModel, got invalid_schema",
         )
-        tool_msg = prompts[1][-1]
-        error_content = json.loads(tool_msg["content"])
-        assert "source.inline_blob.mime_type" in error_content["error"]
-        assert "source.inline_blob.content" in error_content["error"]
-        # filename WAS supplied — must not be reported.
-        assert "source.inline_blob.filename" not in error_content["error"]
+        # filename was supplied. Only the other two required values are missing.
+        _assert_schema_feedback(
+            result, prompts[1][-1], "set_pipeline", ("source", "inline_blob", "mime_type"), ("source", "inline_blob", "content")
+        )
 
     @pytest.mark.asyncio
     async def test_internal_key_error_is_not_swallowed(self) -> None:
@@ -4139,28 +4159,23 @@ class TestComposerErrorHandling:
         service, session_id = _composer_service_with_session(catalog=catalog, settings=settings)
         state = _empty_state()
 
-        # set_source requires plugin, on_success, options, on_validation_failure
+        # on_validation_failure is optional for this incremental operation.
         bad_call = _make_raw_llm_response(
             tool_calls=[
                 {
                     "id": "c1",
                     "name": "set_source",
-                    "arguments": {"plugin": "csv"},  # missing 3 required args
+                    "arguments": {"plugin": "csv"},
                 }
             ],
         )
         text = _make_raw_llm_response(content="Ok.")
 
         with patch("litellm.acompletion", side_effect=(bad_call, text)) as mock_llm:
-            await service.compose("Setup", [], state, session_id=session_id)
+            result = await service.compose("Setup", [], state, session_id=session_id)
 
         prompts = _assert_reconciliation_turn(mock_llm, bad_call)
-
-        # Verify the error message sent back to the LLM mentions the missing keys
-        tool_msg = prompts[1][-1]  # last message in second call
-        error_content = json.loads(tool_msg["content"])
-        assert "on_success" in error_content["error"]
-        assert "missing required" in error_content["error"].lower()
+        _assert_schema_feedback(result, prompts[1][-1], "set_source", ("on_success",), ("options",))
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("arguments", [[], None, "oops"])
@@ -4929,12 +4944,25 @@ class TestDiscoveryCache:
         ):
             result = await service.compose("Describe the pipeline language", [], _empty_state(), session_id=session_id)
 
-        assert dispatch.call_count == 2
+        # Both attempts fail schema admission before dispatch or cache access.
+        dispatch.assert_not_called()
         cache_payload.assert_not_called()
-        assert [entry.status for entry in result.tool_invocations] == [ComposerToolStatus.ARG_ERROR, ComposerToolStatus.ARG_ERROR]
-        messages = [message for message in completion.call_args_list[-1][0][0] if message["role"] == "tool"]
-        assert len(messages) == 2
-        assert all("error" in json.loads(message["content"]) for message in messages)
+        assert completion.await_count == 3
+        expected = {
+            "success": False,
+            "error_code": "schema_validation",
+            "error": f"Tool '{tool_name}' arguments do not match the declared schema.",
+            "validation_errors": [{"loc": [], "msg": "Unexpected value", "type": "unexpected"}],
+            "repair_instruction": "This tool takes no arguments. Call it with {}.",
+        }
+        feedback = []
+        for call_id, entry, request in zip(("invalid-1", "invalid-2"), result.tool_invocations, completion.call_args_list[1:], strict=True):
+            assert entry.tool_call_id == call_id and entry.tool_name == tool_name
+            assert entry.status is ComposerToolStatus.ARG_ERROR and not entry.cache_hit
+            assert entry.error_category is ToolArgumentErrorCategory.SCHEMA_SHAPE
+            assert entry.result_canonical is not None and json.loads(entry.result_canonical) == expected
+            feedback.append((call_id, json.dumps(expected)))
+            assert [(m["tool_call_id"], m["content"]) for m in request.args[0] if m["role"] == "tool"] == feedback
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("corruption", ["owned_value", "bound_contract"])
@@ -6729,6 +6757,7 @@ class TestPluginBugCrashesFromToolExecution:
             patch(
                 "elspeth.web.composer.tool_batch.execute_tool",
                 side_effect=ToolArgumentError(
+                    code="semantic_rule",
                     argument="plugin",
                     expected="a string",
                     actual_type="int",
@@ -6756,7 +6785,8 @@ class TestPluginBugCrashesFromToolExecution:
                     return f"{self.args[0]}: caused by {self.__cause__}"
 
     @pytest.mark.asyncio
-    async def test_tool_argument_canary_is_absent_from_prompt_and_audit_channels(self) -> None:
+    @pytest.mark.parametrize("corrupt_code", [False, True], ids=["display", "classification"])
+    async def test_tool_argument_canary_is_absent_from_prompt_and_audit_channels(self, corrupt_code: bool) -> None:
         """Caller metadata is canonicalized before prompt and audit serialization."""
         from pydantic import BaseModel, ValidationError, field_validator
 
@@ -6807,6 +6837,7 @@ class TestPluginBugCrashesFromToolExecution:
         )
         text = _make_raw_llm_response(content="Got it.")
         leaky = ToolArgumentError(
+            code="semantic_rule",
             argument=f"field_{canary}",
             expected=f"the secret path /srv/{canary}",
             actual_type=f"ValueError({canary})",
@@ -6814,19 +6845,45 @@ class TestPluginBugCrashesFromToolExecution:
         leaky.__cause__ = cause_error
         BaseException.__setattr__(leaky, "safe_message", canary)
         BaseException.__setattr__(leaky, "args", (canary,))
-        for private_name in ("_safe_argument", "_safe_expected", "_safe_actual_type", "_safe_code"):
+        for private_name in ("_safe_argument", "_safe_expected", "_safe_actual_type"):
             BaseException.__setattr__(leaky, private_name, canary)
+        if corrupt_code:
+            BaseException.__setattr__(leaky, "_safe_code", canary)
         BaseException.__setattr__(leaky, "_tool_argument_error_sealed", False)
 
         with (
             patch("litellm.acompletion", side_effect=(tool_call, text)) as mock_llm,
             patch("elspeth.web.composer.tool_batch.execute_tool", side_effect=leaky),
+            patch.object(BufferingRecorder, "record", autospec=True, side_effect=BufferingRecorder.record) as record,
         ):
+            if corrupt_code:
+                with pytest.raises(ComposerPluginCrashError) as caught:
+                    await service.compose("Setup", [], state, session_id=session_id)
+                assert isinstance(caught.value.original_exc, FrameworkBugError)
+                assert "classification code" in str(caught.value.original_exc)
+                mock_llm.assert_awaited_once()
+                record.assert_called_once()
+                crash = record.call_args.args[1]
+                assert crash.tool_call_id == "c1"
+                for channel in (mock_llm.call_args.kwargs["messages"], crash.to_dict(), str(caught.value.original_exc)):
+                    serialized = json.dumps(channel)
+                    assert canary not in serialized and loc_canary not in serialized
+                assert crash.status is ComposerToolStatus.PLUGIN_CRASH
+                assert crash.error_class == crash.error_message == "FrameworkBugError"
+                assert crash.error_category is None
+                assert crash.result_canonical is None and crash.result_hash is None
+                assert caught.value.original_exc.__context__ is leaky
+                return
             result = await service.compose("Setup", [], state, session_id=session_id)
 
         prompts = _assert_reconciliation_turn(mock_llm, tool_call)
 
         second_call_messages = prompts[1]
+        (entry,) = result.tool_invocations
+        assert entry.status is ComposerToolStatus.ARG_ERROR and entry.error_category is ToolArgumentErrorCategory.SEMANTIC_RULE
+        feedback = json.loads(second_call_messages[-1]["content"])
+        assert feedback["error_code"] == "semantic_rule" and feedback["validation_errors"]
+        assert entry.result_canonical is not None and json.loads(entry.result_canonical) == feedback
         prompt_blob = json.dumps(second_call_messages, sort_keys=True)
         audit_blob = json.dumps([invocation.to_dict() for invocation in result.tool_invocations], sort_keys=True)
         assert canary not in prompt_blob
@@ -7687,6 +7744,7 @@ class TestToolArgumentError:
         Landscape see.
         """
         exc = ToolArgumentError(
+            code="semantic_rule",
             argument="content",
             expected="a string",
             actual_type="int",
@@ -7701,6 +7759,7 @@ class TestToolArgumentError:
         """Arbitrary caller strings must not survive on the exception object."""
         canary = "TOOL_ARGUMENT_CANARY_sk_live_7eQ9_path_etc_shadow"
         exc = ToolArgumentError(
+            code="semantic_rule",
             argument=f"field_{canary}",
             expected=f"the secret at /srv/{canary}",
             actual_type=f"ValueError: rejected {canary}",
@@ -7721,6 +7780,7 @@ class TestToolArgumentError:
     def test_args_cannot_be_reassigned_after_construction(self) -> None:
         """The trusted BaseException wire payload must be immutable."""
         exc = ToolArgumentError(
+            code="semantic_rule",
             argument="content",
             expected="a string",
             actual_type="int",
@@ -7752,6 +7812,7 @@ class TestToolArgumentError:
     def test_composer_mcp_schema_labels_preserve_safe_diagnostics(self, argument: str, expected: str) -> None:
         """MCP's operator-owned schema labels remain actionable."""
         exc = ToolArgumentError(
+            code="semantic_rule",
             argument=argument,
             expected=expected,
             actual_type="invalid_session_id" if argument == "session_id" else "dict",
@@ -7767,25 +7828,25 @@ class TestToolArgumentError:
         sneak a raw LLM-supplied value into the message. A positional
         ``ToolArgumentError(f"bad: {user_input!r}")`` would defeat
         that. Making the constructor keyword-only forces every call
-        site through the three-field safe channel.
+        site through the structured fields.
         """
         with pytest.raises(TypeError):
-            cast(Any, ToolArgumentError)("content must be a string, got int")
+            cast(Any, ToolArgumentError)("content must be a string, got int", code="semantic_rule")
 
     def test_empty_argument_rejected(self) -> None:
         """Blank ``argument`` produces a nonsensical audit record and must be rejected."""
         with pytest.raises(ValueError, match="argument must be a non-empty"):
-            ToolArgumentError(argument="", expected="a string", actual_type="int")
+            ToolArgumentError(argument="", expected="a string", actual_type="int", code="semantic_rule")
 
     def test_empty_expected_rejected(self) -> None:
         """Blank ``expected`` produces a nonsensical audit record and must be rejected."""
         with pytest.raises(ValueError, match="expected must be a non-empty"):
-            ToolArgumentError(argument="content", expected="", actual_type="int")
+            ToolArgumentError(argument="content", expected="", actual_type="int", code="semantic_rule")
 
     def test_empty_actual_type_rejected(self) -> None:
         """Blank ``actual_type`` produces a nonsensical audit record and must be rejected."""
         with pytest.raises(ValueError, match="actual_type must be a non-empty"):
-            ToolArgumentError(argument="content", expected="a string", actual_type="")
+            ToolArgumentError(argument="content", expected="a string", actual_type="", code="semantic_rule")
 
     def test_declared_fields_frozen_after_construction(self) -> None:
         """Declared fields must not be mutable after construction.
@@ -7797,6 +7858,7 @@ class TestToolArgumentError:
         consumers see.
         """
         exc = ToolArgumentError(
+            code="semantic_rule",
             argument="content",
             expected="a string",
             actual_type="int",
@@ -7811,6 +7873,7 @@ class TestToolArgumentError:
     def test_runtime_exception_dunders_remain_writable(self) -> None:
         """Runtime-required cause/context/traceback slots remain writable."""
         exc = ToolArgumentError(
+            code="semantic_rule",
             argument="content",
             expected="a string",
             actual_type="int",
@@ -7831,6 +7894,7 @@ class TestToolArgumentError:
 
         canary = "TOOL_ARGUMENT_ATTR_CANARY_sk_live_2Ks5_/etc/shadow"
         exc = ToolArgumentError(
+            code="semantic_rule",
             argument="content",
             expected="a string",
             actual_type="int",
@@ -7855,6 +7919,7 @@ class TestToolArgumentError:
 
         canary = "TOOL_ARGUMENT_REFLECTION_CANARY_sk_live_7Lq4_/root/.ssh/id_ed25519"
         exc = ToolArgumentError(
+            code="semantic_rule",
             argument="content",
             expected="a string",
             actual_type="int",
@@ -7887,7 +7952,7 @@ class TestToolArgumentError:
         assert exc.argument == "content"
         assert exc.expected == "a string"
         assert exc.actual_type == "int"
-        assert exc.code is None
+        assert exc.code == "semantic_rule"
         assert exc.safe_message == "'content' must be a string, got int"
         assert exc.args == ("'content' must be a string, got int",)
 
@@ -7897,6 +7962,7 @@ class TestToolArgumentError:
 
         canary = "TOOL_ARGUMENT_PRIVATE_CANARY_sk_live_8Qw2_/srv/operator.key"
         exc = ToolArgumentError(
+            code="semantic_rule",
             argument="content",
             expected="a string",
             actual_type="int",
@@ -7930,6 +7996,7 @@ class TestToolArgumentError:
         from elspeth.web.composer.tool_error_payloads import arg_error_payload
 
         exc = ToolArgumentError(
+            code="semantic_rule",
             argument="content",
             expected="a string",
             actual_type="int",
@@ -7945,7 +8012,7 @@ class TestToolArgumentError:
         assert exc.argument == "tool argument"
         assert exc.expected == "a valid value"
         assert exc.actual_type == "invalid value"
-        assert exc.code is None
+        assert exc.code == "semantic_rule"
         assert exc.args == ("'tool argument' must be a valid value, got invalid value",)
         assert arg_error_payload(exc, "set_metadata")["error"].endswith(exc.safe_message)
 
@@ -7957,7 +8024,7 @@ class TestToolArgumentError:
             argument="pipeline",
             expected="a mapping",
             actual_type="str",
-            code="SCHEMA_VALIDATION",
+            code="schema_validation",
             category=ToolArgumentErrorCategory.SCHEMA_SHAPE,
         )
         if replacement is None:
@@ -7966,7 +8033,9 @@ class TestToolArgumentError:
             BaseException.__setattr__(exc, "_safe_code", replacement)
         # Display rendering remains safe even when classification must abort.
         assert "CODE_CORRUPTION_CANARY" not in str(exc)
-        assert "CODE_CORRUPTION_CANARY" not in str(arg_error_payload(exc, "set_pipeline"))
+        with pytest.raises(FrameworkBugError, match="classification code") as projection:
+            arg_error_payload(exc, "set_pipeline")
+        assert "CODE_CORRUPTION_CANARY" not in str(projection.value)
         with pytest.raises(FrameworkBugError, match="classification code") as caught:
             _ = exc.code
         assert "CODE_CORRUPTION_CANARY" not in str(caught.value)
@@ -7988,6 +8057,7 @@ class TestToolArgumentError:
     def test_mutation_argument_producer_labels_remain_actionable(self, argument: str, model_name: str) -> None:
         """Every existing mutation validator label survives the closed projection."""
         exc = ToolArgumentError(
+            code="semantic_rule",
             argument=argument,
             expected=f"object conforming to {model_name}",
             actual_type="ValidationError",
@@ -8006,6 +8076,7 @@ class TestToolArgumentError:
         tracemalloc.start()
         try:
             exc = ToolArgumentError(
+                code="semantic_rule",
                 argument="content",
                 expected=oversized,
                 actual_type=oversized,
@@ -8066,6 +8137,7 @@ class TestToolArgumentError:
                 raise original
             except ValueError as exc:
                 raise ToolArgumentError(
+                    code="semantic_rule",
                     argument="content",
                     expected="a string",
                     actual_type="int",
@@ -8172,31 +8244,14 @@ class TestToolArgumentErrorAcrossThreadBoundary:
         tool_messages = [m for m in second_call_messages if m.get("role") == "tool"]
         assert len(tool_messages) == 1
         error_content = json.loads(tool_messages[0]["content"])
-        # The safe schema message names the argument-bundle/model, excluding
-        # the received value and the legacy type-guard wording.
-        assert "create_blob arguments" in error_content["error"]
-        assert "CreateBlobArgumentsModel" in error_content["error"]
+        _assert_schema_feedback(result, tool_messages[0], "create_blob", ("content",), invalid_type=True)
+        assert "42" not in tool_messages[0]["content"]
         # The legacy raw type-guard wording must not survive into the LLM echo.
         assert "got int" not in error_content["error"]
 
     @pytest.mark.asyncio
     async def test_real_set_source_from_blob_options_guard_feeds_error_to_llm(self) -> None:
-        """Tier-3 non-dict ``options`` routes through ARG_ERROR (Task 13 / Wave 2).
-
-        Post-promotion (Task 13) ``set_source_from_blob`` validates via
-        :class:`SetSourceFromBlobArgumentsModel` BEFORE any blob lookup.
-        Pydantic rejects ``options: str`` and the handler re-raises
-        :class:`pydantic.ValidationError` as :class:`ToolArgumentError`
-        (pattern at ``tools.py:2320-2327``, rev-2 BLOCKER_A).  The
-        LLM-facing payload is intentionally leak-safe: argument-bundle
-        name + Pydantic model name, not per-field detail.
-
-        Memory: ``feedback_locked_in_buggy_expectations`` — the prior
-        assertion pinned the legacy in-handler isinstance message
-        ``"'options' must be an object, got str"``; the Pydantic
-        boundary now fires earlier and that message no longer reaches
-        the LLM.
-        """
+        """The schema gate reports the options path without echoing the rejected value."""
         catalog = _mock_catalog()
         settings = _make_settings(data_dir=self.data_dir)
         service = ComposerServiceImpl.for_trained_operator(
@@ -8251,11 +8306,7 @@ class TestToolArgumentErrorAcrossThreadBoundary:
         tool_messages = [m for m in second_call_messages if m.get("role") == "tool"]
         assert len(tool_messages) == 1
         error_content = json.loads(tool_messages[0]["content"])
-        # New (post-promotion) LLM-facing message names the argument-bundle
-        # and the Pydantic model — no leak of the raw offending value or
-        # its type (which the legacy handler echoed as "got str").
-        assert "set_source_from_blob arguments" in error_content["error"]
-        assert "SetSourceFromBlobArgumentsModel" in error_content["error"]
+        _assert_schema_feedback(result, tool_messages[0], "set_source_from_blob", ("options",), invalid_type=True)
         assert "got str" not in error_content["error"]
         assert "column=text" not in error_content["error"]
 

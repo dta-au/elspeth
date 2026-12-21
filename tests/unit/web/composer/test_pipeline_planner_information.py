@@ -24,6 +24,7 @@ def _manifest_admits(key: str) -> bool:
     (
         ("pipeline.current", InformationClass.PIPELINE_CURRENT, True),
         ("pipeline.full", InformationClass.PIPELINE_FULL, True),
+        ("pipeline.authoring_document", InformationClass.PIPELINE_AUTHORING_DOCUMENT, True),
         ("pipeline.source", InformationClass.PIPELINE_SOURCE, True),
         ("pipeline.structure", InformationClass.PIPELINE_COMPONENT, True),
         ("catalog.selection", InformationClass.CATALOG_SELECTION, True),
@@ -97,6 +98,16 @@ _BLOB_ID = "00000000-0000-4000-8000-000000000001"
     ("tool", "arguments", "expected_keys"),
     (
         ("get_pipeline_state", {}, ("pipeline.full",)),
+        ("get_pipeline_state", {"component": "set_pipeline_arguments"}, ("pipeline.authoring_document",)),
+        ("get_pipeline_state", {"component": "SET_PIPELINE_ARGUMENTS"}, ("pipeline.component:SET_PIPELINE_ARGUMENTS",)),
+        ("get_pipeline_state", {"component": " set_pipeline_arguments "}, ("pipeline.component: set_pipeline_arguments ",)),
+        ("get_pipeline_state", {"component": "SOURCE"}, ("pipeline.component:SOURCE",)),
+        ("get_pipeline_state", {"component": "set_pipeline_arguments", "since_start": True}, ("pipeline.diff",)),
+        (
+            "get_pipeline_state",
+            {"component": "set_pipeline_arguments", "field_path": "/nodes"},
+            ('pipeline.field:{"component":"set_pipeline_arguments","field_path":"/nodes"}',),
+        ),
         ("get_pipeline_state", {"component": "source"}, ("pipeline.source",)),
         ("get_pipeline_state", {"component": "step"}, ("pipeline.component:step",)),
         (

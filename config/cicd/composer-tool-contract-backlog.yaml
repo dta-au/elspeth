@@ -1,0 +1,223 @@
+schema_version: 1
+outstanding:
+  - tool: change_substring
+    claim:
+      namespace: change_substring
+      claim_id: qualification.complete
+  - tool: clear_source
+    claim:
+      namespace: clear_source
+      claim_id: qualification.complete
+  - tool: create_blob
+    claim:
+      namespace: create_blob
+      claim_id: qualification.complete
+  - tool: delete_blob
+    claim:
+      namespace: delete_blob
+      claim_id: qualification.complete
+  - tool: delete_session
+    claim:
+      namespace: delete_session
+      claim_id: qualification.complete
+  - tool: diff_pipeline
+    claim:
+      namespace: diff_pipeline
+      claim_id: qualification.complete
+  - tool: emit_pipeline_proposal
+    claim:
+      namespace: emit_pipeline_proposal
+      claim_id: qualification.complete
+  - tool: explain_validation_error
+    claim:
+      namespace: explain_validation_error
+      claim_id: qualification.complete
+  - tool: generate_yaml
+    claim:
+      namespace: generate_yaml
+      claim_id: qualification.complete
+  - tool: get_audit_info
+    claim:
+      namespace: get_audit_info
+      claim_id: qualification.complete
+  - tool: get_blob_content
+    claim:
+      namespace: get_blob_content
+      claim_id: qualification.complete
+  - tool: get_blob_metadata
+    claim:
+      namespace: get_blob_metadata
+      claim_id: qualification.complete
+  - tool: get_expression_grammar
+    claim:
+      namespace: get_expression_grammar
+      claim_id: qualification.complete
+  - tool: get_pipeline_state
+    claim:
+      namespace: get_pipeline_state
+      claim_id: qualification.complete
+  - tool: get_plugin_assistance
+    claim:
+      namespace: get_plugin_assistance
+      claim_id: qualification.complete
+  - tool: get_plugin_schema
+    claim:
+      namespace: get_plugin_schema
+      claim_id: qualification.complete
+  - tool: handoff_to_user
+    claim:
+      namespace: handoff_to_user
+      claim_id: qualification.complete
+  - tool: inspect_prompt_targets
+    claim:
+      namespace: inspect_prompt_targets
+      claim_id: qualification.complete
+  - tool: inspect_source
+    claim:
+      namespace: inspect_source
+      claim_id: qualification.complete
+  - tool: list_blobs
+    claim:
+      namespace: list_blobs
+      claim_id: qualification.complete
+  - tool: list_composer_blobs
+    claim:
+      namespace: list_composer_blobs
+      claim_id: qualification.complete
+  - tool: list_models
+    claim:
+      namespace: list_models
+      claim_id: qualification.complete
+  - tool: list_secret_refs
+    claim:
+      namespace: list_secret_refs
+      claim_id: qualification.complete
+  - tool: list_sessions
+    claim:
+      namespace: list_sessions
+      claim_id: qualification.complete
+  - tool: list_sinks
+    claim:
+      namespace: list_sinks
+      claim_id: qualification.complete
+  - tool: list_sources
+    claim:
+      namespace: list_sources
+      claim_id: qualification.complete
+  - tool: list_transforms
+    claim:
+      namespace: list_transforms
+      claim_id: qualification.complete
+  - tool: load_session
+    claim:
+      namespace: load_session
+      claim_id: qualification.complete
+  - tool: new_session
+    claim:
+      namespace: new_session
+      claim_id: qualification.complete
+  - tool: patch_node_options
+    claim:
+      namespace: patch_node_options
+      claim_id: qualification.complete
+  - tool: patch_output_options
+    claim:
+      namespace: patch_output_options
+      claim_id: qualification.complete
+  - tool: patch_source_options
+    claim:
+      namespace: patch_source_options
+      claim_id: qualification.complete
+  - tool: preview_pipeline
+    claim:
+      namespace: preview_pipeline
+      claim_id: qualification.complete
+  - tool: read_attachment
+    claim:
+      namespace: read_attachment
+      claim_id: qualification.complete
+  - tool: remove_edge
+    claim:
+      namespace: remove_edge
+      claim_id: qualification.complete
+  - tool: remove_node
+    claim:
+      namespace: remove_node
+      claim_id: qualification.complete
+  - tool: remove_output
+    claim:
+      namespace: remove_output
+      claim_id: qualification.complete
+  - tool: report_composer_bug
+    claim:
+      namespace: report_composer_bug
+      claim_id: qualification.complete
+  - tool: request_advisor_hint
+    claim:
+      namespace: request_advisor_hint
+      claim_id: qualification.complete
+  - tool: request_interpretation_review
+    claim:
+      namespace: request_interpretation_review
+      claim_id: qualification.complete
+  - tool: restore_parked_graph
+    claim:
+      namespace: restore_parked_graph
+      claim_id: qualification.complete
+  - tool: save_session
+    claim:
+      namespace: save_session
+      claim_id: qualification.complete
+  - tool: set_metadata
+    claim:
+      namespace: set_metadata
+      claim_id: qualification.complete
+  - tool: set_output
+    claim:
+      namespace: set_output
+      claim_id: qualification.complete
+  - tool: set_pipeline
+    claim:
+      namespace: set_pipeline
+      claim_id: qualification.complete
+  - tool: set_source
+    claim:
+      namespace: set_source
+      claim_id: qualification.complete
+  - tool: set_source_from_blob
+    claim:
+      namespace: set_source_from_blob
+      claim_id: qualification.complete
+  - tool: set_source_from_blobs
+    claim:
+      namespace: set_source_from_blobs
+      claim_id: qualification.complete
+  - tool: splice_transform
+    claim:
+      namespace: splice_transform
+      claim_id: qualification.complete
+  - tool: update_blob
+    claim:
+      namespace: update_blob
+      claim_id: qualification.complete
+  - tool: upsert_edge
+    claim:
+      namespace: upsert_edge
+      claim_id: qualification.complete
+  - tool: upsert_node
+    claim:
+      namespace: upsert_node
+      claim_id: qualification.complete
+  - tool: validate_secret_ref
+    claim:
+      namespace: validate_secret_ref
+      claim_id: qualification.complete
+  - tool: wire_blob_inline_ref
+    claim:
+      namespace: wire_blob_inline_ref
+      claim_id: qualification.complete
+  - tool: wire_secret_ref
+    claim:
+      namespace: wire_secret_ref
+      claim_id: qualification.complete
+additions: []

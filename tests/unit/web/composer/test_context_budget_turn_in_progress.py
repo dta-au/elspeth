@@ -453,7 +453,7 @@ async def test_a_multi_round_planner_turn_whose_own_content_exceeds_the_byte_max
             )
         except PipelinePlannerError as refusal:
             assert refused, max_request_bytes
-            assert refusal.code == "CONTEXT_BUDGET_EXHAUSTED"
+            assert refusal.code == "context_budget_exhausted"
             assert refusal.detail_codes[0] == "context_ceiling_bytes"
             assert len(completion.requests) == len(recorder.llm_calls) == 3
         else:
@@ -574,7 +574,7 @@ def test_the_hatch_sheds_only_events_of_earlier_turns_oldest_first_and_refuses_w
             applied, record, _ = _fit_hatch_request(transcript, earlier_calls=(), policy=_context_policy(max_request_bytes=ceiling))
         except PipelinePlannerError as refusal:
             assert count > len(_EARLIER_EVENTS), count
-            assert refusal.code == "CONTEXT_BUDGET_EXHAUSTED" and refusal.detail_codes[0] == "context_ceiling_bytes"
+            assert refusal.code == "context_budget_exhausted" and refusal.detail_codes[0] == "context_ceiling_bytes"
             refused += 1
             continue
         assert set(record.shed_hatch_event_indices) <= set(_EARLIER_EVENTS)

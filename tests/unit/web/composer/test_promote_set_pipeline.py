@@ -70,7 +70,7 @@ from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.session_fences import fenced_operation_context
 from tests.unit.web.composer.test_output_rejection_contracts import _context
 from tests.unit.web.composer.test_tool_path_parity import _execute
-from tests.unit.web.composer.tool_parity import ArgumentErrorFields, ToolPath
+from tests.unit.web.composer.tool_parity import ArgumentErrorFields, ParitySurface
 from tests.unit.web.composer.tool_parity.sessions import SET_PIPELINE_MODEL_ERROR, pipeline_with_invalid_timeout
 
 
@@ -225,8 +225,8 @@ def test_set_pipeline_manifest_entry_is_type_driven() -> None:
 
 
 class TestPromoteSetPipelineArgErrorRouting:
-    @pytest.mark.parametrize("path", [ToolPath.DIRECT, ToolPath.AUDITED])
-    def test_invalid_arguments_are_refused_before_missing_inline_custody_context(self, path: ToolPath) -> None:
+    @pytest.mark.parametrize("path", [ParitySurface.DIRECT, ParitySurface.AUDITED], ids=("direct", "audited"))
+    def test_invalid_arguments_are_refused_before_missing_inline_custody_context(self, path: ParitySurface) -> None:
         state, context = _empty_state(), _context()
         arguments = {
             **pipeline_with_invalid_timeout(),

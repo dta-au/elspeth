@@ -2,14 +2,21 @@
 
 import pytest
 
-from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
-from elspeth.web.composer.protocol import SchemaViolation, SchemaViolationCode
+from elspeth.contracts.composer_audit import SchemaViolation, SchemaViolationCode
 from elspeth.web.composer.state import CompositionState, OutputSpec
 from elspeth.web.composer.tools._common import ToolContext
 from elspeth.web.composer.tools.declarations import GRAPH_EFFECTS
 from tests.unit.web.composer.test_output_rejection_contracts import _context, _options
 from tests.unit.web.composer.test_tools import _empty_state
-from tests.unit.web.composer.tool_parity import Admission, ArgumentErrorFields, ExpectedOutcome, PathOutcomes, ToolParityFixture, ToolPath
+from tests.unit.web.composer.tool_parity import (
+    Admission,
+    ExpectedOutcome,
+    ParitySurface,
+    PathOutcomes,
+    ToolParityFixture,
+    argument_paths,
+    model_error,
+)
 
 
 def _plain(request: pytest.FixtureRequest) -> tuple[CompositionState, ToolContext]:
@@ -21,46 +28,13 @@ def _existing(request: pytest.FixtureRequest) -> tuple[CompositionState, ToolCon
     return state.with_output(OutputSpec(name="main", plugin="json", options=_options(), on_write_failure="discard")), context
 
 
-def _paths(name: str, model: str, missing: str) -> dict[ToolPath, PathOutcomes]:
+def _paths(name: str, model: str, missing: str) -> dict[ParitySurface, PathOutcomes]:
     argument = f"{name} arguments"
     expected = f"object conforming to {model}"
     valid = ExpectedOutcome(True, Admission.MODEL_ADMITTED, GRAPH_EFFECTS, state_advanced=True)
-    return {
-        ToolPath.DIRECT: PathOutcomes(
-            valid,
-            ExpectedOutcome(
-                False,
-                Admission.MODEL_REJECTED,
-                None,
-                argument_error=ArgumentErrorFields(argument, expected, "ValidationError", ToolArgumentErrorCategory.MODEL_VALIDATION),
-            ),
-        ),
-        ToolPath.AUDITED: PathOutcomes(
-            valid,
-            ExpectedOutcome(
-                False,
-                Admission.NOT_REACHED,
-                None,
-                argument_error=ArgumentErrorFields(
-                    argument,
-                    expected,
-                    "invalid_schema",
-                    ToolArgumentErrorCategory.SCHEMA_SHAPE,
-                    "SCHEMA_VALIDATION",
-                    (SchemaViolation((missing,), SchemaViolationCode.MISSING),),
-                ),
-            ),
-        ),
-        ToolPath.APPROVAL_REPLAY: PathOutcomes(
-            valid,
-            ExpectedOutcome(
-                False,
-                Admission.NOT_REACHED,
-                None,
-                error_message=f"Invalid arguments for tool '{name}': arguments.{missing} is missing required property.",
-            ),
-        ),
-    }
+    return argument_paths(
+        name, valid, model_error(argument, expected), schema_violation=SchemaViolation((missing,), SchemaViolationCode.MISSING)
+    )
 
 
 FIXTURES: tuple[ToolParityFixture, ...] = (

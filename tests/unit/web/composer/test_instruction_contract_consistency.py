@@ -167,6 +167,7 @@ def test_csv_ingestion_coercion_is_not_downstream_input_coercion(tmp_path: Path,
 @pytest.mark.parametrize("canary", ["untrusted-diagnostic-detail", "x" * 4097], ids=["dynamic", "oversized"])
 def test_wiring_repair_payload_remains_closed_and_bounded(canary: str) -> None:
     error = ToolArgumentError(
+        code="semantic_rule",
         argument="affected_node_id",
         expected="prompt_template_parts " + canary,
         actual_type=canary,

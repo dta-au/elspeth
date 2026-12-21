@@ -196,6 +196,18 @@ jobs:
         working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: uv run python scripts/cicd/generate_skill_inventory.py --check
 
+      - name: Check composer tool dictionary
+        working-directory: ${{ env.CI_CHECKOUT_PATH }}
+        shell: bash
+        env:
+          DICTIONARY_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == push && "$DICTIONARY_BASE" == 0000000000000000000000000000000000000000 ]]; then
+            DICTIONARY_BASE=refs/remotes/origin/main
+          fi
+          uv run python -m scripts.cicd.check_composer_tool_dictionary --dictionary-base "$DICTIONARY_BASE"
+
       - name: Enforce contract alignment
         working-directory: ${{ env.CI_CHECKOUT_PATH }}
         shell: bash

@@ -7,11 +7,12 @@ from pathlib import Path
 
 import pytest
 
+from elspeth.contracts.composer_audit import SchemaViolationCode
 from elspeth.contracts.composer_result_origin import ToolResultVariant
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.sources.csv_source import CSVSource
 from elspeth.web.composer.hint_projection import project_wire_result
-from elspeth.web.composer.protocol import SchemaViolationCode, ToolArgumentError
+from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.dependencies import create_catalog_service
 from tests.unit.web.composer.test_fork_repair_suggestion_size import _wire
 from tests.unit.web.composer.test_tools import (

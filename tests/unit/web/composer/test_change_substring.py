@@ -245,7 +245,7 @@ def test_blob_target_is_refused_at_audited_schema_admission() -> None:
     with pytest.raises(ToolArgumentError) as caught:
         execute_tool("change_substring", args, state, _mock_catalog(), current_state_id="state-1", raise_schema_argument_errors=True)
 
-    assert caught.value.code == "SCHEMA_VALIDATION"
+    assert caught.value.code == "schema_validation"
     assert caught.value.actual_type == "invalid_schema"
     assert state.to_dict() == before
 

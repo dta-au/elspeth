@@ -1,0 +1,407 @@
+"""G4 controls over imported registrars and reviewed inventory inputs."""
+
+from __future__ import annotations
+
+import ast
+from dataclasses import replace
+from pathlib import Path, PurePosixPath
+
+import pytest
+import yaml
+
+from elspeth.web.composer.tool_dictionary.checker import BacklogMismatch, check_backlog_members, check_inventory
+from elspeth.web.composer.tool_dictionary.eligibility import Carrier, EntryPath
+from elspeth.web.composer.tool_dictionary.owners import (
+    FactKind,
+    FactOwner,
+    NestedAstOwner,
+    PythonOwnerRef,
+    SymbolRef,
+    ToolId,
+    YamlOwnerRef,
+    mcp_session_parser_ref,
+    resolve_owner,
+)
+from elspeth.web.composer.tool_dictionary.records import InventoryVerdict, SchemaDocument, evaluate_inventory, mcp_session_arguments_record
+from elspeth.web.composer.tool_dictionary.yaml_contracts import (
+    Backlog,
+    BacklogMember,
+    EntryDocument,
+    InventoryClaim,
+    ReviewedClaim,
+    parse_backlog,
+    parse_entry,
+    parse_shared,
+)
+from elspeth.web.composer.tools._registry import _REGISTERED_TOOLS
+from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
+
+ROOT = Path(__file__).resolve().parents[5]
+ENTRIES = ROOT / "config/cicd/composer-tool-contracts"
+BACKLOG = ROOT / "config/cicd/composer-tool-contract-backlog.yaml"
+
+
+def _entries() -> tuple[EntryDocument, ...]:
+    return tuple(parse_entry(path) for path in sorted(ENTRIES.glob("*.yaml")) if path.name != "shared.yaml")
+
+
+def test_live_universe_and_inventory() -> None:
+    snapshot = snapshot_live_registrars()
+    assert "set_metadata" in snapshot.universe
+    assert "no_such_tool" not in snapshot.universe
+    assert len(snapshot.web_none) == len(snapshot.web_strict) == 48
+    assert len(snapshot.planner_none) == len(snapshot.planner_strict) == 23
+    entries = _entries()
+    backlog = parse_backlog(BACKLOG)
+    records = check_inventory(snapshot, entries, backlog)
+    assert len(records) == 55
+    assert {record.tool.value for record in records} == snapshot.universe
+    assert {evaluate_inventory(record).verdict for record in records} == {InventoryVerdict.INVENTORY_ONLY}
+    audit = next(record for record in records if record.tool.value == "get_audit_info")
+    assert len(audit.members) == 7
+    assert parse_shared(ENTRIES / "shared.yaml").claims == ()
+
+
+@pytest.mark.parametrize("family", ("declared", "async_names", "mcp", "planner"))
+def test_g4_register_without_entry(family: str) -> None:
+    snapshot = snapshot_live_registrars()
+    members = {
+        "declared": snapshot.declared,
+        "async_names": snapshot.async_names,
+        "mcp": snapshot.mcp,
+        "planner": snapshot.planner,
+    }[family]
+    if family == "declared":
+        # A declared registration always carries its kind; the pair is registered together.
+        changed = replace(
+            snapshot,
+            declared=(*members, "synthetic_tool"),
+            declared_kinds=(*snapshot.declared_kinds, ("synthetic_tool", snapshot.declared_kinds[0][1])),
+        )
+    elif family == "async_names":
+        changed = replace(snapshot, async_names=(*members, "synthetic_tool"))
+    elif family == "mcp":
+        changed = replace(snapshot, mcp=(*members, "synthetic_tool"))
+    else:
+        changed = replace(snapshot, planner=(*members, "synthetic_tool"))
+    with pytest.raises(ValueError, match=r"missing entries.*synthetic_tool"):
+        check_inventory(changed, _entries(), parse_backlog(BACKLOG))
+
+
+def test_g4_remove_entry() -> None:
+    entries = tuple(entry for entry in _entries() if entry.namespace.value != "set_metadata")
+    with pytest.raises(ValueError, match=r"missing entries.*set_metadata"):
+        check_inventory(snapshot_live_registrars(), entries, parse_backlog(BACKLOG))
+
+
+def test_g4_orphan_entry() -> None:
+    entries = (*_entries(), EntryDocument(ToolId("synthetic_tool"), (InventoryClaim("qualification.complete", "reviewed"),)))
+    with pytest.raises(ValueError, match=r"orphan entries.*synthetic_tool"):
+        check_inventory(snapshot_live_registrars(), entries, parse_backlog(BACKLOG))
+
+
+def test_g4_swap_backlog_names() -> None:
+    backlog = parse_backlog(BACKLOG)
+    old = backlog.outstanding[0]
+    replacement = BacklogMember(old.tool, replace(old.claim, claim_id="qualification.other"))
+    changed = replace(backlog, outstanding=(replacement, *backlog.outstanding[1:]))
+    with pytest.raises(BacklogMismatch) as mismatch:
+        check_inventory(snapshot_live_registrars(), _entries(), changed)
+    assert mismatch.value.missing == frozenset({old.claim})
+    assert mismatch.value.unexpected == frozenset({replacement.claim})
+
+
+def test_g4_duplicate_backlog_identity() -> None:
+    backlog = parse_backlog(BACKLOG)
+    changed = Backlog((*backlog.outstanding, backlog.outstanding[0]), ())
+    with pytest.raises(ValueError, match="duplicate backlog identity"):
+        check_inventory(snapshot_live_registrars(), _entries(), changed)
+
+
+def test_g4_backlog_claim_cannot_reappear_under_another_tool() -> None:
+    backlog = parse_backlog(BACKLOG)
+    original = backlog.outstanding[0]
+    changed = Backlog((*backlog.outstanding, BacklogMember(ToolId("other_tool"), original.claim)), ())
+    with pytest.raises(ValueError, match="backlog claim namespace differs from tool"):
+        check_inventory(snapshot_live_registrars(), _entries(), changed)
+
+
+def test_g4_duplicate_claim_identity_in_nominal_entry() -> None:
+    entries = _entries()
+    changed = replace(entries[0], claims=(*entries[0].claims, entries[0].claims[0]))
+    with pytest.raises(ValueError, match="duplicate claim identity"):
+        check_inventory(snapshot_live_registrars(), (changed, *entries[1:]), parse_backlog(BACKLOG))
+
+
+def test_g4_duplicate_entry_namespace() -> None:
+    entries = _entries()
+    with pytest.raises(ValueError, match="duplicate entry namespace"):
+        check_inventory(snapshot_live_registrars(), (*entries, entries[0]), parse_backlog(BACKLOG))
+
+
+def test_g4_duplicate_registrar_name() -> None:
+    snapshot = snapshot_live_registrars()
+    changed = replace(snapshot, mcp=(*snapshot.mcp, snapshot.mcp[0]))
+    with pytest.raises(ValueError, match="duplicate name within registrar family"):
+        check_inventory(changed, _entries(), parse_backlog(BACKLOG))
+
+
+def test_g4_rejects_surface_drift_even_when_all_entries_still_exist() -> None:
+    snapshot = snapshot_live_registrars()
+    entries = _entries()
+    backlog = parse_backlog(BACKLOG)
+    check_inventory(snapshot, entries, backlog)
+    for field, names in {
+        "web_none": snapshot.web_none,
+        "web_strict": snapshot.web_strict,
+        "planner_none": snapshot.planner_none,
+        "planner_strict": snapshot.planner_strict,
+        "mcp": snapshot.mcp,
+        "discovery": snapshot.discovery,
+        "proposal": snapshot.proposal,
+    }.items():
+        foreign = "request_advisor_hint" if field == "mcp" else "foreign_tool"
+        for drift in (names[1:], (*names, foreign), (*names, names[0]), names[::-1], (foreign, *names[1:])):
+            with pytest.raises(ValueError, match=field):
+                check_inventory(replace(snapshot, **{field: drift}), entries, backlog)
+
+
+def test_g4_rejects_conflicting_origins_and_swapped_owner_refs() -> None:
+    snapshot = snapshot_live_registrars()
+    a, b, c, d = snapshot.owner_refs
+    for changed in (
+        replace(snapshot, owner_refs=(b, a, c, d)),
+        replace(snapshot, owner_refs=(a, b, c, replace(d, selector=("other",)))),
+        replace(snapshot, async_names=(*snapshot.async_names, "set_metadata")),
+        replace(snapshot, planner=(*snapshot.planner, "request_advisor_hint")),
+    ):
+        with pytest.raises(ValueError, match=r"owner|origin"):
+            check_inventory(changed, _entries(), parse_backlog(BACKLOG))
+
+
+def test_g4_omitted_registrar() -> None:
+    snapshot = snapshot_live_registrars()
+    changed = replace(snapshot, planner=())
+    with pytest.raises(ValueError, match=r"orphan entries.*emit_pipeline_proposal"):
+        check_inventory(changed, _entries(), parse_backlog(BACKLOG))
+
+
+def test_declared_kinds_follow_tool_identity_when_the_offer_is_reordered() -> None:
+    snapshot = snapshot_live_registrars()
+    reordered = replace(snapshot, declared=tuple(reversed(snapshot.declared)))
+    records = check_inventory(reordered, _entries(), parse_backlog(BACKLOG))
+    actual = {record.tool.value: record.kind for record in records if record.kind is not None}
+    assert actual == {tool.name: tool.kind for tool in _REGISTERED_TOOLS}
+
+
+@pytest.mark.parametrize("change", ("drop-first-kind", "extra-kind", "duplicate", "orphan"))
+def test_g4_declared_kinds_pair_one_to_one_with_declared_names(change: str) -> None:
+    snapshot = snapshot_live_registrars()
+    original = snapshot.declared_kinds
+    if change == "drop-first-kind":
+        kinds = original[1:]
+    elif change == "extra-kind":
+        kinds = (*original, original[0])
+    elif change == "duplicate":
+        kinds = (original[1], *original[1:])
+    else:
+        kinds = (("orphan", original[0][1]), *original[1:])
+    with pytest.raises(ValueError, match="declared kinds do not pair one-to-one with declared names"):
+        check_inventory(replace(snapshot, declared_kinds=kinds), _entries(), parse_backlog(BACKLOG))
+
+
+def test_g4_missing_inventory_obligation() -> None:
+    entries = _entries()
+    changed = replace(entries[0], claims=())
+    backlog = parse_backlog(BACKLOG)
+    with pytest.raises(ValueError, match="backlog mismatch"):
+        check_inventory(snapshot_live_registrars(), (changed, *entries[1:]), backlog)
+
+
+def test_g4_unearned_retirement() -> None:
+    backlog = parse_backlog(BACKLOG)
+    changed = replace(backlog, outstanding=backlog.outstanding[1:])
+    with pytest.raises(BacklogMismatch) as mismatch:
+        check_inventory(snapshot_live_registrars(), _entries(), changed)
+    assert mismatch.value.missing == frozenset({backlog.outstanding[0].claim})
+    assert mismatch.value.unexpected == frozenset()
+
+
+def test_g4_stale_backlog_member_after_synthetic_resolution() -> None:
+    backlog = parse_backlog(BACKLOG)
+    resolved = backlog.outstanding[0].claim
+    computed_outstanding = frozenset(member.claim for member in backlog.outstanding if member.claim != resolved)
+    with pytest.raises(BacklogMismatch) as mismatch:
+        check_backlog_members(backlog, computed_outstanding)
+    assert mismatch.value.missing == frozenset()
+    assert mismatch.value.unexpected == frozenset({resolved})
+
+
+@pytest.mark.parametrize(
+    "body, message",
+    (
+        ("schema_version: 1\nnamespace: wrong\nclaims: []\n", "stem/namespace mismatch"),
+        ("schema_version: 1\nnamespace: sample\nstatus: verified\nclaims: []\n", "unexpected or missing YAML fields"),
+        ("schema_version: 1\nnamespace: sample\nverified: true\nclaims: []\n", "unexpected or missing YAML fields"),
+        (
+            "schema_version: 1\nnamespace: sample\nclaims:\n  - id: qualification.complete\n    kind: inventory\n    ruling: open\n    assertion: fake\n",
+            "inventory claim has only",
+        ),
+        ("schema_version: 1\nnamespace: sample\nnamespace: sample\nclaims: []\n", "duplicate YAML mapping key"),
+    ),
+)
+def test_g4_yaml_refusals(tmp_path: Path, body: str, message: str) -> None:
+    path = tmp_path / "sample.yaml"
+    path.write_text(body, encoding="utf-8")
+    with pytest.raises((ValueError, yaml.YAMLError), match=message):
+        parse_entry(path)
+
+
+def test_f18_yaml_cannot_own_descriptor_fact() -> None:
+    with pytest.raises(ValueError, match="requires a Python owner"):
+        FactOwner(FactKind.WIRE_SCHEMA, ("parameters",), YamlOwnerRef(PurePosixPath("sample.yaml"), "qualification.complete"))
+
+
+def test_f1_verdict_type_has_no_verified() -> None:
+    assert tuple(InventoryVerdict) == (InventoryVerdict.INVENTORY_ONLY, InventoryVerdict.DIVERGENT)
+
+
+def test_entry_path_vocabulary_is_closed() -> None:
+    assert EntryPath.DIRECT.value == "direct"
+
+
+def test_f16_parity_surface_uses_dictionary_path_and_carrier() -> None:
+    from tests.unit.web.composer.tool_parity import ParitySurface
+
+    assert ParitySurface.DIRECT.path is EntryPath.DIRECT
+    assert ParitySurface.AUDITED.path is EntryPath.DIRECT
+    assert ParitySurface.AUDITED.carrier is Carrier.AUDITED
+
+
+def test_f19_closed_module_owner_and_nested_ast_owner() -> None:
+    module_ref = PythonOwnerRef(SymbolRef("elspeth.web.composer.tools._dispatch", "get_tool_definitions"))
+    assert callable(resolve_owner(module_ref, ROOT / "src"))
+    nested_ref = PythonOwnerRef(SymbolRef("elspeth.web.composer.tools.sessions", "_build_set_pipeline_candidate.<locals>._failure_result"))
+    resolved = resolve_owner(nested_ref, ROOT / "src")
+    assert isinstance(resolved, NestedAstOwner)
+    assert resolved.qualname == nested_ref.symbol.qualname
+    with pytest.raises(ValueError, match="unknown owner"):
+        resolve_owner(PythonOwnerRef(SymbolRef("elspeth.web.composer.tools.sessions", "missing")), ROOT / "src")
+
+
+def test_f19_nested_ast_owner_refuses_a_selector() -> None:
+    # An owner reference is the whole (symbol, selector) pair; a nested owner has no member-path resolver.
+    nested_ref = PythonOwnerRef(
+        SymbolRef("elspeth.web.composer.tools.sessions", "_build_set_pipeline_candidate.<locals>._failure_result"), ("member",)
+    )
+    with pytest.raises(ValueError, match=r"unknown owner selector: \('member',\)"):
+        resolve_owner(nested_ref, ROOT / "src")
+
+
+_NESTED_SOURCE = (
+    "def outer():\n"
+    "    def mid():\n"
+    "        def leaf():\n"
+    "            pass\n"
+    "    class Box:\n"
+    "        def meth(self):\n"
+    "            pass\n"
+    "    if True:\n"
+    "        def guarded():\n"
+    "            pass\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("qualname", "line"),
+    [
+        ("outer.<locals>.mid.<locals>.leaf", 3),
+        ("outer.<locals>.Box.meth", 6),
+        ("outer.<locals>.guarded", 9),
+        ("outer.<locals>.leaf", None),
+        ("outer.<locals>.meth", None),
+        ("outer.<locals>.mid.leaf", None),
+        ("outer.<locals>.Box.<locals>.meth", None),
+        ("outer.<locals>", None),
+    ],
+    ids=[
+        "nested-function",
+        "class-member",
+        "def-in-block",
+        "skips-a-function-level",
+        "skips-a-class-level",
+        "function-without-locals",
+        "class-with-locals",
+        "trailing-locals",
+    ],
+)
+def test_f19_nested_ast_owner_matches_the_whole_qualname(tmp_path: Path, qualname: str, line: int | None) -> None:
+    # A nested owner's identity is its whole qualname: a reference that skips a level, or misplaces "<locals>", names a
+    # different symbol and must not resolve to whichever definition happens to share the last segment.
+    source = tmp_path / "elspeth/web/composer/tools/sessions.py"
+    source.parent.mkdir(parents=True)
+    source.write_text(_NESTED_SOURCE, encoding="utf-8")
+    ref = PythonOwnerRef(SymbolRef("elspeth.web.composer.tools.sessions", qualname))
+    if line is None:
+        with pytest.raises(ValueError, match="unknown owner"):
+            resolve_owner(ref, tmp_path)
+        return
+    resolved = resolve_owner(ref, tmp_path)
+    assert isinstance(resolved, NestedAstOwner)
+    assert (resolved.qualname, resolved.line) == (qualname, line)
+
+
+def test_f14_mcp_session_parser_selector() -> None:
+    from elspeth.composer_mcp.server import _SESSION_TOOL_VALIDATOR_BY_NAME
+
+    schema = SchemaDocument(PythonOwnerRef(SymbolRef("elspeth.composer_mcp.server", "_build_tool_defs")), "{}")
+    record = mcp_session_arguments_record("list_sessions", schema)
+    ref = record.parser
+    assert ref.selector == ("list_sessions",)
+    assert record.registrar.value == "mcp-management"
+    assert resolve_owner(ref, ROOT / "src") is _SESSION_TOOL_VALIDATOR_BY_NAME["list_sessions"]
+    with pytest.raises(ValueError, match="unknown owner selector"):
+        resolve_owner(mcp_session_parser_ref("no_such_session_tool"), ROOT / "src")
+
+
+def test_yaml_boundary_reuses_json_value() -> None:
+    path = ROOT / "src/elspeth/web/composer/tool_dictionary/yaml_contracts.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    imports = [node for node in tree.body if isinstance(node, ast.ImportFrom) and node.module == "pydantic"]
+    assert any(alias.name == "JsonValue" for node in imports for alias in node.names)
+    assert not any(
+        isinstance(node, ast.TypeAlias) and isinstance(node.name, ast.Name) and node.name.id == "YamlValue" for node in tree.body
+    )
+
+
+def test_f23_flat_input_defaults_to_semantic_input(tmp_path: Path) -> None:
+    path = tmp_path / "sample.yaml"
+    path.write_text(
+        "schema_version: 1\nnamespace: sample\nclaims:\n"
+        "  - id: effects.empty_patch\n    kind: effects\n    ruling: reviewed\n    rule: Preserve equal content.\n"
+        "    implementation_owner:\n      module: elspeth.web.composer.tools._dispatch\n      qualname: get_tool_definitions\n"
+        "    assertion: metadata_empty_patch\n    cases:\n"
+        "      - id: empty_patch\n        recipe: metadata.saved_description.v1\n"
+        "        assertion: metadata_empty_patch\n        inputs:\n          semantic_json: '{\"patch\":{}}'\n"
+        "        observation_bindings: []\n",
+        encoding="utf-8",
+    )
+    claim = parse_entry(path).claims[0]
+    assert isinstance(claim, ReviewedClaim)
+    assert claim.cases[0].inputs.none_json == claim.cases[0].inputs.semantic_json
+
+
+def test_f13_exception_without_captured_witness_refused(tmp_path: Path) -> None:
+    path = tmp_path / "sample.yaml"
+    path.write_text(
+        "schema_version: 1\nnamespace: sample\nclaims:\n"
+        "  - id: effects.empty_patch\n    kind: effects\n    ruling: reviewed\n    rule: Preserve equal content.\n"
+        "    implementation_owner:\n      module: elspeth.web.composer.tools._dispatch\n      qualname: get_tool_definitions\n"
+        "    assertion: metadata_empty_patch\n    cases: []\n"
+        "    exceptions:\n      - id: observed_mismatch\n        witness_case: empty_patch\n"
+        "        witness_variants: [direct.default]\n        witness_assertion: mismatch\n"
+        "        retirement_assertion: repaired\n        retirement_condition: Verify repaired call.\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="exception witness observation missing"):
+        parse_entry(path)

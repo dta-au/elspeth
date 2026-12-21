@@ -72,6 +72,7 @@ def _facts(record: DispatchAudit | ComposerToolInvocation) -> tuple[bool | None,
 
 def _arg_error() -> ToolArgumentError:
     return ToolArgumentError(
+        code="model_validation",
         argument="patch",
         expected="an object",
         actual_type="int",

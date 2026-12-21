@@ -24,23 +24,19 @@ from typing import Any, Final, Literal, cast
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError
+from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy import Engine
 
-from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
+from elspeth.contracts.composer_audit import SCHEMA_VIOLATION_MAX_LOC_DEPTH, SchemaViolation, SchemaViolationCode, ToolArgumentErrorCategory
 from elspeth.contracts.composer_effect_receipts import ComposerToolCall, ProposalAcceptance
 from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
+from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.freeze import deep_freeze, deep_thaw
 from elspeth.contracts.secrets import WebSecretResolver
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.inline_prompt_limit import inline_prompt_refusal_message, new_long_inline_prompt
-from elspeth.web.composer.protocol import (
-    REQUEST_INTERPRETATION_REVIEW_KIND_VALUES,
-    SCHEMA_VIOLATION_MAX_LOC_DEPTH,
-    SchemaViolation,
-    SchemaViolationCode,
-    ToolArgumentError,
-)
+from elspeth.web.composer.protocol import REQUEST_INTERPRETATION_REVIEW_KIND_VALUES, ToolArgumentError
 from elspeth.web.composer.state import (
     CompositionState,
     ValidationSummary,
@@ -60,6 +56,7 @@ from elspeth.web.composer.tools._registry import (
     _BLOB_DISCOVERY_TOOLS,
     _BLOB_MUTATION_TOOL_NAMES,
     _BLOB_MUTATION_TOOLS,
+    _DECLARATIONS_BY_NAME,
     _DISCOVERY_TOOLS,
     _MUTATION_TOOL_NAMES,
     _MUTATION_TOOLS,
@@ -75,6 +72,7 @@ from elspeth.web.composer.tools.binding import ReceivedToolArguments
 from elspeth.web.composer.tools.declarations import EffectDomain, ToolDeclaration, ToolEffects
 from elspeth.web.composer.tools.discovery import _SESSION_AWARE_TOOL_NAMES
 from elspeth.web.composer.tools.generation import build_validation_guidance
+from elspeth.web.composer.tools.mutation_responses import MutationResponseContract
 from elspeth.web.composer.tools.sessions import (
     _SESSION_AWARE_TOOL_HANDLERS,
     ADVISOR_TRIGGER_VALUES,
@@ -607,17 +605,43 @@ def _schema_violations(schema: Mapping[str, Any], errors: list[ValidationError])
     return tuple(violations)
 
 
+def _can_remove_root_extras(tool_name: str, errors: list[ValidationError]) -> bool:
+    """Offer only a repair the receiving tool can apply to this argument shape."""
+    if tool_name not in _TOOL_SCHEMA_BY_NAME:
+        return False
+    if len(errors) != 1 or errors[0].validator != "additionalProperties" or errors[0].absolute_path:
+        return False
+    names = declared_argument_names(tool_name)
+    if not names:
+        return True
+    # Most operations also depend on graph targets, policy or other context
+    # that schema admission cannot check. Only promise a parameterized retry
+    # when the remaining arguments suffice, including the nonblank name rule.
+    if tool_name not in {"set_metadata", "list_models"}:
+        return False
+    proposed = cast(Mapping[str, Any], errors[0].instance)
+    remaining = {name: proposed[name] for name in names if name in proposed}
+    try:
+        _DECLARATIONS_BY_NAME[tool_name].binding.model.model_validate(remaining)
+    except PydanticValidationError:
+        return False
+    return True
+
+
 def _schema_tool_argument_error(tool_name: str, errors: list[ValidationError], schema: Mapping[str, Any]) -> ToolArgumentError:
     # The reported error sets the text and the shape/bound category; the
     # violations (the compose loop's repair signal) come from every error.
     error = _reported_schema_error(errors)
+    violations = _schema_violations(schema, errors)
+    if _can_remove_root_extras(tool_name, errors):
+        violations = (replace(violations[0], remove_root_extras=True),)
     return ToolArgumentError(
         argument=f"{tool_name} arguments",
         expected=f"object conforming to {_schema_argument_model_name(tool_name)} ({_schema_error_summary(error)})",
         actual_type="invalid_schema",
-        code="SCHEMA_VALIDATION",
+        code="schema_validation",
         category=_schema_error_category(error),
-        schema_violations=_schema_violations(schema, errors),
+        schema_violations=violations,
     )
 
 
@@ -667,13 +691,18 @@ def _validate_tool_arguments(
     *,
     raise_on_error: bool = False,
 ) -> ToolResult | None:
-    if raise_on_error:
+    try:
         require_schema_valid_arguments(tool_name, arguments)
-        return None
-    errors = _schema_errors(tool_name, arguments)
-    if not errors:
-        return None
-    return _failure_result(state, f"Invalid arguments for tool '{tool_name}': {_schema_error_summary(errors[0])}.")
+    except ToolArgumentError as exc:
+        if raise_on_error:
+            raise
+        # The renderer reads the declared names and bounds from this module.
+        from elspeth.web.composer.tool_error_payloads import arg_error_payload
+
+        payload = arg_error_payload(exc, tool_name)
+        refusal = _failure_result(state, payload["error"], error_code=exc.code, with_state_validation=False)
+        return replace(refusal, data=payload, argument_error_category=exc.category)
+    return None
 
 
 def _requires_secret_context(tool_name: str) -> bool:
@@ -759,6 +788,10 @@ def finalize_tool_result(
 ) -> ToolResult:
     """Apply canonical prior-validation, repair-schema, and profile enrichment."""
     if tool_name in _ALL_MUTATION_TOOL_NAMES:
+        contract = _DECLARATIONS_BY_NAME[tool_name].response_contract
+        if not isinstance(contract, MutationResponseContract):
+            raise FrameworkBugError(f"Missing mutation response contract for {tool_name}")
+        contract.admit(success=result.success, data=result.data)
         result = _inject_prior_validation(result, prior_validation)
     result = _augment_with_plugin_schemas(result, tool_name, catalog, context)
     result = normalize_tool_result_validation(result, catalog)
@@ -914,15 +947,14 @@ def execute_tool(
             controls argument admission or path-policy enforcement.
         effect_origin: Exact proposal acceptance or a binding callback for
             an admitted Composer blob mutation.
-        validate_arguments: Enforce the declared closed JSON Schema before
-            handler dispatch. Public LLM/MCP entry points must enable this.
+        validate_arguments: Select the failed-result schema validation path
+            for callers that handle a refusal as a result. Every path enforces
+            the same closed schema before model admission.
         require_data_dir_for_paths: Fail closed when source-local paths are
             supplied without a dispatcher data directory. Public LLM/MCP
             entry points must enable this.
-        raise_schema_argument_errors: When true, audited declaration-schema
-            failures raise ``ToolArgumentError`` for compose-loop ARG_ERROR
-            routing. Direct callers keep the historical failed-``ToolResult``
-            contract by leaving this false.
+        raise_schema_argument_errors: Raise a typed refusal even when
+            validate_arguments is set. Direct calls raise by default.
         _interpretation_requirements_are_internal: Private server-owned
             proposal revalidation seam. It is not a declared tool argument
             and must remain false for public LLM/MCP dispatch.
@@ -937,15 +969,14 @@ def execute_tool(
             return normalize_tool_result_validation(_failure_result(state, f"Unknown tool: {tool_name}"), catalog)
         current_validation = prior_validation or catalog.validate_composition_state(state).validation
 
-        if validate_arguments or raise_schema_argument_errors:
-            argument_error = _validate_tool_arguments(
-                tool_name,
-                arguments,
-                state,
-                raise_on_error=raise_schema_argument_errors,
-            )
-            if argument_error is not None:
-                return normalize_tool_result_validation(argument_error, catalog)
+        argument_error = _validate_tool_arguments(
+            tool_name,
+            arguments,
+            state,
+            raise_on_error=raise_schema_argument_errors or not validate_arguments,
+        )
+        if argument_error is not None:
+            return normalize_tool_result_validation(argument_error, catalog)
 
         if _requires_secret_context(tool_name) and (secret_service is None or user_id is None):
             result = normalize_tool_result_validation(
@@ -1056,7 +1087,7 @@ def execute_discovery_tool_with_context(
             argument="tool_name",
             expected="a declared read-only discovery tool",
             actual_type="mutation_or_unknown",
-            code="DISCOVERY_ONLY",
+            code=ToolArgumentErrorCategory.DISCOVERY_ONLY.value,
         )
     argument_error = _validate_tool_arguments(tool_name, arguments, state, raise_on_error=True)
     assert argument_error is None

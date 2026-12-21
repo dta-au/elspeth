@@ -53,6 +53,7 @@ from elspeth.web.composer.reviewed_source_authority import (
 )
 from elspeth.web.composer.state import CompositionState, MissingRequiredControl
 from elspeth.web.composer.stored_tool_invocation import StoredToolInvocation
+from elspeth.web.composer.tool_error_payloads import arg_error_payload
 from elspeth.web.composer.tools._common import RuntimePreflight, ToolContext, ToolResult
 from elspeth.web.composer.tools._dispatch import execute_tool
 from elspeth.web.composer.tools.sessions import build_set_pipeline_candidate
@@ -635,10 +636,7 @@ async def prepare_pipeline_proposal_commit(
             audit=audit,
             do_dispatch=execute_exact,
             version_after_provider=lambda result: result.updated_state.version,
-            arg_error_payload_factory=lambda exc: {
-                "error_class": type(exc).__name__,
-                "error_code": exc.category.value,
-            },
+            arg_error_payload_factory=lambda exc: arg_error_payload(exc, "set_pipeline"),
         )
     except ToolArgumentError as exc:
         # ARG_ERROR remains buffered evidence, never a SUCCESS-only binding.

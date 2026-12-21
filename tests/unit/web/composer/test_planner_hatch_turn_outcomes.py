@@ -21,6 +21,7 @@ from typing import Any
 
 import pytest
 
+from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.composer_planner_audit import (
     ComposerPlannerAttemptLedTo,
@@ -104,7 +105,7 @@ async def test_senior_model_reply_that_is_cut_off_leaves_the_original_exhaustion
         )
 
     # The caller is told what exhausted the primary, not how the senior turn failed.
-    assert raised.value.code == "REPAIR_EXHAUSTED"
+    assert raised.value.code == "repair_exhausted"
     assert raised.value.detail_codes == ("source_on_success_dangling",)
     # One call to each model; the senior model gets one turn and no repair.
     assert [request["model"] == _SENIOR_MODEL for request in completion.requests] == [False, True]
@@ -150,7 +151,7 @@ async def test_senior_argument_error_records_the_terminal_decision_without_repla
             model_overrides=_SENIOR,
         )
 
-    assert type(raised.value.code) is str and raised.value.code == "REPAIR_EXHAUSTED"
+    assert type(raised.value.code) is str and raised.value.code == "repair_exhausted"
     assert raised.value.detail_codes == ("source_on_success_dangling",)
     assert [request["model"] == _SENIOR_MODEL for request in completion.requests] == [False, True]
     primary, senior = recorder.planner_attempts
@@ -166,7 +167,7 @@ async def test_senior_argument_error_records_the_terminal_decision_without_repla
     )
 
     primary_log, senior_log = [entry for entry in logs if entry["event"] == "composer.planner_attempt"]
-    assert type(primary_log["planner_code"]) is str and primary_log["planner_code"] == "REPAIR_EXHAUSTED"
+    assert type(primary_log["planner_code"]) is str and primary_log["planner_code"] == "repair_exhausted"
     for projection in (planner_attempt_audit_envelope(senior)["attempt"], senior_log):
         assert isinstance(projection, dict)
         for key, expected in (("phase", "hatch"), ("outcome", "arg_error"), ("led_to", "terminal")):
@@ -175,7 +176,7 @@ async def test_senior_argument_error_records_the_terminal_decision_without_repla
         assert projection["rejection_codes"] == ["semantic_rule"]
         assert type(projection["rejection_codes"][0]) is str
     (summary,) = [entry for entry in logs if entry["event"] == "composer.planner_summary"]
-    assert type(summary["final_outcome"]) is str and summary["final_outcome"] == "REPAIR_EXHAUSTED"
+    assert type(summary["final_outcome"]) is str and summary["final_outcome"] == "repair_exhausted"
     assert summary["total_attempts"] == 2
     assert summary["phase_counts"] == {"candidate": 1, "hatch": 1}
     assert summary["rejection_history"] == [
@@ -190,7 +191,11 @@ async def test_senior_argument_error_records_the_terminal_decision_without_repla
         ("hatc", "arg_error", "terminal", None, "ComposerPlannerAttemptPhase"),
         ("hatch", "arg_erorr", "terminal", None, "ComposerPlannerAttemptOutcome"),
         ("hatch", "arg_error", "terminl", None, "ComposerPlannerAttemptLedTo"),
-        ("hatch", "arg_error", "terminal", "REPAIR_EXHAUSETD", "ComposerPlannerCode"),
+        ("hatch", "arg_error", "terminal", "repair_exhausetd", "ComposerPlannerCode"),
+        ("hatch", "arg_error", "terminal", "REPAIR_EXHAUSTED", "ComposerPlannerCode"),
+        ("hatch", "arg_error", "terminal", ToolArgumentErrorCategory.DISCOVERY_ONLY, "ComposerPlannerCode"),
+        ("hatch", "arg_error", "terminal", ComposerPlannerAttemptOutcome.DECLINED, "ComposerPlannerCode"),
+        ("hatch", ComposerPlannerCode.DECLINED, "terminal", None, "ComposerPlannerAttemptOutcome"),
     ],
 )
 def test_untyped_failed_attempt_admission_leaves_the_active_attempt_for_exception_finalization(

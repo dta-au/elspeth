@@ -816,12 +816,11 @@ artifact yourself in the same turn, then retry the complete workflow.
 If the user says they uploaded, attached, provided, or already have a file in
 the session, discover its role before the first binding mutation. Call
 `list_blobs` or `list_composer_blobs` and choose a ready blob when there is
-exactly one obvious match. Each list shows at most the 50 newest files. When a
-`post_call_hints` entry starting `Incomplete list:` says older
-files are not listed, a file missing from the list is not absent. No tool
-finds a file by name: use its id if you already have it; otherwise tell the
-user it is outside the files you can see and do what that entry says. If
-multiple ready blobs could match, ask one narrow
+exactly one obvious match. Use a known id directly. No tool finds a file by
+name. Pages show up to 50 files, newest first. Start at offset 0. An
+`Incomplete list:` hint means this page cannot establish absence. For older
+files, call the same tool with the next offset until End of list or no hint.
+If multiple ready blobs could match, ask one narrow
 file-selection question. Do not synthesize a replacement artifact, invent a
 future file path, or jump straight to `set_pipeline` from prose about an upload.
 

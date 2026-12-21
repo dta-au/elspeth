@@ -252,6 +252,37 @@ def test_pr_census_compares_against_merge_base(tmp_path: Path) -> None:
     assert result.stdout.strip() == ancestor, "The census must receive the common ancestor of the PR head and base tip"
 
 
+@pytest.mark.parametrize(
+    ("event", "before", "expected"),
+    (("pull_request", "", "b" * 40), ("push", "c" * 40, "c" * 40), ("push", "0" * 40, "refs/remotes/origin/main")),
+)
+def test_dictionary_step_uses_the_event_base(tmp_path: Path, event: str, before: str, expected: str) -> None:
+    job = _workflow()["jobs"]["static-analysis"]
+    assert _step(job, "Checkout code")["with"]["fetch-depth"] == 0
+    step = _step(job, "Check composer tool dictionary")
+    context = _pr("synchronize") if event == "pull_request" else _context("push", ref="refs/heads/RC1")
+    if event == "push":
+        # The local expression evaluator needs the empty value GitHub
+        # supplies for an absent property on a push event.
+        context["github"]["event"]["pull_request"]["base"] = {"sha": ""}
+    context["github"]["event"]["before"] = before
+    env = _evaluate_env(step, context)
+    uv = tmp_path / "uv"
+    uv.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@"\n', encoding="utf-8")
+    uv.chmod(0o755)
+    env.update(GITHUB_EVENT_NAME=event, PATH=f"{tmp_path}{os.pathsep}{env['PATH']}")
+    result = _run(step["run"], env, cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "run",
+        "python",
+        "-m",
+        "scripts.cicd.check_composer_tool_dictionary",
+        "--dictionary-base",
+        expected,
+    ]
+
+
 def test_head_checkout_jobs_keep_the_fork_guard() -> None:
     outputs = {"run_full": "true", "integration_skip_allowed": "false", "run_lean_install": "true"}
     same_repo = _gate_context(_pr("ready_for_review"), **outputs)

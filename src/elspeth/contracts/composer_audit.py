@@ -37,7 +37,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Any, Final, Literal, Protocol, TypedDict
+from typing import Any, Final, Literal, NotRequired, Protocol, TypedDict, final
 
 from pydantic import JsonValue
 
@@ -73,6 +73,66 @@ class CanonicalValidationDiagnostic(TypedDict):
     loc: list[str]
     msg: str
     type: CanonicalValidationCode
+
+
+class ComposerArgErrorPayload(TypedDict):
+    """Model feedback and audit payload for a rejected Composer argument."""
+
+    success: Literal[False]
+    error_code: str
+    error: str
+    validation_errors: NotRequired[list[CanonicalValidationDiagnostic]]
+    repair_instruction: NotRequired[str]
+
+
+MAX_TOOL_ARGUMENT_DIAGNOSTIC_CHARS: Final[int] = 4096
+
+
+class SchemaViolationCode(StrEnum):
+    """Closed code for one S-gate violation (S1 T9).
+
+    Schema and model rules share the fixed-message table in ``audit.py``.
+    The renderer owns ``truncated``, which describes a count of violations.
+    """
+
+    MISSING = "missing"
+    UNEXPECTED = "unexpected"
+    INVALID_CHOICE = "invalid_choice"
+    INVALID_TYPE = "invalid_type"
+    INVALID_VALUE = "invalid_value"
+    OUT_OF_BOUNDS = "out_of_bounds"
+    INVALID = "invalid"
+
+
+SCHEMA_VIOLATION_MAX_LOC_DEPTH: Final[int] = 4
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class SchemaViolation:
+    """One closed S-gate violation: where (``loc``) and what kind (``code``).
+
+    ``loc`` holds only schema-declared property names or the generic
+    ``field``/``item``/``index`` tokens; the S gate never places a
+    model-authored key in it (plan C10). At most four segments.
+    """
+
+    loc: tuple[str, ...]
+    code: SchemaViolationCode
+    remove_root_extras: bool = False
+
+    def __post_init__(self) -> None:
+        if type(self.loc) is not tuple or len(self.loc) > SCHEMA_VIOLATION_MAX_LOC_DEPTH:
+            raise ValueError("SchemaViolation.loc must be a tuple of at most 4 segments")
+        for segment in self.loc:
+            if type(segment) is not str or not segment or len(segment) > MAX_TOOL_ARGUMENT_DIAGNOSTIC_CHARS:
+                raise ValueError("SchemaViolation.loc segments must be non-empty strings")
+        if type(self.code) is not SchemaViolationCode:
+            raise ValueError("SchemaViolation.code must be a SchemaViolationCode")
+        if type(self.remove_root_extras) is not bool or (
+            self.remove_root_extras and (self.loc or self.code is not SchemaViolationCode.UNEXPECTED)
+        ):
+            raise ValueError("Root property repair requires an unexpected root property")
 
 
 class ComposerToolStatus(StrEnum):

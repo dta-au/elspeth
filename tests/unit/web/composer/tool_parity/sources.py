@@ -6,8 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
-from elspeth.web.composer.protocol import SchemaViolation, SchemaViolationCode
+from elspeth.contracts.composer_audit import SchemaViolation, SchemaViolationCode, ToolArgumentErrorCategory
 from elspeth.web.composer.state import CompositionState, SourceSpec
 from elspeth.web.composer.tools._common import ToolContext
 from elspeth.web.composer.tools.declarations import GRAPH_EFFECTS, ToolEffects
@@ -17,7 +16,15 @@ from elspeth.web.sessions.schema import initialize_session_schema
 from tests.fixtures.identities import ensure_test_identity
 from tests.unit.web.composer.test_output_rejection_contracts import _context
 from tests.unit.web.composer.test_tools import _empty_state
-from tests.unit.web.composer.tool_parity import Admission, ArgumentErrorFields, ExpectedOutcome, PathOutcomes, ToolParityFixture, ToolPath
+from tests.unit.web.composer.tool_parity import (
+    Admission,
+    ExpectedOutcome,
+    ParitySurface,
+    PathOutcomes,
+    ToolParityFixture,
+    argument_paths,
+    model_error,
+)
 
 _SESSION = "test-session"
 _CSV_ID = "00000000-0000-4000-8000-000000000001"
@@ -78,43 +85,26 @@ def _paths(
     argument: str,
     expected: str,
     violation: SchemaViolation,
-    replay_reason: str,
     discovery: bool = False,
     schema_category: ToolArgumentErrorCategory = ToolArgumentErrorCategory.SCHEMA_SHAPE,
-) -> dict[ToolPath, PathOutcomes]:
+) -> dict[ParitySurface, PathOutcomes]:
     valid = ExpectedOutcome(True, Admission.MODEL_ADMITTED, ToolEffects() if discovery else GRAPH_EFFECTS, state_advanced=not discovery)
-    model_error = ExpectedOutcome(
-        False,
-        Admission.MODEL_REJECTED,
-        None,
-        argument_error=ArgumentErrorFields(argument, expected, "ValidationError", ToolArgumentErrorCategory.MODEL_VALIDATION),
+    return argument_paths(
+        name,
+        valid,
+        model_error(argument, expected),
+        discovery=discovery,
+        schema_violation=violation,
+        schema_category=schema_category,
     )
-    schema_error = ExpectedOutcome(
-        False,
-        Admission.NOT_REACHED,
-        None,
-        argument_error=ArgumentErrorFields(argument, expected, "invalid_schema", schema_category, "SCHEMA_VALIDATION", (violation,)),
-    )
-    replay_refusal = ExpectedOutcome(
-        False, Admission.NOT_REACHED, None, error_message=f"Invalid arguments for tool '{name}': {replay_reason}."
-    )
-    paths = {
-        ToolPath.DIRECT: PathOutcomes(valid, model_error),
-        ToolPath.AUDITED: PathOutcomes(valid, schema_error),
-        ToolPath.APPROVAL_REPLAY: PathOutcomes(valid, replay_refusal),
-    }
-    if discovery:
-        paths[ToolPath.DISCOVERY] = PathOutcomes(valid, schema_error)
-    return paths
 
 
-def _missing_field_paths(name: str, model: str, field: str, *, discovery: bool = False) -> dict[ToolPath, PathOutcomes]:
+def _missing_field_paths(name: str, model: str, field: str, *, discovery: bool = False) -> dict[ParitySurface, PathOutcomes]:
     return _paths(
         name,
         argument=f"{name} arguments",
         expected=f"object conforming to {model}",
         violation=SchemaViolation((field,), SchemaViolationCode.MISSING),
-        replay_reason=f"arguments.{field} is missing required property",
         discovery=discovery,
     )
 
@@ -126,8 +116,7 @@ FIXTURES: tuple[ToolParityFixture, ...] = (
             "list_sources",
             argument="tool arguments",
             expected=_GENERIC_EXPECTED,
-            violation=SchemaViolation((), SchemaViolationCode.UNEXPECTED),
-            replay_reason="arguments contains unsupported properties",
+            violation=SchemaViolation((), SchemaViolationCode.UNEXPECTED, remove_root_extras=True),
             discovery=True,
         ),
         _plain,
@@ -155,7 +144,6 @@ FIXTURES: tuple[ToolParityFixture, ...] = (
             argument="clear_source arguments",
             expected=_GENERIC_EXPECTED,
             violation=SchemaViolation(("source_name",), SchemaViolationCode.OUT_OF_BOUNDS),
-            replay_reason="arguments.source_name violates schema rule 'minLength'",
             schema_category=ToolArgumentErrorCategory.SCHEMA_BOUND,
         ),
         _existing,
@@ -176,7 +164,6 @@ FIXTURES: tuple[ToolParityFixture, ...] = (
             argument="tool arguments",
             expected=_GENERIC_EXPECTED,
             violation=SchemaViolation(("blob_ids",), SchemaViolationCode.OUT_OF_BOUNDS),
-            replay_reason="arguments.blob_ids violates schema rule 'minItems'",
         ),
         _with_blobs,
         {"blob_ids": [_PNG_ID], "on_success": "out", "on_validation_failure": "discard"},

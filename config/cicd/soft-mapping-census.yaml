@@ -15,7 +15,7 @@ files:
   src/elspeth/composer_mcp/server.py:
     Mapping[str, Any]: 1
     Mapping[str, object]: 1
-    dict[str, Any]: 9
+    dict[str, Any]: 8
   src/elspeth/config_loading.py:
     Mapping[str, object]: 2
     boundary: 2
@@ -738,8 +738,6 @@ files:
     Mapping[str, Any]: 3
   src/elspeth/web/composer/_producer_resolver.py:
     Mapping[str, Any]: 1
-  src/elspeth/web/composer/_required_paths_validator.py:
-    Mapping[str, object]: 1
   src/elspeth/web/composer/_schema_response_grammar.py:
     dict[str, object]: 1
   src/elspeth/web/composer/_validation_probe.py:
@@ -1068,9 +1066,9 @@ files:
     dict[str, object]: 1
 totals:
   Mapping[str, Any]: 732
-  Mapping[str, object]: 318
+  Mapping[str, object]: 317
   MutableMapping[str, Any]: 9
   boundary: 67
-  dict[str, Any]: 891
+  dict[str, Any]: 890
   dict[str, object]: 391
-  soft: 2341
+  soft: 2339

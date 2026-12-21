@@ -31,6 +31,7 @@ from elspeth.web.composer.tools._common import (
     review_reconciliation_failure_message,
 )
 from elspeth.web.composer.tools.binding import bind_arguments
+from elspeth.web.composer.tools.blob_mutation_responses import WIRE_SECRET_REF_RESPONSE
 from elspeth.web.composer.tools.declarations import (
     ToolDeclaration,
     ToolKind,
@@ -522,6 +523,7 @@ def _execute_wire_secret_ref(
 
 _WIRE_SECRET_REF_DECLARATION = ToolDeclaration(
     name="wire_secret_ref",
+    response_contract=WIRE_SECRET_REF_RESPONSE,
     binding=bind_arguments(
         _WireSecretRefArgumentsModel,
         _execute_wire_secret_ref,

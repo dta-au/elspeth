@@ -41,7 +41,12 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 
-from elspeth.contracts.composer_audit import ComposerToolInvocation, PrivateToolAuthoring, ToolArgumentErrorCategory
+from elspeth.contracts.composer_audit import (
+    ComposerArgErrorPayload,
+    ComposerToolInvocation,
+    PrivateToolAuthoring,
+    ToolArgumentErrorCategory,
+)
 from elspeth.contracts.composer_llm_audit import ComposerLLMProviderCostSource, ReasoningWithhold
 from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata
 from elspeth.contracts.freeze import freeze_fields
@@ -201,19 +206,24 @@ class AdvisorArgumentRejection:
     error: str
     error_class: str
     category: ToolArgumentErrorCategory
+    code: str
 
     def __post_init__(self) -> None:
         if type(self.category) is not ToolArgumentErrorCategory:
             raise TypeError("AdvisorArgumentRejection.category must be a ToolArgumentErrorCategory")
+        if type(self.code) is not str or (self.category, self.code) not in (
+            (ToolArgumentErrorCategory.SCHEMA_SHAPE, "schema_validation"),
+            (ToolArgumentErrorCategory.SCHEMA_BOUND, "schema_validation"),
+            (ToolArgumentErrorCategory.MODEL_VALIDATION, "model_validation"),
+            (ToolArgumentErrorCategory.PROMPT_BUDGET, "prompt_budget"),
+        ):
+            raise ValueError("Advisor argument code must match its category")
 
-    def to_payload(self) -> dict[str, str]:
+    def to_payload(self) -> ComposerArgErrorPayload:
         """The ARG_ERROR tool message and audit payload for this rejection."""
-        return {
-            "status": "ARG_ERROR",
-            "error": self.error,
-            "error_class": self.error_class,
-            "error_category": self.category.value,
-        }
+        from elspeth.web.composer.tool_error_payloads import argument_refusal_body
+
+        return argument_refusal_body(code=self.code, error=self.error)
 
 
 @dataclass(frozen=True, slots=True)

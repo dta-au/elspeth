@@ -527,6 +527,7 @@ def test_real_malformed_handler_arguments_terminalize_without_leaking_cause(tmp_
     assert response.status_code == 422, response.text
     assert response.json()["detail"]["error_type"] == "proposal_argument_invalid"
     assert "set_metadata arguments" in response.json()["detail"]["detail"]
+    assert "nonblank patch.name" in response.json()["detail"]["detail"]
     assert "PRIVATE" not in response.text
     events = [event for event in asyncio.run(service.list_proposal_events(session_id)) if event.proposal_id == proposal.id]
     assert [event.event_type for event in events] == ["proposal.created", "proposal.rejected"]

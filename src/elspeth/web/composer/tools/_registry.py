@@ -107,12 +107,9 @@ _DECLARATIONS_BY_NAME: Final = MappingProxyType({decl.name: decl for decl in _RE
 
 
 def response_contract_for(tool_name: str) -> ResponseContract | None:
-    """Select a producer contract; unconverted declarations remain explicit.
-
-    Discovery declarations own a selected contract; mutation declarations do not.
-    Unknown tools still fail through the authoritative declaration lookup.
-    """
-    return _DECLARATIONS_BY_NAME[tool_name].response_contract
+    """Select the discovery contract for caching and projection. Mutations have a separate admission path."""
+    contract = _DECLARATIONS_BY_NAME[tool_name].response_contract
+    return contract if isinstance(contract, ResponseContract) else None
 
 
 # Async tools have no synchronous declaration. These are authored-domain

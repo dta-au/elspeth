@@ -271,18 +271,9 @@ def _tool_outcome_construction_paths() -> set[str]:
     return paths
 
 
-def _check_planner_argument_rejection(found: _Found) -> bool:
-    """Wrapped in ``_PlannerArgumentRejection``, which the compose loop's outcome builder never sees."""
-    function_node = found.function_node
-    assert function_node is not None
-    wrapped = any(
-        isinstance(node, ast.Call) and _callee(node) == "_PlannerArgumentRejection" and found.node in node.args
-        for node in ast.walk(function_node)
-    )
-    tool_batch = (_PACKAGE_ROOT / "web/composer/tool_batch.py").read_text(encoding="utf-8")
-    return (
-        wrapped and _tool_outcome_construction_paths() == {"web/composer/tool_batch.py"} and "_PlannerArgumentRejection" not in tool_batch
-    )
+def test_only_web_batch_constructs_tool_outcomes() -> None:
+    """Keep the rejection-record boundary pinned independently of planner feedback."""
+    assert _tool_outcome_construction_paths() == {"web/composer/tool_batch.py"}
 
 
 def _check_success_only_cache(found: _Found) -> bool:
@@ -310,7 +301,6 @@ _CHECKS: dict[str, Callable[[_Found], bool]] = {
     "keeps the leading refusal": _check_replace_keeps_leading_refusal,
     "a refusal keeps its own validation": _check_refusal_keeps_own_validation,
     "replaces data only": _check_to_tool_result_replaces_data_only,
-    "unreachable: planner argument rejection": _check_planner_argument_rejection,
     "unreachable: only successes are cached": _check_success_only_cache,
 }
 
@@ -318,9 +308,6 @@ _EXPECTED: dict[_Site, str] = {
     _Site("web/composer/discovery_cache.py", "result_from_cached_discovery_payload", "construct"): "unreachable: only successes are cached",
     _Site("web/composer/discovery_response.py", "AdmittedDiscoveryResult.to_tool_result", "to_tool_result"): "replaces data only",
     _Site("web/composer/pipeline_planner.py", "_missing_source_rejection", "construct"): "leads with a coded refusal",
-    _Site(
-        "web/composer/pipeline_planner.py", "_plan_pipeline_inner.execute_one_discovery", "construct"
-    ): "unreachable: planner argument rejection",
     _Site("web/composer/tool_batch.py", "_unapplied_admission", "replace"): "a refusal keeps its own validation",
     _Site("web/composer/tools/_common.py", "_build_rejection_result", "construct"): "rejection builder",
     _Site("web/composer/tools/_common.py", "_merged_component_rejection_result", "replace"): "keeps the leading refusal",
@@ -379,6 +366,20 @@ def unrelated_replace(result):
 """
     sites = {(item.site.function, item.site.kind) for item in _enumerate(source, "planted.py")}
     assert sites == {("produces_failure", "construct"), ("produces_dynamic", "construct"), ("reshapes", "replace")}
+
+
+def test_planner_argument_feedback_cannot_wrap_a_failed_tool_result() -> None:
+    source = """
+async def _plan_pipeline_inner():
+    async def execute_one_discovery():
+        return argument_error_response(exc, call.name)
+"""
+    path = "web/composer/pipeline_planner.py"
+    assert list(_enumerate(source, path)) == []
+    planted = source.replace("argument_error_response(exc, call.name)", "_PlannerArgumentRejection(ToolResult(success=False))")
+    (found,) = _enumerate(planted, path)
+    assert found.site == _Site(path, "_plan_pipeline_inner.execute_one_discovery", "construct")
+    assert found.site not in _EXPECTED
 
 
 def test_leading_coded_entry_check_refuses_a_producer_without_one() -> None:

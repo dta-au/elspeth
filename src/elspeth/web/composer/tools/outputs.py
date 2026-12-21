@@ -42,6 +42,7 @@ from elspeth.web.composer.tools.declarations import (
     ToolDeclaration,
     ToolKind,
 )
+from elspeth.web.composer.tools.graph_mutation_responses import PATCH_OUTPUT_OPTIONS_RESPONSE, REMOVE_OUTPUT_RESPONSE, SET_OUTPUT_RESPONSE
 from elspeth.web.provider_config_policy import web_aws_s3_endpoint_url_policy_error
 
 
@@ -71,6 +72,7 @@ def _handle_set_output(
 
 _SET_OUTPUT_DECLARATION = ToolDeclaration(
     name="set_output",
+    response_contract=SET_OUTPUT_RESPONSE,
     binding=bind_arguments(_SetOutputArgumentsModel, _handle_set_output, label="set_output arguments"),
     kind=ToolKind.MUTATION,
     description="Add or replace a pipeline output (sink).",
@@ -225,6 +227,7 @@ def _execute_remove_output(
 
 _REMOVE_OUTPUT_DECLARATION = ToolDeclaration(
     name="remove_output",
+    response_contract=REMOVE_OUTPUT_RESPONSE,
     binding=bind_arguments(_RemoveOutputArgumentsModel, _execute_remove_output, label="remove_output arguments"),
     kind=ToolKind.MUTATION,
     description="Remove a pipeline output (sink) by name.",
@@ -358,6 +361,7 @@ def _handle_patch_output_options(
 
 _PATCH_OUTPUT_OPTIONS_DECLARATION = ToolDeclaration(
     name="patch_output_options",
+    response_contract=PATCH_OUTPUT_OPTIONS_RESPONSE,
     binding=bind_arguments(PatchOutputOptionsArgumentsModel, _handle_patch_output_options, label="patch_output_options arguments"),
     kind=ToolKind.MUTATION,
     description="Apply a shallow merge-patch to an output's options. "

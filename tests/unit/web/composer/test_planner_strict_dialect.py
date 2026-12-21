@@ -43,6 +43,7 @@ from elspeth.web.composer.pipeline_planner import (
     planner_tool_definitions,
 )
 from elspeth.web.composer.recovery_controls import recovery_tool_definitions
+from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools._common import ToolContext
 from elspeth.web.composer.tools._dispatch import get_tool_definitions
 from elspeth.web.composer.tools.wire_projection import encode_semantic_arguments, stamp_planner_terminal
@@ -97,6 +98,23 @@ def _strict_keys(request: Mapping[str, Any]) -> list[object]:
 # ---------------------------------------------------------------- discovery decode
 
 
+def _capture_information_calls(monkeypatch: pytest.MonkeyPatch, tool: str, expected_key: str) -> list[_ParsedToolCall]:
+    """Observe semantic arguments and require the planner to pass the graph used for credit."""
+    seen: list[_ParsedToolCall] = []
+    real_keys = planner_module.planner_discovery_information_keys
+
+    def capture_keys(call: _ParsedToolCall, *, state: CompositionState) -> tuple[str, ...]:
+        assert isinstance(state, CompositionState)
+        keys = real_keys(call, state=state)
+        if call.name == tool:
+            assert keys == (expected_key,)
+            seen.append(call)
+        return keys
+
+    monkeypatch.setattr(planner_module, "planner_discovery_information_keys", capture_keys)
+    return seen
+
+
 @pytest.mark.asyncio
 async def test_strict_null_discovery_arguments_reach_dispatch_in_semantic_form(
     tmp_path: Path,
@@ -111,14 +129,7 @@ async def test_strict_null_discovery_arguments_reach_dispatch_in_semantic_form(
     wire_conformant: true``. Control: skip decode in
     ``_parse_response_tool_calls`` and S rejects the ``null``.
     """
-    seen: list[_ParsedToolCall] = []
-    real_keys = planner_module.planner_discovery_information_keys
-
-    def capture_keys(call: _ParsedToolCall) -> tuple[str, ...]:
-        seen.append(call)
-        return real_keys(call)
-
-    monkeypatch.setattr(planner_module, "planner_discovery_information_keys", capture_keys)
+    list_models_calls = _capture_information_calls(monkeypatch, "list_models", "model.catalog.summary")
     completion = _ScriptedCompletion(
         _response(("list_models", {"provider": None, "limit": None})),
         _response((_TERMINAL, {"pipeline": _pipeline(tmp_path)})),
@@ -141,7 +152,6 @@ async def test_strict_null_discovery_arguments_reach_dispatch_in_semantic_form(
     assert (invocation.strict_sent, invocation.wire_conformant) == (True, True)
     envelope = invocation.to_dict()
     assert (envelope["strict_sent"], envelope["wire_conformant"]) == (True, True)
-    list_models_calls = [call for call in seen if call.name == "list_models"]
     assert list_models_calls
     for call in list_models_calls:
         assert deep_thaw(call.arguments) == {}
@@ -187,14 +197,7 @@ async def test_get_pipeline_state_in_the_freeform_palette_is_decoded_and_dispatc
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """State rereads remain available and strict nulls decode before dispatch."""
-    seen: list[_ParsedToolCall] = []
-    real_keys = planner_module.planner_discovery_information_keys
-
-    def capture_keys(call: _ParsedToolCall) -> tuple[str, ...]:
-        seen.append(call)
-        return real_keys(call)
-
-    monkeypatch.setattr(planner_module, "planner_discovery_information_keys", capture_keys)
+    parsed = _capture_information_calls(monkeypatch, "get_pipeline_state", "pipeline.full")
     completion = _ScriptedCompletion(
         _response(
             (
@@ -216,7 +219,6 @@ async def test_get_pipeline_state_in_the_freeform_palette_is_decoded_and_dispatc
     )
 
     assert "get_pipeline_state" in _sent_names(completion.requests[0])
-    parsed = [call for call in seen if call.name == "get_pipeline_state"]
     assert parsed
     for call in parsed:
         assert deep_thaw(call.arguments) == {}
@@ -224,6 +226,9 @@ async def test_get_pipeline_state_in_the_freeform_palette_is_decoded_and_dispatc
     assert len(recorder.invocations) == 1
     assert recorder.invocations[0].tool_name == "get_pipeline_state"
     assert recorder.invocations[0].status is ComposerToolStatus.SUCCESS
+    assert recorder.invocations[0].arguments_canonical == canonical_json({})
+    assert recorder.planner_attempts[0].to_dict()["requested_information"] == ["pipeline.full"]
+    assert recorder.planner_attempts[0].new_information == ()
 
 
 def test_the_parser_requires_the_dialect_and_the_sent_tool_names() -> None:

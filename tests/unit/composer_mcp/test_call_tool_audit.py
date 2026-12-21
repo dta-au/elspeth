@@ -107,7 +107,13 @@ def _valid_csv_output_args() -> dict[str, object]:
 def _assert_tool_argument_error_response_and_audit(response, probe: _ProbeRecorder, *, tool_name: str, invocation_index: int = 0) -> None:
     call_result = response.root
     assert call_result.isError is True
-    assert call_result.content[0].text.startswith("Tool error: ")
+    text = call_result.content[0].text
+    body = json.loads(text)
+    assert text == json.dumps(body)
+    assert list(body)[:3] == ["success", "error_code", "error"]
+    assert body["success"] is False and body["error_code"] == "schema_validation"
+    assert body["error"] == f"Tool '{tool_name}' arguments do not match the declared schema."
+    assert body["validation_errors"] and "isError" not in body and "error_category" not in body
 
     inv = probe.invocations[invocation_index]
     assert inv.status == ComposerToolStatus.ARG_ERROR
@@ -115,11 +121,8 @@ def _assert_tool_argument_error_response_and_audit(response, probe: _ProbeRecord
     assert inv.error_class == "ToolArgumentError"
     assert inv.error_message == "ToolArgumentError"
     assert inv.version_after is None
-    assert inv.result_canonical is not None
-    assert json.loads(inv.result_canonical) == {
-        "error": call_result.content[0].text,
-        "isError": True,
-    }
+    assert inv.result_canonical == canonical_json(body)
+    assert inv.result_hash == stable_hash(body)
 
 
 @pytest.mark.asyncio
@@ -376,7 +379,7 @@ async def test_new_session_rejects_non_string_name_as_arg_error(bad_name: object
         session_files = list(scratch.glob("*.json"))
 
     assert response.root.isError is True
-    assert response.root.content[0].text.endswith("got invalid_schema")
+    _assert_tool_argument_error_response_and_audit(response, probe, tool_name="new_session")
     assert session_files == []
     assert len(probe.invocations) == 1
     inv = probe.invocations[0]
@@ -403,24 +406,29 @@ async def test_arg_error_payload_recorded_for_audit_replay() -> None:
     assert inv.status == ComposerToolStatus.ARG_ERROR
     # H4 fix: result_canonical mirrors what the LLM saw.
     assert inv.result_canonical is not None
-    import json as _json
-
-    payload = _json.loads(inv.result_canonical)
-    assert payload["isError"] is True
-    assert "session_id" in payload["error"]
+    payload = json.loads(response.root.content[0].text)
+    assert inv.error_category is ToolArgumentErrorCategory.SEMANTIC_RULE
+    assert payload["success"] is False and payload["error_code"] == "semantic_rule"
+    assert "'session_id' must be a 12-character lowercase hex string, got invalid_session_id" in payload["error"]
+    assert "NOT_HEX" not in inv.result_canonical
+    assert inv.result_canonical == canonical_json(payload) and inv.result_hash == stable_hash(payload)
 
 
 @pytest.mark.asyncio
-async def test_reflectively_corrupted_tool_argument_error_is_safe_in_mcp_and_audit() -> None:
-    """MCP's existing args consumer sees the closed read projection."""
+@pytest.mark.parametrize("corrupt_code", [False, True])
+async def test_reflectively_corrupted_tool_argument_error_is_safe_in_mcp_and_audit(corrupt_code: bool) -> None:
+    """Display fields project safely. A corrupt required classification fails closed."""
     canary = "MCP_TOOL_ARGUMENT_PRIVATE_CANARY_sk_live_4Nf7_/etc/private"
     exc = ToolArgumentError(
         argument="session_id",
         expected="a 12-character lowercase hex string",
         actual_type="invalid_session_id",
+        code="semantic_rule",
     )
-    for name in ("_safe_argument", "_safe_expected", "_safe_actual_type", "_safe_code"):
+    for name in ("_safe_argument", "_safe_expected", "_safe_actual_type"):
         BaseException.__setattr__(exc, name, canary)
+    if corrupt_code:
+        BaseException.__setattr__(exc, "_safe_code", canary)
     BaseException.__setattr__(exc, "_tool_argument_error_sealed", False)
 
     catalog = create_catalog_service()
@@ -433,6 +441,13 @@ async def test_reflectively_corrupted_tool_argument_error_is_safe_in_mcp_and_aud
     response_text = response.root.content[0].text
     audit_text = probe.invocations[0].result_canonical
     assert canary not in response_text
+    assert canary not in repr(probe.invocations[0])
+    if corrupt_code:
+        assert probe.invocations[0].status is ComposerToolStatus.PLUGIN_CRASH
+        assert probe.invocations[0].error_class == "FrameworkBugError"
+        assert audit_text is None
+        return
+    assert probe.invocations[0].status is ComposerToolStatus.ARG_ERROR
     assert audit_text is not None
     assert canary not in audit_text
 
@@ -508,7 +523,12 @@ async def test_argument_canonicalization_failure_records_arg_error() -> None:
 
     call_result = response.root
     assert call_result.isError is True
-    assert call_result.content[0].text == "Tool error: ValueError"
+    body = {
+        "success": False,
+        "error_code": "argument_canonicalization_failed",
+        "error": "Tool 'set_source' arguments are not canonical JSON (ValueError).",
+    }
+    assert call_result.content[0].text == json.dumps(body)
 
     assert len(probe.invocations) == 1
     inv = probe.invocations[0]
@@ -519,7 +539,7 @@ async def test_argument_canonicalization_failure_records_arg_error() -> None:
     assert inv.error_message == "ValueError"
     assert inv.version_after is None
     assert hashlib.sha256(inv.arguments_canonical.encode("utf-8")).hexdigest() == inv.arguments_hash
-    assert inv.result_canonical is not None
+    assert inv.result_canonical == canonical_json(body) and inv.result_hash == stable_hash(body)
 
 
 @pytest.mark.asyncio
@@ -625,17 +645,21 @@ async def test_flat_mcp_refuses_malformed_plugin_with_value_free_audit_and_no_st
     probe = _ProbeRecorder()
     server = create_server(create_catalog_service(), tmp_path, recorder=probe, runtime_preflight=None, runtime_preflight_settings_hash=None)
     response = await _call_handler(server.request_handlers, "set_pipeline", malformed)
-    _assert_tool_argument_error_response_and_audit(response, probe, tool_name="set_pipeline")
     (invocation,) = probe.invocations
-    assert invocation.error_category is ToolArgumentErrorCategory.SCHEMA_SHAPE
+    if credential:
+        assert response.root.isError is True
+        assert invocation.status is ComposerToolStatus.ARG_ERROR and invocation.version_after is None
+        assert invocation.error_category is ToolArgumentErrorCategory.CREDENTIAL_MATERIAL
+        assert invocation.result_canonical is None and invocation.result_hash is None
+    else:
+        _assert_tool_argument_error_response_and_audit(response, probe, tool_name="set_pipeline")
+        assert invocation.error_category is ToolArgumentErrorCategory.SCHEMA_SHAPE
     assert invocation.arguments_canonical is not None
     assert json.loads(invocation.arguments_canonical) == {
         "_redaction_status": "invalid_tool_arguments",
-        "error_class": "ToolArgumentError",
+        "error_class": "<redacted-arg-error-class>" if credential else "ToolArgumentError",
         "field_count": len(malformed),
     }
-    assert "SetPipelineArgumentsModel" in response.root.content[0].text
-    assert response.root.content[0].text.endswith("invalid_schema")
     assert synthetic not in response.root.content[0].text
     assert "api_key" not in response.root.content[0].text
     assert synthetic not in repr(invocation)

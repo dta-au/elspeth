@@ -135,6 +135,11 @@ _DATA_SITES_COUNTED_AT_THEIR_PRODUCER: dict[tuple[str, str], str] = {
 # test_pipeline_planner.py instead.
 _DATA_SITES_OFF_THE_COMPOSER_TOOL_SURFACE: dict[tuple[str, str], str] = {
     ("pipeline_planner.py", "_serialize_provider_discovery_result"): "planner disclosure surface",
+    ("_dispatch.py", "_validate_tool_arguments"): (
+        "Python's non-raising mode only (test_q1a_direct.py). Web dispatch and commit raise ToolArgumentError "
+        "before building this ToolResult. The next provider request carries the separately tested refusal "
+        "body (test_q1a_web_projection.py)."
+    ),
 }
 
 

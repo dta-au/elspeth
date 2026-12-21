@@ -1,0 +1,6 @@
+schema_version: 1
+namespace: restore_parked_graph
+claims:
+  - id: qualification.complete
+    kind: inventory
+    ruling: Initial reviewed inventory obligation.

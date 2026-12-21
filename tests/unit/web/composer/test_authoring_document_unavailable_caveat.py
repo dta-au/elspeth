@@ -20,7 +20,9 @@ from elspeth.web.composer.tools._common import ToolResult
 from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.unit.web.composer.test_authoring_reconciliation import _trained_context
 from tests.unit.web.composer.test_tool_path_parity import _execute
-from tests.unit.web.composer.tool_parity import ToolPath
+from tests.unit.web.composer.tool_parity import ParitySurface
+
+SURFACES = (ParitySurface.DIRECT, ParitySurface.AUDITED, ParitySurface.APPROVAL_REPLAY, ParitySurface.DISCOVERY)
 
 
 def _component_description() -> str:
@@ -92,9 +94,9 @@ def test_the_suggested_read_works_on_the_same_graph() -> None:
     assert output.success is True
 
 
-@pytest.mark.parametrize("path", list(ToolPath))
+@pytest.mark.parametrize("path", SURFACES, ids=("direct", "audited", "approval_replay", "discovery"))
 @pytest.mark.parametrize("alias", [None, "", "full", "all", "pipeline", " FULL "])
-def test_full_state_selector_preserves_the_requested_component(path: ToolPath, alias: str | None) -> None:
+def test_full_state_selector_preserves_the_requested_component(path: ParitySurface, alias: str | None) -> None:
     arguments = {} if alias is None else {"component": alias}
     result = _execute("get_pipeline_state", arguments, path, _named_upload_state(), _trained_context())
 
@@ -106,8 +108,8 @@ def test_full_state_selector_preserves_the_requested_component(path: ToolPath, a
     }
 
 
-@pytest.mark.parametrize("path", list(ToolPath))
-def test_exact_selectors_and_component_ids_take_precedence_over_aliases(path: ToolPath) -> None:
+@pytest.mark.parametrize("path", SURFACES, ids=("direct", "audited", "approval_replay", "discovery"))
+def test_exact_selectors_and_component_ids_take_precedence_over_aliases(path: ParitySurface) -> None:
     base = _named_upload_state()
     state = replace(
         base,

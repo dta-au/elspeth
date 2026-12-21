@@ -59,6 +59,7 @@ from jsonschema.exceptions import SchemaError
 
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.web.composer.response_contracts import ResponseContract
+from elspeth.web.composer.tools.mutation_responses import MutationResponseContract
 
 if TYPE_CHECKING:
     from elspeth.web.composer.tools.binding import ToolArgumentBinding
@@ -179,7 +180,7 @@ class ToolDeclaration:
     cacheable: bool = False
     blob_store_only: bool = False
     augments_on_failure: bool = False
-    response_contract: ResponseContract | None = None
+    response_contract: ResponseContract | MutationResponseContract | None = None
 
     def resolve_effects(self, arguments: Mapping[str, Any]) -> ToolEffects:
         """Resolve effects purely from declaration metadata and argument shape."""
@@ -201,17 +202,16 @@ class ToolDeclaration:
     def __post_init__(self) -> None:
         from elspeth.web.composer.tools.binding import ToolArgumentBinding
 
-        if self.response_contract is not None and self.kind not in {
-            ToolKind.DISCOVERY,
-            ToolKind.BLOB_DISCOVERY,
-            ToolKind.SECRET_DISCOVERY,
-        }:
-            raise ValueError("Response contracts belong to discovery declarations.")
         if not self.name:
             raise ValueError("ToolDeclaration.name must be non-empty.")
 
         if not isinstance(self.kind, ToolKind):
             raise TypeError(f"ToolDeclaration({self.name!r}).kind must be a ToolKind member, got {type(self.kind).__name__}.")
+
+        discovery = self.kind in {ToolKind.DISCOVERY, ToolKind.BLOB_DISCOVERY, ToolKind.SECRET_DISCOVERY}
+        expected_contract = ResponseContract if discovery else MutationResponseContract
+        if self.response_contract is not None and not isinstance(self.response_contract, expected_contract):
+            raise ValueError(f"ToolDeclaration({self.name!r}) requires a {expected_contract.__name__}.")
 
         if not isinstance(self.binding, ToolArgumentBinding):
             raise TypeError(f"ToolDeclaration({self.name!r}).binding must be a ToolArgumentBinding.")

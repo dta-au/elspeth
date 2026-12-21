@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
+from elspeth.contracts.composer_audit import SchemaViolation, SchemaViolationCode, ToolArgumentErrorCategory
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.secrets import ResolvedSecret, SecretInventoryItem
 from elspeth.web.catalog.policy_view import PolicyCatalogView
@@ -261,7 +261,11 @@ def test_secret_context_refusal_precedes_model_admission(tool: str, via_dispatch
     state = _state()
     missing = replace(context, secret_service=None, user_id=None)
     if via_dispatch:
-        result = execute_tool(tool, {}, state, missing.catalog, plugin_snapshot=missing.plugin_snapshot)
+        with pytest.raises(ToolArgumentError) as malformed:
+            execute_tool(tool, {}, state, missing.catalog, plugin_snapshot=missing.plugin_snapshot)
+        assert malformed.value.code == "schema_validation"
+        arguments = {"name": "ROUTE_REF"} if tool == "validate_secret_ref" else _wire_arguments("source")
+        result = execute_tool(tool, arguments, state, missing.catalog, plugin_snapshot=missing.plugin_snapshot)
     else:
         result = call_declared_tool(tool, {}, state, missing)
     assert not result.success
@@ -294,12 +298,21 @@ def test_secret_model_admission_preserves_argument_error_fields(
             )
         else:
             call_declared_tool(tool, {}, _state(), context)
-    assert ArgumentErrorFields.from_error(caught.value) == ArgumentErrorFields(
-        f"{tool} arguments",
-        expectation,
-        "ValidationError",
-        ToolArgumentErrorCategory.MODEL_VALIDATION,
-    )
+    if via_dispatch:
+        required = ("name",) if tool == "validate_secret_ref" else ("name", "target", "option_key")
+        expected = ArgumentErrorFields(
+            f"{tool} arguments",
+            expectation,
+            "invalid_schema",
+            ToolArgumentErrorCategory.SCHEMA_SHAPE,
+            "schema_validation",
+            tuple(SchemaViolation((field,), SchemaViolationCode.MISSING) for field in required),
+        )
+    else:
+        expected = ArgumentErrorFields(
+            f"{tool} arguments", expectation, "ValidationError", ToolArgumentErrorCategory.MODEL_VALIDATION, "model_validation"
+        )
+    assert ArgumentErrorFields.from_error(caught.value) == expected
 
 
 def test_missing_context_does_not_reorder_argument_admission(context: ToolContext) -> None:

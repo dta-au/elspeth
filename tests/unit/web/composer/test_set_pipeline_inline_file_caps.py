@@ -1,6 +1,6 @@
 """set_pipeline: inline files written by the call meet the per-file cap and the pipeline total.
 
-The refusal keeps its public code (``BLOB_QUOTA_EXCEEDED``) and now says which
+The refusal keeps its public code (``blob_quota_exceeded``) and now says which
 limit was hit, with the figures.
 """
 
@@ -65,7 +65,7 @@ def _size_refusals(candidate: Any) -> list[tuple[str | None, str]]:
     return [
         (entry.rejected_component, entry.message)
         for entry in candidate.result.validation.errors
-        if entry.error_code == "BLOB_QUOTA_EXCEEDED"
+        if entry.error_code == "blob_quota_exceeded"
     ]
 
 
