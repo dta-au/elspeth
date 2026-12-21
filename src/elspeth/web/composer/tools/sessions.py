@@ -32,7 +32,7 @@ from elspeth.core.blobs_inline import BLOB_INLINE_AGGREGATE_BYTE_CAP, BLOB_INLIN
 from elspeth.core.canonical import stable_hash
 from elspeth.web.blobs.protocol import BlobQuotaExceededError
 from elspeth.web.composer.authority_hashing import composer_authority_hash
-from elspeth.web.composer.graph_recovery import qualify_editable_checkpoint
+from elspeth.web.composer.graph_recovery import dangling_edge_ids, qualify_editable_checkpoint
 from elspeth.web.composer.inline_prompt_limit import inline_prompt_refusal_message, new_long_inline_prompt
 from elspeth.web.composer.path_canonicalization import canonical_sink_local_paths
 from elspeth.web.composer.pipeline_custody import finalize_pipeline_custody_sync, prepare_pipeline_custody, prompt_call_arguments_hash
@@ -795,7 +795,7 @@ def _build_set_pipeline_candidate(
         #
         # ``rejected_component`` is the validation-component ref this
         # rejection is ABOUT (``source`` / ``source:<name>`` / ``node:<id>`` /
-        # ``output:<name>``), keyword-required so a whole-candidate rejection
+        # ``edge:<id>`` / ``output:<name>``), keyword-required so a whole-candidate rejection
         # says ``None`` out loud. It rides on the leading entry AND mints the
         # message prefix, so prose and stamp cannot disagree — the same
         # explicit-at-the-construction-site carrying `plugin_identity` uses
@@ -2009,7 +2009,7 @@ def _build_set_pipeline_candidate(
             out_collision_error = validate_composer_file_sink_collision_policy(
                 out_plugin,
                 out_options,
-                require_explicit=data_dir is not None,
+                require_explicit=context.explicit_file_sink_policy_required,
             )
             validation_error = out_prevalidation if out_prevalidation is not None else out_collision_error
             if validation_error is not None:
@@ -2088,7 +2088,7 @@ def _build_set_pipeline_candidate(
         out_collision_error = validate_composer_file_sink_collision_policy(
             out_plugin,
             out_options,
-            require_explicit=data_dir is not None,
+            require_explicit=context.explicit_file_sink_policy_required,
         )
         if out_collision_error is not None:
             _record_component_rejection(
@@ -2294,6 +2294,23 @@ def _build_set_pipeline_candidate(
     qualification = qualify_editable_checkpoint(new_state)
     if not qualification.eligible:
         reason = qualification.reason_codes[0]
+        if reason == "edge_unknown_node":
+            # Only the live author can receive these IDs. Stored checkpoint
+            # qualification reports categories without any candidate values.
+            for edge_id in dangling_edge_ids(new_state):
+                _record_component_rejection(
+                    _failure_result(
+                        state,
+                        "The edge references an unknown endpoint (edge_unknown_node). "
+                        "Correct its endpoints or remove it and resubmit set_pipeline.",
+                        error_code=reason,
+                        rejected_component=f"edge:{edge_id}",
+                    )
+                )
+            rejected = _collected_component_failure()
+            if rejected is None:
+                raise AuditIntegrityError("Checkpoint qualification lost the rejected edge")
+            return rejected
         return _failure_result(
             state,
             f"The replacement graph is not editable ({', '.join(qualification.reason_codes)}). "

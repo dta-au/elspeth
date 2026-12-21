@@ -3765,6 +3765,7 @@ async def _plan_pipeline_inner(
         plugin_snapshot=plugin_snapshot,
         data_dir=custody_config.data_dir,
         require_data_dir_for_paths=True,
+        require_explicit_file_sink_policy=True,
         session_engine=custody_config.session_engine,
         session_id=originating_message.session_id,
         session_operation_context=custody_config.session_operation_context,

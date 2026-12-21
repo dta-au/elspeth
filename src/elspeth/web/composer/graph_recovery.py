@@ -158,6 +158,15 @@ def _reconstruct_checkpoint_shapes(state: CompositionState) -> CompositionState:
     return reconstructed
 
 
+def dangling_edge_ids(state: CompositionState) -> tuple[str, ...]:
+    """Identify each edge needing repair once, in candidate order."""
+    # The default source slot stays addressable in an unfinished draft.
+    node_ids = {node.id for node in state.nodes}
+    valid_from = node_ids | set(state.sources) | {"source"}
+    valid_to = node_ids | {output.name for output in state.outputs}
+    return tuple(edge.id for edge in state.edges if edge.from_node not in valid_from or edge.to_node not in valid_to)
+
+
 def _checkpoint_identity_failures(state: CompositionState) -> tuple[str, ...]:
     """Check intrinsic identities and editor references, allowing partial drafts."""
     failures: set[str] = set()
@@ -191,14 +200,10 @@ def _checkpoint_identity_failures(state: CompositionState) -> tuple[str, ...]:
             failures.add("structural_node_plugin_forbidden")
         if queue_node_contract_error(node) is not None:
             failures.add("queue_shape_invalid")
-    # The default source slot stays addressable in an unfinished draft.
-    valid_from = source_names | node_ids | {"source"}
-    valid_to = node_ids | output_names
-    for edge in state.edges:
-        if not edge.id or not edge.id.strip():
-            failures.add("edge_id_invalid")
-        if edge.from_node not in valid_from or edge.to_node not in valid_to:
-            failures.add("edge_unknown_node")
+    if any(not edge.id.strip() for edge in state.edges):
+        failures.add("edge_id_invalid")
+    if dangling_edge_ids(state):
+        failures.add("edge_unknown_node")
     return tuple(sorted(failures))
 
 

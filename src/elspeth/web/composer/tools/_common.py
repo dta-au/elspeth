@@ -1593,11 +1593,13 @@ def rejected_component_ref(component_type: str, component_id: str) -> str:
 def rejected_component_prefix(rejected_component: str) -> str:
     """The message prefix a set_pipeline rejection about one component carries.
 
-    ``Source '<name>': `` / ``Node '<id>': `` / ``Output '<name>': `` — the
-    same prose the per-component loops used to hand-write beside the stamp.
+    Use the same component identity for the human-readable label and the
+    structured validation reference.
     """
     if rejected_component.startswith("node:"):
         return f"Node '{rejected_component.removeprefix('node:')}': "
+    if rejected_component.startswith("edge:"):
+        return f"Edge '{rejected_component.removeprefix('edge:')}': "
     if rejected_component.startswith("output:"):
         return f"Output '{rejected_component.removeprefix('output:')}': "
     if rejected_component == "source":
@@ -3916,6 +3918,8 @@ class ToolContext:
         require_data_dir_for_paths: Fail closed when a source-local path
             option appears without ``data_dir``. Enabled for audited web/LLM
             dispatches.
+        require_explicit_file_sink_policy: Require an explicit mode and
+            collision policy even when dispatch has no Web data directory.
         session_engine: SQLAlchemy engine for the session database. Required
             for blob tools to perform synchronous lookups; ``None`` for
             non-session callers.
@@ -3988,6 +3992,7 @@ class ToolContext:
     data_dir: str | None = None
     mcp_root_authority: McpConfiguredRootAuthority | None = None
     require_data_dir_for_paths: bool = False
+    require_explicit_file_sink_policy: bool = field(default=False, kw_only=True)
     session_engine: Engine | None = None
     session_id: str | None = None
     current_state_id: str | None = None
@@ -4015,6 +4020,8 @@ class ToolContext:
 
     def __post_init__(self) -> None:
         require_mcp_root_context(self.mcp_root_authority, data_dir=self.data_dir, session_id=self.session_id)
+        if type(self.require_explicit_file_sink_policy) is not bool:
+            raise TypeError("require_explicit_file_sink_policy must be a bool")
         if self.mcp_root_authority is not None and (
             self.data_dir is not None
             or self.session_engine is not None
@@ -4024,6 +4031,11 @@ class ToolContext:
             or self.effect_origin is not None
         ):
             raise ValueError("MCP root authority cannot carry Web session custody")
+
+    @property
+    def explicit_file_sink_policy_required(self) -> bool:
+        """A direct caller may tighten admission but cannot relax rooted writes."""
+        return self.require_explicit_file_sink_policy or self.data_dir is not None or self.mcp_root_authority is not None
 
     @property
     def executing_proposal_id(self) -> str | None:

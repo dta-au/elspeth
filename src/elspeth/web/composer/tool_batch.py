@@ -1866,6 +1866,7 @@ async def run_tool_batch(
                     plugin_snapshot=ctx.plugin_snapshot,
                     data_dir=ctx.custody.data_dir,
                     require_data_dir_for_paths=True,
+                    require_explicit_file_sink_policy=True,
                     session_engine=ctx.custody.session_engine,
                     session_id=session_id,
                     session_operation_context=ctx.session_operation_context,
@@ -2000,6 +2001,7 @@ async def run_tool_batch(
                             plugin_snapshot=ctx.plugin_snapshot,
                             data_dir=ctx.custody.data_dir,
                             require_data_dir_for_paths=True,
+                            require_explicit_file_sink_policy=True,
                             session_engine=ctx.custody.session_engine,
                             session_id=session_id,
                             session_operation_context=ctx.session_operation_context,
@@ -2268,6 +2270,7 @@ async def run_tool_batch(
                             plugin_snapshot=ctx.plugin_snapshot,
                             data_dir=ctx.custody.data_dir,
                             require_data_dir_for_paths=True,
+                            require_explicit_file_sink_policy=True,
                             session_engine=ctx.custody.session_engine,
                             session_id=session_id,
                             session_operation_context=ctx.session_operation_context,
@@ -2336,6 +2339,7 @@ async def run_tool_batch(
                         effect_origin=None,
                         validate_arguments=True,
                         require_data_dir_for_paths=True,
+                        require_explicit_file_sink_policy=True,
                         raise_schema_argument_errors=True,
                     )
                     preview_result = await _finalize_completed_incremental_mutation(
@@ -3399,6 +3403,7 @@ async def run_tool_batch(
                 ),
                 validate_arguments=True,
                 require_data_dir_for_paths=True,
+                require_explicit_file_sink_policy=True,
                 raise_schema_argument_errors=True,
                 _interpretation_requirements_are_internal=_interpretation_requirements_are_internal,
             )

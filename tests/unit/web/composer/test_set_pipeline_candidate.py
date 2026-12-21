@@ -277,6 +277,25 @@ def test_rejected_candidate_reports_only_the_real_error_not_stale_state(tmp_path
     assert [entry.error_code for entry in result.validation.errors] == ["plugin_options_invalid"]
 
 
+def test_replacement_reports_each_dangling_edge_once_without_its_unknown_endpoints(tmp_path: Path) -> None:
+    args = _linear_args(tmp_path)
+    args["edges"] = [
+        {"id": "left", "from_node": "unknown_origin", "to_node": "unknown_target", "edge_type": "on_success"},
+        {"id": "right", "from_node": "source", "to_node": "unknown_target", "edge_type": "on_success"},
+    ]
+    state = _empty_state()
+    result = build_set_pipeline_candidate(args, state, _trained_context(data_dir=tmp_path)).result
+    assert result.success is False
+    assert result.updated_state is state
+    assert [(entry.error_code, entry.rejected_component) for entry in result.validation.errors] == [
+        ("edge_unknown_node", "edge:left"),
+        ("edge_unknown_node", "edge:right"),
+    ]
+    for entry in result.validation.errors:
+        assert "unknown_origin" not in entry.message
+        assert "unknown_target" not in entry.message
+
+
 def test_blob_binding_context_refusal_does_not_report_saved_graph_errors(tmp_path: Path) -> None:
     args = _linear_args(tmp_path)
     args["source"]["blob_id"] = "11111111-1111-4111-8111-111111111111"

@@ -50,8 +50,17 @@ from tests.unit.web.composer.tool_dictionary.web_cases import WebStep, _argument
 from tests.unit.web.sessions.test_routes import _APP_SESSION_ENGINES, _make_app, _save_test_composition_state
 
 _TOOL = ToolId("set_metadata")
-_IDS = ("call_extra", "call_corrected")
 _UNCHANGED = "The pipeline is unchanged; no proposal was submitted for approval."
+
+
+def _invalid_arguments(refusal: str, strict: bool) -> dict[str, Any]:
+    if refusal == "extra":
+        return _arguments("set_metadata", "extra", strict)
+    if refusal == "blank-name":
+        return {"patch": {"name": "   ", "description": None} if strict else {"name": "   "}}
+    if refusal == "invalid-description":
+        return {"patch": {"name": None, "description": 42} if strict else {"description": 42}}
+    raise ValueError("unknown metadata refusal")
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,12 +114,15 @@ class ApprovalRun:
     corrected: WebStep
     preview: ToolResult
     replay: ToolResult | None
+    refusal: str
 
     def observation(self) -> VariantObservation:
         """Only the provider turn has Web tool invocations. Decisions are session events."""
         dialect = self.surface.member.dialect
         assert dialect is not None
         case = f"approval-{self.decision}"
+        if self.refusal != "extra":
+            case += f"-{self.refusal}"
         ref = ObservationRef(_TOOL, case, f"web.{dialect.value}")
         return VariantObservation(ref, self.surface, (self.refused.observation(), self.corrected.observation()))
 
@@ -131,10 +143,17 @@ class ApprovalRun:
 
 
 async def _compose(
-    composer: ComposerServiceImpl, sessions: SessionServiceImpl, sid: UUID, before: CompositionState, base: Checkpoint, equal: bool
+    composer: ComposerServiceImpl,
+    sessions: SessionServiceImpl,
+    sid: UUID,
+    before: CompositionState,
+    base: Checkpoint,
+    equal: bool,
+    fault: str,
 ) -> tuple[WebStep, WebStep, ToolResult, Checkpoint]:
     strict = composer._planner_dialect is ToolContractDialect.OPENAI_STRICT
-    bad = _arguments("set_metadata", "extra", strict)
+    ids = (f"call_{fault}", "call_corrected")
+    bad = _invalid_arguments(fault, strict)
     if equal:
         bad["patch"]["name"] = before.metadata.name
     calls: list[dict[str, Any]] = []
@@ -148,13 +167,18 @@ async def _compose(
         calls.append(deepcopy({"messages": kwargs["messages"], "tools": kwargs["tools"]}))
         snapshots.append(await _checkpoint(sessions, sid))
         if index == 0:
-            return _tool_batch_response((_IDS[0], "set_metadata", bad))
-        feedback = json.loads(_feedback(kwargs["messages"], _IDS[index - 1])[0].text)
+            return _tool_batch_response((ids[0], "set_metadata", bad))
+        feedback = json.loads(_feedback(kwargs["messages"], ids[index - 1])[0].text)
         if index == 1:
-            assert feedback == _extra_refusal("set_metadata", strict)
-            repaired = dict(bad)
-            del repaired["extra"]
-            return _tool_batch_response((_IDS[1], "set_metadata", repaired))
+            assert feedback["success"] is False
+            assert snapshots[1] == base
+            if fault == "extra":
+                assert feedback == _extra_refusal("set_metadata", strict)
+                repaired = dict(bad)
+                del repaired["extra"]
+            else:
+                repaired = _arguments("set_metadata", "rename", strict)
+            return _tool_batch_response((ids[1], "set_metadata", repaired))
         assert index == 2
         if not equal:
             assert "until the user accepts or rejects" in feedback["data"]["message"]
@@ -220,7 +244,7 @@ async def _compose(
     entries = _persisted_assistant_entries(composer, str(sid))
     steps = []
     diagnostics = [item for item in stored if item.status != "provider_request"]
-    for index, (call_id, dispatch, diagnostic) in enumerate(zip(_IDS, batches, diagnostics, strict=True)):
+    for index, (call_id, dispatch, diagnostic) in enumerate(zip(ids, batches, diagnostics, strict=True)):
         (function,) = [tool["function"] for tool in calls[index]["tools"] if tool["function"]["name"] == "set_metadata"]
         (invocation,) = dispatch.private_invocations
         (outcome,) = dispatch.tool_outcomes
@@ -244,7 +268,7 @@ async def _compose(
     if not equal:
         (row,) = await sessions.list_composition_proposals(sid)
         assert row.user_message_id == message.id and str(row.base_state_id) == base.head
-        assert row.tool_call_id == _IDS[1] and row.tool_name == "set_metadata"
+        assert row.tool_call_id == ids[1] and row.tool_name == "set_metadata"
         assert deep_thaw(row.arguments_json) == json.loads(admission)
         assert row.tool_arguments_hash == stable_hash(json.loads(admission))
     return steps[0], steps[1], preview, snapshots[2]
@@ -290,9 +314,13 @@ async def _decide(
         return await _checkpoint(sessions, sid), None
 
 
-async def run_approval_case(snapshot: RegistrarSnapshot, root: Path, dialect: ToolContractDialect, decision: str) -> ApprovalRun:
+async def run_approval_case(
+    snapshot: RegistrarSnapshot, root: Path, dialect: ToolContractDialect, decision: str, *, refusal: str = "extra"
+) -> ApprovalRun:
     if decision not in {"accept", "reject", "stale", "equal"}:
         raise ValueError("unknown approval decision")
+    if refusal != "extra" and decision != "accept":
+        raise ValueError("paired metadata refusal requires corrected acceptance")
     name = _TOOL.value
     record = InventoryRecord(
         _TOOL, snapshot.origins()[name], dict(snapshot.declared_kinds)[name], (), eligibility_for(snapshot, name).members
@@ -347,11 +375,11 @@ async def run_approval_case(snapshot: RegistrarSnapshot, root: Path, dialect: To
         initial = await _save_test_composition_state(sessions, sid, seed, provenance="session_seed")
         base = await _checkpoint(sessions, sid)
         refused, corrected, preview, waiting = await _compose(
-            composer, sessions, sid, state_from_record(initial), base, decision == "equal"
+            composer, sessions, sid, state_from_record(initial), base, decision == "equal", refusal
         )
         settled, replay = await _decide(client, sessions, sid, seed, waiting, decision)
         assert len(await sessions.get_state_versions(sid)) == (2 if decision in {"accept", "stale"} else 1)
-        return ApprovalRun(surface, decision, base, waiting, settled, refused, corrected, preview, replay)
+        return ApprovalRun(surface, decision, base, waiting, settled, refused, corrected, preview, replay, refusal)
 
 
 def assert_approval_meaning(run: ApprovalRun) -> None:
@@ -365,15 +393,17 @@ def assert_approval_meaning(run: ApprovalRun) -> None:
     for index, step in enumerate((run.refused, run.corrected)):
         step.check_reload()
         inv = step.invocation
-        assert inv.actor == "composer-web:user-alice" and inv.tool_call_id == _IDS[index]
+        assert inv.actor == "composer-web:user-alice" and inv.tool_call_id == (f"call_{run.refusal}", "call_corrected")[index]
         assert inv.version_before == base.version and step.before == step.after == run.refused.before
         assert step.before.version == base.version and step.before.metadata == base.metadata
         assert step.resources.pending_proposals == (base.pending, waiting.pending if index else base.pending)
         assert step.wire.blocks[0].role == "tool" and step.wire.blocks[0].call_id == inv.tool_call_id
-        assert step.wire.strict_stamp is (True if strict else None) and step.wire.wire_conformant is bool(index)
+        assert step.wire.strict_stamp is (True if strict else None)
+        assert step.wire.wire_conformant is (index == 1 or run.refusal == "blank-name")
         assert inv.private_authoring is not None
-        expected = _arguments("set_metadata", "rename" if index else "extra", strict)
-        expected["patch"]["name"] = target
+        expected = _arguments("set_metadata", "rename", strict) if index else _invalid_arguments(run.refusal, strict)
+        if equal:
+            expected["patch"]["name"] = target
         assert inv.private_authoring.raw_arguments == json.dumps(expected)
         assert inv.result_canonical is not None
         recorded = json.loads(inv.result_canonical)
@@ -386,13 +416,33 @@ def assert_approval_meaning(run: ApprovalRun) -> None:
         else:
             assert feedback == recorded
     err = run.refused.actual
-    assert type(err) is ToolArgumentError and err.category is ToolArgumentErrorCategory.SCHEMA_SHAPE
-    assert err.code == "schema_validation" and err.schema_violations == (
-        SchemaViolation((), SchemaViolationCode.UNEXPECTED, remove_root_extras=True),
-    )
+    assert type(err) is ToolArgumentError
+    if run.refusal == "blank-name":
+        assert err.category is ToolArgumentErrorCategory.MODEL_VALIDATION and err.code == "invalid_metadata_name"
+        assert err.schema_violations == (SchemaViolation(("patch", "name"), SchemaViolationCode.INVALID_VALUE),)
+        body = {
+            "success": False,
+            "error_code": "invalid_metadata_name",
+            "error": "Tool 'set_metadata' requires a nonblank patch.name.",
+            "validation_errors": [{"loc": ["patch", "name"], "msg": "Value is invalid", "type": "invalid_value"}],
+        }
+    else:
+        assert err.category is ToolArgumentErrorCategory.SCHEMA_SHAPE and err.code == "schema_validation"
+        if run.refusal == "extra":
+            assert err.schema_violations == (SchemaViolation((), SchemaViolationCode.UNEXPECTED, remove_root_extras=True),)
+            body = _extra_refusal("set_metadata", strict)
+        else:
+            assert run.refusal == "invalid-description"
+            assert err.schema_violations == (SchemaViolation(("patch", "description"), SchemaViolationCode.INVALID_TYPE),)
+            body = {
+                "success": False,
+                "error_code": "schema_validation",
+                "error": "Tool 'set_metadata' arguments do not match the declared schema.",
+                "validation_errors": [{"loc": ["patch", "description"], "msg": "Value has invalid type", "type": "invalid_type"}],
+            }
     assert run.refused.invocation.status is ComposerToolStatus.ARG_ERROR and run.refused.admitted is None
     assert run.refused.invocation.error_category is err.category and run.refused.invocation.version_after is None
-    assert run.refused.wire.blocks[0].text == json.dumps(_extra_refusal("set_metadata", strict))
+    assert run.refused.wire.blocks[0].text == json.dumps(body)
     assert run.corrected.admitted is not None and json.loads(run.corrected.admitted) == semantic
     assert run.corrected.invocation.status is ComposerToolStatus.SUCCESS and run.corrected.invocation.version_after == base.version
     # The raw handler builds a candidate revision even for an equal patch.

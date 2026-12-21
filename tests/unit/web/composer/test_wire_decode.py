@@ -33,6 +33,7 @@ from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.redaction import GetBlobContentArgumentsModel
 from elspeth.web.composer.state import NodeSpec
+from elspeth.web.composer.tool_error_payloads import arg_error_payload
 from elspeth.web.composer.tools._dispatch import (
     _TOOL_SCHEMA_BY_NAME,
     _validate_tool_arguments,
@@ -526,16 +527,22 @@ def test_decode_rejects_a_malformed_set_pipeline_envelope(dialect: ToolContractD
     assert info.value.category is ToolArgumentErrorCategory.WIRE_ENVELOPE
 
 
-def test_the_envelope_rejection_keeps_todays_argument_text() -> None:
-    """The fields match the compose loop's pre-dispatch envelope rejection (``tool_batch``)."""
-    from elspeth.web.composer.tool_batch import _pre_dispatch_argument_error
-
+@pytest.mark.parametrize("dialect", [NONE, STRICT])
+def test_the_envelope_rejection_preserves_argument_text_and_wire_repair(dialect: ToolContractDialect) -> None:
+    """The compose loop renders the decoder's exception with the offered wire tool."""
     with pytest.raises(ToolArgumentError) as info:
-        decode_wire_arguments("set_pipeline", NONE, {})
-    today = _pre_dispatch_argument_error("set_pipeline", ToolArgumentErrorCategory.WIRE_ENVELOPE)
-
-    assert str(info.value) == str(today)
-    assert info.value.category is today.category
+        decode_wire_arguments("set_pipeline", dialect, {})
+    assert str(info.value) == (
+        "'set_pipeline arguments' must be object conforming to SetPipelineArgumentsModel. "
+        "Match the tool's declared JSON types. Supply object and array fields as actual JSON objects and arrays, "
+        "not strings containing JSON., got invalid_schema"
+    )
+    assert info.value.category is ToolArgumentErrorCategory.WIRE_ENVELOPE
+    assert arg_error_payload(info.value, "set_pipeline", wire_tool=_WIRE_TOOL_DEFS[dialect]["set_pipeline"]) == {
+        "success": False,
+        "error_code": "invalid_wire_envelope",
+        "error": "Tool 'set_pipeline' arguments must contain exactly one 'pipeline' object field.",
+    }
 
 
 # ---------------------------------------------------------------- names (D17)

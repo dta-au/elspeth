@@ -602,6 +602,7 @@ async def accept_composition_proposal(
                         effect_origin=ProposalAcceptance(proposal.id),
                         validate_arguments=True,
                         require_data_dir_for_paths=True,
+                        require_explicit_file_sink_policy=True,
                     ),
                     state=legacy_cancellations,
                 )
