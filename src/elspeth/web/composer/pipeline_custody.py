@@ -119,8 +119,11 @@ def inline_custody_manifest_redaction_input(arguments: Mapping[str, Any]) -> dic
 
 
 def _contains_inline_blob(value: Any) -> bool:
+    """Find leftover inline content, treating a JSON null as an absent binding."""
     if type(value) is dict:
-        return "inline_blob" in value or any(_contains_inline_blob(child) for child in value.values())
+        if "inline_blob" in value and value["inline_blob"] is not None:
+            return True
+        return any(_contains_inline_blob(child) for child in value.values())
     if type(value) is list:
         return any(_contains_inline_blob(child) for child in value)
     return False
@@ -268,7 +271,7 @@ def prepare_pipeline_custody(
         if type(inline_blob) is not dict:
             raise AuditIntegrityError("Pipeline custody requires canonical source.inline_blob arguments")
         _validate_prepared_inline_blob(inline_blob, prepared)
-        if "blob_id" in source:
+        if "blob_id" in source and source["blob_id"] is not None:
             raise AuditIntegrityError("Pipeline custody refuses source arguments containing both blob_id and inline_blob")
         options = source["options"] if "options" in source else None
         if options is not None and type(options) is not dict:

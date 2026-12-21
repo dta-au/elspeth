@@ -28,10 +28,7 @@ from pathlib import Path
 from typing import TypedDict
 from uuid import UUID
 
-from sqlalchemy import Engine, create_engine, text
-from sqlalchemy.exc import ArgumentError, NoSuchModuleError
-
-from elspeth.contracts.database_url import InvalidDatabaseURL, parse_database_url
+from sqlalchemy import Engine, text
 
 from ._acceptance_common.compatibility_gate import compatibility_record_gate
 from ._acceptance_common.compatibility_gate import main as _compatibility_gate_main
@@ -74,6 +71,7 @@ from ._azure_container_apps_acceptance.controller import (
     RoleRevocationPartition,
     SqlReader,
     SqlSession,
+    create_postgres_engine,
     label_url,
     require_even_label_split,
 )
@@ -201,31 +199,7 @@ def _required_env(env: Mapping[str, str], name: str) -> str:
 
 
 def _engine(env: Mapping[str, str], name: str) -> Engine:
-    """Build a PostgreSQL engine, preserving lookup failures for supported dialects.
-
-    Refuse unsupported drivers, invalid URLs, other backends, invalid engine
-    arguments and engine plugin lookup failures by variable name.
-    """
-
-    reason = None
-    try:
-        resolving_dialect = False
-        url = parse_database_url(_required_env(env, name))
-        if url.get_backend_name() == "postgresql":
-            resolving_dialect = True
-            url.get_dialect()
-            resolving_dialect = False
-            return create_engine(url, pool_pre_ping=True)
-    except NoSuchModuleError:
-        if resolving_dialect:
-            raise
-    except InvalidDatabaseURL as error:
-        reason = error.reason
-    except (ArgumentError, ValueError):
-        pass
-
-    # Let the handler exit so the named refusal has no SQLAlchemy context.
-    raise AcceptanceCheckError("env_validate", cause_fields=(name,), database_url_reason=reason)
+    return create_postgres_engine(_required_env(env, name), variable_name=name)
 
 
 def _session_factory(engine: Engine) -> Callable[[], SqlSession]:

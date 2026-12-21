@@ -213,6 +213,36 @@ def _make_basic_transform_options() -> dict[str, Any]:
     }
 
 
+@respx.mock
+@pytest.mark.parametrize("work_limit", [None, 8])
+def test_web_scrape_markdown_deep_page(mock_ctx: PluginContext, monkeypatch: pytest.MonkeyPatch, work_limit: int | None) -> None:
+    html = "<div>" * 300 + "deep page" + "</div>" * 300
+    respx.get(f"https://{_TEST_IP}:443/deep").respond(200, text=html, headers={"content-type": "text/html"})
+    options = _make_basic_transform_options()
+    options["format"] = "markdown"
+    if work_limit is not None:
+        monkeypatch.setattr("elspeth.plugins.transforms.web_scrape_markdown.MAX_MARKDOWN_WORK", work_limit)
+    transform = WebScrapeTransform(options)
+    transform.on_start(mock_ctx)
+    try:
+        with patch("socket.getaddrinfo", _mock_getaddrinfo()):
+            result = transform.process(make_pipeline_row({"url": "https://example.com/deep"}), mock_ctx)
+    finally:
+        transform.close()
+
+    if work_limit is None:
+        assert result.status == "success" and result.row["response_text"].strip() == "deep page"
+    else:
+        assert result.status == "error" and result.reason is not None
+        assert not result.retryable
+        assert result.reason["reason"] == "content_extraction_failed"
+        assert result.reason["error_type"] == "ValueError"
+        assert (
+            result.reason["error"]
+            == f"Markdown conversion exceeds work limit of {work_limit} characters. Request a smaller page or use text output."
+        )
+
+
 def _make_post_transform(*, format: str = "raw", max_request_body_bytes: int = 1024) -> WebScrapeTransform:
     options = _make_basic_transform_options()
     options["format"] = format
@@ -1474,14 +1504,14 @@ def test_web_scrape_extract_content_exception_returns_error(mock_ctx):
         patch("socket.getaddrinfo", _mock_getaddrinfo()),
         patch(
             "elspeth.plugins.transforms.web_scrape.extract_content",
-            side_effect=RuntimeError("html2text internal error"),
+            side_effect=RuntimeError("markdownify internal error"),
         ),
     ):
         result = transform.process(make_pipeline_row({"url": "https://example.com/bad"}), mock_ctx)
 
     assert result.status == "error"
     assert result.reason["reason"] == "content_extraction_failed"
-    assert "html2text internal error" in result.reason["error"]
+    assert "markdownify internal error" in result.reason["error"]
     assert result.reason["error_type"] == "RuntimeError"
     # The URL is row data: the reason never names it (C3).
     assert "url" not in result.reason
@@ -1492,7 +1522,7 @@ def test_web_scrape_extract_content_exception_returns_error(mock_ctx):
 def test_web_scrape_extract_content_tier3_valueerror_returns_error(mock_ctx):
     """Tier 3 boundary: ValueError from extract_content (wrapping library exceptions) returns error.
 
-    extract_content() catches AttributeError/TypeError from BeautifulSoup/html2text
+    extract_content() catches AttributeError/TypeError from BeautifulSoup/markdownify
     on malformed HTML and re-raises as ValueError. The caller catches ValueError
     and returns TransformResult.error() — pipeline continues, row is quarantined.
     """

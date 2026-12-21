@@ -72,6 +72,7 @@ startup_modules = dict(sys.modules)
 # The interpreter loaded these modules before the program under test ran.
 # Bind the environment's startup modules by identity so later controls still apply.
 import importlib.abc
+import importlib.util
 import json
 import os
 import site
@@ -232,11 +233,22 @@ class ProfileExtensionLoader(ExtensionFileLoader):
         record_native_fileless_children(before, self)
 
 class ProfileImportFinder(importlib.abc.MetaPathFinder):
+    def __init__(self):
+        self.rejected = {}
+
     def find_spec(self, fullname, path=None, target=None):
         for finder in original_finders:
             spec = finder.find_spec(fullname, path, target)
             if spec is not None:
-                require_profile(fullname, spec, finder=finder)
+                try:
+                    require_profile(fullname, spec, finder=finder)
+                except ModuleNotFoundError as exc:
+                    if exc.name != fullname:
+                        raise
+                    # This is the sole finder. Returning None makes an optional
+                    # probe see absence and lets Python reject an actual import.
+                    self.rejected[fullname] = str(exc)
+                    return None
                 if type(spec.loader) is ExtensionFileLoader:
                     spec.loader = ProfileExtensionLoader(fullname, spec.loader.path)
                 return spec
@@ -316,7 +328,8 @@ if fileless_child is not None:
             sys.modules[owner.__name__] = owner
 check_loaded_modules()
 original_finders = tuple(sys.meta_path)
-sys.meta_path[:] = [ProfileImportFinder()]
+profile_finder = ProfileImportFinder()
+sys.meta_path[:] = [profile_finder]
 print(json.dumps({"finder_armed": True}), flush=True)
 if stdlib_symlink is not None:
     control = Path(stdlib_symlink)
@@ -332,12 +345,21 @@ if unattributed_module is not None:
     controls.append(control.stem)
 if "opentelemetry.exporter.prometheus" in controls:
     importlib.import_module("opentelemetry.exporter")
+assert importlib.util.find_spec("h11") is not None
+if "psycopg" in allowed:
+    assert importlib.util.find_spec("psycopg") is not None
+else:
+    controls.append("psycopg")
 for blocked_control in controls:
+    # Prove each operation rejected an installed module independently.
+    expected = f"outside dependency profile: {blocked_control}"
+    assert importlib.util.find_spec(blocked_control) is None, blocked_control
+    assert profile_finder.rejected.pop(blocked_control) == expected
     try:
         importlib.import_module(blocked_control)
     except ModuleNotFoundError as exc:
         assert exc.name == blocked_control
-        assert str(exc) == f"outside dependency profile: {blocked_control}"
+        assert profile_finder.rejected.pop(blocked_control) == expected
     else:
         raise AssertionError(f"import finder did not block {blocked_control}")
 
@@ -424,11 +446,11 @@ def _run_startup(
     elif target == "composer-mcp":
         distributions = _profile_distributions(("mcp", "webui"))
         assert {"jinja2", "mcp", "starlette"} <= distributions
-        assert "pytest" not in distributions
+        assert {"pytest", "psycopg"}.isdisjoint(distributions)
         controls = ["pytest"]
     else:
         distributions = _profile_distributions(())
-        assert {"jinja2", "starlette", "opentelemetry-exporter-prometheus"}.isdisjoint(distributions)
+        assert {"jinja2", "starlette", "opentelemetry-exporter-prometheus", "psycopg"}.isdisjoint(distributions)
         assert "opentelemetry-api" in distributions
         controls = ["jinja2", "starlette", "opentelemetry.exporter.prometheus"]
     assert {"sqlalchemy", "pydantic"} <= distributions

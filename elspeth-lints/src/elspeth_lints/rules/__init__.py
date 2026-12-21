@@ -20,6 +20,7 @@ from elspeth_lints.rules.manifest import CONTRACT_MANIFEST_RULE, SYMBOL_INVENTOR
 from elspeth_lints.rules.masquerade import RULE as MASQUERADE_ATTRIBUTE_PROBES_RULE
 from elspeth_lints.rules.meta_no_new_bespoke_cicd_enforcer import RULE as META_NO_NEW_BESPOKE_CICD_ENFORCER_RULE
 from elspeth_lints.rules.plugin_contract import COMPONENT_TYPE_RULE, OPTIONS_METADATA_RULE, PLUGIN_HASHES_RULE
+from elspeth_lints.rules.supply_chain_dependency_licence_allowlist import RULE as DEPENDENCY_LICENCE_ALLOWLIST_RULE
 from elspeth_lints.rules.trust_boundary import (
     TRUST_BOUNDARY_SCOPE_RULE,
     TRUST_BOUNDARY_TESTS_RULE,
@@ -29,6 +30,7 @@ from elspeth_lints.rules.trust_tier import TIER_MODEL_RULE
 
 BUILTIN_RULES = (
     META_NO_NEW_BESPOKE_CICD_ENFORCER_RULE,
+    DEPENDENCY_LICENCE_ALLOWLIST_RULE,
     MASQUERADE_ATTRIBUTE_PROBES_RULE,
     TIER_MODEL_RULE,
     OPTIONS_METADATA_RULE,
@@ -61,6 +63,7 @@ __all__ = [
     "CATCH_ORDER_RULE",
     "COMPONENT_TYPE_RULE",
     "CONTRACT_MANIFEST_RULE",
+    "DEPENDENCY_LICENCE_ALLOWLIST_RULE",
     "EXCEPTION_CHANNEL_RULE",
     "FREEZE_GUARDS_RULE",
     "FROZEN_ANNOTATIONS_RULE",

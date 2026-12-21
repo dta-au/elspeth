@@ -48,6 +48,7 @@ dependencies = [
     "certifi>=2026.10.19",  # Remove emSign trust roots affected by GHSA-6q48-6c7w-9gw2
     "httpx>=0.28,<1",  # Async HTTP client
     "httpcore>=1.0.9,<2",  # Public backend interfaces for absolute HTTP deadlines
+    "h11==0.16.0",  # Header validation uses h11._headers._field_value_re directly
 
     # Database
     "sqlalchemy>=2.0,<3",  # SQL toolkit and ORM
@@ -90,8 +91,9 @@ dependencies = [
     # PR-discoverability gesture. The rule: if a non-optional unit
     # test references a plugin, that plugin's deps live here.
     "fsspec>=2026.6.0",  # floor for the tokenizers -> huggingface-hub chain (litellm extras): fixes CVE-2026-104851 template execution
-    "html2text>=2024.2.26",  # backs web_scrape + web_scrape_extraction transforms
-    "beautifulsoup4>=4.14,<5",  # paired with html2text in web_scrape
+    "markdownify>=1.2.4,<2",  # backs web_scrape markdown extraction
+    "lxml>=6.2.1,<7",  # shared HTML parser for extraction and pagination
+    "beautifulsoup4>=4.14,<5",  # cleaned web_scrape tree and CSS selection
     "soupsieve>=2.5,<5",  # imported directly to validate CSS selectors in web_scrape extraction and pagination
     "pypdfium2>=5.13,<6",  # backs the pdf_rasterize transform (imported only inside its worker subprocess)
 ]

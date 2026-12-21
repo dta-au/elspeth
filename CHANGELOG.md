@@ -27,6 +27,14 @@ or an image.
 
 ### Upgrade notes
 
+- **Recheck `web_scrape` selectors and Markdown output.** Extraction and
+  pagination now parse HTML with lxml. Omitted end tags can change which
+  sibling a selector matches, and a fragment can now match `body > p`.
+  Review saved pages before comparing output hashes or resuming collection.
+  The new Markdown converter changes whitespace, lists, tables and link
+  formatting. It keeps destinations even for links inside code.
+  Pages exceeding the tree or conversion limits produce a row error. Request
+  a smaller page, or choose text output for a Markdown conversion limit.
 - **Sessions epoch 82 and Landscape epoch 53.** Sessions epoch 82 records
   shared pipeline imports, their files and publication attempts in
   `shared_imports`, `shared_import_files` and `shared_import_attempts`.
@@ -328,10 +336,19 @@ or an image.
 - The release images now ship the Apache-2.0 licence text of the bundled `tokenizers` 0.22.2 dependency, whose
   installed package carries none, at `/usr/share/doc/elspeth/third-party/tokenizers-0.22.2/LICENSE` (root-owned,
   read-only). A test binds the shipped text to its recorded version and digest, and the release workflow checks the
-  text, its owner and mode inside each built image before publishing.
+  text, its owner and mode in the application images.
+- The application and gateway images include a native dependency index and
+  bundled notices under `/usr/share/doc/elspeth/compiled`. The index lists
+  the installed files, references visible in the binaries and additional
+  candidates from the build dependencies. The release workflow checks the
+  generated files against the installed wheels in each selected image.
 
 ### Dependencies
 
+- `web_scrape` replaces html2text with markdownify and adds lxml. The
+  release image builds lxml against Debian's shared XML libraries.
+  CI checks the installed application and gateway dependencies against
+  `config/cicd/dependency_licences.yaml` and still produces both reports.
 - filelock moves to 4.3.3 in the application and gateway locks, for published advisories. A `filelock>=4.3.0` floor in the application's dependency constraints keeps earlier releases out of its lock.
 - The gateway image requires sqlite-libs 3.54.1-r0 or later, for published advisories in the version its pinned base image ships.
 - The release image's runtime base moves to the current distroless Debian 13 image, which carries the fixed C library (libc6 2.41-12+deb13u6) for a published advisory.

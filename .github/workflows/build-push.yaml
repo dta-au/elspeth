@@ -147,7 +147,7 @@ jobs:
         run: |
           set -euo pipefail
           INSTALL_EXTRAS="webui llm aws postgres"
-          LEAN_IMAGE="elspeth-lean-postgres:${IMAGE_SHA}"
+          LEAN_IMAGE="elspeth-lean-postgres:${IMAGE_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           echo "LEAN_IMAGE=$LEAN_IMAGE" >> "$GITHUB_ENV"
           docker build --load \
             --build-arg INSTALL_EXTRAS="$INSTALL_EXTRAS" \
@@ -601,6 +601,8 @@ jobs:
       # own build.
       - name: Determine smoke-test images
         env:
+          PUSH_GHCR: ${{ needs.build-push.outputs.push_ghcr }}
+          PUSH_ACR: ${{ needs.build-push.outputs.push_acr }}
           GHCR_DIGEST: ${{ needs.build-push.outputs.ghcr_digest }}
           GATEWAY_GHCR_DIGEST: ${{ needs.build-push.outputs.gateway_ghcr_digest }}
           ACR_DIGEST: ${{ needs.build-push.outputs.acr_digest }}
@@ -611,6 +613,13 @@ jobs:
           GHCR_IMAGE=""
           ACR_IMAGE=""
           GATEWAY_SMOKE_IMAGE=""
+          if [[ "$PUSH_GHCR" == "true" ]]; then
+            : "${GHCR_DIGEST:?Missing digest for pushed GHCR image}"
+            : "${GATEWAY_GHCR_DIGEST:?Missing digest for pushed GHCR gateway image}"
+          fi
+          if [[ "$PUSH_ACR" == "true" ]]; then
+            : "${ACR_DIGEST:?Missing digest for pushed ACR image}"
+          fi
           if [[ -n "$GHCR_DIGEST" ]]; then
             GHCR_IMAGE="ghcr.io/${REPO_OWNER}/${IMAGE_NAME}@${GHCR_DIGEST}"
           fi
@@ -713,6 +722,7 @@ jobs:
           set -euo pipefail
           image="$GATEWAY_SMOKE_IMAGE"
           docker pull "$image"
+          python3 -m scripts.cicd.native_notices.check --gateway "$image"
           test "$(docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image")" = "$IMAGE_SHA"
           test "$(docker inspect --format '{{ index .Config.Labels "io.elspeth.llm-gateway.runtime-identity" }}' "$image")" = elspeth-llm-gateway
           test "$(docker run --rm --entrypoint id "$image" -u)" = 65532

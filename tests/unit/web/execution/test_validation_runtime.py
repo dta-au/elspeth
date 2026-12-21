@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any, Never, cast
 from unittest.mock import ANY, MagicMock, create_autospec
@@ -1002,10 +1003,8 @@ class _CanaryResolver:
         return ResolvedSecret("SINK_TOKEN", self.value, "user", "a" * 64) if name == "SINK_TOKEN" else None
 
 
-# A sink name the container-level sinks validator refuses: its error input is
-# the whole sinks mapping, so pydantic's own rendering prints the resolved value.
-# Pydantic shortens a long input to its head and tail; the options come last so
-# the value sits in the printed tail.
+# A rejected sink name puts the whole sinks mapping into the structured
+# error. Keep the test value at the tail, where verbose rendering includes it.
 _ECHO_PIPELINE = """\
 sources:
   source:
@@ -1020,32 +1019,48 @@ sinks:
 """
 
 
-def test_settings_failure_never_echoes_a_value_resolved_at_an_admitted_site() -> None:
+class _VerboseSettings(ElspethSettings, hide_input_in_errors=False):
+    """Exercise the web formatter independently of the settings display policy."""
+
+
+def _load_verbose_settings(config_dict: Mapping[str, object], *, expand_env_vars: bool = False) -> ElspethSettings:
+    assert not expand_env_vars
+    return _VerboseSettings.model_validate(config_dict)
+
+
+@pytest.mark.parametrize("verbose", [False, True], ids=["production", "verbose-control"])
+def test_settings_failure_never_echoes_a_value_resolved_at_an_admitted_site(verbose: bool) -> None:
+    from elspeth.web.execution._validation_diagnostics import _reframe_settings_missing_parts
+
     canary = "canary7f3a91c2"
     resolver = _CanaryResolver(canary)
     sites = AdmittedSecretSites((AdmittedSecretSite(("sinks", "Out", "options", "token"), "SINK_TOKEN", None, "marker", "authored"),))
     materialized = _materialized(pipeline_yaml=_ECHO_PIPELINE)
     materialized = replace(materialized, authored=replace(materialized.authored, admitted_secret_sites=sites))
 
-    # Control: the channel is real. The same resolved document fails the same
-    # container validator, and pydantic's own rendering prints the value.
+    # Both failures must contain the resolved input. The production model hides
+    # it in str(exc). The verbose control detects a formatter using str(exc).
+    loader = _load_verbose_settings if verbose else load_settings_from_config_dict
     resolved, _ = resolve_secret_refs(load_bounded_pipeline_yaml(_ECHO_PIPELINE), resolver, "user", sites=sites)
     with pytest.raises(PydanticValidationError) as raw:
-        load_settings_from_config_dict(resolved, expand_env_vars=False)
-    assert canary in str(raw.value), str(raw.value)
+        loader(resolved, expand_env_vars=False)
+    (sinks_error,) = (error for error in raw.value.errors() if error["loc"] == ("sinks",))
+    assert sinks_error["input"]["Out"]["options"]["token"] == canary
+    assert (canary in str(raw.value)) is verbose
 
     result = load_runtime_settings(
         materialized,
         operator_settings=None,
         secret_service=cast(WebSecretResolver, resolver),
         user_id="user",
-        load_settings_dict=load_settings_from_config_dict,
-        reframe_missing_parts=_reframe_missing,
+        load_settings_dict=loader,
+        reframe_missing_parts=_reframe_settings_missing_parts,
     )
 
     assert isinstance(result, PhaseFailure)
     assert result.failed_check.name == "settings_load"
     assert "Out" in result.failed_check.detail
+    assert [error.message for error in result.errors] == [result.failed_check.detail]
     rendered = [result.failed_check.detail, *(error.message for error in result.errors)]
     assert [text for text in rendered if canary in text] == []
 

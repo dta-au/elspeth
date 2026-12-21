@@ -903,7 +903,7 @@ class WebScrapeTransform(BaseTransform):
     name = "web_scrape"
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:7fdd9d77996bc7d4"
+    source_file_hash: str | None = "sha256:65233786425f7ca6"
     config_model = WebScrapeConfig
     passes_through_input = True
     fetches_http = True
@@ -1898,6 +1898,8 @@ class WebScrapeTransform(BaseTransform):
             return NoNext()
         try:
             return discover_next_url(response, final_url, self._pagination, audit_policy=self._audit_policy, admitted=admitted)
+        except ResponseContentError:
+            raise
         except ValueError as exc:
             raise ResponseContentError("validation_failed", "ValueError", str(exc)) from exc
 
@@ -1920,6 +1922,8 @@ class WebScrapeTransform(BaseTransform):
                 content = extract_content(
                     admitted.text, format=self._format, strip_elements=self._strip_elements, text_separator=self._text_separator
                 )
+            except ResponseContentError:
+                raise
             except (ValueError, RuntimeError) as exc:
                 raise ResponseContentError("content_extraction_failed", type(exc).__name__, str(exc)) from exc
 

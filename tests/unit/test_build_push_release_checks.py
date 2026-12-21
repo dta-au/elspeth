@@ -368,6 +368,8 @@ def test_smoke_test_image_selection_is_registry_aware() -> None:
     step = _step(job, "Determine smoke-test images")
     run = step["run"]
 
+    assert step["env"]["PUSH_GHCR"] == "${{ needs.build-push.outputs.push_ghcr }}"
+    assert step["env"]["PUSH_ACR"] == "${{ needs.build-push.outputs.push_acr }}"
     assert step["env"]["GHCR_DIGEST"] == "${{ needs.build-push.outputs.ghcr_digest }}"
     assert step["env"]["ACR_DIGEST"] == "${{ needs.build-push.outputs.acr_digest }}"
     assert step["env"]["ACR_REGISTRY"] == "${{ secrets.ACR_REGISTRY }}"
@@ -710,6 +712,17 @@ def test_release_dockerfile_keeps_builder_os_packages_out_of_the_runtime() -> No
     assert "ln -s /busybox/sh /runtime-root/usr/bin/sh" in dockerfile
 
 
+def test_release_dockerfile_stages_system_xml_libraries_and_notices() -> None:
+    builder = _stage_instructions("builder")
+    packages = next(instruction for instruction in builder if "apt-get install" in instruction)
+    assert {"libxml2-dev", "libxslt1-dev", "zlib1g-dev"} <= set(packages.split())
+    stage = next(instruction for instruction in builder if "dpkg-query -L" in instruction)
+    assert "for pkg in libxml2 libxslt1.1 liblzma5 libgcrypt20 libgpg-error0;" in stage
+    assert "cp -a --parents -t /runtime-root" in stage
+    assert '"/usr/share/doc/$pkg/copyright"' in stage
+    assert '"/runtime-root/var/lib/dpkg/status.d/$pkg"' in stage
+
+
 def test_registry_smoke_checks_runtime_identity_and_web_directories() -> None:
     """Each independently published registry image must prove the same runtime contract."""
     workflow = BUILD_PUSH_WORKFLOW.read_text(encoding="utf-8")
@@ -814,7 +827,7 @@ def _canonical_extras_validation_block(install_mode: str) -> str:
         set -- "$@" --extra "$e"; \\
     done && \\
     test "$#" -gt 0 && \\
-    uv sync --frozen "$@" {install_mode} --active"""
+    uv sync --frozen "$@" {install_mode} --active --no-binary-package lxml"""
 
 
 def _assert_canonical_extras_validation_blocks(blocks: list[str]) -> None:
@@ -841,6 +854,7 @@ def test_release_dockerfile_defaults_to_all_extras_and_validates_both_sync_layer
         ('set -- "$@" --extra "$e"', 'set -- "$@" --group "$e"'),
         ('test "$#" -gt 0', 'test "$#" -ge 0'),
         ('uv sync --frozen "$@" --no-install-project --active', 'uv sync --frozen "$@" --active'),
+        (" --no-binary-package lxml", ""),
     ],
 )
 def test_extras_validator_canonical_comparison_rejects_behavior_mutations(original: str, replacement: str) -> None:
@@ -866,7 +880,7 @@ def test_extras_validator_canonical_comparison_rejects_guard_reordering() -> Non
 
 def test_extras_validator_extraction_preserves_trailing_behavior_for_canonical_rejection() -> None:
     dockerfile = DOCKERFILE.read_text(encoding="utf-8")
-    original = '    uv sync --frozen "$@" --no-install-project --active'
+    original = '    uv sync --frozen "$@" --no-install-project --active --no-binary-package lxml'
     mutated = original + " && \\\n    false"
 
     blocks = _extras_validation_blocks(dockerfile.replace(original, mutated, 1))
@@ -902,7 +916,20 @@ def test_release_workflow_proves_lean_postgres_image_before_registry_push() -> N
     assert "postgresql://" in run
     assert "postgresql+psycopg://" in run
     step_names = [step.get("name") for step in job["steps"]]
-    assert step_names.index("Verify lean PostgreSQL image contract") < step_names.index("Build and push to GHCR")
+    verify = step_names.index("Verify lean PostgreSQL image contract")
+    assert step_names[verify + 1 : verify + 3] == ["Check shipped licence texts in the lean image", "Remove the lean image"]
+    for index, step in enumerate(job["steps"]):
+        if step.get("uses", "").startswith(("docker/login-action@", "docker/build-push-action@")) or step.get("id") == "acr-copy":
+            assert verify + 2 < index, step["name"]
+
+
+def test_lean_image_tag_is_private_to_each_run_attempt() -> None:
+    job = _build_push_job()
+    run = _step_run(job, "Verify lean PostgreSQL image contract")
+    assert 'LEAN_IMAGE="elspeth-lean-postgres:${IMAGE_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"' in run.splitlines()
+    assert 'echo "LEAN_IMAGE=$LEAN_IMAGE" >> "$GITHUB_ENV"' in run.splitlines()
+    assert '--tag "$LEAN_IMAGE"' in run
+    assert _step_run(job, "Remove the lean image") == 'docker image rm "$LEAN_IMAGE"'
 
 
 def test_generic_registry_builds_explicitly_select_all_extras() -> None:
@@ -978,9 +1005,8 @@ def test_release_workflow_verifies_trust_root_under_read_only_rootfs() -> None:
         assert "rds-ca-rsa2048-g1" in script
         assert "deploy/aws-ecs/trust/global-bundle.pem.sha256" in script
         assert "verify_aws_rds_trust_bundle" in script
-        # Pin the trust root's own lines: a bare 'docker run --read-only', 'stat'
-        # or '0:0:444' could be met by other image checks in the workflow, such
-        # as the licence-text check.
+        # Pin both trust files and their permissions within each verification
+        # step. Other checks in these steps also run read-only containers.
         assert 'docker run --rm --read-only --entrypoint python "$image" -c' in script
         assert 'docker run --rm --read-only --entrypoint /bin/sh "$image" -c' in script
         for path in ("/etc/elspeth/rds/global-bundle.pem", "/etc/elspeth/rds/global-bundle.pem.sha256"):

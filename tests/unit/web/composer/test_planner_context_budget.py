@@ -17,7 +17,7 @@ from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 from unittest.mock import patch
 
 import pytest
@@ -70,6 +70,7 @@ from tests.unit.web.composer.test_pipeline_planner import (
     _lifecycle,
     _pipeline,
     _plan,
+    _Response,
     _response_with_call_id,
     _ScriptedCompletion,
     _text_response,
@@ -423,7 +424,7 @@ def _hatch_completion() -> _ScriptedCompletion:
 async def _hatch_run(
     tmp_path: Path,
     tool_context: ToolContext,
-    context: PlannerConversationContext,
+    context: PlannerConversationContext | None,
     policy: ContextBudgetPolicy | None,
     *,
     progress: ComposerProgressSink | None = None,
@@ -745,10 +746,7 @@ def _repriced_estimate(budget: ComposerContextBudgetRecord, previous: ComposerLL
     return min(byte_arm, anchored_arm)
 
 
-@pytest.mark.asyncio
-async def test_six_producer_schema_results_fit_the_budget_and_labels_do_not_change_the_price(
-    tmp_path: Path, tool_context: ToolContext
-) -> None:
+def _six_schema_lookup() -> _Response:
     schemas = (
         ("transform", "llm"),
         ("source", "llm"),
@@ -758,12 +756,23 @@ async def test_six_producer_schema_results_fit_the_budget_and_labels_do_not_chan
         ("transform", "aws_textract_document_analysis"),
     )
     lookup = _response_with_call_id("first", "get_plugin_schema", {"plugin_type": "transform", "name": "llm"})
-    lookup.choices[0].message.tool_calls = [
-        _response_with_call_id(f"schema-{index}", "get_plugin_schema", {"plugin_type": kind, "name": name}).choices[0].message.tool_calls[0]
-        for index, (kind, name) in enumerate(schemas)
-    ]
+    calls = []
+    for index, (kind, name) in enumerate(schemas):
+        response = _response_with_call_id(f"schema-{index}", "get_plugin_schema", {"plugin_type": kind, "name": name})
+        tool_calls = response.choices[0].message.tool_calls
+        assert tool_calls is not None
+        (call,) = tool_calls
+        calls.append(call)
+    lookup.choices[0].message.tool_calls = calls
     lookup.usage = {"prompt_tokens": 63_201, "completion_tokens": 5, "total_tokens": 63_206, "cost": 0.01}
-    completion = _ScriptedCompletion(lookup, _text_response("Which output format do you want?"))
+    return lookup
+
+
+@pytest.mark.asyncio
+async def test_six_producer_schema_results_fit_the_budget_and_labels_do_not_change_the_price(
+    tmp_path: Path, tool_context: ToolContext
+) -> None:
+    completion = _ScriptedCompletion(_six_schema_lookup(), _text_response("Which output format do you want?"))
     recorder = BufferingRecorder()
     policy = ContextBudgetPolicy(max_prompt_tokens=200_000, max_request_bytes=1_000_000, shed_above=0.85, shed_to=0.6)
     captured: list[dict[str, Any]] = []
@@ -795,6 +804,7 @@ async def test_six_producer_schema_results_fit_the_budget_and_labels_do_not_chan
     assert budget.pricing_mode == "authored_prefix"
     # Was: unlabelled bytes at one token each and labelled bytes at 3.0 (the authored formula).
     assert budget.estimated_tokens_after == _repriced_estimate(budget, recorder.llm_calls[0])
+    assert budget.anchor_prompt_tokens is not None
     assert budget.estimated_tokens_after <= budget.anchor_prompt_tokens + budget.decision_wire_bytes_after - budget.anchor_shared_bytes
     assert budget.estimated_tokens_after <= policy.max_prompt_tokens
     # The lookup's count is plausible for its size, so this call was priced from it, and says so.
@@ -820,21 +830,7 @@ async def test_six_schema_batch_costs_the_same_with_and_without_producer_labels(
     author might be denser than 3.0 bytes per token); the budget never made a trust decision.
     What replaces it: a provider count denser than 3.0 sets the rate for the next call.
     """
-    schemas = (
-        ("transform", "llm"),
-        ("source", "llm"),
-        ("transform", "web_scrape"),
-        ("transform", "azure_document_intelligence"),
-        ("transform", "azure_content_understanding"),
-        ("transform", "aws_textract_document_analysis"),
-    )
-    lookup = _response_with_call_id("first", "get_plugin_schema", {"plugin_type": "transform", "name": "llm"})
-    lookup.choices[0].message.tool_calls = [
-        _response_with_call_id(f"schema-{index}", "get_plugin_schema", {"plugin_type": kind, "name": name}).choices[0].message.tool_calls[0]
-        for index, (kind, name) in enumerate(schemas)
-    ]
-    lookup.usage = {"prompt_tokens": 63_201, "completion_tokens": 5, "total_tokens": 63_206, "cost": 0.01}
-    completion = _ScriptedCompletion(lookup, _text_response("Which output format do you want?"))
+    completion = _ScriptedCompletion(_six_schema_lookup(), _text_response("Which output format do you want?"))
     recorder = BufferingRecorder()
     policy = ContextBudgetPolicy(max_prompt_tokens=200_000, max_request_bytes=1_000_000, shed_above=0.85, shed_to=0.6)
     captured: list[dict[str, Any]] = []
@@ -871,10 +867,10 @@ async def test_six_schema_batch_costs_the_same_with_and_without_producer_labels(
 
 
 @pytest.mark.asyncio
-# The anchor request measures 145,049 bytes and the decision request 162,711 bytes.
-# The 40,000-token anchor yields an estimate of 49,857 tokens and the 100,000-token anchor yields 117,688.
+# The anchor request measures 145,108 bytes and the decision request 162,770 bytes.
+# The 40,000-token anchor yields an estimate of 49,855 tokens and the 100,000-token anchor yields 117,688.
 # At 40,000 tokens the byte arm is cheaper, so its estimate applies even though it exceeds the anchor.
-@pytest.mark.parametrize(("anchor_tokens", "minimum"), [(100_000, 100_000), (40_000, 49_857)])
+@pytest.mark.parametrize(("anchor_tokens", "minimum"), [(100_000, 100_000), (40_000, 49_855)])
 async def test_planner_estimate_is_never_below_the_providers_count_and_uses_the_cheaper_arm(
     tmp_path: Path, tool_context: ToolContext, anchor_tokens: int, minimum: int
 ) -> None:
@@ -979,6 +975,7 @@ async def test_planner_anchored_arm_records_one_byte_growth_rate(tmp_path: Path,
     assert budget is not None
     assert budget.pricing_mode == "anchored"
     assert budget.bytes_per_token == repr(1.0)
+    assert budget.anchor_prompt_tokens is not None
     assert budget.estimated_tokens_after == budget.anchor_prompt_tokens + budget.decision_wire_bytes_after - budget.anchor_shared_bytes
     assert budget.estimated_tokens_after == _repriced_estimate(budget, recorder.llm_calls[0])
 
@@ -1125,6 +1122,7 @@ async def test_a_request_within_the_re_render_margin_of_the_ceiling_sheds_one_mo
     (call,) = recorder.llm_calls
     _sent_matches_record(request, call)
     assert _sent_bytes(request) <= cap_bytes
+    assert call.request_byte_split is not None
     assert call.request_byte_split.total_bytes <= cap_bytes
     sent = _payload(request)["conversation_context"]
     assert "prior_assistant_messages" not in sent and sent["prior_assistant_messages_omitted"] == 2
@@ -1156,6 +1154,7 @@ async def test_a_dispatched_request_never_exceeds_either_ceiling(tmp_path: Path,
             (request,) = completion.requests
             (call,) = recorder.llm_calls
             assert _sent_bytes(request) <= policy.max_request_bytes, policy
+            assert call.request_byte_split is not None, policy
             assert call.request_byte_split.total_bytes <= policy.max_request_bytes, policy
             assert call.context_budget is not None
             # Was: estimated_tokens_after <= max_prompt_tokens for every sent request. Now a request over the
@@ -1230,6 +1229,7 @@ def test_a_context_budget_refusal_settles_an_open_attempt_as_budget_exhaustion()
 def _normalised(content: str, recorder: BufferingRecorder) -> str:
     """A run's text with its physical call ids replaced, so two runs' transcripts compare by content."""
     for index, call in enumerate(recorder.llm_calls):
+        assert call.call_id is not None
         content = content.replace(call.call_id, f"physical-call-{index}")
     return content
 
@@ -1411,6 +1411,10 @@ def test_a_planner_refusal_names_the_tool_round_whose_arguments_dominate() -> No
     assert named(message_bytes(messages, [])) == "system"
 
 
+class _ResendOptions(TypedDict, total=False):
+    shed_all_history: bool
+
+
 def _fit_hatch_request(
     transcript: AdvisorVisibleTranscript,
     *,
@@ -1432,7 +1436,7 @@ def _fit_hatch_request(
         assert policy.shed_to * policy.max_prompt_tokens < size / _FALLBACK_RATIO <= policy.shed_above * policy.max_prompt_tokens
     before = deepcopy(messages)
     # Passed only when set, so the tests that do not set it also run against a base tree.
-    resend: dict[str, bool] = {"shed_all_history": True} if shed_all_history else {}
+    resend: _ResendOptions = {"shed_all_history": True} if shed_all_history else {}
     applied, record = _fit_planner_context_budget(
         messages=messages,
         tools=[],
