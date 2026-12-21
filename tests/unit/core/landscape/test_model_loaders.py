@@ -921,6 +921,7 @@ class TestNodeStateLoader:
                 output_hash=None,
                 duration_ms=1.0,
                 error=None,
+                recorded_reason=None,
                 success_reason=None,
                 context_after=None,
                 serialized_metadata=None,

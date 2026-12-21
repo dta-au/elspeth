@@ -18,6 +18,7 @@ from unittest.mock import patch
 import pytest
 
 from elspeth.contracts import NodeType, TransformResult
+from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.identity import TokenInfo
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.schema import SchemaConfig
@@ -588,11 +589,11 @@ class TestMultiQueryIntegration:
                 assert result.reason["query_index"] == bad_query
                 assert result.reason["discarded_successful_queries"] == bad_query
                 assert result.reason["attempts"] == ctx.max_attempts
-                assert result.reason["rejected_attempts"] == rejected
+                assert result.reason["rejected_attempts"] == tuple(rejected)
                 (error,) = errors
                 assert error_sink == error.destination == "discard"
                 assert json.loads(error.row_data_json) == {"text": "original"}
-                assert json.loads(error.error_details_json) == json.loads(state.error_json) == result.reason
+                assert json.loads(error.error_details_json) == json.loads(state.error_json) == deep_thaw(dict(result.reason))
 
     def test_full_assessment_matrix(
         self,

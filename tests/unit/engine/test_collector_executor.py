@@ -168,7 +168,7 @@ class _FakeCollectorTransform:
             # I-2 (fix round 2): a real "transform returned status=error"
             # failure — distinct from raise_on_process, which propagates
             # past NodeStateGuard entirely and never reaches _fail_group.
-            return TransformResult.error(reason={"reason": "collector_plugin_declared_failure"}, context_after=self.context_after)
+            return TransformResult.error(reason={"reason": "batch_failed"}, context_after=self.context_after)
 
         success_reason: dict[str, Any] = {"action": "collected"}
         metadata: dict[str, Any] = {}

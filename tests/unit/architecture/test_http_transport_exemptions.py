@@ -456,9 +456,15 @@ def test_raw_reader_gate_controls(expression: str) -> None:
 _NON_HTTP_TEXT = {
     "elspeth/contracts/chat_parts.py": {"self": 2, "part": 3},
     "elspeth/contracts/composer_messages.py": {"self": 3, "block": 1},
+    "elspeth/contracts/errors.py": {"self": 2},
     "elspeth/contracts/plugin_assistance.py": {"self": 4},
     "elspeth/contracts/prompt_guard.py": {"self": 1, "part": 3},
+    "elspeth/contracts/recorded_error.py": {"recorded": 1, "self": 1},
+    "elspeth/contracts/results.py": {"carrier": 2, "_recorded": 1},
     "elspeth/contracts/sink_effects.py": {"self": 12},
+    "elspeth/core/landscape/data_flow/serialization.py": {"reason": 2, "recorded": 1},
+    "elspeth/core/landscape/scheduler/pending_transform.py": {"producer": 5, "self": 1},
+    "elspeth/engine/token_traversal.py": {"recorded": 1},
     "elspeth/plugins/sinks/csv_sink.py": {"routing.error_reason": 1, "routing.disposition_reason": 1},
     "elspeth/plugins/transforms/aws/textract_document_analysis.py": {"normalized": 1, "query": 1},
     "elspeth/plugins/transforms/aws/textract_inline_analysis.py": {"normalized": 1, "query": 1},
@@ -594,9 +600,14 @@ def _link_reparses(path: Path, tree: ast.Module) -> list[int]:
     return hits
 
 
-# These matches format a DOM anchor or validate a configured CSS selector.
-# Keep both visible to the scanner and require exactly one hit at each site.
+# These calls handle an OData JSON continuation, a DOM anchor or a CSS
+# selector. Keep each visible and require exactly one hit at each site.
 _NON_HTTP_LINK_CALLS = {
+    _SRC / "elspeth/plugins/infrastructure/clients/dataverse.py": (
+        "DataversePageResponse",
+        "for_source_read",
+        "urllib.parse.urlsplit(self.next_link)",
+    ),
     _SRC / "elspeth/plugins/transforms/web_scrape_markdown.py": ("MarkdownConverter", "convert_a", "_ABSOLUTE_LINK.fullmatch(href)"),
     _SRC / "elspeth/plugins/transforms/web_scrape_pagination.py": (
         "PaginationConfig",
