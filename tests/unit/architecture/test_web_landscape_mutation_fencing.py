@@ -10567,6 +10567,151 @@ def _reserve_local_owner_call_receipts(units):
     return [], frozenset(receipts.values())
 
 
+_reserve_SINK_OWNER_DIGESTS = {
+    "RecorderFactory": "d352f6b584213b95e54b12b9648fad48d4d78ce3e1c11854a33691a1b6afabd9",
+    "ExecutionRepository": "ca953240578d45d216aae2cff4bd623078334db56704dd1146b220d275db9a68",
+    "SinkEffectRepository": "40d004f6f34f0ee76106cdb65f93a84920eeb27a44c7b18a089c99ac2f0d4c7b",
+    "SinkEffectReservation": "23147e906e2d92b873262a1ed72e7fe34b4cda750865f4b028e19a633f4279f9",
+    "SinkEffectCoordinator": "e2fc36308cfdaff18cef0f7e40d36819ab54da0706a5e134303558fa9de2e396",
+}
+# Every use the coordinator makes of its Landscape repositories and of the
+# sink, method by method; ``()`` marks a direct call. A new write, a callable
+# taken aside for a later call, or a replaced member changes this inventory.
+_reserve_SINK_COORDINATOR_USES = {
+    "_execute": ("self._effects.get_members()", "self._effects.reserve()"),
+    "_wait_until_predecessor_finalized": ("self._effects.get_effect()",),
+    "_held_lease_remaining_seconds": ("self._effects.lease_validity_seconds()",),
+    "_member_attempt_context": ("self._factory.execution",),
+    "_execute_effect": ("self._effects", "self._factory.data_flow.get_node_contracts()"),
+    "_execute_effect_under_lease": ("cast('_RestagingSinkEffectAdapter', sink).restage_effect()", "self._effects.get_attempts()"),
+    "_execute_member_effects": (
+        "self._effects.complete_member_result()",
+        "self._effects.complete_member_result()",
+        "self._effects.complete_member_result()",
+        "self._effects.get_attempts()",
+        "self._effects.get_members()",
+        "self._effects.get_members()",
+    ),
+    "_member_dispatch": ("self._effects.mark_response_lost()", "self._effects.record_attempt_result()"),
+    "_reconcile_member": (
+        "self._effects.begin_attempt()",
+        "self._effects.record_attempt_result()",
+        "sink.effect_call_type",
+        "sink.reconcile_fresh_member_effect()",
+        "sink.reconcile_member_effect()",
+    ),
+    "_commit_member": (
+        "self._effects.begin_attempt()",
+        "self._effects.record_attempt_result()",
+        "sink.commit_member_effect()",
+        "sink.effect_call_type",
+    ),
+    "_latest_exact_member_result": ("self._effects.get_attempts()",),
+    "_request_for_effect": ("self._effects.get_members()",),
+    "_target_snapshot_members": ("self._effects.get_members()",),
+    "_restore_routing_context_members": (
+        "self._effects.get_effect()",
+        "self._effects.get_members()",
+        "self._factory",
+        "self._factory",
+        "self._factory.query.get_token_outcomes_for_tokens()",
+    ),
+    "_persist_pipeline_member_payloads": ("self._factory.payload_store",),
+    "_hydrate_member": ("self._factory.payload_store",),
+    "_prepare": (
+        "self._effects",
+        "self._effects.begin_attempt()",
+        "self._effects.claim_preparation()",
+        "self._effects.complete_plan()",
+        "self._effects.get_attempts()",
+        "self._effects.mark_response_lost()",
+        "self._effects.record_attempt_result()",
+        "sink.effect_call_type",
+        "sink.inspect_effect()",
+        "sink.prepare_effect()",
+    ),
+    "_lease": (
+        "self._effects.acquire_lease()",
+        "self._effects.acquire_lease()",
+        "self._effects.takeover_expired()",
+        "self._effects.takeover_expired()",
+    ),
+    "_reconcile": (
+        "self._effects.begin_attempt()",
+        "self._effects.get_attempts()",
+        "self._effects.get_attempts()",
+        "self._effects.mark_response_lost()",
+        "self._effects.record_attempt_result()",
+        "sink.effect_call_type",
+        "sink.reconcile_effect()",
+    ),
+    "_commit": (
+        "self._effects.begin_attempt()",
+        "self._effects.mark_response_lost()",
+        "self._effects.record_attempt_result()",
+        "sink.commit_effect()",
+        "sink.effect_call_type",
+    ),
+    "_close_abandoned_attempts": ("self._effects.get_attempts()", "self._effects.mark_response_lost()"),
+    "_build_returned_record": (
+        "self._effects.mark_response_lost()",
+        "self._effects.mark_response_lost()",
+        "self._effects.record_attempt_result()",
+    ),
+    "_finalize": ("self._effects.finalize()",),
+    "_finalize_no_publication": ("self._effects.finalize()",),
+    "_prepared_partition": ("self._effects.get_members()",),
+    "_context": ("self._factory.execution.get_operations_for_run()", "self._factory.run_lifecycle.get_run()"),
+    "_require_predecessor": ("self._effects.get_effect()",),
+    "_predecessor_descriptor": ("self._effects.get_effect()", "self._factory.execution.get_artifacts()"),
+    "_load_finalized": ("self._factory.execution.get_artifacts()",),
+    "_require_effect": ("self._effects.get_effect()",),
+}
+
+
+def _reserve_sink_coordinator_failures(owner):
+    """Check repository and sink use without relying on the class digest."""
+    actual = {}
+    for method in owner.body:
+        if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        parents = {id(child): parent for parent in ast.walk(method) for child in ast.iter_child_nodes(parent)}
+        uses = []
+        for node in ast.walk(method):
+            parent = parents.get(id(node))
+            if isinstance(node, ast.Name) and node.id in {"self", "sink"}:
+                transferred = (
+                    node.id == "sink"
+                    and isinstance(node.ctx, ast.Load)
+                    and ((isinstance(parent, ast.Call) and node in parent.args) or isinstance(parent, ast.keyword))
+                )
+                if not transferred and not isinstance(parent, ast.Attribute):
+                    return ["sink-effect coordinator receiver is aliased or replaced " + method.name]
+            if not isinstance(node, ast.Attribute):
+                continue
+            if not isinstance(node.ctx, ast.Load):
+                if method.name != "__init__" or not isinstance(node.value, ast.Name) or node.value.id != "self":
+                    return ["sink-effect coordinator member is replaced " + method.name]
+                continue
+            if isinstance(parent, ast.Attribute):
+                continue
+            expression = ast.unparse(node)
+            if (
+                expression in {"self._effects", "self._factory"}
+                or expression.startswith(("self._effects.", "self._factory."))
+                or any(isinstance(child, ast.Name) and child.id == "sink" for child in ast.walk(node))
+            ):
+                uses.append(expression + ("()" if isinstance(parent, ast.Call) and parent.func is node else ""))
+        if uses:
+            actual[method.name] = tuple(sorted(uses))
+    changed = sorted(
+        name
+        for name in actual.keys() | _reserve_SINK_COORDINATOR_USES.keys()
+        if actual.get(name) != _reserve_SINK_COORDINATOR_USES.get(name)
+    )
+    return ["sink-effect coordinator repository or sink use changed " + name for name in changed]
+
+
 def _reserve_sink_effect_disjoint_receipts(units):
     """Bind the three Landscape sink-effect calls to their separate owner chain.
 
@@ -10575,29 +10720,13 @@ def _reserve_sink_effect_disjoint_receipts(units):
     this receipt can establish disjointness from Web required work.
     """
     classes = (
-        ("src/elspeth/core/landscape/factory.py", "RecorderFactory", "d352f6b584213b95e54b12b9648fad48d4d78ce3e1c11854a33691a1b6afabd9"),
+        ("src/elspeth/core/landscape/factory.py", "RecorderFactory"),
         # The recorded transform reason flows through state completion, routing
         # and batch failure. The sink-effect reservation has a separate owner.
-        (
-            "src/elspeth/core/landscape/execution_repository.py",
-            "ExecutionRepository",
-            "ca953240578d45d216aae2cff4bd623078334db56704dd1146b220d275db9a68",
-        ),
-        (
-            "src/elspeth/core/landscape/execution/sink_effects.py",
-            "SinkEffectRepository",
-            "40d004f6f34f0ee76106cdb65f93a84920eeb27a44c7b18a089c99ac2f0d4c7b",
-        ),
-        (
-            "src/elspeth/core/landscape/execution/sink_effect_reservation.py",
-            "SinkEffectReservation",
-            "23147e906e2d92b873262a1ed72e7fe34b4cda750865f4b028e19a633f4279f9",
-        ),
-        (
-            "src/elspeth/engine/executors/sink_effects.py",
-            "SinkEffectCoordinator",
-            "e2fc36308cfdaff18cef0f7e40d36819ab54da0706a5e134303558fa9de2e396",
-        ),
+        ("src/elspeth/core/landscape/execution_repository.py", "ExecutionRepository"),
+        ("src/elspeth/core/landscape/execution/sink_effects.py", "SinkEffectRepository"),
+        ("src/elspeth/core/landscape/execution/sink_effect_reservation.py", "SinkEffectReservation"),
+        ("src/elspeth/engine/executors/sink_effects.py", "SinkEffectCoordinator"),
     )
     indexed = {unit.path: unit for unit in units}
     if len(indexed) != len(units):
@@ -10637,7 +10766,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         if len(annotations) != int(postponed) or any(node.module != "__future__" or node.level != 0 for node in annotations):
             return ["sink-effect annotation evaluation mode changed " + path], {}
     owners = {}
-    for path, name, reviewed_digest in classes:
+    for path, name in classes:
         unit = indexed.get(path)
         owner = _reserve_node_at(unit, name) if unit is not None else None
         if (
@@ -10646,10 +10775,12 @@ def _reserve_sink_effect_disjoint_receipts(units):
             or owner.keywords
             or owner.decorator_list
             or owner.type_params
-            or hashlib.sha256(stable_ast_dump(owner).encode("utf-8")).hexdigest() != reviewed_digest
+            or hashlib.sha256(stable_ast_dump(owner).encode("utf-8")).hexdigest() != _reserve_SINK_OWNER_DIGESTS[name]
         ):
             return ["sink-effect owner source shape changed " + name], frozenset()
         owners[name] = (path, owner)
+    if coordinator_failures := _reserve_sink_coordinator_failures(owners["SinkEffectCoordinator"][1]):
+        return coordinator_failures, frozenset()
     # Disposition restoration reaches an additional read-only evidence resolver.
     # Bind its imports and complete body; the common origin proof below must
     # still refuse replacement callables and outside receiver effects.
