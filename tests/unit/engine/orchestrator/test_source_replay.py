@@ -27,12 +27,12 @@ from elspeth.contracts.errors import (
     source_quarantine_reason,
 )
 from elspeth.contracts.plugin_context import PluginContext
+from elspeth.contracts.row_data import RowDataResult, RowDataState
 from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.checkpoint.serialization import checkpoint_dumps
 from elspeth.core.landscape.data_flow.serialization import canonical_or_recorded_hash, canonical_or_recorded_json
 from elspeth.core.landscape.factory import RecorderFactory
-from elspeth.core.landscape.row_data import RowDataResult, RowDataState
 from elspeth.engine.orchestrator.source_iteration import SourceIterationDriver
 from elspeth.engine.orchestrator.source_replay import _verified_rows, prepare_audited_sources, prepare_verified_sources, replay_source_rows
 from tests.fixtures.stores import MockPayloadStore

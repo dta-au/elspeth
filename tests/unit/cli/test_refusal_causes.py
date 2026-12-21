@@ -17,6 +17,7 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.run_lifecycle_repository import RunLifecycleRepository
 from elspeth.core.landscape.schema import checkpoints_table, run_workers_table, runs_table
+from elspeth.core.payload_ledger.provisioning import provision_payload_root
 from elspeth.engine.orchestrator import Orchestrator
 from tests.fixtures.landscape import insert_crashed_leader_seat
 from tests.integration.cli.test_cli import _make_jsonl_settings
@@ -221,23 +222,23 @@ def test_same_human_reason_keeps_distinct_observed_codes(capsys: pytest.CaptureF
 def test_export_transaction_refusal_reaches_cli_after_state_changes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, expected: str) -> None:
     """The admission transaction selects the code; rendering never reclassifies it."""
     monkeypatch.chdir(tmp_path)
-    (tmp_path / ".elspeth" / "payloads").mkdir(parents=True, mode=0o700)
     db_path = tmp_path / "landscape.db"
     _make_landscape_db_with_run(db_path)
     settings = _write_settings(tmp_path, db_path)
     with LandscapeDB.from_url(f"sqlite:///{db_path}", create_tables=False) as db:
+        provision_payload_root(db, tmp_path / ".elspeth" / "payloads")
         with db.engine.begin() as connection:
             insert_crashed_leader_seat(connection, run_id="run-export")
         repo = RunCoordinationRepository(db.engine)
         incumbent = repo.acquire_export_leadership(run_id="run-export", worker_id="incumbent", window_seconds=80)
         original = RunCoordinationRepository.acquire_export_leadership
 
-        def acquire(self, *, run_id, worker_id, window_seconds):
+        def acquire(self, *, run_id, worker_id, window_seconds, payload_binding=None):
             if expected == "run_not_finalized":
                 with db.engine.begin() as connection:
                     connection.execute(update(runs_table).where(runs_table.c.run_id == run_id).values(status="running", completed_at=None))
             try:
-                return original(self, run_id=run_id, worker_id=worker_id, window_seconds=window_seconds)
+                return original(self, run_id=run_id, worker_id=worker_id, window_seconds=window_seconds, payload_binding=payload_binding)
             except NonResumableRunError:
                 # Undo the refusal condition before the actual CLI handler runs.
                 if expected == "leader_live":

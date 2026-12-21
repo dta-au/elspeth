@@ -26,6 +26,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectFinalizationMember,
     SinkEffectFinalizationResult,
     SinkEffectFinalizeRequest,
+    SinkEffectInputKind,
     SinkEffectInspection,
     SinkEffectReconcileKind,
     SinkEffectReconcileResult,
@@ -43,6 +44,7 @@ from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.execution.artifacts import ArtifactRepository
 from elspeth.core.landscape.execution.node_states import NodeStateRepository
+from elspeth.core.landscape.execution.result_payloads import require_sink_members_on
 from elspeth.core.landscape.execution.sink_effect_attempt_results import (
     decode_sink_effect_returned_result,
     encode_sink_effect_returned_result,
@@ -232,6 +234,8 @@ class SinkEffectFinalization:
         if optimistic_effect.state == SinkEffectState.FINALIZED.value:
             locked = self._lock_stream_and_effects(conn, optimistic_effect, optimistic.linked_effect_ids)
             effect = locked[request.effect_id]
+            if effect.input_kind == SinkEffectInputKind.PIPELINE_MEMBERS.value:
+                require_sink_members_on(conn, run_id=effect.run_id, effect_id=request.effect_id)
             return self._load_finalized_winner(conn, request, effect)
 
         refs = tuple(TokenRef(token_id=token_id, run_id=str(optimistic_effect.run_id)) for token_id in optimistic.token_ids)
@@ -244,11 +248,12 @@ class SinkEffectFinalization:
         if current_state_ids != optimistic.state_ids_by_ordinal:
             raise _WitnessChanged
 
+        state_ids = dict(current_state_ids)
         # Task 1a is the one shared state prelock/completion primitive. It
         # deduplicates and locks state IDs ascending before its first read.
         completions = tuple(
             (
-                dict(current_state_ids)[member.ordinal],
+                state_ids[member.ordinal],
                 deep_thaw(member.output_data),
                 member.duration_ms,
             )
@@ -314,7 +319,6 @@ class SinkEffectFinalization:
             raise LandscapeRecordError("sink effect operation completion CAS lost")
 
         member_by_ordinal = {int(member.ordinal): member for member in members}
-        state_ids = dict(current_state_ids)
         outcome_ids = self._outcomes.record_token_outcomes_on(
             conn,
             run_id=str(effect.run_id),
@@ -363,6 +367,8 @@ class SinkEffectFinalization:
                 member_dispositions,
             )
 
+        if effect.input_kind == SinkEffectInputKind.PIPELINE_MEMBERS.value:
+            require_sink_members_on(conn, run_id=effect.run_id, effect_id=request.effect_id)
         self._advance_stream_head(conn, effect, descriptor_hash)
         reconcile_kind = request.reconcile_kind.value if request.reconcile_kind is not None else None
         updated = conn.execute(

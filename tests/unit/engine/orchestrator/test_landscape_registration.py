@@ -10,7 +10,6 @@ from elspeth import __version__ as ENGINE_VERSION
 from elspeth.contracts import Determinism, NodeType
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.errors import OrchestrationInvariantError
-from elspeth.contracts.payload_store import PayloadStore
 from elspeth.contracts.plugin_policy_audit import WebPluginPolicyEvidence
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.types import NodeID, SinkName
@@ -27,6 +26,7 @@ from elspeth.engine.orchestrator.landscape_registration import (
 )
 from elspeth.engine.orchestrator.run_lifecycle import RunLifecycleCoordinator
 from elspeth.engine.spans import SpanFactory
+from tests.fixtures.stores import MockPayloadStore
 
 _SCHEMA_CONFIG = SchemaConfig(mode="observed", fields=None)
 
@@ -72,7 +72,7 @@ def test_web_policy_audit_failure_prevents_run_started_telemetry() -> None:
     ):
         lifecycle.initialize_database_phase(
             config,
-            create_autospec(PayloadStore, instance=True),
+            MockPayloadStore(),
             None,
             openrouter_catalog_sha256="d" * 64,
             openrouter_catalog_source="bundled",

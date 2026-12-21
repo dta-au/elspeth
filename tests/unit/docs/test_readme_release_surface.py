@@ -60,11 +60,14 @@ def test_readme_operational_cutover_states_the_live_schema_epochs() -> None:
     text = _section(readme, f"\n## What changed in {version}\n")
 
     assert f"In {version} the Web Composer no longer adds a required prompt-shield or content-safety control for you" in text
-    assert "payload purge is not available in this release" in text
+    assert "Payload purge requires an enrolled single-host Linux deployment" in text
+    assert "docs/runbooks/database-maintenance.md#payload-retention" in text
     assert "Before upgrading, use the earlier application to finish interrupted runs and export what you need" in text
-    assert f"Sessions epoch {SESSION_SCHEMA_EPOCH} adds two indexed keys for replaying private Composer evidence" in text
+    assert f"Sessions epoch {SESSION_SCHEMA_EPOCH} records shared pipeline imports, their files and publication attempts" in text
+    assert "two indexed keys for replaying private Composer evidence introduced in epoch 81" in text
     assert "retains the Composer tool effect receipt table introduced in epoch 80" in text
     assert "refuses Sessions stores from earlier releases on open" in text
+    assert "refuses epoch-80 and epoch-81 stores from earlier 0.8.21 builds" in text
     assert f"Preserve the old store and provision a new epoch-{SESSION_SCHEMA_EPOCH} Sessions store" in text
     assert "There is no migration" in text
     assert "ELSPETH refuses epoch-51 Landscape stores, including those from 0.8.20" in text

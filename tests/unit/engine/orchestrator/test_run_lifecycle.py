@@ -13,6 +13,7 @@ from elspeth.contracts.enums import RunMode
 from elspeth.engine.orchestrator.core import Orchestrator
 from elspeth.engine.orchestrator.run_lifecycle import ExecuteRun, InitializeDatabasePhase, RunLifecycleCoordinator
 from tests.fixtures.landscape import make_landscape_db
+from tests.fixtures.stores import MockPayloadStore
 
 
 def test_execute_export_phase_forwards_explicit_payload_and_content_stores() -> None:
@@ -100,7 +101,7 @@ def test_run_validates_export_resources_before_any_irreversible_work(omitted: st
             SimpleNamespace(config={}),
             SimpleNamespace(),
             _export_enabled_settings(),
-            payload_store=object(),
+            payload_store=MockPayloadStore(),
             openrouter_catalog_sha256="catalog-sha",
             openrouter_catalog_source="catalog-source",
             initialize_database_phase=initialize_database_phase,
@@ -128,7 +129,7 @@ def test_run_with_export_disabled_does_not_require_export_resources() -> None:
             SimpleNamespace(config={}),
             SimpleNamespace(),
             settings,
-            payload_store=object(),
+            payload_store=MockPayloadStore(),
             openrouter_catalog_sha256="catalog-sha",
             openrouter_catalog_source="catalog-source",
             initialize_database_phase=initialize_database_phase,

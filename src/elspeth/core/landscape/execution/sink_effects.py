@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import timedelta
+from typing import TYPE_CHECKING
 
 from sqlalchemy import select
 
@@ -52,6 +53,9 @@ from elspeth.core.landscape.schema import (
     sink_effects_table,
 )
 
+if TYPE_CHECKING:
+    from elspeth.contracts.payload_store import PayloadStore
+
 
 class SinkEffectRepository:
     """Typed persistence surface for the sink-effect aggregate.
@@ -71,13 +75,14 @@ class SinkEffectRepository:
         effect_loader: SinkEffectLoader,
         member_loader: SinkEffectMemberLoader,
         stream_loader: SinkEffectStreamLoader,
+        payload_store: PayloadStore | None = None,
     ) -> None:
         self._ops = ops
         self._effect_loader = effect_loader
         self._member_loader = member_loader
         self._stream_loader = stream_loader
         self._attempt_loader = SinkEffectAttemptLoader()
-        self._reservation = SinkEffectReservation(db, effect_loader=effect_loader)
+        self._reservation = SinkEffectReservation(db, effect_loader=effect_loader, payload_store=payload_store)
         self._lifecycle = SinkEffectLifecycle(db, effect_loader=effect_loader)
         self._finalization = SinkEffectFinalization(db, ops, effect_loader=effect_loader)
 

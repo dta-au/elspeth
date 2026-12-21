@@ -29,6 +29,7 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.payload_store import IntegrityError
+from elspeth.core.payload_ledger.grants import HeldShare
 from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.composer.yaml_importer import MAX_RUNTIME_YAML_IMPORT_CHARS
@@ -37,10 +38,12 @@ from elspeth.web.plugin_policy.availability import RequestPluginSnapshotFactory
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId
 from elspeth.web.sessions.archive_quarantine import ArchiveQuarantineIntegrityError
 from elspeth.web.sessions.composer_app_services import composer_app_services
-from elspeth.web.sessions.models import blobs_table, sessions_table
+from elspeth.web.sessions.models import blobs_table, sessions_table, shared_import_files_table, shared_imports_table
 from elspeth.web.sessions.protocol import CompositionStateData, SessionNotFoundError
+from elspeth.web.sessions.shared_imports import ImportRecord
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from elspeth.web.shareable_reviews import importer as importer_module
+from elspeth.web.shareable_reviews.routes import create_shareable_reviews_router
 from elspeth.web.shareable_reviews.signer import ShareTokenSigner
 from tests.fixtures.identities import wire_test_pipeline_user_authority
 from tests.integration.web.conftest import _lifespan_test_client, _save_composition_state_with_compose_authority
@@ -293,9 +296,9 @@ def _tom_shares(
 # ── Chris's side ────────────────────────────────────────────────────────
 
 
-def _import(client: SyncASGITestClient, actor: _Actor, token: str, *, as_user: str = _CHRIS) -> Any:
+def _import(client: SyncASGITestClient, actor: _Actor, token: str, *, as_user: str = _CHRIS, key: str | None = None) -> Any:
     actor.identity_id = as_user
-    return client.post(f"/api/sessions/shared/{token}/import")
+    return client.post(f"/api/sessions/shared/{token}/import", headers={} if key is None else {"Idempotency-Key": key})
 
 
 def _session_ids(client: SyncASGITestClient, actor: _Actor, owner: str) -> set[str]:
@@ -313,8 +316,8 @@ def created_sessions(client: SyncASGITestClient, monkeypatch: pytest.MonkeyPatch
     original = service.create_session
     created: list[UUID] = []
 
-    async def _create_session(user_id: str, title: str, auth_provider_type: str) -> Any:
-        record = await original(user_id, title, auth_provider_type)
+    async def _create_session(user_id: str, title: str, auth_provider_type: str, *, shared_import: ImportRecord | None = None) -> Any:
+        record = await original(user_id, title, auth_provider_type, shared_import=shared_import)
         created.append(record.id)
         return record
 
@@ -370,6 +373,147 @@ def _current_state(client: SyncASGITestClient, session_id: str) -> Any:
     return record
 
 
+def _share_path(client: SyncASGITestClient, digest: str) -> Path:
+    return client.app.state.share_grants.binding.root / digest[:2] / digest
+
+
+def _snapshot(client: SyncASGITestClient, shared: _Shared) -> dict[str, Any]:
+    return json.loads(_share_path(client, shared.payload_digest.removeprefix("sha256:")).read_bytes())
+
+
+def _issue_snapshot(client: SyncASGITestClient, shared: _Shared, saved: dict[str, Any]) -> str:
+    signer = ShareTokenSigner(_TEST_SHARE_SIGNING_KEY)
+    payload = signer.verify(shared.token)
+    grant = client.app.state.share_grants.create(
+        grant_id=str(uuid4()),
+        scope="import",
+        expires_at=payload.expires_at,
+        snapshot=canonical_json(saved).encode(),
+        files=tuple(_share_path(client, entry["sha256"]).read_bytes() for entry in saved["files"]),
+    )
+    return signer.sign(replace(payload, grant=grant, payload_digest=f"sha256:{grant.grant_hash}"))
+
+
+def test_import_openapi_declares_optional_uuid_header_for_recovery() -> None:
+    app = FastAPI()
+    app.include_router(create_shareable_reviews_router())
+    operation = app.openapi()["paths"]["/api/sessions/shared/{token}/import"]["post"]
+    (header,) = (item for item in operation["parameters"] if item["name"] == "Idempotency-Key")
+    assert header["in"] == "header" and header["required"] is False
+    assert header["schema"] == {"type": "string", "format": "uuid"}
+    assert "same" in header["description"]
+    assert {"201", "409", "410", "422"} <= operation["responses"].keys()
+
+
+def test_keyed_receipt_replays_only_for_exact_recipient_and_preserves_fresh_posts(client: SyncASGITestClient, actor: _Actor) -> None:
+    shared = _tom_shares(client, actor)
+    key = str(uuid4())
+    original = _import(client, actor, shared.token, key=key)
+    assert original.status_code == 201, original.text
+    again = _import(client, actor, shared.token, key=key)
+    assert again.status_code == 201 and again.json() == original.json()
+    other = _import(client, actor, shared.token, as_user=_TOM, key=key)
+    assert other.status_code == 201 and other.json() != original.json()
+    fresh = _import(client, actor, shared.token)
+    second = _import(client, actor, shared.token)
+    assert fresh.status_code == second.status_code == 201
+    assert len({r.json()["session_id"] for r in (original, other, fresh, second)}) == 4
+    assert _import(client, actor, "different-link", key=key).status_code == 409
+    assert _import(client, actor, shared.token, key="invalid").status_code == 422
+    duplicate = client.post(f"/api/sessions/shared/{shared.token}/import", headers=[("Idempotency-Key", key), ("Idempotency-Key", key)])
+    assert duplicate.status_code == 422
+    created = UUID(original.json()["session_id"])
+    asyncio.run(client.app.state.session_service.archive_session(created))
+    before = _stored_session_ids(client, _CHRIS)
+    assert _import(client, actor, shared.token, key=key).status_code == 410
+    assert _stored_session_ids(client, _CHRIS) == before
+
+
+def test_lost_acceptance_reply_recovers_after_grant_closure_without_source_bytes(
+    client: SyncASGITestClient, actor: _Actor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shared = _tom_shares(client, actor)
+    key = str(uuid4())
+    original = HeldShare.accept_import
+    before = _stored_session_ids(client, _CHRIS)
+
+    def lose_reply(held: HeldShare, *, import_id: str, destination_id: str, manifest_hash: str) -> None:
+        original(held, import_id=import_id, destination_id=destination_id, manifest_hash=manifest_hash)
+        raise RuntimeError("lost receipt")
+
+    with monkeypatch.context() as changed:
+        changed.setattr(HeldShare, "accept_import", lose_reply)
+        with pytest.raises(RuntimeError, match="lost receipt"):
+            _import(client, actor, shared.token, key=key)
+    assert _stored_session_ids(client, _CHRIS) == before
+    with client.app.state.session_engine.connect() as conn:
+        assert conn.scalar(select(shared_imports_table.c.status)) == "PREPARED"
+    grant = ShareTokenSigner(_TEST_SHARE_SIGNING_KEY).verify(shared.token).grant
+    client.app.state.share_grants.close(grant)
+    _share_path(client, grant.grant_hash).unlink()
+    for blob in shared.blobs.values():
+        _share_path(client, blob["content_hash"]).unlink()
+    recovered = _import(client, actor, shared.token, key=key)
+    assert recovered.status_code == 201, recovered.text
+    assert {row["content_hash"] for row in _session_blobs(client, recovered.json()["session_id"])} == {
+        blob["content_hash"] for blob in shared.blobs.values()
+    }
+    assert _import(client, actor, shared.token, key=key).json() == recovered.json()
+    assert _import(client, actor, shared.token).status_code == 401
+
+
+def test_lost_publish_reply_keeps_exact_result_and_never_archives_it(
+    client: SyncASGITestClient, actor: _Actor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shared = _tom_shares(client, actor)
+    key = str(uuid4())
+    seed = client.app.state.library_state_seeder
+    published: list[str] = []
+
+    async def lose_reply(**kwargs: object) -> None:
+        seeded = await seed(**kwargs)
+        published.append(seeded.id)
+        raise RuntimeError("lost publication")
+
+    with monkeypatch.context() as changed:
+        changed.setattr(client.app.state, "library_state_seeder", lose_reply)
+        with pytest.raises(RuntimeError, match="lost publication"):
+            _import(client, actor, shared.token, key=key)
+    (session_id,) = _session_ids(client, actor, _CHRIS)
+    (state_id,) = published
+    resumed = _import(client, actor, shared.token, key=key)
+    assert resumed.status_code == 201
+    assert resumed.json() == {"session_id": session_id, "state_id": state_id}
+    assert _stored_session_ids(client, _CHRIS) == {session_id}
+
+
+def test_uncertain_acceptance_is_preserved_and_never_exposed_or_replaced(
+    client: SyncASGITestClient, actor: _Actor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shared = _tom_shares(client, actor)
+    key = str(uuid4())
+
+    def fail_before_acceptance(held: HeldShare, *, import_id: str, destination_id: str, manifest_hash: str) -> None:
+        with client.app.state.session_engine.connect() as conn:
+            row = conn.execute(select(shared_imports_table)).one()
+            assert row.status == "PREPARED"
+            assert (row.import_id, row.destination_id, row.manifest_hash) == (import_id, destination_id, manifest_hash)
+            assert row.accepted_at is None and row.snapshot is not None
+            assert conn.scalar(select(sessions_table.c.id).where(sessions_table.c.user_id == _CHRIS)) is None
+        raise RuntimeError("acceptance not reached")
+
+    with monkeypatch.context() as changed:
+        changed.setattr(HeldShare, "accept_import", fail_before_acceptance)
+        with pytest.raises(RuntimeError, match="acceptance not reached"):
+            _import(client, actor, shared.token, key=key)
+    assert _import(client, actor, shared.token, key=key).status_code == 410
+    assert _stored_session_ids(client, _CHRIS) == set()
+    with client.app.state.session_engine.connect() as conn:
+        row = conn.execute(select(shared_imports_table)).one()
+        assert row.status == "DISCARDED" and row.snapshot is None and row.accepted_at is None
+    assert _import(client, actor, shared.token).status_code == 201
+
+
 def test_import_copies_files_and_rebinds_every_binding(client: SyncASGITestClient, actor: _Actor) -> None:
     shared = _tom_shares(client, actor, name="  Customer regions  ", with_rows=True)
     preview = client.get(f"/api/sessions/{shared.session_id}/shareable-files")
@@ -381,8 +525,7 @@ def test_import_copies_files_and_rebinds_every_binding(client: SyncASGITestClien
         "b.txt": ["source 'docs'"],
         "c.txt": ["source 'docs'"],
     }
-    share_store = client.app.state.share_payload_store
-    frozen = json.loads(share_store.retrieve(shared.payload_digest.removeprefix("sha256:")))
+    frozen = _snapshot(client, shared)
     assert {
         entry["filename"]: [
             (binding["kind"], binding["source_name"], binding["row_index"], binding["field_path"]) for binding in entry["bindings"]
@@ -494,15 +637,16 @@ def test_import_tampered_sink_path_is_an_integrity_error_and_creates_no_session(
     """The snapshot is server-written; a sink path that would leave the recipient's folder is corruption."""
     shared = _tom_shares(client, actor)
     service = client.app.state.shareable_review_service
-    original_load = service.load_snapshot
+    original_hold = service.hold_snapshot
 
-    async def _load_snapshot(*, token: str) -> Any:
-        payload, snapshot = await original_load(token=token)
-        assert snapshot.sink_paths, "the shared graph must carry a sink path to tamper with"
-        tampered = replace(snapshot.sink_paths[0], relative_path=relative_path)
-        return payload, replace(snapshot, sink_paths=(tampered, *snapshot.sink_paths[1:]))
+    @asynccontextmanager
+    async def _hold_snapshot(*, token: str) -> AsyncIterator[Any]:
+        async with original_hold(token=token) as (payload, snapshot, held):
+            assert snapshot.sink_paths, "the shared graph must carry a sink path to tamper with"
+            tampered = replace(snapshot.sink_paths[0], relative_path=relative_path)
+            yield payload, replace(snapshot, sink_paths=(tampered, *snapshot.sink_paths[1:])), held
 
-    monkeypatch.setattr(service, "load_snapshot", _load_snapshot)
+    monkeypatch.setattr(service, "hold_snapshot", _hold_snapshot)
     created_sessions.clear()
     stored_before = _stored_session_ids(client, _CHRIS)
 
@@ -547,10 +691,12 @@ def test_import_after_sharer_deletes_file_still_succeeds(client: SyncASGITestCli
 
 def test_import_survives_main_store_purge(client: SyncASGITestClient, actor: _Actor) -> None:
     shared = _tom_shares(client, actor)
-    main_store = client.app.state.payload_store
-    main_store.delete(shared.payload_digest.removeprefix("sha256:"))
-    for blob in shared.blobs.values():
-        main_store.delete(blob["content_hash"])
+    parent = client.app.state.settings.get_payload_store_path()
+    for digest in (shared.payload_digest.removeprefix("sha256:"), *(blob["content_hash"] for blob in shared.blobs.values())):
+        path = parent / digest[:2] / digest
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(_share_path(client, digest).read_bytes())
+        path.unlink()
 
     inspected = client.get(f"/api/sessions/shared/{shared.token}")
     assert inspected.status_code == 200, inspected.text
@@ -560,50 +706,40 @@ def test_import_survives_main_store_purge(client: SyncASGITestClient, actor: _Ac
 
 def test_new_share_writes_only_to_share_store(client: SyncASGITestClient, actor: _Actor) -> None:
     shared = _tom_shares(client, actor)
-    main_store = client.app.state.payload_store
-    share_store = client.app.state.share_payload_store
-    assert share_store.base_path == main_store.base_path / "shares"
+    parent = client.app.state.settings.get_payload_store_path()
+    assert client.app.state.share_grants.binding.root == parent / "shares"
     digests = {shared.payload_digest.removeprefix("sha256:")}
     digests.update(blob["content_hash"] for blob in shared.blobs.values())
     for digest in digests:
-        assert share_store.exists(digest)
-        assert not main_store.exists(digest)
+        assert _share_path(client, digest).is_file()
+        assert not (parent / digest[:2] / digest).exists()
 
 
-def test_legacy_main_store_share_still_resolves_and_imports(client: SyncASGITestClient, actor: _Actor) -> None:
+def test_parent_copy_cannot_substitute_for_a_missing_dedicated_object(client: SyncASGITestClient, actor: _Actor) -> None:
     shared = _tom_shares(client, actor)
-    main_store = client.app.state.payload_store
-    share_store = client.app.state.share_payload_store
+    parent = client.app.state.settings.get_payload_store_path()
     digests = {shared.payload_digest.removeprefix("sha256:")}
     digests.update(blob["content_hash"] for blob in shared.blobs.values())
     for digest in digests:
-        content = share_store.retrieve(digest)
-        assert main_store.store(content) == digest
-        assert share_store.delete(digest)
+        destination = parent / digest[:2] / digest
+        destination.parent.mkdir(exist_ok=True)
+        _share_path(client, digest).rename(destination)
 
     inspected = client.get(f"/api/sessions/shared/{shared.token}")
-    assert inspected.status_code == 200, inspected.text
-    reminted = client.get(f"/api/sessions/{shared.session_id}/shareable-link")
-    assert reminted.status_code == 200, reminted.text
-    imported = _import(client, actor, reminted.json()["token"])
-    assert imported.status_code == 201, imported.text
+    assert inspected.status_code == 404, inspected.text
+    imported = _import(client, actor, shared.token)
+    assert imported.status_code == 404, imported.text
+    assert _stored_session_ids(client, _CHRIS) == set()
 
 
-def test_share_store_integrity_error_does_not_fall_back(client: SyncASGITestClient, actor: _Actor, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_share_store_integrity_error_does_not_fall_back(client: SyncASGITestClient, actor: _Actor) -> None:
     shared = _tom_shares(client, actor)
-    main_store = client.app.state.payload_store
-    share_store = client.app.state.share_payload_store
     digest = shared.payload_digest.removeprefix("sha256:")
-    assert main_store.store(share_store.retrieve(digest)) == digest
-    original_retrieve = share_store.retrieve
-
-    def corrupt_snapshot(content_hash: str) -> bytes:
-        if content_hash == digest:
-            raise IntegrityError("share snapshot is corrupt")
-        return original_retrieve(content_hash)
-
-    monkeypatch.setattr(share_store, "retrieve", corrupt_snapshot)
-    with pytest.raises(IntegrityError, match="share snapshot is corrupt"):
+    parent = client.app.state.settings.get_payload_store_path() / digest[:2] / digest
+    parent.parent.mkdir(exist_ok=True)
+    _share_path(client, digest).rename(parent)
+    _share_path(client, digest).write_bytes(b"corrupt")
+    with pytest.raises(IntegrityError, match="differs from the acquired digest"):
         client.get(f"/api/sessions/shared/{shared.token}")
 
 
@@ -637,7 +773,7 @@ def test_import_missing_frozen_file_is_404_and_creates_no_session(
     client: SyncASGITestClient, actor: _Actor, created_sessions: list[UUID]
 ) -> None:
     shared = _tom_shares(client, actor)
-    assert client.app.state.share_payload_store.delete(shared.blobs["ref"]["content_hash"])
+    _share_path(client, shared.blobs["ref"]["content_hash"]).unlink()
     created_sessions.clear()
 
     response = _import(client, actor, shared.token)
@@ -648,19 +784,12 @@ def test_import_missing_frozen_file_is_404_and_creates_no_session(
 
 
 def test_import_corrupt_frozen_file_raises_and_creates_no_session(
-    client: SyncASGITestClient, actor: _Actor, created_sessions: list[UUID], monkeypatch: pytest.MonkeyPatch
+    client: SyncASGITestClient, actor: _Actor, created_sessions: list[UUID]
 ) -> None:
     shared = _tom_shares(client, actor)
-    payload_store = client.app.state.share_payload_store
-    original_retrieve = payload_store.retrieve
-    corrupt = shared.blobs["ref"]["content_hash"]
-
-    def _retrieve(content_hash: str) -> bytes:
-        if content_hash == corrupt:
-            raise IntegrityError(f"Payload integrity check failed: expected {content_hash}")
-        return original_retrieve(content_hash)
-
-    monkeypatch.setattr(payload_store, "retrieve", _retrieve)
+    corrupt = _share_path(client, shared.blobs["ref"]["content_hash"])
+    corrupt.unlink()
+    corrupt.write_bytes(b"changed")
     created_sessions.clear()
 
     with pytest.raises(IntegrityError):
@@ -694,13 +823,10 @@ def test_import_non_text_pipeline_name_is_refused_without_creating_a_session(
     # Current writers refuse this state. Store an example of malformed
     # pre-existing bytes under their real digest and run the ordinary loader.
     shared = _tom_shares(client, actor)
-    store = client.app.state.share_payload_store
-    saved = json.loads(store.retrieve(shared.payload_digest.removeprefix("sha256:")))
+    saved = _snapshot(client, shared)
     saved["composition_snapshot"]["metadata"]["name"] = name
     saved["pipeline_metadata"]["name"] = name
-    digest = store.store(canonical_json(saved).encode("utf-8"))
-    signer = ShareTokenSigner(_TEST_SHARE_SIGNING_KEY)
-    token = signer.sign(replace(signer.verify(shared.token), payload_digest=f"sha256:{digest}"))
+    token = _issue_snapshot(client, shared, saved)
     before = _stored_session_ids(client, _CHRIS)
     created_sessions.clear()
 
@@ -720,8 +846,7 @@ def test_unreadable_shared_composition_is_a_final_refusal_on_resolve_and_import(
 ) -> None:
     """A stored snapshot the reader refuses is one stable 422 on both the view and the import, and creates nothing."""
     shared = _tom_shares(client, actor)
-    store = client.app.state.share_payload_store
-    saved = json.loads(store.retrieve(shared.payload_digest.removeprefix("sha256:")))
+    saved = _snapshot(client, shared)
     composition = saved["composition_snapshot"]
     source = next(iter(composition["sources"].values()))
     if damage == "missing-field":
@@ -730,9 +855,7 @@ def test_unreadable_shared_composition_is_a_final_refusal_on_resolve_and_import(
         source["plugin"] = ["STORED_PLUGIN_CANARY"]
     else:
         source["undeclared"] = True
-    digest = store.store(canonical_json(saved).encode("utf-8"))
-    signer = ShareTokenSigner(_TEST_SHARE_SIGNING_KEY)
-    token = signer.sign(replace(signer.verify(shared.token), payload_digest=f"sha256:{digest}"))
+    token = _issue_snapshot(client, shared, saved)
     before = _stored_session_ids(client, _CHRIS)
     created_sessions.clear()
 
@@ -783,6 +906,33 @@ def test_import_over_quota_archives_the_new_session(
 
     assert response.status_code == 413, response.text
     _assert_one_session_created_and_archived(client, actor, created_sessions, listed_before=listed_before)
+    with client.app.state.session_engine.connect() as conn:
+        archived = conn.execute(select(shared_imports_table)).one()
+        assert archived.status == "DISCARDED" and archived.accepted_at is not None
+        assert archived.snapshot is None and conn.scalar(select(shared_import_files_table.c.content)) is None
+
+
+def test_keyed_quota_refusal_keeps_copy_for_recovery_after_closure(
+    client: SyncASGITestClient, actor: _Actor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shared = _tom_shares(client, actor)
+    key = str(uuid4())
+    with monkeypatch.context() as changed:
+        changed.setattr(client.app.state.blob_service, "_max_storage_per_session", 1)
+        assert _import(client, actor, shared.token, key=key).status_code == 413
+    with client.app.state.session_engine.connect() as conn:
+        accepted = conn.execute(select(shared_imports_table)).one()
+        assert accepted.status == "ACCEPTED" and accepted.keyed
+        assert accepted.snapshot is not None
+    grant = ShareTokenSigner(_TEST_SHARE_SIGNING_KEY).verify(shared.token).grant
+    client.app.state.share_grants.close(grant)
+    resumed = _import(client, actor, shared.token, key=key)
+    assert resumed.status_code == 201, resumed.text
+    assert _session_ids(client, actor, _CHRIS) == {resumed.json()["session_id"]}
+    with client.app.state.session_engine.connect() as conn:
+        published = conn.execute(select(shared_imports_table)).one()
+        assert published.import_id == accepted.import_id and published.accepted_at == accepted.accepted_at
+        assert published.status == "PUBLISHED" and published.snapshot is None
 
 
 def test_import_copy_hash_mismatch_archives_the_new_session(
@@ -790,15 +940,15 @@ def test_import_copy_hash_mismatch_archives_the_new_session(
 ) -> None:
     """R12: a copy whose content hash differs from the manifest is an integrity anomaly."""
     shared = _tom_shares(client, actor)
-    payload_store = client.app.state.share_payload_store
-    original_retrieve = payload_store.retrieve
+    blob_service = client.app.state.blob_service
+    original_create = blob_service.create_blob
     tampered = shared.blobs["ref"]["content_hash"]
 
-    def _retrieve(content_hash: str) -> bytes:
-        content = original_retrieve(content_hash)
-        return content + b"2,South\n" if content_hash == tampered else content
+    async def _wrong_copy(*args: Any, **kwargs: Any) -> Any:
+        created = await original_create(*args, **kwargs)
+        return replace(created, content_hash="a" * 64) if created.content_hash == tampered else created
 
-    monkeypatch.setattr(payload_store, "retrieve", _retrieve)
+    monkeypatch.setattr(blob_service, "create_blob", _wrong_copy)
     listed_before = _session_ids(client, actor, _CHRIS)
     created_sessions.clear()
 
@@ -915,7 +1065,8 @@ def test_cancelled_import_creation_joins_and_archives(client: SyncASGITestClient
     archive_error = AuditIntegrityError("archive failed")
 
     class BlockedSessionService:
-        async def create_session(self, user_id: str, title: str, auth_provider_type: str) -> Any:
+        async def create_session(self, user_id: str, title: str, auth_provider_type: str, *, shared_import: ImportRecord) -> Any:
+            assert shared_import.receipt is not None
             create_started.set()
             await finish_create.wait()
             if outcome == "create_failed":

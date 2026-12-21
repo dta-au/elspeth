@@ -76,7 +76,7 @@ Options:
 | `validate` | Validate configuration without running |
 | `explain` | Explain lineage for a row or token |
 | `plugins list` | List available plugins |
-| `purge` | Not available in this release: prints an error and changes nothing; payloads are retained |
+| `--managed purge` | Preview or retire eligible payloads on an enrolled local deployment |
 | `resume` | Resume a failed run from checkpoint |
 | `export-resume` | Resume a finalized run's unfinished audit export |
 | `audit-export verify` | Verify a bounded private snapshot of a delivered JSON file or portable CSV bundle without its Landscape database, and report its artifact digest |
@@ -318,7 +318,12 @@ terminals or CI, prefer `--no-tui` or `--json`.
 
 ### Purge Old Payloads
 
-Payload purge is not available in this release. `elspeth purge` prints an error, exits non-zero and changes nothing, including with `--dry-run`. Payloads are retained, and `payload_store.retention_days` has no effect. Over time, payload storage grows; plan payload storage accordingly. Landscape audit data is unaffected.
+Cleanup is manual. Follow the [enrollment and purge runbook](../runbooks/database-maintenance.md#payload-retention)
+before first use. Stop all managed clients before SQLite preview, then run
+`elspeth --managed purge --settings settings.yaml --dry-run`. The default
+cutoff is 90 days. Finish exports before confirming removal. A marked run
+cannot resume, supply payloads for replay or verification, or restart its
+audit export. Check the audit before retrying partial work.
 
 ---
 

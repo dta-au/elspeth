@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -46,6 +46,7 @@ from elspeth.contracts.errors import AuditIntegrityError, ConfigGateReason, Exec
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.core.canonical import stable_hash
+from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape import LandscapeDB, run_coordination_repository
 from elspeth.core.landscape._database_ops import DatabaseOps
 from elspeth.core.landscape.errors import LandscapeRecordError
@@ -69,14 +70,25 @@ from elspeth.core.landscape.scheduler.work_items import item_from_mapping
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import (
     node_states_table,
+    payload_acquisitions_table,
     routing_events_table,
     rows_table,
     token_work_items_table,
     tokens_table,
 )
-from elspeth.core.payload_store import FilesystemPayloadStore
+from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
+from elspeth.testing import make_pipeline_row
 from tests.fixtures.audit_hashing import fake_sha256
-from tests.fixtures.landscape import leader_coordination_token, leader_token_for, make_factory, make_landscape_db, make_recorder_with_run
+from tests.fixtures.landscape import (
+    leader_coordination_token,
+    leader_token_for,
+    make_factory,
+    make_landscape_db,
+    make_recorder_with_run,
+    register_test_node,
+)
+from tests.fixtures.run_payload_admission import active_run_payload
 from tests.fixtures.stores import MockPayloadStore
 
 _DYNAMIC_SCHEMA = SchemaConfig.from_dict({"mode": "observed"})
@@ -175,7 +187,7 @@ class _RowcountResult:
 def _make_repo(
     *,
     run_id: str = "run-1",
-    payload_store: FilesystemPayloadStore | None = None,
+    payload_store: MockPayloadStore | None = None,
 ) -> tuple[LandscapeDB, ExecutionRepository, RecorderFactory]:
     """Create an ExecutionRepository with supporting infrastructure.
 
@@ -242,7 +254,7 @@ def _make_repo(
 def _make_repo_with_token(
     *,
     run_id: str = "run-1",
-    payload_store: FilesystemPayloadStore | None = None,
+    payload_store: MockPayloadStore | None = None,
 ) -> tuple[LandscapeDB, ExecutionRepository, RecorderFactory, str]:
     """Create repo with a token ready for processing."""
     db, repo, factory = _make_repo(run_id=run_id, payload_store=payload_store)
@@ -257,6 +269,47 @@ def _make_repo_with_token(
         coordination_token=leader_coordination_token(factory, run_id),
     )
     return db, repo, factory, "tok-1"
+
+
+def _bound_execution(tmp_path: Path) -> tuple[ExecutionRepository, RunPayloadStore]:
+    """Create the operation and call parents on a promoted RUN."""
+    db = make_landscape_db()
+    graph = ExecutionGraph()
+    nodes = (
+        ("source-0", NodeType.SOURCE, "csv"),
+        ("transform-1", NodeType.TRANSFORM, "transform"),
+        ("sink-0", NodeType.SINK, "csv_sink"),
+    )
+    for name, kind, plugin in nodes:
+        graph.add_node(name, node_type=kind, plugin_name=plugin)
+    graph.add_edge("source-0", "transform-1", label="continue")
+    graph.add_edge("transform-1", "sink-0", label="continue")
+    store = replace(active_run_payload(db, tmp_path / "payloads", "run-1"), dependencies=PayloadDependencyPlan.from_graph(graph))
+    factory = RecorderFactory(db, payload_store=store)
+    for name, kind, plugin in nodes:
+        register_test_node(factory.data_flow, "run-1", name, node_type=kind, plugin_name=plugin)
+    leader = _leader_token(factory.execution)
+    row, token = factory.data_flow.create_row_with_token(
+        "source-0",
+        0,
+        {"name": "test"},
+        source_row_index=0,
+        ingest_sequence=0,
+        token_id="tok-1",
+        coordination_token=leader,
+    )
+    factory.scheduler.enqueue_ready_claimed(
+        member_token=leader.membership,
+        token_id=token.token_id,
+        row_id=row.row_id,
+        node_id="transform-1",
+        step_index=1,
+        ingest_sequence=0,
+        row_payload_json=TokenSchedulerRepository.serialize_row_payload(make_pipeline_row({"name": "test"})),
+        lease_owner=leader.worker_id,
+        lease_seconds=300,
+    )
+    return factory.execution, store
 
 
 class _TrackingPayloadStore(MockPayloadStore):
@@ -974,10 +1027,10 @@ class TestBatchLifecycle:
 
 
 class TestCompleteOperationRowcount:
-    """Test that complete_operation checks rowcount on the output_data_ref UPDATE (H1)."""
+    """Test completion through the single guarded operation UPDATE."""
 
     def test_complete_operation_basic(self) -> None:
-        """complete_operation without payload_store skips the second UPDATE."""
+        """A storeless operation can still complete."""
         _db, repo, _fac, _tok = _make_repo_with_token()
         op = repo.begin_operation("source-0", "source_load", coordination_token=_leader_token(repo))
         repo.complete_operation(op.operation_id, "completed", duration_ms=10.0, coordination_token=_leader_token(repo))
@@ -1010,8 +1063,7 @@ class TestCompleteOperationWithPayloadStore:
 
     def test_complete_operation_with_payload_store(self, tmp_path: Path) -> None:
         """complete_operation with payload_store persists output_data to store."""
-        store = FilesystemPayloadStore(tmp_path / "payloads")
-        _db, repo, _fac, _tok = _make_repo_with_token(payload_store=store)
+        repo, store = _bound_execution(tmp_path)
         op = repo.begin_operation("source-0", "source_load", coordination_token=_leader_token(repo))
         repo.complete_operation(
             op.operation_id, "completed", output_data={"rows_loaded": 42}, duration_ms=15.0, coordination_token=_leader_token(repo)
@@ -1075,13 +1127,13 @@ class TestCompleteOperationWithPayloadStore:
 
     def test_begin_operation_with_input_data_and_payload_store(self, tmp_path: Path) -> None:
         """begin_operation with input_data and payload_store persists input."""
-        store = FilesystemPayloadStore(tmp_path / "payloads")
-        _db, repo, _fac, _tok = _make_repo_with_token(payload_store=store)
+        repo, store = _bound_execution(tmp_path)
         op = repo.begin_operation(
             "source-0", "source_load", input_data={"source_path": "/data/input.csv"}, coordination_token=_leader_token(repo)
         )
         assert op.input_data_hash is not None
         assert op.input_data_ref is not None
+        assert store.retrieve(op.input_data_ref) == b'{"source_path":"/data/input.csv"}'
 
     def test_begin_operation_with_input_data_no_payload_store(self) -> None:
         """begin_operation with input_data but no payload_store stores hash only."""
@@ -1429,8 +1481,7 @@ class TestRecordOperationCall:
 
     def test_record_operation_call_with_payload_store(self, tmp_path: Path) -> None:
         """Operation calls auto-persist request/response to payload store."""
-        store = FilesystemPayloadStore(tmp_path / "payloads")
-        _db, repo, _fac, _tok = _make_repo_with_token(payload_store=store)
+        repo, store = _bound_execution(tmp_path)
         op = repo.begin_operation("source-0", "source_load", coordination_token=_leader_token(repo))
 
         call = repo.record_operation_call(
@@ -1444,6 +1495,8 @@ class TestRecordOperationCall:
         # Both refs should be set when payload store is available
         assert call.request_ref is not None
         assert call.response_ref is not None
+        assert store.retrieve(call.request_ref) == b'{"url":"https://example.com"}'
+        assert store.retrieve(call.response_ref) == b'{"body":"response data"}'
 
 
 # ---------------------------------------------------------------------------
@@ -1708,9 +1761,9 @@ class TestRecordRoutingEvent:
 
     def test_record_routing_event_with_payload_store(self, tmp_path: Path) -> None:
         """Routing event with payload store persists reason to store."""
-        store = FilesystemPayloadStore(tmp_path / "payloads")
-        _db, repo, fac, tok = _make_repo_with_token(payload_store=store)
-        state = repo.begin_node_state(tok, "transform-1", 1, {"a": 1}, member_token=_leader_token(repo).membership)
+        repo, store = _bound_execution(tmp_path)
+        fac = RecorderFactory(store.db, payload_store=store)
+        state = repo.begin_node_state("tok-1", "transform-1", 1, {"a": 1}, member_token=_leader_token(repo).membership)
         fac.data_flow.register_edge(
             from_node_id="transform-1",
             to_node_id="sink-0",
@@ -1725,14 +1778,15 @@ class TestRecordRoutingEvent:
             state.state_id, "edge-1", RoutingMode.MOVE, reason=reason, member_token=_leader_token(repo).membership
         )
         assert event.reason_ref is not None
-        # Verify the payload was stored
+        # Verify the publication through an independent leader hold.
+        store.adopt(event.reason_ref)
         payload_bytes = store.retrieve(event.reason_ref)
         assert b"row['x'] > 0" in payload_bytes
 
     def test_supplied_reason_ref_must_resolve_to_exact_reason(self) -> None:
         """A caller cannot attach a missing or mismatched blob to an event."""
         store = _TrackingPayloadStore()
-        db, repo, fac, tok = _make_repo_with_token(payload_store=store)  # type: ignore[arg-type]
+        db, repo, fac, tok = _make_repo_with_token(payload_store=store)
         state = repo.begin_node_state(tok, "transform-1", 1, {"a": 1}, member_token=_leader_token(repo).membership)
         fac.data_flow.register_edge(
             from_node_id="transform-1",
@@ -1798,7 +1852,7 @@ class TestRecordRoutingEvent:
     def test_supplied_reason_ref_requires_reason_bytes(self) -> None:
         """An unhashable opaque ref is not authoritative routing evidence."""
         store = _TrackingPayloadStore()
-        db, repo, fac, tok = _make_repo_with_token(payload_store=store)  # type: ignore[arg-type]
+        db, repo, fac, tok = _make_repo_with_token(payload_store=store)
         state = repo.begin_node_state(tok, "transform-1", 1, {"a": 1}, member_token=_leader_token(repo).membership)
         fac.data_flow.register_edge(
             from_node_id="transform-1",
@@ -1820,7 +1874,7 @@ class TestRecordRoutingEvent:
     def test_reason_store_failure_creates_no_routing_event(self) -> None:
         """A reason must be durable before its authoritative event can exist."""
         store = _FailingPayloadStore()
-        db, repo, fac, tok = _make_repo_with_token(payload_store=store)  # type: ignore[arg-type]
+        db, repo, fac, tok = _make_repo_with_token(payload_store=store)
         state = repo.begin_node_state(tok, "transform-1", 1, {"a": 1}, member_token=_leader_token(repo).membership)
         fac.data_flow.register_edge(
             from_node_id="transform-1",
@@ -1846,7 +1900,7 @@ class TestRecordRoutingEvent:
     def test_event_insert_failure_leaves_reusable_deduplicated_reason(self) -> None:
         """Store-first may orphan a blob, but retry must reuse its exact ref."""
         store = _TrackingPayloadStore()
-        db, repo, fac, tok = _make_repo_with_token(payload_store=store)  # type: ignore[arg-type]
+        db, repo, fac, tok = _make_repo_with_token(payload_store=store)
         state = repo.begin_node_state(tok, "transform-1", 1, {"a": 1}, member_token=_leader_token(repo).membership)
         fac.data_flow.register_edge(
             from_node_id="transform-1",
@@ -1911,7 +1965,7 @@ class TestRecordRoutingEvent:
     def test_response_loss_retry_returns_one_identical_routing_event(self) -> None:
         """Repeating one decision must read back the durable event, not append."""
         store = _TrackingPayloadStore()
-        db, repo, fac, tok = _make_repo_with_token(payload_store=store)  # type: ignore[arg-type]
+        db, repo, fac, tok = _make_repo_with_token(payload_store=store)
         state = repo.begin_node_state(tok, "transform-1", 1, {"a": 1}, member_token=_leader_token(repo).membership)
         fac.data_flow.register_edge(
             from_node_id="transform-1",
@@ -1939,7 +1993,7 @@ class TestRecordRoutingEvent:
     def test_divergent_retry_fails_closed_and_preserves_first_decision(self) -> None:
         """The stable retry identity must never alias two routing decisions."""
         store = _TrackingPayloadStore()
-        db, repo, fac, tok = _make_repo_with_token(payload_store=store)  # type: ignore[arg-type]
+        db, repo, fac, tok = _make_repo_with_token(payload_store=store)
         state = repo.begin_node_state(tok, "transform-1", 1, {"a": 1}, member_token=_leader_token(repo).membership)
         for edge_id in ("edge-a", "edge-b"):
             fac.data_flow.register_edge(
@@ -2005,7 +2059,7 @@ class TestRecordRoutingEvent:
     def test_response_loss_retry_returns_one_identical_routing_group(self) -> None:
         """A retried fork must converge on the original ordered event set."""
         store = _TrackingPayloadStore()
-        db, repo, fac, tok = _make_repo_with_token(payload_store=store)  # type: ignore[arg-type]
+        db, repo, fac, tok = _make_repo_with_token(payload_store=store)
         state = repo.begin_node_state(tok, "transform-1", 1, {"a": 1}, member_token=_leader_token(repo).membership)
         for edge_id in ("edge-a", "edge-b"):
             fac.data_flow.register_edge(
@@ -2573,9 +2627,8 @@ class TestCallRecordingWithPayloadStore:
 
     def test_record_call_auto_persists_to_payload_store(self, tmp_path: Path) -> None:
         """record_call auto-persists request and response to payload store."""
-        store = FilesystemPayloadStore(tmp_path / "payloads")
-        _db, repo, _fac, tok = _make_repo_with_token(payload_store=store)
-        state = repo.begin_node_state(tok, "transform-1", 1, {"a": 1}, member_token=_leader_token(repo).membership)
+        repo, store = _bound_execution(tmp_path)
+        state = repo.begin_node_state("tok-1", "transform-1", 1, {"a": 1}, member_token=_leader_token(repo).membership)
         idx = repo.allocate_call_index(
             state.state_id, member_token=_leader_token(repo).membership, work_item=_work_item_for_state(repo, state.state_id)
         )
@@ -2594,6 +2647,8 @@ class TestCallRecordingWithPayloadStore:
         assert call.response_ref is not None
 
         # Verify stored data is retrievable
+        assert repo.get_call_request_data(call.call_id).data == {"prompt": "test"}
+        assert repo.get_call_response_data(call.call_id).data == {"response": "classified"}
         req_bytes = store.retrieve(call.request_ref)
         assert b"prompt" in req_bytes
         resp_bytes = store.retrieve(call.response_ref)
@@ -2601,9 +2656,10 @@ class TestCallRecordingWithPayloadStore:
 
     def test_record_call_explicit_refs_skip_auto_persist(self, tmp_path: Path) -> None:
         """record_call with explicit request_ref/response_ref skips auto-persist."""
-        store = FilesystemPayloadStore(tmp_path / "payloads")
-        _db, repo, _fac, tok = _make_repo_with_token(payload_store=store)
-        state = repo.begin_node_state(tok, "transform-1", 1, {"a": 1}, member_token=_leader_token(repo).membership)
+        repo, store = _bound_execution(tmp_path)
+        request_ref = store.store(b'{"prompt":"test"}')
+        response_ref = store.store(b'{"response":"result"}')
+        state = repo.begin_node_state("tok-1", "transform-1", 1, {"a": 1}, member_token=_leader_token(repo).membership)
         idx = repo.allocate_call_index(
             state.state_id, member_token=_leader_token(repo).membership, work_item=_work_item_for_state(repo, state.state_id)
         )
@@ -2615,14 +2671,18 @@ class TestCallRecordingWithPayloadStore:
             CallStatus.SUCCESS,
             RawCallPayload({"prompt": "test"}),
             RawCallPayload({"response": "result"}),
-            request_ref="existing-ref-123",
-            response_ref="existing-ref-456",
+            request_ref=request_ref,
+            response_ref=response_ref,
             member_token=_leader_token(repo).membership,
             work_item=_work_item_for_state(repo, state.state_id),
         )
-        # Should use the provided refs, not auto-generate
-        assert call.request_ref == "existing-ref-123"
-        assert call.response_ref == "existing-ref-456"
+        assert call.request_ref == request_ref
+        assert call.response_ref == response_ref
+        # The original stores supplied bytes exactly once. The call adopted both.
+        acquired = payload_acquisitions_table.c
+        with store.db.read_only_connection() as conn:
+            members = conn.execute(select(acquired.sha256, acquired.supplied).where(acquired.sha256.in_((request_ref, response_ref)))).all()
+        assert sorted(members) == sorted((digest, supplied) for digest in (request_ref, response_ref) for supplied in (True, False))
 
     def test_record_call_error_without_response(self) -> None:
         """record_call with error status and no response data."""

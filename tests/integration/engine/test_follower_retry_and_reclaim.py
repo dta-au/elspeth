@@ -31,47 +31,58 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import timedelta
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, ClassVar
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 
 from elspeth.config_loading import load_settings_from_yaml_string
 from elspeth.contracts import Determinism, PluginSchema, RunStatus
 from elspeth.contracts.config import RuntimeRetryConfig
 from elspeth.contracts.coordination import CoordinationToken
-from elspeth.contracts.errors import FrameworkBugError, OrchestrationInvariantError
+from elspeth.contracts.enums import TerminalOutcome, TerminalPath
+from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError, OrchestrationInvariantError
 from elspeth.contracts.identity import TokenInfo
 from elspeth.contracts.plugin_context import PluginContext
-from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkItem, TokenWorkStatus
+from elspeth.contracts.scheduler import FollowerResultFact, SchedulerEventType, TokenWorkItem, TokenWorkStatus
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.core.canonical import stable_hash
 from elspeth.core.config import ElspethSettings
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_transaction_time
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.landscape.scheduler.leases import SchedulerLeaseRepository
+from elspeth.core.landscape.scheduler.payloads import SchedulerPayloads
+from elspeth.core.landscape.scheduler.work_items import item_from_mapping, work_item_id
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import (
     node_states_table,
+    payload_associations_table,
+    payload_publications_table,
+    scheduler_events_table,
     token_outcomes_table,
     token_work_items_table,
     transform_errors_table,
 )
-from elspeth.core.payload_store import FilesystemPayloadStore
+from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+from elspeth.core.payload_ledger.member import member_payload_store
+from elspeth.core.payload_ledger.runtime import RunPayloadContext, RunPayloadStore
 from elspeth.engine.clock import MockClock
 from elspeth.engine.orchestrator.follower import FollowerProcessor, build_follower_processor
 from elspeth.engine.orchestrator.graph_wiring import assign_plugin_node_ids, build_source_id_map, load_edge_map
 from elspeth.engine.orchestrator.processor_factory import build_row_processor
 from elspeth.engine.orchestrator.types import PipelineConfig
 from elspeth.engine.processor import RowProcessor
-from elspeth.engine.scheduler_drain import ProcessorMode
+from elspeth.engine.scheduler_drain import ProcessorMode, UnstartedWorkInterrupted
 from elspeth.engine.spans import SpanFactory
 from elspeth.plugins.infrastructure import templates
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.infrastructure.templates import SandboxedTemplate
+from elspeth.plugins.transforms.blob_text_expand import BlobTextExpand
 from tests.fixtures.base_classes import _TestSchema, create_observed_contract
 from tests.fixtures.landscape import leader_coordination_token, make_factory, register_test_node
 from tests.fixtures.plugins import CollectSink, ListSource
@@ -200,12 +211,13 @@ class _Run:
     factory: RecorderFactory
     leader: CoordinationToken
     clock: MockClock
-    payload_store: FilesystemPayloadStore
+    payload_store: RunPayloadStore
     config: PipelineConfig
     graph: Any
     transforms: list[BaseTransform]
     token_id: str
     initial_work: TokenWorkItem
+    rotate: Callable[[str], None]
 
     @property
     def run_id(self) -> str:
@@ -215,14 +227,22 @@ class _Run:
         # worker_id is the run_workers primary key: scope it to the run so
         # runs sharing one database (the PostgreSQL module) never collide.
         member = self.factory.run_coordination.admit_follower(
-            run_id=self.run_id, worker_id=f"{worker_id}:{self.run_id}", config_hash=stable_hash({}), window_seconds=80
+            run_id=self.run_id,
+            worker_id=f"{worker_id}:{self.run_id}",
+            config_hash=stable_hash({}),
+            window_seconds=80,
+            payload_binding=self.payload_store.binding,
         )
+        store = member_payload_store(
+            self.db, binding=self.payload_store.binding, member_token=member, dependencies=self.payload_store.dependencies
+        )
+        factory = make_factory(self.db, payload_store=store)
         follower = build_follower_processor(
-            factory=self.factory,
+            factory=factory,
             member_token=member,
             graph=self.graph,
             config=self.config,
-            payload_store=self.payload_store,
+            payload_store=store,
             clock=self.clock,
             scheduler_heartbeat_seconds=heartbeat_seconds,
             retry_config=RuntimeRetryConfig.from_settings(_run_settings().retry),
@@ -230,8 +250,8 @@ class _Run:
         ctx = PluginContext(
             run_id=self.run_id,
             config={},
-            landscape=self.factory.plugin_audit_writer(),
-            payload_store=self.payload_store,
+            landscape=factory.plugin_audit_writer(),
+            payload_store=store,
             member_token=member,
         )
         for transform in self.transforms:
@@ -281,6 +301,26 @@ class _Run:
         return processor, ctx
 
     # -- durable read-backs ------------------------------------------------
+
+    def cold_scheduler(self) -> TokenSchedulerRepository:
+        store = RunPayloadStore.resume(
+            self.db, binding=self.payload_store.binding, token=self.leader, dependencies=self.payload_store.dependencies
+        )
+        return make_factory(self.db, payload_store=store).scheduler
+
+    def reload(self) -> dict[str, TokenWorkItem]:
+        with self.db.read_only_connection() as conn:
+            rows = conn.execute(select(token_work_items_table).where(token_work_items_table.c.run_id == self.run_id)).mappings().all()
+            items = {row["token_id"]: item_from_mapping(row) for row in rows}
+            assert len(items) == len(rows)
+            return items
+
+    def claim_owners(self, token_id: str) -> list[str]:
+        return [
+            event["to_lease_owner"]
+            for event in _scheduler_events(self.db, self.run_id)
+            if event["token_id"] == token_id and event["event_type"] == SchedulerEventType.CLAIM_READY
+        ]
 
     def node_states(self, transform: BaseTransform) -> list[tuple[int, str]]:
         with self.db.connection() as conn:
@@ -338,6 +378,7 @@ def _begin_run(
     build_transforms: Callable[[Callable[[str], None], MockClock], list[BaseTransform]],
     *,
     db_url: str | None = None,
+    blob: bytes | None = None,
 ) -> _Run:
     """Seat a leader, register the graph and put one source-complete token READY at the first transform.
 
@@ -346,16 +387,18 @@ def _begin_run(
     """
     clock = MockClock(start=_CLOCK_EPOCH)
     db = LandscapeDB(db_url if db_url is not None else f"sqlite:///{tmp_path / 'audit.db'}")
-    payload_store = FilesystemPayloadStore(tmp_path / "payloads")
-    factory = make_factory(db, payload_store=payload_store)
-    run = factory.run_lifecycle.begin_run(
+    stage = RunPayloadContext.stage(db, root=tmp_path / "payloads", run_id=uuid4().hex)
+    staging_factory = make_factory(db, payload_store=stage.store)
+    run = staging_factory.run_lifecycle.begin_run(
         config={},
         canonical_version="v1",
+        run_id=stage.run_id,
         leader_worker_id=f"retry-leader:{uuid4().hex}",
         openrouter_catalog_sha256="0" * 64,
         openrouter_catalog_source="bundled",
+        payload_admission=stage.admission,
     )
-    leader = leader_coordination_token(factory, run.run_id)
+    leader = leader_coordination_token(staging_factory, run.run_id)
 
     def rotate_the_in_flight_lease(run_id: str) -> None:
         """The leader's live sweep reaps this claim's lease while the plugin is inside it."""
@@ -368,14 +411,22 @@ def _begin_run(
                 .values(lease_expires_at=read_landscape_transaction_time(conn) - timedelta(seconds=1))
             )
             assert aged.rowcount == 1, f"expected exactly the in-flight lease to be LEASED, matched {aged.rowcount}"
-        recovered = TokenSchedulerRepository(db.engine).recover_expired_leases(coordination_token=leader, stall_budget_seconds=0)
+        recovered = factory.scheduler.recover_expired_leases(coordination_token=leader, stall_budget_seconds=0)
         assert recovered == 1
 
     transforms = build_transforms(rotate_the_in_flight_lease, clock)
-    orders = ListSource([{"src": "orders", "value": 0}], name="orders_source", on_success="inbound")
+    data: dict[str, Any] = {"src": "orders", "value": 0}
+    if blob is not None:
+        data["blob_ref"] = sha256(blob).hexdigest()
+    orders = ListSource([data], name="orders_source", on_success="inbound")
     config, graph = _build_two_source_pipeline(
         {"orders": orders}, transforms, {"output": CollectSink("output"), "quarantine": CollectSink("quarantine")}
     )
+    payload_store = stage.activate(token=leader, dependencies=PayloadDependencyPlan.from_graph(graph))
+    if blob is not None:
+        writer = RunPayloadStore.resume(db, binding=payload_store.binding, token=leader)
+        assert writer.store(blob) == data["blob_ref"]
+    factory = make_factory(db, payload_store=payload_store)
     for node in graph.get_nodes():
         register_test_node(factory.data_flow, run.run_id, node.node_id, node_type=node.node_type, plugin_name=node.plugin_name)
     for edge in graph.get_edges():
@@ -392,7 +443,6 @@ def _begin_run(
     # The READY item targets the first transform's node, read from the graph.
     first_node = graph.get_next_node(source_ids["orders"])
     assert first_node is not None
-    data = {"src": "orders", "value": 0}
     row, token = factory.data_flow.create_row_with_token(
         source_ids["orders"], 0, data, source_row_index=0, ingest_sequence=0, coordination_token=leader
     )
@@ -417,6 +467,7 @@ def _begin_run(
         transforms=transforms,
         token_id=token.token_id,
         initial_work=initial_work,
+        rotate=rotate_the_in_flight_lease,
     )
 
 
@@ -440,11 +491,365 @@ def _rotations(run: _Run) -> list[tuple[int, int]]:
 
 
 # ---------------------------------------------------------------------------
+# Published READY children and the disposition edge of a live follower claim
+# ---------------------------------------------------------------------------
+
+_LINES = b"one\ntwo\n"
+
+
+def _expansion_run(tmp_path: Path, *, expire_first: bool = False, db_url: str | None = None) -> _Run:
+    def build(bust: Callable[[str], None], _clock: MockClock) -> list[BaseTransform]:
+        start = _ScriptedTransform((_BUST, _OK) if expire_first else (_OK,), input_connection="inbound", on_success="blob", bust=bust)
+        expand = BlobTextExpand({"schema": {"mode": "observed"}})
+        expand.input = "blob"
+        expand.on_success = "lines"
+        expand.on_error = "discard"
+        return [start, expand, _ScriptedTransform((_OK,), input_connection="lines", on_success="output", bust=bust)]
+
+    return _begin_run(tmp_path, build, blob=_LINES, db_url=db_url)
+
+
+def _publications(run: _Run) -> list[tuple[str, str, str | None, bool | None]]:
+    publications, associations = payload_publications_table, payload_associations_table
+    p, a = publications.c, associations.c
+    with run.db.read_only_connection() as conn:
+        rows = conn.execute(
+            select(p.owner_key, p.operation_id, a.sha256, a.critical)
+            .outerjoin_from(publications, associations, p.publication_id == a.publication_id)
+            .where(p.holder_id == run.run_id, p.owner_table == token_work_items_table.name)
+            .order_by(p.operation_id)
+        )
+        return [(row.owner_key, row.operation_id, row.sha256, row.critical) for row in rows]
+
+
+def _remove_without_handoff(run: _Run, item: TokenWorkItem) -> None:
+    """Corrupt this fixture's scheduler without writing a peer or rotation event."""
+    with run.db.engine.begin() as conn:
+        removed = conn.execute(delete(token_work_items_table).where(token_work_items_table.c.work_item_id == item.work_item_id))
+        assert removed.rowcount == 1
+
+
+@pytest.mark.parametrize("missing_sibling", [False, True], ids=["peer_claim", "absent_sibling"])
+def test_ready_claim_race_keeps_the_other_expansion_child(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing_sibling: bool) -> None:
+    scenario_ready_claim_race(tmp_path, monkeypatch, missing_sibling=missing_sibling, db_url=None)
+
+
+def scenario_ready_claim_race(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, missing_sibling: bool, db_url: str | None) -> None:
+    run = _expansion_run(tmp_path, db_url=db_url)
+    _, peer_ctx = run.follower("worker:peer")
+    peer = peer_ctx.require_member_token()
+    assert isinstance(peer_ctx.payload_store, RunPayloadStore)
+    peer_scheduler = make_factory(run.db, payload_store=peer_ctx.payload_store).scheduler
+    follower, ctx = run.follower()
+    producer = ctx.require_member_token().worker_id
+    prepare = SchedulerLeaseRepository._prepare_candidate
+    taken: list[TokenWorkItem] = []
+    siblings: list[TokenWorkItem] = []
+    prepared_children: list[str] = []
+
+    def race(repo: SchedulerLeaseRepository, payloads: SchedulerPayloads, *, run_id: str, status: TokenWorkStatus) -> Any:
+        row, proof = prepare(repo, payloads, run_id=run_id, status=status)
+        if row is None or row["token_id"] == run.token_id or repo is peer_scheduler.leases:
+            return row, proof
+        assert status is TokenWorkStatus.READY and proof is not None
+        assert proof.receipt.owner_key == row["work_item_id"]
+        prepared_children.append(proof.receipt.owner_key)
+        if not siblings:
+            ready = [item for item in run.reload().values() if item.status is TokenWorkStatus.READY]
+            assert len(ready) == 2
+            (sibling,) = [item for item in ready if item.work_item_id != row["work_item_id"]]
+            siblings.append(sibling)
+            # A second member commits between the producer's read and its writer.
+            claimed = peer_scheduler.claim_ready(member_token=peer, lease_owner=peer.worker_id, lease_seconds=60)
+            assert claimed is not None and claimed.work_item_id == row["work_item_id"]
+            taken.append(claimed)
+            if missing_sibling:
+                _remove_without_handoff(run, sibling)
+        return row, proof
+
+    monkeypatch.setattr(SchedulerLeaseRepository, "_prepare_candidate", race)
+    if missing_sibling:
+        with pytest.raises(OrchestrationInvariantError, match="Stranded"):
+            follower._processor.drain_follower_ready_work(ctx)
+        (sibling,) = siblings
+        assert run.claim_owners(sibling.token_id) == []
+    else:
+        results = follower._processor.drain_follower_ready_work(ctx)
+        (sibling,) = siblings
+        assert [result.token.token_id for result in results] == [run.token_id, sibling.token_id]
+        assert run.claim_owners(sibling.token_id) == [producer]
+        assert run.reload()[sibling.token_id].status is TokenWorkStatus.PENDING_SINK
+    (leased,) = taken
+    assert prepared_children == ([leased.work_item_id] if missing_sibling else [leased.work_item_id, sibling.work_item_id])
+    assert run.claim_owners(leased.token_id) == [peer.worker_id]
+    assert run.reload()[leased.token_id] == leased
+    assert run.cold_scheduler().reads.can_relinquish_pending(
+        run_id=run.run_id, caller_owner=producer, pending={leased.work_item_id: (leased.token_id, leased.row_id, leased.node_id)}
+    )
+
+
+def test_ready_claim_does_not_retry_a_still_ready_candidate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed availability check leaves the candidate READY without a peer handoff."""
+    run = _expansion_run(tmp_path)
+    scheduler = run.cold_scheduler()
+    prepare = scheduler.leases._prepare_candidate
+    attempts: list[str] = []
+
+    def defer(payloads: SchedulerPayloads, *, run_id: str, status: TokenWorkStatus) -> Any:
+        assert not attempts, "a still-READY candidate must not cause another discovery"
+        row, proof = prepare(payloads, run_id=run_id, status=status)
+        assert row is not None and proof is not None
+        attempts.append(row["work_item_id"])
+        with run.db.engine.begin() as conn:
+            conn.execute(
+                update(token_work_items_table)
+                .where(token_work_items_table.c.work_item_id == row["work_item_id"])
+                .values(available_at=read_landscape_transaction_time(conn) + timedelta(days=1))
+            )
+        return row, proof
+
+    monkeypatch.setattr(scheduler.leases, "_prepare_candidate", defer)
+    assert scheduler.claim_ready(member_token=run.leader.membership, lease_owner=run.leader.worker_id, lease_seconds=60) is None
+    assert attempts == [run.initial_work.work_item_id]
+    assert run.reload()[run.token_id].status is TokenWorkStatus.READY
+    assert run.claim_owners(run.token_id) == []
+
+
+@pytest.mark.parametrize("cut", ["before_prepare", "after_prepare", "absent", "absent_after_prepare", "wrong_owner", "wrong_attempt"])
+def test_pending_sink_publication_observes_a_rotated_claim(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cut: str) -> None:
+    scenario_pending_sink_rotation(tmp_path, monkeypatch, cut=cut, db_url=None)
+
+
+def scenario_pending_sink_rotation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, cut: str, db_url: str | None) -> None:
+    run = _expansion_run(tmp_path, db_url=db_url)
+    follower, ctx = run.follower()
+    prepare = SchedulerPayloads.prepare_claim
+    parks: list[TokenWorkItem] = []
+
+    def interrupt(payloads: SchedulerPayloads, **kwargs: Any) -> Any:
+        if kwargs["sink_name"] is None:
+            return prepare(payloads, **kwargs)
+        (current,) = [item for item in run.reload().values() if item.work_item_id == kwargs["item_id"]]
+        assert current.status is TokenWorkStatus.LEASED
+        parks.append(current)
+        # The first child is already durable. Lose the second after its last
+        # traversal heartbeat, on either side of preparing the sink proof.
+        if len(parks) == 2 and cut == "absent":
+            _remove_without_handoff(run, current)
+        if len(parks) == 2 and cut == "before_prepare":
+            run.rotate(run.run_id)
+        scoped, proof = prepare(payloads, **kwargs)
+        assert proof is not None
+        if len(parks) == 2 and cut in {"after_prepare", "wrong_owner", "wrong_attempt"}:
+            run.rotate(run.run_id)
+            if cut != "after_prepare":
+                # A matching previous ID alone cannot prove that this worker's
+                # particular attempt was reaped.
+                events = scheduler_events_table.c
+                change = update(scheduler_events_table).where(
+                    events.run_id == run.run_id,
+                    events.token_id == current.token_id,
+                    events.event_type == SchedulerEventType.RECOVER_EXPIRED_LEASE,
+                )
+                if cut == "wrong_owner":
+                    change = change.values(from_lease_owner="worker:unrelated")
+                else:
+                    change = change.values(to_attempt=current.attempt + 2)
+                with run.db.engine.begin() as conn:
+                    assert conn.execute(change).rowcount == 1
+        if len(parks) == 2 and cut == "absent_after_prepare":
+            _remove_without_handoff(run, current)
+        return scoped, proof
+
+    with monkeypatch.context() as patch:
+        patch.setattr(SchedulerPayloads, "prepare_claim", interrupt)
+        if cut in {"absent", "absent_after_prepare", "wrong_owner", "wrong_attempt"}:
+            with pytest.raises(AuditIntegrityError, match=r"Missing claimed scheduler item|[Ii]nconsistent scheduler recovery"):
+                follower._processor.drain_follower_ready_work(ctx)
+            assert len(parks) == 2
+            return
+        results = follower._processor.drain_follower_ready_work(ctx)
+    first, abandoned = parks
+    assert [result.token.token_id for result in results] == [run.token_id, first.token_id]
+    assert results[0].path is TerminalPath.EXPAND_PARENT and results[1].scheduler_pending_sink
+    items = run.reload()
+    assert items[first.token_id].status is TokenWorkStatus.PENDING_SINK
+    retry = items[abandoned.token_id]
+    assert retry.status is TokenWorkStatus.READY and retry.attempt == abandoned.attempt + 1
+    assert retry.work_item_id == work_item_id(run.run_id, retry.token_id, retry.node_id, retry.attempt)
+    assert retry.row_payload_json == abandoned.row_payload_json
+    assert [op for owner, op, _, _ in _publications(run) if owner == abandoned.work_item_id] == [
+        f"token_work_items:{abandoned.work_item_id}:ready"
+    ]
+    replacement, fresh_ctx = run.follower("worker:replacement")
+    (result,) = replacement._processor.drain_follower_ready_work(fresh_ctx)
+    assert result.token.token_id == retry.token_id and result.scheduler_pending_sink
+    assert run.claim_owners(retry.token_id) == [ctx.require_member_token().worker_id, fresh_ctx.require_member_token().worker_id]
+    parked = run.reload()[retry.token_id]
+    assert parked.status is TokenWorkStatus.PENDING_SINK and parked.work_item_id == retry.work_item_id
+    assert [op for owner, op, _, _ in _publications(run) if owner == retry.work_item_id] == [
+        f"token_work_items:{retry.work_item_id}:pending_sink",
+        f"token_work_items:{retry.work_item_id}:ready",
+    ]
+    events = _scheduler_events(run.db, run.run_id)
+    assert [
+        event["from_attempt"]
+        for event in events
+        if event["token_id"] == retry.token_id and event["event_type"] == SchedulerEventType.MARK_PENDING_SINK
+    ] == [retry.attempt]
+    leader, leader_ctx = run.leader_processor()
+    delivered = leader.drain_scheduled_work(leader_ctx)
+    assert sorted(result.final_data["line"] for result in delivered) == ["one", "two"]
+
+
+def test_lease_rotation_discards_only_the_abandoned_barrier_arrival(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    run = _expansion_run(tmp_path)
+    follower, ctx = run.follower()
+    processor = follower._processor
+    mark_blocked = processor._scheduler.mark_blocked
+
+    def arrive(*, token: TokenInfo, **kwargs: Any) -> tuple[None, list[Any]]:
+        processor._record_barrier_arrival(replace(token, token_id="peer-hold"), barrier_key="test:peer")
+        processor._record_barrier_arrival(token, barrier_key="test:hold")
+        return None, []
+
+    def interrupt(**kwargs: Any) -> TokenWorkItem:
+        assert processor._live_barrier_hold(run.token_id).barrier_key == "test:hold"
+        run.rotate(run.run_id)
+        return mark_blocked(**kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(processor, "_process_single_token", arrive)
+        patch.setattr(processor._scheduler, "mark_blocked", interrupt)
+        assert processor.drain_follower_ready_work(ctx) == []
+    assert run.reload()[run.token_id].attempt == 2
+    replacement, fresh_ctx = run.follower("worker:replacement")
+    parent, *children = replacement._processor.drain_follower_ready_work(fresh_ctx)
+    assert parent.token.token_id == run.token_id and len(children) == 2
+    assert run.token_id not in processor._live_barrier_holds
+    assert processor._live_barrier_hold("peer-hold").barrier_key == "test:peer"
+
+
+@pytest.mark.parametrize("cut", ["ordinary", "tier_one", "shutdown", "absent"])
+def test_lease_rotation_before_failure_bookkeeping(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cut: str) -> None:
+    run = _expansion_run(tmp_path)
+    follower, ctx = run.follower()
+    processor = follower._processor
+    mark_failed = processor._scheduler.mark_failed
+    bug = FrameworkBugError("failed traversal")
+    attempts: list[str] = []
+
+    def fail_traversal(**kwargs: Any) -> None:
+        if cut == "tier_one":
+            raise bug
+        if cut == "shutdown":
+            raise UnstartedWorkInterrupted
+        raise ValueError("processing failed before the final heartbeat")
+
+    def interrupt(**kwargs: Any) -> TokenWorkItem:
+        current = run.reload()[run.token_id]
+        assert current.status is TokenWorkStatus.LEASED and current.work_item_id == kwargs["work_item_id"]
+        attempts.append(current.work_item_id)
+        if cut == "absent":
+            _remove_without_handoff(run, current)
+        else:
+            run.rotate(run.run_id)
+        return mark_failed(**kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(processor, "_process_single_token", fail_traversal)
+        patch.setattr(processor._scheduler, "mark_failed", interrupt)
+        if cut == "tier_one":
+            with pytest.raises(FrameworkBugError) as caught:
+                processor.drain_follower_ready_work(ctx)
+            assert caught.value is bug
+        elif cut == "absent":
+            with pytest.raises(AuditIntegrityError, match="Missing claimed scheduler item"):
+                processor.drain_follower_ready_work(ctx)
+        else:
+            assert processor.drain_follower_ready_work(ctx) == []
+    assert len(attempts) == 1
+    assert run.outcomes() == []
+    if cut != "absent":
+        retry = run.reload()[run.token_id]
+        assert retry.status is TokenWorkStatus.READY and retry.attempt == 2 and retry.work_item_id != attempts[0]
+
+
+@pytest.mark.parametrize("failed", [False, True], ids=["expired", "undecided_failure"])
+def test_reclaimed_expansion_preserves_blob_obligation_and_one_follower_fact(tmp_path: Path, failed: bool) -> None:
+    run = _expansion_run(tmp_path, expire_first=not failed)
+    follower, ctx = run.follower()
+    if failed:
+
+        def fail_before_expansion(row: PipelineRow, ctx: PluginContext) -> TransformResult:
+            raise FrameworkBugError("undecided before expansion")
+
+        with pytest.MonkeyPatch.context() as patch, pytest.raises(FrameworkBugError, match="undecided before expansion"):
+            patch.setattr(run.transforms[0], "process", fail_before_expansion)
+            follower._processor.drain_follower_ready_work(ctx)
+        assert run.work_items() == [(TokenWorkStatus.FAILED.value, 1, None, None)]
+        assert run.cold_scheduler().leases.requeue_undecided_failed_work(coordination_token=run.leader) == 1
+    else:
+        assert follower._processor.drain_follower_ready_work(ctx) == []
+
+    assert run.outcomes() == []
+    assert list(run.cold_scheduler().reads.follower_results(run_id=run.run_id)) == []
+    retry = run.reload()[run.token_id]
+    assert retry.status is TokenWorkStatus.READY and retry.attempt == 2
+    assert retry.work_item_id == work_item_id(run.run_id, run.token_id, run.initial_work.node_id, 2)
+    assert retry.row_payload_json == run.initial_work.row_payload_json
+    assert _publications(run) == sorted(
+        (item.work_item_id, f"token_work_items:{item.work_item_id}:ready", sha256(_LINES).hexdigest(), True)
+        for item in (run.initial_work, retry)
+    )
+    other, other_ctx = run.follower("worker:replacement")
+    parent, *children = other._processor.drain_follower_ready_work(other_ctx)
+    assert parent.token.token_id == run.token_id and parent.path is TerminalPath.EXPAND_PARENT
+    assert sorted(child.final_data["line"] for child in children) == ["one", "two"]
+    assert run.claim_owners(run.token_id) == [ctx.require_member_token().worker_id, other_ctx.require_member_token().worker_id]
+    assert list(run.cold_scheduler().reads.follower_results(run_id=run.run_id)) == [
+        FollowerResultFact(TerminalOutcome.TRANSIENT, TerminalPath.EXPAND_PARENT)
+    ]
+
+
+def test_failed_last_child_publication_rolls_back_scheduler_disposition(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    run = _expansion_run(tmp_path)
+    follower, ctx = run.follower()
+    original = _publications(run)
+    publish = SchedulerPayloads.publish_on
+    published: list[str] = []
+
+    def fail_last(payloads: SchedulerPayloads, *args: Any, **kwargs: Any) -> None:
+        publish(payloads, *args, **kwargs)
+        child = kwargs["work_item"]
+        if child["token_id"] != run.token_id and child["status"] == TokenWorkStatus.READY:
+            published.append(child["token_id"])
+            if len(published) == 2:
+                raise FrameworkBugError("last child publication")
+
+    monkeypatch.setattr(SchedulerPayloads, "publish_on", fail_last)
+    with pytest.raises(FrameworkBugError, match="last child publication"):
+        follower._processor.drain_follower_ready_work(ctx)
+    assert len(set(published)) == 2
+    # The expansion's token audit precedes this scheduler transaction.
+    # No child enqueue, publication, parent disposition or result survives.
+    assert run.outcomes() == [("transient", "expand_parent", True)]
+    (item,) = run.reload().values()
+    assert item.token_id == run.token_id and item.status is TokenWorkStatus.LEASED
+    assert _publications(run) == original
+    assert [event["event_type"] for event in _scheduler_events(run.db, run.run_id)] == [
+        SchedulerEventType.ENQUEUE,
+        SchedulerEventType.CLAIM_READY,
+    ]
+    assert list(run.cold_scheduler().reads.follower_results(run_id=run.run_id)) == []
+
+
+# ---------------------------------------------------------------------------
 # T1 / T3: retry inside a claim, then a lease rotation, then a re-claim
 # ---------------------------------------------------------------------------
 
 
-def _retry_then_rotate(tmp_path: Path, db_url: str | None) -> tuple[_Run, _ScriptedTransform]:
+def _retry_then_rotate(tmp_path: Path, db_url: str | None) -> tuple[_Run, _ScriptedTransform, FollowerProcessor, PluginContext]:
     """Claim #1 on a follower: attempt 0 transient, attempt 1 loses its lease to the leader's sweep."""
     holder: list[_ScriptedTransform] = []
 
@@ -462,7 +867,7 @@ def _retry_then_rotate(tmp_path: Path, db_url: str | None) -> tuple[_Run, _Scrip
     assert run.node_states(transform) == [(0, "failed"), (1, "open")]
     assert run.work_items() == [(TokenWorkStatus.READY.value, 2, None, None)]
     assert _rotations(run) == [(1, 2)]
-    return run, transform
+    return run, transform, follower, ctx
 
 
 @pytest.mark.parametrize("reclaimer", ["same_follower", "other_follower"])
@@ -472,11 +877,14 @@ def test_a_follower_reclaim_after_an_in_claim_retry_writes_a_fresh_attempt(tmp_p
 
 
 def scenario_follower_reclaim_after_an_in_claim_retry(tmp_path: Path, reclaimer: str, *, db_url: str | None) -> None:
-    run, transform = _retry_then_rotate(tmp_path, db_url)
-    if reclaimer == "same_follower":
-        follower, ctx = run.follower("worker:retry-follower-again")
-    else:
+    run, transform, follower, ctx = _retry_then_rotate(tmp_path, db_url)
+    original = ctx.require_member_token().worker_id
+    if reclaimer == "other_follower":
         follower, ctx = run.follower("worker:retry-follower-2")
+    else:
+        assert reclaimer == "same_follower"
+    owner = ctx.require_member_token().worker_id
+    assert (original == owner) == (reclaimer == "same_follower")
 
     results = follower._processor.drain_follower_ready_work(ctx)
 
@@ -488,6 +896,12 @@ def scenario_follower_reclaim_after_an_in_claim_retry(tmp_path: Path, reclaimer:
     assert run.transform_errors() == []
     assert transform.calls == 3
     _assert_retry_handoff(run)
+    assert run.claim_owners(run.token_id) == [original, owner]
+    parked = run.reload()[run.token_id]
+    claimed = run.cold_scheduler().claim_pending_sink(coordination_token=run.leader, lease_owner=run.leader.worker_id, lease_seconds=60)
+    assert claimed is not None and claimed.lease_owner == run.leader.worker_id
+    assert claimed.work_item_id == parked.work_item_id and claimed.row_payload_json == parked.row_payload_json
+    assert (claimed.pending_sink_name, claimed.pending_outcome) == ("output", "success")
 
 
 def test_the_leader_reclaiming_a_rotated_follower_item_completes_it(tmp_path: Path) -> None:
@@ -496,7 +910,7 @@ def test_the_leader_reclaiming_a_rotated_follower_item_completes_it(tmp_path: Pa
 
 
 def scenario_leader_reclaims_a_rotated_follower_item(tmp_path: Path, *, db_url: str | None) -> None:
-    run, transform = _retry_then_rotate(tmp_path, db_url)
+    run, transform, _, _ = _retry_then_rotate(tmp_path, db_url)
     processor, ctx = run.leader_processor()
 
     results = processor.drain_scheduled_work(ctx)

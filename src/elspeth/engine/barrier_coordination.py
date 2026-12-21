@@ -63,6 +63,7 @@ if TYPE_CHECKING:
         CommittedCoalesceResidual,
         RecordedAggregationFailure,
     )
+    from elspeth.contracts.engine import CommittedCollectorResidual
     from elspeth.contracts.group_binding_view import GroupBindingView
     from elspeth.contracts.plugin_context import PluginContext
     from elspeth.core.config import AggregationSettings
@@ -1111,14 +1112,16 @@ class BarrierIntakeCoordinator:
             and not self._collector_executor.has_pending_group_closes()
         ):
             return []
-        if not self._undisposed_sweep_outcomes:
+        retrying = bool(self._undisposed_sweep_outcomes)
+        if not retrying:
             self._undisposed_sweep_outcomes.extend(self._collector_executor.flush_restored_complete_groups(ctx))
         dispositions: list[BarrierIntakeDisposition] = []
         while self._undisposed_sweep_outcomes:
             outcome = self._undisposed_sweep_outcomes[0]
             scope_row_id = outcome.consumed_tokens[0].row_id if outcome.consumed_tokens else ""
-            disposition = self._dispose_collector_outcome(outcome, scope_row_id=scope_row_id)
+            disposition = self._dispose_collector_outcome(outcome, scope_row_id=scope_row_id, retrying=retrying)
             del self._undisposed_sweep_outcomes[0]
+            retrying = False  # Only the head could have begun settlement on the previous pass.
             if disposition is not None:
                 dispositions.append(disposition)
         if not shutdown_requested(ctx.shutdown_event):
@@ -1134,14 +1137,34 @@ class BarrierIntakeCoordinator:
                 missing.append(token)
         return tuple(missing)
 
-    def _dispose_collector_outcome(self, outcome: CollectorOutcome, *, scope_row_id: str) -> BarrierIntakeDisposition | None:
+    def _remaining_collector_survivors(self, survivors: tuple[TokenInfo, ...]) -> tuple[TokenInfo, ...]:
+        """A retried sweep may have committed a prefix before losing its acknowledgement."""
+        remaining = {member.token_id for member in survivors}
+        for terminal in self._data_flow.get_token_outcomes_for_row(self._run_id, survivors[0].row_id):
+            if not terminal.completed or terminal.token_id not in remaining:
+                continue
+            if (
+                terminal.outcome is not TerminalOutcome.SUCCESS
+                or terminal.path is not TerminalPath.COALESCED
+                or terminal.sink_name is not None
+                or terminal.batch_id is not None
+                or terminal.error_hash is not None
+                or terminal.context_json is not None
+            ):
+                raise AuditIntegrityError(f"Cannot retry collector settlement with conflicting terminal for {terminal.token_id!r}")
+            remaining.remove(terminal.token_id)
+        return tuple(member for member in survivors if member.token_id in remaining)
+
+    def _dispose_collector_outcome(
+        self, outcome: CollectorOutcome, *, scope_row_id: str, retrying: bool = False
+    ) -> BarrierIntakeDisposition | None:
         """Turn one ``CollectorOutcome`` (arrival OR replayed loss) into its disposition.
 
         ``held`` keeps the row BLOCKED — including the executor's post-closure
         same-token skip (M-1's mixed signal): at intake that arm is
         unreachable anyway, because a redelivered claim of an already-adopted
         row is ``adopted=False`` and never reaches ``accept``. A release
-        consumes every member's BLOCKED row and emits the continuation in
+        consumes every member's BLOCKED row and emits any continuations in
         ONE ``complete_barrier``; a failure terminalizes the arrived members
         through the settle seam (which also walks their remaining lineage
         for an enclosing bound frame — escalation) and releases their rows.
@@ -1172,24 +1195,26 @@ class BarrierIntakeCoordinator:
         group_id = outcome.group_id
         barrier_key = collector_barrier_key(str(collector_name), group_id)
 
-        if outcome.released_tokens:
+        # A successful flush has a surviving representative even when the
+        # plugin emitted no children. A nested closer still owes its parent
+        # exactly one contribution, as enforced at plugin postflight.
+        if outcome.surviving_tokens and outcome.failure_reason is None and outcome.closed_without_plugin is None:
+            if len(outcome.released_tokens) != 1:
+                if self._collector_executor is None or collector_name not in self._collector_node_ids:
+                    raise OrchestrationInvariantError(f"Cannot resolve collector {collector_name!r} in the current graph.")
+                if self._collector_executor.is_nested_closer(self._collector_node_ids[collector_name]):
+                    raise OrchestrationInvariantError(
+                        f"Nested collector {collector_name!r} group {group_id!r} requires exactly one output."
+                    )
             if self._complete_collector_fire is None or self._route_collector_release is None:
                 raise OrchestrationInvariantError(
                     f"Collector {collector_name!r} released a group but the fire-completion seams are not wired."
                 )
-            # Item 14: the executor writes no survivor terminal (only the
-            # Ruling-36 quarantine writes), so the seam records whatever
-            # terminal it finds MISSING among the consumed members.
-            # A quarantined member already holds (FAILURE, QUARANTINED_AT_SOURCE)
-            # and is skipped; a second write would trip
-            # ix_token_outcomes_terminal_unique. Survivors carry
-            # (SUCCESS, COALESCED) with sink_name None — the consumed-input
-            # disposition coalesce members already carry, discriminated from
-            # a routed output by is_counted_coalesced_output. Written BEFORE
-            # complete_barrier, mirroring coalesce_tokens (member terminals
-            # land with the release mint, then the journal transition).
+            # The mint checked all arrivals under lock and completed exactly
+            # the quarantines. Only a retried sweep can have settled survivors.
+            survivors = outcome.surviving_tokens
             self._record_group_member_terminals(
-                self._unterminalized(outcome.consumed_tokens),
+                self._remaining_collector_survivors(survivors) if retrying else survivors,
                 group_id=group_id,
                 failure_reason="",
                 child_items=[],
@@ -1221,6 +1246,8 @@ class BarrierIntakeCoordinator:
             )
             for token in outcome.quarantined_tokens:
                 self._emit_token_completed(token, outcome=TerminalOutcome.FAILURE, path=TerminalPath.QUARANTINED_AT_SOURCE)
+            if not outcome.released_tokens:
+                return BarrierIntakeDisposition(kind=BarrierIntakeDispositionKind.TERMINAL, results=quarantine_results)
             if release.sink_results:
                 return BarrierIntakeDisposition(
                     kind=BarrierIntakeDispositionKind.PENDING_SINK,
@@ -1845,6 +1872,10 @@ class BarrierRecoveryCoordinator:
         ) = None,
         complete_recorded_aggregation_failure: Callable[[_FailedFlushDisposition], object] | None = None,
         complete_committed_coalesce_residual: Callable[[CommittedCoalesceResidual, Sequence[TokenWorkItem]], None] | None = None,
+        prepare_committed_collector_release: Callable[[CommittedCollectorResidual], CollectorRelease] | None = None,
+        complete_committed_collector_residual: (
+            Callable[[CommittedCollectorResidual, tuple[TokenInfo, ...], CollectorRelease], None] | None
+        ) = None,
         closer_for_frame: Callable[[LineageFrame], str | None] | None = None,
         collector_executor: CollectorExecutor | None = None,
         collector_node_ids: Mapping[CollectorName, NodeID] | None = None,
@@ -1874,6 +1905,8 @@ class BarrierRecoveryCoordinator:
         self._prepare_recorded_aggregation_failure = prepare_recorded_aggregation_failure
         self._complete_recorded_aggregation_failure = complete_recorded_aggregation_failure
         self._complete_committed_coalesce_residual = complete_committed_coalesce_residual
+        self._prepare_committed_collector_release = prepare_committed_collector_release
+        self._complete_committed_collector_residual = complete_committed_collector_residual
 
     def _require_coordination_token(self) -> CoordinationToken:
         if not isinstance(self._coordination_token, CoordinationToken):
@@ -1960,6 +1993,7 @@ class BarrierRecoveryCoordinator:
         # here by the same frame the barrier_key check below accepts, so the
         # pre-hold partition can never key a row differently from this check.
         collector_scope_by_work_item: dict[str, tuple[str, str]] = {}
+        unadopted_collector_groups: set[str] = set()
         agg_items_by_node: dict[NodeID, list[TokenWorkItem]] = {}
         coalesce_items: list[TokenWorkItem] = []
         row_union_items: list[TokenWorkItem] = []
@@ -1998,6 +2032,8 @@ class BarrierRecoveryCoordinator:
                         f"{item.lineage_path!r} derive {expected_key!r}; journal corruption — refusing to resume."
                     )
                 collector_scope_by_work_item[item.work_item_id] = (collector_node_by_name[str(item.collector_name)], frame.group_id)
+                if item.barrier_adopted_epoch is None:
+                    unadopted_collector_groups.add(frame.group_id)
             elif (
                 item.barrier_key not in coalesce_keys
                 and item.barrier_key not in row_union_keys
@@ -2699,6 +2735,63 @@ class BarrierRecoveryCoordinator:
                 lost_branches[loss.member_key] = loss.reason
                 effective_coalesce_scalars[key] = CoalescePendingScalars(lost_branches=lost_branches)
 
+        # A successful collector may have minted every output before the
+        # scheduler consumed its inputs. Check the entire verdict and reopen
+        # every payload before recording even the first missing terminal.
+        committed_collectors: list[tuple[CommittedCollectorResidual, tuple[TokenInfo, ...], CollectorRelease]] = []
+        history = None
+        if collector_scope_by_work_item:
+            history = self._barrier_restore_reads.get_collector_adoption_history(
+                run_id=self._run_id,
+                node_ids=frozenset(collector_node_by_name.values()),
+                collector_names=frozenset(collector_node_by_name),
+                token_ids=tuple(item.token_id for item in collector_items),
+                group_ids=frozenset(group for _, group in collector_scope_by_work_item.values()),
+            )
+            if history.released_group_ids:
+                if unadopted_collector_groups & history.released_group_ids:
+                    raise AuditIntegrityError("A committed collector release has unadopted BLOCKED members")
+                if self._prepare_committed_collector_release is None or self._complete_committed_collector_residual is None:
+                    raise OrchestrationInvariantError("Committed collector residual recovery requires the processor continuation callback")
+                if self._collector_executor is None:
+                    raise OrchestrationInvariantError("Committed collector residual recovery requires the collector executor")
+                released_collectors: dict[tuple[str, str], list[TokenWorkItem]] = {}
+                pending_collectors: list[TokenWorkItem] = []
+                for item in collector_items:
+                    scope = collector_scope_by_work_item[item.work_item_id]
+                    if scope[1] in history.released_group_ids:
+                        released_collectors.setdefault(scope, []).append(item)
+                    else:
+                        pending_collectors.append(item)
+                collector_items = pending_collectors
+                for (node, closed_group_id), arrivals in released_collectors.items():
+                    name = str(arrivals[0].collector_name)
+                    self._collector_executor.require_group_owner(name, closed_group_id)
+                    receipt = self._barrier_restore_reads.get_committed_collector_residual(
+                        run_id=self._run_id, collector_node_id=node, collector_name=name, group_id=closed_group_id, items=arrivals
+                    )
+                    by_token = {arrival.token_id: arrival for arrival in arrivals}
+                    if (
+                        (receipt.collector_node_id, receipt.collector_name, receipt.group_id) != (node, name, closed_group_id)
+                        or len(by_token) != len(arrivals)
+                        or len(receipt.member_token_ids) != len(arrivals)
+                        or set(receipt.member_token_ids) != by_token.keys()
+                    ):
+                        raise AuditIntegrityError(
+                            f"Committed collector {name!r} group {closed_group_id!r} disagrees with its BLOCKED membership"
+                        )
+                    if self._collector_executor.is_nested_closer(NodeID(node)) and len(receipt.children) != 1:
+                        raise AuditIntegrityError(f"Nested collector {name!r} group {closed_group_id!r} requires exactly one output")
+                    consumed = tuple(
+                        token_from_journal_item(
+                            by_token[member_id],
+                            attempt_offset=attempt_offsets[member_id],
+                            resume_checkpoint_id=restore.resume_checkpoint_id,
+                        )
+                        for member_id in receipt.member_token_ids
+                    )
+                    committed_collectors.append((receipt, consumed, self._prepare_committed_collector_release(receipt)))
+
         # ---- Mutate ---------------------------------------------------------
         # Apply committed-result continuations only after every barrier's
         # journal/audit derivation has succeeded. A corrupt later barrier must
@@ -2719,6 +2812,10 @@ class BarrierRecoveryCoordinator:
             if self._complete_committed_coalesce_residual is None:  # pragma: no cover - checked while planning
                 raise OrchestrationInvariantError("Committed coalesce residual recovery requires the processor continuation callback")
             self._complete_committed_coalesce_residual(coalesce_residual, residual_items)
+        for receipt, consumed, release in committed_collectors:
+            if self._complete_committed_collector_residual is None:
+                raise OrchestrationInvariantError("Committed collector residual recovery requires the processor continuation callback")
+            self._complete_committed_collector_residual(receipt, consumed, release)
 
         # Coalesce first: ONE call for the whole executor (a second call would
         # discard this one — see CoalesceExecutor.restore_from_journal's caller
@@ -2843,20 +2940,13 @@ class BarrierRecoveryCoordinator:
             # itself (WS4 fix-round #2) and parks any roster that is already
             # complete; BarrierIntakeCoordinator._flush_restored_collector_groups
             # closes those on the first intake pass after this restore
-            # (META-31). The crash-between-collect_tokens-and-
-            # complete_barrier residual completion (the coalesce/aggregation
-            # residual seams' collector twin) is Phase 2 and is NOT wired here.
+            # (META-31). Published residuals have already left this input.
+            if history is None:
+                raise OrchestrationInvariantError("Collector restore requires the adoption history of its BLOCKED inputs")
             collector_state_ids = self._barrier_restore_reads.get_open_node_state_ids(
                 self._run_id,
                 node_ids=[str(node_id) for node_id in self._collector_node_ids.values()],
                 token_ids=[item.token_id for item in collector_items],
-            )
-            history = self._barrier_restore_reads.get_collector_adoption_history(
-                run_id=self._run_id,
-                node_ids=frozenset(collector_node_by_name.values()),
-                collector_names=frozenset(collector_node_by_name),
-                token_ids=tuple(item.token_id for item in collector_items),
-                group_ids=frozenset(collector_scope_by_work_item[item.work_item_id][1] for item in collector_items),
             )
             # The groups the executor restores below: those with an OPEN hold
             # in this restore's input. Only their losses are rebuilt from the
@@ -2880,7 +2970,6 @@ class BarrierRecoveryCoordinator:
                     and item.token_id not in history.state_token_ids
                     and item.token_id not in history.terminal_token_ids
                     and scope not in history.settled_groups
-                    and scope[1] not in history.released_group_ids
                     and scope not in history.failed_groups
                     and (scope in open_hold_scopes or adopted_loss_scope not in history.adopted_loss_groups)
                 ):

@@ -51,6 +51,10 @@ from elspeth.contracts.errors import (
     OrchestrationInvariantError,
 )
 from elspeth.contracts.freeze import freeze_fields
+from elspeth.contracts.payload_admission import PayloadAdmissionError
+from elspeth.contracts.payload_identity import PayloadBinding, PayloadRunMode
+from elspeth.contracts.payload_policy import RunPayloadPolicy
+from elspeth.contracts.payload_store import EphemeralPayloadStore
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY, RateLimitPolicy
 from elspeth.contracts.runtime_val_manifest import build_runtime_val_manifest
 from elspeth.contracts.types import NodeID, SinkName
@@ -79,7 +83,12 @@ from elspeth.core.landscape.group_settlement import GroupSettlementReads
 # immutable-success backstops retained beneath (the acquire_run_leadership
 # takeover CAS and the run_lifecycle conditional UPDATEs).
 from elspeth.core.landscape.run_lifecycle_repository import _IMMUTABLE_SUCCESS_RUN_STATUSES
-from elspeth.core.landscape.schema import SOURCE_COMPLETE_LIFECYCLE_STATES, rows_table
+from elspeth.core.landscape.run_start_admission import RunStartAdmissionState
+from elspeth.core.landscape.schema import SOURCE_COMPLETE_LIFECYCLE_STATES, rows_table, run_start_admissions_table, runs_table
+from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
+from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine._best_effort import best_effort
 from elspeth.engine._tier_1_chain import raise_keeping_own_links
 from elspeth.engine.admission import record_work_prevented, shutdown_requested, work_was_prevented
@@ -207,28 +216,31 @@ def pending_source_snapshot_rows(
         next_ingest_sequence = conn.execute(
             select(func.max(rows_table.c.ingest_sequence)).where(rows_table.c.run_id == run_id)
         ).scalar_one()
-        for source_name, active_source in config.sources.items():
-            if "snapshot_for_resume" not in active_source.config or active_source.config["snapshot_for_resume"] is not True:
-                continue
-            source_id = source_id_map[source_name]
-            snapshot = load_committed_source_snapshot(
-                factory,
-                payload_store,
-                run_id=run_id,
-                source_id=source_id,
-                source_name=source_name,
-            )
+    for source_name, active_source in config.sources.items():
+        if "snapshot_for_resume" not in active_source.config or active_source.config["snapshot_for_resume"] is not True:
+            continue
+        source_id = source_id_map[source_name]
+        # The new leader acquires and verifies its own holds outside any
+        # database transaction, including the ingested-prefix read.
+        snapshot = load_committed_source_snapshot(
+            factory,
+            payload_store,
+            run_id=run_id,
+            source_id=source_id,
+            source_name=source_name,
+        )
+        with db.engine.connect() as conn:
             ingested = conn.execute(
                 select(rows_table.c.row_index, rows_table.c.source_row_index)
                 .where(rows_table.c.run_id == run_id, rows_table.c.source_node_id == source_id)
                 .order_by(rows_table.c.row_index)
             ).all()
-            if len(ingested) > len(snapshot) or any(
-                row_index != ordinal or source_row_index != snapshot[ordinal].source_row_index
-                for ordinal, (row_index, source_row_index) in enumerate(ingested)
-            ):
-                raise AuditIntegrityError(f"Source {source_name!r} ingested rows differ from its sealed snapshot prefix")
-            pending.extend((source_name, source_id, ordinal, row) for ordinal, row in enumerate(snapshot[len(ingested) :], len(ingested)))
+        if len(ingested) > len(snapshot) or any(
+            row_index != ordinal or source_row_index != snapshot[ordinal].source_row_index
+            for ordinal, (row_index, source_row_index) in enumerate(ingested)
+        ):
+            raise AuditIntegrityError(f"Source {source_name!r} ingested rows differ from its sealed snapshot prefix")
+        pending.extend((source_name, source_id, ordinal, row) for ordinal, row in enumerate(snapshot[len(ingested) :], len(ingested)))
     return tuple(pending), 0 if next_ingest_sequence is None else next_ingest_sequence + 1
 
 
@@ -460,6 +472,7 @@ class _ResumeAuditSnapshot:
     worker_id: str
     source_names_by_source: Mapping[NodeID, str]
     source_lifecycle_by_source: Mapping[NodeID, str]
+    payload_binding: PayloadBinding | None = None
 
     def __post_init__(self) -> None:
         freeze_fields(
@@ -508,6 +521,8 @@ class ResumeCoordinator:
         payload_store: PayloadStore,
         *,
         worker_id: str | None = None,
+        payload_dependencies: PayloadDependencyPlan | None = None,
+        payload_policy: RunPayloadPolicy | None = None,
         pre_effect_guard: Callable[[], None] | None = None,
         on_resume_point_refreshed: Callable[[ResumePoint], None] | None = None,
     ) -> ResumeState:
@@ -550,7 +565,12 @@ class ResumeCoordinator:
             raise NonResumableRunError(resume_point.checkpoint.run_id, format_check.reason, cause=format_check.cause)
 
         # Stage 1 — READ-ONLY reconstruction (no durable mutation).
-        snapshot = self._load_resume_audit_snapshot(resume_point, payload_store, worker_id=worker_id)
+        binding = self._resume_payload_binding(resume_point.checkpoint.run_id, payload_store)
+        # The raw filesystem port is only a locator. Wait for leadership
+        # before constructing any durable reader or writer for this worker.
+        snapshot = self._load_resume_audit_snapshot(
+            resume_point, payload_store if binding is None else None, worker_id=worker_id, payload_binding=binding
+        )
 
         # Stage 2 — THE FIRST DURABLE ACT: the seat-acquisition CAS (epoch 21,
         # ADR-030 §B.4 — TOCTOU closure). A CAS loser raises NonResumableRunError
@@ -596,7 +616,17 @@ class ResumeCoordinator:
                     sequence_number=latest.sequence_number,
                     barrier_scalars=snapshot.recovery._restore_barrier_scalars(latest),
                 )
-            snapshot = self._load_resume_audit_snapshot(resume_point, payload_store, worker_id=snapshot.worker_id)
+            if binding is not None:
+                if require_ready_payload_root(self._db, binding.root) != binding:
+                    raise PayloadAdmissionError("Payload binding changed during checkpoint takeover")
+                payload_store = RunPayloadStore.resume(
+                    self._db,
+                    binding=binding,
+                    token=coordination_token,
+                    dependencies=payload_dependencies,
+                    policy=payload_policy,
+                )
+            snapshot = self._load_resume_audit_snapshot(resume_point, payload_store, worker_id=snapshot.worker_id, payload_binding=binding)
             if on_resume_point_refreshed is not None:
                 on_resume_point_refreshed(resume_point)
 
@@ -639,7 +669,12 @@ class ResumeCoordinator:
             raise
 
     def _load_resume_audit_snapshot(
-        self, resume_point: ResumePoint, payload_store: PayloadStore, *, worker_id: str | None
+        self,
+        resume_point: ResumePoint,
+        payload_store: PayloadStore | None,
+        *,
+        worker_id: str | None,
+        payload_binding: PayloadBinding | None,
     ) -> _ResumeAuditSnapshot:
         """READ-ONLY resume reconstruction (elspeth-e4f1eb6038 stage 1).
 
@@ -656,8 +691,6 @@ class ResumeCoordinator:
         run_id = resume_point.checkpoint.run_id
         worker_id = worker_id or mint_worker_id(run_id)
 
-        # Create fresh factory (stateless, like run()); pass payload_store for
-        # external call payload persistence.
         factory = RecorderFactory(self._db, payload_store=payload_store)
 
         from elspeth.core.checkpoint import RecoveryManager
@@ -718,7 +751,25 @@ class ResumeCoordinator:
             worker_id=worker_id,
             source_names_by_source=source_names_by_source,
             source_lifecycle_by_source=source_lifecycle_by_source,
+            payload_binding=payload_binding,
         )
+
+    def _resume_payload_binding(self, run_id: str, payload_store: PayloadStore) -> PayloadBinding | None:
+        """Refuse an incompatible port or unstarted permit without provisioning or claiming a seat."""
+        run, permit = runs_table.c, run_start_admissions_table.c
+        with self._db.read_only_connection() as conn:
+            row = conn.execute(
+                select(run.payload_mode, run.payloads_purged_at, permit.state)
+                .outerjoin(run_start_admissions_table, permit.run_id == run.run_id)
+                .where(run.run_id == run_id)
+            ).one_or_none()
+        if row is None or row.payloads_purged_at is not None or row.state not in (None, RunStartAdmissionState.EXECUTING):
+            raise PayloadAdmissionError("Checkpoint resume requires an executable run with retained payloads")
+        if row.payload_mode == PayloadRunMode.AUDIT_ONLY and row.state is None and isinstance(payload_store, EphemeralPayloadStore):
+            return None
+        if row.payload_mode == PayloadRunMode.RUNNABLE and isinstance(payload_store, FilesystemPayloadStore):
+            return require_ready_payload_root(self._db, payload_store.base_path)
+        raise PayloadAdmissionError("Checkpoint resume requires the payload store admitted for this run")
 
     def _acquire_resume_leadership(self, snapshot: _ResumeAuditSnapshot) -> CoordinationToken:
         """THE FIRST DURABLE ACT of resume (epoch 21, ADR-030 §B.4 — TOCTOU
@@ -737,6 +788,7 @@ class ResumeCoordinator:
             worker_id=snapshot.worker_id,
             window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
             entry_point="resume",
+            payload_binding=snapshot.payload_binding,
         )
 
     def _repair_resume_batches(
@@ -828,6 +880,7 @@ class ResumeCoordinator:
         graph: ExecutionGraph,
         *,
         payload_store: PayloadStore,
+        payload_policy: RunPayloadPolicy | None = None,
         settings: ElspethSettings | None = None,
         shutdown_event: threading.Event | None = None,
         pre_effect_guard: Callable[[], None] | None = None,
@@ -950,7 +1003,7 @@ class ResumeCoordinator:
                 cause=topology_check.cause,
             )
 
-        resume_factory = RecorderFactory(self._db, payload_store=payload_store)
+        resume_factory = RecorderFactory(self._db)
         implementation_check = check_implementation_compatibility(resume_factory, guarded_run_id, config, graph)
         if not implementation_check.can_resume:
             assert implementation_check.reason is not None
@@ -1007,6 +1060,8 @@ class ResumeCoordinator:
             resume_point,
             payload_store,
             worker_id=resume_worker_id,
+            payload_dependencies=PayloadDependencyPlan.from_graph(graph) if isinstance(payload_store, FilesystemPayloadStore) else None,
+            payload_policy=payload_policy,
             pre_effect_guard=pre_effect_guard,
             on_resume_point_refreshed=accept_current_resume_point,
         )
@@ -1032,6 +1087,11 @@ class ResumeCoordinator:
         caller_authority = CallerAuthorityGuard(check_coordination_latch)
 
         try:
+            if isinstance(payload_store, FilesystemPayloadStore):
+                active = factory.payload_store
+                if not isinstance(active, RunPayloadStore) or active.authority.token != coordination_token:
+                    raise OrchestrationInvariantError("Checkpoint resume requires the winning leader's payload store")
+                payload_store = active
             # Startup belongs to the cleanup boundary too: construction or
             # Thread.start() can fail after the resume has acquired its seat.
             _heartbeat = RunHeartbeatThread(factory.run_coordination, member_token=coordination_token.membership)

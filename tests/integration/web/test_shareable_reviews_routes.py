@@ -15,11 +15,13 @@ Fixtures live in ``tests/integration/web/conftest.py``:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID
 
@@ -31,20 +33,82 @@ from sqlalchemy import select
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.core.canonical import canonical_json
+from elspeth.core.landscape.database_clock import read_landscape_decision_time
+from elspeth.core.landscape.schema import payload_holders_table
+from elspeth.core.payload_ledger.activation import ActivationTarget
+from elspeth.core.payload_ledger.provisioning import IDENTITY_RECORD_NAME, PayloadRootPopulatedError, require_ready_payload_root
+from elspeth.core.payload_ledger.retirement import retirement_page_on
+from elspeth.core.payload_store import FilesystemPayloadStore
+from elspeth.core.retention.purge import PurgeManager
 from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.middleware.rate_limit import ComposerRateLimiter
 from elspeth.web.sessions.models import blobs_table, composer_completion_events_table, composition_states_table
 from elspeth.web.sessions.protocol import CompositionStateData
-from elspeth.web.shareable_reviews.signer import ShareTokenPayload
 from tests.fixtures.identities import ensure_test_identity
+from tests.fixtures.public_purge import PublicPurgeDeployment, _write_settings
 
 from .conftest import (
     _TEST_AUTHED_USER_ID,
+    _build_audit_readiness_app,
+    _lifespan_test_client,
     _passthrough_composition_state,
     _save_composition_state_with_compose_authority,
+    _seed_session_with_state,
 )
+
+
+def _share_path(client: TestClient, digest: str) -> Path:
+    root: Path = client.app.state.settings.get_payload_store_path() / "shares"
+    assert root.resolve() == client.app.state.share_grants.binding.root
+    return root / digest[:2] / digest
+
+
+def _read_share(client: TestClient, digest: str) -> bytes:
+    content = _share_path(client, digest).read_bytes()
+    assert hashlib.sha256(content).hexdigest() == digest
+    return content
+
+
+def _duplicate_at_parent(client: TestClient, digest: str) -> Path:
+    path: Path = client.app.state.settings.get_payload_store_path() / digest[:2] / digest
+    path.parent.mkdir(exist_ok=True)
+    with path.open("xb") as target:
+        target.write(_read_share(client, digest))
+    return path
+
+
+def test_lifespan_owns_share_ledger_and_provisions_parent_before_children(tmp_path: Path) -> None:
+    app = _build_audit_readiness_app(tmp_path, authed_user_id=_TEST_AUTHED_USER_ID)
+    root = app.state.settings.get_payload_store_path()
+    assert not (root / IDENTITY_RECORD_NAME).exists()
+    with _lifespan_test_client(app):
+        grants = app.state.share_grants
+        assert app.state.shareable_review_service.grants is grants
+        assert grants.binding.root == root.resolve() / "shares"
+        assert (root / IDENTITY_RECORD_NAME).is_file()
+        assert (grants.binding.root / IDENTITY_RECORD_NAME).is_file()
+        assert app.state.library_payload_store.base_path == root.resolve() / "library"
+        assert not grants.policy.reopen_policy.shared
+        engine = grants.db.engine
+        pool = engine.pool
+    assert engine.pool is not pool
+    with pytest.raises(RuntimeError, match="Database not initialized"):
+        _ = grants.db.engine
+
+
+def test_populated_unregistered_parent_refuses_startup_before_creating_children(tmp_path: Path) -> None:
+    app = _build_audit_readiness_app(tmp_path, authed_user_id=_TEST_AUTHED_USER_ID)
+    root = app.state.settings.get_payload_store_path()
+    root.mkdir(parents=True, exist_ok=True)
+    prior = root / "unregistered"
+    prior.write_bytes(b"keep")
+    with pytest.raises(PayloadRootPopulatedError), _lifespan_test_client(app):
+        pytest.fail("Unexpected startup")
+    assert list(root.iterdir()) == [prior]
+    assert prior.read_bytes() == b"keep"
+
 
 # ── POST /mark-ready-for-review ─────────────────────────────────────────
 
@@ -78,6 +142,9 @@ def test_mark_ready_for_review_records_audit_row(
     assert rows[0].event_type == "mark_ready_for_review"
     assert rows[0].payload_digest == digest
     assert rows[0].actor == "alice"
+    grant = client.app.state.share_token_signer.verify(response.json()["token"]).grant
+    assert grant.holder.holder_id == rows[0].id
+    assert grant.grant_hash == digest.removeprefix("sha256:")
 
 
 def test_mark_ready_for_review_requires_auth(
@@ -397,7 +464,7 @@ def test_shared_route_and_persistence_expose_only_public_projection(
     resolved_body = resolved.json()
 
     digest_hex = marked_body["payload_digest"].removeprefix("sha256:")
-    stored_bytes = client.app.state.share_payload_store.retrieve(digest_hex)
+    stored_bytes = _read_share(client, digest_hex)
     stored_body = json.loads(stored_bytes)
     with client.app.state.session_engine.connect() as conn:
         audit_row = conn.execute(
@@ -427,9 +494,8 @@ def test_shared_route_projects_signed_blob_without_rewriting_evidence(
     marked = client.post(f"/api/sessions/{session_id}/mark-ready-for-review")
     assert marked.status_code == 200, marked.text
     service = client.app.state.shareable_review_service
-    payload_store = client.app.state.share_payload_store
     signed_payload = service._signer.verify(marked.json()["token"])
-    stored = json.loads(payload_store.retrieve(signed_payload.payload_digest.removeprefix("sha256:")))
+    stored = json.loads(_read_share(client, signed_payload.grant.grant_hash))
 
     private_path = "/srv/elspeth/blobs/alice/private-http.csv"
     private_index = "/srv/elspeth/indexes/alice/private-http"
@@ -450,12 +516,15 @@ def test_shared_route_projects_signed_blob_without_rewriting_evidence(
     stored["yaml"] = f"private_path: {private_path}\nprivate_blob: {blob_id}\n"
     stored["audit_readiness"]["rows"][-1]["detail"] = "23 secret(s) in your inventory"
     signed_bytes = canonical_json(stored).encode()
-    digest_hex = payload_store.store(signed_bytes)
+    grant = service.grants.create(
+        grant_id=str(uuid.uuid4()), scope="inspect", expires_at=signed_payload.grant.expires_at, snapshot=signed_bytes, files=()
+    )
     signed_token = service._signer.sign(
         replace(
             signed_payload,
             nonce_hex="cd" * 16,
-            payload_digest=f"sha256:{digest_hex}",
+            grant=grant,
+            payload_digest=f"sha256:{grant.grant_hash}",
         )
     )
 
@@ -468,7 +537,7 @@ def test_shared_route_projects_signed_blob_without_rewriting_evidence(
     expected_lookup = {"path": "north", "file": "case.txt", "mode": "bind_source"}
     assert response.json()["composition_snapshot"]["nodes"][0]["options"]["lookup"] == expected_lookup
     assert yaml.safe_load(response.json()["yaml"])["transforms"][0]["options"]["lookup"] == expected_lookup
-    assert payload_store.retrieve(digest_hex) == signed_bytes
+    assert _read_share(client, grant.grant_hash) == signed_bytes
 
 
 def test_get_shared_inspect_recipient_is_not_creator(
@@ -568,15 +637,10 @@ def test_get_shared_inspect_expired_token_returns_401(
     # ``created_at`` 1h ago + ``expires_at`` 1s ago mirrors the relative
     # ordering of a token that aged out under its normal lifetime.
     payload = signer.verify(real_token)
-    expired_payload = ShareTokenPayload(
-        version=payload.version,
-        session_id=payload.session_id,
-        state_id=payload.state_id,
+    expired_payload = replace(
+        payload,
         created_at=datetime.now(UTC) - timedelta(hours=1),
         expires_at=datetime.now(UTC) - timedelta(seconds=1),
-        nonce_hex=payload.nonce_hex,
-        payload_digest=payload.payload_digest,
-        created_by_user_id=payload.created_by_user_id,
     )
     expired_token = signer.sign(expired_payload)
     response = client.get(f"/api/sessions/shared/{expired_token}")
@@ -595,27 +659,69 @@ def test_get_shared_inspect_blob_expired_returns_404(
     body = response.json()
     token = body["token"]
     digest_hex = body["payload_digest"].removeprefix("sha256:")
-    # Reach into the wired payload store and delete the blob.
-    payload_store = client.app.state.share_payload_store
-    assert payload_store.delete(digest_hex), "blob should exist before deletion"
+    parent = _duplicate_at_parent(client, digest_hex)
+    _share_path(client, digest_hex).unlink()
     response = client.get(f"/api/sessions/shared/{token}")
     assert response.status_code == 404
+    assert parent.is_file()
 
 
-def test_new_view_only_share_survives_main_store_purge(
-    audit_readiness_client_with_state: tuple[TestClient, UUID],
-) -> None:
-    client, session_id = audit_readiness_client_with_state
-    marked = client.post(f"/api/sessions/{session_id}/mark-ready-for-review")
-    assert marked.status_code == 200, marked.text
-    digest = marked.json()["payload_digest"].removeprefix("sha256:")
-    main_store = client.app.state.payload_store
-    main_store.delete(digest)  # Simulate purge of a run with identical bytes.
+@pytest.mark.parametrize("live_parent", [False, True], ids=["expired", "retained"])
+def test_new_view_only_share_survives_main_store_purge(tmp_path: Path, live_parent: bool) -> None:
+    """Enroll both Web stores, then retire a run holding the same bytes as an independent grant."""
+    data = tmp_path / "web"
+    root = data / "payloads"
+    url = f"sqlite:///{data / 'runs' / 'audit.db'}"
+    control = tmp_path / "control"
+    control.mkdir(mode=0o700)
+    target = ActivationTarget(control / "record", "web", 1)
+    with (
+        target.provision(url, root, session_url=f"sqlite:///{data / 'sessions.db'}", data_dir=data, local_auth=True) as cold,
+        _lifespan_test_client(_build_audit_readiness_app(data, authed_user_id=_TEST_AUTHED_USER_ID)) as client,
+    ):
+        grants = client.app.state.share_grants
+        parent = require_ready_payload_root(grants.db, root)
+        cold.bind(parent, grants.binding)
+        store = FilesystemPayloadStore.open_existing(parent)
+        case = PublicPurgeDeployment(grants.db, parent, store, target, _write_settings(tmp_path, "sqlite", root), url)
+        session_id = _seed_session_with_state(client, user_id=_TEST_AUTHED_USER_ID)
+        token = _mint_token(client, session_id)
+        signer = client.app.state.share_token_signer
+        payload = signer.verify(token)
+        digest = payload.grant.grant_hash
+        snapshot = _read_share(client, digest)
+        case.published_run("expired", snapshot, grade=None, critical=True)
+        if live_parent:
+            case.published_run("retained", snapshot, grade=None, critical=True, age_days=None)
+        duplicate = root / digest[:2] / digest
+        assert duplicate.read_bytes() == snapshot
+        assert not duplicate.samefile(_share_path(client, digest))
+        legacy = signer.sign(replace(payload, version=1))
+        assert client.get(f"/api/sessions/shared/{legacy}").status_code == 401
 
-    inspected = client.get(f"/api/sessions/shared/{marked.json()['token']}")
-    assert inspected.status_code == 200, inspected.text
-    reminted = client.get(f"/api/sessions/{session_id}/shareable-link")
-    assert reminted.status_code == 200, reminted.text
+        result = PurgeManager(case.db, store).purge_payloads(target=target, actor_id="operator", retention_days=90)
+        assert result.complete and result.physical_removals == (0 if live_parent else 1)
+        assert case.header("expired").payloads_purged_at is not None
+        assert duplicate.exists() is live_parent
+        if live_parent:
+            assert duplicate.read_bytes() == snapshot
+            assert case.header("retained").payloads_purged_at is None
+        assert client.get(f"/api/sessions/shared/{legacy}").status_code == 401
+        inspected = client.get(f"/api/sessions/shared/{token}")
+        assert inspected.status_code == 200, inspected.text
+        reminted = client.get(f"/api/sessions/{session_id}/shareable-link")
+        assert reminted.status_code == 200, reminted.text
+
+        # Closing prevents new readers. Only the outstanding pin still protects the grant.
+        with grants.hold(payload.grant, owner_id="viewer") as held:
+            assert held.retrieve(digest) == snapshot
+            grants.close(payload.grant)
+            with case.db.write_connection() as conn:
+                cutoff = read_landscape_decision_time(conn)
+                assert retirement_page_on(conn, grants.binding, cutoff=cutoff) == ()
+        with case.db.write_connection() as conn:
+            (candidate,) = retirement_page_on(conn, grants.binding, cutoff=cutoff)
+            assert (candidate.holder, candidate.sha256) == (payload.grant.holder, digest)
 
 
 def _seed_uploaded_file_source(client: TestClient, session_id: UUID, content: bytes) -> dict[str, str]:
@@ -686,8 +792,7 @@ def test_share_refuses_retired_source_storage_without_publishing(
     record = asyncio.run(client.app.state.session_service.get_current_state(session_id))
     assert record is not None and record.sources is not None
     source = deep_thaw(record.sources["source"])
-    share_store = client.app.state.share_payload_store
-    assert not share_store.exists(uploaded["content_hash"])
+    assert not _share_path(client, uploaded["content_hash"]).exists()
     engine = client.app.state.session_engine
     with engine.begin() as conn:
         # Exercise the retired storage shape, not a malformed column envelope.
@@ -706,7 +811,7 @@ def test_share_refuses_retired_source_storage_without_publishing(
         assert "token" not in result.json()
         assert uploaded["id"] not in result.text
         assert uploaded["storage_path"] not in result.text
-    assert not share_store.exists(uploaded["content_hash"])
+    assert not _share_path(client, uploaded["content_hash"]).exists()
     with engine.connect() as conn:
         assert (
             conn.execute(
@@ -866,16 +971,8 @@ def test_mark_ready_for_review_audit_write_failure_returns_no_token(
     """
     client, session_id = audit_readiness_client_with_state
 
-    # Track payload_store.store calls so we can prove no blob was written.
-    payload_store = client.app.state.share_payload_store
-    original_store = payload_store.store
-    store_calls: list[bytes] = []
-
-    def tracking_store(content: bytes) -> str:
-        store_calls.append(content)
-        return original_store(content)
-
-    monkeypatch.setattr(payload_store, "store", tracking_store)
+    grants = client.app.state.share_grants
+    before = set(grants.binding.root.rglob("*"))
 
     # Break the authority's mutate seam so the audit insert raises. Only the
     # shareable-review service's reference is replaced: the route still
@@ -885,7 +982,7 @@ def test_mark_ready_for_review_audit_write_failure_returns_no_token(
     class _AuditWriteBoom(Exception): ...
 
     class _AuditWriteFailingAuthority:
-        def mutate(self, session_operation_context, writer):  # type: ignore[no-untyped-def]
+        def mutate(self, session_operation_context: object, writer: object) -> None:
             del session_operation_context, writer
             raise _AuditWriteBoom("audit write injected failure")
 
@@ -893,8 +990,11 @@ def test_mark_ready_for_review_audit_write_failure_returns_no_token(
 
     with pytest.raises(_AuditWriteBoom):
         client.post(f"/api/sessions/{session_id}/mark-ready-for-review")
-    # CRITICAL: no blob was written.
-    assert store_calls == [], "audit insert must precede blob write — blob should not exist when audit fails"
+    with grants.db.engine.connect() as conn:
+        assert (
+            conn.execute(select(payload_holders_table).where(payload_holders_table.c.namespace == grants.binding.namespace)).first() is None
+        )
+    assert set(grants.binding.root.rglob("*")) == before
 
 
 # ── Mark-ready body: import opt-in and per-link lifespan ────────────────
@@ -911,7 +1011,7 @@ def test_mark_ready_accepts_absent_body(
     payload = service._signer.verify(response.json()["token"])
     lifetime = client.app.state.settings.shareable_link_lifetime_seconds
     assert payload.expires_at - payload.created_at == timedelta(seconds=lifetime)
-    stored = json.loads(client.app.state.share_payload_store.retrieve(payload.payload_digest.removeprefix("sha256:")))
+    stored = json.loads(_read_share(client, payload.grant.grant_hash))
     assert stored["import_allowed"] is False
     assert stored["files"] == []
 
@@ -931,7 +1031,7 @@ def test_mark_ready_refuses_files_that_changed_since_the_preview(
     detail = refused.json()["detail"]
     assert detail["error_type"] == "share_files_changed"
     assert detail["detail"] == "the files this pipeline uses changed since you reviewed them; review the list and create the link again"
-    assert not client.app.state.share_payload_store.exists(swapped["content_hash"])
+    assert not _share_path(client, swapped["content_hash"]).exists()
     with client.app.state.session_engine.connect() as conn:
         rows = conn.execute(
             select(composer_completion_events_table).where(composer_completion_events_table.c.session_id == str(session_id))
@@ -940,7 +1040,7 @@ def test_mark_ready_refuses_files_that_changed_since_the_preview(
 
     confirmed = client.post(f"/api/sessions/{session_id}/mark-ready-for-review", json=_import_share_body(client, session_id))
     assert confirmed.status_code == 200, confirmed.text
-    assert client.app.state.share_payload_store.exists(swapped["content_hash"])
+    assert _share_path(client, swapped["content_hash"]).is_file()
 
 
 @pytest.mark.parametrize(
@@ -1042,9 +1142,8 @@ def test_mark_ready_with_import_freezes_an_uploaded_file(
     marked = client.post(f"/api/sessions/{session_id}/mark-ready-for-review", json=_import_share_body(client, session_id))
 
     assert marked.status_code == 200, marked.text
-    payload_store = client.app.state.share_payload_store
-    assert payload_store.retrieve(blob["content_hash"]) == content
-    stored = json.loads(payload_store.retrieve(marked.json()["payload_digest"].removeprefix("sha256:")))
+    assert _read_share(client, blob["content_hash"]) == content
+    stored = json.loads(_read_share(client, marked.json()["payload_digest"].removeprefix("sha256:")))
     assert stored["import_allowed"] is True
     assert [(entry["sha256"], entry["filename"], entry["size_bytes"]) for entry in stored["files"]] == [
         (blob["content_hash"], "customers.csv", len(content))
@@ -1100,3 +1199,23 @@ def test_import_route_refuses_a_view_only_link_with_403(
 
     assert response.status_code == 403, response.text
     assert client.get("/api/sessions").json() == before
+
+
+def test_share_remains_readable_after_delete_archives_the_originating_session(
+    audit_readiness_client_with_state: tuple[TestClient, UUID],
+) -> None:
+    client, session_id = audit_readiness_client_with_state
+    token = _mint_token(client, session_id)
+    expected = client.get(f"/api/sessions/shared/{token}")
+    assert expected.status_code == 200, expected.text
+
+    assert client.delete(f"/api/sessions/{session_id}").status_code == 204
+    assert client.get(f"/api/sessions/{session_id}/shareable-link").status_code == 404
+    with client.app.state.session_engine.connect() as conn:
+        event = conn.execute(
+            select(composer_completion_events_table).where(composer_completion_events_table.c.session_id == str(session_id))
+        ).one()
+    assert event.id == client.app.state.share_token_signer.verify(token).grant.holder.holder_id
+    resolved = client.get(f"/api/sessions/shared/{token}")
+    assert resolved.status_code == 200, resolved.text
+    assert resolved.json() == expected.json()

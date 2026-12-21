@@ -25,8 +25,10 @@ What a real run leaves before the worker starts, per case:
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Literal
+from unittest.mock import patch
 from uuid import UUID
 
 import pytest
@@ -36,7 +38,14 @@ from sqlalchemy import func, select
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.core.checkpoint import CheckpointManager
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.schema import checkpoints_table, run_start_admissions_table
+from elspeth.core.landscape.schema import runs_table as audit_runs
+from elspeth.core.payload_ledger import files
+from elspeth.core.payload_ledger.activation import ActivationTarget
+from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
+from elspeth.core.payload_store import FilesystemPayloadStore
+from elspeth.core.retention.purge import PurgeManager
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.execution.service import close_execute_lease_before_transfer
 from elspeth.web.sessions.models import runs_table, session_operation_fences_table
@@ -268,3 +277,71 @@ async def test_a_resume_worker_leaves_a_failed_run_to_recovery_and_frees_the_ses
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await _scenario(tmp_path, monkeypatch, "failed")
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("purge", [False, True], ids=["intact", "purged"])
+@_bounded
+async def test_resume_worker_after_failed_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, purge: bool) -> None:
+    """An exhausted source makes this failure resumable until its payloads are retired.
+
+    Submit the same stale recovery decision as the other ended-run cases.
+    Only the intact worker may hydrate the snapshot and publish output.
+    """
+    control = tmp_path / "control"
+    control.mkdir(mode=0o700)
+    target = ActivationTarget(control / "record", "web", 1)
+    data = tmp_path / "data"
+    data.mkdir(mode=0o700)
+    async with _run_with_a_held_write(
+        data, monkeypatch, hold="progress event", give_up_seconds=0.2, deployment=target, snapshot_for_resume=True
+    ) as run:
+        await _ended_run(run)
+        assert run.audit_status() == "failed"
+        assert run.stored_status() == "running"
+        assert _audit_facts(run)["checkpoints"] > 0
+        assert _output(run) is None
+        with LandscapeDB.from_url(run.settings.get_landscape_url(), create_tables=False) as db:
+            header = select(audit_runs).where(audit_runs.c.run_id == run.run_id)
+            with db.write_connection() as conn:
+                finished = read_landscape_decision_time(conn) - timedelta(days=100)
+                conn.execute(
+                    audit_runs.update()
+                    .where(audit_runs.c.run_id == run.run_id)
+                    .values(started_at=finished - timedelta(seconds=1), completed_at=finished)
+                )
+                assert conn.execute(header).one().payloads_purged_at is None
+            if purge:
+                binding = require_ready_payload_root(db, run.settings.get_payload_store_path())
+                manager = PurgeManager(db, FilesystemPayloadStore.open_existing(binding))
+                result = manager.purge_payloads(target=target, retention_days=90, actor_id="operator")
+                assert result.complete and result.physical_removals > 0, result
+            with db.read_only_connection() as conn:
+                before = conn.execute(header).one()
+                assert (before.payloads_purged_at is not None) is purge
+            with structlog.testing.capture_logs() as logs, patch.object(files, "read_held", wraps=files.read_held) as reads:
+                assert await _submit_resume_worker(run)
+                await run.until(lambda: _fence_released(run))
+                await run.until(run.thread_has_left_the_run)
+                deferrals = [
+                    (entry["run_id"], entry["refusal_kind"], entry["refusal_cause"])
+                    for entry in logs
+                    if entry["event"] == "run_worker_refusal_deferred_to_recovery"
+                ]
+                if purge:
+                    assert deferrals == [(run.run_id, "engine", "payloads_purged")]
+                    assert run.stored_status() == "running"
+                    with db.read_only_connection() as conn:
+                        assert conn.execute(header).one() == before
+                    await _recover_until_settled(run)
+                    reads.assert_not_called()
+                    assert _output(run) is None
+                    with db.read_only_connection() as conn:
+                        assert conn.execute(header).one() == before
+                else:
+                    assert not deferrals
+                    assert reads.called
+                    assert _output(run) is not None
+            expected = "failed" if purge else "completed"
+            assert run.audit_status() == run.stored_status() == (await run.status())["status"] == expected
+            assert run.stored_terminal_events() == [expected]

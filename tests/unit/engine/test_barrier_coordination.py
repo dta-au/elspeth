@@ -1312,6 +1312,10 @@ class TestCollectorAdoptionRecovery:
             if reset_error is None:
                 raise
             assert exc is reset_error
+        except OrchestrationInvariantError:
+            scheduler.reset_adoption_marker_to_pending.assert_not_called()
+            collector.restore_from_journal.assert_not_called()
+            raise
         return scheduler, reads, collector
 
     @pytest.mark.parametrize("shape", ("one", "mixed", "zero_holds", "two_groups"))
@@ -1376,12 +1380,15 @@ class TestCollectorAdoptionRecovery:
     @pytest.mark.parametrize("evidence", ("state", "settled", "release", "failure", "terminal", "adopted_loss"))
     def test_holdless_history_is_not_reset(self, evidence: str) -> None:
         row = _collector_blocked_row("tok-first", "group-a")
+        if evidence == "release":
+            with pytest.raises(OrchestrationInvariantError, match="Committed collector residual recovery requires"):
+                self._restore([row], open_ids={}, released_groups=frozenset({"group-a"}))
+            return
         scheduler, _, collector = self._restore(
             [row],
             open_ids={},
             state_tokens=frozenset({row.token_id}) if evidence == "state" else frozenset(),
             settled_groups=frozenset({("collector::stitch", "group-a")}) if evidence == "settled" else frozenset(),
-            released_groups=frozenset({"group-a"}) if evidence == "release" else frozenset(),
             failed_groups=frozenset({("collector::stitch", "group-a")}) if evidence == "failure" else frozenset(),
             terminal_tokens=frozenset({row.token_id}) if evidence == "terminal" else frozenset(),
             adopted_loss_groups=frozenset({("stitch", "group-a")}) if evidence == "adopted_loss" else frozenset(),

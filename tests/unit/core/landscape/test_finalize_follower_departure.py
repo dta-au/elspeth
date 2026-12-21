@@ -88,6 +88,7 @@ def _seed_running_run(db: LandscapeDB, *, run_id: str = RUN_ID) -> str:
                 worker_id=leader_id,
                 run_id=run_id,
                 role="leader",
+                entry_point="run",
                 status="active",
                 registered_at=NOW,
                 heartbeat_expires_at=NOW + timedelta(seconds=WINDOW),

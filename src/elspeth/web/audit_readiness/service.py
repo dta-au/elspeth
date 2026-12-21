@@ -1039,15 +1039,16 @@ def _build_provenance_row(result: ValidationResult) -> ReadinessRow:
     )
 
 
-RETENTION_ROW_SUMMARY = "Payload purge is not available in this release"
+RETENTION_ROW_SUMMARY = "Web does not schedule payload cleanup"
 RETENTION_ROW_DETAIL = (
-    "Stored payloads are kept. The configured payload retention period has no effect in this release. "
-    "Row-level hashes are retained indefinitely."
+    "On an enrolled deployment, an operator can run elspeth --managed purge to remove eligible local payloads. "
+    "Purge uses payload_store.retention_days from the settings YAML unless overridden with --retention-days. "
+    "Purge is disabled for shared stores. It preserves row-level hashes but can prevent replay."
 )
 
 
 def _build_retention_row() -> ReadinessRow:
-    """System-scoped; payload purge is not available in this release, so stored payloads are kept."""
+    """The operator chooses the cutoff outside the composition."""
     return ReadinessRow(
         id="retention",
         label="Retention",

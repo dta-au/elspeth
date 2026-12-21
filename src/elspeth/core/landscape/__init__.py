@@ -53,6 +53,7 @@ from elspeth.contracts import (
     TokenParent,
     ValidationErrorWithContract,
 )
+from elspeth.contracts.row_data import CallDataResult, CallDataState, RowDataResult, RowDataState
 from elspeth.core.landscape.data_flow_repository import DataFlowRepository
 from elspeth.core.landscape.database import LandscapeDB, SchemaCompatibilityError
 from elspeth.core.landscape.execution_repository import ExecutionRepository
@@ -69,7 +70,6 @@ from elspeth.core.landscape.reproducibility import (
     compute_grade,
     update_grade_after_purge,
 )
-from elspeth.core.landscape.row_data import CallDataResult, CallDataState, RowDataResult, RowDataState
 from elspeth.core.landscape.run_lifecycle_repository import RunLifecycleRepository
 from elspeth.core.landscape.run_status_projection import AuditRunStatusProjection
 from elspeth.core.landscape.serialization import dataclass_to_dict, serialize_datetime

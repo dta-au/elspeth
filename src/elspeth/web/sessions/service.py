@@ -432,6 +432,7 @@ from elspeth.web.sessions.protocol import (
     InterpretationResolveError as InterpretationResolveError,
 )
 from elspeth.web.sessions.schemas import ChatMessageResponse, ChatMessageSegmentResponse, MessageWithStateResponse
+from elspeth.web.sessions.shared_imports import ImportRecord, publish_import_on, visible_session
 from elspeth.web.sessions.skill_markdown_history import (
     RepositorySkillMarkdownHistoryAuthority,
     SkillMarkdownHistoryAuthority,
@@ -2585,6 +2586,8 @@ class SessionServiceImpl:
         user_id: str,
         title: str,
         auth_provider_type: AuthProviderType,
+        *,
+        shared_import: ImportRecord | None = None,
     ) -> SessionRecord:
         """Create one session plus an already-closed epoch-1 fence."""
         return cast(
@@ -2596,6 +2599,7 @@ class SessionServiceImpl:
                 auth_provider_type=auth_provider_type,
                 owner_instance_id=self._owner_instance_id,
                 lease_seconds=self._session_operation_lease_seconds,
+                shared_import=shared_import,
             ),
         )
 
@@ -2615,7 +2619,7 @@ class SessionServiceImpl:
     def get_session_for_stream(self, session_id: UUID) -> SessionRecord:
         """Read owned session scope synchronously for joined observer SQL custody."""
         with self._engine.begin() as conn:
-            row = conn.execute(select(sessions_table).where(sessions_table.c.id == str(session_id))).one_or_none()
+            row = conn.execute(select(sessions_table).where(sessions_table.c.id == str(session_id), visible_session())).one_or_none()
             if row is None:
                 raise SessionNotFoundError(session_id)
             return self._row_to_session_record(row)
@@ -2625,7 +2629,7 @@ class SessionServiceImpl:
 
         def _sync() -> Any:
             with self._engine.begin() as conn:
-                return conn.execute(select(sessions_table).where(sessions_table.c.id == str(session_id))).fetchone()
+                return conn.execute(select(sessions_table).where(sessions_table.c.id == str(session_id), visible_session())).fetchone()
 
         row = await self._run_sync(_sync)
 
@@ -2702,6 +2706,7 @@ class SessionServiceImpl:
                 conditions: list[ColumnElement[bool]] = [
                     sessions_table.c.user_id == user_id,
                     sessions_table.c.auth_provider_type == auth_provider_type,
+                    visible_session(),
                     or_(
                         sessions_table.c.forked_from_session_id.is_(None),
                         exists(
@@ -7036,6 +7041,8 @@ class SessionServiceImpl:
                     .order_by(desc(composition_states_table.c.version))
                     .limit(1)
                 ).one()
+                if provenance == "session_seed" and state.composer_meta is not None and "shared_import" in state.composer_meta:
+                    publish_import_on(conn, session_id=sid, seed_id=str(state_id), result_id=result_row.id)
                 return self._row_to_state_record(result_row)
 
         return cast(CompositionStateRecord, await self._run_sync(_sync))

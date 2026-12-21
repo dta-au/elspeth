@@ -26,6 +26,7 @@ from elspeth.core.landscape.schema import (
     group_records_table,
     rows_table,
     sidecar_journal_outbox_table,
+    sidecar_journal_receipts_table,
     token_lineage_frames_table,
     token_outcomes_table,
     token_parents_table,
@@ -41,6 +42,7 @@ _CONTRACT = SchemaContract(mode="OBSERVED", fields=(), locked=True)
 def journal_engine() -> Iterator[Engine]:
     engine = create_engine("sqlite:///:memory:")
     sidecar_journal_outbox_table.create(engine)
+    sidecar_journal_receipts_table.create(engine)
     try:
         yield engine
     finally:
@@ -237,7 +239,7 @@ def test_unreadable_call_payload_never_silently_disappears(journal_engine: Engin
     invalid_utf8_ref = payload_store.store(b"\xff")
     missing_ref = "a" * 64
     table = Table(
-        "calls", MetaData(), Column("id", Integer, primary_key=True), Column("request_ref", String), Column("response_ref", String)
+        "calls", MetaData(), Column("call_id", String, primary_key=True), Column("request_ref", String), Column("response_ref", String)
     )
     table.create(journal_engine)
     journal_path = tmp_path / "journal.jsonl"
@@ -245,15 +247,20 @@ def test_unreadable_call_payload_never_silently_disappears(journal_engine: Engin
     journal.attach(journal_engine)
 
     def write_call() -> None:
+        prepared = journal.prepare_call(request_ref=invalid_utf8_ref, response_ref=missing_ref)
+        assert prepared is not None
         with journal_engine.begin() as conn:
-            conn.execute(table.insert().values(id=1, request_ref=invalid_utf8_ref, response_ref=missing_ref))
+            conn.execute(
+                table.insert().values(call_id="one", request_ref=invalid_utf8_ref, response_ref=missing_ref),
+                execution_options=prepared.bind("one"),
+            )
 
     if strict:
         with pytest.raises(UnicodeDecodeError):
             write_call()
         assert not journal_path.exists()
         with journal_engine.connect() as conn:
-            assert conn.scalar(select(table.c.id)) is None
+            assert conn.scalar(select(table.c.call_id)) is None
             assert conn.execute(select(sidecar_journal_outbox_table)).all() == []
     else:
         write_call()

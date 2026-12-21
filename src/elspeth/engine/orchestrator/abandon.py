@@ -42,6 +42,7 @@ from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, 
 from elspeth.contracts.enums import TerminalPath
 from elspeth.contracts.errors import AbandonRefusedError
 from elspeth.contracts.freeze import freeze_fields
+from elspeth.contracts.payload_identity import PayloadBinding
 from elspeth.core.checkpoint import CheckpointManager
 from elspeth.core.checkpoint.recovery import (
     check_run_canonical_version_resumable,
@@ -228,7 +229,7 @@ def inspect_leaderless_run(db: LandscapeDB, run_id: str) -> LeaderlessRunPreflig
     )
 
 
-def _acquire_leaderless_run_seat(factory: RecorderFactory, *, run_id: str) -> CoordinationToken:
+def _acquire_leaderless_run_seat(factory: RecorderFactory, *, run_id: str, payload_binding: PayloadBinding | None) -> CoordinationToken:
     """Take the dead leader's seat through the takeover CAS (epoch+1) for one abandon.
 
     The mutation-fencing gate admits exactly this helper for the ``abandon``
@@ -241,13 +242,21 @@ def _acquire_leaderless_run_seat(factory: RecorderFactory, *, run_id: str) -> Co
         worker_id=mint_worker_id(run_id),
         window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
         entry_point="abandon",
+        payload_binding=payload_binding,
     )
 
 
 def abandon_leaderless_run(
-    db: LandscapeDB, run_id: str, *, on_seat_release_error: Callable[[SQLAlchemyError], None] | None = None
+    db: LandscapeDB,
+    run_id: str,
+    *,
+    payload_binding: PayloadBinding | None = None,
+    on_seat_release_error: Callable[[SQLAlchemyError], None] | None = None,
 ) -> AbandonOutcome:
     """Take the dead leader's seat and finalize the run as INTERRUPTED.
+
+    Pass the verified payload binding for a runnable generation so takeover
+    can invalidate the displaced leader's pending attempts atomically.
 
     Three durable acts, each an existing leader-fenced verb:
 
@@ -273,7 +282,7 @@ def abandon_leaderless_run(
         raise AbandonRefusedError(run_id, preflight.refusal, cause=preflight.refusal_cause)
 
     factory = RecorderFactory(db)
-    coordination_token = _acquire_leaderless_run_seat(factory, run_id=run_id)
+    coordination_token = _acquire_leaderless_run_seat(factory, run_id=run_id, payload_binding=payload_binding)
     factory.run_lifecycle.complete_run(RunStatus.INTERRUPTED, coordination_token=coordination_token)
     interrupted = AbandonOutcome(
         run_id=run_id,

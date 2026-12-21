@@ -6,6 +6,7 @@ from collections.abc import Sequence
 
 from elspeth.contracts import AggregationParentDisposition, AggregationResultMember, TokenInfo, TransformResult
 from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.engine import validated_quarantine_metadata
 from elspeth.contracts.enums import AggregationMemberAction, OutputMode, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import OrchestrationInvariantError
 from elspeth.engine._error_hash import compute_error_hash
@@ -21,34 +22,9 @@ def validated_quarantined_indices(
     if result.success_reason is None or "metadata" not in result.success_reason:
         return set()
 
-    metadata = result.success_reason["metadata"]
-    if type(metadata) is not dict:
-        raise OrchestrationInvariantError(
-            f"Aggregation {aggregation_name!r} returned success_reason.metadata={metadata!r}; "
-            "expected dict when quarantine metadata is present"
-        )
-    if "quarantined_indices" not in metadata:
-        return set()
-
-    raw_indices = metadata["quarantined_indices"]
-    if type(raw_indices) is not list:
-        raise OrchestrationInvariantError(
-            f"Aggregation {aggregation_name!r} returned quarantined_indices={raw_indices!r}; expected list[int]"
-        )
-
-    quarantined_index_set: set[int] = set()
-    for position, raw_index in enumerate(raw_indices):
-        if type(raw_index) is not int:
-            raise OrchestrationInvariantError(
-                f"Aggregation {aggregation_name!r} returned quarantined_indices[{position}]={raw_index!r}; expected int"
-            )
-        if raw_index < 0 or raw_index >= buffered_token_count:
-            raise OrchestrationInvariantError(
-                f"Aggregation {aggregation_name!r} returned quarantined_indices[{position}]={raw_index}; "
-                f"valid index range is 0..{buffered_token_count - 1}"
-            )
-        quarantined_index_set.add(raw_index)
-    return quarantined_index_set
+    return validated_quarantine_metadata(
+        result.success_reason["metadata"], buffered_token_count=buffered_token_count, aggregation_name=aggregation_name
+    )
 
 
 def aggregation_parent_dispositions(

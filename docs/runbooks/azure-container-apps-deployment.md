@@ -116,7 +116,7 @@ Analytics evidence replaces the Landscape audit record.
 - Azure CLI with the `containerapp` extension, the pinned Bicep CLI
   (facts §1.1), `jq`, `curl`, `psql`, `cosign`, Node 24/npm 11 and Playwright
   Chromium installed from reviewed locks before mutation.
-- The exact published candidate image digest (session epoch 81, Landscape epoch 52), once available, in the registry.
+- The exact published candidate image digest (session epoch 82, Landscape epoch 53), once available, in the registry.
   The epoch literals in this runbook are byte-bound to the live constants by
   `tests/unit/web/test_azure_container_apps_runbook_contract.py`.
 - 6b-2's membership writer merged, or P3 is recorded as unreachable rather
@@ -481,8 +481,10 @@ RUNTIME_B_EXECUTION=$(run_job_to_completion doctor-runtime-b)
   `/mnt/elspeth/data`, `/mnt/elspeth/data/blobs` and `/mnt/elspeth/payloads`
   owned `1654:1654`, mode `0700`.
 - `doctor-schema-init` runs `elspeth doctor deployment --init-schema --json`
-  with the schema-owner URLs and initializes both fresh schemas at session epoch 81
-  and Landscape epoch 52. Existing stores must be preserved and refused.
+  with the schema-owner URLs and initializes both fresh schemas at session epoch 82
+  and Landscape epoch 53. Existing stores must be preserved and refused.
+  Keep the prior payload store with its database and use a new, empty payload
+  directory for the candidate.
 - `doctor-runtime-a` / `doctor-runtime-b` run `elspeth doctor deployment --json`
   with each runtime role's URLs; `session_schema`, `landscape_schema`,
   `session_tls`, `landscape_tls`, `payload_store_writable` and
@@ -494,8 +496,8 @@ RUNTIME_B_EXECUTION=$(run_job_to_completion doctor-runtime-b)
   where the process runs.
 
 > **LIVE:** for 0.8.21 acceptance, run the Jobs with the candidate digest and
-> require both schema checks to pass after initial creation at session epoch 81
-> and Landscape epoch 52. Record the execution names. Any no-schema dry run
+> require both schema checks to pass after initial creation at session epoch 82
+> and Landscape epoch 53. Record the execution names. Any no-schema dry run
 > against a `release/0.8.0` image is predecessor-only wiring evidence; it
 > cannot establish the candidate's schema compatibility or acceptance.
 
@@ -568,7 +570,7 @@ parity test feeds one corpus through both).
   "rollback_doctor_job_sha256": "",
   "previous_package_version": "",
   "schema_facts": {
-    "candidate": {"session_epoch": 81, "landscape_epoch": 52, "run_web_plugin_policy_present": true},
+    "candidate": {"session_epoch": 82, "landscape_epoch": 53, "run_web_plugin_policy_present": true},
     "previous": null,
     "structural_changes": "initial_create",
     "semantics_only_changes": "none",
@@ -631,12 +633,24 @@ GRANT INSERT, UPDATE ON web_instances TO elspeth_runtime_a;
 GRANT UPDATE ON quota_policies TO elspeth_runtime_a;
 ```
 
-Repeat for `elspeth_runtime_b`. Existing restricted roles following the older
-minimum need the quota-table grant before upgrading to 0.8.9. These grants do
-not grant DDL or the full DML needed for normal application use. In particular,
-creating a configured policy additionally needs `INSERT` on `quota_policies`
-and the normal Landscape audit-write permissions. Use the maintained bootstrap
-grants for a general runtime role.
+For 0.8.21, also apply the following grants in the **Landscape database**
+after schema initialization. On first startup the Web service registers
+the payload store and its separate `parent` and `shares` namespaces, then
+marks each namespace ready. Both replicas must use the same payload mount.
+
+```sql
+GRANT USAGE ON SCHEMA public TO elspeth_runtime_a;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO elspeth_runtime_a;
+GRANT INSERT ON payload_store_identity TO elspeth_runtime_a;
+GRANT INSERT, UPDATE (state) ON payload_namespaces TO elspeth_runtime_a;
+```
+
+Repeat both database grant sets for `elspeth_runtime_b`. Check restricted
+roles against both sets before starting the candidate. These grants cover
+the startup proof with no configured quota. They leave DDL disabled.
+Creating a configured policy additionally needs `INSERT` on `quota_policies`
+and Landscape audit writes. Use the maintained bootstrap grants for normal
+application activity, including issuing and reading share links.
 
 Grant these permissions when you provision the roles: the app
 does not fall back to a single-process mode when the role cannot write, because

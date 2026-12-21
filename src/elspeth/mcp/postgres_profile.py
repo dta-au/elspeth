@@ -282,6 +282,47 @@ _TRIGGER_ATTACHMENTS = {
     ),
     # tgtype 19 = ROW(1) | BEFORE(2) | UPDATE(16), as for the siblings above.
     "elspeth_run_prompt_inputs_no_update": ("trg_run_prompt_inputs_no_update:run_prompt_inputs:19",),
+    "fn_run_payload_guard": ("trg_run_payload_update:runs:19",),
+    **{
+        f"fn_{table}_guard": (
+            f"trg_{table}_delete:{table}:11",
+            *((f"trg_{table}_open:{table}:7",) if table in ("payload_claims", "payload_acquisitions", "payload_pin_members") else ()),
+            f"trg_{table}_update:{table}:19",
+        )
+        for table in (
+            "payload_acquisition_quarantines",
+            "payload_acquisitions",
+            "payload_attempts",
+            "payload_audit_events",
+            "payload_claims",
+            "payload_digests",
+            "payload_adjacency",
+            "payload_associations",
+            "payload_declarations",
+            "payload_edges",
+            "payload_obligations",
+            "payload_publications",
+            "payload_retirements",
+            "payload_topology",
+            "payload_work",
+            "payload_members",
+            "payload_reservations",
+            "payload_permits",
+            "payload_grants",
+            "payload_pins",
+            "payload_pin_members",
+            "payload_imports",
+            "payload_reconciliation",
+            "payload_epochs",
+            "payload_holders",
+            "payload_manifest_members",
+            "payload_namespaces",
+            "payload_purge_intents",
+            "payload_quarantine",
+            "payload_store_identity",
+            "sidecar_journal_receipts",
+        )
+    },
 }
 
 

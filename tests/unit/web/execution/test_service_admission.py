@@ -1690,7 +1690,7 @@ class TestGovernedExecutionAdmission:
             patch.object(service, "_settle_admission_refusal", new_callable=AsyncMock) as settle,
             patch("elspeth.core.landscape.run_start_admission.RunStartAdmissionRepository.observe", return_value=None),
             patch("elspeth.web.execution.service.open_landscape_db"),
-            patch("elspeth.web.execution.service.FilesystemPayloadStore") as payload_store,
+            patch("elspeth.web.execution.service._stage_web_payloads") as payload_store,
             patch("elspeth.web.execution.service.read_retained_input", return_value=content),
             patch("elspeth.web.execution.service.load_settings_from_config_dict", return_value=_mock_pipeline_settings()),
             patch("elspeth.web.execution.service.build_validated_runtime_graph") as graph,
@@ -1698,7 +1698,7 @@ class TestGovernedExecutionAdmission:
             patch("elspeth.web.execution.service.audit_safe_resolved_config", return_value={"changed": True}),
         ):
             graph.return_value = SimpleNamespace(plugin_bundle=_plugin_bundle_stub(), graph=_execution_graph_stub())
-            payload_store.return_value.store.return_value = entry["payload_ref"]
+            payload_store.return_value.store.store_as.return_value = entry["payload_ref"]
             outcome = service._run_pipeline(
                 str(run_id),
                 _blob_rows_pipeline_yaml([entry]),
@@ -1715,7 +1715,7 @@ class TestGovernedExecutionAdmission:
         assert approval_inputs.call_args.kwargs["state_id"] == run_record.state_id
         assert mock_session_service.assess_run_start_admission.await_count == 2
         settle.assert_awaited_once()
-        payload_store.return_value.store.assert_not_called()
+        payload_store.assert_not_called()
 
     def test_approval_re_read_of_unrestorable_saved_state_raises_audit_integrity_error(
         self, service: ExecutionServiceImpl, mock_session_service: MagicMock
@@ -2195,7 +2195,7 @@ class TestGovernedExecutionAdmission:
             patch("elspeth.web.execution.service.Orchestrator") as orchestrator,
             patch("elspeth.web.execution.service.load_settings_from_config_dict") as load,
             patch("elspeth.web.execution.service.open_landscape_db"),
-            patch("elspeth.web.execution.service.FilesystemPayloadStore"),
+            patch("elspeth.web.execution.service._stage_web_payloads"),
             pytest.raises(InlineBlobPromptSurfaceAdmissionError) as caught,
         ):
             service._run_pipeline(

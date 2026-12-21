@@ -33,11 +33,13 @@ from sqlalchemy import select
 from sqlalchemy.engine import Engine
 
 from elspeth.contracts.errors import GracefulShutdownError
+from elspeth.core.payload_ledger.activation import ActivationTarget
 from elspeth.web.app import create_app
 from elspeth.web.async_workers import run_lease_upkeep_in_worker
 from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.config import WebSettings
 from elspeth.web.coordination.upkeep_engine import lease_upkeep_authority
+from elspeth.web.enroll import enroll
 from elspeth.web.execution import service as service_module
 from elspeth.web.execution.recovery import RunRecoveryCoordinator
 from elspeth.web.sessions.models import run_events_table, runs_table, session_operation_fences_table
@@ -320,6 +322,8 @@ async def _run_with_a_held_write(
     hold: Literal["terminal status", "progress event"] = "terminal status",
     slow_calls: _FakeCounter | None = None,
     give_up_seconds: float | None = None,
+    deployment: ActivationTarget | None = None,
+    snapshot_for_resume: bool = False,
 ) -> AsyncIterator[_HeldRun]:
     """Start a run whose first write of the ``hold`` kind is held until ``release`` is set.
 
@@ -337,6 +341,8 @@ async def _run_with_a_held_write(
         data_dir=tmp_path,
         landscape_url=f"sqlite:///{tmp_path}/runs/audit.db",
         payload_store_path=tmp_path / "payloads",
+        deployment_target="linux-systemd" if deployment else "default",
+        deployment_state_mode="sqlite-single" if deployment else "auto",
         composer_max_composition_turns=15,
         composer_context_max_prompt_tokens=200_000,
         composer_max_discovery_turns=10,
@@ -345,12 +351,15 @@ async def _run_with_a_held_write(
         composer_rate_limit_per_minute=10,
         shareable_link_signing_key=b"\x00" * 32,
     )
-    app = create_app(settings=settings)
-    app.state.auth_provider.create_user("testuser", "testpass123", display_name="Test User")
-    wire_test_pipeline_user_authority(app, identity_id="testuser", engine=app.state.session_engine)
-
     scenario_failures: list[BaseException] = []
     async with _preserve_first_failure(scenario_failures), AsyncExitStack() as app_lifetime:
+        if deployment is not None:
+            enroll(settings, deployment)
+            active = app_lifetime.enter_context(deployment.launch())
+            active.verify_existing(landscape_url=settings.get_landscape_url())
+        app = create_app(settings=settings)
+        app.state.auth_provider.create_user("testuser", "testpass123", display_name="Test User")
+        wire_test_pipeline_user_authority(app, identity_id="testuser", engine=app.state.session_engine)
         await app_lifetime.enter_async_context(LifespanManager(app))
         client = await app_lifetime.enter_async_context(AsyncClient(transport=ASGITransport(app=app), base_url="http://test"))
         login = await client.post("/api/auth/login", json={"username": "testuser", "password": "testpass123"})
@@ -364,11 +373,14 @@ async def _run_with_a_held_write(
         blob_dir.mkdir(parents=True)
         shutil.copy(TEST_CSV, blob_dir / "input.csv")
         output_file = tmp_path / "outputs" / session_id / "result.csv"
+        source_options: dict[str, Any] = {"path": str(blob_dir / "input.csv"), "schema": _SCHEMA}
+        if snapshot_for_resume:
+            source_options["snapshot_for_resume"] = True
         state = CompositionState(
             source=SourceSpec(
                 plugin="csv",
                 on_success="primary",
-                options={"path": str(blob_dir / "input.csv"), "schema": _SCHEMA},
+                options=source_options,
                 on_validation_failure="discard",
             ),
             nodes=(),

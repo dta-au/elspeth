@@ -75,6 +75,7 @@ from elspeth.contracts.sink_effects import (
 )
 from elspeth.core.clock import Clock
 from elspeth.core.landscape.errors import LandscapeRecordError, SinkEffectLeaseLiveError
+from elspeth.core.landscape.execution.result_payloads import hold_sink_member
 from elspeth.core.landscape.execution.sink_effect_attempt_results import (
     SinkEffectReturnedResult,
     decode_sink_effect_returned_result,
@@ -83,6 +84,7 @@ from elspeth.core.landscape.execution.sink_effect_attempt_results import (
 from elspeth.core.landscape.execution.sink_effect_identity import compute_pipeline_membership_hash
 from elspeth.core.landscape.execution.sink_effects import SinkEffectRepository
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.engine.clock import DEFAULT_CLOCK, SystemClock
 
 logger = logging.getLogger(__name__)
@@ -412,6 +414,11 @@ class SinkEffectCoordinator:
         if type(request) is not SinkEffectExecutionRequest:
             raise TypeError("request must be exact SinkEffectExecutionRequest")
 
+        if type(request.effect_input) is SinkEffectPipelineMembersInput:
+            proposed = {m.token_id: m.payload_hash for m in request.effect_input.members}
+            reserved = {m.token_id: m.payload_hash for m in request.reservation.members}
+            if len(proposed) != len(request.effect_input.members) or proposed != reserved:
+                raise LandscapeRecordError("sink effect input differs from the reserved member payloads")
         self._persist_pipeline_member_payloads(request.effect_input)
         self._fault(SinkEffectExecutionSeam.BEFORE_RESERVATION)
         reservation = self._effects.reserve(request.reservation, coordination_token=coordination_token)
@@ -642,6 +649,15 @@ class SinkEffectCoordinator:
         """Poll caller authority immediately before an external-effect cohort."""
         if self._check_coordination_latch is not None:
             self._check_coordination_latch()
+
+    def _guard_export_result(self, input_kind: SinkEffectInputKind) -> None:
+        """A re-drive can lose renewal confirmation during an external call.
+
+        Leave the intent for a fresh export leader to reconcile. The durable
+        write itself still checks expiry and ownership under the seat lock.
+        """
+        if input_kind is SinkEffectInputKind.AUDIT_EXPORT_SNAPSHOT:
+            self._guard_external_effect()
 
     def _member_attempt_context(
         self,
@@ -1458,6 +1474,11 @@ class SinkEffectCoordinator:
         store = self._factory.payload_store
         if store is None:
             return
+        if isinstance(store, RunPayloadStore):
+            # Reservation distinguishes existing members from new ones before
+            # accepting bytes. A retry must preserve an existing member's seal.
+            self._guard_external_effect()
+            return
         for member in effect_input.members:
             content = canonical_json(deep_thaw(member.row)).encode("utf-8")
             self._guard_external_effect()
@@ -1472,6 +1493,8 @@ class SinkEffectCoordinator:
         if store is None:
             raise LandscapeRecordError("replacing sink effect recovery requires the configured payload store")
         self._guard_external_effect()
+        if isinstance(store, RunPayloadStore):
+            hold_sink_member(store, durable)
         content = store.retrieve(durable.payload_hash)
         try:
             row = canonical_json_loads(content)
@@ -1595,6 +1618,7 @@ class SinkEffectCoordinator:
                     ),
                     coordination_token=coordination_token,
                 )
+                self._guard_export_result(request.reservation.input_kind)
                 self._effects.record_attempt_result(attempt_result, coordination_token=coordination_token)
             self._fault(SinkEffectExecutionSeam.AFTER_INSPECTION)
             heartbeat.refresh_and_check(coordination_token=coordination_token)
@@ -1609,6 +1633,7 @@ class SinkEffectCoordinator:
         finally:
             heartbeat.stop()
         heartbeat.refresh_and_check(coordination_token=coordination_token)
+        self._guard_export_result(request.reservation.input_kind)
         self._effects.complete_plan(effect.effect_id, plan, claim=claim, coordination_token=coordination_token)
         self._fault(SinkEffectExecutionSeam.AFTER_PLAN_CAS)
         return plan
@@ -1765,6 +1790,7 @@ class SinkEffectCoordinator:
             )
 
         attempt_result = self._build_returned_record(attempt.attempt_id, build, coordination_token=coordination_token)
+        self._guard_export_result(plan.input_kind)
         self._effects.record_attempt_result(attempt_result, coordination_token=coordination_token)
         return result, attempt.attempt_id
 
@@ -1814,6 +1840,7 @@ class SinkEffectCoordinator:
             ),
             coordination_token=coordination_token,
         )
+        self._guard_export_result(plan.input_kind)
         self._effects.record_attempt_result(attempt_result, coordination_token=coordination_token)
         return result, attempt.attempt_id
 
@@ -1996,6 +2023,7 @@ class SinkEffectCoordinator:
         # finalize rechecks owner, generation, and expiry under its row locks.
         heartbeat.stop()
         heartbeat.refresh_and_check(coordination_token=coordination_token)
+        self._guard_export_result(request.reservation.input_kind)
         return self._effects.finalize(
             SinkEffectFinalizeRequest(
                 effect_id=effect_id,
@@ -2040,6 +2068,7 @@ class SinkEffectCoordinator:
             raise LandscapeRecordError("no-publication effect requires inherited, virtual, or reaffirmed publication evidence")
         accepted, diverted = self._prepared_partition(effect.effect_id, request)
         by_ordinal = {member.ordinal: member for member in request.finalization_members}
+        self._guard_export_result(request.reservation.input_kind)
         return self._effects.finalize(
             SinkEffectFinalizeRequest(
                 effect_id=effect.effect_id,

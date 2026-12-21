@@ -203,6 +203,7 @@ from elspeth.web.sessions.protocol import (
     decode_stored_composition_validation_errors,
     serialize_composition_validation_errors,
 )
+from elspeth.web.sessions.shared_imports import ImportRecord, attach_import_on
 from elspeth.web.sessions.state_envelope import envelope_state_column, unwrap_state_column
 
 if TYPE_CHECKING:
@@ -5270,6 +5271,7 @@ class _SessionOperationAuthorityRepository:
         auth_provider_type: AuthProviderType,
         owner_instance_id: str,
         lease_seconds: int,
+        shared_import: ImportRecord | None = None,
     ) -> SessionRecord:
         """Create the parent and closed epoch-1 fence in one transaction.
 
@@ -5311,6 +5313,8 @@ class _SessionOperationAuthorityRepository:
                         )
                     )
 
+                    if shared_import is not None:
+                        attach_import_on(conn, shared_import, session_id=session_id)
                     release_time = sessions_database_now(conn)
                     released = conn.execute(
                         update(session_operation_fences_table)
@@ -6586,7 +6590,7 @@ class _RepositoryComposerCompletionMutations:
         created_at: datetime,
         payload_digest: str,
         expires_at: datetime,
-    ) -> None:
+    ) -> UUID:
         self._require_state(composition_state_id, require_latest=True)
         self._require_actor(actor)
         created_at = self._require_timestamp(created_at, field_name="created_at")
@@ -6594,9 +6598,10 @@ class _RepositoryComposerCompletionMutations:
         if type(payload_digest) is not str or not payload_digest.strip():
             raise ValueError("payload_digest must be a nonblank exact string")
         state = self.__state
+        event_id = uuid4()
         _resolve_mutation_connection(state._connection_token).execute(
             insert(composer_completion_events_table).values(
-                id=str(uuid4()),
+                id=str(event_id),
                 session_id=state._session_id,
                 composition_state_id=str(composition_state_id),
                 event_type="mark_ready_for_review",
@@ -6606,6 +6611,7 @@ class _RepositoryComposerCompletionMutations:
                 expires_at=expires_at,
             )
         )
+        return event_id
 
     def record_yaml_export(
         self,

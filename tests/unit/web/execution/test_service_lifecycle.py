@@ -1053,7 +1053,7 @@ class TestB2ShutdownEvent:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.preflight.ExecutionGraph")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_shutdown_event_passed_to_orchestrator_run(
         self,
         mock_payload: MagicMock,
@@ -1106,7 +1106,7 @@ class TestB2ShutdownEvent:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.preflight.ExecutionGraph")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_enabled_web_export_constructs_and_threads_production_store(
         self,
         mock_payload: MagicMock,
@@ -1242,7 +1242,7 @@ class TestCancelMechanism:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.preflight.ExecutionGraph")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_cancelled_run_broadcasts_cancelled_event(
         self,
         mock_payload: MagicMock,
@@ -1298,7 +1298,7 @@ class TestCancelMechanism:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.preflight.ExecutionGraph")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_graceful_shutdown_forwards_row_counts(
         self,
         mock_payload: MagicMock,
@@ -1362,7 +1362,7 @@ class TestCancelMechanism:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.preflight.ExecutionGraph")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_completed_run_not_misclassified_when_event_set_late(
         self,
         mock_payload: MagicMock,
@@ -1422,7 +1422,7 @@ class TestCancelMechanism:
     # ── Race condition: cancel() before _run_pipeline starts ──────────
 
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_run_pipeline_exits_gracefully_when_already_cancelled(
         self,
         mock_payload: MagicMock,
@@ -1451,7 +1451,7 @@ class TestCancelMechanism:
         assert mock_session_service.update_run_status.call_count == 1
 
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_run_pipeline_early_shutdown_skips_setup(
         self,
         mock_payload: MagicMock,
@@ -1478,7 +1478,7 @@ class TestCancelMechanism:
         assert "cancelled" in str(status_calls[0])
 
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_run_pipeline_reraises_valueerror_when_not_cancelled(
         self,
         mock_payload: MagicMock,
@@ -1497,7 +1497,7 @@ class TestCancelMechanism:
             service._run_pipeline(run_id, _TEST_PIPELINE_YAML, threading.Event(), session_operation_lease=_execute_lease())
 
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_running_transition_does_not_swallow_non_illegal_value_errors(
         self,
         mock_payload: MagicMock,
@@ -1647,7 +1647,7 @@ class TestCompletionPathExternalCancellation:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_run_pipeline_exits_gracefully_when_completed_but_db_cancelled(
         self,
         mock_payload: MagicMock,
@@ -1704,7 +1704,7 @@ class TestCompletionPathExternalCancellation:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_cancelled_compensating_event_broadcast_on_external_cancel(
         self,
         mock_payload: MagicMock,
@@ -1767,7 +1767,7 @@ class TestCompletionPathExternalCancellation:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_external_cancel_finalizes_output_blobs_as_error(
         self,
         mock_payload: MagicMock,
@@ -1831,7 +1831,7 @@ class TestCompletionPathExternalCancellation:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_completion_guard_reraises_for_non_cancelled_status(
         self,
         mock_payload: MagicMock,
@@ -1875,7 +1875,7 @@ class TestCompletionPathExternalCancellation:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_completion_guard_does_not_swallow_non_illegal_value_errors(
         self,
         mock_payload: MagicMock,
@@ -2039,7 +2039,7 @@ class TestPostCompletionExceptionRecovery:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_post_completion_broadcast_crash_skips_failed_status_update(
         self,
         mock_payload: MagicMock,
@@ -2130,7 +2130,7 @@ class TestPostCompletionExceptionRecovery:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_post_completion_with_failures_also_skips_failed_status_update(
         self,
         mock_payload: MagicMock,
@@ -2197,7 +2197,7 @@ class TestPostCompletionExceptionRecovery:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_post_completion_get_run_probe_failure_falls_through(
         self,
         mock_payload: MagicMock,
@@ -2274,7 +2274,7 @@ class TestPostCompletionExceptionRecovery:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_post_completion_probe_failure_with_legal_transitions_preserves_original_exception(
         self,
         mock_payload: MagicMock,
@@ -2395,7 +2395,7 @@ class TestPostCompletionExceptionRecovery:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_post_completion_get_run_probe_value_error_propagates(
         self,
         mock_payload: MagicMock,
@@ -2489,7 +2489,7 @@ class TestPostCompletionExceptionRecovery:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_running_state_exception_still_records_failed(
         self,
         mock_payload: MagicMock,
@@ -2903,7 +2903,7 @@ class TestRunningStatusFailure:
     """W15: What happens when the initial status update to 'running' fails."""
 
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_running_status_failure_marks_run_failed(
         self,
         mock_payload: MagicMock,
@@ -2948,7 +2948,7 @@ class TestTerminalOrderingInvariant:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.preflight.ExecutionGraph")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_single_terminal_when_finalize_raises_blob_not_found(
         self,
         mock_payload: MagicMock,
@@ -3015,7 +3015,7 @@ class TestTerminalOrderingInvariant:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.preflight.ExecutionGraph")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_externally_cancelled_run_emits_single_cancelled_terminal(
         self,
         mock_payload: MagicMock,

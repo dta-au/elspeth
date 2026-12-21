@@ -98,6 +98,8 @@ files:
   src/elspeth/contracts/results.py:
     dict[str, Any]: 2
     dict[str, object]: 2
+  src/elspeth/contracts/row_data.py:
+    Mapping[str, Any]: 2
   src/elspeth/contracts/run_result.py:
     dict[str, Any]: 1
   src/elspeth/contracts/runtime_val_manifest.py:
@@ -158,10 +160,10 @@ files:
     Mapping[str, object]: 4
     dict[str, object]: 2
   src/elspeth/core/landscape/data_flow/tokens.py:
-    Mapping[str, object]: 6
+    Mapping[str, object]: 7
     dict[str, object]: 2
   src/elspeth/core/landscape/data_flow_repository.py:
-    Mapping[str, object]: 12
+    Mapping[str, object]: 10
     dict[str, object]: 1
   src/elspeth/core/landscape/database.py:
     dict[str, Any]: 1
@@ -211,14 +213,11 @@ files:
   src/elspeth/core/landscape/query_repository.py:
     dict[str, Any]: 2
     dict[str, object]: 1
-  src/elspeth/core/landscape/row_data.py:
-    Mapping[str, Any]: 2
   src/elspeth/core/landscape/run_coordination_repository.py:
     Mapping[str, object]: 2
   src/elspeth/core/landscape/run_lifecycle_repository.py:
     Mapping[str, Any]: 2
-    Mapping[str, object]: 1
-    dict[str, Any]: 4
+    dict[str, Any]: 2
   src/elspeth/core/landscape/scheduler/barrier.py:
     Mapping[str, object]: 5
     dict[str, object]: 3
@@ -1077,9 +1076,9 @@ files:
     dict[str, object]: 1
 totals:
   Mapping[str, Any]: 752
-  Mapping[str, object]: 323
+  Mapping[str, object]: 321
   MutableMapping[str, Any]: 9
   boundary: 67
-  dict[str, Any]: 948
+  dict[str, Any]: 946
   dict[str, object]: 395
-  soft: 2427
+  soft: 2423

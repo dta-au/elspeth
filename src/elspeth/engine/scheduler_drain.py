@@ -721,7 +721,7 @@ class SchedulerDrainCoordinator:
                         # completion if active work remains. Staged §E.5 loss
                         # records are discarded with the abandoned claim (the
                         # peer's re-drive re-stages them with its own disposition).
-                        self._pending_group_losses.clear()
+                        self._discard_claim_state(claimed)
                         exc.add_note("scheduler lease lost during row processing; in-flight token result was abandoned")
                         # A Tier-1 error the processing raised before the lease
                         # loss was found leaves the drain as itself, still
@@ -736,7 +736,7 @@ class SchedulerDrainCoordinator:
                         # either mutate the abandoned lease through the lenient
                         # N=0 disposition fence or mask this signal behind an
                         # AuditIntegrityError when another member remains.
-                        self._pending_group_losses.clear()
+                        self._discard_claim_state(claimed)
                         exc.add_note("worker membership lost during row processing; in-flight token result was abandoned")
                         # A Tier-1 error the processing raised before the loss
                         # was found leaves the drain as itself.
@@ -747,7 +747,7 @@ class SchedulerDrainCoordinator:
                         # completion reserve. This does not establish membership
                         # or generation loss and cannot authorize a disposition
                         # or a replay of the plugin's possible external effect.
-                        self._pending_group_losses.clear()
+                        self._discard_claim_state(claimed)
                         exc.add_note("scheduler lease completion refused; in-flight token result was abandoned")
                         _raise_tier_1_error_in_chain(exc)
                         raise
@@ -762,12 +762,21 @@ class SchedulerDrainCoordinator:
                                 group_losses=self.take_claim_group_losses(claimed),
                                 member_token=self._member_token,
                             )
+                        except SchedulerLeaseLostError as exc:
+                            # The leader can rotate the claim between its final
+                            # heartbeat and failure bookkeeping. A verified
+                            # handoff cannot turn this into a failed audit write.
+                            self._discard_claim_state(claimed)
+                            _raise_tier_1_error_in_chain(exc)
+                            self._spans.mark_error(row_span, exc)
+                            return results
                         except (RunMembershipLostError, RunWorkerEvictedError) as evicted_exc:
                             # The membership fence refused the failure bookkeeping:
                             # this worker was evicted mid-processing, so the peer
                             # reap path owns the item now. Propagate the eviction
                             # signal (followers exit on it) instead of wrapping it
                             # as an audit-integrity crash.
+                            self._discard_claim_state(claimed)
                             evicted_exc.add_note(
                                 f"processing exception {type(processing_exc).__name__} was superseded by the eviction refusal"
                             )
@@ -786,135 +795,149 @@ class SchedulerDrainCoordinator:
                     self._active_claim_work_item_id = None
                     self._last_heartbeat_at = None
 
-                # A loss can release a sibling through complete_barrier.
-                # Retain that published identity separately from the new
-                # children that still need the parent's fenced disposition.
-                barrier_arrival = result is None and not child_items
-                if child_items:
-                    unpublished: list[WorkItem] = []
-                    for child in child_items:
-                        if child.published_by_barrier:
-                            self.retain_barrier_child(child, pending_items)
+                try:
+                    # A loss can release a sibling through complete_barrier.
+                    # Retain that published identity separately from the new
+                    # children that still need the parent's fenced disposition.
+                    barrier_arrival = result is None and not child_items
+                    if child_items:
+                        unpublished: list[WorkItem] = []
+                        for child in child_items:
+                            if child.published_by_barrier:
+                                self.retain_barrier_child(child, pending_items)
+                            else:
+                                unpublished.append(child)
+                        child_items = unpublished
+
+                    if result is not None and is_buffered_scheduler_result(result):
+                        for child_item in child_items:
+                            self.enqueue_work_item(child_item, pending_items)
+                        self._mark_claimed_scheduler_work_blocked(claimed, item, hold=self.live_barrier_hold(claimed.token_id))
+                        # Count the acceptance only when the leader adopts the
+                        # durable arrival, just as it does for a peer's holds.
+                        # §E.2: ALWAYS take another iteration — the next iteration's
+                        # journal-first intake adopts the row just marked BLOCKED (and
+                        # fires any count/condition trigger it satisfies) before the
+                        # drain may exit.
+                        continue
+
+                    if barrier_arrival:
+                        # A barrier arrival (coalesce / row_union / collector, or a
+                        # follower's aggregation hold) was recorded by the processor;
+                        # anything else is a structural queue hold.
+                        self._mark_claimed_scheduler_work_blocked(
+                            claimed,
+                            item,
+                            hold=self._live_barrier_holds[claimed.token_id] if claimed.token_id in self._live_barrier_holds else None,
+                        )
+                        # §E.2: ALWAYS take another iteration (see the buffered arm).
+                        continue
+
+                    fact = follower_result_fact(result, claimed) if self._mode is ProcessorMode.FOLLOWER else None
+                    if (sink_bound_result := scheduler_sink_bound_result_for_claimed_token(result, claimed.token_id)) is not None:
+                        row_payload_json = self._scheduler.serialize_row_payload(sink_bound_result.token.row_data)
+                        sink_name = require_scheduler_sink_name(sink_bound_result)
+                        outcome = require_scheduler_outcome(sink_bound_result).value
+                        path = sink_bound_result.path.value
+                        error_hash = scheduler_error_hash(sink_bound_result)
+                        error_message = scheduler_error_message(sink_bound_result)
+                        group_losses = self.take_claim_group_losses(claimed)
+                        if child_items:
+                            _, scheduled_children = self._scheduler.mark_pending_sink_with_ready_children(
+                                work_item_id=claimed.work_item_id,
+                                emitted_ready=tuple(self._work_codec.ready_emission(child_item) for child_item in child_items),
+                                row_payload_json=row_payload_json,
+                                sink_name=sink_name,
+                                outcome=outcome,
+                                path=path,
+                                error_hash=error_hash,
+                                error_message=error_message,
+                                expected_lease_owner=claimed_lease_owner,
+                                group_losses=group_losses,
+                                member_token=self._member_token,
+                            )
+                            self._retain_scheduled_children(child_items, scheduled_children, pending_items)
                         else:
-                            unpublished.append(child)
-                    child_items = unpublished
-
-                if result is not None and is_buffered_scheduler_result(result):
-                    for child_item in child_items:
-                        self.enqueue_work_item(child_item, pending_items)
-                    self._mark_claimed_scheduler_work_blocked(claimed, item, hold=self.live_barrier_hold(claimed.token_id))
-                    # Count the acceptance only when the leader adopts the
-                    # durable arrival, just as it does for a peer's holds.
-                    # §E.2: ALWAYS take another iteration — the next iteration's
-                    # journal-first intake adopts the row just marked BLOCKED (and
-                    # fires any count/condition trigger it satisfies) before the
-                    # drain may exit.
-                    continue
-
-                if barrier_arrival:
-                    # A barrier arrival (coalesce / row_union / collector, or a
-                    # follower's aggregation hold) was recorded by the processor;
-                    # anything else is a structural queue hold.
-                    self._mark_claimed_scheduler_work_blocked(
-                        claimed,
-                        item,
-                        hold=self._live_barrier_holds[claimed.token_id] if claimed.token_id in self._live_barrier_holds else None,
-                    )
-                    # §E.2: ALWAYS take another iteration (see the buffered arm).
-                    continue
-
-                fact = follower_result_fact(result, claimed) if self._mode is ProcessorMode.FOLLOWER else None
-                if (sink_bound_result := scheduler_sink_bound_result_for_claimed_token(result, claimed.token_id)) is not None:
-                    row_payload_json = self._scheduler.serialize_row_payload(sink_bound_result.token.row_data)
-                    sink_name = require_scheduler_sink_name(sink_bound_result)
-                    outcome = require_scheduler_outcome(sink_bound_result).value
-                    path = sink_bound_result.path.value
-                    error_hash = scheduler_error_hash(sink_bound_result)
-                    error_message = scheduler_error_message(sink_bound_result)
-                    group_losses = self.take_claim_group_losses(claimed)
-                    if child_items:
-                        _, scheduled_children = self._scheduler.mark_pending_sink_with_ready_children(
-                            work_item_id=claimed.work_item_id,
-                            emitted_ready=tuple(self._work_codec.ready_emission(child_item) for child_item in child_items),
-                            row_payload_json=row_payload_json,
-                            sink_name=sink_name,
-                            outcome=outcome,
-                            path=path,
-                            error_hash=error_hash,
-                            error_message=error_message,
-                            expected_lease_owner=claimed_lease_owner,
-                            group_losses=group_losses,
-                            member_token=self._member_token,
-                        )
-                        self._retain_scheduled_children(child_items, scheduled_children, pending_items)
-                    else:
-                        self._scheduler.mark_pending_sink(
-                            work_item_id=claimed.work_item_id,
-                            row_payload_json=row_payload_json,
-                            sink_name=sink_name,
-                            outcome=outcome,
-                            path=path,
-                            error_hash=error_hash,
-                            error_message=error_message,
-                            expected_lease_owner=claimed_lease_owner,
-                            group_losses=group_losses,
-                            member_token=self._member_token,
-                        )
-                    if sink_bound_result.outcome is TerminalOutcome.FAILURE:
+                            self._scheduler.mark_pending_sink(
+                                work_item_id=claimed.work_item_id,
+                                row_payload_json=row_payload_json,
+                                sink_name=sink_name,
+                                outcome=outcome,
+                                path=path,
+                                error_hash=error_hash,
+                                error_message=error_message,
+                                expected_lease_owner=claimed_lease_owner,
+                                group_losses=group_losses,
+                                member_token=self._member_token,
+                            )
+                        if sink_bound_result.outcome is TerminalOutcome.FAILURE:
+                            self._spans.mark_error(row_span, RowResultError())
+                        result = with_scheduler_pending_sink_handoff(result, claimed.token_id)
+                    elif scheduler_result_failed_claimed_token(result, claimed.token_id):
+                        group_losses = self.take_claim_group_losses(claimed)
+                        if child_items:
+                            _, scheduled_children = self._scheduler.mark_failed_with_ready_children(
+                                follower_result=fact,
+                                work_item_id=claimed.work_item_id,
+                                emitted_ready=tuple(self._work_codec.ready_emission(child_item) for child_item in child_items),
+                                expected_lease_owner=claimed_lease_owner,
+                                group_losses=group_losses,
+                                member_token=self._member_token,
+                            )
+                            self._retain_scheduled_children(child_items, scheduled_children, pending_items)
+                        else:
+                            self._scheduler.mark_failed(
+                                follower_result=fact,
+                                work_item_id=claimed.work_item_id,
+                                expected_lease_owner=claimed_lease_owner,
+                                group_losses=group_losses,
+                                member_token=self._member_token,
+                            )
                         self._spans.mark_error(row_span, RowResultError())
-                    result = with_scheduler_pending_sink_handoff(result, claimed.token_id)
-                elif scheduler_result_failed_claimed_token(result, claimed.token_id):
-                    group_losses = self.take_claim_group_losses(claimed)
-                    if child_items:
-                        _, scheduled_children = self._scheduler.mark_failed_with_ready_children(
-                            follower_result=fact,
-                            work_item_id=claimed.work_item_id,
-                            emitted_ready=tuple(self._work_codec.ready_emission(child_item) for child_item in child_items),
-                            expected_lease_owner=claimed_lease_owner,
-                            group_losses=group_losses,
-                            member_token=self._member_token,
-                        )
-                        self._retain_scheduled_children(child_items, scheduled_children, pending_items)
                     else:
-                        self._scheduler.mark_failed(
-                            follower_result=fact,
-                            work_item_id=claimed.work_item_id,
-                            expected_lease_owner=claimed_lease_owner,
-                            group_losses=group_losses,
-                            member_token=self._member_token,
-                        )
-                    self._spans.mark_error(row_span, RowResultError())
-                else:
-                    group_losses = self.take_claim_group_losses(claimed)
-                    if child_items:
-                        _, scheduled_children = self._scheduler.mark_terminal_with_ready_children(
-                            follower_result=fact,
-                            work_item_id=claimed.work_item_id,
-                            emitted_ready=tuple(self._work_codec.ready_emission(child_item) for child_item in child_items),
-                            expected_lease_owner=claimed_lease_owner,
-                            group_losses=group_losses,
-                            member_token=self._member_token,
-                        )
-                        self._retain_scheduled_children(child_items, scheduled_children, pending_items)
-                    else:
-                        self._scheduler.mark_terminal(
-                            follower_result=fact,
-                            work_item_id=claimed.work_item_id,
-                            expected_lease_owner=claimed_lease_owner,
-                            group_losses=group_losses,
-                            member_token=self._member_token,
-                        )
+                        group_losses = self.take_claim_group_losses(claimed)
+                        if child_items:
+                            _, scheduled_children = self._scheduler.mark_terminal_with_ready_children(
+                                follower_result=fact,
+                                work_item_id=claimed.work_item_id,
+                                emitted_ready=tuple(self._work_codec.ready_emission(child_item) for child_item in child_items),
+                                expected_lease_owner=claimed_lease_owner,
+                                group_losses=group_losses,
+                                member_token=self._member_token,
+                            )
+                            self._retain_scheduled_children(child_items, scheduled_children, pending_items)
+                        else:
+                            self._scheduler.mark_terminal(
+                                follower_result=fact,
+                                work_item_id=claimed.work_item_id,
+                                expected_lease_owner=claimed_lease_owner,
+                                group_losses=group_losses,
+                                member_token=self._member_token,
+                            )
 
-                if result is not None:
-                    if _is_result_tuple(result):
-                        results.extend(result)
-                    else:
-                        results.append(result)
+                    if result is not None:
+                        if _is_result_tuple(result):
+                            results.extend(result)
+                        else:
+                            results.append(result)
+                except SchedulerLeaseLostError as exc:
+                    # The disposition writer verified the leader's recovery
+                    # event after rollback. The replacement owns this result.
+                    self._discard_claim_state(claimed)
+                    _raise_tier_1_error_in_chain(exc)
+                    self._spans.mark_error(row_span, exc)
+                    return results
 
             if not recover_pending_sinks and not drain_all_ready and not pending_items:
                 break
 
         return results
+
+    def _discard_claim_state(self, claimed: TokenWorkItem) -> None:
+        """The replacement reconstructs its own losses and barrier arrival."""
+        self._pending_group_losses.clear()
+        if claimed.token_id in self._live_barrier_holds:
+            del self._live_barrier_holds[claimed.token_id]
 
     def _claim_ready(self, permit: AdmissionPermit) -> TokenWorkItem | None:
         permit.consume()
@@ -939,12 +962,17 @@ class SchedulerDrainCoordinator:
         """
         if self._pending_group_losses:
             raise OrchestrationInvariantError("An unstarted scheduler claim cannot carry staged group losses")
-        self._scheduler.mark_failed(
-            work_item_id=claimed.work_item_id,
-            expected_lease_owner=self._claimed_scheduler_lease_owner(claimed),
-            group_losses=(),
-            member_token=self._member_token,
-        )
+        try:
+            self._scheduler.mark_failed(
+                work_item_id=claimed.work_item_id,
+                expected_lease_owner=self._claimed_scheduler_lease_owner(claimed),
+                group_losses=(),
+                member_token=self._member_token,
+            )
+        except SchedulerLeaseLostError as exc:
+            # A verified rotation already left the replacement READY.
+            self._discard_claim_state(claimed)
+            _raise_tier_1_error_in_chain(exc)
         self._work_prevented.record()
 
     def _drain_preexisting_pending_sinks(self, results: list[RowResult]) -> None:

@@ -24,9 +24,11 @@ from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, V
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.contracts.json_parser import parse_json_strict
+from elspeth.contracts.row_data import CallDataResult, CallDataState
 from elspeth.contracts.token_usage import UNKNOWN_TOKEN_USAGE, TokenUsage
 from elspeth.core.canonical import canonical_json, stable_hash
-from elspeth.core.landscape.row_data import CallDataState
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
+from elspeth.core.replay_payload_store import require_call_payload, require_published_ref
 from elspeth.core.security.web import SSRFBlockedError, parse_http_target
 from elspeth.engine.orchestrator.source_read_verification import canonical_source_read_response, source_read_verification_policy
 
@@ -189,6 +191,18 @@ class AuditedCallModeSession:
     def source_run_id(self) -> str:
         return self._source_run_id
 
+    def _archived_request(self, call: Call) -> CallDataResult:
+        store = self._factory.payload_store
+        if isinstance(store, RunPayloadStore):
+            require_call_payload(store, self._source_run_id, call, response=False)
+        return self._factory.execution.get_call_request_data(call.call_id)
+
+    def _archived_response(self, call: Call) -> CallDataResult:
+        store = self._factory.payload_store
+        if isinstance(store, RunPayloadStore):
+            require_call_payload(store, self._source_run_id, call, response=True)
+        return self._factory.execution.get_call_response_data(call.call_id)
+
     def _require_source_policy_operation(self, operation_id: str, *, run_id: str, node_id: str | None = None) -> None:
         operation = self._factory.execution.get_operation(operation_id)
         if operation is None or operation.run_id != run_id or operation.operation_type != "source_load":
@@ -200,6 +214,17 @@ class AuditedCallModeSession:
             raise AuditIntegrityError("Canonical source read policy requires a reviewed source node")
         if operation.input_data_ref is None or operation.input_data_hash is None or self._factory.payload_store is None:
             raise AuditIntegrityError("Canonical source read policy operation evidence is unavailable")
+        if run_id == self._source_run_id and isinstance(self._factory.payload_store, RunPayloadStore):
+            if operation.input_data_ref != operation.input_data_hash:
+                raise AuditIntegrityError("Canonical source read policy operation reference differs")
+            require_published_ref(
+                self._factory.payload_store,
+                source_run_id=run_id,
+                owner_table="operations",
+                owner_key=operation_id,
+                field_name="input_data_ref",
+                ref=operation.input_data_ref,
+            )
         content = self._factory.payload_store.retrieve_bounded(operation.input_data_ref, max_bytes=4096)
         if content is None:
             raise AuditIntegrityError("Canonical source read policy operation evidence is unavailable")
@@ -245,10 +270,10 @@ class AuditedCallModeSession:
             if call.operation_id is None or call.state_id is not None or call.call_id not in self._required:
                 raise AuditIntegrityError("Canonical source read policy call parent differs")
             self._require_source_policy_operation(call.operation_id, run_id=self._source_run_id)
-            request = self._factory.execution.get_call_request_data(call.call_id)
+            request = self._archived_request(call)
             if request.state is not CallDataState.AVAILABLE or request.data is None or not self._is_source_read(request.data):
                 raise AuditIntegrityError("Canonical source read policy requires exact source reads")
-            response = self._factory.execution.get_call_response_data(call.call_id)
+            response = self._archived_response(call)
             if response.state is not CallDataState.AVAILABLE:
                 raise AuditIntegrityError("Invalid canonical source response archive")
             canonical_source_read_response(response.data, max_body_bytes=bound)
@@ -291,10 +316,10 @@ class AuditedCallModeSession:
                     self._mode is RunMode.VERIFY and operation.operation_type == "source_load"
                 ):
                     continue
-            request = self._factory.execution.get_call_request_data(call.call_id)
+            request = self._archived_request(call)
             if request.state is not CallDataState.AVAILABLE:
                 raise AuditIntegrityError(f"Source call {call.call_id} has no complete request archive")
-            response = self._factory.execution.get_call_response_data(call.call_id)
+            response = self._archived_response(call)
             if call.status is CallStatus.SUCCESS and response.state is not CallDataState.AVAILABLE:
                 raise AuditIntegrityError(f"Source call {call.call_id} has no complete response archive")
             if call.status is CallStatus.ERROR and response.state not in (CallDataState.AVAILABLE, CallDataState.NEVER_STORED):
@@ -399,7 +424,7 @@ class AuditedCallModeSession:
             current_operation_id=current_operation_id,
             current_call_index=current_call_index,
         )
-        response = self._factory.execution.get_call_response_data(call.call_id)
+        response = self._archived_response(call)
         if call.status is CallStatus.SUCCESS and response.state is not CallDataState.AVAILABLE:
             raise AuditIntegrityError(f"Source call {call.call_id} has no complete retained response")
         if call.status is CallStatus.ERROR and response.state not in (CallDataState.AVAILABLE, CallDataState.NEVER_STORED):
@@ -444,7 +469,7 @@ class AuditedCallModeSession:
             current_state_id=current_state_id,
             current_operation_id=current_operation_id,
         ):
-            request = self._factory.execution.get_call_request_data(call.call_id)
+            request = self._archived_request(call)
             if request.state is not CallDataState.AVAILABLE or request.data is None:
                 raise AuditIntegrityError(f"Source call {call.call_id} has no retained request for DNS replay")
             if (
@@ -543,7 +568,7 @@ class AuditedCallModeSession:
         )
         if call is None:
             raise AuditIntegrityError("Exact source request is missing")
-        request = self._factory.execution.get_call_request_data(call.call_id)
+        request = self._archived_request(call)
         if request.state is not CallDataState.AVAILABLE or request.data is None:
             raise AuditIntegrityError(f"Source request {call.call_id} is unavailable")
         return ArchivedCallRequestEvidence(source_call_id=call.call_id, request_data=request.data)
@@ -647,7 +672,7 @@ class AuditedCallModeSession:
         if len(matches) != 1:
             raise AuditIntegrityError("Verification source request is missing or ambiguous before nested transport")
         candidate = matches[0]
-        archived = self._factory.execution.get_call_request_data(candidate.call_id)
+        archived = self._archived_request(candidate)
         if archived.state is not CallDataState.AVAILABLE or archived.data is None:
             raise AuditIntegrityError("Verification source request payload is unavailable before nested transport")
         if stable_hash(archived.data) != request_hash:
@@ -674,7 +699,7 @@ class AuditedCallModeSession:
             current_state_id=current_state_id,
             current_operation_id=current_operation_id,
         ):
-            archived = self._factory.execution.get_call_request_data(call.call_id)
+            archived = self._archived_request(call)
             if archived.state is not CallDataState.AVAILABLE or archived.data is None:
                 raise AuditIntegrityError(f"Source HTTP request {call.call_id} is unavailable")
             _require_archived_dns_pin(archived.data)
@@ -706,7 +731,7 @@ class AuditedCallModeSession:
             current_state_id=current_state_id,
             current_operation_id=current_operation_id,
         ):
-            archived = self._factory.execution.get_call_request_data(call.call_id)
+            archived = self._archived_request(call)
             if archived.state is not CallDataState.AVAILABLE or archived.data is None:
                 raise AuditIntegrityError(f"Source HTTP request {call.call_id} is unavailable")
             _require_archived_dns_pin(archived.data)
@@ -786,7 +811,7 @@ class AuditedCallModeSession:
 
         candidate: ArchivedCallRequestEvidence | None = None
         for call in sorted(calls, key=lambda item: item.call_index):
-            archived = self._factory.execution.get_call_request_data(call.call_id)
+            archived = self._archived_request(call)
             if archived.state is not CallDataState.AVAILABLE or archived.data is None:
                 raise AuditIntegrityError(f"Source operation HTTP request {call.call_id} is unavailable")
             if "resolved_ip" in archived.data:
@@ -898,7 +923,7 @@ class AuditedCallModeSession:
             raise AuditIntegrityError("Verification source call changed after pre-dispatch admission")
         differences: dict[str, str | dict[str, str]] = {}
         is_match: bool | None = None
-        source_response = self._factory.execution.get_call_response_data(call.call_id)
+        source_response = self._archived_response(call)
         if source_response.state is CallDataState.AVAILABLE:
             recorded_response = source_response.data
         elif source_response.state is CallDataState.NEVER_STORED and call.status is CallStatus.ERROR:

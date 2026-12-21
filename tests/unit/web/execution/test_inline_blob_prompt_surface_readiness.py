@@ -405,7 +405,7 @@ def _run_admission(
         patch("elspeth.web.execution.service.Orchestrator") as mock_orchestrator,
         patch("elspeth.web.execution.service.load_settings_from_config_dict") as mock_load,
         patch("elspeth.web.execution.service.open_landscape_db") as mock_open_landscape,
-        patch("elspeth.web.execution.service.FilesystemPayloadStore"),
+        patch("elspeth.web.execution.service._stage_web_payloads"),
         patch("elspeth.web.execution.service.build_validated_runtime_graph") as mock_runtime_graph,
         patch("elspeth.web.execution.service.assemble_and_validate_pipeline_config") as mock_assemble,
     ):
@@ -614,12 +614,14 @@ def test_resume_refuses_prompt_bytes_that_differ_from_run_start_evidence(
     from elspeth.contracts.errors import AuditIntegrityError
     from elspeth.core.landscape.database import LandscapeDB
     from elspeth.core.landscape.factory import RecorderFactory
+    from elspeth.core.payload_ledger.provisioning import provision_payload_root
     from elspeth.web.execution.service import _run_prompt_input_evidence
 
     run_id = uuid4()
     admitted: list[tuple[Any, ...]] = []
     orchestrators: list[Any] = []
     with LandscapeDB(f"sqlite:///{tmp_path / 'landscape.db'}") as db:
+        provision_payload_root(db, tmp_path / "payloads")
 
         def seed_run_start(snapshot: Any) -> None:
             current = _run_prompt_input_evidence((snapshot,))

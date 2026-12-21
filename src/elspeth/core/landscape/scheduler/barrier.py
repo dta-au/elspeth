@@ -36,11 +36,13 @@ from elspeth.core.landscape.database import Tier1Engine, _maybe_serialize_shared
 from elspeth.core.landscape.database_clock import read_landscape_transaction_time
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.execution.batches import add_batch_member_guarded
+from elspeth.core.landscape.payload_fencing import leader_payload_preparation
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
 from elspeth.core.landscape.scheduler.events import SchedulerEventRecord, SchedulerEventStore
 from elspeth.core.landscape.scheduler.fencing import fenced_write, require_coordination_token
 from elspeth.core.landscape.scheduler.group_losses import record_group_losses
 from elspeth.core.landscape.scheduler.payload_codec import scrubbed_row_payload_json
+from elspeth.core.landscape.scheduler.payloads import SchedulerPayloads
 from elspeth.core.landscape.scheduler.work_items import (
     insert_work_items,
     item_from_mapping,
@@ -82,9 +84,10 @@ class BarrierAdoptionResult:
 class BarrierJournalRepository:
     """Barrier journal completion, adoption and read surface."""
 
-    def __init__(self, engine: Tier1Engine, *, events: SchedulerEventStore) -> None:
+    def __init__(self, engine: Tier1Engine, *, events: SchedulerEventStore, payloads: SchedulerPayloads | None = None) -> None:
         self._engine = engine
         self._events = events
+        self._payloads = payloads if payloads is not None else SchedulerPayloads()
 
     def database_now(self) -> datetime:
         """Read the Landscape database clock once, outside any decision transaction.
@@ -289,6 +292,10 @@ class BarrierJournalRepository:
         if scope_row_id is not None:
             blocked_predicates.append(token_work_items_table.c.row_id == scope_row_id)
 
+        with leader_payload_preparation(self._engine, coordination_token=coordination_token, verb="complete_barrier"):
+            prepared = self._payloads.prepare_barrier(
+                run_id=run_id, barrier_key=barrier_key, ready=emitted_ready, pending=emitted_pending_sink
+            )
         with fenced_write(self._engine, coordination_token=coordination_token, verb="complete_barrier") as conn:
             # ADR-047: one database-time read stamps every row and event this
             # completion writes; the fence that admitted the transaction
@@ -504,6 +511,13 @@ class BarrierJournalRepository:
                 for emission_index, emission in enumerate(emitted_ready)
             ]
             insert_work_items(conn, values=[values for values, _event in (*pending, *ready)], operation="barrier-completion emissions")
+            self._payloads.publish_batch_on(
+                conn,
+                run_id=run_id,
+                item_ids=[event.work_item_id for _values, event in (*pending, *ready)]
+                + [blocked_by_token[emission.token_id][0]["work_item_id"] for emission in passthrough_emissions],
+                prepared=prepared,
+            )
             self._events.record_many(conn, records=[event for _values, event in (*pending, *ready)])
             record_group_losses(
                 conn, run_id=coordination_token.run_id, specs=group_losses, recorded_by=coordination_token.worker_id, now=database_now
@@ -924,6 +938,8 @@ class BarrierJournalRepository:
                 f"{buffered_outcome.batch_id!r}; one adoption belongs to exactly one batch."
             )
         epoch = coordination_token.leader_epoch
+        with leader_payload_preparation(self._engine, coordination_token=coordination_token, verb="adopt_blocked_barrier_item"):
+            prepared = self._payloads.prepare_hold(run_id=run_id, item_id=work_item_id, token_id=token_id, barrier_key=barrier_key)
         with fenced_leader_transaction(
             self._engine,
             token=coordination_token,
@@ -984,6 +1000,16 @@ class BarrierJournalRepository:
                     f"is {observed}. The barrier plane is leader-owned between intake listing and adoption and "
                     "followers can only ADD blocked rows — a vanished or mutated row is journal corruption."
                 )
+            adopted = (
+                conn.execute(
+                    select(token_work_items_table).where(
+                        token_work_items_table.c.work_item_id == work_item_id, token_work_items_table.c.run_id == run_id
+                    )
+                )
+                .mappings()
+                .one()
+            )
+            self._payloads.publish_on(conn, prepared, work_item=adopted, replay=True)
             outcome_id: str | None = None
             if membership is not None:
                 add_batch_member_guarded(
@@ -994,9 +1020,7 @@ class BarrierJournalRepository:
                     expected_run_id=coordination_token.run_id,
                 )
             if buffered_outcome is not None:
-                barrier_blocked_at = conn.execute(
-                    select(token_work_items_table.c.barrier_blocked_at).where(token_work_items_table.c.work_item_id == work_item_id)
-                ).scalar_one()
+                barrier_blocked_at = adopted["barrier_blocked_at"]
                 if barrier_blocked_at is None:
                     raise AuditIntegrityError(
                         f"Scheduler barrier adoption for run_id={run_id!r} work_item_id={work_item_id!r} found a "
@@ -1047,6 +1071,8 @@ class BarrierJournalRepository:
                 .mappings()
                 .all()
             )
+            images = self._payloads.existing_on(conn, rows)
+        self._payloads.verify_holds(images)
         return [item_from_mapping(row) for row in rows]
 
     def count_blocked_barrier_items(self, *, run_id: str) -> int:
@@ -1091,6 +1117,8 @@ class BarrierJournalRepository:
                 .mappings()
                 .all()
             )
+            images = self._payloads.existing_on(conn, rows)
+        self._payloads.verify_holds(images)
         return [item_from_mapping(row) for row in rows]
 
     def reset_adoption_marker_to_pending(

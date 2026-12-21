@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -43,6 +44,7 @@ from elspeth.core.landscape.schema import (
 )
 from tests.fixtures.group_lineage import ensure_fork_group_record
 from tests.fixtures.landscape import RecorderSetup, make_recorder_with_run, register_test_node
+from tests.fixtures.run_payload_admission import reserve_run_payload
 from tests.unit.core.landscape.ci_coverage_lifecycle_node_faults import (
     node_fault_setup as node_fault_setup,
 )
@@ -254,17 +256,20 @@ def test_export_failure_requires_plain_error_string(setup: RecorderSetup) -> Non
 
 
 @pytest.mark.parametrize("case", ["legacy", "wrong-run", "attribution", "remove-policy", "add-policy", "corrupt-policy"])
-def test_permit_retry_refuses_changed_authority_or_baseline(setup: RecorderSetup, case: str) -> None:
+def test_permit_retry_refuses_changed_authority_or_baseline(setup: RecorderSetup, case: str, tmp_path: Path) -> None:
     from tests.unit.core.landscape.test_run_lifecycle_repository import _web_policy_evidence
 
     binding = RunStartPermitBinding("permit-run", "permit-1", 1, "a" * 64)
+    run_id = "different-run" if case == "wrong-run" else binding.run_id
+    payload = reserve_run_payload(setup.db, tmp_path / "payload", run_id)
     policy = _web_policy_evidence()
-    values = {"config": {}, "canonical_version": "v1", "run_id": binding.run_id, "run_start_permit": binding}
+    values = {"config": {}, "canonical_version": "v1", "run_id": run_id, "run_start_permit": binding, "payload_admission": payload}
     if case == "legacy":
-        values.update(run_id=setup.run_id, run_start_permit=RunStartPermitBinding(setup.run_id, "legacy", 1, "b" * 64))
+        # Hold the run and payload identity fixed. Only the retry supplies a permit.
+        setup.run_lifecycle.begin_run({}, "v1", run_id=run_id, payload_admission=payload)
+        original = setup.run_lifecycle.get_run(run_id)
         message = "legacy run has no permit-bound baseline"
     elif case == "wrong-run":
-        values["run_id"] = "different-run"
         message = "exact run UUID"
     else:
         if case in {"remove-policy", "corrupt-policy"}:
@@ -286,7 +291,10 @@ def test_permit_retry_refuses_changed_authority_or_baseline(setup: RecorderSetup
             message = "corrupt admission evidence"
     with pytest.raises(AuditIntegrityError, match=message):
         setup.run_lifecycle.begin_run(**values)
-    if case not in {"legacy", "wrong-run"}:
+    if case == "wrong-run":
+        assert setup.run_lifecycle.get_run(run_id) is None
+        assert setup.run_lifecycle.get_run(binding.run_id) is None
+    else:
         assert setup.run_lifecycle.get_run(binding.run_id) == original
 
 

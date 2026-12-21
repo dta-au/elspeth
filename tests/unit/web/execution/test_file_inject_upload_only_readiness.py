@@ -192,7 +192,7 @@ def _run_admission(
         patch("elspeth.web.execution.service.Orchestrator"),
         patch("elspeth.web.execution.service.load_settings_from_config_dict"),
         patch("elspeth.web.execution.service.open_landscape_db"),
-        patch("elspeth.web.execution.service.FilesystemPayloadStore"),
+        patch("elspeth.web.execution.service._stage_web_payloads"),
     ):
         lease: SessionOperationLease | None = None
         try:

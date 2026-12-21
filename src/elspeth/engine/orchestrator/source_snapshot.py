@@ -14,14 +14,13 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError
-from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.results import SourceRow
 from elspeth.contracts.schema_contract import SchemaContract
-from elspeth.core.canonical import stable_hash
 from elspeth.core.checkpoint.serialization import checkpoint_dumps, checkpoint_loads
+from elspeth.core.landscape.execution.operation_payloads import SOURCE_SNAPSHOT_VERSION, source_snapshot_ref
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.engine.admission import WorkAdmissionRefused, admit_work, advance_source
 
-_SNAPSHOT_VERSION = 1
 SOURCE_SNAPSHOT_MAX_BYTES = 64 * 1024 * 1024
 
 if TYPE_CHECKING:
@@ -46,24 +45,16 @@ def load_committed_source_snapshot(
     ]
     if len(operations) != 1 or operations[0].status != "completed" or operations[0].output_data_ref is None:
         raise AuditIntegrityError(f"Source {source_name!r} has no unique completed snapshot operation")
+    if isinstance(payload_store, RunPayloadStore):
+        if payload_store.run_id != run_id:
+            raise AuditIntegrityError("Source snapshot payload authority belongs to a different run")
+        payload_store.adopt(operations[0].output_data_ref)
     metadata_bytes = payload_store.retrieve_bounded(operations[0].output_data_ref, max_bytes=1024)
     if metadata_bytes is None:
         raise AuditIntegrityError(f"Source {source_name!r} snapshot metadata exceeds its bound")
-    try:
-        metadata = canonical_json_loads(metadata_bytes)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise AuditIntegrityError("Source snapshot metadata is invalid") from exc
-    if type(metadata) is not dict or set(metadata) != {"source_snapshot_ref", "source_snapshot_version"}:
-        raise AuditIntegrityError("Source snapshot metadata has an invalid shape")
-    if stable_hash(metadata) != operations[0].output_data_hash:
-        raise AuditIntegrityError("Source snapshot metadata differs from the completed operation")
-    snapshot_ref = metadata["source_snapshot_ref"]
-    if (
-        type(metadata["source_snapshot_version"]) is not int
-        or metadata["source_snapshot_version"] != _SNAPSHOT_VERSION
-        or type(snapshot_ref) is not str
-    ):
-        raise AuditIntegrityError("Source snapshot metadata has an invalid version or reference")
+    snapshot_ref = source_snapshot_ref(metadata_bytes, expected_hash=operations[0].output_data_hash)
+    if isinstance(payload_store, RunPayloadStore):
+        payload_store.adopt(snapshot_ref)
     content = payload_store.retrieve_bounded(snapshot_ref, max_bytes=SOURCE_SNAPSHOT_MAX_BYTES)
     if content is None:
         raise AuditIntegrityError(f"Source {source_name!r} snapshot exceeds its byte bound")
@@ -113,7 +104,7 @@ def encode_source_snapshot(rows: Iterable[SourceRow], *, source_name: str, max_b
     """Serialize one finite source stream with a strict byte cap."""
     if not source_name or max_bytes <= 0:
         raise ValueError("source snapshot requires a source name and positive byte cap")
-    content = bytearray((json.dumps({"version": _SNAPSHOT_VERSION, "source_name": source_name}) + "\n").encode("utf-8"))
+    content = bytearray((json.dumps({"version": SOURCE_SNAPSHOT_VERSION, "source_name": source_name}) + "\n").encode("utf-8"))
     if len(content) > max_bytes:
         raise ValueError("source snapshot exceeds the configured byte cap")
     seen_indexes: set[int] = set()
@@ -158,7 +149,7 @@ def decode_source_snapshot(content: bytes, *, source_name: str) -> tuple[SourceR
         type(header) is not dict
         or set(header) != {"version", "source_name"}
         or type(header["version"]) is not int
-        or header["version"] != _SNAPSHOT_VERSION
+        or header["version"] != SOURCE_SNAPSHOT_VERSION
         or header["source_name"] != source_name
     ):
         raise AuditIntegrityError("source snapshot identity or version differs from the admitted source")

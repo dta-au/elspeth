@@ -18,6 +18,7 @@ from tests.helpers.postgres_target import postgres_test_target
 from tests.helpers.run_coordination import register_run_leader
 from tests.helpers.state_engine import StateEngineImage, _capture_on_connection, capture_state_engine_image
 
+from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.coordination import CoordinationToken, mint_worker_id
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.errors import AuditIntegrityError
@@ -27,6 +28,7 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.schema import run_coordination_table, runs_table
+from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
 
 pytestmark = pytest.mark.testcontainer
 
@@ -38,11 +40,18 @@ def postgres_url() -> Iterator[str]:
 
 
 @pytest.mark.timeout(90)
-@pytest.mark.parametrize("transition", ["resume-before-export", "complete-before-resume"])
+@pytest.mark.parametrize(
+    ("transition", "expire_at_commit"),
+    [
+        pytest.param("resume-before-export", True, id="resume-before-export"),
+        pytest.param("resume-before-export", False, id="confirmed-resume-before-export"),
+        pytest.param("complete-before-resume", True, id="complete-before-resume"),
+    ],
+)
 def test_admission_waiting_for_seat_reads_committed_run_status(
-    postgres_url: str, transition: Literal["resume-before-export", "complete-before-resume"]
+    postgres_url: str, transition: Literal["resume-before-export", "complete-before-resume"], expire_at_commit: bool
 ) -> None:
-    run_id = transition
+    run_id = transition if expire_at_commit else f"confirmed-{transition}"
     resume_id = mint_worker_id(run_id)
     export_id = mint_worker_id(run_id)
     resume_ready = threading.Event()
@@ -78,13 +87,14 @@ def test_admission_waiting_for_seat_reads_committed_run_status(
         def hold_resume_commit(conn: Connection) -> None:
             if resume_ready.is_set():
                 return
-            # Model the holder dying after its status transition commits.
-            # Lease expiry must not override the committed status gate.
-            conn.execute(
-                update(run_coordination_table)
-                .where(run_coordination_table.c.run_id == run_id)
-                .values(leader_heartbeat_expires_at=func.current_timestamp() - timedelta(seconds=1))
-            )
+            if expire_at_commit:
+                # The waiter must respect committed status even with a lapsed seat.
+                # Changing a fresh grant here also makes exact confirmation fail.
+                conn.execute(
+                    update(run_coordination_table)
+                    .where(run_coordination_table.c.run_id == run_id)
+                    .values(leader_heartbeat_expires_at=func.current_timestamp() - timedelta(seconds=1))
+                )
             backend_pids["resume"] = conn.execute(select(func.pg_backend_pid())).scalar_one()
             resumed_images.append(_capture_on_connection(conn, run_id=run_id))
             resume_ready.set()
@@ -155,8 +165,13 @@ def test_admission_waiting_for_seat_reads_committed_run_status(
             event.remove(export_db.engine, "begin", record_export_connection)
 
         if transition == "resume-before-export":
-            assert isinstance(outcomes["resume"], CoordinationToken), outcomes
-            assert isinstance(outcomes["export"], NonResumableRunError), outcomes
+            if expire_at_commit:
+                assert isinstance(outcomes["resume"], PayloadCommitUnknown), outcomes
+            else:
+                assert outcomes["resume"] == CoordinationToken(run_id=run_id, worker_id=resume_id, leader_epoch=2)
+            refusal = outcomes["export"]
+            assert isinstance(refusal, NonResumableRunError), outcomes
+            assert refusal.cause is ResumeRefusalCause.RUN_NOT_FINALIZED
             expected_status, expected_worker, expected_epoch = "running", resume_id, 2
         else:
             assert not isinstance(outcomes["resume"], BaseException), outcomes
@@ -165,8 +180,10 @@ def test_admission_waiting_for_seat_reads_committed_run_status(
         with observer.engine.connect() as conn:
             status = conn.execute(select(runs_table.c.status).where(runs_table.c.run_id == run_id)).scalar_one()
             seat = conn.execute(select(run_coordination_table).where(run_coordination_table.c.run_id == run_id)).one()
+            observed_at = conn.execute(select(func.clock_timestamp())).scalar_one()
         assert status == expected_status
         assert (seat.leader_worker_id, seat.leader_epoch) == (expected_worker, expected_epoch)
+        assert (seat.leader_heartbeat_expires_at < observed_at) is expire_at_commit
         # Refusal must leave the entire image produced by the holder unchanged.
         assert len(resumed_images) == 1
         assert capture_state_engine_image(observer, run_id=run_id) == resumed_images[0]

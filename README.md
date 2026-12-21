@@ -97,20 +97,29 @@ a control the deployment requires is refused and changes nothing. In an
 admitted Sessions store, Composer conversations with tool calls recorded by an
 earlier release cannot show their transcript or continue; the pipeline, its
 YAML export and its runs stay readable. Composer reads saved graphs only in the
-current snapshot format, and payload purge is not available in this release.
+current snapshot format. Payload purge requires an enrolled single-host Linux deployment.
+There is no automatic cleanup. Before first use, review the
+[enrollment and purge procedure](docs/runbooks/database-maintenance.md#payload-retention).
+Once purge marks a run, you cannot resume it, copy its payloads for replay
+or restart its audit export, even if another run keeps the same bytes.
 See the [release notes](CHANGELOG.md) for the specific behaviour and upgrade
 actions.
 
 Before upgrading, use the earlier application to finish interrupted runs and
-export what you need, including pipeline YAML. Sessions epoch 81 adds two
-indexed keys for replaying private Composer evidence. It retains the Composer
-tool effect receipt table introduced in epoch 80. ELSPETH refuses Sessions
-stores from earlier releases on open. It also refuses epoch-80 stores from
-earlier 0.8.21 builds. Preserve the old store and provision a new epoch-81
-Sessions store. There is no migration.
+export what you need, including pipeline YAML. Sessions epoch 82 records
+shared pipeline imports, their files and publication attempts. It retains
+the Composer tool effect receipt table introduced in epoch 80 and the two
+indexed keys for replaying private Composer evidence introduced in epoch 81.
+ELSPETH refuses Sessions stores from earlier releases on open. It also
+refuses epoch-80 and epoch-81 stores from earlier 0.8.21 builds. Preserve
+the old store and provision a new epoch-82 Sessions store. There is no migration.
 
 ELSPETH refuses epoch-51 Landscape stores, including those from 0.8.20.
-Preserve the old Landscape store and provision a new epoch-52 Landscape store.
+It also refuses epoch-52 stores from earlier 0.8.21 builds.
+Preserve the old Landscape store and provision a new epoch-53 Landscape store.
+Epoch 53 adds the payload ledger. Keep the old payload store with its
+original database and use a fresh, empty payload directory for the new one.
+Old share links stop working and library entries do not carry over.
 Finish pending audit exports with the earlier application and retain it to
 verify existing bundles. New exports use `audit-export-v4` and record the run's
 rate limit policy and each call's wait separately from provider latency.

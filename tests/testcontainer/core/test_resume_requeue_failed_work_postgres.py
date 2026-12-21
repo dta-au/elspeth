@@ -33,24 +33,30 @@ def postgres_url() -> Iterator[str]:
         yield postgres_url
 
 
-def test_undecided_failed_item_is_requeued_and_redriven_on_postgres(tmp_path: Path, postgres_url: str) -> None:
-    scenario_undecided_failed_item_is_requeued_and_redriven(tmp_path, db_url=postgres_url)
+@pytest.fixture(scope="module")
+def run_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """One payload root follows the lifetime of this module's Landscape."""
+    return tmp_path_factory.mktemp("requeue")
 
 
-def test_decided_failed_item_is_not_requeued_on_postgres(tmp_path: Path, postgres_url: str) -> None:
-    scenario_decided_failed_item_is_not_requeued(tmp_path, db_url=postgres_url)
+def test_undecided_failed_item_is_requeued_and_redriven_on_postgres(run_root: Path, postgres_url: str) -> None:
+    scenario_undecided_failed_item_is_requeued_and_redriven(run_root, db_url=postgres_url)
 
 
-def test_token_holding_only_a_buffered_outcome_is_undecided_on_postgres(tmp_path: Path, postgres_url: str) -> None:
-    scenario_token_holding_only_a_buffered_outcome_is_undecided(tmp_path, db_url=postgres_url)
+def test_decided_failed_item_is_not_requeued_on_postgres(run_root: Path, postgres_url: str) -> None:
+    scenario_decided_failed_item_is_not_requeued(run_root, db_url=postgres_url)
 
 
-def test_undecided_item_with_purged_payload_is_refused_on_postgres(tmp_path: Path, postgres_url: str) -> None:
-    scenario_undecided_item_with_purged_payload_is_refused(tmp_path, db_url=postgres_url)
+def test_token_holding_only_a_buffered_outcome_is_undecided_on_postgres(run_root: Path, postgres_url: str) -> None:
+    scenario_token_holding_only_a_buffered_outcome_is_undecided(run_root, db_url=postgres_url)
 
 
-def test_undecided_item_named_by_a_group_loss_is_refused_on_postgres(tmp_path: Path, postgres_url: str) -> None:
-    scenario_undecided_item_named_by_a_group_loss_is_refused(tmp_path, db_url=postgres_url)
+def test_undecided_item_with_purged_payload_is_refused_on_postgres(run_root: Path, postgres_url: str) -> None:
+    scenario_undecided_item_with_purged_payload_is_refused(run_root, db_url=postgres_url)
+
+
+def test_undecided_item_named_by_a_group_loss_is_refused_on_postgres(run_root: Path, postgres_url: str) -> None:
+    scenario_undecided_item_named_by_a_group_loss_is_refused(run_root, db_url=postgres_url)
 
 
 def test_a_store_made_before_the_requeue_event_fold_is_refused_on_postgres() -> None:

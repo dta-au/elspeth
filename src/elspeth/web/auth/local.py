@@ -16,7 +16,7 @@ import sqlite3
 import stat
 import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -26,8 +26,9 @@ import bcrypt
 import structlog
 
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.core.sqlite_inspection import static_sqlite_read
 from elspeth.web.async_workers import run_sync_in_worker
-from elspeth.web.auth.local_schema import admit_local_auth_schema, create_local_auth_schema
+from elspeth.web.auth.local_schema import LocalAuthSchemaError, admit_local_auth_schema, create_local_auth_schema
 from elspeth.web.auth.models import (
     AccessPending,
     AuthenticationError,
@@ -289,7 +290,11 @@ def _connect_owner_only_database(path: Path, *, read_only: bool = False) -> sqli
         if not descriptor_root.is_dir():
             raise LocalAuthStorageSecurityError("Local auth storage requires a descriptor-backed filesystem path")
         connection_path = str(descriptor_root / str(descriptor))
-        conn = sqlite3.connect(f"file:{connection_path}?mode=ro", uri=True) if read_only else sqlite3.connect(connection_path)
+        if read_only:
+            query = "mode=ro&immutable=1" if static_sqlite_read(path) else "mode=ro"
+            conn = sqlite3.connect(f"file:{connection_path}?{query}", uri=True)
+        else:
+            conn = sqlite3.connect(connection_path)
         current = os.stat(path, follow_symlinks=False)
         if not stat.S_ISREG(current.st_mode) or current.st_dev != identity.st_dev or current.st_ino != identity.st_ino:
             raise LocalAuthStorageSecurityError("Local auth database path changed during secure open")
@@ -311,13 +316,22 @@ def _connect_owner_only_database(path: Path, *, read_only: bool = False) -> sqli
     return conn
 
 
-def validate_existing_local_auth_store(path: Path) -> None:
+def validate_existing_local_auth_store(path: Path, *, require_current: bool = False) -> None:
     """Inspect a credential store without creating it or running constructor effects."""
     connection = _connect_owner_only_database(path, read_only=True)
     try:
-        admit_local_auth_schema(connection)
+        if admit_local_auth_schema(connection) and require_current:
+            raise LocalAuthSchemaError("Expected a current credential schema, but the database is empty")
     finally:
         connection.close()
+
+
+def initialize_local_auth_store(path: Path) -> None:
+    """Create or validate the credential schema without performing account maintenance."""
+    with closing(_connect_owner_only_database(path)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if admit_local_auth_schema(conn):
+            create_local_auth_schema(conn)
 
 
 class LocalAuthProvider:
@@ -386,7 +400,7 @@ class LocalAuthProvider:
         self._token_issuer = token_issuer
         self._admit_identity = admit_identity
         self._retire_identity = retire_identity
-        self._ensure_schema()
+        initialize_local_auth_store(db_path)
         with self._connect(immediate=True) as conn:
             now = int(time.time())
             self._reap_stale_pending_registrations(conn, now=now)
@@ -416,12 +430,6 @@ class LocalAuthProvider:
                 conn.commit()
         finally:
             conn.close()
-
-    def _ensure_schema(self) -> None:
-        """Create only a fresh credential store; validate existing stores before writes."""
-        with self._connect(immediate=True) as conn:
-            if admit_local_auth_schema(conn):
-                create_local_auth_schema(conn)
 
     def create_user(
         self,

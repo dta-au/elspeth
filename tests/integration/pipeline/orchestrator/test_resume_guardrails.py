@@ -14,6 +14,7 @@ import json
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import patch
+from uuid import uuid4
 
 import pytest
 
@@ -26,9 +27,10 @@ from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
 from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.base_classes import as_sink, as_source
-from tests.fixtures.landscape import expire_leader_seat
+from tests.fixtures.landscape import expire_leader_seat, leader_token_for
 from tests.fixtures.pipeline import build_production_graph
 from tests.fixtures.plugins import CollectSink, ListSource
+from tests.fixtures.run_payload_admission import reserve_run_payload
 from tests.helpers.checkpoint import create_checkpoint
 
 
@@ -115,7 +117,7 @@ def _build_pipeline() -> tuple[PipelineConfig, Any]:
 
 
 def _create_failed_run(
-    factory: RecorderFactory,
+    env: dict[str, Any],
     *,
     include_contract: bool,
 ) -> str:
@@ -130,16 +132,16 @@ def _create_failed_run(
     from elspeth.contracts.contract_records import ContractAuditRecord
     from elspeth.core.landscape.schema import nodes_table, run_sources_table
 
+    factory: RecorderFactory = env["factory"]
+    run_id = uuid4().hex
+    payload = reserve_run_payload(env["db"], env["payload_store"].base_path, run_id)
     run = factory.run_lifecycle.begin_run(
         config={"test": "resume-guardrails"},
         canonical_version=CANONICAL_VERSION,
-        status=RunStatus.FAILED,
+        run_id=run_id,
+        payload_admission=payload,
         source_schema_json=json.dumps(_ResumeSourceSchema.model_json_schema()),
     )
-    # Epoch 21 (ADR-030 §B.4): begin_run minted this run's leader seat; a
-    # crashed leader never releases it, so lapse it deterministically — the
-    # post-window image resume's takeover CAS requires (vacant-or-expired).
-    expire_leader_seat(factory.run_lifecycle._db, run.run_id)
     config, graph = _build_pipeline()
     source_node_id = graph.get_sources()[0]
     sink_node_id = graph.get_sink_id_map()["default"]
@@ -185,6 +187,9 @@ def _create_failed_run(
                     recorded_at=now,
                 )
             )
+    factory.run_lifecycle.complete_run(RunStatus.FAILED, coordination_token=leader_token_for(env["db"], run.run_id))
+    # Simulate a crash before release and the lapsed seat required by takeover.
+    expire_leader_seat(env["db"], run.run_id)
     return run.run_id
 
 
@@ -206,7 +211,7 @@ class TestResumeGuardrails:
 
     def test_resume_requires_checkpoint_manager(self, resume_test_env: dict[str, Any]) -> None:
         """Resume must hard-fail when Orchestrator has no CheckpointManager."""
-        run_id = _create_failed_run(resume_test_env["factory"], include_contract=True)
+        run_id = _create_failed_run(resume_test_env, include_contract=True)
         orchestrator = Orchestrator(resume_test_env["db"])
         config, graph = _build_pipeline()
 
@@ -234,7 +239,7 @@ class TestResumeGuardrails:
         ``OrchestrationInvariantError`` so any existing
         ``except OrchestrationInvariantError`` catch still matches.
         """
-        run_id = _create_failed_run(resume_test_env["factory"], include_contract=False)
+        run_id = _create_failed_run(resume_test_env, include_contract=False)
         orchestrator = Orchestrator(
             resume_test_env["db"],
             checkpoint_manager=resume_test_env["checkpoint_manager"],
@@ -261,7 +266,7 @@ class TestResumeGuardrails:
 
     def test_resume_fails_when_graph_has_edges_but_db_edge_map_is_empty(self, resume_test_env: dict[str, Any]) -> None:
         """Resume must fail if graph edges exist but original run edge data is missing."""
-        run_id = _create_failed_run(resume_test_env["factory"], include_contract=True)
+        run_id = _create_failed_run(resume_test_env, include_contract=True)
         orchestrator = Orchestrator(
             resume_test_env["db"],
             checkpoint_manager=resume_test_env["checkpoint_manager"],
@@ -289,7 +294,7 @@ class TestResumeGuardrails:
 
     def test_resume_fails_when_runtime_val_manifest_has_drifted(self, resume_test_env: dict[str, Any]) -> None:
         """Resume must fail closed when the current contract registry differs from the original run."""
-        run_id = _create_failed_run(resume_test_env["factory"], include_contract=True)
+        run_id = _create_failed_run(resume_test_env, include_contract=True)
         orchestrator = Orchestrator(
             resume_test_env["db"],
             checkpoint_manager=resume_test_env["checkpoint_manager"],
@@ -337,7 +342,7 @@ class TestResumeGuardrails:
         which constructs ``ResumeState`` directly with run_sources records
         present and no scheduler work.
         """
-        run_id = _create_failed_run(resume_test_env["factory"], include_contract=False)
+        run_id = _create_failed_run(resume_test_env, include_contract=False)
         orchestrator = Orchestrator(
             resume_test_env["db"],
             checkpoint_manager=resume_test_env["checkpoint_manager"],
@@ -375,7 +380,7 @@ class TestResumeGuardrails:
         """
         from elspeth.core.checkpoint.recovery import NonResumableRunError
 
-        run_id = _create_failed_run(resume_test_env["factory"], include_contract=True)
+        run_id = _create_failed_run(resume_test_env, include_contract=True)
         orchestrator = Orchestrator(
             resume_test_env["db"],
             checkpoint_manager=resume_test_env["checkpoint_manager"],
@@ -412,7 +417,7 @@ class TestResumeGuardrails:
         """
         from elspeth.core.checkpoint.recovery import NonResumableRunError
 
-        run_id = _create_failed_run(resume_test_env["factory"], include_contract=True)
+        run_id = _create_failed_run(resume_test_env, include_contract=True)
         orchestrator = Orchestrator(
             resume_test_env["db"],
             checkpoint_manager=resume_test_env["checkpoint_manager"],

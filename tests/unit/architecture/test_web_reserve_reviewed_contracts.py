@@ -523,12 +523,23 @@ def test_provider_turn_contract_binds_private_transcript_filter(fault: str) -> N
     assert provider._shape(actual) != provider._shape(expected)
 
 
-def test_reviewed_terminal_namespace_matches_live_source_and_refuses_new_descriptor() -> None:
+@pytest.mark.parametrize("change", ("descriptor", "shared-import-default", "shared-import-type"))
+def test_reviewed_terminal_namespace_matches_live_source_and_refuses_new_descriptor(change: str) -> None:
     units = _source_units((SERVICE, terminal.REQUIRED, terminal.WORKERS, terminal.AUTHORITY))
     failures, _ = terminal.terminal_sql_local_contracts(units)
     assert failures == []
     owner, _ = terminal.find(units[0].tree, terminal.CLASS)
-    owner.body.append(ast.parse("def reserve(self, request):\n    return request\n").body[0])
+    if change == "descriptor":
+        owner.body.append(ast.parse("def reserve(self, request):\n    return request\n").body[0])
+    else:
+        create, _ = terminal.find(units[0].tree, terminal.CLASS + ".create_session")
+        assert [param.arg for param in create.args.kwonlyargs] == ["shared_import"]
+        assert ast.unparse(create.args.kwonlyargs[0].annotation) == "ImportRecord | None"
+        assert ast.unparse(create.args.kw_defaults[0]) == "None"
+        if change == "shared-import-default":
+            create.args.kw_defaults[0] = ast.Name("other", ast.Load())
+        else:
+            create.args.kwonlyargs[0].annotation = ast.Name("object", ast.Load())
     ast.fix_missing_locations(units[0].tree)
     failures, _ = terminal.terminal_sql_local_contracts(units)
     assert "terminal SQL transfer: finite current service declaration namespace changed" in failures
@@ -1082,6 +1093,27 @@ def test_recovery_registration_admits_exactly_the_web_owner_and_guarded_standalo
     failures, stores, globals_ = recovery_producer.recovery_cell_contract(fencing._production_units())
     assert failures == [] and len(stores) == 2 and len(globals_) == 1
     assert _recovery_contract_failures(_recovery_registration_sources()) == []
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    (
+        ("from elspeth.web.managed_launch import admitted_web_settings", "from other import admitted_web_settings"),
+        ("admitted = admitted_web_settings(settings)", "admitted = settings"),
+        ("admitted = admitted_web_settings(settings)", "admitted = admitted_web_settings(None)"),
+        ("admitted = admitted_web_settings(settings)", "settings_from_env()\n    admitted = admitted_web_settings(settings)"),
+        ("admitted = admitted_web_settings(settings)", "threading.Event()\n    admitted = admitted_web_settings(settings)"),
+        ("settings_from_env() if admitted is None else admitted", "settings_from_env() if settings is None else settings"),
+        ("drain_seconds=resolved_settings.composer_async_drain_seconds", "drain_seconds=settings.composer_async_drain_seconds"),
+    ),
+)
+def test_recovery_registration_requires_managed_admission_before_settings_and_watchdog(before: str, after: str) -> None:
+    sources = _recovery_registration_sources()
+    app = "src/elspeth/web/app.py"
+    assert _recovery_contract_failures(sources) == []
+    assert sources[app].count(before) == 1
+    sources[app] = sources[app].replace(before, after)
+    assert _recovery_contract_failures(sources) == ["recovery caller complete executed producer/dominance/transfer contract changed"]
 
 
 @pytest.mark.parametrize(

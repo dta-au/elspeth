@@ -24,9 +24,11 @@ from typer.core import TyperCommand
 
 import elspeth.contracts.errors as contract_errors
 from elspeth import __version__
+from elspeth.cli_payload import check_live_destination, check_source, open_run_store, payload_policy, ready_binding
 from elspeth.config_loading import load_settings
 from elspeth.contracts import ExecutionResult, SecretResolutionInput
 from elspeth.contracts.auth import AuthProviderType
+from elspeth.contracts.checkpoint import ResumeCheck, ResumeRefusalCause
 from elspeth.contracts.database_url import InvalidDatabaseURL, database_url_location, parse_database_url
 from elspeth.contracts.enums import RunMode, RunStatus
 from elspeth.contracts.errors import (
@@ -41,18 +43,26 @@ from elspeth.contracts.errors import (
     WriteLockHeldError,
 )
 from elspeth.contracts.freeze import freeze_fields
+from elspeth.contracts.payload_identity import PayloadLedgerError
 from elspeth.contracts.preflight import PreflightResult
 from elspeth.contracts.types import AggregationName
 from elspeth.contracts.url import SQLiteFilenameError, require_sqlite_filename
 from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.config import ElspethSettings, resolve_config
 from elspeth.core.dag import ExecutionGraph, GraphValidationError
+from elspeth.core.ids import generate_id
 from elspeth.core.logging import route_elspeth_logs_to_stderr
-from elspeth.core.retention.availability import PurgeUnavailableError, refuse_payload_purge
 from elspeth.core.secrets import refuse_deferred_secret_validation_in_run
 from elspeth.core.security.config_secrets import SecretLoadError, load_secrets_from_config
 from elspeth.core.template_materialization import TemplateFileError
 from elspeth.engine.orchestrator.preflight import SinkEffectCapabilityError
+from elspeth.managed import (
+    PIPELINE_COMMANDS,
+    activation_configured,
+    admit_pipeline_settings,
+    admit_pipeline_stores,
+    managed_pipeline_launch,
+)
 
 if TYPE_CHECKING:
     from sqlalchemy.engine import Engine
@@ -74,6 +84,7 @@ if TYPE_CHECKING:
     from elspeth.telemetry import TelemetryManager
     from elspeth.web.auth.audit import AuthAuditRecorder
     from elspeth.web.auth.local import LocalAuthProvider, RetireIdentity
+    from elspeth.web.config import WebSettings
     from elspeth.web.coordination.identity_authority import IdentityRetired
 __all__ = [
     "app",
@@ -83,9 +94,10 @@ __all__ = [
 
 
 @dataclass(frozen=True, slots=True)
-class _DotenvOptions:
+class _LaunchOptions:
     enabled: bool
     env_file: Path | None
+    managed: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,8 +131,20 @@ class ElspethCommand(TyperCommand):
         if mode is not None and ctx.params[mode.parameter] == mode.value:
             route_elspeth_logs_to_stderr()
         options = ctx.find_root().obj
-        if type(options) is _DotenvOptions and options.enabled:
+        if type(options) is _LaunchOptions and options.enabled:
             _load_dotenv(env_file=options.env_file)
+            if activation_configured():
+                raise click.ClickException("Deployment activation pins must come from the managed launch environment.")
+        if type(options) is _LaunchOptions and options.managed and ctx.info_name in PIPELINE_COMMANDS:
+            settings = ctx.params["settings" if ctx.info_name in ("run", "explain") else "settings_file"]
+            if not settings:
+                raise click.ClickException("Managed deployment requires explicit --settings.")
+            database = None if ctx.info_name == "run" else ctx.params["database"]
+            try:
+                with managed_pipeline_launch(database):
+                    return super().invoke(ctx)
+            except PayloadLedgerError as exc:
+                raise click.ClickException(f"Deployment activation failed. {exc}") from exc
         return super().invoke(ctx)
 
 
@@ -497,6 +521,13 @@ def _emit_schema_compatibility_error(
     typer.echo(str(error), err=True)
 
 
+def _emit_payload_error(error: PayloadLedgerError, output_format: str) -> None:
+    if output_format == "json":
+        typer.echo(json.dumps({"event": "payload_error", "error_type": type(error).__name__, "error": str(error)}), err=True)
+    else:
+        typer.echo(f"Payload operation failed: {error}", err=True)
+
+
 def _emit_worker_evicted_event(error: RunWorkerEvictedError, output_format: Literal["console", "json"]) -> None:
     """Carry observed coordination loss to both CLI consumers."""
     if output_format == "json":
@@ -529,6 +560,11 @@ def main(
         "--no-dotenv",
         help="Skip loading .env file.",
     ),
+    managed: bool = typer.Option(
+        False,
+        "--managed",
+        help="Use the enrolled deployment and operator environment.",
+    ),
     env_file: Path | None = typer.Option(
         None,
         "--env-file",
@@ -555,6 +591,12 @@ def main(
     log_level = "DEBUG" if verbose else "INFO"
     configure_logging(json_output=json_logs, level=log_level)
 
+    if managed:
+        if ctx.invoked_subcommand not in PIPELINE_COMMANDS | {"web", "purge", "composer"} or env_file is not None:
+            raise click.ClickException("Managed activation requires a supported deployment command without an environment file.")
+    elif activation_configured():
+        raise click.ClickException("Deployment activation requires --managed.")
+
     if env_file is not None:
         if no_dotenv:
             typer.secho(
@@ -569,7 +611,7 @@ def main(
                 err=True,
             )
             raise typer.Exit(1)
-    ctx.obj = _DotenvOptions(enabled=not no_dotenv, env_file=env_file)
+    ctx.obj = _LaunchOptions(enabled=not (no_dotenv or managed), env_file=env_file, managed=managed)
 
 
 def _ensure_output_directories(
@@ -617,34 +659,8 @@ def _ensure_output_directories(
             elif not os.access(parent_dir, os.W_OK):
                 errors.append(f"Landscape database directory is not writable: {resolved_parent}")
 
-    # 2. Ensure payload store directory exists
-    payload_path = config.payload_store.base_path
-    if not payload_path.exists():
-        try:
-            # FilesystemPayloadStore rejects group/world-writable roots. mkdir()
-            # mode is still filtered through umask, so normalize only the root
-            # this preflight creates instead of weakening validation later.
-            payload_path.mkdir(mode=0o700, parents=True, exist_ok=False)
-            if os.name != "nt":
-                # Bind permission normalization to the directory we created.
-                # O_NOFOLLOW prevents a raced symlink replacement from redirecting
-                # fchmod() to another path owned by this user.
-                payload_fd = os.open(payload_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-                try:
-                    os.fchmod(payload_fd, 0o700)
-                finally:
-                    os.close(payload_fd)
-        except FileExistsError as e:
-            if not payload_path.exists():
-                errors.append(f"Cannot create payload store directory: {payload_path.resolve()}\n  Error: {e}")
-        except OSError as e:
-            errors.append(f"Cannot create payload store directory: {payload_path.resolve()}\n  Error: {e}")
-    if payload_path.exists() and not payload_path.is_dir():
-        errors.append(f"Payload store path exists but is not a directory: {payload_path.resolve()}")
-    elif payload_path.exists() and not os.access(payload_path, os.W_OK):
-        errors.append(f"Payload store directory is not writable: {payload_path.resolve()}")
-
-    # 3. Ensure sink output directories exist (for file-based sinks)
+    # Payload root creation belongs exclusively to the Landscape provisioner.
+    # 2. Ensure sink output directories exist (for file-based sinks)
     if not include_sink_directories:
         return errors
     for sink_name, sink_config in config.sinks.items():
@@ -695,6 +711,8 @@ def _admit_cli_nonlive_run(config: ElspethSettings) -> None:
     )
     try:
         admit_source_run(db, RuntimeRunMode(config.run_mode, config.replay_from))
+        assert config.replay_from is not None
+        check_source(db, config.payload_store, source_run_id=config.replay_from)
     finally:
         db.close()
     admit_nonlive_plugin_classes(config)
@@ -704,7 +722,7 @@ def _admit_raw_cli_nonlive_run(settings_path: Path) -> tuple[RunMode, frozenset[
     """Check source-run authority before secrets, file templates, or plugins."""
     from elspeth.cli_helpers import resolve_audit_passphrase
     from elspeth.contracts.call_mode import RuntimeRunMode
-    from elspeth.core.config import ConcurrencySettings, LandscapeSettings, TelemetrySettings
+    from elspeth.core.config import ConcurrencySettings, LandscapeSettings, PayloadStoreSettings, TelemetrySettings
     from elspeth.core.landscape.database import LandscapeDB
     from elspeth.core.landscape.factory import RecorderFactory
     from elspeth.engine.orchestrator.run_modes import admit_source_run
@@ -726,6 +744,7 @@ def _admit_raw_cli_nonlive_run(settings_path: Path) -> tuple[RunMode, frozenset[
         "ELSPETH_COLLECTION_PROBES",
         "ELSPETH_COMMENCEMENT_GATES",
         "ELSPETH_TELEMETRY",
+        "ELSPETH_PAYLOAD_STORE",
         "ELSPETH_SOURCES",
         "ELSPETH_TRANSFORMS",
         "ELSPETH_AGGREGATIONS",
@@ -757,6 +776,8 @@ def _admit_raw_cli_nonlive_run(settings_path: Path) -> tuple[RunMode, frozenset[
     for side_channel in ("depends_on", "collection_probes", "commencement_gates"):
         if raw_config.get(side_channel):
             raise ValueError(f"Replay/verify with {side_channel} is unsupported")
+    payloads = PayloadStoreSettings.model_validate(raw_config.get("payload_store", {}))
+    admit_pipeline_stores(landscape, payloads)
     parsed_url = parse_database_url(landscape.url)
     if (
         parsed_url.get_backend_name() == "sqlite"
@@ -774,6 +795,7 @@ def _admit_raw_cli_nonlive_run(settings_path: Path) -> tuple[RunMode, frozenset[
     )
     try:
         admit_source_run(db, RuntimeRunMode(mode, replay_from))
+        check_source(db, payloads, source_run_id=replay_from)
         from elspeth.contracts.json_parser import parse_json_strict
 
         source = RecorderFactory.read_only(db).run_lifecycle.get_run(replay_from)
@@ -820,8 +842,9 @@ def _refuse_cli_nonlive_resume(settings_path: Path, run_id: str, database: str |
     from sqlalchemy.exc import SQLAlchemyError
 
     from elspeth.cli_helpers import resolve_audit_passphrase
-    from elspeth.core.config import LandscapeSettings
+    from elspeth.core.config import LandscapeSettings, PayloadStoreSettings
     from elspeth.core.landscape.database import LandscapeDB, SchemaCompatibilityError
+    from elspeth.core.payload_ledger.inspection import run_is_marked
     from elspeth.engine.orchestrator.run_modes import refuse_nonlive_resume
 
     raw_config = _load_raw_yaml(settings_path)
@@ -839,6 +862,7 @@ def _refuse_cli_nonlive_resume(settings_path: Path, run_id: str, database: str |
         if "${" in landscape.url:
             raise ValueError("Resume requires a literal Landscape URL before secret resolution")
         db_url = landscape.url
+    admit_pipeline_stores(landscape, PayloadStoreSettings.model_validate(raw_config.get("payload_store", {})))
     try:
         db = LandscapeDB.from_url(
             db_url,
@@ -851,6 +875,8 @@ def _refuse_cli_nonlive_resume(settings_path: Path, run_id: str, database: str |
     try:
         try:
             refuse_nonlive_resume(db, run_id)
+            if run_is_marked(db, run_id):
+                raise NonResumableRunError(run_id, "Run payloads were purged. Start a new run.", cause=ResumeRefusalCause.PAYLOADS_PURGED)
         except (ValueError, SQLAlchemyError, SchemaCompatibilityError):
             return  # Corrupt/foreign audit state is classified by resume.
     finally:
@@ -1027,6 +1053,7 @@ def _load_settings_with_secrets(
 
     if type(source_settings) is PowerAutomateArchive:
         loaded = load_nonlive_settings(settings_path, archive=source_settings)
+        admit_pipeline_settings(loaded.settings)
         return loaded.settings, []
     if run_mode is not RunMode.LIVE and has_power_automate_components(raw_config):
         raise ValueError("Power Automate nonlive loading requires admitted archive context")
@@ -1038,7 +1065,7 @@ def _load_settings_with_secrets(
     # Phase 3: Full config loading with Dynaconf (resolves ${VAR})
     # Now that secrets are in os.environ, Dynaconf can resolve them
     config = load_settings(settings_path, source_settings=source_settings)
-
+    admit_pipeline_settings(config)
     return config, secret_resolutions
 
 
@@ -1059,6 +1086,7 @@ def _load_runtime_settings_with_secrets(settings_path: Path, *, source_settings:
 
     if type(source_settings) is PowerAutomateArchive:
         loaded = load_nonlive_settings(settings_path, archive=source_settings)
+        admit_pipeline_settings(loaded.settings)
         return LoadedCLISettings(loaded.settings, (), loaded.power_automate_nonlive)
     config, resolutions = _load_settings_with_secrets(settings_path, source_settings=source_settings)
     return LoadedCLISettings(config, tuple(resolutions))
@@ -1238,6 +1266,7 @@ def run(
     settings_path = Path(settings).expanduser()
 
     # Load and validate config with Key Vault secrets (same flow as other commands)
+    run_id = generate_id()
     try:
         mode, requested_plugins, source_settings = _admit_raw_cli_nonlive_run(settings_path)
         _install_nonlive_plugin_scope(mode, requested_plugins)
@@ -1266,6 +1295,9 @@ def run(
     except SinkEffectCapabilityError as e:
         typer.echo(f"Sink effect preflight failed: {e}", err=True)
         raise typer.Exit(1) from None
+    except PayloadLedgerError as e:
+        _emit_payload_error(e, output_format)
+        raise typer.Exit(1) from None
     except (ValueError, TemplateFileError, contract_errors.OrchestrationInvariantError) as e:
         typer.echo(f"Configuration error: {e}", err=True)
         raise typer.Exit(1) from None
@@ -1277,7 +1309,7 @@ def run(
     # SDK clients or credentials. A missing source run cannot reach either.
     try:
         _admit_cli_nonlive_run(config)
-    except (OSError, RuntimeError, ValueError, contract_errors.OrchestrationInvariantError) as e:
+    except (OSError, RuntimeError, ValueError, contract_errors.OrchestrationInvariantError, PayloadLedgerError) as e:
         typer.echo(f"Replay/verify admission failed: {e}", err=True)
         raise typer.Exit(1) from None
 
@@ -1358,6 +1390,23 @@ def run(
         typer.echo(f"Sink effect preflight failed: {e}", err=True)
         raise typer.Exit(1) from None
 
+    from elspeth.cli_helpers import resolve_audit_passphrase
+    from elspeth.core.landscape.database import SchemaCompatibilityError
+
+    try:
+        passphrase = resolve_audit_passphrase(config.landscape)
+        if config.run_mode is RunMode.LIVE:
+            check_live_destination(config, passphrase=passphrase)
+    except SchemaCompatibilityError as e:
+        _emit_schema_compatibility_error(e, output_format, operation="pre-flight check")
+        raise typer.Exit(1) from None
+    except PayloadLedgerError as e:
+        _emit_payload_error(e, output_format)
+        raise typer.Exit(1) from None
+    except (OSError, ValueError, RuntimeError) as e:
+        typer.echo(f"Pre-flight check failed: {e}", err=True)
+        raise typer.Exit(1) from None
+
     # Ensure output directories exist BEFORE attempting to create resources
     # Creates directories automatically, only errors if creation fails
     # NOTE: Only when actually executing (not dry-run or validation-only)
@@ -1372,17 +1421,7 @@ def run(
             typer.echo(f"\n{dir_error}", err=True)
         raise typer.Exit(1)
 
-    # Resolve SQLCipher passphrase (if backend=sqlcipher)
-    from elspeth.cli_helpers import resolve_audit_passphrase
-
-    try:
-        passphrase = resolve_audit_passphrase(config.landscape)
-    except RuntimeError as e:
-        typer.echo(f"Error: {e}", err=True)
-        raise typer.Exit(1) from None
-
     # Resolve dependencies and commencement gates before pipeline execution
-    from elspeth.core.landscape.database import SchemaCompatibilityError
     from elspeth.engine.bootstrap import resolve_preflight
     from elspeth.plugins.infrastructure.probe_factory import build_collection_probes
 
@@ -1392,7 +1431,7 @@ def run(
             preflight = resolve_preflight(config, settings_path, probes=probes, runner=bootstrap_and_run)
         else:
             preflight = PreflightResult(dependency_runs=(), gate_results=())
-    except (DependencyFailedError, CommencementGateFailedError, ValueError) as e:
+    except (DependencyFailedError, CommencementGateFailedError, ValueError, PayloadLedgerError) as e:
         typer.echo(f"Pre-flight check failed: {e}", err=True)
         raise typer.Exit(1) from None
     except SchemaCompatibilityError as e:
@@ -1417,6 +1456,7 @@ def run(
             config,
             graph,
             plugins,
+            run_id=run_id,
             verbose=verbose,
             output_format=output_format,
             secret_resolutions=secret_resolutions,
@@ -1425,6 +1465,9 @@ def run(
             sink_effect_modes=execution_sink_modes,
             sink_effect_admission=sink_effect_admission,
         )
+    except PayloadLedgerError as e:
+        _emit_payload_error(e, output_format)
+        raise typer.Exit(1) from None
     except GracefulShutdownError as e:
         if output_format == "json":
             import json as json_mod
@@ -1670,7 +1713,7 @@ def explain(
     # Initialize db = None for proper cleanup in finally block
     db: LandscapeDB | None = None
     try:
-        db = LandscapeDB.from_url(db_url, passphrase=passphrase, create_tables=False)
+        db = LandscapeDB.from_url(db_url, passphrase=passphrase, create_tables=False, read_only=True)
     except Exception as e:
         if json_output:
             typer.echo(json_module.dumps({"error": f"Database connection failed: {e}"}))
@@ -1679,17 +1722,8 @@ def explain(
         raise typer.Exit(1) from None
 
     try:
-        payload_store = None
-        if explain_settings is not None:
-            from elspeth.core.payload_store import FilesystemPayloadStore
-
-            payload_path = explain_settings.payload_store.base_path
-            if payload_path.exists():
-                payload_store = FilesystemPayloadStore(payload_path)
-
-        factory = RecorderFactory(db) if payload_store is None else RecorderFactory(db, payload_store=payload_store)
-
         # Resolve 'latest' run_id
+        factory = RecorderFactory.read_only(db)
         resolved_run_id = resolve_run_id(run_id, factory)
         if resolved_run_id is None:
             if json_output:
@@ -1708,6 +1742,13 @@ def explain(
 
         # Query lineage (only for JSON/no-tui modes)
         if json_output or no_tui:
+            if explain_settings is not None:
+                from elspeth.core.payload_ledger.inspection import DiagnosticPayloadStore
+
+                store_settings = explain_settings.payload_store
+                binding = ready_binding(db, store_settings)
+                reader = DiagnosticPayloadStore(db, binding.root, run_id=resolved_run_id, policy=payload_policy(store_settings))
+                factory = RecorderFactory.read_only(db, payload_store=reader)
             try:
                 lineage_result = explain_lineage(
                     factory.query,
@@ -1769,6 +1810,12 @@ def explain(
         )
         tui_app.run()
 
+    except PayloadLedgerError as e:
+        if json_output:
+            typer.echo(json_module.dumps({"error": f"Payload inspection failed: {e}"}))
+        else:
+            typer.echo(f"Payload inspection failed: {e}", err=True)
+        raise typer.Exit(1) from None
     finally:
         if db is not None:
             import sys
@@ -1986,6 +2033,45 @@ def _orchestrator_context(
         )
 
 
+def _open_writable_landscape(config: ElspethSettings, *, db_url: str, passphrase: str | None, create_tables: bool) -> LandscapeDB:
+    """Open the configured writer and recover its journal before accepting new work."""
+    from elspeth.core.landscape import LandscapeDB
+
+    if passphrase is not None and config.landscape.dump_to_jsonl:
+        import structlog
+
+        structlog.get_logger().warning(
+            "JSONL journal is not encrypted",
+            hint="The JSONL change journal is written in plaintext even when the audit database is encrypted with SQLCipher.",
+        )
+
+    return LandscapeDB.from_url(
+        db_url,
+        passphrase=passphrase,
+        create_tables=create_tables,
+        dump_to_jsonl=config.landscape.dump_to_jsonl,
+        dump_to_jsonl_path=config.landscape.dump_to_jsonl_path,
+        dump_to_jsonl_fail_on_error=config.landscape.dump_to_jsonl_fail_on_error,
+        dump_to_jsonl_include_payloads=config.landscape.dump_to_jsonl_include_payloads,
+        dump_to_jsonl_payload_base_path=(
+            str(config.payload_store.base_path)
+            if config.landscape.dump_to_jsonl_payload_base_path is None
+            else config.landscape.dump_to_jsonl_payload_base_path
+        ),
+    )
+
+
+def _open_recovery_landscape(config: ElspethSettings, *, db_url: str, passphrase: str | None, execute: bool) -> LandscapeDB:
+    """Keep previews read-only and recover the selected writer's backlog before takeover."""
+    from elspeth.core.landscape import LandscapeDB
+
+    if not execute:
+        return LandscapeDB.from_url(db_url, passphrase=passphrase, create_tables=False, read_only=True)
+    if config.landscape.dump_to_jsonl and db_url != config.landscape.url:
+        LandscapeDB.validate_journal_override(config.landscape.url, db_url, explicit_path=config.landscape.dump_to_jsonl_path)
+    return _open_writable_landscape(config, db_url=db_url, passphrase=passphrase, create_tables=False)
+
+
 def _execute_pipeline_with_instances(
     config: ElspethSettings,
     graph: ExecutionGraph,
@@ -1997,6 +2083,8 @@ def _execute_pipeline_with_instances(
     preflight_results: PreflightResult | None = None,
     sink_effect_modes: Mapping[str, str] | None = None,
     sink_effect_admission: object | None = None,
+    *,
+    run_id: str | None = None,
 ) -> ExecutionResult:
     """Execute pipeline using pre-instantiated plugin instances.
 
@@ -2016,51 +2104,18 @@ def _execute_pipeline_with_instances(
         ExecutionResult with run_id, status, rows_processed
     """
     refuse_deferred_secret_validation_in_run()
-    from elspeth.core.landscape import LandscapeDB
-
-    # Warn if JSONL journal is enabled alongside SQLCipher — journal is plaintext
-    if passphrase is not None and config.landscape.dump_to_jsonl:
-        import structlog
-
-        structlog.get_logger().warning(
-            "JSONL journal is not encrypted",
-            hint="The JSONL change journal is written in plaintext even when the audit database is encrypted with SQLCipher.",
-        )
-
-    db = LandscapeDB.from_url(
-        config.landscape.url,
-        passphrase=passphrase,
-        dump_to_jsonl=config.landscape.dump_to_jsonl,
-        dump_to_jsonl_path=config.landscape.dump_to_jsonl_path,
-        dump_to_jsonl_fail_on_error=config.landscape.dump_to_jsonl_fail_on_error,
-        dump_to_jsonl_include_payloads=config.landscape.dump_to_jsonl_include_payloads,
-        dump_to_jsonl_payload_base_path=(
-            str(config.payload_store.base_path)
-            if config.landscape.dump_to_jsonl_payload_base_path is None
-            else config.landscape.dump_to_jsonl_payload_base_path
-        ),
-    )
-
-    # Create payload store for audit compliance
-    from elspeth.core.payload_store import FilesystemPayloadStore
-
-    if config.payload_store.backend != "filesystem":
-        typer.echo(
-            f"Error: Unsupported payload store backend '{config.payload_store.backend}'. Only 'filesystem' is currently supported.",
-            err=True,
-        )
-        raise typer.Exit(1)
-    payload_store = FilesystemPayloadStore(config.payload_store.base_path)
-
-    audit_export_content_store = None
-    audit_export_content_store_resolver = None
-    export_settings = config.landscape.export
-    if export_settings.enabled:
-        from elspeth.core.audit_export_content_store import create_audit_export_content_store
-
-        audit_export_content_store, audit_export_content_store_resolver = create_audit_export_content_store(export_settings)
+    db = _open_writable_landscape(config, db_url=config.landscape.url, passphrase=passphrase, create_tables=True)
 
     try:
+        payload_store = open_run_store(db, config)
+        audit_export_content_store = None
+        audit_export_content_store_resolver = None
+        export_settings = config.landscape.export
+        if export_settings.enabled:
+            from elspeth.core.audit_export_content_store import create_audit_export_content_store
+
+            audit_export_content_store, audit_export_content_store_resolver = create_audit_export_content_store(export_settings)
+
         if verbose:
             typer.echo("Starting pipeline execution...")
 
@@ -2085,9 +2140,11 @@ def _execute_pipeline_with_instances(
             catalog_sha, catalog_source = read_openrouter_catalog_snapshot_id()
             result = ctx.orchestrator.run(
                 ctx.pipeline_config,
+                run_id=run_id,
                 graph=graph,
                 settings=config,
                 payload_store=payload_store,
+                payload_policy=payload_policy(config.payload_store),
                 audit_export_content_store=audit_export_content_store,
                 audit_export_content_store_resolver=audit_export_content_store_resolver,
                 secret_resolutions=secret_resolutions,
@@ -2130,13 +2187,12 @@ def _bootstrap_and_run_impl(settings_path: Path, *, source_settings: object | No
     """
     refuse_deferred_secret_validation_in_run()
     from elspeth.cli_helpers import resolve_audit_passphrase
-    from elspeth.core.landscape import LandscapeDB
-    from elspeth.core.payload_store import FilesystemPayloadStore
     from elspeth.engine.bootstrap import resolve_preflight
     from elspeth.engine.orchestrator.preflight import SinkEffectExecutionPurpose
     from elspeth.plugins.infrastructure.probe_factory import build_collection_probes
     from elspeth.plugins.infrastructure.runtime_factory import make_sink_factory
 
+    run_id = generate_id()
     _preflight_raw_settings_sink_effects(settings_path, purpose=SinkEffectExecutionPurpose.FRESH, source_settings=source_settings)
     loaded_settings = _load_runtime_settings_with_secrets(settings_path, source_settings=source_settings)
     config, secret_resolutions = loaded_settings.settings, list(loaded_settings.secret_resolutions)
@@ -2165,6 +2221,10 @@ def _bootstrap_and_run_impl(settings_path: Path, *, source_settings: object | No
     )
     graph.validate()
 
+    passphrase = resolve_audit_passphrase(config.landscape)
+    if config.run_mode is RunMode.LIVE:
+        check_live_destination(config, passphrase=passphrase)
+
     dir_errors = _ensure_output_directories(
         config,
         execution_sink_names=execution_sinks,
@@ -2179,41 +2239,17 @@ def _bootstrap_and_run_impl(settings_path: Path, *, source_settings: object | No
     else:
         preflight = PreflightResult(dependency_runs=(), gate_results=())
 
-    passphrase = resolve_audit_passphrase(config.landscape)
-    if passphrase is not None and config.landscape.dump_to_jsonl:
-        import structlog
-
-        structlog.get_logger().warning(
-            "JSONL journal is not encrypted",
-            hint="The JSONL change journal is written in plaintext even when the audit database is encrypted with SQLCipher.",
-        )
-
-    db = LandscapeDB.from_url(
-        config.landscape.url,
-        passphrase=passphrase,
-        dump_to_jsonl=config.landscape.dump_to_jsonl,
-        dump_to_jsonl_path=config.landscape.dump_to_jsonl_path,
-        dump_to_jsonl_fail_on_error=config.landscape.dump_to_jsonl_fail_on_error,
-        dump_to_jsonl_include_payloads=config.landscape.dump_to_jsonl_include_payloads,
-        dump_to_jsonl_payload_base_path=(
-            str(config.payload_store.base_path)
-            if config.landscape.dump_to_jsonl_payload_base_path is None
-            else config.landscape.dump_to_jsonl_payload_base_path
-        ),
-    )
-
-    if config.payload_store.backend != "filesystem":
-        raise ValueError(f"Unsupported payload store backend '{config.payload_store.backend}'. Only 'filesystem' is currently supported.")
-    payload_store = FilesystemPayloadStore(config.payload_store.base_path)
-
-    audit_export_content_store = None
-    audit_export_content_store_resolver = None
-    if config.landscape.export.enabled:
-        from elspeth.core.audit_export_content_store import create_audit_export_content_store
-
-        audit_export_content_store, audit_export_content_store_resolver = create_audit_export_content_store(config.landscape.export)
+    db = _open_writable_landscape(config, db_url=config.landscape.url, passphrase=passphrase, create_tables=True)
 
     try:
+        payload_store = open_run_store(db, config)
+        audit_export_content_store = None
+        audit_export_content_store_resolver = None
+        if config.landscape.export.enabled:
+            from elspeth.core.audit_export_content_store import create_audit_export_content_store
+
+            audit_export_content_store, audit_export_content_store_resolver = create_audit_export_content_store(config.landscape.export)
+
         with _orchestrator_context(
             config,
             graph,
@@ -2228,9 +2264,11 @@ def _bootstrap_and_run_impl(settings_path: Path, *, source_settings: object | No
             catalog_sha, catalog_source = read_openrouter_catalog_snapshot_id()
             return ctx.orchestrator.run(
                 ctx.pipeline_config,
+                run_id=run_id,
                 graph=graph,
                 settings=config,
                 payload_store=payload_store,
+                payload_policy=payload_policy(config.payload_store),
                 audit_export_content_store=audit_export_content_store,
                 audit_export_content_store_resolver=audit_export_content_store_resolver,
                 preflight_results=preflight,
@@ -2347,6 +2385,9 @@ def validate(
             details=details,
             hint="Check field names, types, and required values.",
         )
+        raise typer.Exit(1) from None
+    except PayloadLedgerError as e:
+        _format_validation_error(title="Payload admission failed", message=str(e))
         raise typer.Exit(1) from None
     except (ValueError, contract_errors.OrchestrationInvariantError) as e:
         # Environment variable expansion errors (must be AFTER ValidationError!)
@@ -2520,6 +2561,58 @@ def plugins_inspect(
     typer.echo(format_plugin_inspect_text(payload), nl=False)
 
 
+@composer_app.callback()
+def _composer_command(ctx: typer.Context) -> None:
+    options = ctx.find_root().obj
+    if type(options) is _LaunchOptions and options.managed and ctx.invoked_subcommand != "users":
+        raise click.ClickException("Managed Composer supports local account setup only.")
+
+
+@composer_users_app.callback()
+def _composer_users_command(ctx: typer.Context) -> None:
+    options = ctx.find_root().obj
+    if type(options) is _LaunchOptions and options.managed and ctx.invoked_subcommand not in {"add", "bootstrap-admin"}:
+        raise click.ClickException("Managed Composer supports add and bootstrap-admin only.")
+
+
+def _enter_managed_web(ctx: typer.Context) -> WebSettings:
+    import sqlite3
+
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from elspeth.core.landscape.database import SchemaCompatibilityError
+    from elspeth.web.managed_launch import managed_web_launch
+
+    try:
+        return ctx.with_resource(managed_web_launch())
+    except (PayloadLedgerError, SchemaCompatibilityError, OSError, ValueError, RuntimeError, SQLAlchemyError, sqlite3.Error) as exc:
+        raise click.ClickException(
+            f"Deployment activation failed ({type(exc).__name__}). Verify the generation, profile and enrolled stores."
+        ) from None
+
+
+def _managed_account_settings(ctx: typer.Context, local_username: str, *, identity_username: str | None = None) -> WebSettings | None:
+    options = ctx.find_root().obj
+    if type(options) is not _LaunchOptions or not options.managed:
+        return None
+    from elspeth.core.landscape.auth_audit_repository import AUTH_AUDIT_PRINCIPAL_MAX_LENGTH
+    from elspeth.web.validation import has_visible_content
+
+    # A first administrator must be able to present the exact local subject at Web login.
+    for username in (local_username, identity_username):
+        if username is not None and (len(username) > AUTH_AUDIT_PRINCIPAL_MAX_LENGTH or not has_visible_content(username)):
+            raise click.ClickException(
+                f"Managed local usernames must contain visible text and be at most {AUTH_AUDIT_PRINCIPAL_MAX_LENGTH} characters."
+            )
+    for name in ("data_dir", "auth_db", "session_db_url", "landscape_url"):
+        if name in ctx.params and ctx.get_parameter_source(name) is not click.core.ParameterSource.DEFAULT:
+            raise click.ClickException("Managed account setup uses the enrolled stores. Omit storage overrides.")
+    settings = _enter_managed_web(ctx)
+    if settings.auth_provider != "local":
+        raise click.ClickException("Managed account setup requires an enrolled local authentication provider.")
+    return settings
+
+
 def _resolve_composer_auth_db(*, data_dir: Path, auth_db: Path | None) -> Path:
     path = auth_db if auth_db is not None else data_dir / "auth.db"
     return path.expanduser().resolve()
@@ -2671,6 +2764,7 @@ def _composer_auth_provider(auth_db: Path, *, retire_identity: RetireIdentity) -
 
 @composer_users_app.command("add", cls=ElspethCommand)
 def composer_users_add(
+    ctx: typer.Context,
     username: str = typer.Argument(..., help="Local composer username to create."),
     password: str = typer.Option(
         ...,
@@ -2698,14 +2792,16 @@ def composer_users_add(
     ),
 ) -> None:
     """Add a local user for the Composer web interface."""
-    db_path = _resolve_composer_auth_db(data_dir=data_dir, auth_db=auth_db)
-    provider = _composer_auth_provider(
-        db_path,
-        retire_identity=_deferred_identity_retirer(
-            _resolve_composer_session_db_url(data_dir=data_dir, session_db_url=None),
-            _resolve_composer_landscape_url(data_dir=data_dir, landscape_url=None),
-        ),
-    )
+    settings = _managed_account_settings(ctx, username)
+    if settings is None:
+        db_path = _resolve_composer_auth_db(data_dir=data_dir, auth_db=auth_db)
+        sessions = _resolve_composer_session_db_url(data_dir=data_dir, session_db_url=None)
+        landscape = _resolve_composer_landscape_url(data_dir=data_dir, landscape_url=None)
+    else:
+        db_path = settings.data_dir / "auth.db"
+        sessions = settings.get_session_db_url()
+        landscape = settings.get_landscape_url()
+    provider = _composer_auth_provider(db_path, retire_identity=_deferred_identity_retirer(sessions, landscape))
     try:
         provider.create_user(
             username,
@@ -2842,6 +2938,7 @@ _AUTH_PROVIDER_NAMES: frozenset[str] = frozenset(get_args(AuthProviderType))
 
 @composer_users_app.command("bootstrap-admin", cls=ElspethCommand)
 def composer_users_bootstrap_admin(
+    ctx: typer.Context,
     provider: str = typer.Argument(..., help="Identity provider of the subject: local, oidc, entra, vanguard or google."),
     subject: str = typer.Argument(..., help="The IdP subject (``sub``) of the person who becomes the first admin."),
     username: str | None = typer.Option(None, "--username", help="Username for a row that does not exist yet; defaults to the subject."),
@@ -2893,15 +2990,29 @@ def composer_users_bootstrap_admin(
     # Narrowed by the closed-set check above; the Literal cannot be
     # constructed from a str any other way.
     provider_type = cast("AuthProviderType", provider)
+    settings = _managed_account_settings(ctx, subject, identity_username=username)
     claims = IdentityClaims(
         provider=provider_type,
         subject=subject,
         username=subject if username is None else username,
         organisation_id=organisation_id,
     )
-    resolved_session_db_url = _resolve_composer_session_db_url(data_dir=data_dir, session_db_url=session_db_url)
+    if settings is None:
+        resolved_session_db_url = _resolve_composer_session_db_url(data_dir=data_dir, session_db_url=session_db_url)
+        recorder = _composer_auth_audit_recorder(_resolve_composer_landscape_url(data_dir=data_dir, landscape_url=landscape_url))
+    else:
+        from elspeth.web.auth.audit import AuthAuditRecorder
+
+        if provider != "local":
+            raise click.ClickException("Managed bootstrap requires the local provider.")
+        resolved_session_db_url = settings.get_session_db_url()
+        accounts = _composer_auth_provider(
+            settings.data_dir / "auth.db", retire_identity=_deferred_identity_retirer(resolved_session_db_url, settings.get_landscape_url())
+        )
+        if accounts.read_user(subject) is None:
+            raise click.ClickException("Create the managed local account before bootstrapping its administrator.")
+        recorder = AuthAuditRecorder.from_settings(settings)
     session_engine = _composer_session_engine(resolved_session_db_url)
-    recorder = _composer_auth_audit_recorder(_resolve_composer_landscape_url(data_dir=data_dir, landscape_url=landscape_url))
 
     def record(event: IdentityActivated) -> None:
         # Inside the authority's transaction: a bootstrap the trail cannot
@@ -2969,18 +3080,90 @@ def composer_users_bootstrap_admin(
     typer.echo(f"Bootstrapped admin {activated.record.username} ({activated.record.identity_id}) for {provider}:{subject}")
 
 
-@app.command(cls=ElspethCommand, context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
-def purge() -> None:
-    """Payload purge is not available in this release.
+@app.command(cls=ElspethCommand)
+def purge(
+    ctx: typer.Context,
+    settings: Path = typer.Option(
+        ..., "--settings", exists=True, dir_okay=False, readable=True, help="Pipeline settings for this deployment."
+    ),
+    retention_days: int | None = typer.Option(None, "--retention-days", min=1, help="Override payload_store.retention_days."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview one page of eligible work without making changes."),
+    yes: bool = typer.Option(False, "--yes", help="Confirm removal without prompting."),
+) -> None:
+    """Retire expired payloads on an enrolled local deployment. Requires --managed before purge.
 
-    The command exits non-zero without reading settings or opening any store.
-    Stored payloads are kept, and payload_store.retention_days has no effect.
+    Pending work from earlier invocations keeps its original cutoff. Review the
+    audit before retrying an incomplete pass. Purged runs can lose replayability.
     """
+    import sqlite3
+
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from elspeth.cli_helpers import resolve_audit_passphrase
+    from elspeth.cli_purge import report_preview, report_purge, stop_after_disposition
+    from elspeth.core.landscape import LandscapeDB
+    from elspeth.core.payload_store import FilesystemPayloadStore
+    from elspeth.core.retention.purge import PurgeManager
+    from elspeth.managed import activation_target
+
+    options = ctx.find_root().obj
+    if type(options) is not _LaunchOptions or not options.managed:
+        raise click.ClickException("Use elspeth --managed purge on the enrolled host.")
+    if yes and dry_run:
+        raise click.UsageError("Choose either --dry-run or --yes.")
     try:
-        refuse_payload_purge()
-    except PurgeUnavailableError as refusal:
-        typer.echo(f"Error: {refusal}", err=True)
-        raise typer.Exit(1) from refusal
+        target = activation_target()
+        with target.launch(inspect_only=dry_run) as active:
+            config = load_settings(settings)
+            store = config.payload_store
+            if store.shared or store.backend != "filesystem":
+                raise click.ClickException("Managed purge requires local filesystem storage.")
+            days = store.retention_days if retention_days is None else retention_days
+            active.require_payload_root(store.base_path.expanduser())
+            url = config.landscape.url
+            active.require_landscape(url)
+            if not (dry_run or yes):
+                typer.confirm(
+                    f"Retire payloads older than {days} days and resume pending cleanup on {active.activation_id}? "
+                    "This can permanently prevent replay.",
+                    default=False,
+                    abort=True,
+                )
+            try:
+                passphrase = resolve_audit_passphrase(config.landscape)
+                active.verify_existing(landscape_url=url, passphrase=passphrase)
+                if active.has_web_stores:
+                    from elspeth.web.managed_launch import admit_managed_web
+
+                    admit_managed_web(active)
+            except (RuntimeError, sqlite3.Error) as exc:
+                raise click.ClickException(
+                    f"Purge setup failed ({type(exc).__name__}). Check the settings, service environment, "
+                    "audit key configuration and enrolled stores before retrying."
+                ) from None
+            with (
+                LandscapeDB.from_url(url, passphrase=passphrase, create_tables=False, read_only=True)
+                if dry_run
+                else _open_writable_landscape(config, db_url=url, passphrase=passphrase, create_tables=False)
+            ) as db:
+                binding = ready_binding(db, store)
+                manager = PurgeManager(db, FilesystemPayloadStore.open_existing(binding))
+                if dry_run:
+                    report_preview(manager.preview(active=active, retention_days=days))
+                    return
+                with stop_after_disposition() as stop:
+                    result = manager.purge_payloads(target=target, retention_days=days, actor_id="purge-" + generate_id(), stop=stop)
+                    report_purge(binding.root_id, result)
+                    if result.exit_code:
+                        raise typer.Exit(result.exit_code)
+    except PayloadLedgerError as exc:
+        _emit_payload_error(exc, "text")
+        raise typer.Exit(1) from exc
+    except (ValueError, OSError, SQLAlchemyError, yaml.YAMLError, YamlParserError, YamlScannerError) as exc:
+        # Settings and driver messages may contain database credentials.
+        raise click.ClickException(
+            f"Purge stopped ({type(exc).__name__}). Check the activation record, settings, stores and audit before retrying."
+        ) from exc
 
 
 def _execute_resume_with_instances(
@@ -3028,6 +3211,7 @@ def _execute_resume_with_instances(
             config=ctx.pipeline_config,
             graph=graph,
             payload_store=payload_store,
+            payload_policy=payload_policy(config.payload_store),
             settings=config,
         )
 
@@ -3372,7 +3556,6 @@ def resume(
 
     refuse_deferred_secret_validation_in_run()
     from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
-    from elspeth.core.landscape import LandscapeDB
 
     # Settings are REQUIRED for topology validation
     settings_path = Path(settings_file).expanduser() if settings_file else Path("settings.yaml")
@@ -3391,6 +3574,9 @@ def resume(
 
             _preflight_raw_settings_sink_effects(settings_path, purpose=SinkEffectExecutionPurpose.RESUME)
         settings_config, _secret_resolutions = _load_settings_with_secrets(settings_path)
+    except NonResumableRunError as e:
+        _emit_not_resumable_event(e, output_format)
+        raise typer.Exit(1) from e
     except FileNotFoundError:
         typer.echo(f"Error: Settings file not found: {settings_path}", err=True)
         raise typer.Exit(1) from None
@@ -3459,8 +3645,20 @@ def resume(
         raise typer.Exit(1) from None
 
     # Initialize database and recovery manager
+    from elspeth.core.landscape.database import SchemaCompatibilityError
+
     try:
-        db = LandscapeDB.from_url(db_url, passphrase=passphrase, create_tables=False)
+        db = _open_recovery_landscape(settings_config, db_url=db_url, passphrase=passphrase, execute=execute)
+    except SchemaCompatibilityError as e:
+        # Read-only opens skip the writer's SQLite admission precheck. Keep
+        # its preserve/refuse guidance without opening a writable connection.
+        if not execute and not e.additive_index_upgrade:
+            e = SchemaCompatibilityError(
+                "Landscape database is unsupported. Preserve this store unchanged and configure an explicitly new "
+                f"Landscape database. Detail: {e}"
+            )
+        _emit_schema_compatibility_error(e, output_format, operation="resume")
+        raise typer.Exit(1) from None
     except Exception as e:
         typer.echo(f"Error connecting to database: {e}", err=True)
         raise typer.Exit(1) from None
@@ -3567,20 +3765,8 @@ def resume(
         # Get payload store from settings
         from elspeth.core.payload_store import FilesystemPayloadStore
 
-        if settings_config.payload_store.backend != "filesystem":
-            typer.echo(
-                f"Error: Unsupported payload store backend '{settings_config.payload_store.backend}'. "
-                f"Only 'filesystem' is currently supported.",
-                err=True,
-            )
-            raise typer.Exit(1)
-
-        payload_path = settings_config.payload_store.base_path
-        if not payload_path.exists():
-            typer.echo(f"Error: Payload directory not found: {payload_path}", err=True)
-            raise typer.Exit(1)
-
-        payload_store = FilesystemPayloadStore(payload_path)
+        binding = ready_binding(db, settings_config.payload_store)
+        payload_store = FilesystemPayloadStore.open_existing(binding)
 
         # CRITICAL: Validate sink output targets for resume mode.
         # The sinks were already switched to their resume (append) mode by
@@ -3651,6 +3837,8 @@ def resume(
                 sink_effect_modes=execution_sink_modes,
                 sink_effect_admission=sink_effect_admission,
             )
+        except PayloadLedgerError:
+            raise
         except GracefulShutdownError as e:
             if output_format == "json":
                 import json as json_mod
@@ -3767,6 +3955,9 @@ def resume(
         if resume_exit_code != 0:
             raise typer.Exit(resume_exit_code)
 
+    except PayloadLedgerError as e:
+        _emit_payload_error(e, output_format)
+        raise typer.Exit(1) from e
     except (EmptyResumeStateError, IncompleteSourceResumeError, NonResumableRunError) as e:
         # ADR-025 §3: catches the empty-state raise from recovery's
         # ``verify_contract_integrity()`` (reached via ``can_resume``
@@ -3837,7 +4028,6 @@ def export_resume(
     if output_format == "json":
         route_elspeth_logs_to_stderr()
 
-    from elspeth.core.landscape import LandscapeDB
     from elspeth.engine.orchestrator.export import audit_export_resume_refusal, resume_audit_export
 
     settings_path = Path(settings_file).expanduser() if settings_file else Path("settings.yaml")
@@ -3891,7 +4081,7 @@ def export_resume(
         raise typer.Exit(1) from None
 
     try:
-        db = LandscapeDB.from_url(db_url, passphrase=passphrase, create_tables=False)
+        db = _open_recovery_landscape(settings_config, db_url=db_url, passphrase=passphrase, execute=execute)
     except Exception as e:
         typer.echo(f"Error connecting to database: {e}", err=True)
         raise typer.Exit(1) from None
@@ -3913,9 +4103,12 @@ def export_resume(
             raise typer.Exit(1)
 
         from elspeth.core.landscape.factory import RecorderFactory
+        from elspeth.core.payload_ledger.inspection import run_is_marked
 
-        run = RecorderFactory(db).run_lifecycle.get_run(run_id)
+        run = RecorderFactory.read_only(db).run_lifecycle.get_run(run_id)
         refusal = audit_export_resume_refusal(run, run_id)
+        if refusal.can_resume and run_is_marked(db, run_id):
+            refusal = ResumeCheck(False, "Run payloads were purged. Export cannot resume.", ResumeRefusalCause.PAYLOADS_PURGED)
 
         export_info: dict[str, Any] = {
             "run_id": run_id,
@@ -3957,20 +4150,10 @@ def export_resume(
             return
 
         # Build the same export resources the run path uses.
-        from elspeth.core.payload_store import FilesystemPayloadStore
+        from elspeth.core.payload_ledger.inspection import DiagnosticPayloadStore
 
-        if settings_config.payload_store.backend != "filesystem":
-            typer.echo(
-                f"Error: Unsupported payload store backend '{settings_config.payload_store.backend}'. "
-                f"Only 'filesystem' is currently supported.",
-                err=True,
-            )
-            raise typer.Exit(1)
-        payload_path = settings_config.payload_store.base_path
-        if not payload_path.exists():
-            typer.echo(f"Error: Payload directory not found: {payload_path}", err=True)
-            raise typer.Exit(1)
-        payload_store = FilesystemPayloadStore(payload_path)
+        binding = ready_binding(db, settings_config.payload_store)
+        payload_store = DiagnosticPayloadStore(db, binding.root, run_id=run_id, policy=payload_policy(settings_config.payload_store))
 
         from elspeth.contracts.coordination import mint_worker_id
         from elspeth.core.audit_export_content_store import create_audit_export_content_store
@@ -3988,6 +4171,7 @@ def export_resume(
                 settings_config,
                 make_sink_factory(settings_config),
                 payload_store=payload_store,
+                payload_binding=binding,
                 audit_export_content_store=audit_export_content_store,
                 audit_export_content_store_resolver=audit_export_content_store_resolver,
                 worker_id=mint_worker_id(run_id),
@@ -4032,6 +4216,9 @@ def export_resume(
             typer.echo(json_module.dumps({**export_info, "export_status": "completed", "resumed": True}, indent=2))
         else:
             typer.echo(f"Export resumed successfully for run {run_id}: export status is now 'completed'.")
+    except PayloadLedgerError as e:
+        _emit_payload_error(e, output_format)
+        raise typer.Exit(1) from e
     finally:
         import sys
 
@@ -4113,7 +4300,7 @@ def abandon(
     if output_format == "json":
         route_elspeth_logs_to_stderr()
 
-    from elspeth.core.landscape import LandscapeDB
+    from elspeth.core.payload_ledger.inspection import run_requires_payload_binding
     from elspeth.engine.orchestrator.abandon import abandon_leaderless_run, inspect_leaderless_run
 
     settings_path = Path(settings_file).expanduser() if settings_file else Path("settings.yaml")
@@ -4153,7 +4340,7 @@ def abandon(
         raise typer.Exit(1) from None
 
     try:
-        db = LandscapeDB.from_url(db_url, passphrase=passphrase, create_tables=False)
+        db = _open_recovery_landscape(settings_config, db_url=db_url, passphrase=passphrase, execute=execute)
     except Exception as e:
         typer.echo(f"Error connecting to database: {e}", err=True)
         raise typer.Exit(1) from None
@@ -4233,7 +4420,11 @@ def abandon(
             raise typer.Exit(1) from error
 
         try:
-            outcome = abandon_leaderless_run(db, run_id, on_seat_release_error=report_seat_release_error)
+            binding = ready_binding(db, settings_config.payload_store) if run_requires_payload_binding(db, run_id) else None
+            outcome = abandon_leaderless_run(db, run_id, payload_binding=binding, on_seat_release_error=report_seat_release_error)
+        except PayloadLedgerError as e:
+            _emit_payload_error(e, output_format)
+            raise typer.Exit(1) from None
         except WriteLockHeldError as e:
             _emit_write_lock_held(e, output_format)
             raise typer.Exit(1) from e
@@ -4489,6 +4680,7 @@ def join(
         from elspeth.core.rate_limit import RateLimitRegistry
         from elspeth.telemetry import create_telemetry_manager
 
+        binding = ready_binding(db, settings_config.payload_store)
         follower_concurrency_config = RuntimeConcurrencyConfig.from_settings(settings_config.concurrency)
         follower_rate_limit_registry = RateLimitRegistry(RuntimeRateLimitConfig.from_settings(settings_config.rate_limit))
         follower_telemetry_manager = create_telemetry_manager(RuntimeTelemetryConfig.from_settings(settings_config.telemetry))
@@ -4512,7 +4704,9 @@ def join(
         cleanup_pending_exc: BaseException | None = None
 
         try:
-            member_token = orchestrator.join_run(run_id, settings_config, config=pipeline_config, graph=execution_graph)
+            member_token = orchestrator.join_run(
+                run_id, settings_config, config=pipeline_config, graph=execution_graph, payload_binding=binding
+            )
         except JoinRefusedError as e:
             if output_format == "json":
                 import json as json_mod
@@ -4567,24 +4761,6 @@ def join(
                 typer.echo(f"Joined run {run_id} as follower {worker_id}")
                 typer.echo("Draining available work…")
 
-            # Get payload store.
-            from elspeth.core.payload_store import FilesystemPayloadStore
-
-            if settings_config.payload_store.backend != "filesystem":
-                typer.echo(
-                    f"Error: Unsupported payload store backend '{settings_config.payload_store.backend}'. "
-                    f"Only 'filesystem' is currently supported.",
-                    err=True,
-                )
-                raise typer.Exit(1)
-
-            payload_path = settings_config.payload_store.base_path
-            if not payload_path.exists():
-                typer.echo(f"Error: Payload directory not found: {payload_path}", err=True)
-                raise typer.Exit(1)
-
-            payload_store = FilesystemPayloadStore(payload_path)
-
             # Open a per-worker journal-enabled DB handle when JSONL journaling is
             # configured.  We open a *second* handle (with the per-worker suffix) so
             # the follower writes to its own distinct file alongside the leader.
@@ -4610,8 +4786,17 @@ def join(
             # Build and run the follower processor.
             from elspeth.contracts.config import RuntimeRetryConfig
             from elspeth.contracts.plugin_context import PluginContext
+            from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+            from elspeth.core.payload_ledger.member import member_payload_store
             from elspeth.engine.orchestrator.follower import build_follower_processor
 
+            payload_store = member_payload_store(
+                active_db,
+                binding=binding,
+                member_token=member_token,
+                dependencies=PayloadDependencyPlan.from_graph(execution_graph),
+                policy=payload_policy(settings_config.payload_store),
+            )
             factory = RecorderFactory(active_db, payload_store=payload_store)
 
             follower_proc = build_follower_processor(
@@ -4774,6 +4959,9 @@ def join(
         else:
             typer.echo(f"\nJoined run {run_id} as follower {worker_id}; {departure}.")
 
+    except PayloadLedgerError as e:
+        _emit_payload_error(e, output_format)
+        raise typer.Exit(1) from e
     except contract_errors.TIER_1_ERRORS as e:
         if output_format == "json":
             import json as json_mod
@@ -5135,6 +5323,7 @@ def health(
 
 @app.command(cls=ElspethCommand)
 def web(
+    ctx: typer.Context,
     port: int = typer.Option(8451, help="Port to listen on"),
     host: str = typer.Option("127.0.0.1", help="Host to bind to"),
     auth: str | None = typer.Option(None, help="Auth provider: local, oidc, entra, vanguard, google"),
@@ -5195,6 +5384,12 @@ def web(
             err=True,
         )
         raise typer.Exit(1) from None
+
+    options = ctx.find_root().obj
+    if type(options) is _LaunchOptions and options.managed:
+        if reload or auth is not None:
+            raise click.ClickException("Managed activation requires a single process and the enrolled provider.")
+        _enter_managed_web(ctx)
 
     uvicorn.run(
         "elspeth.web.app:create_app",

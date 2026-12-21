@@ -7,11 +7,12 @@ the deployment-profile reporter or claim the maintained AWS composition.
 from __future__ import annotations
 
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 
 import pytest
 from sqlalchemy import select
-from tests.fixtures.landscape import leader_coordination_token
+from tests.e2e.recovery.test_barrier_process_death_matrix import _new_barrier_factory, _resume_barrier_factory
 from tests.fixtures.plugins import CollectSink
 from tests.helpers.postgres_target import postgres_test_target
 from tests.integration.pipeline.test_aggregation_recovery import (
@@ -27,20 +28,16 @@ from tests.integration.pipeline.test_barrier_intake_dispositions import (
     _branch_token,
     _coalesce_processor,
     _real_coalesce_executor,
-    _usurp_seat,
     _work_item_row,
 )
 
-from elspeth.contracts import NodeType, RunStatus
+from elspeth.contracts import RunStatus
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
 from elspeth.contracts.enums import FrameKind
-from elspeth.contracts.hashing import CANONICAL_VERSION
 from elspeth.contracts.scheduler import TokenWorkStatus
-from elspeth.contracts.schema import SchemaConfig
 from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
 from elspeth.core.config import CheckpointSettings
 from elspeth.core.landscape import LandscapeDB
-from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import (
     aggregation_results_table,
     batches_table,
@@ -63,29 +60,20 @@ def postgres_url() -> Iterator[str]:
         yield postgres_url
 
 
+@pytest.fixture(scope="module")
+def payload_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The module shares one Landscape and its registered payload root."""
+    return tmp_path_factory.mktemp("barrier-payloads") / "payloads"
+
+
 @pytest.mark.timeout(120)
 def test_postgres_recovers_completed_coalesce_effect_without_remerge(
     postgres_url: str,
-    tmp_path: Any,
+    payload_root: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     db = LandscapeDB.from_url(postgres_url)
-    factory = RecorderFactory(db, payload_store=FilesystemPayloadStore(tmp_path / "payloads"))
-    factory.run_lifecycle.begin_run(
-        config={},
-        canonical_version=CANONICAL_VERSION,
-        run_id="test-run",
-        leader_worker_id="seeder",
-    )
-    factory.data_flow.register_node(
-        coordination_token=leader_coordination_token(factory, "test-run"),
-        plugin_name="test-source",
-        node_type=NodeType.SOURCE,
-        plugin_version="1.0",
-        config={},
-        node_id="source-0",
-        schema_config=SchemaConfig.from_dict({"mode": "observed"}),
-    )
+    factory = _new_barrier_factory(db, str(payload_root))
     clock = MockClock(start=_T0)
     executor_a = _real_coalesce_executor(factory, clock, policy="require_all")
 
@@ -107,7 +95,7 @@ def test_postgres_recovers_completed_coalesce_effect_without_remerge(
     assert _work_item_row(db, "tok-branch-a")["status"] == TokenWorkStatus.BLOCKED.value
     assert _work_item_row(db, "tok-branch-b")["status"] == TokenWorkStatus.BLOCKED.value
 
-    _usurp_seat(db)
+    factory = _resume_barrier_factory(db, str(payload_root), takeover=True)
     executor_b = _real_coalesce_executor(factory, clock, policy="require_all")
     _coalesce_processor(
         factory,
@@ -131,12 +119,12 @@ def test_postgres_recovers_completed_coalesce_effect_without_remerge(
 @pytest.mark.timeout(120)
 def test_postgres_recovers_committed_aggregation_result_without_plugin_replay(
     postgres_url: str,
-    tmp_path: Any,
+    payload_root: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """PostgreSQL uses the epoch-32 receipt at the pre-expansion death seam."""
     db = LandscapeDB.from_url(postgres_url)
-    payload_store = FilesystemPayloadStore(tmp_path / "aggregation-payloads")
+    payload_store = FilesystemPayloadStore(payload_root)
     checkpoint_manager = CheckpointManager(db)
     source = _LoadCountingSource([{"value": 10}, {"value": 20}, {"value": 30}], on_success="batch_in")
     transform = _SumBatchTransform()
@@ -210,7 +198,7 @@ def test_postgres_recovers_committed_aggregation_result_without_plugin_replay(
 )
 def test_postgres_recovers_empty_and_passthrough_aggregation_receipts(
     postgres_url: str,
-    tmp_path: Any,
+    payload_root: Path,
     monkeypatch: pytest.MonkeyPatch,
     output_mode: str,
     expected_shape: str,
@@ -218,7 +206,7 @@ def test_postgres_recovers_empty_and_passthrough_aggregation_receipts(
 ) -> None:
     """PostgreSQL matches SQLite for the remaining epoch-32 receipt modes."""
     db = LandscapeDB.from_url(postgres_url)
-    payload_store = FilesystemPayloadStore(tmp_path / f"{output_mode}-payloads")
+    payload_store = FilesystemPayloadStore(payload_root)
     checkpoint_manager = CheckpointManager(db)
     source = _LoadCountingSource([{"value": 10}, {"value": 20}], on_success="batch_in")
     transform = _EmptyBatchTransform() if expected_shape == "empty" else _EnrichingPassthroughBatchTransform()
