@@ -1,4 +1,4 @@
-"""A complete field list is bound to one operation and one ordered result."""
+"""Error evidence has one ordinary limit; proven field lists and histories stay complete beside it."""
 
 from __future__ import annotations
 
@@ -7,17 +7,21 @@ from typing import Any
 
 import pytest
 
+from elspeth.contracts.credential_material import DEFAULT_CREDENTIAL_TRAVERSAL_POLICY
 from elspeth.contracts.errors import TransformErrorReason, TransformEvidenceViolation
-from elspeth.contracts.evidence_budget import MAX_EVIDENCE_BYTES, checked_evidence_json
+from elspeth.contracts.evidence_excerpt import MAX_EVIDENCE_BYTES
 from elspeth.contracts.evidence_fields_complete import CompleteFields
 from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.pending_decision import PendingDecisionKind
+from elspeth.contracts.recorded_error import envelope_diagnostic, read_transform_verdict
 from elspeth.contracts.results import TransformResult
 from elspeth.contracts.types import NodeID
 from elspeth.core.landscape.data_flow.serialization import record_transform_reason
 from elspeth.engine.executors.transform import record_transform_error_with_routing
 from tests.fixtures.executors import _make_factory, _make_token, _make_transform
 from tests.fixtures.factories import make_context
+
+_MAX_STRING = DEFAULT_CREDENTIAL_TRAVERSAL_POLICY.max_string_bytes
 
 
 def _missing() -> CompleteFields:
@@ -26,36 +30,12 @@ def _missing() -> CompleteFields:
     return proof
 
 
-def test_declared_proofs_bind_order_and_kind() -> None:
-    missing = _missing()
+def test_missing_keeps_declared_order_and_collisions_are_sorted() -> None:
+    assert _missing().category == "missing_field"
     collisions = CompleteFields.collisions(declared=frozenset({"z", "a", "unused"}), available=frozenset({"z", "a", "other"}))
-    assert collisions is not None and collisions.names == ("a", "z")
+    assert collisions is not None and (collisions.category, collisions.names) == ("field_collision", ("a", "z"))
     assert CompleteFields.missing(declared=("a",), available=frozenset({"a"})) is None
     assert CompleteFields.collisions(declared=frozenset({"a"}), available=frozenset({"b"})) is None
-    for category, proof in (("missing_field", missing), ("field_collision", collisions)):
-        assert proof.key == "fields"
-        assert proof.category == category
-        assert proof.array_json == canonical_json(proof.names)
-        assert proof.additional_bytes == len(b',"fields":') + len(proof.array_json.encode())
-
-
-@pytest.mark.parametrize(
-    "declared,available",
-    [
-        (["a"], frozenset()),
-        (("a",), {"a"}),
-        (("a", "a"), frozenset()),
-        (("a",), frozenset({1})),
-        ((1,), frozenset()),
-        (("private-example\ud800",), frozenset()),
-        (("Authorization: Bearer private-example",), frozenset()),
-    ],
-)
-def test_bad_declarations_or_unscannable_names_are_refused(declared: Any, available: Any) -> None:
-    with pytest.raises(TransformEvidenceViolation) as caught:
-        CompleteFields.missing(declared=declared, available=available)
-    assert caught.value.__cause__ is caught.value.__context__ is None
-    assert "private-example" not in str(caught.value)
 
 
 @pytest.mark.parametrize(
@@ -75,35 +55,17 @@ def test_wrong_order_category_or_member_rejected_at_construction(names: Any, cat
     reason: TransformErrorReason = {"reason": category}
     if names is not None:
         reason["fields"] = names
-    proof = _missing()
     with pytest.raises(TransformEvidenceViolation) as caught:
-        TransformResult.error(reason, complete_fields=proof)
+        TransformResult.error(reason, complete_fields=_missing())
     assert "private-example" not in str(caught.value)
 
 
-def test_error_cannot_reuse_a_success_proof_or_wrong_carrier() -> None:
-    success = CompleteFields("fields_added", ["a"], expected=("a",), authority=frozenset({"a"}))
-    candidates: tuple[Any, ...] = (success, object())
-    for bad in candidates:
-        with pytest.raises(TransformEvidenceViolation):
-            TransformResult.error({"reason": "missing_field", "fields": ["a"]}, complete_fields=bad)
+def test_success_and_foreign_carriers_are_refused() -> None:
+    foreign: Any = object()
+    with pytest.raises(TransformEvidenceViolation):
+        TransformResult.error({"reason": "missing_field", "fields": ["a"]}, complete_fields=foreign)
     with pytest.raises(TransformEvidenceViolation):
         TransformResult(status="success", row=None, rows=(), reason=None, success_reason={"action": "filtered"}, complete_fields=_missing())
-
-
-def test_success_proof_constructor_does_not_admit_an_error_field_key() -> None:
-    key: Any = "fields"
-    with pytest.raises(TransformEvidenceViolation):
-        CompleteFields(key, ["a"], expected=("a",), authority=frozenset({"a"}))
-
-
-def test_collision_proof_rejects_an_invalid_declaration_and_a_missing_field_reason() -> None:
-    bad: Any = frozenset({"a", 42})
-    with pytest.raises(TransformEvidenceViolation):
-        CompleteFields.collisions(declared=bad, available=frozenset({"a"}))
-    proof = CompleteFields.collisions(declared=frozenset({"a", "b"}), available=frozenset({"a"}))
-    with pytest.raises(TransformEvidenceViolation):
-        record_transform_reason({"reason": "missing_field", "fields": ["a"]}, complete_fields=proof)
 
 
 @pytest.mark.parametrize("change", ["order", "category", "extra", "type"])
@@ -111,7 +73,6 @@ def test_late_edit_refused_before_either_verdict_write(change: str) -> None:
     proof = _missing()
     reason: TransformErrorReason = {"reason": "missing_field", "fields": list(proof.names)}
     result = TransformResult.error(reason, complete_fields=proof)
-    assert result.complete_fields is proof
     if change == "order":
         reason["fields"].reverse()
     elif change == "category":
@@ -149,7 +110,7 @@ def test_late_edit_refused_before_either_verdict_write(change: str) -> None:
 
 
 @pytest.mark.parametrize("size", [512, 513, 4097])
-def test_ordinary_and_bound_fields_use_independent_limits(size: int) -> None:
+def test_only_a_proven_list_is_kept_past_the_width_limit(size: int) -> None:
     names = tuple(f"column_{i}" for i in reversed(range(size)))
     reason: TransformErrorReason = {"reason": "missing_field", "fields": list(names)}
     ordinary = json.loads(record_transform_reason(reason).text)
@@ -158,31 +119,93 @@ def test_ordinary_and_bound_fields_use_independent_limits(size: int) -> None:
     else:
         assert ordinary == reason
     proof = CompleteFields.missing(declared=names, available=frozenset())
-    assert proof is not None
     assert record_transform_reason(reason, complete_fields=proof).text == canonical_json(reason)
 
 
-def test_exact_ordinary_budget_plus_escaped_complete_increment() -> None:
+@pytest.mark.parametrize("name", ["Authorization: Bearer private-example", "private-example\ud800", "x" * (_MAX_STRING + 1)])
+def test_a_name_that_cannot_be_stored_as_itself_never_ends_the_run(name: str) -> None:
+    proof = CompleteFields.missing(declared=(name,), available=frozenset())
+    assert proof is not None
+    text = record_transform_reason({"reason": "missing_field", "fields": [name]}, complete_fields=proof).text
+    assert read_transform_verdict(text)["reason"] == "missing_field"
+    assert "private-example" not in text and len(text) < 1000
+
+
+def _filled(target: int, unit: str) -> TransformErrorReason:
+    """A reason whose canonical text is exactly ``target`` bytes, in strings under the per-string limit."""
+    parts = [unit * (200_000 // len(unit.encode())) for _ in range(5)]
+    parts.append("")
+    reason: TransformErrorReason = {"reason": "missing_field", "response": {"parts": parts}}
+    parts[-1] = "x" * (target - len(canonical_json(reason).encode()))
+    assert len(canonical_json(reason).encode()) == target
+    return reason
+
+
+@pytest.mark.parametrize("unit", ["a", "Ω", "漢"])
+def test_ordinary_limit_is_inclusive_and_counts_encoded_bytes(unit: str) -> None:
+    fits = _filled(MAX_EVIDENCE_BYTES, unit)
+    assert record_transform_reason(fits).text == canonical_json(fits)
+
+    over = record_transform_reason(_filled(MAX_EVIDENCE_BYTES + 1, unit)).text
+    verdict = read_transform_verdict(over)
+    assert verdict["reason"] == "missing_field"
+    assert envelope_diagnostic(verdict) == "EvidenceBudgetExceeded: detail withheld"
+
+
+def test_many_small_items_count_together() -> None:
+    small = [{"text": "Ω" * 200} for _ in range(500)]
+    reason: TransformErrorReason = {"reason": "missing_field", "response": {str(i): small for i in range(3)}}
+    assert record_transform_reason(reason).text == canonical_json(reason)
+    wide = [{"text": "Ω" * 500} for _ in range(500)]
+    assert len(canonical_json(wide).encode()) < MAX_EVIDENCE_BYTES
+    reason["response"] = {str(i): wide for i in range(3)}
+    assert envelope_diagnostic(read_transform_verdict(record_transform_reason(reason).text)) is not None
+
+
+@pytest.mark.parametrize("unit", ["a", "Ω"])
+def test_one_oversized_string_is_marked_and_its_siblings_survive(unit: str) -> None:
+    fits = unit * (_MAX_STRING // len(unit.encode()))
+    reason: TransformErrorReason = {"reason": "missing_field", "field": "kept", "error": fits}
+    assert record_transform_reason(reason).text == canonical_json(reason)
+    reason["error"] = fits + "x"
+    recorded = read_transform_verdict(record_transform_reason(reason).text)
+    assert recorded == {
+        "reason": "missing_field",
+        "field": "kept",
+        "error": {"__evidence_redacted__": "budget", "path": "/error"},
+    }
+
+
+def test_complete_fields_are_added_beside_a_full_ordinary_diagnostic() -> None:
     names = tuple(f'column_{i}_Ω"'.ljust(2100, "x") for i in range(513))
     proof = CompleteFields.missing(declared=names, available=frozenset())
-    assert proof is not None and proof.additional_bytes > MAX_EVIDENCE_BYTES
-    padding = ["\x00" * 40000] * 4
-    reason: TransformErrorReason = {"reason": "missing_field", "response": {"password": "private-example", "more": padding}}
-    remaining = MAX_EVIDENCE_BYTES - len(checked_evidence_json(reason).encode())
-    padding.append("x" * (remaining - 3))
-    assert len(checked_evidence_json(reason).encode()) == MAX_EVIDENCE_BYTES
+    assert len(canonical_json(names).encode()) > MAX_EVIDENCE_BYTES
+    reason = _filled(MAX_EVIDENCE_BYTES, "a")
     reason["fields"] = list(names)
     text = record_transform_reason(reason, complete_fields=proof).text
-    assert len(text.encode()) == MAX_EVIDENCE_BYTES + proof.additional_bytes
-    assert json.loads(text)["fields"] == list(names)
-    assert "private-example" not in text
-    padding[-1] += "x"
-    with pytest.raises(TransformEvidenceViolation):
-        record_transform_reason(reason, complete_fields=proof)
+    assert text == canonical_json(reason)
+    assert read_transform_verdict(text)["fields"] == list(names)
+    over = _filled(MAX_EVIDENCE_BYTES + 1, "a")
+    over["fields"] = list(names)
+    assert envelope_diagnostic(read_transform_verdict(record_transform_reason(over, complete_fields=proof).text)) is not None
 
 
-@pytest.mark.parametrize("sibling", [{"fields": [0] * 513}, {"__evidence_redacted__": "width", "path": "/response"}, {"x": float("nan")}])
-def test_complete_proof_cannot_exempt_a_sibling(sibling: dict[str, Any]) -> None:
-    reason: TransformErrorReason = {"reason": "missing_field", "fields": ["z", "a"], "response": sibling}
-    with pytest.raises(TransformEvidenceViolation):
-        record_transform_reason(reason, complete_fields=_missing())
+def test_complete_histories_are_kept_beside_ordinary_evidence() -> None:
+    attempts = [{"call_id": f"{i:036d}", "reason": "json_parse_failed"} for i in range(20_000)]
+    reason: Any = {"reason": "llm_call_failed", "error": "final attempt", "rejected_attempts": attempts}
+    text = record_transform_reason(reason).text
+    assert len(text.encode()) > MAX_EVIDENCE_BYTES
+    assert read_transform_verdict(text)["rejected_attempts"] == attempts
+    # The key alone earns nothing: a record of any other shape is ordinary.
+    reason["rejected_attempts"] = [{**entry, "note": "x"} for entry in attempts]
+    assert json.loads(record_transform_reason(reason).text)["rejected_attempts"] == {
+        "__evidence_redacted__": "width",
+        "path": "/rejected_attempts",
+    }
+
+
+def test_a_proven_list_exempts_only_itself() -> None:
+    reason: TransformErrorReason = {"reason": "missing_field", "fields": ["z", "a"], "response": {"fields": [0] * 513}}
+    recorded = json.loads(record_transform_reason(reason, complete_fields=_missing()).text)
+    assert recorded["fields"] == ["z", "a"]
+    assert recorded["response"]["fields"] == {"__evidence_redacted__": "width", "path": "/response/fields"}

@@ -62,6 +62,7 @@ from elspeth.contracts.call_data import CallPayload
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import CollectorGroupFailureReason
 from elspeth.contracts.errors import AuditIntegrityError, ExecutionError, RecordedReason, TransformErrorReason
+from elspeth.contracts.evidence_fields_complete import CompleteFields
 from elspeth.contracts.row_data import CallDataResult
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.schema_contract import PipelineRow
@@ -1583,6 +1584,7 @@ class ExecutionRepository:
         trigger_type: TriggerType,
         members: Sequence[tuple[TokenRef, PipelineRow]],
         reason: TransformErrorReason,
+        complete_fields: CompleteFields | None = None,
         destination: str,
         divert_edge_id: str | None,
         duration_ms: float,
@@ -1626,7 +1628,7 @@ class ExecutionRepository:
                 f"aggregation failure verdict destination {destination!r} disagrees with its DIVERT edge {divert_edge_id!r}: "
                 "a named on_error sink routes along exactly one DIVERT edge, and discard along none"
             )
-        recorded_reason = record_transform_reason(reason)
+        recorded_reason = record_transform_reason(reason, complete_fields=complete_fields)
         divert_event = (
             self.node_states.prepare_routing_event(
                 state_id,

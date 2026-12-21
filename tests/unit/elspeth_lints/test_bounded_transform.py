@@ -13,7 +13,8 @@ from elspeth_lints.core.cli import _run_check
 from elspeth_lints.core.protocols import Finding, RuleContext
 from elspeth_lints.core.registry import RuleRegistry
 from elspeth_lints.rules.audit_evidence.bounded_transform import RULE
-from elspeth_lints.rules.audit_evidence.bounded_transform.rule import inspect_root, inspect_tree
+from elspeth_lints.rules.audit_evidence.bounded_transform.baseline import UNPROVED_SITES
+from elspeth_lints.rules.audit_evidence.bounded_transform.rule import inspect_root, inspect_tree, unproved_counts
 
 
 def test_registered_bounded_transform() -> None:
@@ -37,8 +38,6 @@ def _check(source: str) -> list[Finding]:
         "R('error', None, raw)",
         "R.error(**kw)",
         "R.unchecked(row, success_reason={'action':'ok'})",
-        "R.error({'reason':'x','__evidence_redacted__': 0})",
-        "R.error({'reason':'x','duplicate': 0, 'duplicate': 1})",
         "from .result import TransformResult as Alias\nAlias.error(raw)",
         "def make() -> 'TransformErrorReason':\n    return response.json()",
         "f = result.success_reason['metadata'].update\nf(raw)",
@@ -59,9 +58,6 @@ def _check(source: str) -> list[Finding]:
         "R.error({'reason':'bad','field': excerpt_text(response.json())})",
         "R.error({'reason':'bad','field': describe_value(row)})",
         "R.error({'reason':'bad','field': str(response)[:200]})",
-        "R.error({'reason':'bad','value': 9007199254740992})",
-        "R.error({'reason':'bad','value': 1e999})",
-        r"R.error({'reason':'bad','value': '\ud800'})",
         "m = {'reason': 'bad'}\nm.update(details)\nR.error(m)",
         "m = {'action':'ok'}\nR.success(row, success_reason=m)\nm['metadata'] = raw",
         "result.reason['later'] = response",
@@ -97,361 +93,72 @@ if result.reason is not None:
     )
 
 
-@pytest.mark.parametrize(
-    "body",
-    [
-        "return R.error({'reason': CODE, 'cause': 'missing' if unknown else 'empty'})",
-        "reason = {'reason': CODE}\nreason['count'] = 3\nreturn R.error(reason)",
-        "fields = ['first', CODE]\nreturn R.success(row, success_reason={'action':'ok','fields_added':fields})",
-        "data = {'count': 1}\ninfo = {'action':'ok'}\ninfo['metadata'] = data\nreturn R.success(row, success_reason=info)",
-        "return R.error({'reason':CODE, 'count':len((row, unknown))})",
-        "for i in range(4):\n    return R.error({'reason':CODE, 'row_index': i})",
-        "for i, value in enumerate([row, unknown]):\n    return R.error({'reason':CODE, 'row_index':i})",
-        "if type(index) is int and 0 <= index < 9007199254740992:\n    return R.error({'reason':CODE, 'row_index':index})",
-        "count = len(rows)\nif count <= 4096:\n    return R.error({'reason':CODE, 'count':count})",
-    ],
-)
-def test_closed_local_assembly_and_bounded_scalars(body: str) -> None:
-    import textwrap
-
-    source = "CODE: Final = 'invalid'\ndef unrelated(CODE):\n    return CODE\ndef process(row, rows, index):\n"
-    assert _check(source + textwrap.indent(body, "    ")) == []
-
-
-@pytest.mark.parametrize(
-    "body",
-    [
-        "m={'reason':'x'}\nm['extra']=raw\nreturn R.error(m)",
-        "m={'reason':'x'}\nif condition:\n    m['extra']=raw\nreturn R.error(m)",
-        "m={'reason':'x'}\nother=m\nother['x']=raw\nreturn R.error(m)",
-        "m={'reason':'x'}\nother(m)\nreturn R.error(m)",
-        "m={'reason':'x'}\nm['extra']=1\nm['extra']=raw\nreturn R.error(m)",
-        "m={'reason':'x'}\nr=R.error(m)\nm['extra']=raw\nreturn r",
-        "m={'reason':'x'}\nm.update(raw)\nreturn R.error(m)",
-        "m={'reason':'x'}\nif condition:\n    m=raw\nreturn R.error(m)",
-        "m={'reason':'x'}\ndef late():\n    m['late']=raw\nreturn R.error(m)",
-        "m={'action':'x','metadata':{}}\nm['metadata']['later']=raw\nreturn R.success(row,success_reason=m)",
-        "m={'action':'x'}\nfields=[]\nm['fields_added']=fields\nfields.append(raw)\nreturn R.success(row,success_reason=m)",
-        "return R.error({'reason':'x','count':len(rows)})",
-        "len = fake\nreturn R.error({'reason':'x','count':len([row])})",
-        "if type(index) is int and 0 <= index < 9007199254740993:\n    return R.error({'reason':'x','row_index':index})",
-        "if type(index) is int and 0 <= index <= 100:\n    index=raw\n    return R.error({'reason':'x','row_index':index})",
-        "if type(index) is int and 0 <= index <= 100:\n    pass\nelse:\n    return R.error({'reason':'x','row_index':index})",
-        "if type(index) is int and 0 <= index <= 100:\n    pass\nreturn R.error({'reason':'x','row_index':index})",
-        "if 0 <= index < 10:\n    return R.error({'reason':'x','row_index':index})",
-        "for i in range(9007199254740993):\n    return R.error({'reason':'x','row_index':i})",
-        "for i, item in enumerate(rows):\n    return R.error({'reason':'x','row_index':i})",
-        "for i in range(2):\n    i=raw\n    return R.error({'reason':'x','row_index':i})",
-        "return R.error({'reason':'x', **sample_row_errors(('bad', indices))})",
-        "return R.error({'reason': 'a' if flag else raw})",
-    ],
-)
-def test_unresolved_local_paths_stay_visible(body: str) -> None:
-    import textwrap
-
-    assert _check("def process(row, rows, index: int):\n" + textwrap.indent(body, "    "))
-
-
-@pytest.mark.parametrize(
-    "source",
-    [
-        "CODE = 9007199254740992",
-        "CODE = ['x']",
-        "CODE = 'x'\nCODE = response",
-        "CODE = 'x'\nif condition:\n    CODE = response",
-        "CODE = 'x'\nfrom plugin import CODE",
-        "CODE = 'x'\ndef change():\n    global CODE\n    CODE = raw",
-        "CODE = 'x'\nfrom plugin import *",
-    ],
-)
-def test_unproven_module_values_are_rejected(source: str) -> None:
-    assert _check(source + "\ndef process():\n    return R.error({'reason':CODE})")
-
-
-def test_shadowed_constant_does_not_contaminate_siblings() -> None:
-    findings = _check("""
-CODE = "invalid"
-def safe():
-    return R.error({'reason':CODE})
-def unsafe(CODE):
-    return R.error({'reason':CODE})
+def test_values_the_source_bounds_are_clean() -> None:
+    assert (
+        _check("""
+from elspeth.contracts.evidence_excerpt import describe_value, excerpt_text as short
+R.error({'reason': 'invalid', 'error': short(str(exc)), 'details': [describe_value('f', int, value)], 'row_count': len(rows)})
+R.error({'reason': 'invalid', 'cause': 'missing' if unknown else short(text)})
 """)
-    assert [f.line for f in findings] == [7]
-
-
-@pytest.mark.parametrize(
-    "source",
-    [
-        "from elspeth.contracts.evidence_excerpt import evidence_count as size\nR.error({'reason':'bad','batch_size':size(len(rows))})",
-        "import elspeth.contracts.evidence_excerpt as ev\nR.error({'reason':'bad','query_index':ev.evidence_index(value=2)})",
-        "from elspeth.contracts import evidence_excerpt as ev\nR.success(row,success_reason={'action':'ok','queries_completed':ev.evidence_count(len(entries))})",
-        "import elspeth.contracts.evidence_excerpt\nR.error({'reason':'bad','field':elspeth.contracts.evidence_excerpt.evidence_field(field=name)})",
-        "from elspeth.contracts.evidence_excerpt import describe_value as describe\nR.error({'reason':'bad','response':describe('key',str,response.json(),row_index=0)})",
-        "from elspeth.contracts.evidence_excerpt import evidence_fields\nR.error({'reason':'bad','response':evidence_fields(sorted(normalized))})",
-        "from elspeth.contracts.evidence_excerpt import evidence_fields\nR.success(row,success_reason={'action':'ok','metadata':{'field_sample':evidence_fields(['a', name])}})",
-        "from elspeth.contracts.evidence_excerpt import excerpt_text as clean\ndef process(text):\n    if type(text) is str:\n        return R.error({'reason':'bad','message':clean(text)})",
-        "from elspeth.contracts.evidence_excerpt import excerpt_text\ndef other(excerpt_text): pass\nR.error({'reason':'bad','body_preview':excerpt_text(value='bounded')})",
-        "from elspeth.contracts.evidence_excerpt import evidence_count\ndef f():\n    data = {'reason':'bad'}\n    data['count'] = evidence_count(len(rows))\n    return R.error(data)",
-        "from elspeth.contracts.evidence_excerpt import evidence_type\nR.error({'reason':'bad','actual_type':evidence_type(row)})",
-        "from elspeth.contracts.evidence_excerpt import evidence_type_name\nR.error({'reason':'bad','actual_type':evidence_type_name(name=label)})",
-        "from elspeth.contracts.evidence_excerpt import evidence_count\ns: TransformSuccessReason = {'action':'ok','metadata':{'count':evidence_count(len(rows))}}",
-        "from elspeth.contracts.evidence_excerpt import evidence_count\ndef make() -> 'TransformSuccessReason':\n    return {'action':'ok','queries_completed':evidence_count(len(entries))}",
-    ],
-)
-def test_owned_diagnostic_helpers_only_in_matching_positions(source: str) -> None:
-    assert _check(source) == []
-
-
-@pytest.mark.parametrize(
-    "source",
-    [
-        "R.error({'reason':'bad', 'query_index':ev.evidence_count(len(rows))})",
-        "R.error({'reason':'bad', 'count':ev.evidence_index(1)})",
-        "s: TransformSuccessReason = {'action':'ok','field':ev.evidence_field('x')}",
-        "def f() -> TransformSuccessReason | TransformErrorReason:\n    return {'reason':'bad','field':ev.evidence_field('x')}",
-        "def f() -> TransformSuccessReason:\n    return {'action':'ok','response':ev.describe_value('x',str,row)}",
-        "R.error({'reason':'bad','actual_type':ev.evidence_type_name(value=label)})",
-        "R.error({'reason':'bad','field':ev.evidence_type(row)})",
-        "def change():\n    ev.evidence_count=other\nR.error({'reason':'bad','count':ev.evidence_count(2)})",
-        "def change():\n    import elspeth.contracts.evidence_excerpt as local\n    local.evidence_count=other\nR.error({'reason':'bad','count':ev.evidence_count(2)})",
-        "def change():\n    global ev\n    ev.evidence_count=other\nfrom elspeth.contracts.evidence_excerpt import evidence_count\nR.error({'reason':'bad','count':evidence_count(2)})",
-        "import elspeth.contracts.evidence_excerpt as d, rogue as d\nR.error({'reason':'bad','count':d.evidence_count(2)})",
-        "R.error({'reason':'bad', 'count':ev.evidence_count(response.json())})",
-        "R.error({'reason':'bad', 'count':ev.evidence_count(True)})",
-        "R.error({'reason':'bad', 'count':ev.evidence_count(-1)})",
-        "R.error({'reason':'bad', 'count':ev.evidence_count(9007199254740992)})",
-        "R.error({'reason':'bad', 'count':ev.evidence_count(**args)})",
-        "R.error({'reason':'bad', 'count':ev.evidence_count(0, value=1)})",
-        "R.error({'reason':ev.excerpt_text('bad')})",
-        "R.error({'reason':'bad','flight_id':ev.excerpt_text('doc')})",
-        "R.error({'reason':'bad','field':ev.excerpt_text('doc')})",
-        "R.error({'reason':'bad','message':ev.excerpt_text(response.json())})",
-        "R.error({'reason':'bad','response':ev.describe_value('x',str,row,row_index=-1)})",
-        "R.error({'reason':'bad','response':ev.describe_value('x',str,row,details=raw)})",
-        "R.error({'reason':'bad','response':ev.evidence_fields(response.json())})",
-        "R.error({'reason':'bad', **ev.describe_value('x',str,row)})",
-        "R.success(row,success_reason={'action':'ok','fields_added':ev.evidence_fields(['x'])})",
-        "R.success(row,success_reason={'action':'ok','metadata':{'quarantined_indices':[ev.evidence_index(0)]}})",
-        "R.success(row,success_reason={'action':'ok','metadata':{'bucket_region_verification':{'field':ev.evidence_field('f')}}})",
-        "R.error({'reason':'bad','count':ev.evidence_count(len(rows)),'other':raw})",
-        "ev.evidence_count = fake\nR.error({'reason':'bad','count':ev.evidence_count(2)})",
-        "alias = ev\nalias.evidence_count = fake\nR.error({'reason':'bad','count':ev.evidence_count(2)})",
-        "ev = fake\nR.error({'reason':'bad','count':ev.evidence_count(2)})",
-        "def f(ev):\n    return R.error({'reason':'bad','count':ev.evidence_count(2)})",
-        "def f():\n    if flag:\n        ev = fake\n    return R.error({'reason':'bad','count':ev.evidence_count(2)})",
-        "def f(len):\n    return R.error({'reason':'bad','count':ev.evidence_count(len(rows))})",
-        "def f(text: str):\n    return R.error({'reason':'bad','message':ev.excerpt_text(text)})",
-        "def f(text):\n    if type(text) is str:\n        text = raw\n        return R.error({'reason':'bad','message':ev.excerpt_text(text)})",
-        "from rogue import evidence_count\nR.error({'reason':'bad','count':evidence_count(2)})",
-        "from elspeth.contracts.evidence_excerpt import evidence_count as safe\nsafe=other\nR.error({'reason':'bad','count':safe(2)})",
-        "def f():\n    d={'reason':'bad','response':ev.evidence_fields(['a'])}\n    d['response']['fields'].append(raw)\n    return R.error(d)",
-    ],
-)
-def test_unproved_helper_or_diagnostic_destination_is_rejected(source: str) -> None:
-    assert _check("import elspeth.contracts.evidence_excerpt as ev\n" + source)
-
-
-def _batch_checks(body: str) -> list[Finding]:
-    import textwrap
-
-    return _check(
-        "import elspeth.contracts.evidence_excerpt as ev\ndef f(rows, missing, raw, number: int):\n" + textwrap.indent(body, "    ")
+        == []
     )
 
 
 @pytest.mark.parametrize(
-    "body",
+    "prefix,value",
     [
-        "return R.error({'reason':'bad','skipped_count':ev.evidence_count(len(rows)+len(missing))})",
-        "n=len(rows)\nreturn R.error({'reason':'bad','valid_count':ev.evidence_count(n)})",
-        "n=ev.evidence_count(len(rows))\nreturn R.success(row,success_reason={'action':'ok','metadata':{'quarantined_count':n}})",
-        "return R.error({'reason':'bad','collisions_omitted':ev.evidence_count(len(missing))})",
-        "return R.error({'reason':'bad','rows_skipped':ev.evidence_count(len(missing))})",
-        "return R.success(row,success_reason={'action':'ok','metadata':{'quarantined_omitted':ev.evidence_count(1)}})",
-        "name=ev.evidence_field(raw)\nreturn R.error({'reason':'bad','group_by':name})",
-        "m={'reason':'bad'}\nif raw is not None:\n    m['group_by']=ev.evidence_field(raw)\nreturn R.error(m)",
-        "if raw:\n    m: TransformErrorReason={'reason':'bad','batch_size':ev.evidence_count(len(rows))}\n    return R.error(m)",
-        "for row in rows:\n    if row:\n        check(row)\n        m={'reason':'bad','field':ev.evidence_field(row)}\n        return R.error(m)",
-        "for i, row in enumerate(rows):\n    return R.error({'reason':'bad','row_errors':[{'row_index':ev.evidence_index(i),'reason':'invalid'}]})",
-        "for i, row in enumerate(rows):\n    return R.error({'reason':'bad','response':ev.describe_value('f',str,row,row_index=i)})",
-        "return R.error({'reason':'bad','skipped_non_finite_indices':[ev.evidence_index(0)]})",
-        "return R.error({'reason':'bad','expected':ev.evidence_type(raw),'actual_type':ev.evidence_type_name(label)})",
-        "return R.error({'reason':'bad','error':f'expected {ev.evidence_type(rows)}, received {ev.evidence_type(raw)}'})",
-        "return R.error({'reason':'bad','expected':f'at most {ev.evidence_count(len(rows))} rows'})",
-        "if type(raw) is str:\n    return R.error({'reason':'bad','expected':ev.excerpt_text(raw)})",
-        "return R.error({'reason':'bad','response':ev.evidence_fields(sorted(names))})",
+        ("", "excerpt_text(text)"),
+        ("from other import excerpt_text", "excerpt_text(text)"),
+        ("from elspeth.contracts.evidence_excerpt import excerpt_text\ndef excerpt_text(x):\n    return x", "excerpt_text(text)"),
+        ("from elspeth.contracts.evidence_excerpt import excerpt_text\nexcerpt_text = str", "excerpt_text(text)"),
+        ("from elspeth.contracts.evidence_excerpt import excerpt_text", "excerpt_text(text) + text"),
+        ("from elspeth.contracts.evidence_excerpt import excerpt_text", "[excerpt_text(t) for t in texts]"),
+        ("len = fake", "len(rows)"),
+        ("", "str(text)[:200]"),
     ],
 )
-def test_batch_helper_provenance(body: str) -> None:
-    assert _batch_checks(body) == []
+def test_only_the_shared_helpers_prove_a_dynamic_value(prefix: str, value: str) -> None:
+    assert _check(f"{prefix}\nR.error({{'reason': 'invalid', 'error': {value}}})")
 
 
-@pytest.mark.parametrize(
-    "body",
-    [
-        "return R.error({'reason':'bad','count':ev.evidence_count(len(rows) + raw)})",
-        "return R.error({'reason':'bad','count':len(rows) + len(missing)})",
-        "return R.error({'reason':'bad','count':ev.evidence_count(len(rows) - len(missing))})",
-        "return R.error({'reason':'bad','count':ev.evidence_count(number)})",
-        "return R.error({'reason':'bad','count':ev.evidence_count(raw.count)})",
-        "n=len(rows)\nn=raw\nreturn R.error({'reason':'bad','valid_count':ev.evidence_count(n)})",
-        "n=len(rows)\nreturn R.error({'reason':'bad','query_index':ev.evidence_index(n)})",
-        "len=raw\nreturn R.error({'reason':'bad','skipped_count':ev.evidence_count(len(rows)+len(missing))})",
-        "n=ev.evidence_count(len(rows))\nreturn R.error({'reason':'bad','field':n})",
-        "name=ev.evidence_field(raw)\nreturn R.error({'reason':'bad','batch_id':name})",
-        "m={'reason':'bad'}\nif raw:\n    m['group_by']=ev.evidence_field(raw)\nelse:\n    m['group_by']=raw\nreturn R.error(m)",
-        "m={'reason':'bad'}\nif raw:\n    m['group_by']=ev.evidence_field(raw)\n    m['later']=raw\nreturn R.error(m)",
-        "if raw:\n    m={'reason':'bad'}\n    m['later']=raw\n    return R.error(m)",
-        "if raw:\n    m:TransformErrorReason={'reason':'bad'}\n    return R.error(retryable=(m:=raw),reason=m)",
-        "if raw:\n    m:TransformErrorReason={'reason':'bad'}\n    return R.error(retryable=mutate(m),reason=m)",
-        "m={'reason':'bad'}\nif raw:\n    m['field']=ev.evidence_field(raw)\nresult=R.error(m)\nif missing:\n    m['other']=raw\nreturn result",
-        "for i, row in enumerate(*raw):\n    return R.error({'reason':'bad','row_errors':[{'row_index':ev.evidence_index(i)}]})",
-        "for i, row in enumerate(rows):\n    return R.error({'reason':'bad','row_errors':[{'row_index':i}]})",
-        "return R.error({'reason':'bad','row_errors':[{'row_index':ev.evidence_index(number)}]})",
-        "return R.success(row, success_reason={'action':'ok','metadata':{'quarantined_indices':[ev.evidence_index(0)]}})",
-        "if raw:\n    m={'reason':'bad'}\nelse:\n    m=raw\nreturn R.error(m)",
-        "for i, row in enumerate(rows):\n    i=raw\n    return R.error({'reason':'bad','row_errors':[{'row_index':ev.evidence_index(i)}]})",
-        "enumerate=raw\nfor i, row in enumerate(rows):\n    return R.error({'reason':'bad','row_errors':[{'row_index':ev.evidence_index(i)}]})",
-        "for i, row in enumerate(rows, raw):\n    return R.error({'reason':'bad','row_errors':[{'row_index':ev.evidence_index(i)}]})",
-        "return R.error({'reason':'bad','row_errors':{'[]':{'row_index':ev.evidence_index(0)}}})",
-        "return R.error({'reason':'bad','error':f'{ev.evidence_type(raw)} {raw}'})",
-        "return R.error({'reason':'bad','error':f'{ev.evidence_type(raw):999999}'})",
-        "return R.error({'reason':'bad','error':f'{ev.evidence_type(raw)!r}'})",
-        "return R.error({'reason':'bad','expected':ev.excerpt_text(str(response.json()))})",
-        "sample=ev.evidence_fields(sorted(names))\nsample['fields'].append(raw)\nreturn R.error({'reason':'bad','response':sample})",
-    ],
-)
-def test_batch_helper_insufficient_provenance(body: str) -> None:
-    assert _batch_checks(body)
+def _findings(root: Path) -> list[Finding]:
+    return list(RULE.analyze(ast.Module(body=[], type_ignores=[]), root, RuleContext(root=root)))
 
 
-def test_batch_formatted_diagnostics_charge_utf8_and_owned_labels() -> None:
-    from elspeth.contracts.credential_material import DEFAULT_CREDENTIAL_TRAVERSAL_POLICY as policy
-    from elspeth.contracts.evidence_excerpt import _LABELS
-    from elspeth_lints.rules.audit_evidence.bounded_transform.diagnostics import _TYPE_LABEL_BYTES
+def _shipped_copy(tmp_path: Path) -> Path:
+    import shutil
 
-    assert max(len(label.encode()) for label, _ in _LABELS) <= _TYPE_LABEL_BYTES
-    remaining = policy.max_string_bytes - _TYPE_LABEL_BYTES - 16
-    prefix = "é" * (remaining // 2) + "x" * (remaining % 2)
-
-    def check(extra: str) -> list[Finding]:
-        return _batch_checks(
-            "return R.error({'reason':'bad','error':f'" + prefix + extra + "{ev.evidence_type(raw)}{ev.evidence_count(len(rows))}'})"
-        )
-
-    assert check("") == []
-    assert check("x")
+    root = Path(__file__).resolve().parents[3] / "src/elspeth/plugins"
+    shutil.copytree(
+        root, tmp_path / "plugins", ignore=lambda folder, names: [n for n in names if not (n.endswith(".py") or Path(folder, n).is_dir())]
+    )
+    return tmp_path
 
 
-def test_helper_records_consume_the_enclosing_node_budget() -> None:
-    prefix = "import elspeth.contracts.evidence_excerpt as ev\n"
-    sample = "ev.evidence_fields(sorted(names))"
-
-    # Every sample may require all 512 labels plus its root, list and two counts.
-    def check(extra: int) -> list[Finding]:
-        padding = [[0] * 510 for _ in range(7)]
-        padding[0].extend([0] * extra)
-        return _check(prefix + "R.error({'reason':'bad','response':" + sample + ",'padding':" + repr(padding) + "})")
-
-    assert check(0) == []
-    assert check(1)
+def test_shipped_plugins_match_the_baseline() -> None:
+    root = Path(__file__).resolve().parents[3] / "src/elspeth"
+    assert {name: count for name, count in unproved_counts(root).items() if count} == UNPROVED_SITES
+    assert _findings(root) == []
 
 
-_SAMPLE_IMPORT = "from elspeth.plugins.transforms._batch_row_types import sample_row_errors as sample\n"
+@pytest.mark.parametrize("name", ["transforms/batch_stats.py", "transforms/passthrough.py"])
+def test_a_new_unproved_producer_in_a_shipped_file_is_reported(tmp_path: Path, name: str) -> None:
+    root = _shipped_copy(tmp_path)
+    path = root / "plugins" / name
+    path.write_text(path.read_text() + "\n\ndef added(raw):\n    return TransformResult.error({'reason': 'invalid', 'error': str(raw)})\n")
+    findings = _findings(root)
+    assert findings and {f.file_path for f in findings} == {f"plugins/{name}"}
+    allowed = UNPROVED_SITES.get(name, 0)
+    assert len(findings) == allowed + 1
+    assert all(f"baseline {allowed}" in f.message for f in findings)
 
 
-@pytest.mark.parametrize(
-    "source",
-    [
-        "R.error({**sample(('missing_label', missing)), 'valid_count':0})",
-        "def f():\n    reason: TransformErrorReason={**sample(('missing_value',indices),('non_finite_value',stats.indices)), 'cause':'empty'}\n    return R.error(reason)",
-    ],
-)
-def test_direct_row_error_sample_is_bounded(source: str) -> None:
-    assert _check(_SAMPLE_IMPORT + source) == []
-
-
-@pytest.mark.parametrize(
-    "source",
-    [
-        "R.error({**sample((cause, indices))})",
-        "R.error({**sample(('made_up', indices))})",
-        "R.error({**sample(*groups)})",
-        "R.error({'reason':'bad', **sample(('missing_label',indices))})",
-        "R.error({**sample(('missing_label',indices)), 'reason':'bad'})",
-        "R.error({**sample(('missing_label',indices)), 'row_errors':[]})",
-        "R.error({'row_errors_omitted':0, **sample(('missing_label',indices))})",
-        "R.error({**sample(('missing_label',indices)), **sample(('missing_value',indices))})",
-        "R.error({**sample(('missing_label',indices)), 'sibling':raw})",
-        "R.error({'reason':'bad','response':{**sample(('missing_label',indices))}})",
-        "R.success(row,success_reason={'action':'ok', **sample(('missing_label',indices))})",
-        "sample = rogue\nR.error({'reason':'bad', **sample(('missing_label',indices))})",
-        "from elspeth.contracts.evidence_excerpt import sample_row_errors as other\nR.error({'reason':'bad', **other(('missing_label',indices))})",
-        "def f():\n    m=sample(('missing_label',indices))\n    m['row_errors'].append(raw)\n    return R.error({'reason':'bad', **m})",
-    ],
-)
-def test_unproved_row_error_sample_stays_visible(source: str) -> None:
-    assert _check(_SAMPLE_IMPORT + source)
-
-
-def test_row_error_sample_uses_three_keys_and_full_width_of_records() -> None:
-    def check(padding: object) -> list[Finding]:
-        return _check(_SAMPLE_IMPORT + "R.error({**sample(('missing_value',indices)), " + repr(padding)[1:] + ")")
-
-    keys = {str(n): 0 for n in range(509)}
-    assert check(keys) == []
-    assert check({**keys, "extra": 1})
-    # Root, reason, list, 512 three-node records, omitted count, then padding.
-    groups = {str(n): [0] * 510 for n in range(5)}
-    assert check({**groups, "a": 0}) == []
-    assert check({**groups, "a": 0, "b": 0})
-
-
-def test_diagnostic_budgets_cover_the_owned_record_shapes() -> None:
-    from typing import get_args
-
-    from elspeth.contracts.credential_material import DEFAULT_CREDENTIAL_TRAVERSAL_POLICY as policy
-    from elspeth.contracts.errors import TransformErrorReason
-    from elspeth.contracts.evidence_excerpt import describe_value, evidence_fields
-    from elspeth.plugins.transforms._batch_row_types import _BatchCause, sample_row_errors
-    from elspeth_lints.rules.audit_evidence.bounded_transform import diagnostics
-
-    assert TransformErrorReason.__annotations__.keys() >= diagnostics._COUNTS | diagnostics._INDICES | diagnostics._TEXT
-    assert set(get_args(_BatchCause)) == diagnostics._BATCH_CAUSES
-    assert set(describe_value("name", str, None)) == {"field", "expected", "found_type", "row_index"}
-    width = policy.max_width
-    fields = evidence_fields(["field"] * (width + 1))
-    assert fields == {"fields": ["field"] * width, "fields_count": width + 1, "fields_omitted": 1}
-    rows = sample_row_errors(("missing_label", range(width + 1)))
-    assert rows == {
-        "reason": "validation_failed",
-        "row_errors": [{"row_index": index, "reason": "missing_label"} for index in range(width)],
-        "row_errors_omitted": 1,
-    }
-
-
-def test_traversal_limits_follow_the_runtime_policy() -> None:
-    from elspeth.contracts.credential_material import DEFAULT_CREDENTIAL_TRAVERSAL_POLICY as policy
-
-    def check(payload: str) -> bool:
-        return not _check("R.error({'reason':'bad','value':" + payload + "})")
-
-    # Root mapping is depth zero. String sizes are UTF-8 bytes.
-    for length, clean in [(policy.max_width, True), (policy.max_width + 1, False)]:
-        assert check("[" + "0," * length + "]") is clean
-    for levels, clean in [(policy.max_depth - 1, True), (policy.max_depth, False)]:
-        assert check("[" * levels + "0" + "]" * levels) is clean
-    for size, clean in [(policy.max_string_bytes, True), (policy.max_string_bytes + 1, False)]:
-        assert check(repr("Ω" * (size // 2) + "a" * (size % 2))) is clean
-    for total, clean in [(policy.max_nodes, True), (policy.max_nodes + 1, False)]:
-        # Root, reason and list plus each sublist and its scalar members.
-        remaining = total - 3
-        groups = []
-        while remaining:
-            count = min(remaining - 1, policy.max_width)
-            groups.append([0] * count)
-            remaining -= count + 1
-        assert check(repr(groups)) is clean
+def test_a_proved_site_must_lower_the_baseline(tmp_path: Path) -> None:
+    root = _shipped_copy(tmp_path)
+    (root / "plugins/transforms/batch_stats.py").write_text("")
+    [finding] = _findings(root)
+    assert finding.file_path == "plugins/transforms/batch_stats.py"
+    assert "lower UNPROVED_SITES" in finding.message
 
 
 def test_exception_transport_is_not_a_result_write_but_its_handoff_is_checked() -> None:

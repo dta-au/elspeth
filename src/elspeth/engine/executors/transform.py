@@ -65,6 +65,7 @@ from elspeth.engine.executors.declaration_dispatch import (
 )
 from elspeth.engine.executors.declared_input_miss import classify_declared_input_miss, declared_input_proof_entry
 from elspeth.engine.executors.declared_output_types import verify_produced_output_types
+from elspeth.engine.executors.evidence_limit import require_bounded_evidence
 from elspeth.engine.executors.non_canonical_output import non_canonical_output_violation, output_validation_violation
 from elspeth.engine.executors.state_guard import NodeStateGuard
 from elspeth.engine.spans import SpanFactory
@@ -1010,6 +1011,9 @@ class TransformExecutor:
                     input_hash=guard.state.input_hash,
                     duration_ms=duration_ms,
                 )
+                completion_metadata = require_bounded_evidence(
+                    result, producer=f"Transform '{transform.name}'", input_rows=(token.row_data,)
+                )
 
                 # Initialize error_sink - will be set if transform errors with on_error configured
                 error_sink: str | None = None
@@ -1032,8 +1036,7 @@ class TransformExecutor:
                         NodeStateStatus.COMPLETED,
                         output_data=output_data,
                         duration_ms=duration_ms,
-                        success_reason=result.success_reason,
-                        context_after=result.context_after,
+                        serialized_metadata=completion_metadata,
                     )
 
                     # Update token with new PipelineRow, preserving all lineage metadata

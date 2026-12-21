@@ -364,8 +364,6 @@ class TransformResult:
 
     def __post_init__(self) -> None:
         """Validate invariants - success and error results MUST satisfy their contracts."""
-        if self.complete_fields is not None:
-            require_complete_error_fields(self.reason if self.status == "error" else None, self.complete_fields)
         if self.status not in ("success", "error"):
             raise ValueError("TransformResult status must be 'success' or 'error'.")
         if self.status == "success" and self.success_reason is None:
@@ -432,6 +430,8 @@ class TransformResult:
                     "TransformResult with status='error' MUST NOT include success_reason. "
                     "Error results carry reason only. This is a plugin bug."
                 )
+        if self.complete_fields is not None:
+            require_complete_error_fields(self.reason if self.status == "error" else None, self.complete_fields)
 
     @property
     def is_multi_row(self) -> bool:

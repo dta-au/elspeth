@@ -11,14 +11,12 @@ from uuid import UUID
 
 import numpy as np
 import pandas as pd
-from pydantic import JsonValue
 
 from elspeth.contracts.credential_material import DEFAULT_CREDENTIAL_TRAVERSAL_POLICY
-from elspeth.contracts.errors import TransformErrorReason, TransformEvidenceViolation
-from elspeth.contracts.evidence_budget import checked_evidence_json
+from elspeth.contracts.errors import TransformEvidenceViolation
+from elspeth.contracts.evidence_excerpt import MAX_EVIDENCE_BYTES
 from elspeth.contracts.evidence_fields_complete import CompleteFields, require_complete_error_fields
-from elspeth.contracts.hashing import canonical_json_loads
-from elspeth.contracts.recorded_error import RESERVED_ENVELOPE_KEYS, EvidenceBudgetExceeded, EvidenceKeyCollision, EvidenceMarker
+from elspeth.contracts.recorded_error import EvidenceBudgetExceeded, EvidenceKeyCollision, EvidenceMarker
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.contracts.secret_scrub import ScrubbedTransformDetail, scrub_payload_for_audit, scrub_transform_detail
 from elspeth.core.canonical import canonical_json
@@ -28,6 +26,7 @@ from elspeth.core.canonical import canonical_json
 _MAX_WIDTH = DEFAULT_CREDENTIAL_TRAVERSAL_POLICY.max_width
 _MAX_NODES = DEFAULT_CREDENTIAL_TRAVERSAL_POLICY.max_nodes
 _MAX_DEPTH = DEFAULT_CREDENTIAL_TRAVERSAL_POLICY.max_depth
+_MAX_STRING_BYTES = DEFAULT_CREDENTIAL_TRAVERSAL_POLICY.max_string_bytes
 
 type _Value = None | str | bool | int | float | Decimal | bytes | date | time | UUID | np.generic | list[_Value] | dict[str, _Value]
 type _Path = tuple[str | int | None, ...]
@@ -35,30 +34,6 @@ type _Path = tuple[str | int | None, ...]
 
 class _SetItems(list[_Value]):
     """Mark an array for ordering after redaction, while bytes are still typed."""
-
-
-def _ordinary_object(pairs: list[tuple[str, JsonValue]]) -> dict[str, JsonValue]:
-    result = dict(pairs)
-    if "__evidence_redacted__" in result:
-        raise TransformEvidenceViolation("Reserved transform evidence marker")
-    return result
-
-
-def complete_error_json(reason: TransformErrorReason, proof: CompleteFields) -> str:
-    """Budget the ordinary object first, then add exactly one proven array."""
-    bound = require_complete_error_fields(reason, proof)
-    ordinary = {key: value for key, value in reason.items() if key != "fields"}
-    if not RESERVED_ENVELOPE_KEYS.isdisjoint(ordinary):
-        raise TransformEvidenceViolation("Reserved transform envelope field")
-    text = checked_evidence_json(ordinary)
-    clean = canonical_json_loads(text, object_pairs_hook=_ordinary_object)
-    if bound.key in clean:
-        raise TransformEvidenceViolation("Duplicate transform evidence key")
-    clean[bound.key] = bound.names
-    rendered = canonical_json(clean)
-    if len(rendered.encode()) != len(text.encode()) + bound.additional_bytes:
-        raise TransformEvidenceViolation("Invalid complete field evidence size")
-    return rendered
 
 
 def _finish(original: Any, scrubbed: Any) -> Any:
@@ -92,10 +67,11 @@ def _key(key: object) -> str:
 
 
 class _Evidence:
-    def __init__(self) -> None:
+    def __init__(self, complete_fields: CompleteFields | None) -> None:
         self.remaining = _MAX_NODES - 1
         self.active: set[int] = set()
-        self.bounded_details: dict[str, ScrubbedTransformDetail] = {}
+        self.complete_fields = complete_fields
+        self.bounded_details: dict[str, ScrubbedTransformDetail | list[str]] = {}
 
     def _object(self, pairs: Collection[tuple[Any, Any]], depth: int, path: _Path) -> dict[str, _Value] | EvidenceMarker:
         if len(pairs) > _MAX_WIDTH:
@@ -112,7 +88,11 @@ class _Evidence:
             if name in result:
                 raise TransformEvidenceViolation("Duplicate transform evidence key")
             if depth == 0:
-                detail = scrub_transform_detail(name, value)
+                detail: ScrubbedTransformDetail | list[str] | None = (
+                    list(self.complete_fields.names)
+                    if name == "fields" and self.complete_fields is not None
+                    else scrub_transform_detail(name, value)
+                )
                 if detail is not None:
                     # Keep the key in the collision check. These fields were
                     # scrubbed against their own per-page or per-call limits.
@@ -171,7 +151,10 @@ class _Evidence:
                     return [self.visit(child, depth + 1, (*path, i)) for i, child in enumerate(container.__iter__(value))]
             if has_base(value, np.ndarray):
                 return self._array(value, depth, path)
-            return _leaf(value)
+            leaf = _leaf(value)
+            if type(leaf) is str and len(leaf.encode("utf-8", "surrogatepass")) > _MAX_STRING_BYTES:
+                return EvidenceMarker("budget", path)
+            return leaf
         finally:
             self.active.remove(id(value))
 
@@ -208,14 +191,27 @@ def _leaf(value: Any) -> Any:
     raise TransformEvidenceViolation("Unsupported transform evidence type")
 
 
-def scrub_transform_evidence(reason: object) -> dict[str, _Value]:
-    """The caller has already checked the complete root and extracted its category."""
-    traversal = _Evidence()
+def scrub_transform_evidence(reason: object, category: str, complete_fields: CompleteFields | None = None) -> dict[str, _Value]:
+    """The caller has already checked the complete root and extracted its category.
+
+    The result is bounded, except for the complete records it carries beside the
+    ordinary diagnostics: proven field names, rejected attempts and page histories.
+    """
+    if complete_fields is not None:
+        # The reason is mutable. Refuse it if anything changed the proven list.
+        require_complete_error_fields(reason, complete_fields)
+        if not complete_fields.recordable:
+            complete_fields = None
+    traversal = _Evidence(complete_fields)
     owned = traversal.visit(reason, 0, ())
     if type(owned) is EvidenceMarker:
-        return dict(owned.render())
+        return {**owned.render(), "reason": category}
     scrubbed = scrub_payload_for_audit(owned)
     # Redaction can merge keys anywhere, even when no marker was emitted.
     _finish(owned, scrubbed)
+    scrubbed["reason"] = category
+    ordinary = {key: value for key, value in scrubbed.items() if key not in traversal.bounded_details}
+    if len(canonical_json(ordinary).encode()) > MAX_EVIDENCE_BYTES:
+        raise EvidenceBudgetExceeded
     scrubbed.update(traversal.bounded_details)
     return cast(dict[str, _Value], scrubbed)

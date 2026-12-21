@@ -32,7 +32,7 @@ from elspeth.contracts.recorded_error import (
     read_transform_verdict,
 )
 from elspeth.core.canonical import canonical_json, stable_hash
-from elspeth.core.landscape.data_flow.transform_evidence import complete_error_json, has_base, scrub_transform_evidence
+from elspeth.core.landscape.data_flow.transform_evidence import has_base, scrub_transform_evidence
 
 __all__ = [
     "InvalidRecordedSyntaxError",
@@ -107,13 +107,11 @@ def _root_category(reason: Any) -> TransformErrorCategory:
     return cast(TransformErrorCategory, category)
 
 
-def canonical_or_recorded_error_details_json(error_details: TransformErrorReason) -> str:
+def canonical_or_recorded_error_details_json(error_details: TransformErrorReason, complete_fields: CompleteFields | None = None) -> str:
     """Keep the category outside the scrubber and record value failures explicitly."""
     category = _root_category(error_details)
     try:
-        evidence = scrub_transform_evidence(error_details)
-        evidence["reason"] = category
-        return canonical_json(evidence)
+        return canonical_json(scrub_transform_evidence(error_details, category, complete_fields))
     except contract_errors.TIER_1_ERRORS:
         raise
     except Exception as exc:
@@ -140,9 +138,7 @@ def _require_category(value: object) -> None:
 
 def record_transform_reason(reason: TransformErrorReason, *, complete_fields: CompleteFields | None = None) -> RecordedReason:
     """Validate, scrub and render once, before any part of the verdict is stored."""
-    if complete_fields is not None:
-        return RecordedReason(complete_error_json(reason, complete_fields))
-    return RecordedReason(canonical_or_recorded_error_details_json(reason))
+    return RecordedReason(canonical_or_recorded_error_details_json(reason, complete_fields))
 
 
 def restore_recorded_reason(text: str) -> RecordedReason:

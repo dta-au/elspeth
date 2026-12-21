@@ -34,7 +34,7 @@ def _check(reason: TransformErrorReason, expected: list[tuple[int, str]]) -> Non
     else:
         assert "row_errors_omitted" not in reason
     assert scrub_transform_error_reason(reason) == reason
-    assert scrub_transform_evidence(reason) == {k: v for k, v in reason.items() if k != "reason"}
+    assert scrub_transform_evidence(reason, reason["reason"]) == reason
 
 
 @pytest.mark.parametrize("count", _COUNTS)
@@ -119,7 +119,7 @@ def test_all_non_finite_legacy_indices_are_diagnostics(count: int) -> None:
     else:
         assert "skipped_non_finite_indices_omitted" not in reason
     assert scrub_transform_error_reason(reason) == reason
-    assert scrub_transform_evidence(reason) == {k: v for k, v in reason.items() if k != "reason"}
+    assert scrub_transform_evidence(reason, reason["reason"]) == reason
 
 
 def test_successful_statistics_keep_all_output_indices() -> None:

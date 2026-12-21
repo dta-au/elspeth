@@ -15,6 +15,7 @@ from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import LifecycleContext, TransformContext
 from elspeth.contracts.contract_propagation import narrow_contract_to_output
 from elspeth.contracts.errors import FrameworkBugError, TransformErrorReason
+from elspeth.contracts.evidence_fields_complete import CompleteFields
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.payload_store import IntegrityError, PayloadNotFoundError
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
@@ -229,9 +230,10 @@ def _source_identity(loaded: _CSVSourceText) -> dict[str, object]:
 
 
 class _BlobCSVParseError(Exception):
-    def __init__(self, reason: TransformErrorReason) -> None:
-        super().__init__(str(reason))
+    def __init__(self, reason: TransformErrorReason, *, complete_fields: CompleteFields | None = None) -> None:
+        super().__init__(reason["reason"])
         self.reason = reason
+        self.complete_fields = complete_fields
 
 
 def _csv_error_reason(reason: str, **details: object) -> TransformErrorReason:
@@ -293,7 +295,7 @@ class BlobCSVExpand(BaseTransform):
     name = "blob_csv_expand"
     determinism = Determinism.IO_READ
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:ccb8a3ec9ea80dda"
+    source_file_hash: str | None = "sha256:3220f35f03ae746b"
     config_model = BlobCSVExpandConfig
     usage_when_to_use: str = (
         "Use when each input row carries a payload-store reference to a CSV blob and you need to "
@@ -491,7 +493,7 @@ class BlobCSVExpand(BaseTransform):
             loaded = self._load_csv_text(row)
             parsed = self._parse_csv(loaded, base_fields=frozenset(base))
         except _BlobCSVParseError as exc:
-            return TransformResult.error(exc.reason, retryable=False)
+            return TransformResult.error(exc.reason, retryable=False, complete_fields=exc.complete_fields)
 
         # Drop the consumed source document AFTER parsing, and after the
         # collision check has seen it: the emitted rows must not carry the whole
@@ -772,19 +774,21 @@ class BlobCSVExpand(BaseTransform):
             raise _BlobCSVParseError(_csv_error_reason("csv_config_error", **identity, error=str(exc))) from exc
 
         headers = tuple(field_resolution.final_headers)
-        collisions = sorted(base_fields & set(headers))
-        if self._include_row_index and self._row_index_field in base_fields:
-            collisions.append(self._row_index_field)
-        if self._include_row_index and self._row_index_field in headers:
-            collisions.append(self._row_index_field)
-        if collisions:
+        index_fields = frozenset({self._row_index_field}) if self._include_row_index else frozenset()
+        collisions = CompleteFields.collisions(
+            declared=index_fields.union(headers),
+            # A header spelled like the row index collides with this transform's own field.
+            available=base_fields | index_fields.intersection(headers),
+        )
+        if collisions is not None:
             raise _BlobCSVParseError(
                 _csv_error_reason(
                     "field_collision",
                     **identity,
-                    fields=sorted(set(collisions)),
+                    fields=list(collisions.names),
                     error="CSV output fields collide with existing input fields",
-                )
+                ),
+                complete_fields=collisions,
             )
 
         expected_count = len(headers)

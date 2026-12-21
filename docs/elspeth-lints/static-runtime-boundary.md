@@ -92,9 +92,16 @@ of disciplines that are deliberately out of scope for the analyzer entirely.
 - Audit-bearing dataclass shape: nominal base inherited where required,
   Tier-1 / Tier-2 decoration markers present, validation raises carrying
   attribution context, read-side guards mirroring write-side validation.
+- `audit_evidence.bounded_transform`: a plugin file may not gain a place that
+  hands a transform result evidence whose size the source does not bound. The
+  current places are counted per file in the rule's `baseline.py`.
 
 **Not statically enforced:**
 
+- *The byte size of plugin evidence.* The analyzer does not measure values.
+  (`engine/executors/evidence_limit.py` checks a success reason and its
+  context before they are recorded; `core/landscape/data_flow/transform_evidence.py`
+  limits an error reason when it is stored.)
 - *Whether an audit row was actually written to Landscape for a given
   decision.* The analyzer can see the class is shaped to carry an audit
   payload, but cannot prove `recorder.record(...)` was called. (Landscape

@@ -49,6 +49,7 @@ if TYPE_CHECKING:
     from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
     from elspeth.contracts.engine import CollectorArrival
     from elspeth.contracts.errors import CoalesceFailureReason, RecordedReason, TransformErrorReason, TransformSuccessReason
+    from elspeth.contracts.evidence_fields_complete import CompleteFields
     from elspeth.contracts.node_state_context import NodeStateContext, SerializedCompletionMetadata
     from elspeth.engine.tokens import TokenManager
 
@@ -533,6 +534,7 @@ class NodeStateGuard:
         trigger_type: TriggerType,
         members: Sequence[tuple[TokenRef, PipelineRow]],
         reason: TransformErrorReason,
+        complete_fields: CompleteFields | None = None,
         destination: str,
         divert_edge_id: str | None,
         duration_ms: float,
@@ -546,6 +548,7 @@ class NodeStateGuard:
             trigger_type=trigger_type,
             members=members,
             reason=reason,
+            complete_fields=complete_fields,
             destination=destination,
             divert_edge_id=divert_edge_id,
             duration_ms=duration_ms,

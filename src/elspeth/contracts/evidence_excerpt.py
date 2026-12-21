@@ -1,4 +1,4 @@
-"""Bound individual diagnostics, never data, routing identities or whole records."""
+"""Limits for ordinary diagnostics. Never apply the excerpts to data or routing identities."""
 
 from __future__ import annotations
 
@@ -11,6 +11,9 @@ from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.secret_scrub import REDACTED_SECRET_TEXT, scrub_text_for_audit
 from elspeth.contracts.type_normalization import CONTRACT_TYPE_MAP
 
+# One ordinary diagnostic (a transform's success or error reason) and, separately,
+# its context. Complete records have their own checks and do not count here.
+MAX_EVIDENCE_BYTES: Final = 1 << 20
 _MAX_CHARACTERS: Final = 200
 # Each scalar takes at most six bytes (an escaped control) plus the enclosing quotes.
 MAX_EXCERPT_BYTES: Final = 6 * _MAX_CHARACTERS + 2

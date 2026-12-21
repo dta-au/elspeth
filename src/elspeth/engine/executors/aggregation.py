@@ -49,6 +49,7 @@ from elspeth.engine.executors.batch_contract_validation import (
     validate_batch_inputs,
     validate_success_outputs,
 )
+from elspeth.engine.executors.evidence_limit import require_bounded_evidence
 from elspeth.engine.executors.non_canonical_output import non_canonical_output_violation
 from elspeth.engine.executors.state_guard import NodeStateGuard, render_exception_message
 from elspeth.engine.journal_restore import AggregationJournalRestorer
@@ -502,6 +503,7 @@ class AggregationExecutor:
                 input_hash=input_hash,
                 duration_ms=duration_ms,
             )
+            require_bounded_evidence(result, producer=f"Aggregation transform '{transform.name}'", input_rows=pipeline_rows)
             if result.status == "success":
                 self._check_successful_result(node=node, transform=transform, result=result)
         except contract_errors.TIER_1_ERRORS:
@@ -663,6 +665,7 @@ class AggregationExecutor:
             trigger_type=trigger_type,
             members=tuple((TokenRef(token_id=token.token_id, run_id=self._run_id), token.row_data) for token in buffered_tokens),
             reason=result.reason,
+            complete_fields=result.complete_fields,
             destination=on_error,
             divert_edge_id=divert_edge_id,
             duration_ms=duration_ms,
