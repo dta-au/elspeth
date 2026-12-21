@@ -20,6 +20,7 @@ from tests.fixtures.catalog_reference import (
     discover_builtin_references,
     parse_and_validate_example,
 )
+from tests.fixtures.deployment_options import with_deployment_connection_options
 
 EXPECTED_SINK_TAGS = {
     "aws_s3": ("aws", "s3", "cloud", "object-storage"),
@@ -149,7 +150,7 @@ def _assert_plugin_specific_example_contract(reference: BuiltinReference) -> Non
 
 def _assert_constructor_is_side_effect_free(reference: BuiltinReference, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
-    options = dict(_options(reference))
+    options = with_deployment_connection_options("sink", reference.plugin_cls.name, dict(_options(reference)))
     if reference.plugin_cls.name == "database":
         assert options["url"] == {"secret_ref": "PROVISIONED_SQLITE_URL"}
         options["url"] = f"sqlite:///{tmp_path / 'catalogue.sqlite3'}"

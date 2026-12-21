@@ -47,6 +47,7 @@ from elspeth.contracts.plugin_capabilities import ContentTrust
 from elspeth.contracts.schema import FieldDefinition
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.results import TransformResult
+from elspeth.plugins.infrastructure.sample_connection_options import require_deployment_connection_value
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.transforms.azure.analyze_lro import (
     AnalyzeProjection,
@@ -64,6 +65,8 @@ from elspeth.plugins.transforms.azure.document_intelligence_result import (
 )
 
 _SUPPORTED_API_VERSIONS: frozenset[str] = frozenset({"2024-11-30"})
+_EXAMPLE_ENDPOINT = "https://catalogue-di.cognitiveservices.azure.com"
+SAMPLE_CONNECTION_VALUES = frozenset({_EXAMPLE_ENDPOINT})
 
 # config attr on ExtractFields -> Azure analyzeResult key
 _FACET_AZURE_KEYS: dict[str, str] = {
@@ -189,7 +192,9 @@ class AzureDocumentIntelligenceConfig(AzureAnalyzeConfig):
     @field_validator("endpoint")
     @classmethod
     def _validate_endpoint(cls, v: str) -> str:
-        return _validate_azure_document_intelligence_endpoint(v)
+        return require_deployment_connection_value(
+            _validate_azure_document_intelligence_endpoint(v), field_name="endpoint", samples=SAMPLE_CONNECTION_VALUES
+        )
 
     @field_validator("api_version")
     @classmethod
@@ -269,7 +274,7 @@ class AzureDocumentIntelligence(AzureAnalyzeTransform):
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "1.0.0"
     # Placeholder must be a sha256: literal so the hash normalizer matches it; recomputed by scripts/cicd/plugin_hash.
-    source_file_hash: str | None = "sha256:2c59dc9acba8b4d4"
+    source_file_hash: str | None = "sha256:9a9eda9d8f8eeb0a"
     config_model = AzureDocumentIntelligenceConfig
     passes_through_input = True
     content_trust = ContentTrust.UNTRUSTED
@@ -294,7 +299,7 @@ class AzureDocumentIntelligence(AzureAnalyzeTransform):
         "transform:\n"
         "  plugin: azure_document_intelligence\n"
         "  options:\n"
-        "    endpoint: https://catalogue-di.cognitiveservices.azure.com\n"
+        f"    endpoint: {_EXAMPLE_ENDPOINT}\n"
         "    api_key: {secret_ref: AZURE_DOCUMENT_INTELLIGENCE_KEY}\n"
         "    model_id: prebuilt-layout\n"
         "    source_mode: url\n"

@@ -11,7 +11,7 @@ from __future__ import annotations
 import urllib.parse
 from typing import TYPE_CHECKING, Any, Literal, Self
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from elspeth.contracts import Determinism
 from elspeth.contracts.errors import FrameworkBugError, RuntimePreflightFailedError
@@ -19,16 +19,20 @@ from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.plugin_capabilities import ContentTrust, WebConfigAuthority
 from elspeth.plugins.infrastructure.clients.retrieval.azure_search import AzureSearchProvider, AzureSearchProviderConfig
 from elspeth.plugins.infrastructure.clients.retrieval.base import RetrievalError
+from elspeth.plugins.infrastructure.sample_connection_options import require_deployment_connection_value
 from elspeth.plugins.transforms.rag.core import RetrievalOutputConfig, RetrievalTransformBase
 
 if TYPE_CHECKING:
     from elspeth.contracts.contexts import LifecycleContext
 
+_EXAMPLE_ENDPOINT = "https://catalogue-reference.search.windows.net"
+SAMPLE_CONNECTION_VALUES = frozenset({_EXAMPLE_ENDPOINT})
+
 
 class AzureAISearchConfig(RetrievalOutputConfig):
     """Options for the azure_ai_search transform."""
 
-    endpoint: str = Field(description="Azure AI Search service URL, https://<service>.search.windows.net.", repr=False)
+    endpoint: str = Field(description="Azure AI Search service URL supplied by the user for this deployment.", repr=False)
     index: str = Field(description="Name of the existing index to query.")
     api_key: str | None = Field(default=None, description="Query key. Mutually exclusive with use_managed_identity.", repr=False)
     use_managed_identity: bool = Field(default=False, description="Authenticate with the host's managed identity.")
@@ -57,6 +61,11 @@ class AzureAISearchConfig(RetrievalOutputConfig):
     field_url: str | None = Field(default=None, description="Optional index field emitted as source_link citation metadata.")
     select: tuple[str, ...] | None = Field(default=None, description="Fields to return; must include every mapped field.")
     filter: str | None = Field(default=None, description="Literal OData $filter sent with every query.")
+
+    @field_validator("endpoint")
+    @classmethod
+    def require_deployment_target(cls, value: str, info: Any) -> str:
+        return require_deployment_connection_value(value, field_name=info.field_name, samples=SAMPLE_CONNECTION_VALUES)
 
     def provider_config(self) -> AzureSearchProviderConfig:
         """The provider's own config model, which owns every Azure validation rule."""
@@ -90,7 +99,7 @@ class AzureAISearchTransform(RetrievalTransformBase):
 
     name = "azure_ai_search"
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:e5acb96fca799cf4"
+    source_file_hash: str | None = "sha256:616f4f1c993a1787"
     determinism: Determinism = Determinism.EXTERNAL_CALL
     config_model = AzureAISearchConfig
     passes_through_input = True
@@ -117,7 +126,7 @@ class AzureAISearchTransform(RetrievalTransformBase):
         "  options:\n"
         "    output_prefix: policy\n"
         "    query_field: question\n"
-        "    endpoint: https://catalogue-reference.search.windows.net\n"
+        f"    endpoint: {_EXAMPLE_ENDPOINT}\n"
         "    index: approved-documents\n"
         "    api_key: {secret_ref: AZURE_SEARCH_API_KEY}\n"
         "    search_mode: hybrid\n"

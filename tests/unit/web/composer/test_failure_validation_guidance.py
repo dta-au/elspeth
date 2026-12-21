@@ -207,6 +207,8 @@ class TestFreeformRejectionCarriesCataloguedRepairText:
 
         assert "Preserve the user's explicit names, values, types and interface requirements" in suggested_fix
         assert "capability gap" in suggested_fix
+        assert "value the user supplied for this deployment or ask for it" in suggested_fix
+        assert "validation.errors[].message" in suggested_fix
         assert "Apply exactly what 'detail' names" not in suggested_fix
 
     def test_a_successful_mutation_carries_no_guidance_key(self) -> None:

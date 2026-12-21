@@ -391,6 +391,7 @@ REGISTERED_ERROR_CODES: Final[frozenset[str]] = frozenset(
         "hash_mismatch_inline_blob_content",
         "malformed_inline_blob_content",
         *TOOL_ARGUMENT_ERROR_CODES,
+        "unfilled_placeholder_option",
         # Plugin-policy rejections carry the unavailability reason as their code.
         *(reason.value for reason in PluginUnavailableReason),
         # The planner and audit readers also recognize the category vocabulary.
@@ -406,6 +407,7 @@ NON_EMITTING_REGISTERED_ERROR_CODES: Final[frozenset[str]] = frozenset(
         "deferred_intent_claim",  # Planner information classifier only.
         "node_options_invalid",  # Exact-edit fallback cannot win over the patch handler's coded refusals.
         "surface_projection_unavailable",  # Registry only.
+        "unfilled_placeholder_option",  # Plugin config validation reports this typed reason.
     }
 )
 

@@ -37,6 +37,7 @@ from tests.fixtures.catalog_reference import (
     discover_builtin_references,
     parse_and_validate_example,
 )
+from tests.fixtures.deployment_options import with_deployment_connection_options
 
 EXPECTED_EXTERNAL_TAGS = {
     "aws_bedrock_content_safety": ("aws", "bedrock", "content-safety"),
@@ -206,7 +207,7 @@ def _runtime_options(reference: BuiltinReference) -> dict[str, Any]:
         return _lower_profiled_options(reference)
     options = _replace_secret_refs(_options(reference))
     assert isinstance(options, dict)
-    return options
+    return with_deployment_connection_options("transform", reference.plugin_cls.name, options)
 
 
 # The blob-expand family naming convention, which is what makes the hint

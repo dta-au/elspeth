@@ -31,6 +31,7 @@ from elspeth.plugins.infrastructure.clients.dataverse import (
 )
 from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_url
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
+from tests.fixtures.deployment_options import DATAVERSE_OPTIONS
 
 
 @pytest.mark.parametrize("consumption", ["not_started", "partial", "closed", "empty", "discarded"])
@@ -146,7 +147,7 @@ VALID_AUTH = {
 }
 
 # Valid environment URL
-VALID_ENV_URL = "https://myorg.crm.dynamics.com"
+VALID_ENV_URL = DATAVERSE_OPTIONS["environment_url"]
 
 
 def _base_config(**overrides: Any) -> dict[str, Any]:
@@ -1385,7 +1386,7 @@ class TestBuildQueryUrl:
         """URL with entity only, no query params."""
         source = _make_source(_base_config())
         url = source._build_query_url("contacts")
-        assert url == "https://myorg.crm.dynamics.com/api/data/v9.2/contacts"
+        assert url == f"{VALID_ENV_URL}/api/data/v9.2/contacts"
 
     def test_with_select(self) -> None:
         """URL includes $select parameter."""
@@ -1435,7 +1436,7 @@ class TestBuildQueryUrl:
 
     def test_trailing_slash_on_env_url(self) -> None:
         """Trailing slash on environment_url is stripped."""
-        source = _make_source(_base_config(environment_url="https://myorg.crm.dynamics.com/"))
+        source = _make_source(_base_config(environment_url=f"{VALID_ENV_URL}/"))
         url = source._build_query_url("contacts")
         assert "//api" not in url
         assert "/api/data/" in url
@@ -1876,7 +1877,7 @@ class TestDataverseSourceLoadStructured:
         pages = [
             _make_page(
                 [{"contactid": "1", "fullname": "Alice"}],
-                next_link="https://myorg.crm.dynamics.com/api/data/v9.2/contacts?$skiptoken=1",
+                next_link=f"{VALID_ENV_URL}/api/data/v9.2/contacts?$skiptoken=1",
             ),
             _make_page([{"contactid": "2", "fullname": "Bob"}]),
         ]
@@ -1915,7 +1916,7 @@ class TestDataverseSourceLoadStructured:
         pages = [
             _make_page(
                 [{"contactid": "1"}],
-                next_link="https://myorg.crm.dynamics.com/next",
+                next_link=f"{VALID_ENV_URL}/next",
             ),
             replace(_make_page([{"contactid": "2"}]), limiter_wait_ms=125.0),
         ]
@@ -2413,7 +2414,7 @@ class TestSchemaContractLocking:
         pages = [
             _make_page(
                 [{"contactid": "1", "fullname": "Alice"}],
-                next_link="https://myorg.crm.dynamics.com/next",
+                next_link=f"{VALID_ENV_URL}/next",
             ),
             _make_page([{"contactid": "2", "fullname": "Bob"}]),
         ]
@@ -2752,7 +2753,7 @@ class TestRecordPageCallUrlFingerprinting:
             latency_ms=1.0,
             headers={},
             request_headers={},
-            request_url="https://myorg.crm.dynamics.com/api/data/v9.2/contacts",
+            request_url=f"{VALID_ENV_URL}/api/data/v9.2/contacts",
             next_link=None,
             paging_cookie=None,
             more_records=False,
@@ -2967,7 +2968,7 @@ class TestUnmappedFieldsRebuildResolution:
         pages = [
             _make_page(
                 [{"contactid": "1", "fullname": "Alice"}],
-                next_link="https://myorg.crm.dynamics.com/api/data/v9.2/contacts?$skiptoken=1",
+                next_link=f"{VALID_ENV_URL}/api/data/v9.2/contacts?$skiptoken=1",
             ),
             _make_page(
                 [{"contactid": "2", "fullname": "Bob", "jobtitle": "Engineer"}],
@@ -3002,7 +3003,7 @@ class TestUnmappedFieldsRebuildResolution:
         pages = [
             _make_page(
                 [{"contactid": "1", "fullname": "Alice"}],
-                next_link="https://myorg.crm.dynamics.com/next",
+                next_link=f"{VALID_ENV_URL}/next",
             ),
             _make_page(
                 [{"contactid": "2", "fullname": "Bob", "Job Title": "Engineer"}],
@@ -3034,7 +3035,7 @@ class TestUnmappedFieldsRebuildResolution:
         pages = [
             _make_page(
                 [{"contactid": "1", "fullname": "Alice"}],
-                next_link="https://myorg.crm.dynamics.com/next",
+                next_link=f"{VALID_ENV_URL}/next",
             ),
             _make_page(
                 [{"contactid": "2", "fullname": "Bob"}],
@@ -3098,7 +3099,7 @@ class TestFieldResolutionUnion:
         pages = [
             _make_page(
                 [{"contactid": "1", "fullname": "Alice"}],
-                next_link="https://myorg.crm.dynamics.com/api/data/v9.2/contacts?$skiptoken=1",
+                next_link=f"{VALID_ENV_URL}/api/data/v9.2/contacts?$skiptoken=1",
             ),
             _make_page([{"contactid": "2", "jobtitle": "Engineer"}]),
         ]

@@ -27,14 +27,20 @@ export AZURE_OPENAI_API_VERSION="2024-12-01-preview"
 
 ### 2. Azure Storage Account
 
-You need an Azure Storage account with a container. This example uses **SAS token authentication**:
+Use the account name and Blob service URL for your deployment. The CLI
+commands use the name and the pipeline uses the URL. Export both before
+running the example.
 
 ```bash
-# Get these from Azure Portal > Storage Account > Shared access signature
-export AZURE_STORAGE_ACCOUNT_URL="https://youraccount.blob.core.windows.net"
+: "${AZURE_STORAGE_ACCOUNT:?Set your Azure Storage account name}"
+: "${AZURE_STORAGE_ACCOUNT_URL:?Set your Azure Storage account URL}"
+# Get the SAS token from Azure Portal > Storage Account > Shared access signature
 export AZURE_STORAGE_SAS_TOKEN="sv=2022-11-02&ss=b&srt=sco&sp=rwdlacyx..."
 export AZURE_STORAGE_CONTAINER="elspeth-demo"
 ```
+
+For the controls in `settings.yaml`, set `AZURE_CONTENT_SAFETY_ENDPOINT` to
+your deployment's endpoint and supply `AZURE_CONTENT_SAFETY_KEY`.
 
 ### 3. Upload Input Data
 
@@ -43,7 +49,7 @@ Upload the sample input file to your blob container:
 ```bash
 # Using Azure CLI with SAS token
 az storage blob upload \
-  --account-name "youraccount" \
+  --account-name "$AZURE_STORAGE_ACCOUNT" \
   --container-name "$AZURE_STORAGE_CONTAINER" \
   --sas-token "$AZURE_STORAGE_SAS_TOKEN" \
   --file examples/azure_blob_sentiment/input.csv \
@@ -104,7 +110,7 @@ The output includes:
 ```bash
 # List output blobs
 az storage blob list \
-  --account-name "youraccount" \
+  --account-name "$AZURE_STORAGE_ACCOUNT" \
   --container-name "$AZURE_STORAGE_CONTAINER" \
   --sas-token "$AZURE_STORAGE_SAS_TOKEN" \
   --prefix "output/" \
@@ -112,7 +118,7 @@ az storage blob list \
 
 # Download results
 az storage blob download \
-  --account-name "youraccount" \
+  --account-name "$AZURE_STORAGE_ACCOUNT" \
   --container-name "$AZURE_STORAGE_CONTAINER" \
   --sas-token "$AZURE_STORAGE_SAS_TOKEN" \
   --name "output/{run_id}/results.csv" \
@@ -159,7 +165,7 @@ source:
   plugin: azure_blob
   options:
     use_managed_identity: true
-    account_url: "https://mystorageaccount.blob.core.windows.net"
+    account_url: "${AZURE_STORAGE_ACCOUNT_URL}"
     container: "my-container"
     blob_path: "data/input.csv"
 ```
@@ -175,7 +181,7 @@ source:
     tenant_id: "${AZURE_TENANT_ID}"
     client_id: "${AZURE_CLIENT_ID}"
     client_secret: "${AZURE_CLIENT_SECRET}"
-    account_url: "https://mystorageaccount.blob.core.windows.net"
+    account_url: "${AZURE_STORAGE_ACCOUNT_URL}"
     container: "my-container"
     blob_path: "data/input.csv"
 ```
@@ -328,7 +334,7 @@ uv run elspeth explain --run latest --database examples/azure_blob_sentiment/run
 Create the container first:
 ```bash
 az storage container create \
-  --account-name "youraccount" \
+  --account-name "$AZURE_STORAGE_ACCOUNT" \
   --sas-token "$AZURE_STORAGE_SAS_TOKEN" \
   --name "$AZURE_STORAGE_CONTAINER"
 ```
@@ -338,7 +344,7 @@ az storage container create \
 Upload the input file:
 ```bash
 az storage blob upload \
-  --account-name "youraccount" \
+  --account-name "$AZURE_STORAGE_ACCOUNT" \
   --sas-token "$AZURE_STORAGE_SAS_TOKEN" \
   --container-name "$AZURE_STORAGE_CONTAINER" \
   --file examples/azure_blob_sentiment/input.csv \

@@ -39,6 +39,7 @@ from elspeth.web.composer.state import (
     SourceSpec,
     _probe_sink_declarations,
 )
+from tests.fixtures.deployment_options import POWER_AUTOMATE_OPTIONS
 
 _OBSERVED: dict[str, Any] = {"mode": "observed"}
 
@@ -76,8 +77,7 @@ def _minimal_sink_configs(tmp_dir: str) -> dict[str, dict[str, Any]]:
         "json": {"path": f"{tmp_dir}/a.json", "schema": _OBSERVED},
         "power_automate": {
             "auth": {"method": "managed_identity", "client_id": "example-user-assigned-client"},
-            "trigger_url": "https://flow-endpoint.example.org/workflows/example/triggers/manual/paths/invoke",
-            "allowed_origin": "https://flow-endpoint.example.org",
+            **POWER_AUTOMATE_OPTIONS,
             "fields": ["body"],
             "schema": {"mode": "flexible", "fields": ["body: str"]},
         },

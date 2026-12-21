@@ -190,6 +190,8 @@ class PowerAutomateOperationClient:
             or type(config) is not ArchivedPowerAutomateSourceConfig
         ):
             raise AuditIntegrityError("Archived Power Automate transport requires a verified source operation")
+        if isinstance(config, ArchivedPowerAutomateSourceConfig):
+            config.require_deployment_options()
         secret_bearing = isinstance(config.auth, (ArchivedPowerAutomateSASAuth, ArchivedPowerAutomateServicePrincipalAuth))
         if (archived and secret_bearing) != (credential is not None):
             raise AuditIntegrityError("Power Automate deferred credential differs from archived auth")

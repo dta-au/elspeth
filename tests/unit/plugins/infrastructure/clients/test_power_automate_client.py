@@ -10,12 +10,14 @@ import traceback
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import UTC, datetime
 from unittest.mock import create_autospec
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
 import respx
 from azure.core.credentials import AccessToken
 from pydantic import BaseModel, ConfigDict
+from pydantic_core import PydanticCustomError
 
 from elspeth.contracts.audit import Call
 from elspeth.contracts.audit_protocols import CallRecorder
@@ -34,6 +36,7 @@ from elspeth.plugins.infrastructure.clients.power_automate import (
     PowerAutomateOperationClient,
 )
 from elspeth.plugins.infrastructure.power_automate import (
+    SAMPLE_CONNECTION_VALUES,
     PowerAutomateProtocolError,
     PowerAutomateSinkConfig,
     PowerAutomateSourceConfig,
@@ -43,6 +46,7 @@ from elspeth.plugins.infrastructure.power_automate_nonlive import (
     ArchivedPowerAutomateSourceConfig,
     DeferredPowerAutomateCredential,
 )
+from tests.fixtures.deployment_options import POWER_AUTOMATE_OPTIONS
 
 URL = "https://flows.example.org/encoded%2Fpath?sig=fake-SAS-capability"
 ORIGIN = "https://flows.example.org"
@@ -56,7 +60,7 @@ def options(method="sas_url"):
     if method == "sas_url":
         auth["trigger_url_secret"] = URL
     else:
-        result["trigger_url"] = "https://flows.example.org/read"
+        result.update(POWER_AUTOMATE_OPTIONS)
         auth["client_id"] = "fake-user-client"
         if method == "service_principal":
             auth.update(tenant_id="fake-tenant", client_secret="fake-client-secret")
@@ -363,7 +367,9 @@ def test_oauth_is_lazy_uses_fixed_scope_and_closes(public_dns, monkeypatch, meth
 
     constructor = "ManagedIdentityCredential" if method == "managed_identity" else "ClientSecretCredential"
     monkeypatch.setattr(f"azure.identity.{constructor}", Credential)
-    route = respx.post(f"https://{IP}:443/read").mock(return_value=httpx.Response(200, json={"ok": True}))
+    route = respx.post(f"https://{IP}:443{urlsplit(POWER_AUTOMATE_OPTIONS['trigger_url']).path}").mock(
+        return_value=httpx.Response(200, json={"ok": True})
+    )
     audit = recorder()
     with client(PowerAutomateSourceConfig.from_dict(options(method)), audit=audit) as transport:
         assert events == []
@@ -602,6 +608,20 @@ def archived_options(method):
         del auth["client_secret"]
         auth["client_secret_fingerprint"] = secret_fingerprint("fake-client-secret")
     return raw
+
+
+def test_verify_deployment_options():
+    session = create_autospec(CallModeSession, instance=True)
+    session.mode = RunMode.VERIFY
+    raw = archived_options("managed_identity")
+    client(ArchivedPowerAutomateSourceConfig.model_validate(raw), session=session).close()
+    for value in SAMPLE_CONNECTION_VALUES:
+        raw.update(trigger_url=value, allowed_origin=urlsplit(value)._replace(path="").geturl())
+        config = ArchivedPowerAutomateSourceConfig.model_validate(raw)
+        with pytest.raises(PydanticCustomError) as refusal:
+            client(config, session=session).close()
+        assert refusal.value.type == "unfilled_placeholder_option"
+    session.preflight_verify_http_managed_identity.assert_not_called()
 
 
 def test_archived_oauth_admission_precedes_deferred_resolution(monkeypatch):

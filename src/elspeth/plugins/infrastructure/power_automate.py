@@ -37,8 +37,12 @@ from elspeth.core.secrets import is_deferred_secret_value
 from elspeth.plugins.infrastructure.clients.fingerprinting import is_sensitive_query_param
 from elspeth.plugins.infrastructure.clients.json_utils import contains_non_finite
 from elspeth.plugins.infrastructure.config_base import DataPluginConfig, NormalizedFieldMappingOption, declared_source_schema_field_names
+from elspeth.plugins.infrastructure.sample_connection_options import require_deployment_connection_value
 
 PROTOCOL = "elspeth.power-automate.v1"
+EXAMPLE_READ_TRIGGER_URL = "https://flows.example.org/read"
+EXAMPLE_WRITE_TRIGGER_URL = "https://flow-endpoint.example.org/workflows/example/triggers/manual/paths/invoke"
+SAMPLE_CONNECTION_VALUES = frozenset({EXAMPLE_READ_TRIGGER_URL, EXAMPLE_WRITE_TRIGGER_URL})
 POWER_AUTOMATE_AUDIENCE = "https://service.flow.microsoft.com/"
 POWER_AUTOMATE_SCOPE = "https://service.flow.microsoft.com/.default"
 MAX_URL_BYTES = 16384
@@ -409,6 +413,7 @@ def _validate_live_endpoint(auth: PowerAutomateAuth, trigger_url: str | None, al
         if trigger_url is None:
             raise ValueError("trigger_url_required")
         validate_trigger_url(trigger_url, allowed_origin=allowed_origin, sas=False)
+        require_deployment_connection_value(trigger_url, field_name="trigger_url", samples=SAMPLE_CONNECTION_VALUES)
 
 
 class PowerAutomateSourceConfig(PowerAutomateSourceOptions[PowerAutomateAuth]):

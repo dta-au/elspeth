@@ -58,6 +58,7 @@ from elspeth.plugins.infrastructure.display_headers import (
     init_display_headers,
     set_resume_field_resolution,
 )
+from elspeth.plugins.infrastructure.sample_connection_options import require_deployment_connection_value
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.sinks._diversion_attribution import DiversionAttribution, build_diversion_attribution
 from elspeth.plugins.sinks._remote_object_effects import (
@@ -77,6 +78,8 @@ from elspeth.plugins.sinks._remote_object_effects import (
 _SPOOL_MEMORY_BYTES = 8 * 1024 * 1024
 _WRITE_CHUNK_BYTES = 64 * 1024
 _MAX_BUCKET_CHARS = 2048
+_EXAMPLE_BUCKET = "audit-output"
+SAMPLE_CONNECTION_VALUES = frozenset({_EXAMPLE_BUCKET})
 _MAX_KEY_TEMPLATE_BYTES = 4096
 _MAX_RENDERED_KEY_BYTES = 1024
 _MAX_ENDPOINT_CHARS = 2048
@@ -137,6 +140,11 @@ class AWSS3SinkConfig(DataPluginConfig):
         if not value.strip() or len(value) > _MAX_BUCKET_CHARS:
             raise ValueError("bucket must be nonblank and at most 2048 characters")
         return reject_operator_required_placeholder_value(value, field_name="bucket")
+
+    @field_validator("bucket")
+    @classmethod
+    def require_deployment_bucket(cls, value: str) -> str:
+        return require_deployment_connection_value(value, field_name="bucket", samples=SAMPLE_CONNECTION_VALUES)
 
     @field_validator("key")
     @classmethod
@@ -725,7 +733,7 @@ class AWSS3Sink(BaseSink, RestagingSinkEffectCapability):
     name = "aws_s3"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:0c6258f06ccbbd02"
+    source_file_hash: str | None = "sha256:4dffa76534114735"
     config_model = AWSS3SinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.HTTP
@@ -741,17 +749,21 @@ class AWSS3Sink(BaseSink, RestagingSinkEffectCapability):
         "Do not use for per-row objects, multipart or unbounded uploads, append/resume, credentials embedded in YAML, "
         "or custom S3 endpoints in ordinary Web Composer."
     )
-    example_use: str = """sinks:
+    example_use: str = (
+        """sinks:
   results:
     plugin: aws_s3
     options:
-      bucket: audit-output
+      bucket: """
+        + _EXAMPLE_BUCKET
+        + """
       key: "runs/{{ run_id }}/results.csv"
       format: csv
       overwrite: false
       schema:
         mode: observed
 """
+    )
     capability_tags: tuple[str, ...] = ("aws", "s3", "cloud", "object-storage")
 
     @classmethod
