@@ -14,6 +14,7 @@ import yaml
 from elspeth.composer_mcp.server import _build_stdio_server, _build_tool_defs, _dispatch_tool, create_server
 from elspeth.composer_mcp.session import SessionCheckout, SessionManager
 from elspeth.contracts.composer_audit import ComposerToolRecorder
+from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.catalog.schemas import PluginSummary
@@ -687,21 +688,21 @@ class TestDispatchTool:
             {
                 "sink_name": "main",
                 "plugin": "csv",
-                "options": {"path": "outputs/out.csv", "schema": {"mode": "observed"}},
+                "options": {"path": "outputs/out.csv", "schema": {"mode": "observed"}, "mode": "write"},
                 "on_write_failure": "discard",
             },
             _empty_state(),
             _mock_catalog(),
             scratch_dir,
+            mcp_root_authority=McpConfiguredRootAuthority(scratch_dir / "data"),
         )
 
         assert result["success"] is False
-        assert "collision_policy" in result["error"]
+        lead = result["validation"]["errors"][0]
+        assert lead["error_code"] == "file_sink_write_policy_invalid" and "collision_policy" in lead["message"]
         assert result["state"] == _empty_state().to_dict()
 
     def test_set_output_accepts_explicit_collision_policy(self, scratch_dir: Path) -> None:
-        from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
-
         result = _dispatch_tool(
             "set_output",
             {
@@ -752,10 +753,12 @@ class TestDispatchTool:
             state,
             _mock_catalog(),
             scratch_dir,
+            mcp_root_authority=McpConfiguredRootAuthority(scratch_dir / "data"),
         )
 
         assert result["success"] is False
-        assert "collision_policy" in result["error"]
+        lead = result["validation"]["errors"][0]
+        assert lead["error_code"] == "file_sink_write_policy_invalid" and "collision_policy" in lead["message"]
         assert result["state"] == state.to_dict()
 
     def test_set_pipeline_requires_explicit_output_collision_policy(self, scratch_dir: Path) -> None:
@@ -765,7 +768,7 @@ class TestDispatchTool:
                 "source": {
                     "plugin": "csv",
                     "on_success": "main",
-                    "options": {"path": "/data/blobs/input.csv", "schema": {"mode": "observed"}},
+                    "options": {"path": "input.csv", "schema": {"mode": "observed"}},
                     "on_validation_failure": "discard",
                 },
                 "nodes": [],
@@ -774,7 +777,7 @@ class TestDispatchTool:
                     {
                         "sink_name": "main",
                         "plugin": "json",
-                        "options": {"path": "outputs/out.json", "schema": {"mode": "observed"}},
+                        "options": {"path": "outputs/out.json", "schema": {"mode": "observed"}, "mode": "write"},
                         "on_write_failure": "discard",
                     }
                 ],
@@ -782,11 +785,13 @@ class TestDispatchTool:
             _empty_state(),
             _mock_catalog(),
             scratch_dir,
+            mcp_root_authority=McpConfiguredRootAuthority(scratch_dir / "data"),
         )
 
         assert result["success"] is False
-        assert "Output 'main'" in result["error"]
-        assert "collision_policy" in result["error"]
+        lead = result["validation"]["errors"][0]
+        assert (lead["error_code"], lead["rejected_component"]) == ("file_sink_write_policy_invalid", "output:main")
+        assert "Output 'main'" in lead["message"] and "collision_policy" in lead["message"]
 
     def test_new_session_returns_session_id(self, scratch_dir: Path) -> None:
         session_manager, session_checkout_ref = _session_authority(scratch_dir)

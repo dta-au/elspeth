@@ -12,6 +12,7 @@ from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools._common import ToolContext, ToolResult, _validate_mutation_arguments
+from elspeth.web.composer.tools.admitted_arguments import AdmittedArguments, project_admitted_arguments
 from elspeth.web.composer.tools.declarations import ToolEffects
 
 
@@ -44,9 +45,14 @@ class BoundToolCall:
     """One admitted attempt, or an admission refusal with no model or effects."""
 
     tool_name: str
-    arguments: BaseModel | None
+    arguments: BaseModel | None = field(repr=False)
+    admitted_arguments: AdmittedArguments | None = field(init=False)
     effects: ToolEffects
     _run: _Run
+
+    def __post_init__(self) -> None:
+        projection = project_admitted_arguments(self.arguments) if self.arguments is not None else None
+        object.__setattr__(self, "admitted_arguments", projection)
 
     def run(self, state: CompositionState, context: ToolContext) -> ToolResult:
         return self._run(state, context)

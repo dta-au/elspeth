@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+from contextlib import ExitStack
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
+from typing import Any
+from uuid import UUID
 
 import pytest
 
@@ -13,13 +17,100 @@ from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.core.canonical import canonical_json
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
 from elspeth.web.composer.tools._common import ToolResult
+from elspeth.web.sessions.routes.composer import proposals
+from tests.unit.web._sync_asgi_client import SyncASGITestClient
 from tests.unit.web.composer.tool_dictionary.approval_cases import ApprovalRun, assert_approval_meaning, run_approval_case
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
+from tests.unit.web.sessions.routes.composer.test_proposal_accept_terminal_refusal import _proposal
+from tests.unit.web.sessions.test_routes import _APP_SESSION_ENGINES, _make_app
 
 
 @pytest.fixture(scope="module")
 def live() -> RegistrarSnapshot:
     return snapshot_live_registrars()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dialect", (ToolContractDialect.NONE, ToolContractDialect.OPENAI_STRICT))
+@pytest.mark.parametrize("refusal", ("blank-name", "invalid-description"))
+async def test_ordinary_approval_stages_only_corrected_metadata(
+    live: RegistrarSnapshot, tmp_path: Path, dialect: ToolContractDialect, refusal: str
+) -> None:
+    run = await run_approval_case(live, tmp_path, dialect, "accept", refusal=refusal)
+    assert_approval_meaning(run)
+    assert run.refusal == refusal
+    assert run.refused.resources.pending_proposals == (0, 0)
+    assert run.corrected.resources.pending_proposals == (0, 1)
+    assert run.settled.status == "committed"
+    assert run.capture()
+
+
+@pytest.mark.parametrize("blank", [True, False], ids=["blank-name", "invalid-description"])
+def test_seeded_invalid_metadata_terminalizes_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blank: bool) -> None:
+    """A storage fixture can supply arguments the ordinary approval surface refuses."""
+    arguments = {"patch": {"name": "   "}} if blank else {"patch": {"description": 42}}
+    app, sessions = _make_app(tmp_path)
+    with ExitStack() as stack:
+        stack.callback(_APP_SESSION_ENGINES.remove, sessions._engine)
+        stack.callback(sessions._engine.dispose)
+        client = SyncASGITestClient(app)
+        sid = UUID(client.post("/api/sessions", json={"title": "Seeded metadata"}).json()["id"])
+        row = _proposal(sessions, sid, "set_metadata", arguments)
+        assert row.status == "pending"
+        assert asyncio.run(sessions.list_composition_proposals(sid, status="pending")) == [row]
+        assert asyncio.run(sessions.get_current_state(sid)) is None
+        dispatches = []
+        execute = proposals.execute_tool
+
+        def observe(name: str, received: dict[str, Any], *args: Any, **kwargs: Any) -> ToolResult:
+            dispatches.append((name, received))
+            return execute(name, received, *args, **kwargs)
+
+        monkeypatch.setattr(proposals, "execute_tool", observe)
+        path = f"/api/sessions/{sid}/proposals/{row.id}/accept"
+        response = client.post(path)
+        assert response.status_code == 422
+        automatic = "The proposal has been automatically rejected. Ask the composer to revise and resubmit."
+        schema_error = "Tool 'set_metadata' arguments do not match the declared schema."
+        if blank:
+            detail = {
+                "detail": (
+                    "The composer's proposed change has invalid arguments: 'set_metadata arguments' must be an object "
+                    f"with a nonblank patch.name, got invalid value {automatic}"
+                ),
+                "error_type": "proposal_argument_invalid",
+                "tool_name": "set_metadata",
+            }
+        else:
+            detail = {
+                "detail": f"The composer's proposed change could not be applied: {schema_error} {automatic}",
+                "error_type": "proposal_validation_failed",
+                "tool_name": "set_metadata",
+                "validation_errors": [{"component": "rejected_mutation", "message": schema_error, "error_code": "schema_validation"}],
+            }
+        assert response.content == json.dumps({"detail": detail}, separators=(",", ":")).encode()
+        actor = "system:argument-invalid:user:alice" if blank else "system:auto_reject_validation_failed:user:alice"
+        events = asyncio.run(sessions.list_proposal_events(sid))
+        assert [(event.proposal_id, event.event_type, event.actor) for event in events] == [
+            (row.id, "proposal.created", "composer-web:user:alice"),
+            (row.id, "proposal.rejected", actor),
+        ]
+
+        def assert_rejected() -> None:
+            assert dispatches == [("set_metadata", arguments)]
+            stored = asyncio.run(sessions.get_authoritative_composition_proposal(session_id=sid, proposal_id=row.id))
+            assert stored.row.status == "rejected" and stored.row.committed_state_id is None
+            assert stored.row.arguments_json == row.arguments_json
+            assert asyncio.run(sessions.list_composition_proposals(sid, status="pending")) == []
+            assert asyncio.run(sessions.get_current_state(sid)) is None
+            assert not asyncio.run(sessions.get_state_versions(sid))
+            assert asyncio.run(sessions.list_proposal_events(sid)) == events
+
+        assert_rejected()
+        repeat = client.post(path)
+        assert repeat.status_code == 409
+        assert repeat.content == b'{"detail":"Only pending proposals can be accepted."}'
+        assert_rejected()
 
 
 @pytest.mark.asyncio

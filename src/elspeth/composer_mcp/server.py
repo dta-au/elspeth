@@ -73,7 +73,6 @@ from elspeth.web.composer.tools import (
     _DISCOVERY_TOOLS,
     _MUTATION_TOOLS,
     RuntimePreflight,
-    _apply_merge_patch,
     execute_tool,
     get_tool_definitions,
     validate_composer_file_sink_collision_policy,
@@ -188,81 +187,6 @@ def _state_file_sink_collision_control_error(state: CompositionState) -> str | N
     return None
 
 
-def _tool_file_sink_collision_control_error(
-    tool_name: str,
-    arguments: Mapping[str, Any],
-    state: CompositionState,
-) -> str | None:
-    """Validate MCP mutation args that can create or update file sink options."""
-    if tool_name == "set_output":
-        if "sink_name" not in arguments or "plugin" not in arguments or "options" not in arguments:
-            return None
-        sink_name = arguments["sink_name"]
-        plugin = arguments["plugin"]
-        if not isinstance(sink_name, str) or not isinstance(plugin, str):
-            return None
-        set_output_options = arguments["options"]
-        if not isinstance(set_output_options, Mapping):
-            return None
-        return validate_composer_file_sink_collision_policy(
-            plugin,
-            set_output_options,
-            require_explicit=True,
-        )
-
-    if tool_name == "set_pipeline":
-        if "outputs" not in arguments:
-            return None
-        outputs = arguments["outputs"]
-        if not isinstance(outputs, list):
-            return None
-        for out_args in outputs:
-            if not isinstance(out_args, Mapping):
-                return None
-            if "plugin" not in out_args:
-                return None
-            if "sink_name" not in out_args:
-                return None
-            output_name = out_args["sink_name"]
-            plugin = out_args["plugin"]
-            if not isinstance(output_name, str) or not isinstance(plugin, str):
-                return None
-            # ``options`` is optional in the set_pipeline output schema; absence
-            # legitimately means "no options" → empty mapping, which the policy
-            # validator rejects with the explicit-collision-policy control error.
-            out_options = out_args["options"] if "options" in out_args else {}
-            if not isinstance(out_options, Mapping):
-                return None
-            error = validate_composer_file_sink_collision_policy(
-                plugin,
-                out_options,
-                require_explicit=True,
-            )
-            if error is not None:
-                return f"Output '{output_name}': {error}"
-        return None
-
-    if tool_name == "patch_output_options":
-        if "sink_name" not in arguments or "patch" not in arguments:
-            return None
-        sink_name = arguments["sink_name"]
-        patch = arguments["patch"]
-        if not isinstance(sink_name, str) or not isinstance(patch, dict):
-            return None
-        patch_dict = cast(dict[str, Any], patch)
-        current = next((o for o in state.outputs if o.name == sink_name), None)
-        if current is None:
-            return None
-        new_options = _apply_merge_patch(current.options, patch_dict)
-        return validate_composer_file_sink_collision_policy(
-            current.plugin,
-            new_options,
-            require_explicit=True,
-        )
-
-    return None
-
-
 McpRuntimePreflight = Callable[[CompositionState], Awaitable[ValidationResult]]
 SessionScopeProvider = Callable[[], str]
 
@@ -335,13 +259,6 @@ def _dispatch_tool(
     if tool_name in _COMPOSER_TOOL_NAMES:
         argument_error = _validate_tool_arguments(tool_name, arguments, state, raise_on_error=True)
         assert argument_error is None
-        control_error = _tool_file_sink_collision_control_error(tool_name, arguments, state)
-        if control_error is not None:
-            return {
-                "success": False,
-                "error": control_error,
-                "state": state.to_dict(),
-            }
         plugin_snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
         policy_catalog = PolicyCatalogView.for_trained_operator(catalog, plugin_snapshot)
         result = execute_tool(
@@ -355,6 +272,7 @@ def _dispatch_tool(
             runtime_preflight=runtime_preflight,
             validate_arguments=True,
             require_data_dir_for_paths=True,
+            require_explicit_file_sink_policy=True,
             mcp_root_authority=mcp_root_authority,
             current_state_id=working_revision if tool_name in ("inspect_prompt_targets", "change_substring") else None,
             raise_schema_argument_errors=True,

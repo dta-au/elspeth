@@ -655,9 +655,9 @@ def test_planner_terminal_feedback_without_contracts_has_no_card() -> None:
     assert project_request_messages([row], frozenset()) == [row]
 
 
-def test_mcp_collision_refusal_has_no_card() -> None:
-    result = {"success": False, "error": "collision policy required"}
-    assert project_wire_result(result, frozenset(), "set_output", ToolResultVariant.SUBSTITUTION) == result
+def test_mcp_saved_state_export_refusal_has_no_card() -> None:
+    result = {"success": False, "error": "collision policy required", "state": {}}
+    assert project_wire_result(result, frozenset(), "generate_yaml", ToolResultVariant.SUBSTITUTION) == result
 
 
 @pytest.mark.parametrize(

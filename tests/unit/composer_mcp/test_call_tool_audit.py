@@ -672,8 +672,8 @@ async def test_flat_mcp_refuses_malformed_plugin_with_value_free_audit_and_no_st
 
 
 @pytest.mark.asyncio
-async def test_set_pipeline_output_without_options_preserves_collision_control_error() -> None:
-    """Absent set_pipeline output options remains a control error, not ARG_ERROR."""
+async def test_set_pipeline_output_without_options_preserves_candidate_refusal() -> None:
+    """Absent output options reach the candidate and remain a completed refusal."""
     catalog = create_catalog_service()
     with tempfile.TemporaryDirectory() as td:
         scratch = Path(td)
@@ -700,14 +700,16 @@ async def test_set_pipeline_output_without_options_preserves_collision_control_e
     assert call_result.isError is True
     payload = json.loads(call_result.content[0].text)
     assert payload["success"] is False
-    assert "collision_policy" in payload["error"]
+    entry = payload["validation"]["errors"][0]
+    assert (entry["error_code"], entry["rejected_component"]) == ("plugin_options_invalid", "output:main")
+    assert "Missing options." in entry["message"]
     assert len(probe.invocations) == 1
     inv = probe.invocations[0]
     assert inv.status == ComposerToolStatus.FAILED
     assert inv.result_canonical is not None
     recorded_payload = json.loads(inv.result_canonical)
     assert recorded_payload["success"] is False
-    assert recorded_payload["error"] == payload["error"]
+    assert recorded_payload == payload
 
 
 @pytest.mark.asyncio
@@ -1140,7 +1142,7 @@ async def test_sidecar_retains_completed_refusal(tmp_path: Path, tool: str, argu
     payload = json.loads(refused.root.content[0].text)
     assert payload["success"] is False
     if tool == "set_output":
-        assert "collision_policy" in payload["error"]
+        assert payload["validation"]["errors"][0]["error_code"] == "plugin_options_invalid"
     (sidecar,) = tmp_path.glob("*.events.jsonl")
     _, row = [json.loads(line) for line in sidecar.read_text(encoding="utf-8").splitlines()]
     assert row["tool_name"] == tool
@@ -1478,10 +1480,7 @@ async def test_set_pipeline_output_option_presence_preserves_strict_web_and_flat
     (web_outcome,) = web.tool_outcomes_for_assertion
     assert not web_outcome.response.success and mcp_response["success"] is False
     web_entry = web_outcome.response.validation.errors[0]
-    # Flat MCP enforces explicit collision policy before entering the Composer handler.
-    # Web instead retains the handler's presence-sensitive plugin-options feedback.
-    assert "collision_policy" in mcp_response["error"]
-    assert "validation" not in mcp_response
+    assert mcp_response["validation"]["errors"][0] == web_entry.to_dict()
     assert web_entry.error_code == "plugin_options_invalid"
     assert ("Missing options." in web_entry.message) is not supplied
     assert web_outcome.pre_version == web_outcome.post_version == mcp_response["state"]["version"]

@@ -1992,7 +1992,7 @@ def _build_set_pipeline_candidate(
             out_collision_error = validate_composer_file_sink_collision_policy(
                 out_plugin,
                 out_options,
-                require_explicit=data_dir is not None,
+                require_explicit=context.explicit_file_sink_policy_required,
             )
             validation_error = out_prevalidation if out_prevalidation is not None else out_collision_error
             if validation_error is not None:
@@ -2071,7 +2071,7 @@ def _build_set_pipeline_candidate(
         out_collision_error = validate_composer_file_sink_collision_policy(
             out_plugin,
             out_options,
-            require_explicit=data_dir is not None,
+            require_explicit=context.explicit_file_sink_policy_required,
         )
         if out_collision_error is not None:
             _record_component_rejection(

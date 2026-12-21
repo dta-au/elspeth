@@ -187,7 +187,7 @@ def _execute_set_output(
     collision_error = validate_composer_file_sink_collision_policy(
         plugin,
         sink_options,
-        require_explicit=context.data_dir is not None,
+        require_explicit=context.explicit_file_sink_policy_required,
     )
     if collision_error is not None:
         return _saved_graph_rejection_result(
@@ -312,7 +312,7 @@ def _execute_patch_output_options(
     collision_error = validate_composer_file_sink_collision_policy(
         current.plugin,
         new_options,
-        require_explicit=context.data_dir is not None,
+        require_explicit=context.explicit_file_sink_policy_required,
     )
     if collision_error is not None:
         return _saved_graph_rejection_result(

@@ -1,3 +1,17 @@
 schema_version: 1
 namespace: shared
-claims: []
+claims:
+  - id: framing.q1b_i
+    kind: evidence
+    ruling: reviewed
+    rule: >-
+      An identifiable call with malformed, non-object or over-depth arguments
+      should receive correlated tool feedback without execution or discovery credit.
+      Web sends feedback. The planner currently discards the response and requests
+      another response up to twice.
+    implementation_owner:
+      module: elspeth.web.composer.pipeline_planner
+      qualname: _plan_pipeline_inner
+    assertion: test_identifiable_framing
+    applies:
+      selector: web_planner_framing
