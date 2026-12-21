@@ -278,3 +278,84 @@ def test_tagged_invocation_readers_tolerate_extra_keys() -> None:
     envelope = {"_kind": "audit", "invocation": payload, "extra_field": "opaque"}
     assert _listing(content, envelope) == ("completed", None)
     assert StoredToolInvocation.from_envelope(envelope).display_variant.value == "completed"
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("authority_arguments_hash", "0" * 64),
+        ("stored_authority_arguments_hash", _EMPTY_ARGUMENTS_HASH),
+        ("stored_arguments_hash", _EMPTY_ARGUMENTS_HASH),
+        ("stored_result_hash", None),
+    ],
+)
+def test_storage_refuses_inconsistent_authority_or_listing_references(key: str, value: object) -> None:
+    content = '{"success":true}'
+    payload = _historical_invocation_payload(content)
+    payload.update(_WIRE_FACTS, **_AUTHORITY_ARGUMENTS, **_COMPLETED_VARIANTS, tool_name="set_pipeline")
+    envelope = {"_kind": "audit", "invocation": payload}
+    assert StoredToolInvocation.from_envelope(envelope).authority_arguments_hash == _EMPTY_ARGUMENTS_HASH
+    payload[key] = value
+    with pytest.raises(AuditIntegrityError):
+        StoredToolInvocation.from_envelope(envelope)
+
+
+@pytest.mark.parametrize(
+    ("key", "replacement"),
+    [
+        ("stored_arguments_hash", "0" * 64),
+        ("stored_result_hash", None),
+        ("stored_result_hash", "xyz"),
+        ("stored_authority_arguments_hash", "f" * 64),
+        ("arguments_hash", _EMPTY_ARGUMENTS_HASH),
+        ("result_hash", None),
+        ("authority_arguments_hash", _EMPTY_ARGUMENTS_HASH),
+        ("status", "unknown"),
+        ("result_variant", "substitution"),
+        ("display_result_variant", None),
+        ("version_before", True),
+        ("version_after", 2.0),
+        ("latency_ms", None),
+        ("finished_at", 5),
+        ("actor", None),
+    ],
+)
+def test_listed_invocation_keeps_stored_references_separate_from_rendered_bytes(key: str, replacement: object) -> None:
+    from elspeth.web.composer.stored_tool_invocation import ListedToolInvocation, project_tool_invocation_listing
+
+    content = '{"success":true}'
+    payload = _historical_invocation_payload(content)
+    payload.update(_WIRE_FACTS, **_AUTHORITY_ARGUMENTS, **_COMPLETED_VARIANTS, tool_name="set_pipeline")
+    envelope = {"_kind": "audit", "invocation": payload}
+    stored = StoredToolInvocation.from_envelope(envelope)
+    with pytest.raises(AuditIntegrityError):
+        ListedToolInvocation.from_envelope(envelope)
+
+    project_tool_invocation_listing(envelope, '{"success": true}')
+    listed = ListedToolInvocation.from_envelope(envelope)
+    assert (listed.tool_call_id, listed.tool_name) == (_CALL_ID, "set_pipeline")
+    assert listed.status is stored.status
+    assert (listed.version_before, listed.version_after) == (1, 2)
+    assert (listed.started_at, listed.finished_at, listed.latency_ms) == (stored.started_at, stored.finished_at, 0)
+    assert payload["stored_result_hash"] == stored.result_hash
+    assert payload["result_canonical"] != stored.result_canonical
+    with pytest.raises(AuditIntegrityError):
+        StoredToolInvocation.from_envelope(envelope)
+
+    payload[key] = replacement
+    with pytest.raises(AuditIntegrityError):
+        ListedToolInvocation.from_envelope(envelope)
+
+
+def test_listed_invocation_has_no_result_reference_for_cancelled_call() -> None:
+    from elspeth.web.composer.stored_tool_invocation import ListedToolInvocation, project_tool_invocation_listing
+
+    payload = _historical_invocation_payload("", status="cancelled", version_after=None)
+    payload.update(_WIRE_FACTS, **_SUBSTITUTION_VARIANT)
+    envelope = {"_kind": "audit", "invocation": payload}
+    project_tool_invocation_listing(envelope, None)
+    listed = ListedToolInvocation.from_envelope(envelope)
+    assert listed.status.value == "cancelled" and listed.version_after is None
+    payload["stored_result_hash"] = _EMPTY_ARGUMENTS_HASH
+    with pytest.raises(AuditIntegrityError):
+        ListedToolInvocation.from_envelope(envelope)

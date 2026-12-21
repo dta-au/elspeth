@@ -18,7 +18,7 @@ import httpx
 import pytest
 import respx
 
-from elspeth.contracts import Call, CallStatus, CallType, NodeType, RunMode
+from elspeth.contracts import Call, CallStatus, CallType, RunMode, RunStatus
 from elspeth.contracts.audit_protocols import CallRecorder
 from elspeth.contracts.call_data import HTTPCallResponse, LLMCallError
 from elspeth.contracts.call_governance import LLMCallGovernance
@@ -36,10 +36,9 @@ from elspeth.contracts.errors import (
 )
 from elspeth.contracts.events import ExternalCallCompleted, TelemetryEvent
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.contracts.hashing import CANONICAL_VERSION
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.core.canonical import stable_hash
-from elspeth.core.payload_store import FilesystemPayloadStore
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.rate_limit import RateLimitRegistry
 from elspeth.core.rate_limit.registry import RunRateLimitRegistry
 from elspeth.engine.orchestrator.call_mode_session import AuditedCallModeSession
@@ -57,25 +56,30 @@ from elspeth.plugins.infrastructure.clients.llm import (
 from elspeth.plugins.transforms.llm.provider import LLMAuditParent, UnrecognizedFinishReason
 from elspeth.plugins.transforms.llm.providers import gateway, openrouter
 from tests.fixtures.factories import accept_http_response
-from tests.fixtures.landscape import RecorderSetup, leader_coordination_token, make_recorder_with_run, register_test_node
+from tests.fixtures.landscape import RecorderSetup
 from tests.fixtures.mock_audit import mock_audit_authority
+from tests.fixtures.provider_runs import make_comparison_run, make_provider_run
 
 
 @dataclass
 class _Harness:
     provider: openrouter.OpenRouterLLMProvider | gateway.GatewayLLMProvider
     setup: RecorderSetup
-    store: FilesystemPayloadStore
     parent: LLMAuditParent
     events: list[TelemetryEvent]
     url: str
+
+    @property
+    def store(self) -> RunPayloadStore:
+        store = self.setup.factory.payload_store
+        assert isinstance(store, RunPayloadStore)
+        return store
 
 
 @pytest.fixture(params=["openrouter", "gateway"])
 def harness(request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Harness]:
     monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-provider-http-projection")
-    store = FilesystemPayloadStore(tmp_path / "payloads")
-    setup = make_recorder_with_run(payload_store=store)
+    setup = make_provider_run(tmp_path / "payloads")
     operation = setup.factory.execution.begin_operation(setup.source_node_id, "source_load", coordination_token=setup.coordination_token)
     parent = LLMAuditParent.for_operation(operation_id=operation.operation_id, coordination_token=setup.coordination_token)
     events: list[TelemetryEvent] = []
@@ -96,7 +100,7 @@ def harness(request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.
             telemetry_emit=events.append,
         )
         url = "https://gateway.example/api/llm/v1/chat/completions"
-    yield _Harness(provider, setup, store, parent, events, url)
+    yield _Harness(provider, setup, parent, events, url)
     provider.close()
     setup.db.close()
 
@@ -486,22 +490,21 @@ def test_disallowed_tools_and_text_respect_terminal_signals(harness: _Harness, s
 
 def _begin_comparison(harness: _Harness, mode: RunMode) -> AuditedCallModeSession:
     source = harness.setup
-    current = source.run_lifecycle.begin_run(
-        config={},
-        canonical_version=CANONICAL_VERSION,
-        run_id="current",
-        run_mode=mode,
-        replay_from_run_id=source.run_id,
-        openrouter_catalog_sha256="0" * 64,
-        openrouter_catalog_source="bundled",
+    assert harness.parent.operation_id is not None
+    source.execution.complete_operation(
+        harness.parent.operation_id, "completed", coordination_token=source.coordination_token, duration_ms=1.0
     )
-    register_test_node(source.data_flow, current.run_id, source.source_node_id, node_type=NodeType.SOURCE, plugin_name="source")
-    token = leader_coordination_token(source.factory, current.run_id)
-    current_op = source.execution.begin_operation(source.source_node_id, "source_load", coordination_token=token)
+    source.run_lifecycle.finalize_run(RunStatus.COMPLETED, coordination_token=source.coordination_token)
+    source.factory.run_coordination.release_seat(token=source.coordination_token)
+    current = make_comparison_run(source, mode)
+    token = current.coordination_token
+    current_op = current.execution.begin_operation(current.source_node_id, "source_load", coordination_token=token)
+    harness.setup = current
     harness.parent = LLMAuditParent.for_operation(operation_id=current_op.operation_id, coordination_token=token)
+    harness.provider._recorder = current.execution
     harness.provider._run_id = current.run_id
     return AuditedCallModeSession(
-        source.factory,
+        current.factory,
         current_run_id=current.run_id,
         source_run_id=source.run_id,
         mode=mode,
@@ -864,6 +867,7 @@ def test_output_contract_classification_is_reproduced_before_semantic_append(har
     assert error["message"] == "json_parse_failed" and error["retryable"] is True
     assert "completion_check" not in json.loads(route.calls[0].request.content)
     session = _begin_comparison(harness, mode)
+    execution = harness.setup.execution
     harness.provider._call_mode_session = session
     if mode is RunMode.REPLAY and change:
         with pytest.raises(AuditIntegrityError, match="contradictory"):

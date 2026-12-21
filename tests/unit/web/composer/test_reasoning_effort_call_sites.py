@@ -15,6 +15,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from elspeth.contracts.composer_messages import UserMessage, lower_for_provider
 from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.composer import provider_gateway
 from elspeth.web.composer.service import ComposerServiceImpl
@@ -63,8 +64,9 @@ def _capture(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 @pytest.mark.asyncio
 async def test_tool_loop_call_carries_the_discovery_knob(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     captured = _capture(monkeypatch)
+    projection = lower_for_provider([UserMessage("hi")])
     await _service(tmp_path, composer_model="anthropic/claude-sonnet-5")._provider_gateway._call_llm(
-        [{"role": "user", "content": "hi"}], tools=[]
+        projection.messages, tools=[], prompt_guard_evidence=projection.evidence
     )
     assert captured["reasoning_effort"] == "low"
 
@@ -72,9 +74,10 @@ async def test_tool_loop_call_carries_the_discovery_knob(monkeypatch: pytest.Mon
 @pytest.mark.asyncio
 async def test_text_call_carries_the_discovery_knob(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     captured = _capture(monkeypatch)
+    projection = lower_for_provider([UserMessage("hi")])
     await _service(
         tmp_path, composer_model="anthropic/claude-sonnet-5", composer_discovery_reasoning_effort="medium"
-    )._provider_gateway._call_text_llm([{"role": "user", "content": "hi"}])
+    )._provider_gateway._call_text_llm(projection.messages, prompt_guard_evidence=projection.evidence)
     assert captured["reasoning_effort"] == "medium"
 
 
@@ -84,7 +87,10 @@ async def test_gateway_alias_primary_model_is_hinted(monkeypatch: pytest.MonkeyP
     """An OpenAI-compatible gateway alias carries the hint; the composer no
     longer drops it for bare or ``openai/`` models (elspeth-9a46553771)."""
     captured = _capture(monkeypatch)
-    await _service(tmp_path, composer_model=model)._provider_gateway._call_llm([{"role": "user", "content": "hi"}], tools=[])
+    projection = lower_for_provider([UserMessage("hi")])
+    await _service(tmp_path, composer_model=model)._provider_gateway._call_llm(
+        projection.messages, tools=[], prompt_guard_evidence=projection.evidence
+    )
     assert captured["reasoning_effort"] == "low"
     assert "reasoning" not in captured
 
@@ -92,8 +98,9 @@ async def test_gateway_alias_primary_model_is_hinted(monkeypatch: pytest.MonkeyP
 @pytest.mark.asyncio
 async def test_openrouter_primary_model_gets_the_native_reasoning_object(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     captured = _capture(monkeypatch)
+    projection = lower_for_provider([UserMessage("hi")])
     await _service(tmp_path, composer_model="openrouter/anthropic/claude-sonnet-5")._provider_gateway._call_llm(
-        [{"role": "user", "content": "hi"}], tools=[]
+        projection.messages, tools=[], prompt_guard_evidence=projection.evidence
     )
     assert captured["reasoning"] == {"effort": "low"}
     assert "reasoning_effort" not in captured
@@ -128,6 +135,7 @@ async def test_default_bare_openai_model_is_hinted(monkeypatch: pytest.MonkeyPat
     """The default bare ``gpt-5.5`` composer model carries the discovery hint;
     composer and advisor must be reasoning models (elspeth-9a46553771)."""
     captured = _capture(monkeypatch)
-    await _service(tmp_path)._provider_gateway._call_llm([{"role": "user", "content": "hi"}], tools=[])
+    projection = lower_for_provider([UserMessage("hi")])
+    await _service(tmp_path)._provider_gateway._call_llm(projection.messages, tools=[], prompt_guard_evidence=projection.evidence)
     assert captured["reasoning_effort"] == "low"
     assert "reasoning" not in captured

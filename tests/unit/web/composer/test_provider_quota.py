@@ -24,6 +24,7 @@ from elspeth.contracts.chargeable_admission import (
 )
 from elspeth.contracts.composer_audit import PrivateFailureFacts, PrivateReceivedDiagnostic
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus, ReasoningWithhold
+from elspeth.contracts.composer_messages import UserMessage, lower_for_provider
 from elspeth.contracts.composer_provider_context import PrivateProviderContext
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
@@ -525,7 +526,8 @@ async def test_scoped_unaudited_dispatch_fails_before_provider_and_scope_resets(
     ids=lambda outcome: next(iter(outcome)),
 )
 async def test_header_refusal_excludes_provider_outcomes(outcome: dict[str, Any]) -> None:
-    messages = [{"role": "user", "content": "Hello"}]
+    projection = lower_for_provider([UserMessage("Hello")])
+    messages = projection.messages
     with _fenced_provider_owner() as (_, owner, _):
         custody = owner.mint(ProviderInvocationFamily.PRIMARY)
         with patch("litellm.acompletion") as sdk, pytest.raises(InvalidHTTPHeaderValue):
@@ -536,6 +538,7 @@ async def test_header_refusal_excludes_provider_outcomes(outcome: dict[str, Any]
                 prompt_guard_role="composer",
                 prompt_guard_user_prompt="Hello",
                 messages=messages,
+                prompt_guard_evidence=projection.evidence,
                 model="test-model",
                 extra_headers={"X-Example": "invalid\nvalue"},
             )
@@ -628,7 +631,8 @@ async def test_one_turn_obeys_actual_persisted_daily_cap(tmp_path: Path, first_u
     physical_calls = []
     guard_requests: list[httpx.Request] = []
     user_prompt = "Build a small ordinary pipeline."
-    messages = [{"role": "user", "content": user_prompt}]
+    projection = lower_for_provider([UserMessage(user_prompt)])
+    messages = projection.messages
 
     def serve_guard(request: httpx.Request) -> httpx.Response:
         guard_requests.append(request)
@@ -677,6 +681,7 @@ async def test_one_turn_obeys_actual_persisted_daily_cap(tmp_path: Path, first_u
                     provider_custody=custody,
                     model="test-model",
                     messages=messages,
+                    prompt_guard_evidence=projection.evidence,
                 )
                 recorder.record_llm_call(
                     build_llm_call_record(

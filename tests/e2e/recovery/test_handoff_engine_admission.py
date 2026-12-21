@@ -22,6 +22,7 @@ from elspeth.core.landscape.run_start_admission import RunStartAdmissionReposito
 from elspeth.core.landscape.schema import PayloadAttemptState, checkpoints_table, nodes_table, payload_attempts_table, runs_table
 from elspeth.core.payload_ledger.admission import matches_admission_on, resolve_run_authority_on
 from elspeth.core.payload_ledger.attempts import claim_on
+from elspeth.core.payload_ledger.permit import stage_for_permit
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.clock import MockClock
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
@@ -38,7 +39,6 @@ from tests.e2e.recovery.harness import (
     _run_to_interrupted_checkpoint,
 )
 from tests.fixtures.landscape import make_landscape_db
-from tests.fixtures.run_payload_admission import reserve_run_payload
 from tests.fixtures.stores import MockPayloadStore
 from tests.helpers.checkpoint import remove_recorded_engine_version
 
@@ -304,7 +304,7 @@ def test_resume_owner_loss_after_initial_guard_does_not_terminalize(tmp_path: Pa
 def test_prepared_permit_restarts_after_graph_registration_interrupt(tmp_path: Path, pending: bool) -> None:
     db = make_landscape_db()
     binding = RunStartPermitBinding("prepared-retry", "permit-1", 1, "a" * 64)
-    payload = reserve_run_payload(db, tmp_path / "payloads", binding.run_id)
+    payload = stage_for_permit(db, root=tmp_path / "payloads", permit=binding).admission
     store = FilesystemPayloadStore(payload.binding.root)
     config, graph, sink, _source = _build_pipeline(_SOURCE_ROWS)
     original = Orchestrator(db)
@@ -364,7 +364,7 @@ def test_prepared_permit_restarts_after_graph_registration_interrupt(tmp_path: P
 def test_duplicate_prepared_dispatch_does_not_borrow_live_leader_token(tmp_path: Path) -> None:
     db = make_landscape_db()
     binding = RunStartPermitBinding("prepared-contended", "permit-1", 1, "a" * 64)
-    payload = reserve_run_payload(db, tmp_path / "payloads", binding.run_id)
+    payload = stage_for_permit(db, root=tmp_path / "payloads", permit=binding).admission
     store = FilesystemPayloadStore(payload.binding.root)
     config, graph, sink, _source = _build_pipeline(_SOURCE_ROWS)
 

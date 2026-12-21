@@ -13,7 +13,15 @@ from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.web.composer import tool_error_payloads
 from elspeth.web.composer.audit import CREDENTIAL_REFUSAL_ERROR_MESSAGE
 from elspeth.web.dependencies import create_catalog_service
-from tests.unit.composer_mcp.test_call_tool_audit import _call_handler
+from tests.unit.composer_mcp.test_call_tool_audit import _assert_completed_sidecar_result, _call_handler
+
+
+def _assert_retained_argument_error(row: dict[str, object], text: str) -> None:
+    expected = {"error": text, "isError": True}
+    assert row["result_canonical"] == canonical_json(expected)
+    assert row["result_hash"] == stable_hash(expected)
+    assert row["result_variant"] == row["display_result_variant"] == "argument_error"
+    assert row["version_after"] is None
 
 
 @pytest.mark.asyncio
@@ -59,6 +67,13 @@ async def test_dispatch_credential_refusal_sidecar_omits_credential_and_keeps_fo
     }
     assert refusal_row["arguments_canonical"] == canonical_json(projection)
     assert refusal_row["arguments_hash"] == stable_hash(projection)
+    assert refusal_row["result_canonical"] is None
+    assert refusal_row["result_hash"] is None
+    assert refusal_row["version_after"] is None
+    assert "result_variant" not in refusal_row
+    assert refusal_row["display_result_variant"] == "argument_error"
+    assert rows[2]["status"] == "success"
+    _assert_completed_sidecar_result(rows[2], accepted.root)
     verify_events_sidecar_integrity(sidecar)
 
 
@@ -132,6 +147,7 @@ async def test_arg_error_sidecar_arguments_are_value_free(tmp_path: Path, catego
         "field_count": len(arguments),
     }
     assert row["arguments_hash"] == stable_hash(json.loads(row["arguments_canonical"]))
+    _assert_retained_argument_error(row, response.root.content[0].text)
     verify_events_sidecar_integrity(sidecar)
 
 
@@ -182,4 +198,5 @@ async def test_handler_arg_error_categories_store_projection_without_argument_va
         "field_count": len(arguments),
     }
     assert row["arguments_hash"] == stable_hash(json.loads(row["arguments_canonical"]))
+    _assert_retained_argument_error(row, response.root.content[0].text)
     verify_events_sidecar_integrity(sidecar)

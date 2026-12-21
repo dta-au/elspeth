@@ -15,6 +15,7 @@ import pytest
 
 from elspeth.contracts.composer_audit import ComposerToolStatus
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
+from elspeth.contracts.composer_messages import ComposerMessage, ToolResultMessage
 from elspeth.contracts.errors import FailedTurnMetadata
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationFence, SessionOperationKind
 from elspeth.web.catalog.policy_view import PolicyCatalogView
@@ -136,7 +137,7 @@ async def test_applied_mutation_is_audited_before_preflight(
         _fake_llm_response(tool_calls=({"id": "mutation", "name": "set_metadata", "arguments": {"patch": {"name": "Complaint triage"}}},))
     )
     deadline = asyncio.get_running_loop().time() + 60
-    messages = []
+    messages: list[ComposerMessage] = []
 
     async def dispatch():
         return await service._dispatch_tool_batch(
@@ -180,7 +181,9 @@ async def test_applied_mutation_is_audited_before_preflight(
         # recorded mutation result. The LLM and replay see the same findings.
         assert tool_outcome.response.runtime_preflight is findings
         assert outcome.last_runtime_preflight is findings
-        feedback = json.loads(next(message["content"] for message in messages if message["role"] == "tool"))
+        (reply,) = [message for message in messages if isinstance(message, ToolResultMessage)]
+        assert reply.tool_call_id == "mutation"
+        feedback = json.loads(reply.content)
         assert feedback["runtime_preflight"]["errors"][0]["message"] == findings.errors[0].message
         assert observations[0][2] == recorder.invocations
         assert len(recorder.invocations) == 1

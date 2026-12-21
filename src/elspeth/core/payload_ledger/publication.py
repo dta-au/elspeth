@@ -53,6 +53,7 @@ from elspeth.core.payload_ledger.authority import require_authority_on
 from elspeth.core.payload_ledger.binding import recheck_payload_binding
 
 _PAGE = 100
+PUBLICATION_RECEIPT_PAGE_SIZE = 100
 # Even when the driver's default is higher, an individual SQLite connection
 # can have the traditional 999-variable limit. Each obligation binds all columns.
 _OBLIGATION_BATCH = min(_PAGE, 999 // len(obligations.c))
@@ -488,34 +489,49 @@ def matches_publication_on(conn: Connection, receipt: PublicationReceipt) -> boo
     Receipt matching is a read-only observation. Any new operation needs a
     fresh authority, protection and seal check on its own transaction.
     """
-    if not conn.in_transaction() or not isinstance(receipt, PublicationReceipt):
+    return matches_publication_page_on(conn, (receipt,))
+
+
+def matches_publication_page_on(conn: Connection, receipts: tuple[PublicationReceipt, ...]) -> bool:
+    """Confirm a bounded page in one transaction, retaining each row's publication identity."""
+    if not conn.in_transaction() or not all(isinstance(receipt, PublicationReceipt) for receipt in receipts):
         raise PayloadPublicationError("Publication confirmation requires a transaction and an exact receipt")
-    key = receipt.publication_id
-    recorded = conn.execute(select(publications).where(publications.c.publication_id == key)).mappings().one_or_none()
-    if not _same_header(recorded, receipt):
+    keys = tuple(receipt.publication_id for receipt in receipts)
+    if not 1 <= len(keys) <= PUBLICATION_RECEIPT_PAGE_SIZE or len(set(keys)) != len(keys):
+        raise PayloadPublicationError("Expected a bounded page of distinct publication receipts")
+    recorded = {
+        row["publication_id"]: row for row in conn.execute(select(publications).where(publications.c.publication_id.in_(keys))).mappings()
+    }
+    if len(recorded) != len(keys) or any(not _same_header(recorded[receipt.publication_id], receipt) for receipt in receipts):
         return False
-    rows = _project(receipt)
-    if not _same_rows(conn.execute(select(declarations).where(declarations.c.publication_id == key)).mappings().all(), [rows.declaration]):
-        return False
+    projected = tuple(_project(receipt) for receipt in receipts)
     if not _same_rows(
-        conn.execute(select(obligations).where(obligations.c.publication_id == key).limit(len(rows.members) + 1)).mappings().all(),
-        rows.members,
+        conn.execute(select(declarations).where(declarations.c.publication_id.in_(keys))).mappings().all(),
+        [rows.declaration for rows in projected],
+    ):
+        return False
+    members = [member for rows in projected for member in rows.members]
+    if not _same_rows(
+        conn.execute(select(obligations).where(obligations.c.publication_id.in_(keys)).limit(len(members) + 1)).mappings().all(),
+        members,
     ):
         return False
     if (
-        rows.members
-        and conn.scalar(select(obligations.c.sha256).where(obligations.c.publication_id == key, ~_matching_claim()).limit(1)) is not None
+        members
+        and conn.scalar(select(obligations.c.sha256).where(obligations.c.publication_id.in_(keys), ~_matching_claim()).limit(1)) is not None
     ):
         return False
+    fields = [field for rows in projected for field in rows.fields]
     if not _same_rows(
-        conn.execute(select(columns).where(columns.c.publication_id == key).limit(len(rows.fields) + 1)).mappings().all(), rows.fields
+        conn.execute(select(columns).where(columns.c.publication_id.in_(keys)).limit(len(fields) + 1)).mappings().all(), fields
     ):
         return False
-    if not _same_rows(
-        conn.execute(select(edges).where(edges.c.publication_id == key).limit(len(rows.links) + 1)).mappings().all(), rows.links
-    ):
+    links = [link for rows in projected for link in rows.links]
+    if not _same_rows(conn.execute(select(edges).where(edges.c.publication_id.in_(keys)).limit(len(links) + 1)).mappings().all(), links):
         return False
-    if rows.pairs:
+    for receipt, rows in zip(receipts, projected, strict=True):
+        if not rows.pairs:
+            continue
         current = conn.scalar(select(topology.c.revision).where(topology.c.namespace == receipt.namespace))
         for pair in rows.pairs:
             installed = _pair_state(conn, receipt.namespace, pair)

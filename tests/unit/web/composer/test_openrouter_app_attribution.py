@@ -25,6 +25,7 @@ from unittest.mock import patch
 
 import pytest
 
+from elspeth.contracts.composer_messages import UserMessage, lower_for_provider
 from elspeth.plugins.transforms.llm.providers.openrouter import (
     OPENROUTER_APP_REFERER,
     OPENROUTER_APP_TITLE,
@@ -121,6 +122,7 @@ async def _required_transport_call(
                 result = await _litellm_acompletion(
                     model=model,
                     messages=messages,
+                    prompt_guard_evidence=lower_for_provider([UserMessage(user_prompt)]).evidence,
                     prompt_guard_mount=mount,
                     prompt_guard_mode="required",
                     prompt_guard_role="composer",

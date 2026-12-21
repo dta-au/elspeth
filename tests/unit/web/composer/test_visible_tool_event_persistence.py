@@ -645,7 +645,7 @@ async def test_actual_persist_reload_keeps_original_effective_and_long_selected_
     assert rows[1].operation_id is None  # User-ingress provenance is not repurposed.
     assert rows[1].tool_calls[0]["parent_assistant_id"] == outcome.assistant_id
     assert rows[1].tool_calls[0]["operation_id"] == context.fence.operation_id
-    assert not any(message["role"] in {"tool", "audit"} for message in _composer_chat_history(rows))
+    assert not any(message.role in {"tool", "audit"} for message in _composer_chat_history(rows))
 
 
 @pytest.mark.asyncio
@@ -1135,7 +1135,7 @@ async def test_actual_planner_tools_and_public_call_gaps_survive_joined_cohort_r
     assert {gap["provider_call_id"] for gap in gaps} == {call.call_id for call in recorder.llm_calls}
     assert all(gap["operation_provenance"] == "write_time_COMPOSE_attested" for gap in gaps)
     assert all("no response bytes" in gap["reason"] for gap in gaps)
-    assert all(message["role"] not in {"tool", "audit"} for message in _composer_chat_history(rows))
+    assert all(message.role not in {"tool", "audit"} for message in _composer_chat_history(rows))
 
     request = rows[-1]
     history = AdvisorTranscriptHistory.from_records(

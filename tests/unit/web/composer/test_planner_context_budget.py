@@ -28,11 +28,20 @@ from elspeth.contracts.composer_llm_audit import (
     ComposerLLMCallStatus,
     ComposerLLMRequestByteSplit,
 )
+from elspeth.contracts.composer_messages import (
+    AssistantMessage,
+    ComposerMessage,
+    SystemMessage,
+    ToolCallRecord,
+    ToolResultMessage,
+    UserMessage,
+    lower_for_provider,
+)
 from elspeth.contracts.composer_planner_audit import ComposerPlannerAttemptOutcome, ComposerPlannerAttemptPhase, ComposerPlannerCode
 from elspeth.contracts.composer_progress import ComposerProgressEvent, ComposerProgressSink
-from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
+from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
-from elspeth.contracts.prompt_guard import PROMPT_GUARD_CONTENT_PARTS_KEY, detach_prompt_guard_evidence
+from elspeth.contracts.prompt_guard import PromptGuardContentPart
 from elspeth.core.canonical import canonical_json
 from elspeth.web.composer import context_budget_history, pipeline_planner
 from elspeth.web.composer.advisor_transcript import AdvisorVisibleTranscript
@@ -232,7 +241,7 @@ def test_the_largest_omission_counts_fit_the_context_budget_allowance() -> None:
 
     def size(context: PlannerConversationContext) -> int:
         message = _planner_request_message({"intent": "Build it.", "conversation_context": context.to_dict()})
-        return _planner_request_size([{"role": message["role"], "content": message["content"]}], [])
+        return _request_size(message)
 
     assert size(after) - (size(before) - savings) <= _ALLOWANCE
 
@@ -768,6 +777,24 @@ def _six_schema_lookup() -> _Response:
     return lookup
 
 
+def _without_producer_labels(messages: list[ComposerMessage]) -> list[ComposerMessage]:
+    unlabelled = [
+        ToolResultMessage(
+            tool_call_id=message.tool_call_id,
+            content=message.content,
+            content_parts=(PromptGuardContentPart(message.content),),
+            origin=message.origin,
+            cache_control=message.cache_control,
+        )
+        if isinstance(message, ToolResultMessage)
+        else message
+        for message in messages
+    ]
+    assert unlabelled != messages
+    assert lower_for_provider(unlabelled).messages == lower_for_provider(messages).messages
+    return unlabelled
+
+
 @pytest.mark.asyncio
 async def test_six_producer_schema_results_fit_the_budget_and_labels_do_not_change_the_price(
     tmp_path: Path, tool_context: ToolContext
@@ -778,7 +805,7 @@ async def test_six_producer_schema_results_fit_the_budget_and_labels_do_not_chan
     captured: list[dict[str, Any]] = []
     original_fit = pipeline_planner._fit_planner_context_budget
 
-    def capture_fit(**kwargs: Any) -> tuple[list[dict[str, Any]], ComposerContextBudgetRecord]:
+    def capture_fit(**kwargs: Any) -> tuple[list[ComposerMessage], ComposerContextBudgetRecord]:
         captured.append(deepcopy(kwargs))
         return original_fit(**kwargs)
 
@@ -814,9 +841,7 @@ async def test_six_producer_schema_results_fit_the_budget_and_labels_do_not_chan
     # Now the labels do not enter the price: the same estimate, and no refusal.
     assert len(captured) == 2
     foreign = deepcopy(captured[1])
-    for message in foreign["messages"]:
-        if message["role"] == "tool":
-            message.pop(PROMPT_GUARD_CONTENT_PARTS_KEY, None)
+    foreign["messages"] = _without_producer_labels(foreign["messages"])
     _messages, foreign_budget = original_fit(**foreign)
     assert foreign_budget.estimated_tokens_after == budget.estimated_tokens_after
 
@@ -836,7 +861,7 @@ async def test_six_schema_batch_costs_the_same_with_and_without_producer_labels(
     captured: list[dict[str, Any]] = []
     original_fit = pipeline_planner._fit_planner_context_budget
 
-    def capture_fit(**kwargs: Any) -> tuple[list[dict[str, Any]], ComposerContextBudgetRecord]:
+    def capture_fit(**kwargs: Any) -> tuple[list[ComposerMessage], ComposerContextBudgetRecord]:
         captured.append(deepcopy(kwargs))
         return original_fit(**kwargs)
 
@@ -857,9 +882,7 @@ async def test_six_schema_batch_costs_the_same_with_and_without_producer_labels(
     assert len(completion.requests) == 2
     assert len(captured) == 2
     foreign = deepcopy(captured[1])
-    for message in foreign["messages"]:
-        if message["role"] == "tool":
-            message.pop(PROMPT_GUARD_CONTENT_PARTS_KEY, None)
+    foreign["messages"] = _without_producer_labels(foreign["messages"])
     _labelled_messages, labelled_budget = original_fit(**deepcopy(captured[1]))
     _foreign_messages, foreign_budget = original_fit(**foreign)
     assert foreign_budget.estimated_tokens_after == labelled_budget.estimated_tokens_after
@@ -1289,14 +1312,14 @@ async def test_the_escape_hatch_never_sheds_its_transcript_events_of_this_turn(t
         assert call.context_budget is not None and call.context_budget.shed_hatch_event_indices == ()
 
 
-def _hatch_message(events: list[Any], gaps: list[str]) -> tuple[AdvisorVisibleTranscript, dict[str, Any]]:
+def _hatch_message(events: list[Any], gaps: list[str]) -> tuple[AdvisorVisibleTranscript, UserMessage]:
     payload = {"events": events, "availability_gaps": gaps, "current_request_ref": "initial_planner_request.intent", "scope": "s"}
     transcript = AdvisorVisibleTranscript("", "binding", json.dumps(payload, ensure_ascii=False), "semantic")
     return transcript, _hatch_transcript_message(transcript)
 
 
-def _request_size(message: dict[str, Any]) -> int:
-    return _planner_request_size(detach_prompt_guard_evidence([message]).messages, [])
+def _request_size(message: UserMessage) -> int:
+    return _planner_request_size(lower_for_provider([message]).messages, [])
 
 
 _AWKWARD_EVENTS: list[Any] = [
@@ -1370,7 +1393,7 @@ def test_a_refusal_names_the_transcript_without_the_events_that_could_still_be_s
     transcript, message = _hatch_message(_AWKWARD_EVENTS, [])
     sizes = transcript.event_bytes()
     hatch_sheddable = sum(sizes[index] for index in transcript.sheddable_event_indices())
-    content_bytes = len(message["content"].encode("utf-8"))
+    content_bytes = len(message.content.encode("utf-8"))
     split = ComposerLLMRequestByteSplit(message_bytes=(10, 20, 30, content_bytes), tools_bytes=5, total_bytes=65 + content_bytes)
 
     named = _planner_context_budget_components(
@@ -1384,21 +1407,12 @@ def test_a_refusal_names_the_transcript_without_the_events_that_could_still_be_s
 
 def test_a_planner_refusal_names_the_tool_round_whose_arguments_dominate() -> None:
     """Components are sized on the wire, so tool-call arguments beside a few bytes of prose are not invisible."""
-    messages: list[dict[str, Any]] = [
-        {"role": "system", "content": "s" * 3_000},
-        {"role": "user", "content": "r" * 2_000},
+    messages: list[ComposerMessage] = [
+        SystemMessage("s" * 3_000),
+        UserMessage("r" * 2_000),
         _planner_request_message({"intent": "Convert the data."}),
-        {
-            "role": "assistant",
-            "content": "ok",
-            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "t", "arguments": json.dumps({"pad": "a" * 20_000})}}],
-        },
-        {
-            "role": "tool",
-            "tool_call_id": "c1",
-            "content": "done",
-            TOOL_RESULT_ORIGIN_KEY: ToolResultOrigin("t", ToolResultVariant.COMPLETED),
-        },
+        AssistantMessage(content="ok", tool_calls=(ToolCallRecord("c1", "t", json.dumps({"pad": "a" * 20_000})),)),
+        ToolResultMessage("c1", "done", (PromptGuardContentPart("done"),), ToolResultOrigin("t", ToolResultVariant.COMPLETED)),
     ]
 
     def named(split: ComposerLLMRequestByteSplit) -> str:
@@ -1421,13 +1435,13 @@ def _fit_hatch_request(
     earlier_calls: tuple[ComposerLLMCall, ...],
     policy: ContextBudgetPolicy | None = None,
     shed_all_history: bool = False,
-) -> tuple[list[dict[str, Any]], ComposerContextBudgetRecord, ContextBudgetPolicy]:
-    messages: list[dict[str, Any]] = [
-        {"role": "system", "content": "skill"},
-        {"role": "user", "content": "reference"},
+) -> tuple[list[ComposerMessage], ComposerContextBudgetRecord, ContextBudgetPolicy]:
+    messages: list[ComposerMessage] = [
+        SystemMessage("skill"),
+        UserMessage("reference"),
         _planner_request_message({"intent": "Convert the data."}),
         _hatch_transcript_message(transcript),
-        {"role": "user", "content": "notice"},
+        UserMessage("notice"),
     ]
     if policy is None:
         # Between the marks: the request is not over the high mark, but above the low mark.
@@ -1455,8 +1469,8 @@ def _fit_hatch_request(
     return applied, record, policy
 
 
-def _request_size_of(messages: list[dict[str, Any]]) -> int:
-    return _planner_request_size(detach_prompt_guard_evidence(messages).messages, [])
+def _request_size_of(messages: list[ComposerMessage]) -> int:
+    return _planner_request_size(lower_for_provider(messages).messages, [])
 
 
 def _earlier_call(shed_keys: tuple[str, ...]) -> ComposerLLMCall:
@@ -1488,11 +1502,12 @@ def test_transcript_events_shed_on_an_earlier_call_of_the_request_stay_shed_betw
     sticky, sticky_record, _ = _fit_hatch_request(transcript, earlier_calls=(_earlier_call(("hatch:0", "hatch:1")),), policy=policy)
 
     assert fresh_record.shed_hatch_event_indices == ()
-    assert fresh[3]["content"] == _HATCH_TRANSCRIPT_HEADER + transcript.provider_json
+    assert fresh[3].content == _HATCH_TRANSCRIPT_HEADER + transcript.provider_json
     assert sticky_record.shed_hatch_event_indices == (0, 1)
-    assert sticky[3]["content"] == _HATCH_TRANSCRIPT_HEADER + transcript.without_events(frozenset({0, 1})).provider_json
+    assert sticky[3].content == _HATCH_TRANSCRIPT_HEADER + transcript.without_events(frozenset({0, 1})).provider_json
     # The rebuilt message's prompt-guard parts describe the content it now carries.
-    assert "".join(part.text for part in sticky[3][PROMPT_GUARD_CONTENT_PARTS_KEY]) == sticky[3]["content"]
+    assert sticky[3].content_parts is not None
+    assert "".join(part.text for part in sticky[3].content_parts) == sticky[3].content
 
 
 def test_provider_rejection_refit_leaves_out_every_earlier_hatch_event() -> None:
@@ -1503,7 +1518,7 @@ def test_provider_rejection_refit_leaves_out_every_earlier_hatch_event() -> None
     assert record.shed_hatch_event_indices == transcript.sheddable_event_indices()
     assert record.retry_after_provider_rejection is True
     assert (
-        applied[3]["content"]
+        applied[3].content
         == _HATCH_TRANSCRIPT_HEADER + transcript.without_events(frozenset(transcript.sheddable_event_indices())).provider_json
     )
 
@@ -1593,9 +1608,9 @@ def test_legacy_reference_events_are_shed_oldest_first_with_the_others() -> None
 def test_a_hatch_message_that_is_not_the_labelled_transcript_is_a_framework_bug() -> None:
     transcript, _ = _hatch_message(_AWKWARD_EVENTS, [])
     other, _ = _hatch_message(_AWKWARD_EVENTS[1:], [])
-    messages: list[dict[str, Any]] = [
-        {"role": "system", "content": "skill"},
-        {"role": "user", "content": "reference"},
+    messages: list[ComposerMessage] = [
+        SystemMessage("skill"),
+        UserMessage("reference"),
         _planner_request_message({"intent": "Convert the data."}),
         _hatch_transcript_message(other),
     ]

@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 import pytest
 from sqlalchemy import Engine, select
 
+from elspeth.contracts.composer_messages import AssistantMessage, SystemMessage, UserMessage
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.blobs.protocol import BlobIntegrityError
 from elspeth.web.composer.discovery_response import admit_discovery_result
@@ -664,7 +665,10 @@ async def test_unavailable_preview_stops_issued_suffix_after_saving_completed_pr
     assert reloaded.version == record.version
     assert replace(reloaded, version=result.state.version) == result.state
     history = _composer_chat_history(messages)
-    assert all(row["role"] != "tool" and "tool_calls" not in row for row in history)
+    for row in history:
+        assert isinstance(row, (UserMessage, AssistantMessage, SystemMessage))
+        if isinstance(row, AssistantMessage):
+            assert row.tool_calls is None
     next_calls = 0
 
     async def next_request(**kwargs: Any) -> Any:

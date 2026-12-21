@@ -54,9 +54,9 @@ from evals.lib.battery_capture import (
     assistant_turns,
     llm_calls,
     load_capture,
+    outcomes_for_rows,
     parse_instrument,
     planner_attempts,
-    tool_outcomes,
     tool_rows,
 )
 from evals.lib.battery_scenario import Scenario, topology_from_dict
@@ -369,8 +369,8 @@ class _Event:
 
 
 def _events(capture: Capture, tool_bearing_seqs: list[int]) -> list[_Event]:
-    outcomes = tool_outcomes(capture)
     rows = tool_rows(capture)
+    outcomes = outcomes_for_rows(rows)
     row_counts = Counter(r.tool_call_id for r in rows)
     call_counts = Counter(c.id for t in assistant_turns(capture) for c in t.tool_calls)
     rows_by_id = {r.tool_call_id: r for r in rows if row_counts[r.tool_call_id] == 1}
@@ -385,12 +385,9 @@ def _events(capture: Capture, tool_bearing_seqs: list[int]) -> list[_Event]:
                 row is not None and (row.parent_assistant_id != turn.message_id or row.sequence_no <= turn.sequence_no)
             ):
                 row = None
-            if row is not None and row.envelope is not None:
-                invocation = row.envelope.get("invocation")
-                if isinstance(invocation, Mapping) and (
-                    ("tool_call_id" in invocation and invocation["tool_call_id"] != c.id)
-                    or ("tool_name" in invocation and invocation["tool_name"] != c.name)
-                ):
+            if row is not None:
+                invocation = row.invocation
+                if row.refused or (invocation is not None and (invocation.tool_call_id != c.id or invocation.tool_name != c.name)):
                     row = None
             outcome = outcomes.get(c.id, "unknown") if row is not None else "unknown"
             if row is not None and outcome == "applied" and row.content is not None and _approval_required(row.content):
@@ -615,6 +612,8 @@ def score_path(capture: Capture) -> PathScore:  # one linear pass, sectioned bel
     if excluded is None and approval_unknown_calls:
         excluded = "approval_unobservable"
         evidence = f"{approval_unknown_calls} mutation calls lack unambiguous approval or applied evidence"
+    if excluded is None and any(e.outcome == "unknown" and not is_mutation_tool(e.call.name) for e in events):
+        excluded, evidence = "capture", "Non-mutation tool outcome lacks unambiguous evidence"
 
     return PathScore(
         repeat=repeat,

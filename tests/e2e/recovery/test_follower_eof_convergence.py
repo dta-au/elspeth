@@ -17,7 +17,11 @@ from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.core.config import resolve_config
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import batches_table, group_losses_table, rows_table, scheduler_events_table, token_work_items_table
+from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+from elspeth.core.payload_ledger.member import member_payload_store
+from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
 from elspeth.engine.admission import AdmissionPermit
 from elspeth.engine.orchestrator.follower import build_follower_processor
 from elspeth.engine.processor import RowProcessor
@@ -74,8 +78,9 @@ def _joined_sibling(root: Path, pipe: Connection, schedule: _Schedule, lose: boo
     assert pipe.poll(60)
     run_id = pipe.recv()
     config, settings, graph = env["config"], env["settings"], env["graph"]
-    member = env["orchestrator"].join_run(run_id, settings, config=config, graph=graph)
-    store = env["payload_store"]
+    binding = require_ready_payload_root(env["db"], env["payload_store"].base_path)
+    member = env["orchestrator"].join_run(run_id, settings, config=config, graph=graph, payload_binding=binding)
+    store = member_payload_store(env["db"], binding=binding, member_token=member, dependencies=PayloadDependencyPlan.from_graph(graph))
     factory = RecorderFactory(env["db"], payload_store=store)
     processor = build_follower_processor(
         factory=factory,
@@ -219,29 +224,32 @@ def test_eof_waits_for_the_joined_peer(tmp_path: Path, monkeypatch: pytest.Monke
 @pytest.mark.parametrize("expired", [False, True], ids=["ready", "live-owner-expired-item"])
 def test_no_barriers_finishes_peer_continuation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, expired: bool) -> None:
     orch, db, store = plain._make_orch(tmp_path)
-    factory = RecorderFactory(db, payload_store=store)
     work_id = ""
     polls = 0
 
     def seed(run_id: str) -> None:
         nonlocal work_id
-        peer = plain._admit_peer(factory, run_id)
+        leader = plain._leader_payload(db, store, run_id, graph)
+        factory = RecorderFactory(db, payload_store=leader)
+        peer = plain._admit_peer(factory, run_id, leader.binding)
+        follower = member_payload_store(db, binding=leader.binding, member_token=peer, dependencies=leader.dependencies)
+        scheduler = TokenSchedulerRepository(db.engine, payload_store=follower)
         with db.connection() as conn:
             row_id, sequence = conn.execute(select(rows_table.c.row_id, rows_table.c.ingest_sequence)).one()
         token = factory.data_flow.create_token(row_id=row_id, coordination_token=leader_token_for(db, run_id))
         data = {"id": 2, "value": 20}
-        item = factory.scheduler.enqueue_ready(
+        item = scheduler.enqueue_ready(
             token_id=token.token_id,
             row_id=row_id,
             node_id=graph.get_transform_id_map()[0],
             step_index=1,
             ingest_sequence=sequence,
-            row_payload_json=factory.scheduler.serialize_row_payload(PipelineRow(data, plain._observed_contract(data))),
+            row_payload_json=scheduler.serialize_row_payload(PipelineRow(data, plain._observed_contract(data))),
             member_token=peer,
         )
         work_id = item.work_item_id
         if expired:
-            claimed = factory.scheduler.claim_ready(member_token=peer, lease_owner=peer.worker_id, lease_seconds=300)
+            claimed = scheduler.claim_ready(member_token=peer, lease_owner=peer.worker_id, lease_seconds=300)
             assert claimed and claimed.work_item_id == work_id
             expire_lease(db.engine, work_id)
 

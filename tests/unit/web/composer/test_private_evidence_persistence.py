@@ -949,7 +949,7 @@ async def test_aborted_batch_after_prior_checkpoint_retains_original_inline_rece
 ):
     composer = composer_service_with_real_sessions
     service = composer._sessions_service
-    original = await fake_llm_one_set_pipeline_tool_call(None, None)
+    original = fake_llm_one_set_pipeline_tool_call.take_response()
     arguments = json.loads(original.tool_batch.calls[0].function.arguments)
     pipeline = arguments["pipeline"]
     inline_content = "value\noriginal failed batch receipt\n"
@@ -1061,7 +1061,7 @@ async def test_actual_child_cancellation_joins_private_display_cohort_before_rou
     app, service = _make_app(tmp_path)
     composer = _install_route_edit_composer(app, service, tmp_path)
     session = await service.create_session("alice", "Child cancel receipt", "local")
-    original = await fake_llm_one_set_pipeline_tool_call(None, None)
+    original = fake_llm_one_set_pipeline_tool_call.take_response()
     arguments = json.loads(original.tool_batch.calls[0].function.arguments)
     pipeline = arguments["pipeline"]
     pipeline["source"]["options"].pop("path")
@@ -1169,7 +1169,7 @@ async def test_open_async_dispatch_cancellation_records_current_received_tool(
             conn.execute(update(sessions_table).where(sessions_table.c.id == result_session_id).values(trust_mode="explicit_approve"))
         if stage == "pipeline_proposal":
             tool_name = "set_pipeline"
-            original = await fake_llm_one_set_pipeline_tool_call(None, None)
+            original = fake_llm_one_set_pipeline_tool_call.take_response()
             arguments = json.loads(original.tool_batch.calls[0].function.arguments)
             monkeypatch.setattr(service, "create_pipeline_composition_proposal", cancel)
         else:
@@ -1232,7 +1232,7 @@ async def test_rejected_receipt_then_fatal_assertion_drains_private_audit_before
     app, service = _make_app(tmp_path)
     _install_route_edit_composer(app, service, tmp_path)
     session = await service.create_session("alice", "Fatal receipt", "local")
-    original = await fake_llm_one_set_pipeline_tool_call(None, None)
+    original = fake_llm_one_set_pipeline_tool_call.take_response()
     arguments = json.loads(original.tool_batch.calls[0].function.arguments)
     pipeline = arguments["pipeline"]
     pipeline["source"]["options"].pop("path")

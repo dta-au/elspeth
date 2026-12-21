@@ -10,6 +10,7 @@ import pytest
 from pydantic import SecretStr
 from sqlalchemy import select
 
+from elspeth.contracts.composer_messages import AssistantMessage, ComposerMessage, UserMessage
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.prompt_guard import PROMPT_GUARD_MAX_TEXT_CHARACTERS
@@ -169,10 +170,13 @@ async def test_unconfigured_debug_capacity_preserves_complete_model_wire_and_aud
     engine, _service, owner, coordinator = authority
     custody = owner.mint(ProviderInvocationFamily.PRIMARY)
     user = "u" * (PROMPT_GUARD_MAX_TEXT_CHARACTERS + 1) if case == "user_unit" else "Explain the complete document."
-    messages = [{"role": "user", "content": user}]
+    messages: list[ComposerMessage] = [UserMessage(user)]
+    expected_wire = [{"role": "user", "content": user}]
     if case == "document_unit":
-        messages.insert(0, {"role": "assistant", "content": "d" * PROMPT_GUARD_MAX_TEXT_CHARACTERS})
-        assert len(json.dumps(messages[0], separators=(",", ":"))) > PROMPT_GUARD_MAX_TEXT_CHARACTERS
+        document = "d" * PROMPT_GUARD_MAX_TEXT_CHARACTERS
+        messages.insert(0, AssistantMessage(document))
+        expected_wire.insert(0, {"role": "assistant", "content": document})
+        assert len(json.dumps(expected_wire[0], separators=(",", ":"))) > PROMPT_GUARD_MAX_TEXT_CHARACTERS
     transmitted = []
 
     async def completion(**kwargs):
@@ -197,7 +201,7 @@ async def test_unconfigured_debug_capacity_preserves_complete_model_wire_and_aud
     with prompt_guard_user_scope(user):
         result = await gateway._call_llm_with_audit(messages, [], timeout=5, recorder=recorder, provider_custody=custody)
     assert result.message.content == "The complete input arrived."
-    assert len(transmitted) == 1 and transmitted[0]["messages"] == messages
+    assert len(transmitted) == 1 and transmitted[0]["messages"] == expected_wire
     check = _checks(engine)[0]
     assert check["adapter"] == "unconfigured" and check["mode"] == "debug-when-unconfigured"
     assert check["operation_id"] == custody.context.fence.operation_id

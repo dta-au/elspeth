@@ -12,13 +12,14 @@ import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any, Final, Literal, cast, final, get_args
+from typing import Any, Final, Literal, NotRequired, TypedDict, cast, final, get_args
 from uuid import UUID
 
 from pydantic import JsonValue
 
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus
-from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
+from elspeth.contracts.composer_messages import OMITTED, AssistantMessage, ComposerMessage, SystemMessage, ToolResultMessage, UserMessage
+from elspeth.contracts.composer_result_origin import ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import is_lower_sha256_hex, stable_hash
 from elspeth.contracts.prompt_guard import PromptGuardContentPart
@@ -62,12 +63,62 @@ def _redact_text(text: str) -> str:
     return _redact_sensitive_content(text)
 
 
-def _visible_calls(calls: object, *, received: bool) -> list[dict[str, Any]]:
+class _VisibleCall(TypedDict):
+    tool_call_id: str
+    tool_name: str
+    received_arguments: str | None
+    argument_provenance: Literal[
+        "provider_received", "persisted_effective_original_unavailable", "provider_received_then_backend_finalized"
+    ]
+    effective_arguments_ref: NotRequired[Literal["received_arguments"]]
+    effective_arguments: NotRequired[str]
+
+
+class _ConfirmedDelivery(TypedDict):
+    status: Literal["confirmed_in_successful_prepared_request"]
+    provider_call_id: str
+
+
+type _CurrentRole = Literal["assistant", "user", "system", "tool"]
+
+
+class _CurrentEvent(TypedDict):
+    event_id: str
+    source: Literal["current_request"]
+    role: _CurrentRole
+    authorship: Literal["composer", "tool", "backend_control"]
+    content: str | None
+    tool_calls: NotRequired[list[_VisibleCall]]
+    tool_call_id: NotRequired[str]
+    tool_name: NotRequired[str]
+    result_variant: NotRequired[str]
+    primary_delivery: NotRequired[Literal["not_yet_confirmed_by_a_successful_prepared_request"] | _ConfirmedDelivery]
+    provider_call_id: NotRequired[str]
+    admission: NotRequired[Literal["admitted", "received_unadmitted"]]
+    unavailable_visible_fields: NotRequired[list[str]]
+
+
+def _visible_call(call_id: str, name: str, arguments: str, *, received: bool) -> _VisibleCall:
+    """Preserve the same visible field order for raw receipts and admitted replay."""
+    projected: _VisibleCall = {
+        "tool_call_id": call_id,
+        "tool_name": name,
+        "received_arguments": arguments if received else None,
+        "argument_provenance": "provider_received" if received else "persisted_effective_original_unavailable",
+    }
+    if received:
+        projected["effective_arguments_ref"] = "received_arguments"
+    else:
+        projected["effective_arguments"] = arguments
+    return projected
+
+
+def _visible_calls(calls: object, *, received: bool) -> list[_VisibleCall]:
     if calls is None:
         return []
     if not isinstance(calls, list | tuple):
         raise AuditIntegrityError("Visible assistant tool calls are not an owned sequence")
-    selected: list[dict[str, Any]] = []
+    selected: list[_VisibleCall] = []
     identities: set[str] = set()
     for call in calls:
         if not isinstance(call, Mapping) or "_kind" in call:
@@ -84,48 +135,31 @@ def _visible_calls(calls: object, *, received: bool) -> list[dict[str, Any]]:
         if call["id"] in identities:
             raise AuditIntegrityError("Visible assistant request repeats a tool identity")
         identities.add(call["id"])
-        projected: dict[str, Any] = {
-            "tool_call_id": call["id"],
-            "tool_name": function["name"],
-            "received_arguments": function["arguments"] if received else None,
-            "argument_provenance": "provider_received" if received else "persisted_effective_original_unavailable",
-        }
-        if received:
-            projected["effective_arguments_ref"] = "received_arguments"
-        else:
-            projected["effective_arguments"] = function["arguments"]
-        selected.append(projected)
+        selected.append(_visible_call(call["id"], function["name"], function["arguments"], received=received))
     return selected
 
 
-def _wire_event(message: Mapping[str, Any], event_id: str) -> dict[str, Any]:
-    role = message.get("role")
-    content = message.get("content")
+def _event(event_id: str, role: _CurrentRole, content: object) -> _CurrentEvent:
     if role not in {"assistant", "user", "system", "tool"} or (content is not None and type(content) is not str):
         raise AuditIntegrityError("Visible current message has unsupported role or content")
-    event: dict[str, Any] = {
+    event: _CurrentEvent = {
         "event_id": event_id,
         "source": "current_request",
         "role": role,
         "authorship": "composer" if role == "assistant" else "tool" if role == "tool" else "backend_control",
         "content": content,
     }
-    if role == "assistant":
-        event["tool_calls"] = _visible_calls(message.get("tool_calls"), received=True)
-    if role == "tool":
-        call_id = message.get("tool_call_id")
-        if type(call_id) is not str:
-            raise AuditIntegrityError("Visible tool result lacks its exact request identity")
-        event["tool_call_id"] = call_id
-        if TOOL_RESULT_ORIGIN_KEY not in message:
-            raise AuditIntegrityError("Visible tool result lacks its origin record")
-        origin = message[TOOL_RESULT_ORIGIN_KEY]
-        if type(origin) is not ToolResultOrigin:
-            raise AuditIntegrityError("Visible tool result has an invalid origin record")
-        if type(content) is not str:
-            raise AuditIntegrityError("Visible tool result lacks serialized content")
-        event["tool_name"] = origin.tool_name
-        event["result_variant"] = origin.variant.value
+    return event
+
+
+def _current_event(message: ComposerMessage, event_id: str) -> _CurrentEvent:
+    event = _event(event_id, message.role, None if message.content is OMITTED else message.content)
+    if isinstance(message, AssistantMessage):
+        event["tool_calls"] = [_visible_call(call.id, call.name, call.arguments, received=True) for call in message.tool_calls or ()]
+    if isinstance(message, ToolResultMessage):
+        event["tool_call_id"] = message.tool_call_id
+        event["tool_name"] = message.origin.tool_name
+        event["result_variant"] = message.origin.variant.value
         event["primary_delivery"] = "not_yet_confirmed_by_a_successful_prepared_request"
     return event
 
@@ -352,7 +386,7 @@ class AdvisorTranscriptHistory:
                 "source": "persisted_session",
                 "sequence_no": row.sequence_no,
                 "role": (
-                    control["role"]
+                    control.role
                     if control is not None
                     else "assistant"
                     if withheld is not None
@@ -376,7 +410,7 @@ class AdvisorTranscriptHistory:
             if current:
                 event["content_ref"] = "complete_original_user_request_section"
             else:
-                event["content"] = control["content"] if control is not None else row.content
+                event["content"] = control.content if control is not None else row.content
             if public_call_evidence:
                 public_metadata = public_calls[0].get("call")
                 if (
@@ -1203,9 +1237,33 @@ class AdvisorVisibleTranscript:
 
 @dataclass(slots=True)
 class _ObservedMessage:
-    message: Mapping[str, Any] = field(repr=False)
-    event: dict[str, Any] = field(repr=False)
-    pending_adoption: bool = False
+    message: ComposerMessage | None = field(repr=False)
+    event: _CurrentEvent = field(repr=False)
+
+    def adopt_assistant(self, message: AssistantMessage) -> None:
+        """Prepare effective strings from the original receipt before committing the edit."""
+        previous = self.event["tool_calls"]
+        calls = message.tool_calls or ()
+        if [(call.id, call.name) for call in calls] != [(call["tool_call_id"], call["tool_name"]) for call in previous]:
+            raise AuditIntegrityError("Observed assistant tool identities changed after receipt")
+        projected: list[_VisibleCall] = []
+        for original, call in zip(previous, calls, strict=True):
+            received = original["received_arguments"]
+            if received is None:
+                raise AuditIntegrityError("Current assistant tool edit lacks its received arguments")
+            if call.arguments == received:
+                effective = _visible_call(call.id, call.name, received, received=True)
+            else:
+                effective = _VisibleCall(
+                    tool_call_id=call.id,
+                    tool_name=call.name,
+                    received_arguments=received,
+                    argument_provenance="provider_received_then_backend_finalized",
+                    effective_arguments=call.arguments,
+                )
+            projected.append(effective)
+        self.event["tool_calls"] = projected
+        self.message = message
 
 
 @final
@@ -1216,7 +1274,7 @@ class AdvisorTranscriptOwner:
         self.request = request
         self._history = history
         self._blob_reader = blob_reader
-        self._excluded: list[Mapping[str, Any]] = []
+        self._excluded: list[ComposerMessage] = []
         self._observed: list[_ObservedMessage] = []
         # The redaction of the stored history, keyed by the hash of the
         # recovered history it was taken from. Every snapshot still decodes
@@ -1239,9 +1297,15 @@ class AdvisorTranscriptOwner:
         self._history_redaction = (history_facts, redacted)
         return events, history_facts, redacted
 
-    def begin_messages(self, messages: Sequence[Mapping[str, Any]]) -> None:
+    def begin_messages(self, messages: Sequence[ComposerMessage]) -> None:
         """Exclude already-owned history, current request and static setup once."""
+        self._require_messages(messages)
         self._excluded.extend(messages)
+
+    @staticmethod
+    def _require_messages(messages: Sequence[ComposerMessage]) -> None:
+        if any(type(message) not in (SystemMessage, UserMessage, AssistantMessage, ToolResultMessage) for message in messages):
+            raise AuditIntegrityError("Visible transcript requires an owned Composer message")
 
     def covers_prior_requests(self, contents: Sequence[str]) -> bool:
         """Verify distinct chronological human records before replacing a projection.
@@ -1256,45 +1320,52 @@ class AdvisorTranscriptOwner:
         )
         return all(any(content == candidate for candidate in humans) for content in contents)
 
-    def observe_messages(self, messages: Sequence[Mapping[str, Any]]) -> None:
+    def observe_messages(self, messages: Sequence[ComposerMessage]) -> None:
+        self._require_messages(messages)
         for message in messages:
             if any(message is excluded for excluded in self._excluded):
                 continue
-            known = next((entry for entry in self._observed if entry.message is message), None)
-            if known is None and message.get("role") == "assistant" and message.get("tool_calls"):
-                calls = _visible_calls(message["tool_calls"], received=True)
-                identities = [(call["tool_call_id"], call["tool_name"]) for call in calls]
+            if any(entry.message is message for entry in self._observed):
+                continue
+            if isinstance(message, AssistantMessage) and message.tool_calls:
+                identities = [(call.id, call.name) for call in message.tool_calls]
                 matches = [
                     entry
                     for entry in self._observed
-                    if entry.pending_adoption
-                    and [
-                        (call["tool_call_id"], call["tool_name"]) for call in cast(list[dict[str, Any]], entry.event.get("tool_calls", []))
-                    ]
-                    == identities
+                    if entry.message is None
+                    and [(call["tool_call_id"], call["tool_name"]) for call in entry.event["tool_calls"]] == identities
                 ]
                 if len(matches) > 1:
                     raise AuditIntegrityError("Current provider replies reused ambiguous tool-call identities")
                 if matches:
-                    known = matches[0]
-                    known.message = message
-                    known.pending_adoption = False
-            if known is None:
-                event = _wire_event(message, f"current:{len(self._observed) + 1}")
-                self._observed.append(_ObservedMessage(message, event))
-            elif message.get("role") == "assistant":
-                current = _visible_calls(message.get("tool_calls"), received=True)
-                previous = cast(list[dict[str, Any]], known.event["tool_calls"])
-                if [(call["tool_call_id"], call["tool_name"]) for call in current] != [
-                    (call["tool_call_id"], call["tool_name"]) for call in previous
-                ]:
-                    raise AuditIntegrityError("Observed assistant tool identities changed after receipt")
-                for original, effective in zip(previous, current, strict=True):
-                    arguments = effective["received_arguments"]
-                    if original["received_arguments"] != arguments:
-                        original["effective_arguments"] = arguments
-                        original.pop("effective_arguments_ref", None)
-                        original["argument_provenance"] = "provider_received_then_backend_finalized"
+                    matches[0].adopt_assistant(message)
+                    continue
+            event = _current_event(message, f"current:{len(self._observed) + 1}")
+            self._observed.append(_ObservedMessage(message, event))
+
+    def replace_observed_assistant(self, original: AssistantMessage, replacement: AssistantMessage, *, call_index: int) -> None:
+        """Only the exact observed batch may update an admitted call."""
+        if type(original) is not AssistantMessage or type(replacement) is not AssistantMessage:
+            raise AuditIntegrityError("Argument edit requires owned assistant messages")
+        matches = [entry for entry in self._observed if entry.message is original]
+        if len(matches) != 1 or any(entry.message is replacement for entry in self._observed):
+            raise AuditIntegrityError("Argument edit lacks a unique observed assistant")
+        before = original.tool_calls or ()
+        after = replacement.tool_calls or ()
+        if (
+            not 0 <= call_index < len(before)
+            or len(before) != len(after)
+            or original.cache_control != replacement.cache_control
+            or original.content != replacement.content
+            or not any(part.tool_call_index == call_index for part in replacement.tool_argument_parts or ())
+            or original.content_parts != replacement.content_parts
+            or original.thinking != replacement.thinking
+            or any(call != after[i] for i, call in enumerate(before) if i != call_index)
+            or tuple(p for p in original.tool_argument_parts or () if p.tool_call_index != call_index)
+            != tuple(p for p in replacement.tool_argument_parts or () if p.tool_call_index != call_index)
+        ):
+            raise AuditIntegrityError("Argument edit changed unrelated assistant evidence")
+        matches[0].adopt_assistant(replacement)
 
     def record_provider_reply(
         self,
@@ -1309,12 +1380,15 @@ class AdvisorTranscriptOwner:
             raise AuditIntegrityError("Visible provider reply lacks its actual physical call identity")
         if any(entry.event.get("provider_call_id") == provider_call_id for entry in self._observed):
             raise AuditIntegrityError("Visible provider reply was registered twice")
-        event = _wire_event(message, f"provider:{provider_call_id}")
+        if "role" not in message or message["role"] != "assistant" or "content" not in message:
+            raise AuditIntegrityError("Visible provider receipt requires assistant role and content")
+        event = _event(f"provider:{provider_call_id}", "assistant", message["content"])
+        event["tool_calls"] = _visible_calls(message.get("tool_calls"), received=True)
         event["provider_call_id"] = provider_call_id
         event["admission"] = admission
         if unavailable_fields:
             event["unavailable_visible_fields"] = list(unavailable_fields)
-        self._observed.append(_ObservedMessage(message, event, True))
+        self._observed.append(_ObservedMessage(None, event))
 
     def admit_provider_reply(self, provider_call_id: str | None) -> None:
         """Mark the already received event admitted after owned settlement."""
@@ -1327,7 +1401,6 @@ class AdvisorTranscriptOwner:
         self, tool_call_id: str, tool_name: str
     ) -> tuple[str | None, str | None, str | None, ToolResultVariant | None]:
         """Return actual owned received/effective/selected strings for storage."""
-        self.observe_messages([entry.message for entry in self._observed])
         calls = [
             call
             for entry in self._observed
@@ -1353,11 +1426,10 @@ class AdvisorTranscriptOwner:
     def candidate_event_id(self, *, provider_call_id: str | None, candidate: str) -> str | None:
         for entry in self._observed:
             if entry.event.get("provider_call_id") == provider_call_id and entry.event.get("content") == candidate:
-                return cast(str, entry.event["event_id"])
+                return entry.event["event_id"]
         return None
 
     def snapshot(self) -> AdvisorVisibleTranscript:
-        self.observe_messages([entry.message for entry in self._observed])
         history_events, history_facts, redacted_history = self._projected_history()
         events = history_events
         current_events = [json.loads(json.dumps(entry.event, ensure_ascii=False)) for entry in self._observed]

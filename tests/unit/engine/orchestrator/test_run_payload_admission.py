@@ -42,6 +42,7 @@ from elspeth.core.landscape.schema import (
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
 from elspeth.core.payload_ledger.inheritance import prepare_source_pin, release_source_pin
+from elspeth.core.payload_ledger.permit import stage_for_permit
 from elspeth.core.payload_ledger.pins import matches_pin_on, matches_release_on
 from elspeth.core.payload_ledger.runtime import RunPayloadContext, RunPayloadStore
 from elspeth.core.payload_ledger.store import LedgerStore
@@ -95,7 +96,7 @@ def _initialize(
 
 
 def test_first_admission_publishes_exact_staged_receipts_and_rebinds_prepared_restart(db: LandscapeDB, tmp_path: Path) -> None:
-    admission = _reserve(db, tmp_path, run_id=_RUN)
+    admission = _reserve(db, tmp_path, run_id=_RUN, permit=_PERMIT)
     stage = LedgerStore(
         db,
         admission.binding,
@@ -124,7 +125,7 @@ def test_first_admission_publishes_exact_staged_receipts_and_rebinds_prepared_re
     current = initial.run_coordination.seat_holder(run_id=_RUN)
     assert current is not None and current.leader_worker_id == first.worker_id
     initial.run_coordination.release_seat(token=first)
-    with pytest.raises(PayloadAdmissionError, match="admission and permit"):
+    with pytest.raises(PayloadAdmissionError, match="original admission permit"):
         _initialize(db, admission, permit=replace(_PERMIT, permit_epoch=3), associations=(association,))
     assert initial.run_coordination.seat_holder(run_id=_RUN) is None
     restart, second = _initialize(db, admission, associations=(association,))
@@ -187,7 +188,7 @@ def test_exact_header_after_commit_reply_loss_still_requires_own_seat(
 
 
 def test_wrong_run_id_refuses_before_preflight_and_no_header_is_published(db: LandscapeDB, tmp_path: Path) -> None:
-    admission = _reserve(db, tmp_path, run_id=_RUN)
+    admission = _reserve(db, tmp_path, run_id=_RUN, permit=_PERMIT)
     orchestrator = Orchestrator(db)
     config, graph = _pipeline()
     with (
@@ -207,7 +208,7 @@ def test_wrong_run_id_refuses_before_preflight_and_no_header_is_published(db: La
 
 
 def test_executing_permit_requires_checkpoint_resume_without_new_seat(db: LandscapeDB, tmp_path: Path) -> None:
-    admission = _reserve(db, tmp_path, run_id=_RUN)
+    admission = _reserve(db, tmp_path, run_id=_RUN, permit=_PERMIT)
     factory, first = _initialize(db, admission)
     permits = RunStartAdmissionRepository(db)
     permits.mark_executing(_PERMIT, coordination_token=first)
@@ -258,7 +259,7 @@ def test_audit_only_is_explicit_and_never_usable_with_permit_or_filesystem(db: L
 
 
 def test_staged_activation_switches_handles_at_the_registered_graph_boundary(db: LandscapeDB, tmp_path: Path) -> None:
-    context = RunPayloadContext.stage(db, root=tmp_path / "payload", run_id=_RUN)
+    context = stage_for_permit(db, root=tmp_path / "payload", permit=_PERMIT)
     config, graph = _pipeline()
     orchestrator = Orchestrator(db)
     staged = context.store
@@ -444,7 +445,7 @@ def test_prepared_nonlive_restart_hydrates_without_repinning(db: LandscapeDB, tm
     )
     graph = ExecutionGraph.from_plugin_instances(sources=config.sources, source_settings_map=settings.sources, sinks=config.sinks)
     orchestrator = Orchestrator(db)
-    context = RunPayloadContext.stage(db, root=root, run_id=_RUN)
+    context = stage_for_permit(db, root=root, permit=_PERMIT)
     pin = prepare_source_pin(db, admission=context.admission, source_run_id="origin", mode=mode)
     assert pin is not None
     context = context.inherit(pin)

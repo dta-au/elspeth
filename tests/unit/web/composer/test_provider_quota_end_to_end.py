@@ -26,7 +26,18 @@ from sqlalchemy.engine import Engine
 
 from elspeth.contracts.chargeable_admission import AdmissionRefusalReason, ChargeableAdmissionPolicy, ChargeableAdmissionRefused
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus
+from elspeth.contracts.composer_messages import (
+    AssistantMessage,
+    SystemMessage,
+    TextBlock,
+    ToolCallRecord,
+    ToolResultMessage,
+    UserMessage,
+    lower_for_provider,
+)
+from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardToolArgumentParts, PromptGuardTrust
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer import pipeline_planner
@@ -46,6 +57,7 @@ from elspeth.web.composer.provider_quota import (
     provider_call_scope,
     quota_provider_calls,
 )
+from elspeth.web.composer.provider_thinking import attach_provider_thinking
 from elspeth.web.coordination import chargeable_admission_authority, quota_authority
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.coordination.quota_authority import QuotaExceeded
@@ -111,7 +123,8 @@ async def _lease(service: SessionServiceImpl, session_id) -> SessionOperationLea
 async def _audited_dispatch(turn: GuardedQuotaTurn, *, tokens: int | None, finished_at: datetime | None = None) -> None:
     recorder = BufferingRecorder()
     custody = turn.owner.mint(ProviderInvocationFamily.PRIMARY)
-    messages = [{"role": "user", "content": turn.user_prompt}]
+    projection = lower_for_provider([UserMessage(turn.user_prompt)])
+    messages = projection.messages
     started_at = finished_at if finished_at is not None else datetime.now(UTC)
     started_ns = time.monotonic_ns()
 
@@ -144,6 +157,7 @@ async def _audited_dispatch(turn: GuardedQuotaTurn, *, tokens: int | None, finis
             await _litellm_acompletion(
                 model="test/model",
                 messages=messages,
+                prompt_guard_evidence=projection.evidence,
                 prompt_guard_mount=turn.mount,
                 prompt_guard_mode="required",
                 prompt_guard_role="composer",
@@ -605,11 +619,13 @@ async def test_provider_chronology_uses_database_origin_and_monotonic_duration(
     async with await _lease(service, session.id) as lease:
         with guarded_quota_turn(engine, service, lease.context) as turn:
             custody = turn.owner.mint(ProviderInvocationFamily.PRIMARY)
-            messages = [{"role": "user", "content": turn.user_prompt}]
+            projection = lower_for_provider([UserMessage(turn.user_prompt)])
+            messages = projection.messages
             async with provider_call_scope(custody):
                 await _litellm_acompletion(
                     model="test/model",
                     messages=messages,
+                    prompt_guard_evidence=projection.evidence,
                     prompt_guard_mount=turn.mount,
                     prompt_guard_mode="required",
                     prompt_guard_role="composer",
@@ -646,6 +662,89 @@ async def test_provider_chronology_uses_database_origin_and_monotonic_duration(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("field", "replacement", "reason"),
+    [
+        ("tool_call_id", "call-2", "Tool result changed before physical dispatch"),
+        ("content", "changed", "content partition does not cover"),
+        (
+            "tool_calls",
+            [{"id": "call-1", "type": "function", "function": {"name": "list_sources", "arguments": "[]"}}],
+            "tool argument partition does not cover",
+        ),
+        ("thinking_blocks", [{"type": "thinking", "thinking": "changed", "signature": "sig"}], "thinking partition does not cover"),
+        ("trusted_role", "user", "Message changed before physical dispatch"),
+        ("trusted_text", "other", "Message changed before physical dispatch"),
+        ("reference", "different", "Message changed before physical dispatch"),
+        ("assistant_id", "call-2", "Message changed before physical dispatch"),
+        ("assistant_name", "list_sinks", "Message changed before physical dispatch"),
+    ],
+)
+async def test_physical_gateway_rechecks_wire_before_guard_and_admission(
+    quota_service, monkeypatch: pytest.MonkeyPatch, field: str, replacement: object, reason: str
+) -> None:
+    engine, service, _ = quota_service
+    session = await service.create_session(user_id="alice", title="Dispatch evidence", auth_provider_type="local")
+
+    async def unexpected_dispatch(**kwargs: Any) -> None:
+        pytest.fail("Changed evidence must never reach the guard or SDK")
+
+    monkeypatch.setattr("litellm.acompletion", unexpected_dispatch)
+    monkeypatch.setattr("elspeth.web.composer.provider_gateway.enforce_prompt_guard", unexpected_dispatch)
+    assistant = attach_provider_thinking(
+        AssistantMessage(
+            "Inspect",
+            content_parts=(PromptGuardContentPart("Inspect"),),
+            tool_calls=(ToolCallRecord("call-1", "list_sources", "{}"),),
+            tool_argument_parts=(PromptGuardToolArgumentParts(0, (PromptGuardContentPart("{}"),)),),
+        ),
+        [{"type": "thinking", "thinking": "inspect", "signature": "sig"}],
+    )
+    result = ToolResultMessage(
+        "call-1", "{}", (PromptGuardContentPart("{}"),), ToolResultOrigin("list_sources", ToolResultVariant.COMPLETED), cache_control=True
+    )
+    projection = lower_for_provider(
+        [
+            assistant,
+            result,
+            SystemMessage((TextBlock("Guidance", cache_control=True),), trust=PromptGuardTrust.INSTRUCTION),
+            UserMessage("Catalog", trust=PromptGuardTrust.REFERENCE),
+        ]
+    )
+    wire = projection.evidence.for_transport(projection.messages)
+    assert wire[1]["cache_control"] == {"type": "ephemeral"}
+    if field == "trusted_role":
+        wire[2]["role"] = replacement
+    elif field == "trusted_text":
+        wire[2]["content"][0]["text"] = replacement
+    elif field == "reference":
+        wire[3]["content"] = replacement
+    elif field == "assistant_id":
+        wire[0]["tool_calls"][0]["id"] = replacement
+    elif field == "assistant_name":
+        wire[0]["tool_calls"][0]["function"]["name"] = replacement
+    else:
+        wire[1 if field == "tool_call_id" else 0][field] = replacement
+    async with await _lease(service, session.id) as lease:
+        with guarded_quota_turn(engine, service, lease.context) as turn:
+            custody = turn.owner.mint(ProviderInvocationFamily.PRIMARY)
+            async with provider_call_scope(custody):
+                with pytest.raises(AuditIntegrityError, match=reason):
+                    await _litellm_acompletion(
+                        model="test/model",
+                        messages=wire,
+                        prompt_guard_evidence=projection.evidence,
+                        prompt_guard_mount=turn.mount,
+                        prompt_guard_mode="required",
+                        prompt_guard_role="composer",
+                        provider_custody=custody,
+                    )
+            turn.assert_audit(guards=0, calls=0, private=0)
+    with engine.connect() as connection:
+        assert connection.execute(select(quota_provider_attempts_table)).all() == []
+
+
+@pytest.mark.asyncio
 async def test_custody_free_gateway_refuses_before_admission_or_callback(quota_service, monkeypatch: pytest.MonkeyPatch) -> None:
     """The retired gateway fallback cannot strand quota intent behind a callback."""
     engine, service, _ = quota_service
@@ -663,9 +762,11 @@ async def test_custody_free_gateway_refuses_before_admission_or_callback(quota_s
 
     @quota_provider_calls
     async def invoke() -> None:
+        projection = lower_for_provider([UserMessage("Build a pipeline")])
         await _litellm_acompletion(
             model="test/model",
-            messages=[{"role": "user", "content": "Build a pipeline"}],
+            messages=projection.messages,
+            prompt_guard_evidence=projection.evidence,
             prompt_guard_mount=None,
             prompt_guard_mode="required",
             prompt_guard_role="composer",
@@ -702,9 +803,11 @@ async def test_callback_refusal_settles_owned_undispatched_attempt_at_zero(quota
             custody = turn.owner.mint(ProviderInvocationFamily.ADVISOR)
             with pytest.raises(RuntimeError) as caught:
                 async with provider_call_scope(custody):
+                    projection = lower_for_provider([UserMessage(turn.user_prompt)])
                     await _litellm_acompletion(
                         model="test/model",
-                        messages=[{"role": "user", "content": turn.user_prompt}],
+                        messages=projection.messages,
+                        prompt_guard_evidence=projection.evidence,
                         prompt_guard_mount=turn.mount,
                         prompt_guard_mode="required",
                         prompt_guard_role="composer",

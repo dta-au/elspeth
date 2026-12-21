@@ -35,6 +35,7 @@ from uuid import uuid4
 import pytest
 
 from elspeth.contracts.blobs import BlobNotFoundError
+from elspeth.contracts.composer_messages import ComposerMessage, UserMessage
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationFence, SessionOperationKind
 from elspeth.web.blobs.protocol import BlobServiceProtocol
 from elspeth.web.composer import advisor_policy, no_tool_policy
@@ -502,9 +503,9 @@ class TestAttemptPreflightRepairHandoffVerification:
         monkeypatch,
         *,
         repair_turns_used: int = 0,
-    ) -> tuple[bool, list[dict[str, Any]]]:
+    ) -> tuple[bool, list[ComposerMessage]]:
         monkeypatch.setattr(preflight_module, "validate_pipeline", fake)
-        llm_messages: list[dict[str, Any]] = []
+        llm_messages: list[ComposerMessage] = []
         fired = await service._completion._attempt_preflight_repair(
             state=_nonempty_state(),
             llm_messages=llm_messages,
@@ -527,9 +528,9 @@ class TestAttemptPreflightRepairHandoffVerification:
         assert fired is True
         assert fake.calls == [False, True]
         assert len(llm_messages) == 1
-        assert llm_messages[0]["role"] == "user"
-        assert "Pre-finalisation runtime preflight" in llm_messages[0]["content"]
-        assert "(none - dynamic schema)" in llm_messages[0]["content"]
+        assert isinstance(llm_messages[0], UserMessage)
+        assert "Pre-finalisation runtime preflight" in llm_messages[0].content
+        assert "(none - dynamic schema)" in llm_messages[0].content
 
     @pytest.mark.anyio
     async def test_verified_pure_handoff_stands_aside(self, service, monkeypatch) -> None:
@@ -552,7 +553,7 @@ class TestAttemptPreflightRepairHandoffVerification:
         """
         fake = _RecordingValidatePipeline(strict=_structural_failure_result(), tolerant=_valid_result())
         monkeypatch.setattr(preflight_module, "validate_pipeline", fake)
-        llm_messages: list[dict[str, Any]] = []
+        llm_messages: list[ComposerMessage] = []
         fired = await service._completion._attempt_preflight_repair(
             state=_nonempty_state(version=1),
             llm_messages=llm_messages,
@@ -569,7 +570,8 @@ class TestAttemptPreflightRepairHandoffVerification:
         assert fired is True
         assert fake.calls == [False]
         assert len(llm_messages) == 1
-        assert "(none - dynamic schema)" in llm_messages[0]["content"]
+        assert isinstance(llm_messages[0], UserMessage)
+        assert "(none - dynamic schema)" in llm_messages[0].content
 
     @pytest.mark.anyio
     async def test_cross_turn_probe_skips_preflight_when_stage_one_is_clean(self, service, monkeypatch) -> None:
@@ -1034,9 +1036,9 @@ class TestCrossTurnRepairLedger:
         cache=None,
         version: int = 1,
         state: CompositionState | None = None,
-    ) -> tuple[bool, list[dict[str, Any]]]:
+    ) -> tuple[bool, list[ComposerMessage]]:
         monkeypatch.setattr(preflight_module, "validate_pipeline", fake)
-        llm_messages: list[dict[str, Any]] = []
+        llm_messages: list[ComposerMessage] = []
         fired = await service._completion._attempt_preflight_repair(
             state=state if state is not None else _nonempty_state(version=version),
             llm_messages=llm_messages,

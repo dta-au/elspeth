@@ -16,6 +16,7 @@ import pytest
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.types.utils import ModelResponse, Usage
 
+from elspeth.contracts.composer_messages import ToolResultMessage
 from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.hashing import stable_hash
 from elspeth.web.catalog.policy_view import PolicyCatalogView
@@ -28,7 +29,6 @@ from elspeth.web.composer.discovery_cache import tool_result_content_parts
 from elspeth.web.composer.discovery_response import admit_discovery_result, serialize_admitted_discovery_result
 from elspeth.web.composer.pipeline_planner import PlannerBudgetPolicy, PlannerContinuationBudget
 from elspeth.web.composer.provider_quota import admit_provider_attempt, composer_quota_scope
-from elspeth.web.composer.tool_result_message import build_tool_result_message
 from elspeth.web.composer.tools import ADVISOR_TRIGGER_DETERMINISTIC_EARLY, ADVISOR_TRIGGER_DETERMINISTIC_END, execute_tool
 from elspeth.web.composer.turn_effects import TurnEvidence
 from elspeth.web.config import WebSettings
@@ -84,6 +84,8 @@ def _transport(monkeypatch: pytest.MonkeyPatch, *, creation: int = 0, read: int 
     requests: list[dict[str, Any]] = []
 
     async def completion(**kwargs: Any) -> ModelResponse:
+        evidence = kwargs.pop("prompt_guard_evidence")
+        kwargs["messages"] = evidence.for_transport(kwargs["messages"])
         await admit_provider_attempt(model=kwargs["model"])
         requests.append(copy.deepcopy(kwargs))
         return ModelResponse(
@@ -127,7 +129,7 @@ async def test_advisor_discovery_delivery_matches_empty_offer_and_recorded_reque
     original = serialize_admitted_discovery_result(result)
     evidence.transcript.observe_messages(
         [
-            build_tool_result_message(
+            ToolResultMessage(
                 "csv-schema",
                 original,
                 tool_result_content_parts(result, original),

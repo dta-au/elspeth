@@ -11,6 +11,7 @@ from uuid import uuid4
 
 import pytest
 
+from elspeth.contracts.composer_messages import ComposerMessage, ToolResultMessage
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationFence, SessionOperationKind
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer._compose_loop_carriers import _CallModelOutcome
@@ -144,7 +145,7 @@ async def test_mutation_feedback_checks_real_graph_while_reviews_pending(
     completion = _admit_composer_llm_completion(
         _fake_llm_response(tool_calls=({"id": "request", "name": tool_name, "arguments": arguments},))
     )
-    messages = []
+    messages: list[ComposerMessage] = []
     dispatch, _ = await service._dispatch_tool_batch(
         call_model=_CallModelOutcome(completion=completion),
         state=state,
@@ -179,7 +180,9 @@ async def test_mutation_feedback_checks_real_graph_while_reviews_pending(
     assert dispatch.plugin_crash is None
     if tool_name == "set_metadata":
         assert dispatch.state.version > state.version, messages
-    feedback = json.loads(next(message["content"] for message in messages if message["role"] == "tool"))
+    (reply,) = [message for message in messages if isinstance(message, ToolResultMessage)]
+    assert reply.tool_call_id == "request"
+    feedback = json.loads(reply.content)
     if narrow_consumer:
         preflight = feedback["runtime_preflight"]
         assert preflight["is_valid"] is False

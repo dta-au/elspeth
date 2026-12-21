@@ -22,6 +22,7 @@ import pytest
 from opentelemetry.metrics import Counter
 from structlog.typing import FilteringBoundLogger
 
+from elspeth.contracts.composer_messages import AssistantMessage
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.literal_values import literal_values
@@ -578,7 +579,7 @@ class TestRowsInARealSessionStore:
         assert len(messages) == 2
         assert json.loads(messages[1].content) == advisor_checkpoint_pass_audit_envelope(record)
         assert dict(messages[1].tool_calls[0]) == advisor_checkpoint_pass_audit_envelope(record)
-        assert _composer_chat_history(messages) == [{"role": "assistant", "content": "CONVERSATION_CONTROL"}]
+        assert _composer_chat_history(messages) == [AssistantMessage("CONVERSATION_CONTROL")]
         assert _composer_conversation_messages(messages) == [messages[0]]
         assert _composer_conversation_or_llm_audit_messages(messages) == [messages[0]]
 

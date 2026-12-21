@@ -1280,11 +1280,18 @@ _live_index(
     ("namespace", "sha256", "incarnation"),
     payload_obligations_table.c.retirement_id.is_(None),
 )
-_live_index(
+# Retirement rechecks the same member after its live protection ends.
+# Keep the holder/digest prefix for live paging and order that member's
+# publication evidence by publication ID, including retired rows.
+Index(
     "ix_payload_obligation_owner",
-    payload_obligations_table,
-    ("kind", "holder_id", "generation", "sha256", "incarnation"),
-    payload_obligations_table.c.retirement_id.is_(None),
+    payload_obligations_table.c.kind,
+    payload_obligations_table.c.holder_id,
+    payload_obligations_table.c.generation,
+    payload_obligations_table.c.sha256,
+    payload_obligations_table.c.incarnation,
+    payload_obligations_table.c.namespace,
+    payload_obligations_table.c.publication_id,
 )
 
 

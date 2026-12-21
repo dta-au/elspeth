@@ -6,7 +6,7 @@ import json
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, cast
 
-from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, PrivateToolAuthoring
+from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, PrivateToolAuthoring, display_variant_for
 from elspeth.contracts.composer_result_origin import ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata
 from elspeth.contracts.freeze import deep_thaw
@@ -20,7 +20,6 @@ from elspeth.web.composer._compose_loop_carriers import (
 from elspeth.web.composer.bounded_json import bounded_json_loads
 from elspeth.web.composer.discovery_cache import serialize_tool_result
 from elspeth.web.composer.redaction_telemetry import RedactionTelemetry
-from elspeth.web.composer.stored_tool_invocation import display_variant_for
 from elspeth.web.composer.tool_error_payloads import (
     INVALID_TOOL_ARGUMENTS_REDACTION_STATUS,
     unknown_tool_arguments_redaction,

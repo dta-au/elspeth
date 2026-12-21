@@ -38,3 +38,41 @@ The same production supervision path runs on Linux, Windows, macOS and BSD;
 platform support has not been narrowed. Linux process/stdio and cleanup controls
 have been exercised. Native Windows handle/console and macOS/BSD qualification
 remain outstanding; Linux adapter tests do not establish native qualification.
+
+## Tool call records
+
+The standalone server appends a JSON record per tool call to
+`<session_id>.events.jsonl` in the scratch directory. Calls made before
+the first session is known stay in memory until the session resolves.
+Deleting a session leaves its event history in place.
+When a preview is in progress, its record stays with the session and
+revision it inspected, even if you load a different session.
+
+If a sidecar write fails, the server refuses further tool calls. The
+last operation may already have changed the session, and the record
+may have reached disk. Check the session and event file before
+restarting the server or repeating the operation.
+
+Every record carries `display_result_variant`. When the server retains a
+canonical result, the record also carries `result_variant`. A completed
+call can contain a refusal. Read `status` to distinguish success from a
+failed operation. A cancelled call or a plugin crash has no canonical
+result and uses `substitution` for the display.
+
+To check a closed history in the matching ELSPETH environment, replace
+`session.events.jsonl` with the path to the file.
+
+```python
+from pathlib import Path
+
+from elspeth.composer_mcp.audit import verify_events_sidecar_integrity
+
+verify_events_sidecar_integrity(Path("session.events.jsonl"))
+```
+
+The verifier checks the stored argument and result bytes against their
+recorded hashes and checks result forms against the recorded status.
+It returns normally on success. If a record fails, keep the original
+file and investigate the reported line. Files created before result forms
+were recorded need their original reader. To avoid mixing formats, start
+new sessions in a fresh scratch directory after upgrading.

@@ -17,6 +17,7 @@ from unittest.mock import MagicMock
 import pytest
 from litellm.exceptions import APIError as LiteLLMAPIError
 
+from elspeth.contracts.composer_messages import UserMessage, lower_for_provider
 from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.composer import provider_gateway
 from elspeth.web.composer.audit import BufferingRecorder
@@ -67,7 +68,8 @@ async def test_call_llm_omits_endpoint_kwargs_when_unset(monkeypatch: pytest.Mon
 
     monkeypatch.setattr(provider_gateway, "_litellm_acompletion", fake_acompletion)
 
-    await _service(tmp_path)._provider_gateway._call_llm([{"role": "user", "content": "hi"}], [])
+    projection = lower_for_provider([UserMessage("hi")])
+    await _service(tmp_path)._provider_gateway._call_llm(projection.messages, [], prompt_guard_evidence=projection.evidence)
 
     assert "api_base" not in captured
     assert "api_key" not in captured
@@ -85,10 +87,7 @@ async def test_call_llm_omits_endpoint_kwargs_when_unset(monkeypatch: pytest.Mon
         "prompt_guard_mount": None,
         "prompt_guard_mode": "required",
         "prompt_guard_role": "composer",
-        "prompt_guard_trusted_message_indexes": frozenset(),
-        "prompt_guard_content_parts": None,
-        "prompt_guard_tool_argument_parts": None,
-        "prompt_guard_thinking_parts": None,
+        "prompt_guard_evidence": projection.evidence,
     }
 
 
@@ -102,11 +101,12 @@ async def test_call_llm_sends_configured_primary_endpoint(monkeypatch: pytest.Mo
 
     monkeypatch.setattr(provider_gateway, "_litellm_acompletion", fake_acompletion)
 
+    projection = lower_for_provider([UserMessage("hi")])
     await _service(
         tmp_path,
         composer_endpoint_base_url="https://primary-gateway.example.test/v1",
         composer_endpoint_api_key=_SENTINEL_CREDENTIAL,
-    )._provider_gateway._call_llm([{"role": "user", "content": "hi"}], [])
+    )._provider_gateway._call_llm(projection.messages, [], prompt_guard_evidence=projection.evidence)
 
     assert captured["api_base"] == "https://primary-gateway.example.test/v1"
     assert captured["api_key"] == _SENTINEL_CREDENTIAL
@@ -123,11 +123,12 @@ async def test_call_llm_does_not_use_advisor_endpoint(monkeypatch: pytest.Monkey
 
     monkeypatch.setattr(provider_gateway, "_litellm_acompletion", fake_acompletion)
 
+    projection = lower_for_provider([UserMessage("hi")])
     await _service(
         tmp_path,
         composer_advisor_endpoint_base_url="https://advisor-gateway.example.test/v1",
         composer_advisor_endpoint_api_key="advisor-only-secret",
-    )._provider_gateway._call_llm([{"role": "user", "content": "hi"}], [])
+    )._provider_gateway._call_llm(projection.messages, [], prompt_guard_evidence=projection.evidence)
 
     assert "api_base" not in captured
     assert "api_key" not in captured
@@ -146,7 +147,8 @@ async def test_text_llm_omits_endpoint_kwargs_when_unset(monkeypatch: pytest.Mon
 
     monkeypatch.setattr(provider_gateway, "_litellm_acompletion", fake_acompletion)
 
-    await _service(tmp_path)._provider_gateway._call_text_llm([{"role": "user", "content": "hi"}])
+    projection = lower_for_provider([UserMessage("hi")])
+    await _service(tmp_path)._provider_gateway._call_text_llm(projection.messages, prompt_guard_evidence=projection.evidence)
 
     assert "api_base" not in captured
     assert "api_key" not in captured
@@ -161,8 +163,7 @@ async def test_text_llm_omits_endpoint_kwargs_when_unset(monkeypatch: pytest.Mon
         "prompt_guard_mode": "required",
         "prompt_guard_role": "composer",
         "prompt_guard_user_prompt": "",
-        "prompt_guard_trusted_message_indexes": frozenset(),
-        "prompt_guard_content_parts": None,
+        "prompt_guard_evidence": projection.evidence,
     }
 
 
@@ -176,11 +177,12 @@ async def test_text_llm_sends_configured_primary_endpoint(monkeypatch: pytest.Mo
 
     monkeypatch.setattr(provider_gateway, "_litellm_acompletion", fake_acompletion)
 
+    projection = lower_for_provider([UserMessage("hi")])
     await _service(
         tmp_path,
         composer_endpoint_base_url="http://127.0.0.1:8787/v1",
         composer_endpoint_api_key=_SENTINEL_CREDENTIAL,
-    )._provider_gateway._call_text_llm([{"role": "user", "content": "hi"}])
+    )._provider_gateway._call_text_llm(projection.messages, prompt_guard_evidence=projection.evidence)
 
     assert captured["api_base"] == "http://127.0.0.1:8787/v1"
     assert captured["api_key"] == _SENTINEL_CREDENTIAL

@@ -24,6 +24,7 @@ from typer.core import TyperCommand
 
 import elspeth.contracts.errors as contract_errors
 from elspeth import __version__
+from elspeth.cli_output import machine_document, reserve_stdout
 from elspeth.cli_payload import check_live_destination, check_source, open_run_store, payload_policy, ready_binding
 from elspeth.config_loading import load_settings
 from elspeth.contracts import ExecutionResult, SecretResolutionInput
@@ -130,6 +131,11 @@ class ElspethCommand(TyperCommand):
         mode = self.machine_output
         if mode is not None and ctx.params[mode.parameter] == mode.value:
             route_elspeth_logs_to_stderr()
+            with reserve_stdout():
+                return self._invoke_leaf(ctx)
+        return self._invoke_leaf(ctx)
+
+    def _invoke_leaf(self, ctx: click.Context) -> object:
         options = ctx.find_root().obj
         if type(options) is _LaunchOptions and options.enabled:
             _load_dotenv(env_file=options.env_file)
@@ -255,7 +261,7 @@ def verify_delivered_audit_export(
             "total_bytes": report.total_bytes,
         }
         if json_output:
-            typer.echo(json.dumps(payload, sort_keys=True))
+            machine_document().write(json.dumps(payload, sort_keys=True))
         else:
             authentication = "authenticated" if report.authenticated else "integrity-only (authenticated: false)"
             typer.echo(
@@ -272,7 +278,7 @@ def verify_delivered_audit_export(
         "status": "failed",
     }
     if json_output:
-        typer.echo(json.dumps(failure, sort_keys=True))
+        machine_document().write(json.dumps(failure, sort_keys=True))
     else:
         typer.echo(f"FAILED [{failure_code}]: {failure_message}", err=True)
     raise typer.Exit(1)
@@ -401,7 +407,7 @@ def _run_doctor_command(
             checks = [ContractCheck("doctor_internal_error", False, sanitize_error("doctor collection failed", exc))]
 
     if json_output:
-        typer.echo(json.dumps([asdict(check) for check in checks]))
+        machine_document().write(json.dumps([asdict(check) for check in checks]))
     else:
         for check in checks:
             status = "OK" if check.ok else "FAIL"
@@ -1472,7 +1478,7 @@ def run(
         if output_format == "json":
             import json as json_mod
 
-            typer.echo(
+            machine_document().write(
                 json_mod.dumps(
                     {
                         "event": "interrupted",
@@ -1565,7 +1571,7 @@ def run(
     if output_format == "json":
         import json
 
-        typer.echo(json.dumps({"event": "execution_result", **execution_result, "exit_code": exit_code}))
+        machine_document().write(json.dumps({"event": "execution_result", **execution_result, "exit_code": exit_code}))
 
     if exit_code != 0:
         raise typer.Exit(exit_code)
@@ -1652,7 +1658,7 @@ def explain(
     if database is None:
         message = "--database is required for explain."
         if json_output:
-            typer.echo(json_module.dumps({"error": message}))
+            machine_document().write(json_module.dumps({"error": message}))
         else:
             typer.echo(f"Error: {message}", err=True)
         raise typer.Exit(1) from None
@@ -1663,7 +1669,7 @@ def explain(
         db_url, config = resolve_database_url(database, settings_path)
     except ValueError as e:
         if json_output:
-            typer.echo(json_module.dumps({"error": str(e)}))
+            machine_document().write(json_module.dumps({"error": str(e)}))
         else:
             typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(1) from None
@@ -1687,7 +1693,7 @@ def explain(
             # on line above), so YAML errors are fatal — don't silently proceed
             # with passphrase=None.
             if json_output:
-                typer.echo(json_module.dumps({"error": f"Settings YAML error: {e}"}))
+                machine_document().write(json_module.dumps({"error": f"Settings YAML error: {e}"}))
             else:
                 typer.echo(f"Error loading settings: {e}", err=True)
             raise typer.Exit(1) from None
@@ -1695,7 +1701,7 @@ def explain(
             # Settings loaded but failed validation or secret resolution.
             # User explicitly provided --settings, so surface the error.
             if json_output:
-                typer.echo(json_module.dumps({"error": f"Settings loading failed: {e}"}))
+                machine_document().write(json_module.dumps({"error": f"Settings loading failed: {e}"}))
             else:
                 typer.echo(f"Error loading settings: {e}", err=True)
             raise typer.Exit(1) from None
@@ -1704,7 +1710,7 @@ def explain(
         passphrase = resolve_audit_passphrase(landscape_settings)
     except RuntimeError as e:
         if json_output:
-            typer.echo(json_module.dumps({"error": str(e)}))
+            machine_document().write(json_module.dumps({"error": str(e)}))
         else:
             typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(1) from None
@@ -1716,7 +1722,7 @@ def explain(
         db = LandscapeDB.from_url(db_url, passphrase=passphrase, create_tables=False, read_only=True)
     except Exception as e:
         if json_output:
-            typer.echo(json_module.dumps({"error": f"Database connection failed: {e}"}))
+            machine_document().write(json_module.dumps({"error": f"Database connection failed: {e}"}))
         else:
             typer.echo(f"Error connecting to database: {e}", err=True)
         raise typer.Exit(1) from None
@@ -1727,7 +1733,7 @@ def explain(
         resolved_run_id = resolve_run_id(run_id, factory)
         if resolved_run_id is None:
             if json_output:
-                typer.echo(json_module.dumps({"error": "No runs found in database"}))
+                machine_document().write(json_module.dumps({"error": "No runs found in database"}))
             else:
                 typer.echo("Error: No runs found in database", err=True)
             raise typer.Exit(1) from None
@@ -1735,7 +1741,7 @@ def explain(
         # Must provide either token or row for JSON/no-tui modes
         if (json_output or no_tui) and token is None and row is None:
             if json_output:
-                typer.echo(json_module.dumps({"error": "Must provide either --token or --row"}))
+                machine_document().write(json_module.dumps({"error": "Must provide either --token or --row"}))
             else:
                 typer.echo("Error: Must provide either --token or --row", err=True)
             raise typer.Exit(1) from None
@@ -1761,14 +1767,14 @@ def explain(
             except ValueError as e:
                 # Ambiguous row (multiple tokens) or invalid args
                 if json_output:
-                    typer.echo(json_module.dumps({"error": str(e)}))
+                    machine_document().write(json_module.dumps({"error": str(e)}))
                 else:
                     typer.echo(f"Error: {e}", err=True)
                 raise typer.Exit(1) from None
 
             if lineage_result is None:
                 if json_output:
-                    typer.echo(json_module.dumps({"error": "Token or row not found, or no terminal tokens exist yet"}))
+                    machine_document().write(json_module.dumps({"error": "Token or row not found, or no terminal tokens exist yet"}))
                 else:
                     typer.echo("Token or row not found, or no terminal tokens exist yet.", err=True)
                 raise typer.Exit(1) from None
@@ -1781,10 +1787,9 @@ def explain(
             if json_output:
                 lineage_data = dataclass_to_dict(lineage_result)
                 lineage_data["verification_decisions"] = [dataclass_to_dict(decision) for decision in verification_decisions]
-                typer.echo(json_module.dumps(lineage_data, indent=2))
+                machine_document().write(json_module.dumps(lineage_data, indent=2))
                 raise typer.Exit(0)
-
-            if no_tui:
+            elif no_tui:
                 formatter = LineageTextFormatter()
                 typer.echo(formatter.format(lineage_result))
                 if verification_decisions:
@@ -1812,7 +1817,7 @@ def explain(
 
     except PayloadLedgerError as e:
         if json_output:
-            typer.echo(json_module.dumps({"error": f"Payload inspection failed: {e}"}))
+            machine_document().write(json_module.dumps({"error": f"Payload inspection failed: {e}"}))
         else:
             typer.echo(f"Payload inspection failed: {e}", err=True)
         raise typer.Exit(1) from None
@@ -2519,10 +2524,9 @@ def plugins_list(
         raise typer.Exit(1) from None
 
     if output_format == "json":
-        typer.echo(json.dumps(payload, sort_keys=True))
-        return
-
-    typer.echo(format_plugins_list_text(payload), nl=False)
+        machine_document().write(json.dumps(payload, sort_keys=True))
+    else:
+        typer.echo(format_plugins_list_text(payload), nl=False)
 
 
 @plugins_app.command("inspect", cls=ElspethCommand)
@@ -2555,10 +2559,9 @@ def plugins_inspect(
         raise typer.Exit(1) from None
 
     if output_format == "json":
-        typer.echo(json.dumps(payload, sort_keys=True))
-        return
-
-    typer.echo(format_plugin_inspect_text(payload), nl=False)
+        machine_document().write(json.dumps(payload, sort_keys=True))
+    else:
+        typer.echo(format_plugin_inspect_text(payload), nl=False)
 
 
 @composer_app.callback()
@@ -3757,7 +3760,7 @@ def resume(
             import json as json_module
 
             resume_info["dry_run"] = True
-            typer.echo(json_module.dumps(resume_info, indent=2))
+            machine_document().write(json_module.dumps(resume_info, indent=2))
             return
 
         if output_format != "json":
@@ -3862,7 +3865,7 @@ def resume(
             if output_format == "json":
                 import json as json_mod
 
-                typer.echo(
+                machine_document().write(
                     json_mod.dumps(
                         {
                             "event": "interrupted",
@@ -3947,7 +3950,7 @@ def resume(
         if output_format == "json":
             import json as json_module
 
-            typer.echo(
+            machine_document().write(
                 json_module.dumps(
                     {
                         **resume_info,
@@ -4162,7 +4165,7 @@ def export_resume(
                 import json as json_module
 
                 export_info["dry_run"] = True
-                typer.echo(json_module.dumps(export_info, indent=2))
+                machine_document().write(json_module.dumps(export_info, indent=2))
             else:
                 typer.echo(f"Run {run_id} export can be resumed.")
                 typer.echo("\nDry run - use --execute to actually resume the export.")
@@ -4232,7 +4235,7 @@ def export_resume(
         if output_format == "json":
             import json as json_module
 
-            typer.echo(json_module.dumps({**export_info, "export_status": "completed", "resumed": True}, indent=2))
+            machine_document().write(json_module.dumps({**export_info, "export_status": "completed", "resumed": True}, indent=2))
         else:
             typer.echo(f"Export resumed successfully for run {run_id}: export status is now 'completed'.")
     except PayloadLedgerError as e:
@@ -4321,6 +4324,7 @@ def abandon(
     if output_format == "json":
         route_elspeth_logs_to_stderr()
 
+    from elspeth.core.payload_ledger.inspection import run_requires_payload_binding
     from elspeth.engine.orchestrator.abandon import abandon_leaderless_run, inspect_leaderless_run
 
     settings_path = Path(settings_file).expanduser() if settings_file else Path("settings.yaml")
@@ -4398,7 +4402,7 @@ def abandon(
 
         if output_format == "json":
             if not execute:
-                typer.echo(json.dumps(preflight_payload))
+                machine_document().write(json.dumps(preflight_payload))
         else:
             run_status = preflight.run_status.value if preflight.run_status is not None else "absent"
             seat = "vacant" if preflight.leader_worker_id is None else f"{preflight.leader_worker_id} (expired {preflight.seat_expires_at})"
@@ -4444,7 +4448,11 @@ def abandon(
             raise typer.Exit(1) from error
 
         try:
-            outcome = abandon_leaderless_run(db, run_id, on_seat_release_error=report_seat_release_error)
+            binding = ready_binding(db, settings_config.payload_store) if run_requires_payload_binding(db, run_id) else None
+            outcome = abandon_leaderless_run(db, run_id, payload_binding=binding, on_seat_release_error=report_seat_release_error)
+        except PayloadLedgerError as e:
+            _emit_payload_error(e, output_format)
+            raise typer.Exit(1) from None
         except WriteLockHeldError as e:
             _emit_write_lock_held(e, output_format)
             raise typer.Exit(1) from e
@@ -4466,7 +4474,7 @@ def abandon(
             raise typer.Exit(1) from e
 
         if output_format == "json":
-            typer.echo(
+            machine_document().write(
                 json.dumps(
                     {
                         "event": "abandoned",
@@ -4769,7 +4777,7 @@ def join(
             if output_format == "json":
                 import json as json_mod
 
-                typer.echo(
+                machine_document().write(
                     json_mod.dumps(
                         {
                             "event": "joined",
@@ -4901,7 +4909,7 @@ def join(
                 if output_format == "json":
                     import json as json_mod
 
-                    typer.echo(
+                    machine_document().write(
                         json_mod.dumps(
                             {
                                 "event": "interrupted",
@@ -4966,7 +4974,7 @@ def join(
         if output_format == "json":
             import json as json_mod
 
-            typer.echo(
+            machine_document().write(
                 json_mod.dumps(
                     {
                         "event": "departed",
@@ -5319,7 +5327,7 @@ def health(
             "commit": git_sha,
             "checks": checks,
         }
-        typer.echo(json_module.dumps(result, indent=2))
+        machine_document().write(json_module.dumps(result, indent=2))
     else:
         typer.echo(f"Status: {status}")
         typer.echo(f"Version: {__version__}")

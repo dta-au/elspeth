@@ -46,11 +46,8 @@ from tests.property.web.composer.strategies import (
 )
 
 import elspeth.web.composer.tool_batch as composer_tool_batch_module
-from elspeth.contracts.prompt_guard import (
-    PromptGuardContentPart,
-    PromptGuardRequest,
-    PromptGuardToolArgumentParts,
-)
+from elspeth.contracts.composer_messages import UserMessage
+from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence, PromptGuardRequest
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.catalog.schemas import PluginSchemaInfo, PluginSummary
@@ -126,9 +123,7 @@ class _ReplayLLM:
         *,
         provider_custody: object | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> _AdmittedLLMCompletion:
         assert self._responses, "No further primary response is supplied by this trace"
         return self._responses.pop(0)
@@ -146,9 +141,7 @@ class _BlockingLLM:
         *,
         provider_custody: object | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> _AdmittedLLMCompletion:
         self.entered.set()
         await self.release.wait()
@@ -1082,9 +1075,9 @@ def _assert_completed_trace_ledger(
     assert [str(row.id) for row in public] == [row.id for row in (*prior, *cohort[:2])]
     assert all(row.content != "Done." and row.raw_content != "Done." for row in public)
     history = _composer_chat_history(stored)
-    assert [item["role"] for item in history] == [*("user" for _ in prior), "assistant", "user"]
-    assert history[-1]["content"] == advisor_policy.ADVISOR_SIGNOFF_WITHHELD_DISCLOSURE
-    assert all(item["content"] != "Done." for item in history)
+    assert [item.role for item in history] == [*("user" for _ in prior), "assistant", "user"]
+    assert history[-1] == UserMessage(advisor_policy.ADVISOR_SIGNOFF_WITHHELD_DISCLOSURE)
+    assert all(item.content != "Done." for item in history)
 
 
 def _drive_advisory_lock_failure_trace(

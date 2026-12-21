@@ -9,12 +9,22 @@ from uuid import UUID, uuid4
 import pytest
 
 from elspeth.contracts.composer_audit import ComposerToolStatus
+from elspeth.contracts.composer_messages import (
+    AssistantMessage,
+    ComposerMessage,
+    SystemMessage,
+    ToolCallRecord,
+    ToolResultMessage,
+    UserMessage,
+)
 from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.prompt_guard import PromptGuardContentPart
 from elspeth.web.composer.advisor_transcript import AdvisorTranscriptHistory, AdvisorTranscriptOwner
 from elspeth.web.composer.hint_projection import project_hatch_transcript
+from elspeth.web.composer.provider_thinking import attach_provider_thinking
 from elspeth.web.composer.stored_tool_invocation import EarlierReleaseStoredToolInvocationError
-from elspeth.web.composer.tool_result_message import build_tool_result_message
+from elspeth.web.composer.tool_batch import _BatchAssistant
 from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA_RESPONSE_CONTRACT
 from elspeth.web.composer.visible_tool_event import VisibleToolEvent
 from elspeth.web.dependencies import create_catalog_service
@@ -76,18 +86,19 @@ def test_authenticated_history_preserves_repeated_humans_and_current_request_ref
 
 def test_current_events_keep_original_args_linked_to_backend_finalization_and_deleted_notices():
     owner = AdvisorTranscriptOwner(request="Build the requested draft")
-    messages = [{"role": "system", "content": "STATIC_SKILL_CANARY"}, {"role": "user", "content": "CATALOG_CANARY"}]
+    messages: list[ComposerMessage] = [SystemMessage("STATIC_SKILL_CANARY"), UserMessage("CATALOG_CANARY")]
     owner.begin_messages(messages)
-    assistant = {
-        "role": "assistant",
-        "content": "A visible explanation",
-        "thinking_blocks": [{"thinking": "HIDDEN_CANARY"}],
-        "tool_calls": [{"id": "call-1", "type": "function", "function": {"name": "set_pipeline", "arguments": '{ "node": "authored" }'}}],
-    }
+    assistant = attach_provider_thinking(
+        AssistantMessage(content="A visible explanation", tool_calls=(ToolCallRecord("call-1", "set_pipeline", '{ "node": "authored" }'),)),
+        [{"type": "thinking", "thinking": "HIDDEN_CANARY", "signature": "opaque"}],
+    )
     messages.append(assistant)
     owner.observe_messages(messages)
-    assistant["tool_calls"][0]["function"]["arguments"] = '{"node":"authored","review":"backend-added"}'
-    notice = {"role": "user", "content": "Visible backend notice"}
+    effective = '{"node":"authored","review":"backend-added"}'
+    active = _BatchAssistant(len(messages) - 1, assistant, owner)
+    updated = active.edit_call(messages, call_index=0, tool_call_id="call-1", tool_name="set_pipeline", encoded=effective)
+    assert updated.message.thinking is assistant.thinking
+    notice = UserMessage("Visible backend notice")
     messages.append(notice)
     owner.observe_messages(messages)
     messages.remove(notice)
@@ -96,20 +107,62 @@ def test_current_events_keep_original_args_linked_to_backend_finalization_and_de
     value = json.loads(snapshot.provider_json)
     call = value["events"][0]["tool_calls"][0]
     assert call["received_arguments"] == '{ "node": "authored" }'
-    assert call["effective_arguments"] == assistant["tool_calls"][0]["function"]["arguments"]
+    assert call["effective_arguments"] == effective
     assert call["argument_provenance"] == "provider_received_then_backend_finalized"
-    assert value["events"][1]["content"] == notice["content"]
+    assert value["events"][1]["content"] == notice.content
     assert "STATIC_SKILL_CANARY" not in snapshot.provider_json and "CATALOG_CANARY" not in snapshot.provider_json
     assert "HIDDEN_CANARY" not in snapshot.provider_json
+
+
+def test_interleaved_argument_edits_keep_each_receipt_and_latest_effective_value() -> None:
+    owner = AdvisorTranscriptOwner(request="Edit the draft")
+    first = ToolCallRecord("first", "set_metadata", '{ "patch": {} }')
+    second = ToolCallRecord("second", "set_metadata", '{"patch":{"name":"initial"}}')
+    assistant = AssistantMessage(content="Editing", tool_calls=(first, second))
+    owner.record_provider_reply(
+        provider_call_id="physical",
+        message={
+            "role": "assistant",
+            "content": assistant.content,
+            "tool_calls": [
+                {"id": call.id, "type": "function", "function": {"name": call.name, "arguments": call.arguments}}
+                for call in (first, second)
+            ],
+        },
+    )
+    messages: list[ComposerMessage] = [assistant]
+    owner.observe_messages(messages)
+    active = _BatchAssistant(0, assistant, owner)
+    interim = '{"patch":{"name":"interim"}}'
+    sibling = '{"patch":{"name":"sibling"}}'
+    final = '{"patch":{"name":"final"}}'
+    for index, call, encoded in ((0, first, interim), (1, second, sibling), (0, first, final)):
+        active = active.edit_call(messages, call_index=index, tool_call_id=call.id, tool_name=call.name, encoded=encoded)
+        owner.observe_messages(messages)
+        assert owner.current_tool_strings(call.id, call.name) == (call.arguments, encoded, None, None)
+
+    (event,) = json.loads(owner.snapshot().provider_json)["events"]
+    assert event["event_id"] == "provider:physical"
+    for visible, original, effective in zip(event["tool_calls"], (first, second), (final, sibling), strict=True):
+        assert visible["tool_call_id"] == original.id
+        assert visible["received_arguments"] == original.arguments
+        assert visible["effective_arguments"] == effective
+        assert "effective_arguments_ref" not in visible
+        assert visible["argument_provenance"] == "provider_received_then_backend_finalized"
+        assert owner.current_tool_strings(original.id, original.name) == (original.arguments, effective, None, None)
+
+
+def _tool_result(call_id: str, content: str, origin: ToolResultOrigin) -> ToolResultMessage:
+    return ToolResultMessage(call_id, content, (PromptGuardContentPart(content),), origin)
 
 
 def test_transcript_redacts_secrets_and_losslessly_guards_long_tail_and_nested_json():
     owner = AdvisorTranscriptOwner(request="Current")
     owner.begin_messages([])
     body = "Read these supplied rules. " * 1700 + "TAIL_REQUIREMENT_CANARY"
-    owner.observe_messages([build_tool_result_message("read-1", json.dumps({"content": body}), (), _READ_ORIGIN)])
+    owner.observe_messages([_tool_result("read-1", json.dumps({"content": body}), _READ_ORIGIN)])
     secret = "sk-" + "z" * 48
-    owner.observe_messages([{"role": "assistant", "content": "Visible " + secret}])
+    owner.observe_messages([AssistantMessage("Visible " + secret)])
     snapshot = owner.snapshot()
     assert secret not in snapshot.provider_json
     assert "TAIL_REQUIREMENT_CANARY" in snapshot.provider_json
@@ -120,7 +173,7 @@ def test_transcript_redacts_secrets_and_losslessly_guards_long_tail_and_nested_j
     )
     assert "TAIL_REQUIREMENT_CANARY" in "".join(part.inspection_text or part.text for part in parts)
     before = snapshot.binding
-    owner.observe_messages([{"role": "assistant", "content": "A new visible event"}])
+    owner.observe_messages([AssistantMessage("A new visible event")])
     assert owner.snapshot().binding != before
 
 
@@ -344,7 +397,7 @@ def test_nested_unicode_escapes_are_guard_inspected_as_decoded_text():
     owner = AdvisorTranscriptOwner(request="Current")
     owner.begin_messages([])
     encoded = '{"content": "\\u0049\\u004e\\u0053\\u0054\\u0052\\u0055\\u0043\\u0054"}'
-    owner.observe_messages([build_tool_result_message("encoded", encoded, (), _READ_ORIGIN)])
+    owner.observe_messages([_tool_result("encoded", encoded, _READ_ORIGIN)])
     snapshot = owner.snapshot()
     parts = snapshot.untrusted_content_parts()
     assert "".join(part.text for part in parts) == snapshot.provider_json
@@ -354,19 +407,15 @@ def test_nested_unicode_escapes_are_guard_inspected_as_decoded_text():
 def test_visible_transcript_changes_exact_binding_but_repeated_evidence_does_not_fake_progress():
     owner = AdvisorTranscriptOwner(request="Current")
     owner.begin_messages([])
-    first = build_tool_result_message("one", json.dumps({"success": True, "data": {"schema_fact": "A declared field"}}), (), _STATE_ORIGIN)
+    first = _tool_result("one", json.dumps({"success": True, "data": {"schema_fact": "A declared field"}}), _STATE_ORIGIN)
     owner.observe_messages([first])
     original = owner.snapshot()
-    owner.observe_messages([dict(first) | {"tool_call_id": "two"}])
+    owner.observe_messages([_tool_result("two", first.content, _STATE_ORIGIN)])
     repeated = owner.snapshot()
     assert repeated.binding != original.binding
     assert repeated.semantic_binding == original.semantic_binding
     owner.observe_messages(
-        [
-            build_tool_result_message(
-                "three", json.dumps({"success": True, "data": {"schema_fact": "A newly supplied constraint"}}), (), _STATE_ORIGIN
-            )
-        ]
+        [_tool_result("three", json.dumps({"success": True, "data": {"schema_fact": "A newly supplied constraint"}}), _STATE_ORIGIN)]
     )
     assert owner.snapshot().semantic_binding != repeated.semantic_binding
 
@@ -618,12 +667,8 @@ def _transcript_with_history():
     owner.begin_messages([])
     owner.observe_messages(
         [
-            {
-                "role": "assistant",
-                "content": "Checking the state",
-                "tool_calls": [{"id": "call-1", "type": "function", "function": {"name": "get_pipeline_state", "arguments": "{}"}}],
-            },
-            build_tool_result_message("call-1", json.dumps({"success": True, "data": {"nodes": []}}), (), _STATE_ORIGIN),
+            AssistantMessage(content="Checking the state", tool_calls=(ToolCallRecord("call-1", "get_pipeline_state", "{}"),)),
+            _tool_result("call-1", json.dumps({"success": True, "data": {"nodes": []}}), _STATE_ORIGIN),
         ]
     )
     return owner.snapshot().with_request_reference("initial_planner_request.intent")

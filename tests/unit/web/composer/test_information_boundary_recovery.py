@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from elspeth.contracts.composer_messages import UserMessage
 from elspeth.core.canonical import canonical_json
 from elspeth.web.catalog.schemas import PluginSchemaInfo
 from elspeth.web.composer import pipeline_planner
@@ -16,7 +17,7 @@ from elspeth.web.composer.anti_anchor import build_drift_hint
 from elspeth.web.composer.audit import BufferingRecorder
 from elspeth.web.composer.pipeline_planner import PipelinePlannerError
 from elspeth.web.composer.planning_application import _freeform_planner_conversation_context
-from elspeth.web.composer.protocol import COMPOSER_HISTORY_USER_AUTHORED_KEY
+from elspeth.web.composer.protocol import ComposerHistoryMessage
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools._common import ToolContext, ToolResult
 from elspeth.web.credential_guard import CredentialMaterialRefused
@@ -25,12 +26,10 @@ from tests.unit.web.composer.test_pipeline_planner import _budget, _invalid_pipe
 
 @pytest.mark.parametrize("message", ["Build the requested pipeline.", "Build a pipeline that reads CSV and writes JSON."])
 def test_every_authenticated_amendment_reaches_planner(message: str) -> None:
-    messages = [
-        {"role": "user", "content": f"mandatory amendment {index}", COMPOSER_HISTORY_USER_AUTHORED_KEY: True} for index in range(12)
-    ]
+    messages: list[ComposerHistoryMessage] = [UserMessage(f"mandatory amendment {index}", user_authored=True) for index in range(12)]
     context = _freeform_planner_conversation_context(message, messages)
     assert context is not None
-    assert [request.content for request in context.prior_user_requests] == [row["content"] for row in messages]
+    assert [request.content for request in context.prior_user_requests] == [row.content for row in messages]
     assert context.additional_prior_user_requests_omitted == 0
 
 
@@ -56,7 +55,7 @@ async def test_all_amendments_reach_the_actual_prepared_planner_request(tmp_path
     requirements = [f"mandatory amendment {index}" for index in range(12)]
     context = _freeform_planner_conversation_context(
         intent,
-        [{"role": "user", "content": requirement, COMPOSER_HISTORY_USER_AUTHORED_KEY: True} for requirement in requirements],
+        [UserMessage(requirement, user_authored=True) for requirement in requirements],
     )
     completion = _ScriptedCompletion(_response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})))
     await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, intent=intent, conversation_context=context)
@@ -176,7 +175,7 @@ async def test_senior_discovery_does_not_extend_total_provider_allowance(tmp_pat
 async def test_oversized_authored_history_refuses_before_any_provider_call(tmp_path: Path, tool_context: ToolContext) -> None:
     context = _freeform_planner_conversation_context(
         "Build a CSV pipeline.",
-        [{"role": "user", "content": "A" * 1_100_000, COMPOSER_HISTORY_USER_AUTHORED_KEY: True}],
+        [UserMessage("A" * 1_100_000, user_authored=True)],
     )
     completion = _ScriptedCompletion()
     with pytest.raises(PipelinePlannerError) as failure:

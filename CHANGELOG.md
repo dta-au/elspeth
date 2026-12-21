@@ -36,6 +36,13 @@ or an image.
   The JSON preview reports the number of new abandonment records in
   `forecast_abandoned_tokens`. A null value means no sweep would run.
   After execution, `abandoned_tokens` counts the entire run.
+- **Check provider text blocks used by the Composer planner.** Each text
+  block must contain `type: text` and a string `text`. The optional
+  `cache_control` may be null or use `type: ephemeral` with an optional
+  `ttl` of `5m` or `1h`. Configure the provider or adapter to omit other
+  fields. The planner rejects the entire response if a block contains
+  unsupported fields, even when it includes a valid final proposal. The
+  existing retry limits apply. A retry can incur another provider charge.
 - **Check nested collectors.** A successful collector inside another scope
   or a branch ending at a coalesce or row union must return exactly one row
   per enclosing member. Use a single summary such as `batch_stats` without
@@ -79,6 +86,22 @@ or an image.
   must supply `ComposerHint` objects for static and post-call hints and
   declare the tools each hint requires. Model and MCP clients continue to
   receive applicable hints as text.
+- **Update in-process Composer callers.** Pass `UserMessage`,
+  `AssistantMessage` or `SystemMessage` records from
+  `elspeth.contracts.composer_messages` for conversation history. The
+  Python service no longer accepts history dictionaries. Preserve the
+  original user message ID and mark human text with `user_authored=True`.
+  The Web API still exchanges JSON.
+- **Start new standalone Composer MCP sessions in a fresh scratch directory.**
+  Keep earlier `*.events.jsonl` files with the release that recorded them.
+  The [sidecar verifier](docs/guides/composer-mcp-lifecycle.md#tool-call-records)
+  requires the result form on each record. It refuses an earlier or mixed
+  history. The Web Sessions database is separate from these files.
+- **Use the matching release to read saved evaluation data.** The SQLite
+  decoder checks stored tool invocations. For an evaluation of the
+  messages API, capture a fresh response with tool rows included. A listed
+  result may contain rendered hints. Its stored hash identifies the original
+  result in Sessions.
 - **Preserve the old Landscape store and provision a new epoch-53 Landscape store.**
   ELSPETH refuses epoch-51 Landscape stores, including those from 0.8.20,
   and epoch-52 stores from earlier 0.8.21 builds. Adding indexes cannot
@@ -277,7 +300,10 @@ or an image.
 - Scripts: the contracts check refuses to run unless given a census base (`--census-base REF`) or told to skip the increase-reason ratchet (`--no-census-base`). The full-suite gate's contracts stage passes the merge base with `refs/remotes/origin/main`, as CI does, and fails if it cannot resolve it. The pre-commit hook skips the ratchet explicitly.
 - Composer plugin hints now carry the tools they depend on. Model and MCP tool results include only the hints whose tools the request offers, as plain text; the catalog API and the `elspeth plugins` commands return every hint as text.
 - Knob schemas report defaults in their field's type (a float default authored as `90` is reported as `90.0`).
-- JSON-mode CLI output keeps stdout to JSON; `.env` warnings are written to stderr.
+- **Read CLI diagnostics from stderr in JSON mode.** Standard output carries
+  only the requested JSON document or event stream. Verbose messages,
+  `.env` warnings and console telemetry go to stderr, even when the console
+  exporter selects stdout. Keep the two streams separate when parsing events.
 - The Composer advisor's hint and checkpoint requests are built as one typed, immutable record with a fixed set of triggers, in place of an untyped argument mapping; ownership of transcripts, reviews and summary parts is checked when the record is built. The provider request is unchanged.
 - A Composer tool effect receipt is settled only by the validated settlement path, which writes a settled marker in the same transaction. Readiness reports a receipt as settled only from that marker, and full export verifies it.
 - Composer private diagnostic evidence is written only through the typed evidence path and is located by its tool call. A diagnostic-evidence envelope from any other writer is refused with an audit integrity error.

@@ -32,10 +32,17 @@ not from this module — that keeps the leaf clean.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, Literal, Protocol, TypedDict
+from types import MappingProxyType
+from typing import Any, Final, Literal, Protocol, TypedDict
+
+from pydantic import JsonValue
+
+from elspeth.contracts.composer_result_origin import ToolResultVariant
+from elspeth.contracts.errors import AuditIntegrityError
 
 
 class PipelineDispatchAuditPayload(TypedDict):
@@ -93,6 +100,50 @@ class ComposerToolStatus(StrEnum):
     ARG_ERROR = "arg_error"
     CANCELLED = "cancelled"
     PLUGIN_CRASH = "plugin_crash"
+
+
+_DISPLAY_VARIANTS: Final = MappingProxyType(
+    {
+        (ComposerToolStatus.SUCCESS, True): ToolResultVariant.COMPLETED,
+        (ComposerToolStatus.SUCCESS, False): ToolResultVariant.SUBSTITUTION,
+        (ComposerToolStatus.FAILED, True): ToolResultVariant.COMPLETED,
+        (ComposerToolStatus.ARG_ERROR, True): ToolResultVariant.ARGUMENT_ERROR,
+        (ComposerToolStatus.ARG_ERROR, False): ToolResultVariant.ARGUMENT_ERROR,
+        (ComposerToolStatus.CANCELLED, False): ToolResultVariant.SUBSTITUTION,
+        (ComposerToolStatus.PLUGIN_CRASH, False): ToolResultVariant.SUBSTITUTION,
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class PublicResultVariants:
+    """Attribution shared by public Web invocations and standalone MCP records."""
+
+    canonical: ToolResultVariant | None
+    display: ToolResultVariant
+
+    def require_tags(self, fields: Mapping[str, JsonValue]) -> None:
+        """Require explicit attribution and omit the canonical tag only for a missing result."""
+        for name, expected in (("display_result_variant", self.display), ("result_variant", self.canonical)):
+            if (name in fields) != (expected is not None):
+                raise AuditIntegrityError("Historical tool audit has an invalid stored result variant")
+            if expected is not None:
+                tag = fields[name]
+                if type(tag) is not str or tag != expected.value:
+                    raise AuditIntegrityError("Historical tool audit has an invalid stored result variant")
+
+
+def display_variant_for(status: ComposerToolStatus, has_canonical: bool) -> ToolResultVariant:
+    """Return the display form for a current public invocation."""
+    try:
+        return _DISPLAY_VARIANTS[status, has_canonical]
+    except KeyError as exc:
+        raise AuditIntegrityError("Historical tool audit has an invalid stored result variant combination") from exc
+
+
+def public_result_variants(status: ComposerToolStatus, has_canonical: bool) -> PublicResultVariants:
+    display = display_variant_for(status, has_canonical)
+    return PublicResultVariants(display if has_canonical else None, display)
 
 
 class ToolArgumentErrorCategory(StrEnum):
@@ -349,14 +400,13 @@ class ComposerToolInvocation:
             raise ValueError(f"ComposerToolInvocation with status {self.status.value} must not carry an error_category")
 
     def to_dict(self) -> dict[str, Any]:
-        """JSON-friendly dict for sidecar serialization.
+        """JSON-friendly public fields before storage-specific attribution.
 
         ``started_at``/``finished_at`` are emitted as ISO-8601 strings so
         the dict is directly ``json.dumps``-able. ``status`` becomes its
-        string value. The output shape is the canonical sidecar payload
-        used by standalone-MCP JSONL lines and as input to web-composer
-        invocation-envelope projections. Web storage applies its redaction
-        policy before persisting those envelopes under ``_kind=audit``.
+        string value. The standalone MCP recorder adds result variants
+        before buffering or writing a line. Web storage builds its own
+        redacted, attributed envelope under ``_kind=audit``.
         Compose-loop P4 response rows use a separate projection and do not
         serialize this complete record.
         """

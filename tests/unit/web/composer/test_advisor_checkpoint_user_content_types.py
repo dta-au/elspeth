@@ -18,12 +18,11 @@ simple_state = checkpoint_fixtures.simple_state
 @pytest.mark.asyncio
 @pytest.mark.parametrize("entry", ["plain", "rerendered", "evidence", "projected-evidence"])
 async def test_checkpoint_prepared_advisor_user_content_requires_exact_text(make_service, simple_state, monkeypatch, entry):
-    from elspeth.contracts.prompt_guard import detach_prompt_guard_evidence
+    from elspeth.contracts.composer_messages import ToolResultMessage, lower_for_provider
     from elspeth.web.composer import advisor_checkpoint
     from elspeth.web.composer.advisor_abandonment import build_abandonment_review
     from elspeth.web.composer.advisor_context import build_advisor_user_message
     from elspeth.web.composer.prompt_guard_rendering import json_content_parts
-    from elspeth.web.composer.tool_result_message import build_tool_result_message
     from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA_RESPONSE_CONTRACT
     from elspeth.web.composer.tools.sessions import ADVISOR_TRIGGER_CANNOT_COMPLETE
     from elspeth.web.dependencies import create_catalog_service
@@ -41,7 +40,7 @@ async def test_checkpoint_prepared_advisor_user_content_requires_exact_text(make
             schema = PLUGIN_SCHEMA_RESPONSE_CONTRACT.admit(catalog.get_schema("source", "csv")).to_wire()
             content = json.dumps({"success": True, "validation": {}, "affected_nodes": [], "version": 1, "data": schema})
             transcript.append(
-                build_tool_result_message(
+                ToolResultMessage(
                     "schema", content, json_content_parts(content), ToolResultOrigin("get_plugin_schema", ToolResultVariant.COMPLETED)
                 )
             )
@@ -56,7 +55,7 @@ async def test_checkpoint_prepared_advisor_user_content_requires_exact_text(make
         )
         assert (review.delivery_records is not None) == (entry == "projected-evidence")
         selected = review.records if review.delivery_records is None else review.delivery_records
-        evidence_texts = [record.provider_message()["content"] for record in selected]
+        evidence_texts = [record.provider_message().content for record in selected]
         assert evidence_texts and all(type(content) is str for content in evidence_texts)
     arguments = advisor_request(
         trigger=ADVISOR_TRIGGER_CANNOT_COMPLETE if abandonment else "proactive_security_safety",
@@ -87,6 +86,11 @@ async def test_checkpoint_prepared_advisor_user_content_requires_exact_text(make
     await prepare()
     (call,) = calls
     system, main, *evidence = call["messages"]
+    guard = call["prompt_guard_evidence"]
+    assert guard.for_transport(call["messages"]) == call["messages"]
+    assert guard.trusted_message_indexes == frozenset({0})
+    for row, parts in zip(call["messages"][1:], guard.content_parts[1:], strict=True):
+        assert parts is not None and "".join(part.text for part in parts) == row["content"]
     assert system["role"] == "system" and type(system["content"]) is (list if abandonment else str)
     assert main["role"] == "user" and type(main["content"]) is str
     if entry == "rerendered":
@@ -101,13 +105,13 @@ async def test_checkpoint_prepared_advisor_user_content_requires_exact_text(make
     assert all(type(item.content) is str for item in witnesses)
 
     def with_non_text_user_content(messages):
-        detached = detach_prompt_guard_evidence(messages)
+        detached = lower_for_provider(messages)
         # Inject after partition validation so the checkpoint reader sees the value.
         if detached.messages[-1]["role"] == "user":
             detached.messages[-1]["content"] = [{"type": "text", "text": "A structured text block."}]
         return detached
 
-    monkeypatch.setattr(advisor_checkpoint, "detach_prompt_guard_evidence", with_non_text_user_content)
+    monkeypatch.setattr(advisor_checkpoint, "lower_for_provider", with_non_text_user_content)
     with pytest.raises(AuditIntegrityError, match="Advisor user message lacks its complete text"):
         await prepare()
     assert len(calls) == 1

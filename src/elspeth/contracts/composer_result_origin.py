@@ -9,8 +9,6 @@ from pydantic import JsonValue
 
 from elspeth.contracts.errors import AuditIntegrityError
 
-TOOL_RESULT_ORIGIN_KEY = "_elspeth_tool_result_origin"
-
 
 class ToolResultVariant(StrEnum):
     COMPLETED = "completed"

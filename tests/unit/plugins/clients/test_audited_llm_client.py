@@ -19,7 +19,7 @@ import pytest
 import respx
 from litellm.types.utils import ModelResponse
 
-from elspeth.contracts import CallStatus, CallType, NodeType
+from elspeth.contracts import CallStatus, CallType
 from elspeth.contracts.call_data import LLMCallError
 from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.call_mode import CallModeSession, ReplayCallEvidence
@@ -27,14 +27,12 @@ from elspeth.contracts.chat_parts import ChatMessage, ImagePart
 from elspeth.contracts.completion_verdict import CompletionCheck
 from elspeth.contracts.contexts import LimiterProtocol
 from elspeth.contracts.coordination import WorkerMembershipToken
-from elspeth.contracts.enums import RunMode
+from elspeth.contracts.enums import RunMode, RunStatus
 from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, LimiterWaitInterrupted
 from elspeth.contracts.events import ExternalCallCompleted
-from elspeth.contracts.hashing import CANONICAL_VERSION
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.token_usage import TokenUsage
-from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.orchestrator.call_mode_session import AuditedCallModeSession
 from elspeth.plugins.infrastructure.clients.base import CallTiming
 from elspeth.plugins.infrastructure.clients.llm import (
@@ -55,8 +53,8 @@ from elspeth.plugins.sources.llm.config import AzureOpenAILLMSourceConfig, Bedro
 from elspeth.plugins.transforms.llm.provider import LLMAuditParent
 from elspeth.plugins.transforms.llm.providers.azure import AzureLLMProvider, AzureOpenAIConfig
 from elspeth.plugins.transforms.llm.providers.bedrock import BedrockConfig, BedrockCredentials, BedrockLLMProvider
-from tests.fixtures.landscape import leader_coordination_token, make_recorder_with_run, register_test_node
 from tests.fixtures.mock_audit import mock_audit_authority, mock_item_audit_authority
+from tests.fixtures.provider_runs import make_comparison_run, make_provider_run
 
 _DEFAULT_USAGE = object()
 
@@ -248,8 +246,7 @@ def test_sdk_limiter_refusal_is_audited_and_reproduced_without_admission(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: RunMode
 ) -> None:
     """A refusal keeps its wait outside verification hashes and never settles quota."""
-    source = make_recorder_with_run(run_id="source", payload_store=FilesystemPayloadStore(tmp_path / "payloads"))
-    execution = source.execution
+    source = make_provider_run(tmp_path / "payloads")
     now = 0.0
     monkeypatch.setattr(time, "perf_counter", lambda: now)
     emitted: list[ExternalCallCompleted] = []
@@ -269,9 +266,11 @@ def test_sdk_limiter_refusal_is_audited_and_reproduced_without_admission(
 
     limiter.acquire.side_effect = refuse
     with closing(source.db):
-        source_op = execution.begin_operation(source.source_node_id, "runtime_preflight", coordination_token=source.coordination_token)
+        source_op = source.execution.begin_operation(
+            source.source_node_id, "runtime_preflight", coordination_token=source.coordination_token
+        )
         live = AuditedLLMClient(
-            execution=execution,
+            execution=source.execution,
             state_id=None,
             operation_id=source_op.operation_id,
             run_id=source.run_id,
@@ -283,7 +282,7 @@ def test_sdk_limiter_refusal_is_audited_and_reproduced_without_admission(
         )
         with pytest.raises(LimiterWaitExceeded) as raised:
             live.chat_completion(model="gpt-4", messages=messages, approved_prompt_artifact_hash="a" * 64)
-        [call] = execution.get_operation_calls(source_op.operation_id)
+        [call] = source.execution.get_operation_calls(source_op.operation_id)
         assert call.status is CallStatus.ERROR
         assert call.response_ref is None and call.prompt_tokens is None and call.completion_tokens is None
         assert call.approved_prompt_artifact_hash == "a" * 64
@@ -295,20 +294,17 @@ def test_sdk_limiter_refusal_is_audited_and_reproduced_without_admission(
         assert error["wait_budget_seconds"] == 1.0
         assert "limiter_wait_ms" not in error
 
-        current = source.run_lifecycle.begin_run(
-            config={},
-            canonical_version=CANONICAL_VERSION,
-            run_id="current",
-            run_mode=mode,
-            replay_from_run_id=source.run_id,
-            openrouter_catalog_sha256="0" * 64,
-            openrouter_catalog_source="bundled",
+        source.execution.complete_operation(
+            source_op.operation_id, "completed", coordination_token=source.coordination_token, duration_ms=1250.0
         )
-        register_test_node(source.data_flow, current.run_id, source.source_node_id, node_type=NodeType.SOURCE, plugin_name="source")
-        token = leader_coordination_token(source.factory, current.run_id)
-        op = execution.begin_operation(source.source_node_id, "runtime_preflight", coordination_token=token)
+        source.run_lifecycle.finalize_run(RunStatus.COMPLETED, coordination_token=source.coordination_token)
+        source.factory.run_coordination.release_seat(token=source.coordination_token)
+        current = make_comparison_run(source, mode)
+        token = current.coordination_token
+        execution = current.execution
+        op = execution.begin_operation(current.source_node_id, "runtime_preflight", coordination_token=token)
         session = AuditedCallModeSession(
-            source.factory,
+            current.factory,
             current_run_id=current.run_id,
             source_run_id=source.run_id,
             mode=mode,

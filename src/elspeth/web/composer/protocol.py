@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from enum import StrEnum
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NotRequired, Protocol, TypedDict, TypeGuard, final
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Protocol, TypeGuard, final
 from uuid import UUID
 
 from pydantic import ValidationError as PydanticValidationError
@@ -38,6 +38,7 @@ if TYPE_CHECKING:
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ToolArgumentErrorCategory
 from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall
+from elspeth.contracts.composer_messages import AssistantMessage, SystemMessage, UserMessage
 from elspeth.contracts.composer_progress import (
     CONTEXT_BUDGET_REFUSAL_DETAIL,
     ComposerProgressReason,
@@ -53,12 +54,6 @@ from elspeth.web.secrets.wiring_policy import SecretWiringRuleSettings
 from elspeth.web.sessions.composer_operations import ComposerOperationFailureOutcome
 
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
-# Route-owned provenance marker carried only inside Composer's in-process chat
-# history. ``prompts.build_messages`` removes it before provider dispatch.
-# Bare Final (not Final[str]) so mypy infers the Literal type and TypedDict
-# indexing through this constant type-checks at the history boundary.
-COMPOSER_HISTORY_USER_AUTHORED_KEY: Final = "_elspeth_user_authored"
-COMPOSER_HISTORY_USER_MESSAGE_ID_KEY: Final = "_elspeth_user_message_id"
 
 # Canonical request-tool kind policy. ``InterpretationKind`` is the closed
 # persistence/event vocabulary; this tuple is the subset the planner may send
@@ -135,13 +130,8 @@ INTERPRETATION_RATE_CAP_PER_SESSION_DAY_EXPECTATION: Final[str] = (
 )
 
 
-class ComposerHistoryMessage(TypedDict):
-    """One in-process history row with optional persisted human authority."""
-
-    role: str
-    content: str
-    _elspeth_user_authored: NotRequired[Literal[True]]
-    _elspeth_user_message_id: NotRequired[str]
+# Stored tool and audit evidence is never replayed as an orphan tool result.
+type ComposerHistoryMessage = UserMessage | AssistantMessage | SystemMessage
 
 
 @final

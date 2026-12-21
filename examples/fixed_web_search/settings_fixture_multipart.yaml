@@ -39,6 +39,7 @@ transforms:
         abuse_contact: examples@example.com
         scraping_reason: Local multipart search fixture
         timeout: 5
+        max_request_body_bytes: 8192
         allowed_hosts:
           - 127.0.0.0/8
         allowed_origins:

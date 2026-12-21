@@ -73,15 +73,19 @@ def _set_local(conn: Connection, limits: ArbitrationLimits, deadline: float) -> 
     conn.exec_driver_sql(f"SET LOCAL lock_timeout = '{lock}ms'")
     conn.exec_driver_sql(f"SET LOCAL statement_timeout = '{statement}ms'")
     conn.exec_driver_sql(f"SET LOCAL idle_in_transaction_session_timeout = '{idle}ms'")
-    actual = dict(
+    # A pg_settings scan enumerates the entire server configuration on every
+    # acquisition. Read back just these three effective values. PostgreSQL may
+    # display exact multiples in seconds, minutes, hours or days.
+    actual = (
         conn.exec_driver_sql(
-            "SELECT name, setting::integer FROM pg_catalog.pg_settings "
-            "WHERE name IN ('lock_timeout', 'statement_timeout', 'idle_in_transaction_session_timeout')"
+            "SELECT EXTRACT(EPOCH FROM pg_catalog.current_setting('lock_timeout')::pg_catalog.interval) * 1000, "
+            "EXTRACT(EPOCH FROM pg_catalog.current_setting('statement_timeout')::pg_catalog.interval) * 1000, "
+            "EXTRACT(EPOCH FROM pg_catalog.current_setting('idle_in_transaction_session_timeout')::pg_catalog.interval) * 1000"
         )
         .tuples()
-        .all()
+        .one()
     )
-    if actual != {"lock_timeout": lock, "statement_timeout": statement, "idle_in_transaction_session_timeout": idle}:
+    if actual != (lock, statement, idle):
         raise PayloadLedgerError("PostgreSQL arbitration budgets did not take effect")
 
 
@@ -291,6 +295,15 @@ class ArbitrationScope:
             yield conn
 
 
+def require_arbitration_entry(db: LandscapeDB, binding: PayloadBinding) -> None:
+    """Reject nested or unbound work before any checkout, including a purge preflight."""
+    require_no_active_transaction(db.engine)
+    if _owner.active is not None or liveness._active.get():
+        raise NestedAcquisitionError("nested payload arbitration")
+    if db.is_read_only or not isinstance(binding, PayloadBinding):
+        raise PayloadBindingError("payload arbitration requires a writable bound store")
+
+
 @contextmanager
 def arbitrate(
     db: LandscapeDB,
@@ -302,11 +315,7 @@ def arbitrate(
     owner_id: str | None = None,
 ) -> Iterator[ArbitrationScope]:
     """Acquire once for all phases. Deadline is absolute monotonic time."""
-    require_no_active_transaction(db.engine)
-    if _owner.active is not None or liveness._active.get():
-        raise NestedAcquisitionError("nested payload arbitration")
-    if db.is_read_only or not isinstance(binding, PayloadBinding):
-        raise PayloadBindingError("payload arbitration requires a writable bound store")
+    require_arbitration_entry(db, binding)
     if not isinstance(limits, ArbitrationLimits) or not isinstance(mode, LockMode):
         raise PayloadLedgerError("invalid payload arbitration inputs")
     if type(deadline) not in (float, int) or not math.isfinite(deadline):

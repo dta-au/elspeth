@@ -1,13 +1,16 @@
 """SQLite payload ledger schema and admission."""
 
+import sqlite3
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 from sqlalchemy import select
 
+from elspeth.contracts.payload_identity import PayloadAssociation
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import SQLITE_SCHEMA_EPOCH, schema_identity_table
+from elspeth.core.payload_ledger.retirement import _projection, retirement_page_on
 from tests.unit.core.landscape.payload_ledger_cases import (
     _DIGEST,
     _EVENT,
@@ -20,6 +23,7 @@ from tests.unit.core.landscape.payload_ledger_cases import (
     _register,
     _reject,
 )
+from tests.unit.core.payload_ledger.test_retirement import _finish, _retire, _writer
 
 
 @pytest.fixture
@@ -29,6 +33,43 @@ def ledger_db(tmp_path: Path) -> Iterator[LandscapeDB]:
 
 
 class TestSQLitePayloadLedger(PayloadLedgerSchemaCases):
+    def test_live_only_obligation_owner_index_is_refused(self, ledger_db: LandscapeDB) -> None:
+        with ledger_db.write_connection() as conn:
+            conn.exec_driver_sql("DROP INDEX ix_payload_obligation_owner")
+            conn.exec_driver_sql(
+                "CREATE INDEX ix_payload_obligation_owner ON payload_obligations "
+                "(kind, holder_id, generation, sha256, incarnation) WHERE retirement_id IS NULL"
+            )
+        _assert_refused(ledger_db)
+
+    def test_retirement_seeks_exact_obligation_history(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        writer = _writer(ledger_db, tmp_path)
+        keys = tuple(f"{i:064x}" for i in range(1, 65))
+        seal = writer.seal(*keys)
+        with writer.transaction() as conn:
+            writer.publish(conn, (seal,), tuple(PayloadAssociation(f"field-{i}", key, False) for i, key in enumerate(keys)))
+        cutoff = _finish(writer)
+        with ledger_db.write_connection() as conn:
+            (member,) = retirement_page_on(conn, writer.binding, cutoff=cutoff, limit=1)
+            before = _projection(conn, member, None)
+        _retire(writer, member)
+        with ledger_db.connection() as conn:
+            # Explain the actual field and edge reads, including the nested publication lookup.
+            statements: list[str] = []
+            driver = conn.connection.driver_connection
+            assert isinstance(driver, sqlite3.Connection)
+            driver.set_trace_callback(statements.append)
+            try:
+                assert _projection(conn, member, "decision") == before
+            finally:
+                driver.set_trace_callback(None)
+            reads = [sql for sql in statements if "FROM payload_obligations" in sql]
+            assert len(reads) == 2, statements
+            seek = "ix_payload_obligation_owner (kind=? AND holder_id=? AND generation=? AND sha256=? AND incarnation=? AND namespace=?)"
+            for sql in reads:
+                steps = conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql).all()
+                assert any("SEARCH payload_obligations" in step.detail and seek in step.detail for step in steps), steps
+
     def test_invalidated_page_does_not_walk_unrelated_attempts(self, ledger_db: LandscapeDB) -> None:
         with ledger_db.connection() as conn:
             steps = conn.exec_driver_sql(

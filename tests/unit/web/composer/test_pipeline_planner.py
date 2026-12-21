@@ -39,6 +39,7 @@ from sqlalchemy.pool import StaticPool
 from elspeth.contracts.composer_audit import ComposerToolInvocation
 from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus, ToolContractDialect
+from elspeth.contracts.composer_messages import ComposerMessage, ToolResultMessage, UserMessage, lower_for_provider
 from elspeth.contracts.composer_planner_audit import (
     ComposerPlannerAttemptLedTo,
     ComposerPlannerAttemptOutcome,
@@ -46,7 +47,7 @@ from elspeth.contracts.composer_planner_audit import (
     ComposerPlannerCode,
     ComposerPlannerInformationClass,
 )
-from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
+from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.prompt_guard import (
@@ -1836,6 +1837,53 @@ async def test_owned_planner_tool_mutation_after_manifest_is_an_integrity_failur
 
 
 @pytest.mark.asyncio
+async def test_owned_planner_input_mutation_before_dispatch_leaves_no_provider_audit(
+    tmp_path: Path,
+    tool_context: ToolContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_builder = pipeline_planner.build_planner_capability_manifest
+
+    def corrupt_owned_message(**kwargs: Any) -> Any:
+        manifest = real_builder(**kwargs)
+        entered()
+        kwargs["messages"][0]["content"] += "\ncontrolled owned-request mutation"
+        return manifest
+
+    monkeypatch.setattr(pipeline_planner, "build_planner_capability_manifest", corrupt_owned_message)
+    engine, origin = await _session_context()
+    completion = _ScriptedCompletion()
+    recorder = BufferingRecorder()
+    events: list[str] = []
+    try:
+        with (
+            require_stage_entry() as entered,
+            pytest.raises(AuditIntegrityError, match="Message changed before physical dispatch") as caught,
+        ):
+            await _plan(
+                tmp_path=tmp_path,
+                tool_context=tool_context,
+                completion=completion,
+                recorder=recorder,
+                lifecycle=_lifecycle(events),
+                originating_message=origin,
+                custody_config=replace(_custody(tmp_path), session_engine=engine),
+            )
+
+        assert events[-1] == "settled:failed"
+        assert completion.requests == []
+        assert recorder.llm_calls == cast(Any, caught.value).llm_calls == ()
+        assert recorder.planner_attempts == cast(Any, caught.value).planner_attempts == ()
+        with engine.connect() as connection:
+            audits = select(func.count()).select_from(chat_messages_table).where(chat_messages_table.c.role == "audit")
+            assert connection.execute(audits).scalar_one() == 0
+            assert connection.execute(select(func.count()).select_from(quota_provider_attempts_table)).scalar_one() == 0
+            assert connection.execute(select(func.count()).select_from(token_usage_ledger_table)).scalar_one() == 0
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("provider_outcome", "expected_status"),
     (
@@ -1870,24 +1918,33 @@ async def test_owned_planner_input_mutation_is_audited_once_before_integrity_fai
     )
     (unrelated_prior_call,) = recorder.llm_calls
     captured_manifests: list[Any] = []
+    owned_messages: list[list[dict[str, Any]]] = []
     real_builder = planner_module.build_planner_capability_manifest
 
     def capture_manifest(**kwargs: Any) -> Any:
         manifest = real_builder(**kwargs)
         captured_manifests.append(manifest)
-        # Corrupt the actual planner-owned request immediately after its
-        # manifest was built. SDK kwargs are detached by the real gateway.
-        kwargs["messages"][0]["content"] += "\ncontrolled owned-request mutation"
+        owned_messages.append(kwargs["messages"])
         return manifest
+
+    class _MutatingCompletion(_ScriptedCompletion):
+        async def __call__(self, **kwargs: Any) -> _Response | ModelResponse:
+            # The gateway has validated and detached the SDK request. Mutate
+            # only the planner's retained input before its terminal audit.
+            (owned,) = owned_messages
+            assert kwargs["messages"][0] is not owned[0]
+            owned[0]["content"] += "\ncontrolled owned-request mutation"
+            return await super().__call__(**kwargs)
 
     monkeypatch.setattr(planner_module, "build_planner_capability_manifest", capture_manifest)
 
+    completion = _MutatingCompletion(provider_outcome)
     expected_exception = BaseExceptionGroup if isinstance(provider_outcome, BaseException) else AuditIntegrityError
     with pytest.raises(expected_exception) as caught:
         await _plan(
             tmp_path=tmp_path,
             tool_context=tool_context,
-            completion=_ScriptedCompletion(provider_outcome),
+            completion=completion,
             recorder=recorder,
         )
 
@@ -1904,7 +1961,11 @@ async def test_owned_planner_input_mutation_is_audited_once_before_integrity_fai
     assert len(captured_manifests) == 1
     assert len(recorder.llm_calls) == 2
     (manifest,) = captured_manifests
+    (sent,) = completion.requests
+    assert stable_hash(sent["messages"]) == manifest.rendered_prompt_hash
     audit_call = recorder.llm_calls[-1]
+    assert audit_call.private_request is not None and audit_call.private_request.canonical is not None
+    assert json.loads(audit_call.private_request.canonical)["messages"] == sent["messages"]
     attached_calls = cast(Any, caught.value).llm_calls
     assert attached_calls == (audit_call,)
     assert unrelated_prior_call not in attached_calls
@@ -3909,24 +3970,24 @@ async def test_profile_rejection_keeps_diagnosis_through_feedback_and_attempt_au
 
 
 @pytest.fixture
-def observed_planner_tool_rows(monkeypatch: pytest.MonkeyPatch) -> list[Mapping[str, Any]]:
+def observed_planner_tool_rows(monkeypatch: pytest.MonkeyPatch) -> list[ToolResultMessage]:
     """Capture the Composer rows that the real transcript reader observes."""
-    rows: list[Mapping[str, Any]] = []
-    wire_event = advisor_transcript._wire_event
+    rows: list[ToolResultMessage] = []
+    current_event = advisor_transcript._current_event
 
-    def observe(message: Mapping[str, Any], event_id: str) -> dict[str, Any]:
-        if message["role"] == "tool":
-            rows.append(deepcopy(message))
-        return wire_event(message, event_id)
+    def observe(message: ComposerMessage, event_id: str) -> dict[str, Any]:
+        if isinstance(message, ToolResultMessage):
+            rows.append(message)
+        return current_event(message, event_id)
 
-    monkeypatch.setattr(advisor_transcript, "_wire_event", observe)
+    monkeypatch.setattr(advisor_transcript, "_current_event", observe)
     return rows
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["repair-new-gap", "unrelated", "covered"])
 async def test_planner_repairs_new_required_control_gaps_without_rewriting_candidates(
-    tmp_path: Path, tool_context: ToolContext, case: str, observed_planner_tool_rows: list[Mapping[str, Any]]
+    tmp_path: Path, tool_context: ToolContext, case: str, observed_planner_tool_rows: list[ToolResultMessage]
 ) -> None:
     from elspeth.web.composer.planning_application import _required_controls_candidate_finalizer
     from tests.integration.web.composer.test_freeform_proposal_prevalidation import _stored_pipeline_state
@@ -3975,8 +4036,8 @@ async def test_planner_repairs_new_required_control_gaps_without_rewriting_candi
         assert accepted.proposal.repair_count == 1
         assert len(completion.requests) == 2
         wire_row = completion.requests[1]["messages"][-1]
-        (row,) = [message for message in observed_planner_tool_rows if message["tool_call_id"] == wire_row["tool_call_id"]]
-        assert row[TOOL_RESULT_ORIGIN_KEY] == ToolResultOrigin("emit_pipeline_proposal", ToolResultVariant.TERMINAL_FEEDBACK)
+        (row,) = [message for message in observed_planner_tool_rows if message.tool_call_id == wire_row["tool_call_id"]]
+        assert row.origin == ToolResultOrigin("emit_pipeline_proposal", ToolResultVariant.TERMINAL_FEEDBACK)
         feedback = json.loads(wire_row["content"])
         (error,) = feedback["validation"]["errors"]
         assert error["error_code"] == "required_control_coverage"
@@ -3996,7 +4057,7 @@ async def test_planner_repairs_new_required_control_gaps_without_rewriting_candi
 
 @pytest.mark.asyncio
 async def test_escape_hatch_receives_the_typed_refusal_and_every_aid_it_names(
-    tmp_path: Path, tool_context: ToolContext, observed_planner_tool_rows: list[Mapping[str, Any]]
+    tmp_path: Path, tool_context: ToolContext, observed_planner_tool_rows: list[ToolResultMessage]
 ) -> None:
     # The escape-hatch request is a second planner surface (S2): the advisor reads
     # the refused call's feedback and repairs from the same authoring aids.
@@ -4040,8 +4101,8 @@ async def test_escape_hatch_receives_the_typed_refusal_and_every_aid_it_names(
     result = next(
         event for event in _hatch_visible_events(hatch) if event["role"] == "tool" and event["tool_call_id"] == "refused-proposal"
     )
-    (row,) = [message for message in observed_planner_tool_rows if message["tool_call_id"] == result["tool_call_id"]]
-    assert row[TOOL_RESULT_ORIGIN_KEY] == ToolResultOrigin("emit_pipeline_proposal", ToolResultVariant.TERMINAL_FEEDBACK)
+    (row,) = [message for message in observed_planner_tool_rows if message.tool_call_id == result["tool_call_id"]]
+    assert row.origin == ToolResultOrigin("emit_pipeline_proposal", ToolResultVariant.TERMINAL_FEEDBACK)
     (error,) = json.loads(result["content"])["validation"]["errors"]
     assert error["error_code"] == "required_control_coverage"
     assert error["missing_controls"] == [CONTENT_SAFETY_ENTRY, PROMPT_SHIELD_ENTRY]
@@ -6007,6 +6068,7 @@ async def test_planner_physical_helper_refuses_missing_custody_even_with_live_fe
         with engine.connect() as connection:
             before = [dict(row) for row in connection.execute(select(chat_messages_table)).mappings()]
         with fenced_operation_context(engine, origin.session_id) as context, patch.object(litellm, "acompletion", new=completion):
+            projection = lower_for_provider([UserMessage(origin.content)])
             with pytest.raises(AuditIntegrityError, match="Physical provider requires exact explicit custody"):
                 await pipeline_planner._litellm_acompletion(
                     prompt_guard_mount=None,
@@ -6015,7 +6077,8 @@ async def test_planner_physical_helper_refuses_missing_custody_even_with_live_fe
                     prompt_guard_user_prompt=origin.content,
                     provider_custody=None,
                     model="anthropic/claude-planner",
-                    messages=[{"role": "user", "content": origin.content}],
+                    messages=projection.evidence.for_transport(projection.messages),
+                    prompt_guard_evidence=projection.evidence,
                 )
             authority.compare_and_swap(context)
         assert completion.requests == []
@@ -8408,28 +8471,28 @@ async def test_escape_hatch_request_rejects_corrupt_discovery_result(
 ) -> None:
     from elspeth.web.composer import hint_projection
 
-    build_result = pipeline_planner.build_tool_result_message
     project_messages = hint_projection.project_request_messages
     stored_content = '{"_redaction_status": ["sample stored result"]}'
     call_id = "advisor-discovery"
     row_index: int | None = None
 
-    def corrupt_advisor_result(
-        tool_call_id: str, content: str, content_parts: tuple[PromptGuardContentPart, ...], origin: ToolResultOrigin
-    ) -> dict[str, Any]:
-        if tool_call_id == call_id:
-            content = stored_content
-        return build_result(tool_call_id, content, content_parts, origin)
-
-    def observe_projection(messages: list[dict[str, Any]], offered: frozenset[str]) -> list[dict[str, Any]]:
+    def corrupt_advisor_result(messages: list[ComposerMessage], offered: frozenset[str]) -> list[ComposerMessage]:
         nonlocal row_index
+        stored = list(messages)
         for index, message in enumerate(messages):
-            if message.get("tool_call_id") == call_id:
+            if isinstance(message, ToolResultMessage) and message.tool_call_id == call_id:
                 row_index = index
-        return project_messages(messages, offered)
+                # Simulate a malformed result at its source, before transport binds its content.
+                stored[index] = ToolResultMessage(
+                    tool_call_id=call_id,
+                    content=stored_content,
+                    content_parts=(PromptGuardContentPart(stored_content),),
+                    origin=message.origin,
+                    cache_control=message.cache_control,
+                )
+        return project_messages(stored, offered)
 
-    monkeypatch.setattr(pipeline_planner, "build_tool_result_message", corrupt_advisor_result)
-    monkeypatch.setattr(hint_projection, "project_request_messages", observe_projection)
+    monkeypatch.setattr(hint_projection, "project_request_messages", corrupt_advisor_result)
     completion = _ScriptedCompletion(
         _response(("emit_pipeline_proposal", {"pipeline": _invalid_pipeline(tmp_path)})),
         _response_with_call_id(call_id, "list_sources", {}),

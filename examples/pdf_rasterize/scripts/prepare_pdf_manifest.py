@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import argparse
 import csv
+import subprocess
 import sys
 from pathlib import Path
+from uuid import uuid4
 
-from elspeth.core.payload_store import FilesystemPayloadStore
+from elspeth.core.landscape import LandscapeDB
+from elspeth.core.payload_ledger.provisioning import preflight_payload_root
+from elspeth.core.payload_ledger.runtime import RunPayloadContext
 
 ROOT = Path(__file__).resolve().parents[3]
 EXAMPLE_DIR = ROOT / "examples" / "pdf_rasterize"
@@ -19,8 +24,7 @@ INPUTS = (
 )
 
 
-def main() -> None:
-    store = FilesystemPayloadStore(PAYLOAD_DIR)
+def write_manifest(stage: RunPayloadContext) -> None:
     MANIFEST_PATH.parent.mkdir(parents=True, exist_ok=True)
 
     with MANIFEST_PATH.open("w", newline="", encoding="utf-8") as f:
@@ -28,7 +32,7 @@ def main() -> None:
         writer.writeheader()
         for manifest_index, (document_name, path) in enumerate(INPUTS):
             content = path.read_bytes()
-            blob_ref = store.store(content)
+            blob_ref = stage.store.store(content)
             writer.writerow(
                 {
                     "manifest_index": manifest_index,
@@ -39,6 +43,30 @@ def main() -> None:
 
     sys.stdout.write(f"Wrote {MANIFEST_PATH.relative_to(ROOT)}\n")
     sys.stdout.write(f"Staged {len(INPUTS)} document(s) in {PAYLOAD_DIR.relative_to(ROOT)}\n")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--execute-with", metavar="ELSPETH")
+    args = parser.parse_args()
+    audit = EXAMPLE_DIR / "runs" / "audit.db"
+    audit.parent.mkdir(parents=True, exist_ok=True)
+    url = f"sqlite:///{audit}"
+    with LandscapeDB.checked_existing_or_empty(url) as existing:
+        preflight_payload_root(existing, PAYLOAD_DIR)
+    with LandscapeDB.from_url(url) as db:
+        stage = RunPayloadContext.stage(db, root=PAYLOAD_DIR, run_id=uuid4().hex)
+        write_manifest(stage)
+        if args.execute_with is None:
+            return  # Manual preparation leaves the staging lease for the subsequent CLI run.
+        sys.stdout.write("Executing pdf_rasterize pipeline...\n")
+        sys.stdout.flush()
+        result = subprocess.run(
+            [args.execute_with, "run", "--settings", "examples/pdf_rasterize/settings.yaml", "--execute"], cwd=ROOT, check=False
+        )
+        # The CLI owns its adopted inputs, including the quarantined PDF.
+        stage.retire_staging()
+        raise SystemExit(result.returncode)
 
 
 if __name__ == "__main__":

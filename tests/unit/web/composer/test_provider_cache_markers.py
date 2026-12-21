@@ -27,6 +27,8 @@ from typing import Any
 import pytest
 
 from elspeth.contracts.composer_audit import ComposerToolStatus, ToolArgumentErrorCategory
+from elspeth.contracts.composer_messages import ComposerMessage, SystemMessage, UserMessage, lower_for_provider
+from elspeth.contracts.prompt_guard import PromptGuardTrust
 from elspeth.core.canonical import stable_hash
 from elspeth.web.composer.llm_response_parsing import (
     apply_anthropic_cache_markers,
@@ -82,22 +84,38 @@ class TestSupportsAnthropicPromptCacheMarkers:
 
 class TestApplyAnthropicCacheMarkers:
     def test_system_message_receives_cache_control(self) -> None:
-        messages = [
-            {"role": "system", "content": "You are a pipeline composer."},
-            {"role": "user", "content": "Build me a CSV pipeline."},
+        messages: list[ComposerMessage] = [
+            SystemMessage("You are a pipeline composer."),
+            UserMessage("Build me a CSV pipeline."),
         ]
         new_messages, _ = apply_anthropic_cache_markers(messages, None)
-        assert new_messages[0]["cache_control"] == {"type": "ephemeral"}
-        assert new_messages[1] == messages[1], "User message must be untouched"
+        assert new_messages[0].cache_control
+        assert lower_for_provider(new_messages).messages[0]["cache_control"] == {"type": "ephemeral"}
+        assert new_messages[1] is messages[1], "User message must be untouched"
+
+    def test_replacements_preserve_trust_and_human_attribution_off_wire(self) -> None:
+        instruction = SystemMessage("Skill", trust=PromptGuardTrust.INSTRUCTION)
+        question = UserMessage("Question", user_authored=True, user_message_id="saved-user")
+        marked, _ = apply_anthropic_cache_markers((instruction, question), None, mark_history_tail=True)
+        assert marked[0] is not instruction and marked[1] is not question
+        assert not instruction.cache_control and not question.cache_control
+        assert isinstance(marked[1], UserMessage)
+        assert marked[1].user_authored and marked[1].user_message_id == "saved-user"
+        projection = lower_for_provider(marked)
+        assert projection.evidence.trusted_message_indexes == frozenset({0})
+        assert projection.evidence.for_transport(projection.messages) == [
+            {"role": "system", "content": "Skill", "cache_control": {"type": "ephemeral"}},
+            {"role": "user", "content": "Question", "cache_control": {"type": "ephemeral"}},
+        ]
 
     def test_inputs_are_not_mutated(self) -> None:
-        messages = [{"role": "system", "content": "..."}]
+        messages = [SystemMessage("...")]
         tools: list[dict[str, Any]] = [
             {"type": "function", "function": {"name": "set_source"}},
             {"type": "function", "function": {"name": "set_pipeline"}},
         ]
         apply_anthropic_cache_markers(messages, tools)
-        assert "cache_control" not in messages[0]
+        assert not messages[0].cache_control
         assert "cache_control" not in tools[-1]
 
     def test_only_first_system_message_marked(self) -> None:
@@ -109,16 +127,16 @@ class TestApplyAnthropicCacheMarkers:
         prompt-cache breakpoint.
         """
         messages = [
-            {"role": "system", "content": "Skill prompt."},
-            {"role": "system", "content": "Current pipeline state and available plugins:\n{}"},
+            SystemMessage("Skill prompt."),
+            SystemMessage("Current pipeline state and available plugins:\n{}"),
         ]
         new_messages, _ = apply_anthropic_cache_markers(messages, None)
-        assert "cache_control" in new_messages[0]
-        assert "cache_control" not in new_messages[1]
+        assert new_messages[0].cache_control
+        assert not new_messages[1].cache_control
 
     def test_no_system_message_means_no_marker_added(self) -> None:
         """If there is no system message, leave messages alone."""
-        messages = [{"role": "user", "content": "hi"}]
+        messages = [UserMessage("hi")]
         new_messages, _ = apply_anthropic_cache_markers(messages, None)
         assert new_messages == messages
 
@@ -145,36 +163,23 @@ class TestApplyAnthropicCacheMarkers:
         assert new_tools is None
 
     def test_returns_new_lists_not_aliases(self) -> None:
-        messages = [{"role": "system", "content": "..."}]
+        messages = [SystemMessage("...")]
         tools: list[dict[str, Any]] = [{"type": "function", "function": {"name": "x"}}]
         new_messages, new_tools = apply_anthropic_cache_markers(messages, tools)
         assert new_messages is not messages
         assert new_tools is not tools
 
     def test_inputs_are_not_mutated_at_any_depth(self) -> None:
-        """Strengthened immutability check (post-review concern #1).
-
-        The transform uses shallow merges (``{**entry, "cache_control": ...}``)
-        which create fresh outer dicts but share nested references between
-        input and output. This test pins both halves of that contract:
-
-        1. The original messages/tools dicts must NOT gain ``cache_control``
-           (the helper does not mutate).
-        2. The nested ``function`` dict on the marked tool must remain
-           identity-shared with the original — this confirms the helper
-           did NOT defensively deep-copy. If a future change starts
-           deep-copying, the test fails and the change must be justified
-           (deep-copy has a non-trivial cost on the hot path).
-        """
+        """Only the marked outer records change. Tool schemas retain their original identity."""
         original_function = {"name": "set_pipeline", "parameters": {"type": "object"}}
-        messages = [{"role": "system", "content": "anchor"}]
+        messages = [SystemMessage("anchor")]
         tools: list[dict[str, Any]] = [
             {"type": "function", "function": {"name": "set_source"}},
             {"type": "function", "function": original_function},
         ]
         _, new_tools = apply_anthropic_cache_markers(messages, tools)
         # Original entries unchanged.
-        assert "cache_control" not in messages[0]
+        assert not messages[0].cache_control
         assert "cache_control" not in tools[-1]
         # Identity preservation: marker output shares nested function dict
         # with the input (the contract documented on apply_anthropic_cache_markers).

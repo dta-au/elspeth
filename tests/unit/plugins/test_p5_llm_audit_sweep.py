@@ -33,7 +33,7 @@ from pydantic import BaseModel, SecretStr
 
 import elspeth.plugins
 import elspeth.plugins.infrastructure.clients.llm as llm_module
-from elspeth.contracts import CallStatus, CallType, NodeType
+from elspeth.contracts import CallStatus, CallType, RunStatus
 from elspeth.contracts.call_mode import CallModeSession, ReplayCallEvidence
 from elspeth.contracts.chat_parts import ChatMessage
 from elspeth.contracts.completion_verdict import read_completion_finish_reason
@@ -41,10 +41,8 @@ from elspeth.contracts.contexts import LimiterProtocol
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import AuditIntegrityError, TransformErrorReason, VerificationMismatchError
 from elspeth.contracts.events import ExternalCallCompleted
-from elspeth.contracts.hashing import CANONICAL_VERSION
 from elspeth.contracts.malformed_response import MalformedResponseError
 from elspeth.contracts.token_usage import TokenUsage
-from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.core.security.web import SSRFRefusalKind
 from elspeth.engine.orchestrator.call_mode_session import AuditedCallModeSession
 from elspeth.plugins.infrastructure.base import BaseSink, BaseSource, BaseTransform
@@ -78,8 +76,8 @@ from elspeth.plugins.transforms.llm.providers.gateway import GatewayConfig, _val
 from elspeth.plugins.transforms.llm.providers.openrouter import OpenRouterConfig, _validate_chat_completion_response
 from elspeth.plugins.transforms.llm.tracing import AzureAITracingConfig, LangfuseTracingConfig
 from elspeth.plugins.transforms.web_scrape import WebScrapeConfig
-from tests.fixtures.landscape import leader_coordination_token, make_recorder_with_run, register_test_node
 from tests.fixtures.mock_audit import mock_audit_authority
+from tests.fixtures.provider_runs import make_comparison_run, make_provider_run
 from tests.unit.plugins.llm.test_provider_azure import _LEADER_TOKEN as _AZURE_LEADER_TOKEN
 from tests.unit.plugins.llm.test_provider_azure import FakeAuditRecorder as AzureFakeAuditRecorder
 from tests.unit.plugins.llm.test_provider_azure import _make_provider as _make_azure_provider
@@ -574,7 +572,7 @@ def test_sdk_verify_forwards_the_returned_completion_verdict() -> None:
 @pytest.mark.parametrize("structured", [False, True], ids=["finish", "contract"])
 def test_sdk_verify_persists_completion_decision(tmp_path: Path, matches: bool, structured: bool) -> None:
     """An error-only change must be visible even with identical response and status."""
-    source = make_recorder_with_run(run_id="source", payload_store=FilesystemPayloadStore(tmp_path / "payloads"))
+    source = make_provider_run(tmp_path / "payloads")
     execution = source.execution
     messages = [ChatMessage(role="user", content="hello")]
     content = '{"count":"ten"}' if structured else "partial"
@@ -597,27 +595,21 @@ def test_sdk_verify_persists_completion_decision(tmp_path: Path, matches: bool, 
             underlying_client=_sdk(_Response(content, "length" if matches and not structured else "stop")),
         )
         source_client.chat_completion(model="gpt-4o", messages=messages, completion_check=source_check if structured else None)
-        current = source.run_lifecycle.begin_run(
-            config={},
-            canonical_version=CANONICAL_VERSION,
-            run_id="current",
-            run_mode=RunMode.VERIFY,
-            replay_from_run_id=source.run_id,
-            openrouter_catalog_sha256="0" * 64,
-            openrouter_catalog_source="bundled",
-        )
-        register_test_node(source.data_flow, current.run_id, source.source_node_id, node_type=NodeType.SOURCE, plugin_name="source")
-        token = leader_coordination_token(source.factory, current.run_id)
-        current_op = execution.begin_operation(source.source_node_id, "source_load", coordination_token=token)
+        execution.complete_operation(source_op.operation_id, "completed", coordination_token=source.coordination_token, duration_ms=0.0)
+        source.run_lifecycle.finalize_run(RunStatus.COMPLETED, coordination_token=source.coordination_token)
+        source.factory.run_coordination.release_seat(token=source.coordination_token)
+        current = make_comparison_run(source, RunMode.VERIFY)
+        token = current.coordination_token
+        current_op = current.execution.begin_operation(current.source_node_id, "source_load", coordination_token=token)
         session = AuditedCallModeSession(
-            source.factory,
+            current.factory,
             current_run_id=current.run_id,
             source_run_id=source.run_id,
             mode=RunMode.VERIFY,
             coordination_token=token,
         )
         client = AuditedLLMClient(
-            execution=execution,
+            execution=current.execution,
             state_id=None,
             operation_id=current_op.operation_id,
             run_id=current.run_id,
@@ -629,8 +621,8 @@ def test_sdk_verify_persists_completion_decision(tmp_path: Path, matches: bool, 
         returned = client.chat_completion(model="gpt-4o", messages=messages, completion_check=current_check if structured else None)
         assert returned.content == content
         [source_call] = execution.get_operation_calls(source_op.operation_id)
-        [current_call] = execution.get_operation_calls(current_op.operation_id)
-        [decision] = execution.get_verification_decisions_for_run(current.run_id)
+        [current_call] = current.execution.get_operation_calls(current_op.operation_id)
+        [decision] = current.execution.get_verification_decisions_for_run(current.run_id)
         assert current_call.status is CallStatus.ERROR
         assert (decision.current_call_id, decision.source_call_id) == (current_call.call_id, source_call.call_id)
         assert (decision.current_run_id, decision.source_run_id) == (current.run_id, source.run_id)
@@ -654,7 +646,7 @@ def test_sdk_replay_preserves_persisted_rejected_attempt_then_success(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
     """A completed run can replay the malformed attempt before its accepted answer."""
-    source = make_recorder_with_run(run_id="source", payload_store=FilesystemPayloadStore(tmp_path / "payloads"))
+    source = make_provider_run(tmp_path / "payloads")
     execution = source.execution
     messages = [ChatMessage(role="user", content="hello")]
     rejected_usage = TokenUsage(prompt_tokens=10, completion_tokens=5, cached_prompt_tokens=3, reasoning_tokens=2)
@@ -713,27 +705,23 @@ def test_sdk_replay_preserves_persisted_rejected_attempt_then_success(
         ):
             source_client.chat_completion(model="gpt-4o", messages=messages)
         source_client.chat_completion(model="gpt-4o", messages=messages)
-        current = source.run_lifecycle.begin_run(
-            config={},
-            canonical_version=CANONICAL_VERSION,
-            run_id="replay",
-            run_mode=RunMode.REPLAY,
-            replay_from_run_id=source.run_id,
-            openrouter_catalog_sha256="0" * 64,
-            openrouter_catalog_source="bundled",
+        execution.complete_operation(
+            original_op.operation_id, "completed", coordination_token=source.coordination_token, duration_ms=1250.0
         )
-        register_test_node(source.data_flow, current.run_id, source.source_node_id, node_type=NodeType.SOURCE, plugin_name="source")
-        token = leader_coordination_token(source.factory, current.run_id)
-        op = execution.begin_operation(source.source_node_id, "runtime_preflight", coordination_token=token)
+        source.run_lifecycle.finalize_run(RunStatus.COMPLETED, coordination_token=source.coordination_token)
+        source.factory.run_coordination.release_seat(token=source.coordination_token)
+        current = make_comparison_run(source, RunMode.REPLAY, run_id="replay")
+        token = current.coordination_token
+        op = current.execution.begin_operation(current.source_node_id, "runtime_preflight", coordination_token=token)
         session = AuditedCallModeSession(
-            source.factory,
+            current.factory,
             current_run_id=current.run_id,
             source_run_id=source.run_id,
             mode=RunMode.REPLAY,
             coordination_token=token,
         )
         replay = AuditedLLMClient(
-            execution=execution,
+            execution=current.execution,
             state_id=None,
             operation_id=op.operation_id,
             run_id=current.run_id,
@@ -747,7 +735,7 @@ def test_sdk_replay_preserves_persisted_rejected_attempt_then_success(
             replay.chat_completion(model="gpt-4o", messages=messages)
         result = replay.chat_completion(model="gpt-4o", messages=messages)
         assert result.content == "answer"
-        rejected, accepted = execution.get_operation_calls(op.operation_id)
+        rejected, accepted = current.execution.get_operation_calls(op.operation_id)
         old_rejection, old_answer = execution.get_operation_calls(original_op.operation_id)
         assert limiter.acquire.call_count == 2
         for first_call, last_call in ((old_rejection, old_answer), (rejected, accepted)):

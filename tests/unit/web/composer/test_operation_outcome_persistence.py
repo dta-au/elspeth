@@ -65,7 +65,11 @@ from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.proposal_authority import _pipeline_dispatch_recovery_from_envelope
 from elspeth.web.sessions.protocol import ChatMessageRecord
-from elspeth.web.sessions.routes._helpers import _tool_call_outcomes_by_call_id
+from elspeth.web.sessions.routes._helpers import (
+    _composer_conversation_tool_or_llm_audit_messages,
+    _message_response,
+    _tool_call_outcomes_by_call_id,
+)
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity
@@ -229,8 +233,16 @@ async def test_refusal_writer_database_and_advisor_history_round_trip(tmp_path: 
     assert stored["result_canonical"] == content
     assert stored["result_hash"] == hashlib.sha256(content.encode()).hexdigest()
 
-    timing = _timed_invocation(envelope)
-    assert timing is not None and timing[0]["status"] == "failed"
+    # The staging consumer sees only the detached GET listing. Standalone
+    # invocation audit rows remain available to the SQLite and Advisor readers.
+    listed = [_message_response(record).model_dump(mode="json") for record in _composer_conversation_tool_or_llm_audit_messages(records)]
+    if shape == "tool":
+        (tool,) = (row for row in listed if row["role"] == "tool")
+        (entry,) = tool["tool_calls"]
+        timing, _ = _timed_invocation(entry, tool)
+        assert timing == {"tool": invocation.tool_name, "status": "failed", "latency_ms": invocation.latency_ms}
+    else:
+        assert [row["role"] for row in listed] == ["user"]
     advisor = AdvisorTranscriptOwner(request=current.content, history=history).snapshot()
     (projected,) = (event for event in json.loads(advisor.provider_json)["events"] if "legacy_invocations" in event)
     assert projected["legacy_invocations"][0]["status"] == "failed"
@@ -363,7 +375,7 @@ async def test_failed_dispatch_projects_as_rejected_in_conversation_and_eval(sha
     [projected] = _tool_call_outcomes_by_call_id([row], state_versions_by_id={}).values()
     assert projected.outcome.value == "rejected"
     assert projected.applied_state_version is None
-    captured_row = {"role": "tool", "tool_call_id": call_id, "tool_calls": envelopes, "content": content}
+    captured_row = _message_response(row).model_dump(mode="json")
     capture = Capture(messages=[captured_row], state=None, validate=None, reviews=[], meta={})
     assert tool_outcomes(capture) == {call_id: "rejected"}
     capture.messages.append(captured_row.copy())
@@ -435,9 +447,21 @@ async def test_chat_writer_refuses_success_status_with_a_refusal_result() -> Non
 async def test_eval_marks_pre_0821_success_status_with_refusal_result_unknown() -> None:
     _, invocation = await _web_dispatch("inspect_prompt_targets", node_id="missing")
     content, envelope = redacted_tool_invocation_content_and_envelope(invocation)
-    envelope["invocation"]["status"] = "success"
-    row = {"role": "tool", "tool_call_id": invocation.tool_call_id, "tool_calls": [envelope], "content": content}
+    record = ChatMessageRecord(
+        id=uuid4(),
+        session_id=uuid4(),
+        role="tool",
+        content=content,
+        created_at=datetime.now(UTC),
+        writer_principal="compose_loop",
+        sequence_no=1,
+        tool_call_id=invocation.tool_call_id,
+        tool_calls=[envelope],
+    )
+    row = _message_response(record).model_dump(mode="json")
     capture = Capture(messages=[row], state=None, validate=None, reviews=[], meta={})
+    assert tool_outcomes(capture) == {invocation.tool_call_id: "rejected"}
+    row["tool_calls"][0]["invocation"]["status"] = "success"
     assert tool_outcomes(capture) == {invocation.tool_call_id: "unknown"}
 
 

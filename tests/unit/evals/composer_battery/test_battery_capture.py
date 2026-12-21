@@ -17,10 +17,14 @@ from evals.lib.battery_capture import (
     tool_outcomes,
     tool_rows,
 )
+from evals.lib.battery_scenario import load_scenario
 
+from tests.fixtures.listed_tool_invocation import completed_result, listed_tool_row
 from tests.unit.evals.composer_battery import threadgen as tg
 
 FIXTURES = Path(__file__).parent / "fixtures"
+REPO = Path(__file__).resolve().parents[4]
+PIPELINE = load_scenario(REPO / "evals/composer-battery/scenarios/fork_coalesce/scenario.json").canonical_arguments
 
 
 def test_ideal_run_parses_into_typed_rows() -> None:
@@ -61,13 +65,81 @@ def test_envelope_cancelled_and_failed_statuses() -> None:
     doc = json.loads((FIXTURES / "run_ideal/messages.json").read_text())
     tool = next(m for m in doc if m["role"] == "tool" and m["tool_call_id"] == "call_sp")
     tool["composition_state_id"] = None
-    tool["tool_calls"] = [{"_kind": "audit", "invocation": {"status": "cancelled", "version_before": 1, "version_after": 1}}]
+    tool["tool_calls"] = listed_tool_row("call_sp", "set_pipeline", {}, status="cancelled")["tool_calls"]
     cap.messages = doc
     assert tool_outcomes(cap)["call_sp"] == "cancelled"
-    tool["tool_calls"] = [{"_kind": "audit", "invocation": {"status": "arg_error", "version_before": 1, "version_after": 1}}]
+    tool["tool_calls"] = listed_tool_row("call_sp", "set_pipeline", {}, status="arg_error")["tool_calls"]
     assert tool_outcomes(cap)["call_sp"] == "failed"
-    tool["tool_calls"] = [{"_kind": "audit", "invocation": {"status": "success", "version_before": 1, "version_after": 2}}]
+    tool["tool_calls"] = listed_tool_row("call_sp", "set_pipeline", PIPELINE)["tool_calls"]
     assert tool_outcomes(cap)["call_sp"] == "applied"
+
+
+@pytest.mark.parametrize(
+    "corruption",
+    [
+        "missing_display",
+        "missing_variant",
+        "wrong_variant",
+        "partial_authority",
+        "changed_arguments",
+        "missing_result_reference",
+        "mixed_hashes",
+        "bool_version",
+        "bool_latency",
+        "missing_name",
+        "invalid_category",
+    ],
+)
+def test_claimed_listing_requires_a_complete_invocation(corruption: str) -> None:
+    row = listed_tool_row("sp", "set_pipeline", PIPELINE)
+    cap = tg.capture([row], state=None)
+    assert tool_outcomes(cap) == {"sp": "applied"}
+    invocation = row["tool_calls"][0]["invocation"]
+    if corruption == "missing_display":
+        del invocation["display_result_variant"]
+    elif corruption == "missing_variant":
+        del invocation["result_variant"]
+    elif corruption == "wrong_variant":
+        invocation["result_variant"] = "argument_error"
+    elif corruption == "partial_authority":
+        del invocation["stored_authority_arguments_hash"]
+    elif corruption == "changed_arguments":
+        invocation["arguments_canonical"] += " "
+    elif corruption == "missing_result_reference":
+        invocation["stored_result_hash"] = None
+    elif corruption == "mixed_hashes":
+        invocation["result_hash"] = invocation["stored_result_hash"]
+    elif corruption == "bool_version":
+        invocation["version_before"] = True
+    elif corruption == "bool_latency":
+        invocation["latency_ms"] = True
+    elif corruption == "missing_name":
+        del invocation["tool_name"]
+    else:
+        invocation["error_category"] = "unknown"
+    assert tool_outcomes(cap) == {"sp": "unknown"}
+
+
+def test_cancelled_listing_keeps_null_result_reference_without_a_variant() -> None:
+    row = listed_tool_row("cancelled", "set_pipeline", {}, status="cancelled")
+    cap = tg.capture([row], state=None)
+    invocation = row["tool_calls"][0]["invocation"]
+    assert invocation["stored_result_hash"] is invocation["result_canonical"] is None
+    assert "result_variant" not in invocation
+    assert tool_outcomes(cap) == {"cancelled": "cancelled"}
+    invocation["result_variant"] = invocation["display_result_variant"]
+    assert tool_outcomes(cap) == {"cancelled": "unknown"}
+
+
+def test_stored_envelope_is_not_a_listed_invocation() -> None:
+    from elspeth.web.composer.audit import begin_dispatch, finish_success
+    from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
+
+    dispatch = begin_dispatch("mutation", "set_metadata", {"patch": {"name": "Example"}}, version_before=1, actor="composer")
+    invocation = finish_success(dispatch, result_payload=completed_result(2), version_after=2)
+    content, stored = redacted_tool_invocation_content_and_envelope(invocation)
+    row = tg.tool_row(2, "mutation", "as1", content=json.loads(content), envelope=stored)
+    assert tool_outcomes(tg.capture([row], state=None)) == {"mutation": "unknown"}
 
 
 def test_missing_messages_is_a_capture_error(tmp_path: Path) -> None:
@@ -115,7 +187,7 @@ def test_tool_outcomes_agree_with_the_server_projection() -> None:
     from elspeth.web.composer.audit import begin_dispatch, finish_arg_error, finish_cancelled, finish_success
     from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
     from elspeth.web.sessions.protocol import ChatMessageRecord
-    from elspeth.web.sessions.routes._helpers import _tool_call_outcomes_by_call_id
+    from elspeth.web.sessions.routes._helpers import _message_response, _tool_call_outcomes_by_call_id
 
     state_id = uuid4()
     upsert_args = {
@@ -144,7 +216,7 @@ def test_tool_outcomes_agree_with_the_server_projection() -> None:
     applied_content, applied_envelope = redacted_tool_invocation_content_and_envelope(
         finish_success(
             begin_dispatch("env_applied", "upsert_node", upsert_args, version_before=1, actor="composer"),
-            result_payload={"success": True},
+            result_payload=completed_result(2),
             version_after=2,
         )
     )
@@ -169,11 +241,11 @@ def test_tool_outcomes_agree_with_the_server_projection() -> None:
         tg.tool_row(7, "env_applied", "as1", content=json.loads(applied_content), envelope=applied_envelope),
         tg.tool_row(8, "err_cancelled", "as1", content={"error_class": "ToolCancelled", "_redaction_status": "cancelled"}),
     ]
-    ours = tool_outcomes(tg.capture(rows, state=None, is_valid=None))
+    session_id, parent = uuid4(), uuid4()
     records = [
         ChatMessageRecord(
-            id=uuid4(),
-            session_id=uuid4(),
+            id=parent if m["role"] == "assistant" else uuid4(),
+            session_id=session_id,
             role=m["role"],
             content=m["content"],
             created_at=datetime(2026, 8, 17, tzinfo=UTC),
@@ -182,11 +254,18 @@ def test_tool_outcomes_agree_with_the_server_projection() -> None:
             tool_calls=m["tool_calls"],
             composition_state_id=state_id if m.get("composition_state_id") else None,
             tool_call_id=m.get("tool_call_id"),
-            parent_assistant_id=uuid4() if m.get("parent_assistant_id") else None,
+            parent_assistant_id=parent if m.get("parent_assistant_id") else None,
         )
         for m in rows
     ]
     theirs = {k: v.outcome for k, v in _tool_call_outcomes_by_call_id(records, state_versions_by_id={str(state_id): 2}).items()}
+    listed = [_message_response(record).model_dump(mode="json") for record in records]
+    rendered = next(m for m in listed if m["tool_call_id"] == "env_applied")["tool_calls"][0]["invocation"]
+    stored = applied_envelope["invocation"]
+    assert rendered["result_canonical"] != stored["result_canonical"]
+    assert rendered["stored_result_hash"] == stored["result_hash"]
+    assert "result_hash" not in rendered
+    ours = tool_outcomes(tg.capture(listed, state=None, is_valid=None))
     assert (
         ours
         == theirs

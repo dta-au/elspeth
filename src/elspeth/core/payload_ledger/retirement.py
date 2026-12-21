@@ -197,6 +197,20 @@ def retired_holder_predicate() -> ColumnElement[bool]:
 def _eligible(namespace: str, cutoff: datetime) -> Select[Any]:
     """One live member per generation even for repeated publications and attempts."""
     c, h, r, g, p, d = claims.c, holders.c, runs.c, grants.c, pins.c, digests.c
+    # Probe the active incarnation in the requested namespace from each
+    # ordered claim. A namespace-driven join sorts the entire eligible set
+    # before returning even a single lookahead member on SQLite.
+    active = (
+        select(d.sha256)
+        .where(
+            d.namespace == namespace,
+            d.namespace == c.namespace,
+            d.sha256 == c.sha256,
+            d.incarnation == c.incarnation,
+            d.state == PayloadDigestState.ACTIVE,
+        )
+        .exists()
+    )
     terminal = and_(
         h.kind == PayloadHolderKind.RUN,
         h.state == PayloadHolderState.ACTIVE,
@@ -231,13 +245,11 @@ def _eligible(namespace: str, cutoff: datetime) -> Select[Any]:
         .join_from(
             claims, holders, and_(h.namespace == c.namespace, h.kind == c.kind, h.holder_id == c.holder_id, h.generation == c.generation)
         )
-        .join(digests, and_(d.namespace == c.namespace, d.sha256 == c.sha256, d.incarnation == c.incarnation))
         .outerjoin(runs, and_(h.kind == PayloadHolderKind.RUN, r.run_id == h.holder_id, r.payload_generation == h.generation))
         .outerjoin(grants, and_(g.namespace == h.namespace, g.kind == h.kind, g.holder_id == h.holder_id, g.generation == h.generation))
         .where(
-            c.namespace == namespace,
             c.retirement_id.is_(None),
-            d.state == PayloadDigestState.ACTIVE,
+            active,
             or_(terminal, retired),
             ~held,
             ~pending,
@@ -444,6 +456,26 @@ def _check_ends(row: Row[Any], retirement_id: str | None) -> None:
         raise PayloadRetirementError("Incomplete or inconsistent claim protection evidence")
 
 
+def _has_unclaimed_acquisition(conn: Connection, candidate: RetirementCandidate) -> bool:
+    """Check ended acquisitions too, which active protection probes cannot see."""
+    c, t, a = claims.c, attempts.c, acquisitions.c
+    key = candidate.holder
+    owner = select(t.attempt_id).where(t.kind == key.kind, t.holder_id == key.holder_id, t.generation == key.generation)
+    member = select(a.attempt_id).where(
+        a.namespace == candidate.namespace, a.sha256 == candidate.sha256, a.incarnation == candidate.incarnation
+    )
+    # Small owners can share a digest with many other holders. Large runs
+    # can have many attempts for unrelated digests. The bounded probe only
+    # chooses which index to walk. Both paths check the complete intersection.
+    if conn.scalar(owner.offset(_PAGE).limit(1)) is None:
+        selected, other, attempt_id = owner, member, t.attempt_id
+    else:
+        selected, other, attempt_id = member, owner, a.attempt_id
+    claimed = select(c.attempt_id).where(c.attempt_id == attempt_id, *_claim_member(candidate))
+    unclaimed = selected.where(other.where(t.attempt_id == a.attempt_id).exists(), ~claimed.exists())
+    return bool(conn.scalar(select(unclaimed.exists())))
+
+
 def _projection(conn: Connection, candidate: RetirementCandidate, retirement_id: str | None) -> _Projection:
     """Hash ordered, immutable evidence in bounded reads even for a common digest."""
     c, t, a, h = claims.c, attempts.c, acquisitions.c, holders.c
@@ -452,25 +484,7 @@ def _projection(conn: Connection, candidate: RetirementCandidate, retirement_id:
     count = members = fields = links = 0
     critical = False
     pair = and_(a.attempt_id == c.attempt_id, a.sha256 == c.sha256, a.namespace == c.namespace, a.incarnation == c.incarnation)
-    key = candidate.holder
-    # An ended acquisition missing its claim is invisible to active probes.
-    # Seek from this exact owner generation even when other owners retained
-    # many historical acquisitions of the same digest.
-    acquired = (
-        select(a.attempt_id)
-        .where(
-            a.attempt_id == t.attempt_id,
-            a.namespace == candidate.namespace,
-            a.sha256 == candidate.sha256,
-            a.incarnation == candidate.incarnation,
-        )
-        .exists()
-    )
-    claimed = select(c.attempt_id).where(c.attempt_id == t.attempt_id, *_claim_member(candidate)).exists()
-    unclaimed = select(t.attempt_id).where(
-        t.kind == key.kind, t.holder_id == key.holder_id, t.generation == key.generation, acquired, ~claimed
-    )
-    if conn.scalar(select(unclaimed.exists())):
+    if _has_unclaimed_acquisition(conn, candidate):
         raise PayloadRetirementError("Missing claim protection for selected acquisition")
     records = (
         select(

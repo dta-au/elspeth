@@ -744,7 +744,6 @@ def _pre_dotenv_environment_accesses(source: str) -> list[str]:
     tree = ast.parse(source)
     functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
     environment_names = {"environ", "environb", "getenv"}
-    parse_keywords = {"default_factory", "callback", "parser", "click_type", "autocompletion", "shell_complete"}
 
     def reads_environment(node: ast.AST, seen: frozenset[str] = frozenset()) -> bool:
         for child in ast.walk(node):
@@ -772,14 +771,14 @@ def _pre_dotenv_environment_accesses(source: str) -> list[str]:
     for call in ast.walk(tree):
         if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute) or call.func.attr not in {"Option", "Argument"}:
             continue
-        for keyword in call.keywords:
-            if keyword.arg == "envvar":
+        arguments = [("default", value) for value in call.args]
+        arguments.extend((kw.arg or "**kwargs", kw.value) for kw in call.keywords)
+        for name, value in arguments:
+            if name == "envvar":
                 findings.append("CLI parsing declares envvar")
-            elif keyword.arg in parse_keywords:
-                value = keyword.value
-                target = functions[value.id] if isinstance(value, ast.Name) and value.id in functions else value
-                if reads_environment(target):
-                    findings.append(f"CLI parsing {keyword.arg} reads the environment")
+            target = functions[value.id] if isinstance(value, ast.Name) and value.id in functions else value
+            if reads_environment(target):
+                findings.append(f"CLI parsing {name} reads the environment")
     return findings
 
 
@@ -804,12 +803,19 @@ def test_pre_dotenv_check_rejects_environment_dependent_parsing() -> None:
         first=typer.Option(envvar="PARSE"),
         second=typer.Option(default_factory=factory),
         third=typer.Argument(callback=option_callback),
+        fourth=typer.Option(os.getenv("FORMAT"), "--format"),
+        fifth=typer.Option(default=os.environ["FORMAT"]),
+        sixth=typer.Argument(factory()),
+        seventh=typer.Option("text", "--format"),
     ):
         return os.getenv("ALLOWED_IN_LEAF")
     """
     assert sorted(_pre_dotenv_environment_accesses(dedent(source))) == [
         "CLI parsing callback reads the environment",
         "CLI parsing declares envvar",
+        "CLI parsing default reads the environment",
+        "CLI parsing default reads the environment",
+        "CLI parsing default reads the environment",
         "CLI parsing default_factory reads the environment",
         "group callback root reads the environment",
     ]

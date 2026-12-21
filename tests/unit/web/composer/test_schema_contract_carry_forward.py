@@ -9,6 +9,7 @@ from typing import cast
 import pytest
 from pydantic import SecretBytes
 
+from elspeth.contracts.composer_messages import AssistantMessage, UserMessage
 from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
@@ -462,10 +463,10 @@ def test_injection_shaped_enum_is_exact_but_free_text_metadata_is_absent() -> No
         plugin_snapshot=snapshot,
         schemas_loaded=frozenset({("source", "csv")}),
     )
-    assert injection not in cast(str, messages[0]["content"])
+    assert injection not in cast(str, messages[0].content)
     # The evidence rides in the session-varying state context, which sits
     # after chat history (cache-layout contract), not in the catalog message.
-    assert injection in cast(str, messages[-2]["content"])
+    assert injection in cast(str, messages[-2].content)
 
 
 def test_unions_defs_patterns_bounds_and_conditional_knobs_survive_projection() -> None:
@@ -893,8 +894,8 @@ def test_followup_evidence_does_not_duplicate_discovery_or_rewrite_history() -> 
     catalog = _SchemaCatalog()
     view, snapshot = _policy_view(catalog)
     history: list[ComposerHistoryMessage] = [
-        {"role": "user", "content": "Use source/csv."},
-        {"role": "assistant", "content": "I inspected its schema on the prior request."},
+        UserMessage("Use source/csv.", user_authored=True),
+        AssistantMessage("I inspected its schema on the prior request."),
     ]
 
     messages = build_messages(
@@ -907,9 +908,9 @@ def test_followup_evidence_does_not_duplicate_discovery_or_rewrite_history() -> 
     )
 
     assert messages[2:4] == history
-    assert messages[-1] == {"role": "user", "content": "Continue."}
-    assert all(message["role"] != "tool" for message in messages)
+    assert messages[-1] == UserMessage("Continue.")
+    assert all(message.role != "tool" for message in messages)
     assert len(messages) == 6
     assert catalog.get_schema_calls == [("source", "csv")]
-    payload = _payload(cast(str, messages[-2]["content"]))
+    payload = _payload(cast(str, messages[-2].content))
     assert [entry["plugin_id"] for entry in _schema_entries(payload)] == ["source/csv"]

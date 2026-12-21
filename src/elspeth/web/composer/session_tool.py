@@ -12,6 +12,7 @@ from uuid import UUID
 
 from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
 from elspeth.contracts.composer_interpretation import InterpretationKind
+from elspeth.contracts.composer_messages import ComposerMessage, ToolResultMessage
 from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationContext
@@ -25,7 +26,6 @@ from elspeth.web.composer.prompt_guard_rendering import json_content_parts
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tool_error_payloads import arg_error_payload as _arg_error_payload
-from elspeth.web.composer.tool_result_message import build_tool_result_message
 from elspeth.web.composer.tools import (
     _SESSION_AWARE_TOOL_HANDLERS,
     RATE_CAP_CODE_TO_TELEMETRY_CAP_TYPE,
@@ -148,7 +148,7 @@ class SessionToolOwner:
         session_operation_context: SessionOperationContext | None = None,
         current_state_id: str | None,
         composer_model_version: str,
-        llm_messages: list[dict[str, Any]],
+        llm_messages: list[ComposerMessage],
         anti_anchor: AntiAnchorTracker,
         policy_catalog: PolicyCatalogView,
         review_preflight: ValidationResult | None = None,
@@ -237,7 +237,7 @@ class SessionToolOwner:
             anti_anchor.record_failure(tool_name, audit.arguments_hash, category=exc.category)
             tool_feedback_json = json.dumps(arg_error_payload)
             llm_messages.append(
-                build_tool_result_message(
+                ToolResultMessage(
                     tool_call_id,
                     tool_feedback_json,
                     json_content_parts(tool_feedback_json),
@@ -354,7 +354,7 @@ class SessionToolOwner:
             anti_anchor.record_failure(tool_name, audit.arguments_hash, category=exc.category)
             tool_feedback_json = json.dumps(arg_error_payload)
             llm_messages.append(
-                build_tool_result_message(
+                ToolResultMessage(
                     tool_call_id,
                     tool_feedback_json,
                     json_content_parts(tool_feedback_json),
@@ -397,7 +397,7 @@ class SessionToolOwner:
         if result.success and result.updated_state.version > state.version:
             anti_anchor.record_success()
         llm_messages.append(
-            build_tool_result_message(
+            ToolResultMessage(
                 tool_call_id,
                 tool_feedback_json,
                 feedback_parts,

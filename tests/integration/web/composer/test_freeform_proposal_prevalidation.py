@@ -28,7 +28,7 @@ from elspeth.contracts.composer_effect_receipts import ProposalAcceptance, UserR
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardToolArgumentParts, detach_prompt_guard_evidence
+from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence
 from elspeth.contracts.secrets import ResolvedSecret, SecretInventoryItem, WebSecretResolver
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.core.canonical import canonical_json, stable_hash
@@ -155,11 +155,9 @@ class _ScriptedLLM:
         *,
         provider_custody: object | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> _AdmittedLLMCompletion:
-        self.message_snapshots.append(detach_prompt_guard_evidence(messages).messages)
+        self.message_snapshots.append(deepcopy(prompt_guard_evidence.for_transport(messages)))
         if not self._responses:
             return _fake_llm_response(content="Done.")
         return self._responses.pop(0)
@@ -2511,9 +2509,7 @@ async def test_candidate_prior_validation_runtime_error_uses_plugin_crash_audit_
         *,
         provider_custody: object | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         nonlocal armed, llm_calls
         assert messages
@@ -2589,9 +2585,7 @@ async def test_candidate_prior_validation_base_exception_is_audited_once_and_pro
         *,
         provider_custody: object | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         nonlocal armed, llm_calls
         assert messages

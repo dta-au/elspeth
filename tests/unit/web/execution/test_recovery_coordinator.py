@@ -231,7 +231,8 @@ def test_stale_reconciliation_leader_refuses_before_projection(tmp_path, monkeyp
     """A takeover after acquisition cannot project or finalize web outputs."""
     import asyncio
     import json
-    from unittest.mock import Mock
+    from functools import partial
+    from unittest.mock import ANY, Mock, call
     from uuid import uuid4
 
     from elspeth.contracts.coordination import mint_worker_id
@@ -250,6 +251,7 @@ def test_stale_reconciliation_leader_refuses_before_projection(tmp_path, monkeyp
     run = Mock(spec=RunRecord, id=uuid4())
     sessions = Mock(spec=SessionServiceImpl)
     execution = Mock(spec=ExecutionServiceImpl)
+    execution.recovery_payload_binding.side_effect = partial(ExecutionServiceImpl.recovery_payload_binding, execution)
     blobs = Mock(spec=BlobServiceImpl)
     lease = Mock(spec=SessionOperationLease)
     lease.guard_external_effect.side_effect = AssertionError("stale Landscape authority reached external effects")
@@ -266,6 +268,7 @@ def test_stale_reconciliation_leader_refuses_before_projection(tmp_path, monkeyp
         factory.run_coordination.release_seat(token=owner)
 
         def supersede_before_return(repository, **kwargs):
+            assert kwargs["payload_binding"] is None  # This fixture admitted an audit-only run.
             stale = acquire(repository, **kwargs)
             repository.release_seat(token=stale)
             acquire(
@@ -304,7 +307,7 @@ def test_stale_reconciliation_leader_refuses_before_projection(tmp_path, monkeyp
         assert all(row.event_type == "fence_refusal" for row in additions)
         assert {json.loads(row.context_json)["verb"] for row in additions} == {"web_terminal_reconciliation", "release_seat"}
         assert sessions.mock_calls == []
-        assert execution.mock_calls == []
+        assert execution.mock_calls == [call.recovery_payload_binding(ANY, str(run.id))]
         assert blobs.mock_calls == []
         assert lease.mock_calls == []
 

@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
+from elspeth.contracts.composer_messages import AssistantMessage, UserMessage, lower_for_provider
 from elspeth.web import credential_scan
 from elspeth.web.composer import advisor_context, provider_gateway
 from elspeth.web.composer.audit import BufferingRecorder
@@ -230,7 +231,10 @@ async def test_gateway_patch_context_is_not_sent_to_provider(monkeypatch: pytest
 
     monkeypatch.setattr(provider_gateway, "_litellm_acompletion", completion)
     gateway = ProviderGateway(model="openai/test-model", settings=_make_settings(), endpoint_base_url=None, endpoint_api_key=None)
-    result = await gateway._call_llm([{"role": "user", "content": "synthetic"}], [], credential_state=_field_mapper_state())
+    projection = lower_for_provider([UserMessage("synthetic")])
+    result = await gateway._call_llm(
+        projection.messages, [], credential_state=_field_mapper_state(), prompt_guard_evidence=projection.evidence
+    )
     assert result.tool_batch.calls[0].function.arguments == json.dumps(patch)
     assert len(requests) == 1
     assert "credential_state" not in requests[0]
@@ -576,6 +580,19 @@ def test_tool_wire_rejects_credential_or_oversized_reference_contents(arguments:
     assert repr(arguments) not in repr(caught.value.to_payload())
 
 
+async def _send_provider_request(provider_custody: ProviderCallCustody, *messages: UserMessage | AssistantMessage) -> None:
+    projection = lower_for_provider(messages)
+    await provider_gateway._litellm_acompletion(
+        provider_custody=provider_custody,
+        model="openai/test-model",
+        prompt_guard_mount=None,
+        prompt_guard_mode="required",
+        prompt_guard_role="composer",
+        prompt_guard_evidence=projection.evidence,
+        messages=projection.messages,
+    )
+
+
 @pytest.mark.asyncio
 async def test_provider_request_is_refused_before_transport(monkeypatch: pytest.MonkeyPatch, provider_custody: ProviderCallCustody) -> None:
     transport_calls: list[dict[str, Any]] = []
@@ -588,14 +605,7 @@ async def test_provider_request_is_refused_before_transport(monkeypatch: pytest.
 
     monkeypatch.setattr(litellm, "acompletion", transport)
     with pytest.raises(CredentialMaterialRefused) as caught:
-        await provider_gateway._litellm_acompletion(
-            provider_custody=provider_custody,
-            model="openai/test-model",
-            prompt_guard_mount=None,
-            prompt_guard_mode="required",
-            prompt_guard_role="composer",
-            messages=[{"role": "user", "content": "sk-" + "a" * 24}],
-        )
+        await _send_provider_request(provider_custody, UserMessage("sk-" + "a" * 24))
 
     assert caught.value.surface == "composer_provider_request"
     assert transport_calls == []
@@ -630,14 +640,7 @@ async def test_provider_request_scans_large_messages_under_the_cap(
 
     monkeypatch.setattr(litellm, "acompletion", transport)
     with pytest.raises(CredentialMaterialRefused) as caught:
-        await provider_gateway._litellm_acompletion(
-            provider_custody=provider_custody,
-            model="openai/test-model",
-            prompt_guard_mount=None,
-            prompt_guard_mode="required",
-            prompt_guard_role="composer",
-            messages=[{"role": "user", "content": content}],
-        )
+        await _send_provider_request(provider_custody, UserMessage(content))
 
     assert caught.value.surface == "composer_provider_request"
     assert caught.value.finding.category == category
@@ -666,14 +669,7 @@ async def test_provider_request_over_the_cap_is_a_counted_skip_not_a_refusal(
     monkeypatch.setattr(litellm, "acompletion", transport)
     monkeypatch.setattr(credential_scan, "_CREDENTIAL_SCAN_SKIPPED_COUNTER", _Recorder())
     with pytest.raises(PromptGuardRefused):
-        await provider_gateway._litellm_acompletion(
-            provider_custody=provider_custody,
-            model="openai/test-model",
-            prompt_guard_mount=None,
-            prompt_guard_mode="required",
-            prompt_guard_role="composer",
-            messages=[{"role": "user", "content": " " * (2 * 1024 * 1024 + 1)}],
-        )
+        await _send_provider_request(provider_custody, UserMessage(" " * (2 * 1024 * 1024 + 1)))
 
     assert skips == [{"surface": "composer_provider_request", "reason": "string_bytes"}]
 
@@ -687,8 +683,8 @@ class _SkipRecorder:
         self.skips.append(dict(attributes))
 
 
-def _long_conversation(count: int) -> list[dict[str, Any]]:
-    return [{"role": "user" if index % 2 == 0 else "assistant", "content": f"turn {index}"} for index in range(count)]
+def _long_conversation(count: int) -> list[UserMessage | AssistantMessage]:
+    return [UserMessage(f"turn {index}") if index % 2 == 0 else AssistantMessage(f"turn {index}") for index in range(count)]
 
 
 async def _refuse_transport(**kwargs: Any) -> object:
@@ -699,12 +695,12 @@ async def _refuse_transport(**kwargs: Any) -> object:
 @pytest.mark.parametrize(
     "last_message",
     [
-        pytest.param({"role": "user", "content": "sk-" + "a" * 24}, id="user_message"),
-        pytest.param({"role": "assistant", "content": "sk-" + "a" * 24}, id="assistant_message"),
+        pytest.param(UserMessage("sk-" + "a" * 24), id="user_message"),
+        pytest.param(AssistantMessage("sk-" + "a" * 24), id="assistant_message"),
     ],
 )
 async def test_provider_request_scans_every_message_of_a_long_request(
-    monkeypatch: pytest.MonkeyPatch, provider_custody: ProviderCallCustody, last_message: dict[str, Any]
+    monkeypatch: pytest.MonkeyPatch, provider_custody: ProviderCallCustody, last_message: UserMessage | AssistantMessage
 ) -> None:
     # Message 600 of 600. Scanned as one tree, the 600-item list stopped at the
     # width limit (512) before any message was read, so this went unscanned.
@@ -714,14 +710,7 @@ async def test_provider_request_scans_every_message_of_a_long_request(
     recorder = _SkipRecorder()
     monkeypatch.setattr(credential_scan, "_CREDENTIAL_SCAN_SKIPPED_COUNTER", recorder)
     with pytest.raises(CredentialMaterialRefused) as caught:
-        await provider_gateway._litellm_acompletion(
-            provider_custody=provider_custody,
-            model="openai/test-model",
-            prompt_guard_mount=None,
-            prompt_guard_mode="required",
-            prompt_guard_role="composer",
-            messages=[*_long_conversation(599), last_message],
-        )
+        await _send_provider_request(provider_custody, *_long_conversation(599), last_message)
 
     assert caught.value.surface == "composer_provider_request"
     assert caught.value.finding.category == "token_shape"
@@ -742,14 +731,7 @@ async def test_provider_request_with_many_messages_is_scanned_without_a_skip(
     recorder = _SkipRecorder()
     monkeypatch.setattr(credential_scan, "_CREDENTIAL_SCAN_SKIPPED_COUNTER", recorder)
     with pytest.raises(PromptGuardRefused):
-        await provider_gateway._litellm_acompletion(
-            provider_custody=provider_custody,
-            model="openai/test-model",
-            prompt_guard_mount=None,
-            prompt_guard_mode="required",
-            prompt_guard_role="composer",
-            messages=_long_conversation(600),
-        )
+        await _send_provider_request(provider_custody, *_long_conversation(600))
 
     assert recorder.skips == []
 
@@ -766,17 +748,11 @@ async def test_provider_request_keeps_scanning_the_messages_after_a_skipped_one(
     recorder = _SkipRecorder()
     monkeypatch.setattr(credential_scan, "_CREDENTIAL_SCAN_SKIPPED_COUNTER", recorder)
     with pytest.raises(CredentialMaterialRefused) as caught:
-        await provider_gateway._litellm_acompletion(
-            provider_custody=provider_custody,
-            model="openai/test-model",
-            prompt_guard_mount=None,
-            prompt_guard_mode="required",
-            prompt_guard_role="composer",
-            messages=[
-                {"role": "user", "content": " " * (2 * 1024 * 1024 + 1)},
-                {"role": "assistant", "content": "noted"},
-                {"role": "user", "content": "sk-" + "a" * 24},
-            ],
+        await _send_provider_request(
+            provider_custody,
+            UserMessage(" " * (2 * 1024 * 1024 + 1)),
+            AssistantMessage("noted"),
+            UserMessage("sk-" + "a" * 24),
         )
 
     assert caught.value.finding.category == "token_shape"
@@ -797,14 +773,7 @@ async def test_serialized_state_credential_is_refused_before_provider_transport(
 
     monkeypatch.setattr(litellm, "acompletion", transport)
     with pytest.raises(CredentialMaterialRefused):
-        await provider_gateway._litellm_acompletion(
-            provider_custody=provider_custody,
-            model="openai/test-model",
-            prompt_guard_mount=None,
-            prompt_guard_mode="required",
-            prompt_guard_role="composer",
-            messages=[{"role": "user", "content": json.dumps({"password": "sk-" + "s" * 30})}],
-        )
+        await _send_provider_request(provider_custody, UserMessage(json.dumps({"password": "sk-" + "s" * 30})))
 
     assert transport_calls == []
 
@@ -824,8 +793,9 @@ async def test_provider_response_is_refused_before_release(monkeypatch: pytest.M
         endpoint_api_key=None,
     )
 
+    projection = lower_for_provider([UserMessage("ordinary")])
     with pytest.raises(CredentialMaterialRefused) as caught:
-        await gateway._call_llm([{"role": "user", "content": "ordinary"}], [])
+        await gateway._call_llm(projection.messages, [], prompt_guard_evidence=projection.evidence)
 
     assert caught.value.surface == "composer_provider_response"
     assert candidate not in repr(caught.value.to_payload())
@@ -848,7 +818,8 @@ async def test_provider_reasoning_is_withheld_before_release(monkeypatch: pytest
         endpoint_api_key=None,
     )
 
-    admitted = await gateway._call_llm([{"role": "user", "content": "ordinary"}], [])
+    projection = lower_for_provider([UserMessage("ordinary")])
+    admitted = await gateway._call_llm(projection.messages, [], prompt_guard_evidence=projection.evidence)
     assert admitted.provider_metadata.reasoning_content is None
     assert admitted.provider_metadata.reasoning_withholds[0].surface == "composer_provider_response"
     assert candidate not in repr(admitted)
@@ -871,7 +842,8 @@ async def test_text_provider_reasoning_keeps_visible_reply(monkeypatch: pytest.M
         endpoint_api_key=None,
     )
 
-    admitted = await gateway._call_text_llm([{"role": "user", "content": "ordinary"}])
+    projection = lower_for_provider([UserMessage("ordinary")])
+    admitted = await gateway._call_text_llm(projection.messages, prompt_guard_evidence=projection.evidence)
     assert admitted.choices[0].message.content == "ordinary"
 
 
@@ -897,7 +869,7 @@ async def _credential_request_on(
         )
         return
     custody = owner.mint(ProviderInvocationFamily.PRIMARY)
-    messages = [{"role": "user", "content": _REQUEST_CANDIDATE}]
+    messages = [UserMessage(_REQUEST_CANDIDATE)]
     try:
         if path == "tools":
             await composer._provider_gateway._call_llm_with_audit(messages, [], timeout=5.0, recorder=recorder, provider_custody=custody)
@@ -948,7 +920,7 @@ async def test_a_refused_provider_response_is_recorded_as_a_malformed_response(m
         custody = owner.mint(ProviderInvocationFamily.PRIMARY)
         with prompt_guard_user_scope("Reply."), pytest.raises(CredentialMaterialRefused) as caught:
             await composer._provider_gateway._call_llm_with_audit(
-                [{"role": "user", "content": "Reply."}],
+                [UserMessage("Reply.")],
                 [],
                 timeout=5.0,
                 recorder=recorder,

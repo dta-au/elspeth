@@ -1,18 +1,26 @@
 """Unit tests for evals/lib/decode_tools.py.
 
-Exercises decode_tool_sequence against a tiny in-memory SQLite fixture that
+Exercises decode_tool_sequence against a temporary SQLite fixture that
 mirrors the real chat_messages schema and envelope shapes (audit, llm_call_audit,
 no envelope).
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
+from contextlib import closing
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
-from evals.lib.decode_tools import decode_tool_sequence
+from evals.lib.decode_tools import _main, decode_tool_sequence
+
+from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.web.composer.audit import begin_dispatch, finish_cancelled, finish_success
+from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
+from elspeth.web.composer.stored_tool_invocation import EarlierReleaseStoredToolInvocationError, StoredToolInvocationEnvelope
 
 _SCHEMA = """
 CREATE TABLE chat_messages (
@@ -33,30 +41,26 @@ CREATE TABLE chat_messages (
 """
 
 
-def _audit_envelope(tool_name: str, args: dict, result: dict) -> str:
-    """Build the same envelope shape ChatService persists for tool invocations."""
-    return json.dumps(
-        [
-            {
-                "_kind": "audit",
-                "invocation": {
-                    "tool_call_id": f"call_{tool_name}",
-                    "tool_name": tool_name,
-                    "arguments_canonical": json.dumps(args, sort_keys=True),
-                    "arguments_hash": "deadbeef",
-                    "result_canonical": json.dumps(result, sort_keys=True),
-                    "result_hash": "cafebabe",
-                    "status": "success",
-                    "error_class": None,
-                    "error_message": None,
-                    "version_before": 1,
-                    "version_after": 2,
-                    "started_at": "2026-05-06T00:00:00+00:00",
-                    "finished_at": "2026-05-06T00:00:01+00:00",
-                },
-            }
-        ]
-    )
+def _pipeline_record(*, node_count: int = 1) -> tuple[str, StoredToolInvocationEnvelope]:
+    nodes = [
+        {"id": f"fetch{i}", "node_type": "transform", "input": "rows", "plugin": "passthrough", "options": {}} for i in range(node_count)
+    ]
+    args = {"sources": {}, "nodes": nodes, "edges": [], "outputs": []}
+    dispatch = begin_dispatch("call_set_pipeline", "set_pipeline", args, version_before=1, actor="composer")
+    result = {
+        "success": True,
+        "validation": {
+            "is_valid": True,
+            "errors": [],
+            "warnings": [],
+            "suggestions": [],
+            "semantic_contracts": [],
+            "graph_repair_suggestions": [],
+        },
+        "affected_nodes": [node["id"] for node in nodes],
+        "version": 2,
+    }
+    return redacted_tool_invocation_content_and_envelope(finish_success(dispatch, result_payload=result, version_after=2))
 
 
 def _llm_call_audit_envelope() -> str:
@@ -76,6 +80,7 @@ def db_path(tmp_path: Path) -> Path:
     # the standalone llm_call_audit envelope row uses role="audit" because
     # rev-4 routes LLM-call audit sidecars through the new internal-only
     # role rather than role="tool".
+    content, envelope = _pipeline_record()
     rows = [
         # User opens
         ("u1", "S1", "user", "please build me a pipeline", None, None, 1, "route_user_message", None, None, "2026-05-06 00:00:00"),
@@ -87,13 +92,9 @@ def db_path(tmp_path: Path) -> Path:
             "t1",
             "S1",
             "tool",
-            json.dumps({"data": {"error": "Invalid options for source"}}),
+            content,
             None,
-            _audit_envelope(
-                "set_pipeline",
-                {"nodes": [{"id": "fetch", "options": {}}]},
-                {"data": {"error": "Invalid options for source"}},
-            ),
+            json.dumps([envelope]),
             2,
             "compose_loop",
             "call_set_pipeline",
@@ -130,7 +131,7 @@ def db_path(tmp_path: Path) -> Path:
             "route_user_message",
             None,
             None,
-            "2026-05-06 00:00:00",
+            "2026-05-07 00:00:00",
         ),
     ]
     conn.executemany(
@@ -156,16 +157,174 @@ def test_decode_tool_sequence_returns_ordered_rows_for_session(db_path: Path) ->
     ]
 
 
+def _stored_envelope(db_path: Path) -> dict[str, object]:
+    with closing(sqlite3.connect(db_path)) as conn:
+        (raw,) = conn.execute("SELECT tool_calls FROM chat_messages WHERE id = 't1'").fetchone()
+    (envelope,) = json.loads(raw)
+    assert isinstance(envelope, dict)
+    return envelope
+
+
+def _replace_envelope(db_path: Path, envelope: dict[str, object]) -> None:
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute("UPDATE chat_messages SET tool_calls = ? WHERE id = 't1'", (json.dumps([envelope]),))
+
+
 def test_audit_envelope_extracts_tool_name_and_arguments(db_path: Path) -> None:
     sequence = decode_tool_sequence(str(db_path), "S1")
     audit_row = sequence[1]
 
+    payload = _stored_envelope(db_path)["invocation"]
+    assert isinstance(payload, dict)
+    assert payload["display_result_variant"] == payload["result_variant"] == "completed"
+    assert json.loads(payload["result_canonical"])["success"] is True
     assert audit_row["tool_name"] == "set_pipeline"
-    assert audit_row["arguments_canonical"] == {
-        "nodes": [{"id": "fetch", "options": {}}],
-    }
-    assert audit_row["result_summary"] is not None
-    assert "Invalid options for source" in audit_row["result_summary"]
+    arguments = json.loads(payload["arguments_canonical"])
+    assert arguments["nodes"][0]["id"] == "fetch0"
+    assert audit_row["arguments_canonical"] == arguments
+    assert audit_row["result_summary"] == payload["result_canonical"]
+
+
+@pytest.mark.parametrize("cancelled", [False, True], ids=["refusal", "no-result"])
+def test_standalone_invocation_preserves_canonical_result_or_absence(db_path: Path, cancelled: bool) -> None:
+    args = {"plugin_type": "source", "name": "csv"}
+    dispatch = begin_dispatch("standalone", "get_plugin_schema", args, version_before=1, actor="composer")
+    if cancelled:
+        invocation = finish_cancelled(dispatch, exc=asyncio.CancelledError())
+    else:
+        refusal = {"success": False, "data": {"error": "Invalid options for source"}}
+        invocation = finish_success(dispatch, result_payload=refusal, version_after=1)
+    content, envelope = redacted_tool_invocation_content_and_envelope(invocation)
+    payload = envelope["invocation"]
+    if cancelled:
+        assert content and payload["result_canonical"] is None and "result_variant" not in payload
+        assert payload["display_result_variant"] == "substitution"
+    else:
+        assert payload["result_canonical"] == content
+        assert json.loads(content)["success"] is False
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute("UPDATE chat_messages SET content = ?, tool_calls = ? WHERE id = 't2'", (content, json.dumps([envelope])))
+
+    row = decode_tool_sequence(str(db_path), "S1")[2]
+    assert row["role"] == "audit"
+    assert row["tool_name"] == "get_plugin_schema"
+    assert row["arguments_canonical"] == args
+    assert row["result_summary"] == payload["result_canonical"]
+
+
+@pytest.mark.parametrize("bad_hash", [False, True])
+def test_decode_refuses_earlier_release_before_hash_validation(db_path: Path, bad_hash: bool) -> None:
+    envelope = _stored_envelope(db_path)
+    payload = envelope["invocation"]
+    assert isinstance(payload, dict)
+    del payload["display_result_variant"], payload["result_variant"]
+    if bad_hash:
+        payload["arguments_hash"] = "0" * 64
+    _replace_envelope(db_path, envelope)
+    with pytest.raises(EarlierReleaseStoredToolInvocationError):
+        decode_tool_sequence(str(db_path), "S1")
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "reason"),
+    [
+        ("arguments_canonical", "{}", "canonical binding"),
+        ("result_canonical", "{}", "canonical binding"),
+        ("display_result_variant", "substitution", "invalid stored result variant"),
+        ("result_variant", "argument_error", "invalid stored result variant"),
+        ("version_before", True, "version_before"),
+        ("tool_name", 42, "tool_name"),
+    ],
+)
+def test_decode_refuses_corrupt_invocation(db_path: Path, field: str, value: object, reason: str) -> None:
+    envelope = _stored_envelope(db_path)
+    payload = envelope["invocation"]
+    assert isinstance(payload, dict)
+    payload[field] = value
+    _replace_envelope(db_path, envelope)
+    with pytest.raises(AuditIntegrityError, match=reason):
+        decode_tool_sequence(str(db_path), "S1")
+
+
+def test_decode_refuses_partial_invocation(db_path: Path) -> None:
+    envelope = _stored_envelope(db_path)
+    payload = envelope["invocation"]
+    assert isinstance(payload, dict)
+    del payload["latency_ms"]
+    _replace_envelope(db_path, envelope)
+    with pytest.raises(AuditIntegrityError, match="latency_ms"):
+        decode_tool_sequence(str(db_path), "S1")
+
+
+def test_decode_refuses_malformed_audit_envelope(db_path: Path) -> None:
+    _replace_envelope(db_path, {"_kind": "audit", "invocation": None})
+    with pytest.raises(AuditIntegrityError, match="invocation is malformed"):
+        decode_tool_sequence(str(db_path), "S1")
+
+
+def test_decode_preserves_unrelated_multi_call_assistant_row(db_path: Path) -> None:
+    calls = [{"id": identifier, "type": "function", "function": {"name": "list_sources", "arguments": "{}"}} for identifier in ("a", "b")]
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute("UPDATE chat_messages SET tool_calls = ? WHERE id = 'a1'", (json.dumps(calls),))
+    row = decode_tool_sequence(str(db_path), "S1")[-1]
+    assert row["role"] == "assistant"
+    assert row["tool_name"] is row["arguments_canonical"] is row["result_summary"] is None
+
+
+@pytest.mark.parametrize("raw", ["[]", "{", '{"k":1,"k":2}'])
+def test_decode_refuses_invalid_arguments_even_when_hash_matches(db_path: Path, raw: str) -> None:
+    envelope = _stored_envelope(db_path)
+    payload = envelope["invocation"]
+    assert isinstance(payload, dict)
+    payload["arguments_canonical"] = raw
+    payload["arguments_hash"] = sha256(raw.encode()).hexdigest()
+    _replace_envelope(db_path, envelope)
+    with pytest.raises(AuditIntegrityError, match="arguments"):
+        decode_tool_sequence(str(db_path), "S1")
+
+
+def test_decode_refuses_misplaced_invocation_after_visible_companion(db_path: Path) -> None:
+    envelope = _stored_envelope(db_path)
+    calls = [{"_kind": "composer_visible_tool_event"}, envelope]
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute("UPDATE chat_messages SET tool_calls = ? WHERE id = 't1'", (json.dumps(calls),))
+    with pytest.raises(AuditIntegrityError, match="companion"):
+        decode_tool_sequence(str(db_path), "S1")
+
+
+def test_decode_refuses_multiple_invocations_on_one_row(db_path: Path) -> None:
+    envelope = _stored_envelope(db_path)
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute("UPDATE chat_messages SET tool_calls = ? WHERE id = 't1'", (json.dumps([envelope, envelope]),))
+    with pytest.raises(AuditIntegrityError, match="multiple"):
+        decode_tool_sequence(str(db_path), "S1")
+
+
+@pytest.mark.parametrize("raw", ['{"_kind":"audit"}', '["unreadable"]', "invalid-json", '[{"_kind":"audit","_kind":"other"}]'])
+def test_decode_refuses_malformed_tool_calls(db_path: Path, raw: str) -> None:
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute("UPDATE chat_messages SET tool_calls = ? WHERE id = 't1'", (raw,))
+    with pytest.raises(AuditIntegrityError, match="tool_calls"):
+        decode_tool_sequence(str(db_path), "S1")
+
+
+@pytest.mark.parametrize("earlier_release", [True, False])
+def test_cli_refuses_without_echoing_values_or_partial_output(
+    db_path: Path, capsys: pytest.CaptureFixture[str], earlier_release: bool
+) -> None:
+    envelope = _stored_envelope(db_path)
+    payload = envelope["invocation"]
+    assert isinstance(payload, dict)
+    payload["status"] = "do-not-print" * 100
+    if earlier_release:
+        del payload["display_result_variant"]
+    _replace_envelope(db_path, envelope)
+    assert _main([str(db_path), "S1"]) != 0
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    reason = "earlier release" if earlier_release else "malformed"
+    assert reason in captured.err
+    assert "do-not-print" not in captured.err and len(captured.err) < 150
 
 
 def test_llm_call_audit_envelope_yields_no_tool_name(db_path: Path) -> None:
@@ -193,7 +352,7 @@ def test_no_envelope_rows_yield_no_tool_name(db_path: Path) -> None:
 def test_other_session_rows_excluded(db_path: Path) -> None:
     sequence = decode_tool_sequence(str(db_path), "S1")
     # The S2 decoy row must not appear in S1's sequence.
-    assert all(entry["ts"] != "S2" for entry in sequence)
+    assert all(entry["ts"] != "2026-05-07 00:00:00" for entry in sequence)
     assert len(sequence) == 4
 
 
@@ -208,24 +367,31 @@ def test_missing_session_crashes_loud(db_path: Path) -> None:
 
 
 def test_result_summary_truncates_above_300_chars(tmp_path: Path) -> None:
-    path = tmp_path / "sessions.db"
-    conn = sqlite3.connect(path)
-    conn.executescript(_SCHEMA)
-    long_result = "x" * 500
-    envelope = _audit_envelope("get_plugin_schema", {"name": "csv"}, {"text": long_result})
-    conn.execute(
-        "INSERT INTO chat_messages (id, session_id, role, content, raw_content, tool_calls, sequence_no, writer_principal, tool_call_id, parent_assistant_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        ("t1", "S1", "tool", "{}", None, envelope, 1, "compose_loop", "call_long", "a1-parent", "2026-05-06 00:00:00"),
-    )
-    conn.commit()
-    conn.close()
+    db_path = tmp_path / "sessions.db"
+    content, envelope = _pipeline_record(node_count=32)
+    assert len(content) > 300
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.executescript(_SCHEMA)
+        conn.execute(
+            "INSERT INTO chat_messages (id, session_id, role, content, tool_calls, sequence_no, writer_principal, "
+            "tool_call_id, parent_assistant_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "t1",
+                "S1",
+                "tool",
+                content,
+                json.dumps([envelope]),
+                1,
+                "compose_loop",
+                "call_set_pipeline",
+                "a1-parent",
+                "2026-05-06 00:00:00",
+            ),
+        )
 
-    sequence = decode_tool_sequence(str(path), "S1")
+    sequence = decode_tool_sequence(str(db_path), "S1")
     summary = sequence[0]["result_summary"]
-    assert summary is not None
-    # 300 chars + "…" terminator
-    assert summary.endswith("…")
-    assert len(summary) == 301
+    assert summary == content[:300] + "…"
 
 
 def test_decode_tool_sequence_orders_same_timestamp_rows_by_sequence_no(tmp_path: Path) -> None:
@@ -240,9 +406,9 @@ def test_decode_tool_sequence_orders_same_timestamp_rows_by_sequence_no(tmp_path
     rows = [
         # Insert in sequence_no order [3, 1, 2] to prove that neither row.id
         # nor insertion accident drives the result.
-        ("z3", "S1", "user", "third", None, None, 3, "route_user_message", None, None, same_ts),
-        ("a1", "S1", "user", "first", None, None, 1, "route_user_message", None, None, same_ts),
-        ("m2", "S1", "user", "second", None, None, 2, "route_user_message", None, None, same_ts),
+        ("b", "S1", "audit", "", None, '[{"_kind":"composer_diagnostic_evidence"}]', 3, "compose_loop", None, None, same_ts),
+        ("c", "S1", "user", "first", None, None, 1, "route_user_message", None, None, same_ts),
+        ("a", "S1", "tool", "{}", None, '[{"_kind":"composer_visible_tool_event"}]', 2, "compose_loop", "call", "parent", same_ts),
     ]
     conn.executemany(
         "INSERT INTO chat_messages (id, session_id, role, content, raw_content, tool_calls, sequence_no, writer_principal, tool_call_id, parent_assistant_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -252,23 +418,10 @@ def test_decode_tool_sequence_orders_same_timestamp_rows_by_sequence_no(tmp_path
     conn.close()
 
     sequence = decode_tool_sequence(str(path), "S1")
-    # The decoder API exposes role and ts but not the message id; the content
-    # column carries the position label so we can assert the order.
-    # decode_tool_sequence currently returns role/tool_name/arguments/result
-    # — content isn't surfaced. Verify ordering via the role+ts pairing
-    # (all rows share ts here) and the underlying SQL by re-querying.
-    raw = sqlite3.connect(path)
-    contents = [
-        row[0]
-        for row in raw.execute(
-            "SELECT content FROM chat_messages WHERE session_id = ? ORDER BY sequence_no",
-            ("S1",),
-        ).fetchall()
+    assert sequence == [
+        {"ts": same_ts, "role": role, "tool_name": None, "arguments_canonical": None, "result_summary": None}
+        for role in ("user", "tool", "audit")
     ]
-    raw.close()
-    # The decoder's row count matches the sequence-ordered row count.
-    assert len(sequence) == len(contents) == 3
-    assert contents == ["first", "second", "third"]
 
 
 def test_read_only_uri_prevents_mutation(db_path: Path) -> None:

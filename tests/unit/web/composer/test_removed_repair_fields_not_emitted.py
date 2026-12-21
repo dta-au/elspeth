@@ -13,6 +13,7 @@ from pydantic import ValidationError
 from sqlalchemy import insert
 
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus
+from elspeth.contracts.composer_messages import AssistantMessage, lower_for_provider
 from elspeth.core.canonical import canonical_json
 from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
@@ -212,6 +213,7 @@ async def test_old_stored_tool_row_is_excluded_from_provider_history(composer_se
     assert CANARY not in stored[1].content
     assert stored[1].tool_calls[0]["invocation"]["arguments_canonical"] == '"<redacted-repair-arguments>"'
     history = _composer_chat_history(stored)
-    assert history == [{"role": "assistant", "content": ""}]
+    assert history == [AssistantMessage("")]
     assert history_message_indices(history) == ()
-    assert all(value not in json.dumps(history) for value in (CANARY, "old-strategy", "old-input", "old-new-input"))
+    wire = json.dumps(lower_for_provider(history).messages)
+    assert all(value not in wire for value in (CANARY, "old-strategy", "old-input", "old-new-input"))

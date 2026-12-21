@@ -40,9 +40,10 @@ from opentelemetry import metrics
 from elspeth.contracts import errors as contract_errors
 from elspeth.contracts.chargeable_admission import ChargeableAdmissionRefused
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
+from elspeth.contracts.composer_messages import ComposerMessage, SystemMessage, UserMessage, lower_for_provider
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
-from elspeth.contracts.prompt_guard import PROMPT_GUARD_TRUST_KEY, PromptGuardMode, PromptGuardTrust, detach_prompt_guard_messages
+from elspeth.contracts.prompt_guard import PromptGuardMode, PromptGuardTrust
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.web.composer import provider_gateway
 from elspeth.web.composer.llm_response_parsing import build_llm_call_record, safe_response_model, token_usage_from_response
@@ -406,10 +407,10 @@ async def maybe_auto_title_session(
         raise AuditIntegrityError("Auto-title session authority targets a different session")
     if provider_custody is None:
         raise AuditIntegrityError("Auto-title requires real fenced prompt-guard custody before model admission")
-    audit_messages: list[dict[str, str | PromptGuardTrust]] = [
-        {"role": "system", "content": _AUTO_TITLE_SYSTEM_PROMPT, PROMPT_GUARD_TRUST_KEY: PromptGuardTrust.INSTRUCTION},
-        {"role": "user", "content": _build_auto_title_user_content(user_message)},
-    ]
+    audit_messages: tuple[ComposerMessage, ...] = (
+        SystemMessage(_AUTO_TITLE_SYSTEM_PROMPT, trust=PromptGuardTrust.INSTRUCTION),
+        UserMessage(_build_auto_title_user_content(user_message)),
+    )
     kwargs: dict[str, Any] = {
         "model": model,
         "messages": audit_messages,
@@ -449,7 +450,7 @@ async def _maybe_auto_title_session_required(
     seed: int | None,
     session_operation_context: SessionOperationContext,
     kwargs: Mapping[str, Any],
-    audit_messages: Sequence[Mapping[str, str | PromptGuardTrust]],
+    audit_messages: Sequence[ComposerMessage],
     provider_custody: ProviderCallCustody,
     prompt_guard_mount: PromptGuardMount | None,
     prompt_guard_mode: PromptGuardMode,
@@ -464,8 +465,9 @@ async def _maybe_auto_title_session_required(
     provider_custody.required_work.validate_context(session_operation_context)
     if kwargs["messages"] is not audit_messages:
         raise AuditIntegrityError("Auto-title request and audit messages must share their owned identity")
-    wire_messages, trusted_indexes = detach_prompt_guard_messages(audit_messages)
-    wire_kwargs = {**kwargs, "messages": wire_messages}
+    projected_messages = lower_for_provider(audit_messages)
+    wire_messages, evidence = projected_messages.messages, projected_messages.evidence
+    wire_kwargs = {**kwargs, "messages": evidence.for_transport(wire_messages)}
     started_at = datetime.now(UTC)
     started_ns = time.monotonic_ns()
     response: Any = None
@@ -484,7 +486,7 @@ async def _maybe_auto_title_session_required(
                         prompt_guard_mode=prompt_guard_mode,
                         prompt_guard_role="composer",
                         prompt_guard_user_prompt=user_message,
-                        prompt_guard_trusted_message_indexes=trusted_indexes,
+                        prompt_guard_evidence=evidence,
                         **wire_kwargs,
                     )
                 except httpx.TransportError as exc:

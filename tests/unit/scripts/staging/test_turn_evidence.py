@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
+import pytest
+from scripts.staging.opslib import OperationFailed
 from scripts.staging.turn_evidence import operation_rows, shed_state, shed_this_turn, turn_evidence
+
+from tests.fixtures.listed_tool_invocation import listed_tool_row
 
 OP = "op-1"
 
@@ -26,8 +31,8 @@ def call(started: str, finished: str, latency: int, *, status: str = "success", 
     }
 
 
-def tool(name: str, outcome: str | None) -> dict[str, Any]:
-    entry: dict[str, Any] = {"id": name + "-1", "type": "function", "function": {"name": name, "arguments": "{}"}}
+def tool(name: str, outcome: str | None, *, ordinal: int = 1) -> dict[str, Any]:
+    entry: dict[str, Any] = {"id": f"{name}-{ordinal}", "type": "function", "function": {"name": name, "arguments": "{}"}}
     if outcome is not None:
         entry["outcome"] = outcome
     return entry
@@ -102,7 +107,7 @@ def test_tools_are_counted_by_name_and_server_stamped_outcome() -> None:
             tools=[
                 tool("inspect_prompt_targets", "completed"),
                 tool("change_substring", "rejected"),
-                tool("change_substring", "applied"),
+                tool("change_substring", "applied", ordinal=2),
                 tool("upsert_node", None),
             ]
         ),
@@ -245,30 +250,52 @@ def test_end_reviews_are_the_end_phase_checkpoint_records_reduced_to_their_verdi
     assert "binding-secret" not in repr(evidence)
 
 
-def tool_row(name: str, started: str | None, finished: str | None, *, latency: int | None = None) -> dict[str, Any]:
-    invocation: dict[str, Any] = {
-        "tool_name": name,
-        "status": "success",
-        "started_at": started,
-        "finished_at": finished,
-        "arguments_canonical": '{"secret": "argument text"}',
-        "result_canonical": '{"secret": "result text"}',
-    }
-    if latency is not None:
-        invocation["latency_ms"] = latency
-    return {
-        "role": "tool",
-        "operation_id": None,
-        "tool_calls": [{"_kind": "audit", "invocation": invocation}],
-        "created_at": "2026-01-01T00:00:06+00:00",
-    }
+def tool_row(*, latency: int) -> dict[str, Any]:
+    return listed_tool_row(
+        "upsert_node-1",
+        "upsert_node",
+        {
+            "id": "step",
+            "node_type": "transform",
+            "description": "argument text",
+            "plugin": "passthrough",
+            "input": "raw",
+            "on_success": "out",
+            "on_error": "discard",
+            "options": {},
+        },
+        timing=(datetime.fromisoformat("2026-01-01T00:00:05+00:00"), datetime.fromisoformat("2026-01-01T00:00:07+00:00"), latency),
+    )
 
 
-def test_timed_tool_rows_give_tool_time_and_the_server_time_outside_provider_and_tool_calls() -> None:
+@pytest.mark.parametrize("conflict", ["other_call", "other_name", "duplicate_result", "duplicate_call"])
+def test_turn_refuses_timing_that_does_not_match_one_assistant_call(conflict: str) -> None:
+    requested = tool("upsert_node", "applied")
+    timed = tool_row(latency=1999)
+    calls = [requested]
+    results = [timed]
+    if conflict == "other_call":
+        calls = [tool("remove_node", "applied")]
+    elif conflict == "other_name":
+        requested["function"]["name"] = "remove_node"
+    elif conflict == "duplicate_result":
+        calls.append(tool("remove_node", "applied"))
+        results.append(timed)
+    else:
+        calls.append(requested)
+    turn = rows(tools=calls)
+    turn[2:2] = results
+    with pytest.raises(OperationFailed) as caught:
+        turn_evidence(turn, OP, shed_before=None)
+    assert "upsert_node-1" not in str(caught.value)
+
+
+@pytest.mark.parametrize("latency", [2000, 1999])
+def test_timed_tool_rows_give_tool_time_and_the_server_time_outside_provider_and_tool_calls(latency: int) -> None:
     turn = rows(call("2026-01-01T00:00:01+00:00", "2026-01-01T00:00:04+00:00", 3000), tools=[tool("upsert_node", "applied")])
-    turn.insert(2, tool_row("upsert_node", "2026-01-01T00:00:05+00:00", "2026-01-01T00:00:07+00:00"))
+    turn.insert(2, tool_row(latency=latency))
     evidence = turn_evidence(turn, OP, shed_before=None)
-    assert evidence["tool_timings"] == [{"tool": "upsert_node", "status": "success", "latency_ms": 2000}]
+    assert evidence["tool_timings"] == [{"tool": "upsert_node", "status": "success", "latency_ms": latency}]
     assert evidence["tool_timings_complete"] is True
     assert evidence["tool_busy_ms"] == 2000
     # span 10 s - provider 3 s - tool 2 s
@@ -276,21 +303,84 @@ def test_timed_tool_rows_give_tool_time_and_the_server_time_outside_provider_and
     assert evidence["server_ms"] == 7000
     assert "argument text" not in repr(evidence)
     assert "result text" not in repr(evidence)
+    assert "arguments_canonical" not in repr(evidence)
+    assert "result_canonical" not in repr(evidence)
 
 
-def test_a_tool_call_without_a_timed_record_leaves_tool_time_unknown_rather_than_zero() -> None:
+@pytest.mark.parametrize("primary_row", [False, True], ids=["no-row", "primary-row"])
+def test_a_tool_call_without_a_timed_record_leaves_tool_time_unknown_rather_than_zero(primary_row: bool) -> None:
     # Two calls, one timed record: the primary tool row of the other carries no timing.
     turn = rows(
         call("2026-01-01T00:00:01+00:00", "2026-01-01T00:00:04+00:00", 3000),
         tools=[tool("upsert_node", "applied"), tool("remove_node", "applied")],
     )
-    turn.insert(2, tool_row("upsert_node", "2026-01-01T00:00:05+00:00", "2026-01-01T00:00:07+00:00", latency=1999))
+    turn.insert(2, tool_row(latency=1999))
+    if primary_row:
+        turn.insert(3, {"role": "tool", "tool_call_id": "remove_node-1", "operation_id": None, "tool_calls": None})
     evidence = turn_evidence(turn, OP, shed_before=None)
     assert evidence["tool_timings"] == [{"tool": "upsert_node", "status": "success", "latency_ms": 1999}]
     assert evidence["tool_timings_complete"] is False
     assert evidence["tool_busy_ms"] is None
     assert evidence["server_ms_outside_provider_and_tools"] is None
     assert evidence["server_ms"] == 7000
+
+
+@pytest.mark.parametrize(
+    "corruption",
+    [
+        "missing_display",
+        "missing_latency",
+        "bool_latency",
+        "negative_latency",
+        "null_start",
+        "bad_finish",
+        "naive_start",
+        "reversed_interval",
+        "bad_status",
+        "changed_arguments",
+        "wrong_call",
+        "multiple_claims",
+        "missing_record",
+    ],
+)
+def test_malformed_claimed_invocation_refuses_turn_timing_without_echoing_values(corruption: str) -> None:
+    turn = rows(tools=[tool("upsert_node", "applied")])
+    row = tool_row(latency=1999)
+    turn.insert(2, row)
+    envelope = row["tool_calls"][0]
+    invocation = envelope["invocation"]
+    canary = "unexpected-record-value"
+    if corruption == "missing_display":
+        del invocation["display_result_variant"]
+    elif corruption == "missing_latency":
+        del invocation["latency_ms"]
+    elif corruption == "bool_latency":
+        invocation["latency_ms"] = True
+    elif corruption == "negative_latency":
+        invocation["latency_ms"] = -1
+    elif corruption == "null_start":
+        invocation["started_at"] = None
+    elif corruption == "bad_finish":
+        invocation["finished_at"] = canary
+    elif corruption == "naive_start":
+        invocation["started_at"] = "2026-01-01T00:00:05"
+    elif corruption == "reversed_interval":
+        invocation["started_at"] = "2026-01-01T00:00:08+00:00"
+    elif corruption == "bad_status":
+        invocation["status"] = canary
+    elif corruption == "changed_arguments":
+        invocation["arguments_canonical"] = canary
+    elif corruption == "wrong_call":
+        invocation["tool_call_id"] = canary
+    elif corruption == "multiple_claims":
+        row["tool_calls"].append(envelope)
+    else:
+        del envelope["invocation"]
+    with pytest.raises(OperationFailed) as caught:
+        turn_evidence(turn, OP, shed_before=None)
+    message = str(caught.value)
+    assert message and canary not in message
+    assert "argument text" not in message and "result text" not in message
 
 
 def test_a_turns_output_tokens_are_the_sum_of_its_calls_completion_tokens() -> None:

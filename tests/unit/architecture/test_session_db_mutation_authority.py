@@ -6521,6 +6521,18 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         None,
         connection_escape=True,
     ),
+    # After rollback, the Landscape handle is forwarded to the recovery
+    # event SELECT, then used to verify the caller's run_workers role.
+    WriterIdentity(
+        "src/elspeth/core/landscape/scheduler/dispositions.py",
+        "SchedulerDispositionRepository._verify_disposition_loss",
+        "<non-session-write-connection>",
+        "write_connection",
+        "b371c73610da4c96",
+        1,
+        None,
+        connection_escape=True,
+    ),
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/group_losses.py",
         "GroupLossRepository.has_pending_coalesce_sibling",
@@ -7868,11 +7880,15 @@ class _ProductionWriterCollector(ast.NodeVisitor):
         return annotations[0] if len(annotations) == 1 else None
 
     def _is_local_session_setting(self, statement: ast.expr | None, *, use: ast.AST) -> bool:
-        """Every text the statement can hold is ``SET LOCAL <allowlisted setting> = <literal>``."""
+        """Only the reviewed transaction isolation statement or allowlisted SET LOCAL timeouts."""
 
         texts = self._literal_statement_texts(statement, use=use)
         if texts is None:
             return False
+        # Payload retention checks take one PostgreSQL snapshot. This
+        # statement only sets isolation for the current transaction.
+        if texts == ["SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"]:
+            return True
         matches = [_SESSION_LOCAL_SETTING_STATEMENT.fullmatch(text.strip()) for text in texts]
         return bool(matches) and all(match is not None and match.group("setting").lower() in _SESSION_LOCAL_SETTINGS for match in matches)
 
@@ -9910,7 +9926,11 @@ class _ProductionWriterCollector(ast.NodeVisitor):
                     and self._is_obviously_read_only_statement(func.value, use=use, visited=visited)
                     and all(self._is_obviously_read_only_statement(arg, use=use, visited=visited) for arg in expression.args)
                 )
-            if isinstance(func, ast.Attribute) and func.attr in _TRANSPARENT_SQLALCHEMY_STATEMENT_METHODS:
+            # Follow outerjoin_from only to prove an existing SELECT. Its
+            # receiver alone does not establish the joined tables' domain.
+            if isinstance(func, ast.Attribute) and (
+                func.attr == "outerjoin_from" or func.attr in _TRANSPARENT_SQLALCHEMY_STATEMENT_METHODS
+            ):
                 return self._is_obviously_read_only_statement(func.value, use=use, visited=visited)
             return self._private_helper_returns_only_read_only_statements(expression, visited=visited)
         if isinstance(expression, ast.Constant) and isinstance(expression.value, str):
@@ -21650,6 +21670,26 @@ def test_non_session_connection_manifest_is_bidirectional_and_exact() -> None:
     assert inventory_drift([replacement], [reviewed]) == ([replacement], [reviewed])
 
 
+def test_disposition_recovery_connection_review_is_bound_to_the_evidence_read(tmp_path: Path) -> None:
+    path = "src/elspeth/core/landscape/scheduler/dispositions.py"
+    symbol = "SchedulerDispositionRepository._verify_disposition_loss"
+    root = _repo_root()
+    live = [site for site in scan_production_writers([root / path], anchor=root) if site.symbol == symbol]
+    reviewed = [site for site in _REVIEWED_NON_SESSION_CONNECTIONS if site.path == path and site.symbol == symbol]
+    assert len(live) == 1
+    assert live == reviewed
+
+    source = (root / path).read_text(encoding="utf-8")
+    target = tmp_path / path
+    target.parent.mkdir(parents=True)
+    needle = "self._events.recovery_event_for_previous_work_item(conn,"
+    assert source.count(needle) == 1
+    target.write_text(source.replace(needle, "self._events.unreviewed(conn,"), encoding="utf-8")
+    changed = [site for site in scan_production_writers([target], anchor=tmp_path) if site.symbol == symbol]
+    assert len(changed) == 1
+    assert inventory_drift(changed, reviewed) == (changed, reviewed)
+
+
 def test_live_connection_domain_classification_is_exact() -> None:
     export_read_transaction = WriterIdentity(
         "src/elspeth/core/landscape/export_read_model.py",
@@ -21661,7 +21701,7 @@ def test_live_connection_domain_classification_is_exact() -> None:
         None,
         connection_escape=True,
     )
-    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 63
+    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 64
     assert export_read_transaction in _REVIEWED_NON_SESSION_CONNECTIONS
     expected_session_reachable: tuple[WriterIdentity, ...] = (
         WriterIdentity(
@@ -23782,6 +23822,47 @@ def test_local_session_settings_use_a_closed_allowlist_and_every_other_form_is_u
         }
     )
     assert {setting.islower() for setting in _SESSION_LOCAL_SETTINGS} == {True}
+
+
+def test_payload_snapshot_reads_do_not_admit_other_settings_or_opaque_statements(tmp_path: Path) -> None:
+    source = tmp_path / "snapshot.py"
+    source.write_text(
+        textwrap.dedent(
+            """\
+            from sqlalchemy import select, text
+
+            def snapshot(conn):
+                conn.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+                headers = select(rows).outerjoin_from(rows, holders, predicate).outerjoin(publications, predicate)
+                conn.execute(headers.execution_options(yield_per=100))
+
+            def other_isolation(conn):
+                conn.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
+
+            def session_default(conn):
+                conn.execute(text("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+
+            def trailing(conn):
+                conn.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; TRUNCATE audit_access_log"))
+
+            def computed(conn, level):
+                conn.execute(text(f"SET TRANSACTION ISOLATION LEVEL {level}"))
+
+            def opaque(conn, statement):
+                conn.execute(statement.outerjoin_from(rows, holders, predicate))
+
+            def mixed(conn, statement, flag):
+                headers = select(rows)
+                if flag:
+                    headers = statement
+                conn.execute(headers.outerjoin_from(rows, holders, predicate))
+            """
+        )
+    )
+    sites = scan_production_writers([source], anchor=tmp_path)
+    assert Counter((site.symbol, site.operation) for site in sites) == Counter(
+        (symbol, "unknown_execute") for symbol in ("other_isolation", "session_default", "trailing", "computed", "opaque", "mixed")
+    )
 
 
 def test_readiness_probe_sets_only_an_allowlisted_local_timeout() -> None:

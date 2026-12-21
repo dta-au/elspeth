@@ -23,15 +23,15 @@ from elspeth.core.landscape.schema import (
     run_prompt_inputs_table,
     runs_table,
 )
+from elspeth.core.payload_ledger.permit import cancellation_for_permit, stage_for_permit
 from tests.fixtures.landscape import leader_token_for, make_factory, make_landscape_db
-from tests.fixtures.run_payload_admission import reserve_run_payload
 
 
 def test_exact_permit_retry_does_not_mint_another_leader(tmp_path: Path) -> None:
     with make_landscape_db() as db:
         factory = make_factory(db)
         binding = RunStartPermitBinding("permit-run", "permit-1", 1, "a" * 64)
-        payload = reserve_run_payload(db, tmp_path / "payload", binding.run_id)
+        payload = stage_for_permit(db, root=tmp_path / "payload", permit=binding).admission
         first = factory.run_lifecycle.begin_run({}, "v1", run_id=binding.run_id, run_start_permit=binding, payload_admission=payload)
         with db.engine.connect() as conn:
             before = conn.execute(select(run_coordination_events_table)).all()
@@ -50,13 +50,13 @@ def test_cancel_issued_permit_materializes_once_without_plugins(tmp_path: Path) 
     with make_landscape_db() as db:
         factory = make_factory(db)
         binding = RunStartPermitBinding("cancel-run", "cancel-permit", 1, "c" * 64)
-        payload = reserve_run_payload(db, tmp_path / "payload", binding.run_id, cancellation_id="cancel-before-start")
+        staged = stage_for_permit(db, root=tmp_path / "payload", permit=binding).admission
         with pytest.raises(AuditIntegrityError, match="requires an exact staging disposition"):
             factory.run_lifecycle.materialize_cancelled_permit(
                 binding,
                 {},
                 "v1",
-                payload_admission=replace(payload, mode=PayloadRunMode.RUNNABLE, cancellation_id=None),
+                payload_admission=staged,
                 openrouter_catalog_sha256="a" * 64,
                 openrouter_catalog_source="bundled",
             )
@@ -66,6 +66,8 @@ def test_cancel_issued_permit_materializes_once_without_plugins(tmp_path: Path) 
             assert conn.execute(select(run_coordination_events_table)).all() == []
             assert conn.execute(select(payload_holders_table.c.state)).scalar_one() == PayloadHolderState.STAGING
 
+        payload = cancellation_for_permit(db, root=tmp_path / "payload", permit=binding)
+        assert payload.staging == staged.staging
         first = factory.run_lifecycle.materialize_cancelled_permit(
             binding,
             {},
@@ -98,7 +100,7 @@ def test_successor_cancels_prepared_baseline_under_new_epoch(tmp_path: Path) -> 
     with make_landscape_db() as db:
         factory = make_factory(db)
         binding = RunStartPermitBinding("takeover-run", "takeover-permit", 1, "d" * 64)
-        payload = reserve_run_payload(db, tmp_path / "payload", binding.run_id)
+        payload = stage_for_permit(db, root=tmp_path / "payload", permit=binding).admission
         factory.run_lifecycle.begin_run(
             {},
             "v1",
@@ -137,7 +139,7 @@ def test_cancel_prepared_file_backed_run_keeps_its_prompt_evidence(tmp_path: Pat
     with make_landscape_db() as db:
         factory = make_factory(db)
         binding = RunStartPermitBinding("file-run", "file-permit", 1, "e" * 64)
-        payload = reserve_run_payload(db, tmp_path / "payload", binding.run_id)
+        payload = stage_for_permit(db, root=tmp_path / "payload", permit=binding).admission
         factory.run_lifecycle.begin_run(
             {},
             "v1",
@@ -171,7 +173,7 @@ def test_mismatched_permit_and_configuration_refuse_without_mutation(tmp_path: P
     with make_landscape_db() as db:
         factory = make_factory(db)
         binding = RunStartPermitBinding("permit-run", "permit-1", 1, "a" * 64)
-        payload = reserve_run_payload(db, tmp_path / "payload", binding.run_id)
+        payload = stage_for_permit(db, root=tmp_path / "payload", permit=binding).admission
         factory.run_lifecycle.begin_run({}, "v1", run_id=binding.run_id, run_start_permit=binding, payload_admission=payload)
         with db.engine.connect() as conn:
             before = conn.execute(select(run_coordination_events_table)).all()
@@ -196,7 +198,7 @@ def test_prepared_reset_removes_only_pure_setup_and_refuses_advanced_checkpoint(
     with make_landscape_db() as db:
         factory = make_factory(db)
         binding = RunStartPermitBinding("reset-run", "reset-permit", 1, "e" * 64)
-        payload = reserve_run_payload(db, tmp_path / "payload", binding.run_id)
+        payload = stage_for_permit(db, root=tmp_path / "payload", permit=binding).admission
         factory.run_lifecycle.begin_run({}, "v1", run_id=binding.run_id, run_start_permit=binding, payload_admission=payload)
         token = leader_token_for(db, binding.run_id)
         register_test_node(factory.data_flow, binding.run_id, "pure-node")
@@ -232,7 +234,7 @@ def test_changed_policy_and_source_schema_refuse_exact_permit_retry(tmp_path: Pa
     with make_landscape_db() as db:
         factory = make_factory(db)
         binding = RunStartPermitBinding("policy-run", "policy-permit", 1, "f" * 64)
-        payload = reserve_run_payload(db, tmp_path / "payload", binding.run_id)
+        payload = stage_for_permit(db, root=tmp_path / "payload", permit=binding).admission
         policy = _web_policy_evidence()
         factory.run_lifecycle.begin_run(
             {},
@@ -282,7 +284,7 @@ def test_stale_leader_cannot_change_start_admission_or_setup(verb: str, tmp_path
     with make_landscape_db() as db:
         factory = make_factory(db)
         binding = RunStartPermitBinding("stale-admission", "stale-permit", 1, "a" * 64)
-        payload = reserve_run_payload(db, tmp_path / "payload", binding.run_id)
+        payload = stage_for_permit(db, root=tmp_path / "payload", permit=binding).admission
         factory.run_lifecycle.begin_run({}, "v1", run_id=binding.run_id, run_start_permit=binding, payload_admission=payload)
         stale = leader_token_for(db, binding.run_id)
         register_test_node(factory.data_flow, binding.run_id, "preserved-setup")
@@ -331,7 +333,7 @@ def test_cancel_of_a_prepared_run_that_ends_on_its_own_keeps_the_runs_outcome(
     with make_landscape_db() as db:
         factory = make_factory(db)
         binding = RunStartPermitBinding("owner-ends-run", "owner-ends-permit", 1, "9" * 64)
-        payload = reserve_run_payload(db, tmp_path / "payload", binding.run_id)
+        payload = stage_for_permit(db, root=tmp_path / "payload", permit=binding).admission
         factory.run_lifecycle.begin_run(
             {},
             "v1",
@@ -410,7 +412,7 @@ def test_cancel_of_a_prepared_run_revived_before_its_reread_defers_without_writi
     with make_landscape_db() as db:
         factory = make_factory(db)
         binding = RunStartPermitBinding("revived-run", "revived-permit", 1, "8" * 64)
-        payload = reserve_run_payload(db, tmp_path / "payload", binding.run_id)
+        payload = stage_for_permit(db, root=tmp_path / "payload", permit=binding).admission
         factory.run_lifecycle.begin_run(
             {},
             "v1",

@@ -47,17 +47,18 @@ from elspeth.contracts.composer_llm_audit import (
     ComposerLLMCall,
     ComposerLLMRequestByteSplit,
 )
+from elspeth.contracts.composer_messages import (
+    AssistantMessage,
+    ComposerMessage,
+    SystemMessage,
+    ToolResultMessage,
+    UserMessage,
+    lower_for_provider,
+)
 from elspeth.contracts.composer_progress import ComposerProgressEvent, ComposerProgressSink, ProviderSizeReason
 from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata
 from elspeth.contracts.hashing import stable_hash
-from elspeth.contracts.prompt_guard import (
-    PROMPT_GUARD_CONTENT_PARTS_KEY,
-    PROMPT_GUARD_TRUST_KEY,
-    PromptGuardContentPart,
-    PromptGuardTrust,
-    detach_prompt_guard_evidence,
-    detach_prompt_guard_messages,
-)
+from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardTrust
 from elspeth.contracts.secrets import WebSecretResolver
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.async_workers import run_sync_in_worker
@@ -150,8 +151,6 @@ from elspeth.web.composer.prompts import (
     render_system_prompt,
 )
 from elspeth.web.composer.protocol import (
-    COMPOSER_HISTORY_USER_AUTHORED_KEY,
-    COMPOSER_HISTORY_USER_MESSAGE_ID_KEY,
     ComposerConvergenceError,
     ComposerHistoryMessage,
     ComposerPluginCrashError,
@@ -362,27 +361,27 @@ def _has_quoted_tool_result_fields(wire: dict[str, object]) -> TypeGuard[_Quoted
     )
 
 
-def _reply_only_messages(llm_messages: list[dict[str, Any]], *, turn_evidence: TurnEvidence | None = None) -> list[dict[str, Any]]:
+def _reply_only_messages(llm_messages: list[ComposerMessage], *, turn_evidence: TurnEvidence | None = None) -> list[ComposerMessage]:
     """Retain attributed tool evidence as quoted data when no tools are advertised."""
     # Native thinking belongs to the original complete assistant/tool exchange.
     # The caller's explicit recovery-only palette still controls new actions.
-    native_evidence = detach_prompt_guard_evidence(llm_messages)
-    if any(entry is not None for entry in native_evidence.thinking_parts):
+    projection = lower_for_provider(llm_messages)
+    evidence = projection.evidence
+    if any(entry is not None for entry in evidence.thinking_parts):
         return list(llm_messages)
-    messages: list[dict[str, Any]] = []
-    for historical_message in llm_messages:
-        if historical_message["role"] != "tool" and "tool_calls" not in historical_message:
+    messages: list[ComposerMessage] = []
+    for index, historical_message in enumerate(llm_messages):
+        if not isinstance(historical_message, ToolResultMessage) and not (
+            isinstance(historical_message, AssistantMessage) and historical_message.tool_calls is not None
+        ):
             messages.append(historical_message)
             continue
-        evidence = detach_prompt_guard_evidence([historical_message])
-        wire = evidence.messages[0]
+        wire = projection.messages[index]
         string_parts: dict[JsonPath, tuple[PromptGuardContentPart, ...]] = {}
-        content_parts = evidence.content_parts[0]
+        content_parts = evidence.content_parts[index]
         if content_parts is not None:
             string_parts[("content",)] = content_parts
-        elif evidence.trusted_message_indexes and "content" in wire and type(wire["content"]) is str:
-            string_parts[("content",)] = (PromptGuardContentPart(wire["content"], historical_message[PROMPT_GUARD_TRUST_KEY]),)
-        arguments = evidence.tool_argument_parts[0]
+        arguments = evidence.tool_argument_parts[index]
         if arguments is not None:
             for entry in arguments:
                 string_parts[("tool_calls", entry.tool_call_index, "function", "arguments")] = entry.parts
@@ -393,18 +392,20 @@ def _reply_only_messages(llm_messages: list[dict[str, Any]], *, turn_evidence: T
             *json_content_parts(serialized, ensure_ascii=False, sort_keys=True, string_parts=string_parts),
             PromptGuardContentPart(suffix),
         )
-        quoted_role = "user" if historical_message["role"] == "tool" else historical_message["role"]
         quoted_content = _REPLY_ONLY_HISTORY_PREFIX + serialized + suffix
-        if turn_evidence is not None and wire["role"] == "tool":
+        if turn_evidence is not None and isinstance(historical_message, ToolResultMessage):
             if not _has_quoted_tool_result_fields(wire):
                 raise AuditIntegrityError("Quoted tool result requires an exact string call ID and content")
             turn_evidence.register_quoted_inspection(
                 tool_call_id=wire["tool_call_id"],
                 original_content=wire["content"],
-                quoted_role=quoted_role,
+                quoted_role="user",
                 quoted_content=quoted_content,
             )
-        messages.append({"role": quoted_role, "content": quoted_content, PROMPT_GUARD_CONTENT_PARTS_KEY: quoted_parts})
+        if isinstance(historical_message, ToolResultMessage):
+            messages.append(UserMessage(quoted_content, content_parts=quoted_parts))
+        else:
+            messages.append(AssistantMessage(quoted_content, content_parts=quoted_parts))
     return messages
 
 
@@ -420,7 +421,7 @@ _REPLY_STAGE_INSTRUCTION: Final[str] = (
 )
 
 
-def _reply_stage_messages(llm_messages: list[dict[str, Any]], *, turn_evidence: TurnEvidence | None = None) -> list[dict[str, Any]]:
+def _reply_stage_messages(llm_messages: list[ComposerMessage], *, turn_evidence: TurnEvidence | None = None) -> list[ComposerMessage]:
     """The reply stage's provider request for the loop's messages.
 
     A reply stage advertises no authoring tools, so its request carries each
@@ -429,7 +430,7 @@ def _reply_stage_messages(llm_messages: list[dict[str, Any]], *, turn_evidence: 
     """
     return [
         *_reply_only_messages(llm_messages, turn_evidence=turn_evidence),
-        {"role": "system", PROMPT_GUARD_TRUST_KEY: PromptGuardTrust.INSTRUCTION, "content": _REPLY_STAGE_INSTRUCTION},
+        SystemMessage(_REPLY_STAGE_INSTRUCTION, trust=PromptGuardTrust.INSTRUCTION),
     ]
 
 
@@ -617,18 +618,16 @@ def _chat_ingress_inputs_for_compose(
     """Carry exact, durable human input evidence through mid-turn state writes."""
     inputs: list[ChatIngressInput] = []
     for history_message in messages:
-        if type(history_message) is not dict:
-            raise InvariantError("composer chat history entries must be exact dictionaries")
-        if COMPOSER_HISTORY_USER_AUTHORED_KEY not in history_message:
+        if type(history_message) not in (UserMessage, AssistantMessage, SystemMessage):
+            raise InvariantError("composer chat history entries must be owned messages")
+        if type(history_message) is not UserMessage or not history_message.user_authored:
             continue
-        if history_message[COMPOSER_HISTORY_USER_AUTHORED_KEY] is not True or history_message["role"] != "user":
-            raise InvariantError("composer user-authorship marker is malformed")
-        if COMPOSER_HISTORY_USER_MESSAGE_ID_KEY not in history_message:
+        if history_message.user_message_id is None:
             raise AuditIntegrityError("persisted human chat history is missing its message id")
         inputs.append(
             chat_ingress_input(
-                history_message[COMPOSER_HISTORY_USER_MESSAGE_ID_KEY],
-                history_message["content"],
+                history_message.user_message_id,
+                history_message.content,
                 own_compartment_id=own_compartment_id,
             )
         )
@@ -1254,19 +1253,18 @@ class ComposerServiceImpl:
         with composer_quota_scope(self._require_sessions_service(), session_operation_context), prompt_guard_user_scope(message):
             completion = await self._provider_gateway._call_llm_with_audit(
                 [
-                    {
-                        "role": "system",
-                        PROMPT_GUARD_TRUST_KEY: PromptGuardTrust.INSTRUCTION,
-                        "content": (
+                    SystemMessage(
+                        content=(
                             "The saved graph could not be decoded. Its payload is unavailable and must not be inferred. "
                             "Choose exactly one terminal recovery control and communicate with the user. "
                             "reset_to_safe_checkpoint restores an editable checkpoint, or an empty authoring state when none exists. "
                             "Saving or capturing the broken graph is not required. Do not claim recovery succeeded before the "
                             "server receipt. Restoration is not execution readiness and does not undo external effects."
                         ),
-                    },
-                    {"role": "user", "content": recovery_context_message(recovery_context)},
-                    {"role": "user", "content": message},
+                        trust=PromptGuardTrust.INSTRUCTION,
+                    ),
+                    UserMessage(recovery_context_message(recovery_context)),
+                    UserMessage(message),
                 ],
                 recovery_tool_definitions(self._planner_dialect),
                 timeout=remaining,
@@ -1617,7 +1615,7 @@ class ComposerServiceImpl:
     async def _prepare_primary_delivery(
         self,
         *,
-        messages: list[dict[str, Any]],
+        messages: list[ComposerMessage],
         tools: list[dict[str, Any]],
         recorder: BufferingRecorder,
         turn_evidence: TurnEvidence | None,
@@ -1630,7 +1628,7 @@ class ComposerServiceImpl:
         progress: ComposerProgressSink | None,
         reply_stage: bool = False,
         shed_all_history: bool = False,
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], BlobDeliveryAttempt | None, ComposerContextBudgetRecord]:
+    ) -> tuple[list[ComposerMessage], list[dict[str, Any]], BlobDeliveryAttempt | None, ComposerContextBudgetRecord]:
         """Freeze the selected input, fit it to the context budget, and derive the gateway's exact marked hash.
 
         Shedding is applied to the copy before cache markers are added, so the
@@ -1719,7 +1717,7 @@ class ComposerServiceImpl:
         delivery = None
         if turn_evidence is not None:
             delivery = turn_evidence.prepare_delivery(
-                detach_prompt_guard_messages(marked_messages)[0],
+                lower_for_provider(marked_messages).messages,
                 previous_calls=recorder.llm_calls,
                 tools=marked_tools or None,
                 scope="primary",
@@ -1731,14 +1729,14 @@ class ComposerServiceImpl:
     def _shed_to_context_budget(
         self,
         *,
-        messages: list[dict[str, Any]],
+        messages: list[ComposerMessage],
         tools: list[dict[str, Any]],
         frame: _ContextBudgetFrame,
         recorder: BufferingRecorder,
         refusal_scope: _ContextBudgetRefusalScope,
         reply_stage: bool = False,
         shed_all_history: bool = False,
-    ) -> tuple[list[dict[str, Any]], ComposerContextBudgetRecord, float]:
+    ) -> tuple[list[ComposerMessage], ComposerContextBudgetRecord, float]:
         """Label the request's segments, decide, and apply the decision to ``messages`` (a private copy).
 
         Returns the fitted loop messages, the record of the decision, and the
@@ -1759,7 +1757,7 @@ class ComposerServiceImpl:
         from elspeth.web.composer.llm_response_parsing import apply_anthropic_cache_markers, supports_anthropic_prompt_cache_markers
 
         state_index = frame.state_index
-        if len(messages) < state_index + 2 or messages[state_index]["content"] != frame.state_message_content:
+        if len(messages) < state_index + 2 or messages[state_index].content != frame.state_message_content:
             raise InvariantError("compose-loop request does not have the layout its context budget frame describes")
         # Savings are wire bytes: a history message's whole canonical JSON (its
         # separator is not counted).
@@ -1890,7 +1888,7 @@ class ComposerServiceImpl:
             if f"history:{chat_index}" in shed
         }
         shed_kinds = [frame.history_entries[index - _CONTEXT_BUDGET_HISTORY_START][1] for index in shed_history_positions]
-        applied: list[dict[str, Any]] = []
+        applied: list[ComposerMessage] = []
         for index, message in enumerate(messages):
             if index in shed_history_positions:
                 continue
@@ -1978,7 +1976,7 @@ class ComposerServiceImpl:
     async def _call_model_turn(
         self,
         *,
-        llm_messages: list[dict[str, Any]],
+        llm_messages: list[ComposerMessage],
         tools: list[dict[str, Any]],
         state: CompositionState,
         initial_version: int,
@@ -2196,7 +2194,7 @@ class ComposerServiceImpl:
         state: CompositionState,
         last_validation: ValidationSummary | None,
         last_runtime_preflight: ValidationResult | None,
-        llm_messages: list[dict[str, Any]],
+        llm_messages: list[ComposerMessage],
         recorder: BufferingRecorder,
         anti_anchor: AntiAnchorTracker,
         discovery_cache: dict[str, _CachedDiscoveryPayload],
@@ -2306,7 +2304,7 @@ class ComposerServiceImpl:
         dispatch: _DispatchOutcome,
         turn_evidence: TurnEvidence,
         persist: _PersistOutcome,
-        llm_messages: list[dict[str, Any]],
+        llm_messages: list[ComposerMessage],
         tools: list[dict[str, Any]],
         recorder: BufferingRecorder,
         anti_anchor: AntiAnchorTracker,
@@ -2453,7 +2451,7 @@ class ComposerServiceImpl:
                     session_operation_context=session_operation_context,
                 )
             anti_anchor.consume_fire()
-            llm_messages.append({"role": "user", "content": hint_text})
+            llm_messages.append(UserMessage(hint_text))
             is_drift_hint = "with different arguments" in hint_text or "sending different arguments" in hint_text
             await emit_progress(
                 progress,
@@ -2710,7 +2708,10 @@ class ComposerServiceImpl:
                             reply = reply_completion.message
                             if _reply_only_protocol_echo(
                                 reply.content or "",
-                                history_has_tool_protocol=any(row["role"] == "tool" or "tool_calls" in row for row in llm_messages),
+                                history_has_tool_protocol=any(
+                                    isinstance(row, ToolResultMessage) or (isinstance(row, AssistantMessage) and row.tool_calls is not None)
+                                    for row in llm_messages
+                                ),
                                 user_message=message,
                             ):
                                 reply = None
@@ -3170,10 +3171,10 @@ class ComposerServiceImpl:
         turn_evidence.transcript.begin_messages(llm_messages)
         tools = composer_loop_tool_definitions(self._planner_dialect)
         if recovery_context is not None:
-            llm_messages.append({"role": "system", "content": recovery_context_message(recovery_context)})
+            llm_messages.append(SystemMessage(recovery_context_message(recovery_context)))
         if retained_operation_context is not None:
             retained_operation_context.validate_for(session_id=session_id, actor_user_id=user_id)
-        llm_messages.append({"role": "system", "content": retained_operation_context_message(retained_operation_context)})
+        llm_messages.append(SystemMessage(retained_operation_context_message(retained_operation_context)))
         # Per-call audit recorder. Surfaced on ComposerResult and on
         # the three partial-state-carrier exceptions so the route handler
         # always has the per-call decision trail — including failure paths.
@@ -3377,7 +3378,7 @@ class ComposerServiceImpl:
                 superseded_reply_index: int | None = None
                 if superseded_reply.strip():
                     superseded_reply_index = len(llm_messages)
-                    llm_messages.append({"role": "assistant", "content": superseded_reply})
+                    llm_messages.append(AssistantMessage(superseded_reply))
                 terminate = await self._completion._try_terminate_no_tools(
                     assistant_message=call_model.completion.message,
                     turn_evidence=turn_evidence,
@@ -3970,7 +3971,7 @@ class ComposerServiceImpl:
         user_id: str | None = None,
         plugin_snapshot: PluginAvailabilitySnapshot | None = None,
         policy_catalog: PolicyCatalogView | None = None,
-    ) -> list[dict[str, Any]]:
+    ) -> list[ComposerMessage]:
         """Build the message list. Returns a NEW list on every call.
 
         This is critical: the tool-use loop appends to this list during
@@ -4014,7 +4015,7 @@ class ComposerServiceImpl:
         self,
         *,
         chat_history: list[ComposerHistoryMessage],
-        llm_messages: list[dict[str, Any]],
+        llm_messages: list[ComposerMessage],
         state: CompositionState,
         session_id: str | None,
         plugin_snapshot: PluginAvailabilitySnapshot,
@@ -4032,18 +4033,19 @@ class ComposerServiceImpl:
         for chat_index in history_message_indices(chat_history):
             history_message = chat_history[chat_index]
             kind: SheddableKind | None = None
-            if COMPOSER_HISTORY_USER_AUTHORED_KEY in history_message:
-                if history_message[COMPOSER_HISTORY_USER_AUTHORED_KEY] is not True or history_message["role"] != "user":
-                    raise InvariantError("composer user-authorship marker is malformed")
+            if type(history_message) is UserMessage and history_message.user_authored:
                 kind = SheddableKind.USER_REQUEST
-            elif history_message["role"] == "assistant":
+            elif type(history_message) is AssistantMessage:
                 kind = SheddableKind.ASSISTANT_PROSE
             entries.append((chat_index, kind))
         state_index = _CONTEXT_BUDGET_HISTORY_START + len(entries)
+        state_message = llm_messages[state_index]
+        if not isinstance(state_message, UserMessage):
+            raise InvariantError("compose-loop state context requires a user message")
         return _ContextBudgetFrame(
             history=history,
             history_entries=tuple(entries),
-            state_message_content=llm_messages[state_index]["content"],
+            state_message_content=state_message.content,
             state=state,
             policy_catalog=policy_catalog,
             plugin_snapshot=plugin_snapshot,
@@ -4059,7 +4061,7 @@ class ComposerServiceImpl:
 
     async def _call_llm_before_deadline(
         self,
-        messages: list[dict[str, Any]],
+        messages: list[ComposerMessage],
         tools: list[dict[str, Any]],
         state: CompositionState,
         initial_version: int,

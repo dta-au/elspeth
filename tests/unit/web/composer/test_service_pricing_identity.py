@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 from litellm import ModelResponse, Usage
 
+from elspeth.contracts.composer_messages import UserMessage
 from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.composer import provider_gateway
 from elspeth.web.composer.audit import BufferingRecorder, llm_call_audit_envelope
@@ -51,9 +52,9 @@ async def test_direct_service_call_uses_role_pricing_identity(tmp_path: Path, mo
     if surface == "advisor":
         await service._advisor_checkpoint._call_advisor_with_audit(advisor_request(problem_summary="stuck"), recorder=recorder)
     elif surface == "text":
-        await service._provider_gateway._call_text_llm_with_audit([{"role": "user", "content": "Explain."}], timeout=5.0, recorder=recorder)
+        await service._provider_gateway._call_text_llm_with_audit([UserMessage("Explain.")], timeout=5.0, recorder=recorder)
     else:
-        await service._provider_gateway._call_llm_with_audit([{"role": "user", "content": "Explain."}], [], timeout=5.0, recorder=recorder)
+        await service._provider_gateway._call_llm_with_audit([UserMessage("Explain.")], [], timeout=5.0, recorder=recorder)
     routing_model = "openai/advisor-datazone" if surface == "advisor" else "openai/primary-datazone"
     assert len(requests) == 1
     assert requests[0]["model"] == routing_model
@@ -112,13 +113,13 @@ async def test_malformed_completion_withholds_reasoning_before_audit(
             )
         elif surface == "text":
             await service._provider_gateway._call_text_llm_with_audit(
-                [{"role": "user", "content": "Explain."}],
+                [UserMessage("Explain.")],
                 timeout=5.0,
                 recorder=recorder,
             )
         else:
             await service._provider_gateway._call_llm_with_audit(
-                [{"role": "user", "content": "Explain."}],
+                [UserMessage("Explain.")],
                 [],
                 timeout=5.0,
                 recorder=recorder,
@@ -189,7 +190,7 @@ async def test_diagnostics_malformed_response_credential_metadata_is_refused_bef
 
     with pytest.raises(CredentialMaterialRefused) as caught:
         await service._provider_gateway._call_text_llm_with_audit(
-            [{"role": "user", "content": "Explain."}],
+            [UserMessage("Explain.")],
             timeout=5.0,
             recorder=recorder,
         )
@@ -237,7 +238,7 @@ async def test_diagnostics_malformed_response_preserves_ordinary_metadata(
 
     with pytest.raises(provider_gateway._MalformedLLMResponseError):
         await service._provider_gateway._call_text_llm_with_audit(
-            [{"role": "user", "content": "Explain."}],
+            [UserMessage("Explain.")],
             timeout=5.0,
             recorder=recorder,
         )

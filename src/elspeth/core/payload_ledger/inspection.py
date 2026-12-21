@@ -46,6 +46,22 @@ def run_is_marked(db: LandscapeDB, run_id: str) -> bool:
         return conn.scalar(select(r.payloads_purged_at).where(r.run_id == run_id)) is not None
 
 
+def run_requires_payload_binding(db: LandscapeDB, run_id: str) -> bool:
+    """Select recovery storage from the immutable admission, never a count of pending attempts.
+
+    The replacement leader checks the binding and displaced claims under lock.
+    A follower may still submit a claim between this read and that transaction.
+    """
+    r = runs_table.c
+    with db.read_only_connection() as conn:
+        mode = conn.scalar(select(r.payload_mode).where(r.run_id == run_id))
+    if mode == PayloadRunMode.RUNNABLE:
+        return True
+    if mode in (PayloadRunMode.AUDIT_ONLY, PayloadRunMode.CANCELLED):
+        return False
+    raise PayloadBindingError("Recovery requires a run with a recorded payload admission")
+
+
 class DiagnosticPayloadStore:
     """A read-only adapter for the PayloadStore expected by Landscape queries."""
 

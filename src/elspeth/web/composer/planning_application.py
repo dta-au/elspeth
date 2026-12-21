@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
 from elspeth.contracts.composer_audit import ComposerToolInvocation
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ToolContractDialect
+from elspeth.contracts.composer_messages import AssistantMessage, SystemMessage, UserMessage
 from elspeth.contracts.composer_planner_audit import ComposerPlannerAttempt
 from elspeth.contracts.composer_progress import ComposerProgressSink
 from elspeth.contracts.errors import AuditIntegrityError
@@ -86,7 +87,6 @@ from elspeth.web.composer.prompt_guard import PromptGuardMount, PromptGuardRefus
 from elspeth.web.composer.prompts import SYSTEM_PROMPT, project_server_owned_option_metadata
 from elspeth.web.composer.proposals import build_tool_proposal_summary
 from elspeth.web.composer.protocol import (
-    COMPOSER_HISTORY_USER_AUTHORED_KEY,
     PIPELINE_STAGED_AUTO_COMMIT_MESSAGE,
     PIPELINE_STAGED_REVIEW_FINDINGS_MESSAGE,
     PIPELINE_STAGED_REVIEW_MESSAGE,
@@ -207,25 +207,20 @@ def _freeform_planner_conversation_context(
     prior_requests: list[PlannerPriorUserRequest] = []
     prior_assistant_messages: list[PlannerPriorAssistantMessage] = []
     for history_index, history_message in enumerate(messages):
-        if type(history_message) is not dict:
-            raise InvariantError("composer chat history entries must be exact dictionaries")
-        # The marker is NotRequired[Literal[True]] (protocol.py): ABSENT is the
-        # legitimate assistant-entry state, but any PRESENT value that is not
-        # exactly True — including None — is a broken first-party contract and
-        # must crash, so membership and value are checked separately rather
-        # than letting a `.get()` default fold present-but-invalid into absent.
-        if COMPOSER_HISTORY_USER_AUTHORED_KEY not in history_message:
-            if history_message["role"] == "assistant":
-                content = history_message["content"]
-                if type(content) is not str:
-                    raise InvariantError("composer assistant chat history content must be an exact string")
-                if content.strip():
-                    prior_assistant_messages.append(PlannerPriorAssistantMessage(history_index=history_index, content=content))
+        if type(history_message) is AssistantMessage:
+            content = history_message.content
+            if type(content) is not str:
+                raise InvariantError("composer assistant chat history content must be an exact string")
+            if content.strip():
+                prior_assistant_messages.append(PlannerPriorAssistantMessage(history_index=history_index, content=content))
             continue
-        authorship = history_message[COMPOSER_HISTORY_USER_AUTHORED_KEY]
-        if authorship is not True or "role" not in history_message or history_message["role"] != "user":
-            raise InvariantError("composer user-authorship marker is malformed")
-        content = history_message["content"] if "content" in history_message else None
+        if type(history_message) is SystemMessage:
+            continue
+        if type(history_message) is not UserMessage:
+            raise InvariantError("composer chat history entries must be owned messages")
+        if not history_message.user_authored:
+            continue
+        content = history_message.content
         if type(content) is not str or not content.strip():
             raise InvariantError("composer user chat history content must be a non-empty exact string")
         prior_requests.append(PlannerPriorUserRequest(history_index=history_index, content=content))

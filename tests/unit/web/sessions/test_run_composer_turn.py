@@ -35,6 +35,7 @@ from structlog.testing import capture_logs
 
 from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
+from elspeth.contracts.composer_messages import AssistantMessage, UserMessage, lower_for_provider
 from elspeth.contracts.composer_planner_audit import ComposerPlannerCode
 from elspeth.contracts.composer_progress import ComposerProgressEvent, ComposerProgressSink
 from elspeth.contracts.errors import AuditIntegrityError
@@ -1201,7 +1202,7 @@ async def test_actual_planner_decline_review_shares_call_budget_and_saved_termin
     assert bool(private) is (not admitted)
     if private:
         assert private[-1]["origin"] == "advisor_publication_withheld"
-        assert candidate not in json.dumps(_helpers._composer_chat_history(rows))
+        assert candidate not in json.dumps(lower_for_provider(_helpers._composer_chat_history(rows)).messages)
     passes = [
         envelope
         for row in rows
@@ -1400,7 +1401,7 @@ async def test_actual_inspection_review_controls_public_and_saved_equivalence_cl
         assert matching_calls[0]["status"] == "success"
     if not admit:
         assert "withheld" in response.message.content.lower()
-        assert candidate not in json.dumps(_helpers._composer_chat_history(rows))
+        assert candidate not in json.dumps(lower_for_provider(_helpers._composer_chat_history(rows)).messages)
 
 
 _EXTRA_ROUND_FIRST_REPLY = "FIRST_ADMITTED_REPLY: I renamed the pipeline as requested."
@@ -1893,7 +1894,7 @@ async def test_actual_proof_exhaustion_reviews_or_withholds_public_and_saved_can
     assert bool(withheld) is (not admitted)
     if not admitted:
         assert "Saved" in response.message.content or "saved" in response.message.content
-        assert candidate not in json.dumps(_helpers._composer_chat_history(rows))
+        assert candidate not in json.dumps(lower_for_provider(_helpers._composer_chat_history(rows)).messages)
 
 
 @pytest.mark.asyncio
@@ -3441,8 +3442,8 @@ async def test_detached_retry_preserves_partial_tool_prefix_without_replaying_to
     assert call.kwargs["current_state_id"] == str(state.id)
     assert call.kwargs["user_message_id"] == str(user.id)
     assert call.args[1] == [
-        {"role": "user", "content": user.content, "_elspeth_user_authored": True, "_elspeth_user_message_id": str(user.id)},
-        {"role": "assistant", "content": narration},
+        UserMessage(user.content, user_authored=True, user_message_id=str(user.id)),
+        AssistantMessage(narration),
     ]
     after = await service.get_messages(session.id, limit=None)
     assert after[: len(before)] == before

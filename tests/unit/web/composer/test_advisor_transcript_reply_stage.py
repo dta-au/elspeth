@@ -22,18 +22,26 @@ import pytest
 import structlog
 from sqlalchemy.pool import StaticPool
 
+from elspeth.contracts.composer_messages import (
+    AssistantMessage,
+    ComposerMessage,
+    SystemMessage,
+    ToolCallRecord,
+    ToolResultMessage,
+    UserMessage,
+)
 from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.web.composer import service as service_module
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointOwner
 from elspeth.web.composer.advisor_transcript import AdvisorTranscriptHistory, AdvisorTranscriptOwner
 from elspeth.web.composer.anti_anchor import AntiAnchorTracker
+from elspeth.web.composer.prompt_guard_rendering import json_content_parts
 from elspeth.web.composer.provider_gateway import _BadRequestLLMError
 from elspeth.web.composer.service import (
     _REPLY_ONLY_HISTORY_PREFIX,
     _REPLY_STAGE_INSTRUCTION,
     ComposerAvailability,
 )
-from elspeth.web.composer.tool_result_message import build_tool_result_message
 from elspeth.web.composer.turn_effects import TurnEvidence
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.sessions.engine import create_session_engine
@@ -121,7 +129,7 @@ class _ObservedTurn:
             ]
         )
         self._evidence: list[TurnEvidence] = []
-        self.loop_messages_at_reply_stage: list[list[dict[str, Any]]] = []
+        self.loop_messages_at_reply_stage: list[list[ComposerMessage]] = []
         prepare = self.turn.composer._prepare_primary_delivery
 
         async def _prepare(**kwargs: Any) -> Any:
@@ -297,9 +305,12 @@ async def test_the_transcript_holds_the_loop_messages_and_the_instruction_in_ord
     (loop_messages,) = observed.loop_messages_at_reply_stage
     # The loop's messages after the setup: the retained-history note, then two tool calls with their results.
     current = loop_messages[-5:]
-    assert [message["role"] for message in current] == ["system", "assistant", "tool", "assistant", "tool"]
-    assert [message["role"] for message in loop_messages[:-5]] == ["system", "user", "user", "user"]
-    expected = [(message["role"], _as_reviewed(message["content"])) for message in current]
+    assert [message.role for message in current] == ["system", "assistant", "tool", "assistant", "tool"]
+    assert [message.role for message in loop_messages[:-5]] == ["system", "user", "user", "user"]
+    expected = []
+    for message in current:
+        assert message.content is None or isinstance(message.content, str)
+        expected.append((message.role, _as_reviewed(message.content)))
     expected.append(("system", _REPLY_STAGE_INSTRUCTION))
     assert [(event["role"], event["content"]) for event in observed.events()] == expected
     assert _REPLY_PROSE in result.assistant_message
@@ -420,7 +431,7 @@ async def test_a_message_the_loop_adds_after_the_tool_round_is_a_transcript_even
     # Instrument guards: the tracker was asked after each of the two rounds, and the hint was in the loop's messages.
     assert fired == [0, 1]
     (loop_messages,) = observed.loop_messages_at_reply_stage
-    assert loop_messages[-1] == {"role": "user", "content": _FORCED_HINT}
+    assert loop_messages[-1] == UserMessage(_FORCED_HINT)
     contents = [event["content"] for event in observed.events()]
     assert contents.count(_FORCED_HINT) == 1
     assert contents.index(_FORCED_HINT) == contents.index(_REPLY_STAGE_INSTRUCTION) - 1
@@ -472,6 +483,19 @@ _PLANNER_SHAPED_PROVIDER_JSON = (
 )
 
 
+def _planner_ledger() -> AdvisorTranscriptOwner:
+    setup = [SystemMessage("STATIC SETUP"), UserMessage("rate the pages")]
+    owner = AdvisorTranscriptOwner(request="rate the pages")
+    owner.begin_messages(setup)
+    call = AssistantMessage(None, tool_calls=(ToolCallRecord("call_a", "get_pipeline_state", "{}"),))
+    content = json.dumps({"success": True, "data": {"nodes": 3}})
+    result = ToolResultMessage(
+        "call_a", content, json_content_parts(content), ToolResultOrigin("get_pipeline_state", ToolResultVariant.COMPLETED)
+    )
+    owner.observe_messages([*setup, call, result])
+    return owner
+
+
 def test_control_a_ledger_used_as_the_planner_uses_it_snapshots_to_the_same_values() -> None:
     """The planner shares this ledger and reads ``snapshot()`` with the tool's producing origin.
 
@@ -479,21 +503,7 @@ def test_control_a_ledger_used_as_the_planner_uses_it_snapshots_to_the_same_valu
     loop's messages observed, one provider reply recorded. The four values of
     the snapshot, and of the snapshot with its first event omitted, are fixed.
     """
-    setup = [{"role": "system", "content": "STATIC SETUP"}, {"role": "user", "content": "rate the pages"}]
-    owner = AdvisorTranscriptOwner(request="rate the pages")
-    owner.begin_messages(setup)
-    call = {
-        "role": "assistant",
-        "content": None,
-        "tool_calls": [{"id": "call_a", "type": "function", "function": {"name": "get_pipeline_state", "arguments": "{}"}}],
-    }
-    result = build_tool_result_message(
-        "call_a",
-        json.dumps({"success": True, "data": {"nodes": 3}}),
-        (),
-        ToolResultOrigin("get_pipeline_state", ToolResultVariant.COMPLETED),
-    )
-    owner.observe_messages([*setup, call, result])
+    owner = _planner_ledger()
     owner.record_provider_reply(provider_call_id="planner-call-1", message={"role": "assistant", "content": "Three nodes are wired."})
 
     snapshot = owner.snapshot()
@@ -519,21 +529,7 @@ def test_control_every_ledger_call_the_planner_makes_gives_the_same_values() -> 
     ``admit_provider_reply``. On the snapshot: ``with_request_reference``, ``untrusted_content_parts``,
     ``event_bytes`` and ``event_wire_bytes``.
     """
-    setup = [{"role": "system", "content": "STATIC SETUP"}, {"role": "user", "content": "rate the pages"}]
-    owner = AdvisorTranscriptOwner(request="rate the pages")
-    owner.begin_messages(setup)
-    call = {
-        "role": "assistant",
-        "content": None,
-        "tool_calls": [{"id": "call_a", "type": "function", "function": {"name": "get_pipeline_state", "arguments": "{}"}}],
-    }
-    result = build_tool_result_message(
-        "call_a",
-        json.dumps({"success": True, "data": {"nodes": 3}}),
-        (),
-        ToolResultOrigin("get_pipeline_state", ToolResultVariant.COMPLETED),
-    )
-    owner.observe_messages([*setup, call, result])
+    owner = _planner_ledger()
     owner.record_provider_reply(
         provider_call_id="planner-call-1",
         message={"role": "assistant", "content": "Three nodes are wired."},
@@ -721,7 +717,7 @@ async def test_csv_discovery_hints_match_intercepted_recovery_offer_and_preserve
     ]
     assert len(recovery_requests) == (2 if receiving_path == "recovery_size_retry" else 1)
     if receiving_path == "recovery_size_retry":
-        assert [_history_in(request) for request in recovery_requests] == [[row["content"] for row in history], []]
+        assert [_history_in(request) for request in recovery_requests] == [[row.content for row in history], []]
     assert len(stored_before) == len(recovery_requests)
     for request in recovery_requests:
         _assert_csv_hints_on_sent_offer(request, expected_present=plain_text, expected_absent=inspect_text, expect_quote=True)

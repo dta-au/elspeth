@@ -76,4 +76,4 @@ landscape:
 
 payload_store:
   backend: filesystem
-  base_path: examples/blob_transforms/payloads/offline
+  base_path: examples/blob_transforms/payloads/json_blob

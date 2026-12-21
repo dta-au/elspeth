@@ -91,7 +91,7 @@ from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.blobs import BLOB_CREATORS
 from elspeth.contracts.enums import CreationModality
-from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardToolArgumentParts
+from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence
 from elspeth.core.config import validate_runtime_node_name
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.protocol import CatalogService
@@ -657,12 +657,13 @@ class _FakeComposeLLM:
         *,
         provider_custody: object | None = None,
         credential_state: CompositionState | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> _AdmittedLLMCompletion:
-        del provider_custody, credential_state, prompt_guard_trusted_message_indexes
-        del prompt_guard_content_parts, prompt_guard_tool_argument_parts
+        del provider_custody, credential_state, prompt_guard_evidence
+        return self.take_response()
+
+    def take_response(self) -> _AdmittedLLMCompletion:
+        """Consume a scripted completion, also usable as input to a separate test call."""
         if not self._responses:
             return _admit_composer_llm_completion(_fake_llm_response(content="Done."))
         return _admit_composer_llm_completion(self._responses.pop(0))

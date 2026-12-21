@@ -39,7 +39,7 @@ from elspeth.web.sessions.models import (
     shared_import_files_table,
     shared_imports_table,
 )
-from elspeth.web.sessions.protocol import SessionNotFoundError
+from elspeth.web.sessions.protocol import CompositionStateData, SessionNotFoundError
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.shared_imports import (
@@ -49,9 +49,9 @@ from elspeth.web.sessions.shared_imports import (
     PreparedImport,
     SessionImportRepository,
 )
-from elspeth.web.sessions.state_envelope import envelope_state_column
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.session_fences import fenced_operation_context
 
 _NOW = datetime(2026, 1, 1, tzinfo=UTC)
 _BYTES = b"location\nPerth\n"
@@ -108,8 +108,7 @@ def _session(conn: Connection, user_id: str = "recipient") -> UUID:
     return session_id
 
 
-def _seed(conn: Connection, manifest: CopyManifest, session_id: UUID, *, wrong_digest: bool = False) -> UUID:
-    state_id = uuid4()
+def _copy_state(conn: Connection, manifest: CopyManifest, session_id: UUID, *, wrong_digest: bool) -> CompositionStateData:
     blob_id = str(uuid4())
     digest = sha256(_BYTES).hexdigest()
     conn.execute(
@@ -133,18 +132,30 @@ def _seed(conn: Connection, manifest: CopyManifest, session_id: UUID, *, wrong_d
         "shared_from_state_id": str(manifest.source_state_id),
         "files": [{"sha256": "a" * 64 if wrong_digest else digest, "blob_id": blob_id}],
     }
-    conn.execute(
-        composition_states_table.insert().values(
-            id=str(state_id),
-            session_id=str(session_id),
-            version=1,
+    return CompositionStateData(composer_meta={"shared_import": meta})
+
+
+def _seed(sessions: Engine, manifest: CopyManifest | None, session_id: UUID, *, wrong_digest: bool = False) -> UUID:
+    """Keep the copy, checkpoint and publication atomic. A plain seed leaves the draft unpublished."""
+    service = SessionServiceImpl(sessions, telemetry=build_sessions_telemetry(), log=structlog.get_logger())
+    sid = str(session_id)
+    with (
+        fenced_operation_context(sessions, session_id) as context,
+        service._session_process_locked_begin(sid) as conn,
+        service._session_write_lock(conn, sid),
+    ):
+        state = CompositionStateData() if manifest is None else _copy_state(conn, manifest, session_id, wrong_digest=wrong_digest)
+        state_id = service._insert_composition_checkpoint(
+            conn,
+            session_id=sid,
+            state=state,
             created_at=_NOW,
             provenance="session_seed",
-            composer_meta=envelope_state_column({"shared_import": meta}),
+            session_operation_context=context,
         )
-    )
-    shared_imports.publish_import_on(conn, session_id=str(session_id), seed_id=str(state_id), result_id=str(state_id))
-    return state_id
+        if manifest is not None:
+            shared_imports.publish_import_on(conn, session_id=sid, seed_id=state_id, result_id=state_id)
+    return UUID(state_id)
 
 
 @pytest.fixture
@@ -177,12 +188,8 @@ class ImportCustodyCases:
             if mismatch == "recipient":
                 ensure_test_identity(conn, identity_id="another")
                 conn.execute(sessions_table.update().where(sessions_table.c.id == str(draft)).values(user_id="another"))
-            else:
-                conn.execute(
-                    composition_states_table.insert().values(
-                        id=str(uuid4()), session_id=str(draft), version=1, created_at=_NOW, provenance="session_seed"
-                    )
-                )
+        if mismatch == "already_seeded":
+            _seed(sessions, None, draft)
         with pytest.raises(AuditIntegrityError):
             repo.orphans(limit=2, idle_seconds=60)
         with pytest.raises(AuditIntegrityError):
@@ -205,8 +212,7 @@ class ImportCustodyCases:
         def publish(draft: UUID) -> UUID | None:
             barrier.wait()
             try:
-                with sessions.begin() as conn:
-                    return _seed(conn, copy.manifest, draft)
+                return _seed(sessions, copy.manifest, draft)
             except ImportConflict:
                 return None
 
@@ -286,7 +292,7 @@ class ImportCustodyCases:
         with sessions.begin() as conn:
             session_id = _session(conn)
             shared_imports.attach_import_on(conn, accepted, session_id=session_id)
-            _seed(conn, winner.manifest, session_id)
+        _seed(sessions, winner.manifest, session_id)
         repo.prepare(other)
         assert repo.read_copy(other.manifest) == other
 
@@ -376,11 +382,10 @@ class ImportCustodyCases:
         finally:
             await lease.close()
         assert repository.orphans(limit=1, idle_seconds=60) == (first.id,)
-        with pytest.raises(ImportConflict), sessions.begin() as conn:
-            _seed(conn, copy.manifest, first.id)
+        with pytest.raises(ImportConflict):
+            _seed(sessions, copy.manifest, first.id)
         await service.archive_session(first.id)
-        with sessions.begin() as conn:
-            state_id = _seed(conn, copy.manifest, second.id)
+        state_id = _seed(sessions, copy.manifest, second.id)
         assert {item.id for item in await service.list_sessions("recipient", "local")} == {normal.id, second.id}
         assert (await service.get_session(second.id)).id == second.id
         assert not repository.abandon(accepted, second.id)
@@ -406,14 +411,13 @@ class ImportCustodyCases:
             shared_imports.attach_import_on(conn, accepted, session_id=first)
             second = _session(conn)
             shared_imports.attach_import_on(conn, accepted, session_id=second)
-        with pytest.raises(AuditIntegrityError), sessions.begin() as conn:
-            _seed(conn, manifest, first, wrong_digest=True)
+        with pytest.raises(AuditIntegrityError, match="Shared import provenance differs"):
+            _seed(sessions, manifest, first, wrong_digest=True)
         assert repository.lookup(manifest.request) == accepted
         assert repository.read_copy(manifest) == copy
-        with sessions.begin() as conn:
-            state_id = _seed(conn, manifest, first)
-        with pytest.raises(ImportConflict), sessions.begin() as conn:
-            _seed(conn, manifest, second)
+        state_id = _seed(sessions, manifest, first)
+        with pytest.raises(ImportConflict):
+            _seed(sessions, manifest, second)
         published = repository.lookup(manifest.request)
         assert published is not None and (published.session_id, published.state_id) == (first, state_id)
         with sessions.begin() as conn:

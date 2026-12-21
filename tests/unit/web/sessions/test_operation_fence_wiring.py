@@ -1360,7 +1360,7 @@ def test_fenced_unit_of_work_exposes_only_exact_composed_capabilities() -> None:
                         ("payload_digest", inspect.Parameter.KEYWORD_ONLY, str),
                         ("expires_at", inspect.Parameter.KEYWORD_ONLY, datetime),
                     ),
-                    type(None),
+                    UUID,
                 ),
                 "record_yaml_export": (
                     (

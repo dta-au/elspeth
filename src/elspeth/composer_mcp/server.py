@@ -593,6 +593,23 @@ class _WorkingSnapshot:
     revision: str
 
 
+@dataclass(slots=True)
+class _AuditSession:
+    """A preview keeps this binding across preflight on the server loop.
+
+    Calls started before resolution share the buffer's first destination.
+    Subsequent checkouts get fresh bindings so they cannot redirect those calls.
+    """
+
+    session_id: str | None = None
+
+    def checkout(self, session_id: str) -> _AuditSession:
+        if self.session_id is None:
+            self.session_id = session_id
+            return self
+        return _AuditSession(session_id)
+
+
 def create_server(
     catalog: CatalogService,
     scratch_dir: Path,
@@ -651,20 +668,19 @@ def create_server(
     server = Server("elspeth-composer")
     session_manager = SessionManager(scratch_dir)
     coordinator = runtime_preflight_coordinator or RuntimePreflightCoordinator()
-    session_id_ref: list[str | None] = [None]
-    audit_recorder: ComposerToolRecorder = (
-        recorder
-        if recorder is not None
-        else JsonlEventRecorder(
-            scratch_dir,
-            lambda: session_id_ref[0],
-        )
-    )
+    audit_session = _AuditSession()
+    sidecar: JsonlEventRecorder | None = None
+    audit_recorder: ComposerToolRecorder
+    if recorder is None:
+        sidecar = JsonlEventRecorder(scratch_dir, lambda: audit_session.session_id)
+        audit_recorder = sidecar
+    else:
+        audit_recorder = recorder
 
     def current_session_scope() -> str:
         if session_scope_provider is not None:
             return session_scope_provider()
-        session_id = session_id_ref[0] if session_id_ref[0] is not None else "unsaved"
+        session_id = audit_session.session_id if audit_session.session_id is not None else "unsaved"
         return f"composer-mcp:{scratch_dir.resolve()}:{session_id}"
 
     initial_state = CompositionState(
@@ -705,13 +721,16 @@ def create_server(
         name: str,
         arguments: dict[str, Any],
     ) -> CallToolResult | list[TextContent]:
-        nonlocal state_ref
+        nonlocal state_ref, audit_session
+        if sidecar is not None:
+            sidecar.require_dispatch_ready()
         snapshot = state_ref
+        dispatch_session = audit_session
         runtime_preflight_callback: RuntimePreflight | None = None
         # Audit envelope around the entire dispatch. The try/finally
         # makes "audit fires before return" structurally enforceable —
         # success path, ARG_ERROR path, and PLUGIN_CRASH path all flow
-        # through the recorder before this coroutine yields. Mirrors
+        # through the recorder before this coroutine exits. Mirrors
         # the AuditedLLMClient.chat_completion shape in
         # plugins/infrastructure/clients/llm.py.
         tool_call_id = uuid.uuid4().hex
@@ -899,7 +918,7 @@ def create_server(
                     if success and name in ("new_session", "load_session"):
                         baseline_ref[0] = new_state
                         resolved_sid: str = result_dict["data"]["session_id"]
-                        session_id_ref[0] = resolved_sid
+                        audit_session = audit_session.checkout(resolved_sid)
                         audit_recorder.resolve_session(resolved_sid)
                     # B4: Redact storage paths from the response sent to the agent.
                     if name == "generate_yaml":
@@ -961,7 +980,11 @@ def create_server(
                 try:
                     result_canonical = canonical_json(result_dict)
                     result_hash = stable_hash(result_dict)
-                    version_after = version_before if status is ComposerToolStatus.FAILED else state_ref.state.version
+                    # A read-only preview may have yielded to a mutation or checkout.
+                    if status is ComposerToolStatus.FAILED or name == "preview_pipeline":
+                        version_after = version_before
+                    else:
+                        version_after = state_ref.state.version
                 except (ValueError, TypeError) as canon_result_exc:
                     result_canonicalization_failure = canon_result_exc
                     status = ComposerToolStatus.PLUGIN_CRASH
@@ -1001,10 +1024,13 @@ def create_server(
                 error_category=error_category,
             )
             try:
-                audit_recorder.record(invocation)
+                if name == "preview_pipeline" and sidecar is not None and dispatch_session.session_id is not None:
+                    sidecar.record_for_session(invocation, dispatch_session.session_id)
+                else:
+                    audit_recorder.record(invocation)
             finally:
                 if clear_session_after_audit:
-                    session_id_ref[0] = None
+                    audit_session = _AuditSession()
                     session_checkout_ref[0] = None
             if result_canonicalization_failure is not None:
                 # The client must not receive an unaudited success; the

@@ -11,7 +11,8 @@ import pytest
 from jsonschema import Draft202012Validator
 
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
-from elspeth.contracts.prompt_guard import PROMPT_GUARD_TRUST_KEY, PromptGuardTrust
+from elspeth.contracts.composer_messages import SystemMessage, UserMessage, lower_for_provider
+from elspeth.contracts.prompt_guard import PromptGuardTrust
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.composer import service as service_module
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointVerdict
@@ -191,15 +192,18 @@ async def test_malformed_head_entry_never_hydrates_or_enters_authoring(tmp_path:
                     )
                 assert refused.value.__dict__["llm_calls"] == (audit_call,)
         assert gateway.call_count == 1
-        messages, advertised = gateway.call_args.args
+        records, advertised = gateway.call_args.args
+        assert type(records[0]) is SystemMessage and records[0].trust is PromptGuardTrust.INSTRUCTION
+        assert type(records[1]) is UserMessage and records[1].trust is None
+        projection = lower_for_provider(records)
+        assert projection.evidence.trusted_message_indexes == frozenset({0})
+        messages = projection.messages
         assert {tool["function"]["name"] for tool in advertised} == _CONTROL_NAMES
         assert "must not be inferred" in messages[0]["content"]
         assert len(messages) == 3
         assert messages[0]["role"] == "system"
-        assert messages[0][PROMPT_GUARD_TRUST_KEY] is PromptGuardTrust.INSTRUCTION
         assert state_id not in messages[0]["content"]
         assert messages[1]["role"] == "user"
-        assert PROMPT_GUARD_TRUST_KEY not in messages[1]
         assert json.loads(messages[1]["content"]) == {
             "turn_start_state_id": state_id,
             "turn_start_version": 4,

@@ -1025,6 +1025,82 @@ async def test_run_taken_over_in_the_same_pass_keeps_its_outputs(world_factory, 
     world.blobs.finalize_run_output_blobs.assert_not_awaited()
 
 
+async def _recover_pending_writer(world_factory, execution_fixture: ExecutionTestCustody, tmp_path: Path, *, failed: bool) -> _World:
+    """Recover a writer whose committed payload claim never reached a seal or abort."""
+    from elspeth.contracts.run_start import RunStartPermitBinding
+    from elspeth.core.landscape.database import LandscapeDB
+    from elspeth.core.landscape.schema import PayloadAttemptState, RunSourceLifecycleState, payload_attempts_table
+    from tests.fixtures.landscape import expire_leader_seat, expire_worker, make_factory
+    from tests.fixtures.run_payload_admission import begin_run_with_pending_payload
+
+    world = await _admitted_world(world_factory)
+    run_id = str(world.run_id)
+    world.set_row(landscape_run_id=run_id)
+    permit = await world.sessions.assess_run_start_admission(world.run_id, session_operation_context=world.lease.context)
+    assert permit.permit_id is not None and permit.permit_epoch is not None and permit.subject_hash is not None
+    binding = RunStartPermitBinding(run_id, permit.permit_id, permit.permit_epoch, permit.subject_hash)
+    with LandscapeDB.from_url(world.landscape_url, create_tables=True) as db:
+        factory = make_factory(db)
+        owner, pending = begin_run_with_pending_payload(
+            db, factory, root=tmp_path / "payloads", permit=binding, source_state=RunSourceLifecycleState.LOADING
+        )
+        if failed:
+            factory.run_lifecycle.complete_run(RunStatus.FAILED, coordination_token=owner)
+            factory.run_coordination.release_seat(token=owner)
+        else:
+            expire_leader_seat(db, run_id)
+            expire_worker(db.engine, owner.worker_id)
+        attempts = payload_attempts_table.c
+        attempt = select(attempts.state, attempts.disposition_id).where(attempts.attempt_id == pending.attempt_id)
+        with db.read_only_connection() as conn:
+            assert conn.execute(attempt).one() == (PayloadAttemptState.PENDING, None)
+
+    execution = _resume_worker(world, execution_fixture, tmp_path)
+    coordinator = RunRecoveryCoordinator(world.sessions, execution, world.blobs, landscape_url=world.landscape_url, create_tables=False)
+    observation = recovery_module.observe_run(world.landscape_url, run_id, create_tables=False)
+    assert not observation.live_leader
+    run = await world.sessions.get_run(world.run_id)
+    if failed:
+        assert observation.status is RunStatus.FAILED
+        assert not recovery_module.should_settle_mid_read(observation)
+        transferred = await coordinator._reconcile_or_transfer(run, observation, world.lease)
+        assert not transferred
+    else:
+        assert observation.status is RunStatus.RUNNING
+        assert recovery_module.should_settle_mid_read(observation)
+        await coordinator._settle_recovery(run, observation, world.lease, MID_READ)
+
+    with LandscapeDB.from_url(world.landscape_url, create_tables=False) as db, db.read_only_connection() as conn:
+        state, disposition = conn.execute(attempt).one()
+        assert state == PayloadAttemptState.INVALIDATED and disposition is not None
+    final = recovery_module.observe_run(world.landscape_url, run_id, create_tables=False)
+    assert final.status is (RunStatus.FAILED if failed else RunStatus.INTERRUPTED)
+    assert not final.live_leader
+    assert world.event_count() == 1
+    return world
+
+
+@pytest.mark.asyncio
+async def test_mid_read_settlement_invalidates_pending_payload_attempt(
+    world_factory, execution_fixture: ExecutionTestCustody, tmp_path: Path
+) -> None:
+    world = await _recover_pending_writer(world_factory, execution_fixture, tmp_path, failed=False)
+    row = world.row()
+    assert (row.status, row.saga_state, row.error, row.cancellation_source) == ("cancelled", "terminal", MID_READ.message, "reconciler")
+    world.blobs.finalize_run_output_blobs.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_terminal_reconciliation_invalidates_pending_payload_attempt(
+    world_factory, execution_fixture: ExecutionTestCustody, tmp_path: Path
+) -> None:
+    world = await _recover_pending_writer(world_factory, execution_fixture, tmp_path, failed=True)
+    row = world.row()
+    assert (row.status, row.saga_state, row.error) == ("failed", "terminal", "Recovered authoritative failed Landscape run")
+    world.blobs.finalize_run_output_blobs.assert_awaited_once()
+    assert world.blobs.finalize_run_output_blobs.await_args.kwargs["success"] is False
+
+
 def test_leadership_event_without_an_entry_point_is_an_integrity_failure(tmp_path: Path) -> None:
     from elspeth.core.landscape.database import LandscapeDB
     from elspeth.core.landscape.run_coordination_repository import record_coordination_event
@@ -1383,14 +1459,18 @@ async def test_engine_refusal_cancel_arm_finalizes_only_a_running_run(
     authority) takes the same cancel arm and writes no recovery-required
     entry: the user's cancel beats it, so a still-running run ends cancelled.
     """
+    from functools import partial
+
     from elspeth.contracts.run_start import RunStartPermitBinding
     from elspeth.core.landscape.database import LandscapeDB
     from elspeth.core.landscape.run_start_admission import RunStartAdmissionRepository
+    from elspeth.core.landscape.schema import PayloadAttemptState, RunSourceLifecycleState, payload_attempts_table
     from elspeth.web.config import WebSettings
     from elspeth.web.coordination.contracts import RecoveryRequiredReason, StartPermitState
     from elspeth.web.execution import service as service_module
     from elspeth.web.sessions.protocol import RunStartPermitRecord
     from tests.fixtures.landscape import leader_token_for, make_factory
+    from tests.fixtures.run_payload_admission import begin_run_with_pending_payload
 
     world = await world_factory(status="running", finalize_fails=False)
     world.set_row(cancel_requested_at=datetime.now(UTC), cancellation_source="user", saga_state="cancel_pending")
@@ -1398,11 +1478,15 @@ async def test_engine_refusal_cancel_arm_finalizes_only_a_running_run(
     binding = RunStartPermitBinding(run_id, "permit-1", 1, "e" * 64)
     with LandscapeDB.from_url(world.landscape_url, create_tables=True) as db:
         factory = make_factory(db)
-        payload = stage_for_permit(db, root=tmp_path / "payloads", permit=binding).admission
-        factory.run_lifecycle.begin_run({}, "v1", run_id=run_id, run_start_permit=binding, payload_admission=payload)
-        owner = leader_token_for(db, run_id)
-        RunStartAdmissionRepository(db).mark_executing(binding, coordination_token=owner)
-        if owner_outcome is not None:
+        if owner_outcome is None:
+            owner, pending = begin_run_with_pending_payload(
+                db, factory, root=tmp_path / "payloads", permit=binding, source_state=RunSourceLifecycleState.EXHAUSTED
+            )
+        else:
+            payload = stage_for_permit(db, root=tmp_path / "payloads", permit=binding).admission
+            factory.run_lifecycle.begin_run({}, "v1", run_id=run_id, run_start_permit=binding, payload_admission=payload)
+            owner = leader_token_for(db, run_id)
+            RunStartAdmissionRepository(db).mark_executing(binding, coordination_token=owner)
             factory.run_lifecycle.complete_run(owner_outcome, coordination_token=owner)
         factory.run_coordination.release_seat(token=owner)
 
@@ -1473,7 +1557,14 @@ async def test_engine_refusal_cancel_arm_finalizes_only_a_running_run(
 
     if owner_outcome is None:
         # The next pass ends the run as the user's cancel, not recovery-required.
+        world.execution.recovery_payload_binding.side_effect = partial(ExecutionServiceImpl.recovery_payload_binding, execution)
         await _recover_once(world, monkeypatch, landscape)
+        with LandscapeDB.from_url(world.landscape_url, create_tables=False) as db, db.read_only_connection() as conn:
+            attempts = payload_attempts_table.c
+            state, disposition = conn.execute(
+                select(attempts.state, attempts.disposition_id).where(attempts.attempt_id == pending.attempt_id)
+            ).one()
+            assert state == PayloadAttemptState.INVALIDATED and disposition is not None
         row = world.row()
         assert (row.status, row.saga_state, row.cancellation_source, row.recovery_required_reason) == (
             "cancelled",

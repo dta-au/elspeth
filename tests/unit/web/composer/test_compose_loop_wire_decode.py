@@ -29,7 +29,8 @@ from sqlalchemy import select
 
 from elspeth.contracts.composer_audit import ComposerToolStatus, ToolArgumentErrorCategory
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
-from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardToolArgumentParts
+from elspeth.contracts.composer_messages import AssistantMessage, ComposerMessage, ToolCallRecord
+from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence
 from elspeth.web.composer._compose_loop_carriers import _AdmittedLLMCompletion
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointOwner
 from elspeth.web.composer.protocol import ComposerPluginCrashError, ToolArgumentError
@@ -136,9 +137,7 @@ class _Turn:
             *,
             provider_custody: object | None = None,
             credential_state: object | None = None,
-            prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-            prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-            prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+            prompt_guard_evidence: DetachedPromptGuardEvidence,
         ) -> _AdmittedLLMCompletion:
             self.sent_tool_lists.append(tools)
             return responses.pop(0) if responses else _text_response()
@@ -290,17 +289,22 @@ class TestTranscriptBytes:
 
     @staticmethod
     def _rewrite(name: str, arguments: dict[str, Any], *, dialect: ToolContractDialect, semantic: bool) -> str:
-        from elspeth.web.composer.tool_batch import _replace_llm_tool_call_arguments
+        from elspeth.web.composer.tool_batch import _BatchAssistant, _replace_llm_tool_call_arguments
 
-        messages: list[dict[str, Any]] = [
-            {
-                "role": "assistant",
-                "content": None,
-                "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": name, "arguments": "{}"}}],
-            }
-        ]
-        _replace_llm_tool_call_arguments(messages, tool_call_id="call_1", arguments=arguments, dialect=dialect, semantic=semantic)
-        encoded = messages[0]["tool_calls"][0]["function"]["arguments"]
+        assistant = AssistantMessage(content=None, tool_calls=(ToolCallRecord("call_1", name, "{}"),))
+        messages: list[ComposerMessage] = [assistant]
+        active = _replace_llm_tool_call_arguments(
+            messages,
+            active=_BatchAssistant(0, assistant, None),
+            call_index=0,
+            tool_name=name,
+            tool_call_id="call_1",
+            arguments=arguments,
+            dialect=dialect,
+            semantic=semantic,
+        )
+        assert messages[0] is active.message and active.message.tool_calls
+        encoded = active.message.tool_calls[0].arguments
         assert type(encoded) is str
         return encoded
 

@@ -4,6 +4,7 @@ import litellm
 import pytest
 from sqlalchemy import select
 
+from elspeth.contracts.composer_messages import UserMessage, lower_for_provider
 from elspeth.contracts.prompt_guard import PromptGuardDecision
 from elspeth.web.composer.audit import BufferingRecorder
 from elspeth.web.composer.prompt_guard import PromptGuardMount, PromptGuardRefused, prompt_guard_user_scope
@@ -23,7 +24,7 @@ async def test_advisor_refusal_preserves_primary_settlement_and_next_admission(a
     engine, service, owner, coordinator = authority
     model = "openai/gpt-4.1-mini"
     user = "Review the source data."
-    messages = [{"role": "user", "content": user}]
+    messages = [UserMessage(user, user_authored=True)]
 
     async def completion(**kwargs):
         return litellm.ModelResponse(
@@ -48,9 +49,11 @@ async def test_advisor_refusal_preserves_primary_settlement_and_next_admission(a
     blocked = PromptGuardMount(admission._GuardClient(PromptGuardDecision("blocked", "policy_blocked")))
     with pytest.raises(PromptGuardRefused) as refused:
         async with provider_call_scope(advisor):
+            projection = lower_for_provider(messages)
             await _litellm_acompletion(
                 model=model,
-                messages=messages,
+                messages=projection.messages,
+                prompt_guard_evidence=projection.evidence,
                 provider_custody=advisor,
                 prompt_guard_mount=blocked,
                 prompt_guard_mode="required",

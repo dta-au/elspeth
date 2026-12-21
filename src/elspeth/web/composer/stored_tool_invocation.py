@@ -6,30 +6,25 @@ import hashlib
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, NotRequired, TypedDict, final
+from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, final, overload
 from uuid import UUID
 
 from pydantic import JsonValue
 
-from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, ToolArgumentErrorCategory
+from elspeth.contracts.composer_audit import (
+    ComposerToolInvocation,
+    ComposerToolStatus,
+    PublicResultVariants,
+    ToolArgumentErrorCategory,
+    public_result_variants,
+)
 from elspeth.contracts.composer_result_origin import ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.hashing import is_lower_sha256_hex
 from elspeth.web.interpretation_state import EarlierReleaseStoredDataError
 
 if TYPE_CHECKING:
     from elspeth.web.sessions.protocol import ChatMessageRecord
-
-_DISPLAY_VARIANTS: Final = MappingProxyType(
-    {
-        (ComposerToolStatus.SUCCESS, True): ToolResultVariant.COMPLETED,
-        (ComposerToolStatus.SUCCESS, False): ToolResultVariant.SUBSTITUTION,
-        (ComposerToolStatus.FAILED, True): ToolResultVariant.COMPLETED,
-        (ComposerToolStatus.ARG_ERROR, True): ToolResultVariant.ARGUMENT_ERROR,
-        (ComposerToolStatus.ARG_ERROR, False): ToolResultVariant.ARGUMENT_ERROR,
-        (ComposerToolStatus.CANCELLED, False): ToolResultVariant.SUBSTITUTION,
-        (ComposerToolStatus.PLUGIN_CRASH, False): ToolResultVariant.SUBSTITUTION,
-    }
-)
 
 
 class EarlierReleaseStoredToolInvocationError(EarlierReleaseStoredDataError):
@@ -67,20 +62,6 @@ class StoredToolInvocationEnvelope(TypedDict):
     invocation: _StoredToolInvocationWire
 
 
-@dataclass(frozen=True, slots=True)
-class PublicResultVariants:
-    canonical: ToolResultVariant | None
-    display: ToolResultVariant
-
-
-def display_variant_for(status: ComposerToolStatus, has_canonical: bool) -> ToolResultVariant:
-    """Return the display form for a current public invocation."""
-    try:
-        return _DISPLAY_VARIANTS[status, has_canonical]
-    except KeyError as exc:
-        raise AuditIntegrityError("Historical tool audit has an invalid stored result variant combination") from exc
-
-
 def read_recorded_variant(fields: Mapping[str, JsonValue], key: str, tool_name: JsonValue) -> ToolResultVariant:
     """Read the producing variant of a stored result or its delivery projection."""
     if key not in fields:
@@ -89,11 +70,6 @@ def read_recorded_variant(fields: Mapping[str, JsonValue], key: str, tool_name: 
     if type(value) is not str or value not in ToolResultVariant or not ToolResultVariant(value).matches_tool(tool_name):
         raise AuditIntegrityError("Tool evidence has an invalid stored result variant")
     return ToolResultVariant(value)
-
-
-def _current_variants(status: ComposerToolStatus, has_canonical: bool) -> PublicResultVariants:
-    display = display_variant_for(status, has_canonical)
-    return PublicResultVariants(display if has_canonical else None, display)
 
 
 def _hash(canonical: str) -> str:
@@ -134,7 +110,7 @@ def read_stored_tool_outcome(envelope: object) -> StoredToolOutcome:
     Stored bytes that no longer match their hashes are corruption, so the
     listing refuses them like any other unreadable row.
     """
-    invocation = _decode_invocation(envelope)
+    invocation = StoredToolInvocation.from_envelope(envelope)
     return StoredToolOutcome(invocation.status, invocation.version_before, invocation.version_after)
 
 
@@ -224,13 +200,13 @@ class StoredToolInvocation:
             strict_sent=invocation.strict_sent,
             wire_conformant=invocation.wire_conformant,
             session_id=None,
-            variants=_current_variants(invocation.status, result_canonical is not None),
+            variants=public_result_variants(invocation.status, result_canonical is not None),
         )
 
     @classmethod
     def from_envelope(cls, envelope: object) -> StoredToolInvocation:
         """Decode the required fields, both canonical hash bindings and variant pair."""
-        return _decode_invocation(envelope)
+        return _parse_fields(_invocation_fields(envelope), source="stored")
 
     def to_envelope(self) -> StoredToolInvocationEnvelope:
         """Serialize the current public wire shape for chat storage."""
@@ -277,7 +253,27 @@ def project_tool_invocation_listing(envelope: dict[str, JsonValue], rendered_res
         payload["stored_authority_arguments_hash"] = payload.pop("authority_arguments_hash")
 
 
-def _decode_invocation(envelope: object) -> StoredToolInvocation:
+@final
+@dataclass(frozen=True, slots=True)
+class ListedToolInvocation:
+    """Metadata from a rendered listing. Only storage can attest to the original result bytes."""
+
+    tool_call_id: str
+    tool_name: str
+    status: ComposerToolStatus
+    version_before: int
+    version_after: int | None
+    started_at: str
+    finished_at: str
+    latency_ms: int
+
+    @classmethod
+    def from_envelope(cls, envelope: Mapping[str, JsonValue]) -> ListedToolInvocation:
+        return _parse_fields(_invocation_fields(envelope), source="listed")
+
+
+def _invocation_fields(envelope: object) -> Mapping[str, JsonValue]:
+    """Admit the JSON or frozen envelope before interpreting its storage or listing fields."""
     if type(envelope) is not dict and type(envelope) is not MappingProxyType:
         raise AuditIntegrityError("Historical tool audit envelope is malformed")
     if not is_stored_tool_invocation_envelope(envelope):
@@ -287,7 +283,18 @@ def _decode_invocation(envelope: object) -> StoredToolInvocation:
         raise AuditIntegrityError("Historical tool audit invocation is malformed")
     if "display_result_variant" not in payload:
         raise EarlierReleaseStoredToolInvocationError
+    return payload
 
+
+@overload
+def _parse_fields(payload: Mapping[str, JsonValue], *, source: Literal["stored"]) -> StoredToolInvocation: ...
+
+
+@overload
+def _parse_fields(payload: Mapping[str, JsonValue], *, source: Literal["listed"]) -> ListedToolInvocation: ...
+
+
+def _parse_fields(payload: Mapping[str, JsonValue], *, source: Literal["stored", "listed"]) -> StoredToolInvocation | ListedToolInvocation:
     def required[T](key: str, field_type: type[T]) -> T:
         value = payload.get(key)
         if type(value) is not field_type:
@@ -309,32 +316,61 @@ def _decode_invocation(envelope: object) -> StoredToolInvocation:
     except ValueError as exc:
         raise AuditIntegrityError("Historical tool audit status is malformed") from exc
 
-    arguments = required("arguments_canonical", str)
-    arguments_hash = required("arguments_hash", str)
-    result = nullable("result_canonical", str)
-    result_hash = nullable("result_hash", str)
-    if (result is None) != (result_hash is None):
-        raise AuditIntegrityError("Historical tool audit canonical binding is invalid")
-    if arguments_hash != _hash(arguments) or result_hash != (_hash(result) if result is not None else None):
-        raise AuditIntegrityError("Historical tool audit canonical binding is invalid")
+    if source == "listed":
+        arguments_key, result_key, authority_key = "stored_arguments_hash", "stored_result_hash", "stored_authority_arguments_hash"
+        unexpected = ("arguments_hash", "result_hash", "authority_arguments_hash")
+    else:
+        arguments_key, result_key, authority_key = "arguments_hash", "result_hash", "authority_arguments_hash"
+        unexpected = ("stored_arguments_hash", "stored_result_hash", "stored_authority_arguments_hash")
 
-    variants = _current_variants(status, result is not None)
-    display_tag = payload["display_result_variant"]
-    canonical_tag = payload.get("result_variant")
-    canonical_matches = (
-        "result_variant" not in payload
-        if variants.canonical is None
-        else type(canonical_tag) is str and canonical_tag == variants.canonical.value
-    )
-    if type(display_tag) is not str or display_tag != variants.display.value or not canonical_matches:
-        raise AuditIntegrityError("Historical tool audit has an invalid stored result variant")
+    arguments = required("arguments_canonical", str)
+    arguments_hash = required(arguments_key, str)
+    result = nullable("result_canonical", str)
+    result_hash = nullable(result_key, str)
+    if any(key in payload for key in unexpected):
+        raise AuditIntegrityError("Historical tool audit contains inconsistent hash references")
+    if arguments_hash != _hash(arguments) or (result is None) != (result_hash is None):
+        raise AuditIntegrityError("Historical tool audit canonical binding is invalid")
+    if result is not None:
+        # The listing replaces retained hints with text. Its result hash
+        # still refers to the stored bytes, which are unavailable here.
+        if source == "listed":
+            if not is_lower_sha256_hex(result_hash):
+                raise AuditIntegrityError("Listed tool audit result reference is invalid")
+        elif result_hash != _hash(result):
+            raise AuditIntegrityError("Historical tool audit canonical binding is invalid")
+
+    variants = public_result_variants(status, result is not None)
+    variants.require_tags(payload)
 
     has_authority = "authority_arguments_canonical" in payload
-    if has_authority != ("authority_arguments_hash" in payload):
+    if has_authority != (authority_key in payload):
         raise AuditIntegrityError("Historical tool audit authority binding is incomplete")
+    authority = required("authority_arguments_canonical", str) if has_authority else None
+    authority_hash = required(authority_key, str) if has_authority else None
+    if authority is not None and authority_hash != _hash(authority):
+        raise AuditIntegrityError("Historical tool audit authority arguments hash is malformed")
     error_category = nullable("error_category", str)
     if error_category is not None and error_category not in ToolArgumentErrorCategory:
         raise AuditIntegrityError("Historical tool audit field error_category is malformed")
+    error_class = nullable("error_class", str)
+    error_message = nullable("error_message", str)
+    actor = required("actor", str)
+    cache_hit = required("cache_hit", bool)
+    strict_sent = nullable("strict_sent", bool)
+    wire_conformant = nullable("wire_conformant", bool)
+    session_id = nullable("session_id", str) if "session_id" in payload else None
+    if source == "listed":
+        return ListedToolInvocation(
+            tool_call_id=required("tool_call_id", str),
+            tool_name=required("tool_name", str),
+            status=status,
+            version_before=required("version_before", int),
+            version_after=nullable("version_after", int),
+            started_at=required("started_at", str),
+            finished_at=required("finished_at", str),
+            latency_ms=required("latency_ms", int),
+        )
     return StoredToolInvocation(
         tool_call_id=required("tool_call_id", str),
         tool_name=required("tool_name", str),
@@ -343,20 +379,20 @@ def _decode_invocation(envelope: object) -> StoredToolInvocation:
         result_canonical=result,
         result_hash=result_hash,
         status=status,
-        error_class=nullable("error_class", str),
-        error_message=nullable("error_message", str),
+        error_class=error_class,
+        error_message=error_message,
         version_before=required("version_before", int),
         version_after=nullable("version_after", int),
         started_at=required("started_at", str),
         finished_at=required("finished_at", str),
         latency_ms=required("latency_ms", int),
-        actor=required("actor", str),
-        cache_hit=required("cache_hit", bool),
-        authority_arguments_canonical=required("authority_arguments_canonical", str) if has_authority else None,
-        authority_arguments_hash=required("authority_arguments_hash", str) if has_authority else None,
+        actor=actor,
+        cache_hit=cache_hit,
+        authority_arguments_canonical=authority,
+        authority_arguments_hash=authority_hash,
         error_category=error_category,
-        strict_sent=nullable("strict_sent", bool),
-        wire_conformant=nullable("wire_conformant", bool),
-        session_id=nullable("session_id", str) if "session_id" in payload else None,
+        strict_sent=strict_sent,
+        wire_conformant=wire_conformant,
+        session_id=session_id,
         variants=variants,
     )

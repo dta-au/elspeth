@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import os
+import secrets
 import subprocess
 import sys
 from pathlib import Path
@@ -47,10 +49,12 @@ def test_operator_module_uses_pinned_environment_and_omits_local_auth_for_sso(se
         "ELSPETH_ACTIVATION_DEPLOYMENT": target.deployment_id,
         "ELSPETH_ACTIVATION_GENERATION": str(target.generation),
         "ELSPETH_WEB__AUTH_PROVIDER": "oidc",
+        "ELSPETH_WEB__SECRET_KEY": secrets.token_hex(32),
+        "ELSPETH_WEB__SHAREABLE_LINK_SIGNING_KEY": base64.b64encode(secrets.token_bytes(32)).decode("ascii"),
         "ELSPETH_WEB__SSO_ISSUER": "https://identity.example.test/tenant",
         "ELSPETH_WEB__SSO_CLIENT_ID": "test-client",
         "ELSPETH_WEB__SSO_CLIENT_SECRET": "test-client-secret",
-        "ELSPETH_WEB__SSO_TRANSACTION_SECRET": "0" * 64,
+        "ELSPETH_WEB__SSO_TRANSACTION_SECRET": secrets.token_hex(32),
         "ELSPETH_WEB__PUBLIC_BASE_URL": "https://elspeth.example.test",
         "ELSPETH_WEB__COMPARTMENT_ID": "test-compartment",
         "ELSPETH_WEB__QUOTA_DEFAULT_TOKENS_PER_DAY": "1000",

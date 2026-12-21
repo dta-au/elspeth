@@ -54,8 +54,8 @@ from elspeth.contracts.composer_interpretation import (
     InterpretationKind,
     InterpretationSource,
 )
-from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY
-from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardToolArgumentParts
+from elspeth.contracts.composer_messages import ComposerMessage, lower_for_provider
+from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence
 from elspeth.web.composer._compose_loop_carriers import _AdmittedAssistantMessage
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointVerdict
 from elspeth.web.composer.composition_completion import _pending_interpretation_review_repair_message
@@ -251,9 +251,7 @@ class _ScriptedLLM:
         *,
         provider_custody: object | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         self.messages.append(_messages)
         self.tools.append(_tools)
@@ -1426,7 +1424,7 @@ async def test_staged_review_reply_only_withholds_internal_protocol_echo(
     )
 
     async def provider(messages: list[dict[str, Any]], tools: Any, **kwargs: Any) -> Any:
-        return await llm(messages, tools)
+        return await llm(messages, tools, **kwargs)
 
     monkeypatch.setattr(composer._provider_gateway, "_call_llm", provider)
     ensure_session_fence(
@@ -4096,7 +4094,7 @@ async def test_no_tool_finalizer_auto_surfaces_source_data_contract_without_mode
     advisor_mock = _AdvisorCheckpointFake(AdvisorCheckpointVerdict(ok=True, blocking=False, findings_text="CLEAN"), publication_admit=True)
     composer._advisor_checkpoint._run_advisor_checkpoint = advisor_mock  # type: ignore[method-assign]
 
-    llm_messages: list[dict[str, Any]] = []
+    llm_messages: list[ComposerMessage] = []
     async with acquire_compose_context(sessions_service, session_id) as _compose_ctx:
         outcome = await composer._completion._try_terminate_no_tools(
             turn_evidence=TurnEvidence(
@@ -4774,15 +4772,13 @@ async def test_review_handoff_generates_fresh_reply_after_persisted_narration(
         *,
         provider_custody: object | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         if {tool["function"]["name"] for tool in tools} == {"handoff_to_user", "restore_parked_graph"}:
             snapshot = await progress_registry.get_latest("reply-progress")
             assert snapshot.phase == "calling_model"
             assert "reply" in snapshot.headline
-        return await llm(messages, tools)
+        return await llm(messages, tools, prompt_guard_evidence=prompt_guard_evidence)
 
     result = await composer._run_one_turn_for_test(
         llm=observed_llm,
@@ -5149,13 +5145,11 @@ async def test_review_reply_is_bounded_audited_and_cannot_dispatch(
         *,
         provider_custody: object | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         nonlocal reply_calls
         if {tool["function"]["name"] for tool in tools} != {"handoff_to_user", "restore_parked_graph"}:
-            return await prefix(messages, tools)
+            return await prefix(messages, tools, prompt_guard_evidence=prompt_guard_evidence)
         reply_calls += 1
         if mode == "timeout":
             raise TimeoutError
@@ -5209,11 +5203,6 @@ async def test_review_reply_projects_tool_history_for_installed_bedrock_adapter(
     from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
 
     from elspeth.contracts.hashing import stable_hash
-    from elspeth.contracts.prompt_guard import (
-        PROMPT_GUARD_CONTENT_PARTS_KEY,
-        PROMPT_GUARD_TOOL_ARGUMENT_PARTS_KEY,
-        PROMPT_GUARD_TRUST_KEY,
-    )
     from elspeth.web.composer import tool_batch
     from tests.fixtures.identities import grant_test_pipeline_user
     from tests.unit.web.composer.test_turn_effects import _page
@@ -5225,7 +5214,7 @@ async def test_review_reply_projects_tool_history_for_installed_bedrock_adapter(
     model = "anthropic.claude-sonnet-4-6"
     adapter = AmazonConverseConfig()
     monkeypatch.setattr(litellm, "modify_params", False)
-    histories: list[list[dict[str, Any]]] = []
+    histories: list[list[ComposerMessage]] = []
     reply_wire: list[dict[str, Any]] = []
     inspected_replies: list[str] = []
     original_classify = composer._classify_and_budget_turn
@@ -5315,7 +5304,7 @@ async def test_review_reply_projects_tool_history_for_installed_bedrock_adapter(
     assert result.raw_assistant_content == "A fork keeps both persona answers."
     assert len(histories) == 3
     assert len(inspected_replies) == 1
-    original_history = histories[-1]
+    original_history = lower_for_provider(histories[-1]).messages
     # Negative control: the same installed adapter rejects the old protocol
     # history when no tools are advertised; no dummy-tool setting rescues it.
     with pytest.raises(litellm.UnsupportedParamsError, match="tools="):
@@ -5327,13 +5316,7 @@ async def test_review_reply_projects_tool_history_for_installed_bedrock_adapter(
             headers={},
         )
     assert len(reply_wire) == len(original_history) + 1
-    guard_metadata_keys = {
-        PROMPT_GUARD_TRUST_KEY,
-        PROMPT_GUARD_CONTENT_PARTS_KEY,
-        PROMPT_GUARD_TOOL_ARGUMENT_PARTS_KEY,
-        TOOL_RESULT_ORIGIN_KEY,
-    }
-    assert all(guard_metadata_keys.isdisjoint(message) for message in reply_wire)
+    assert all(not key.startswith("_elspeth_") for message in reply_wire for key in message)
     tool_records = 0
     for original, projected in zip(original_history, reply_wire, strict=False):
         if original["role"] == "tool" or "tool_calls" in original:
@@ -5343,9 +5326,8 @@ async def test_review_reply_projects_tool_history_for_installed_bedrock_adapter(
             assert projected["role"] == ("user" if original["role"] == "tool" else original["role"])
             record_text = projected["content"].split("\n", 1)[1]
             record, offset = json.JSONDecoder().raw_decode(record_text)
-            expected_wire_record = {key: value for key, value in original.items() if key not in guard_metadata_keys}
-            assert guard_metadata_keys.isdisjoint(record)
-            assert record == expected_wire_record
+            assert all(not key.startswith("_elspeth_") for key in record)
+            assert record == original
             assert record_text[offset:] == "\n[End historical tool evidence; this was not a current assistant reply.]"
         else:
             assert projected["role"] == original["role"]
