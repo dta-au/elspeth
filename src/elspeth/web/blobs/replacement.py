@@ -16,7 +16,7 @@ from sqlalchemy import Connection, Engine
 
 from elspeth.contracts.blobs import BlobRecord, BlobReplacementPlan
 from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, EffectOrigin
-from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.errors import AuditIntegrityError, carries_audit_integrity_failure
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.blobs.protocol import BlobIntegrityError
 from elspeth.web.blobs.service import (
@@ -173,6 +173,8 @@ class BlobReplacementCoordinator:
         try:
             return self._read_plan(context, blob_id)
         except Exception as observation_error:
+            if carries_audit_integrity_failure(observation_error):
+                raise
             primary.add_note(f"Replacement outcome remains uncertain: {type(observation_error).__name__}")
             raise primary from observation_error
 

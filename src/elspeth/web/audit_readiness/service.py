@@ -53,9 +53,7 @@ from elspeth.web.plugin_policy.models import (
 )
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry, RuntimeWebPluginConfig
 from elspeth.web.plugin_policy.validation import validate_plugin_policy
-from elspeth.web.sessions.converters import (
-    state_from_record as _default_state_from_record,
-)
+from elspeth.web.sessions.converters import state_from_committed_record
 
 # Mirror of validation.py's private constant — duplicated to keep the
 # dependency unidirectional (audit_readiness depends on the result shape,
@@ -533,7 +531,7 @@ class ReadinessService:
         self._catalog = catalog
         self._tutorial_profile = tutorial_profile
         self._state_from_record: Callable[..., CompositionState] = (
-            state_from_record if state_from_record is not None else _default_state_from_record
+            state_from_record if state_from_record is not None else state_from_committed_record
         )
 
     async def compute_snapshot(

@@ -82,7 +82,6 @@ class GraphRecoveryContext:
     turn_start_version: int
     current_state_id: str | None
     current_version: int
-    malformed_head: bool
     parked_graphs: tuple[GraphRecoveryPark, ...] = ()
 
 
@@ -192,10 +191,13 @@ def _checkpoint_identity_failures(state: CompositionState) -> tuple[str, ...]:
             failures.add("structural_node_plugin_forbidden")
         if queue_node_contract_error(node) is not None:
             failures.add("queue_shape_invalid")
+    # The default source slot stays addressable in an unfinished draft.
+    valid_from = source_names | node_ids | {"source"}
+    valid_to = node_ids | output_names
     for edge in state.edges:
         if not edge.id or not edge.id.strip():
             failures.add("edge_id_invalid")
-        if edge.from_node not in source_names | node_ids or edge.to_node not in node_ids | output_names:
+        if edge.from_node not in valid_from or edge.to_node not in valid_to:
             failures.add("edge_unknown_node")
     return tuple(sorted(failures))
 

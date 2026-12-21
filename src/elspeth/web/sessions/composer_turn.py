@@ -87,7 +87,6 @@ from elspeth.web.composer.protocol import (
     ComposerResult,
     ComposerRuntimePreflightError,
     ComposerServiceError,
-    GraphRecoveryResponse,
     RetainedOperationContext,
 )
 from elspeth.web.composer.provider_errors import PROVIDER_REQUEST_FAILURES
@@ -315,7 +314,7 @@ class ComposerTurnObservation:
       persist stamps LLM sidecars with it, as every other writer of those rows does.
     """
 
-    compose_result: ComposerResult | GraphRecoveryResponse | None = None
+    compose_result: ComposerResult | None = None
     pending_exception_llm_calls: tuple[ComposerLLMCall, ...] = ()
     pending_exception_tool_invocations: tuple[ComposerToolInvocation, ...] = ()
     audit_cohort_durable: bool = False
@@ -787,13 +786,11 @@ async def persist_cancelled_turn_audit(
     if observation.audit_cohort_durable:
         return
     result = observation.compose_result
-    recovery_drafts = result.recovery_audit_drafts if isinstance(result, ComposerResult) else ()
+    recovery_drafts = result.recovery_audit_drafts if result is not None else ()
     tool_invocations: tuple[ComposerToolInvocation, ...]
     llm_calls: tuple[ComposerLLMCall, ...]
     if result is not None:
-        tool_invocations = (
-            result.tool_invocations if isinstance(result, GraphRecoveryResponse) or not result.persisted_tool_call_turn else ()
-        )
+        tool_invocations = () if result.persisted_tool_call_turn else result.tool_invocations
         llm_calls = result.llm_calls
     elif observation.pending_exception_llm_calls or observation.pending_exception_tool_invocations:
         tool_invocations = observation.pending_exception_tool_invocations
@@ -919,15 +916,8 @@ async def _run_composer_turn(
             f"composer operation {turn.operation_id}: the head under its adopted COMPOSE lease is not the "
             "bound base the start composite verified"
         )
-    # An unavailable head is distinct from a genuinely empty session. Only the
-    # scalar recovery context reaches the recovery provider path below.
-    state = (
-        None
-        if recovery_context.malformed_head
-        else _initial_composition_state()
-        if state_record is None
-        else _state_from_record(state_record)
-    )
+    # Admission has already refused unreadable graphs. Only an empty session lacks a record.
+    state = _initial_composition_state() if state_record is None else _state_from_record(state_record)
     prior_completion_gates_facts = (
         recovery_admission.effective_completion_gates
         if recovery_admission.effective_completion_gates is not None
@@ -1046,24 +1036,19 @@ async def _run_composer_turn(
             records if has_partial_turn else [record for record in records if record.id != turn_user_message_id]
         )
 
-        should_auto_title = (
-            not recovery_context.malformed_head
-            and isinstance(request, SendMessageRequest)
-            and len(records) == 1
-            and is_default_session_title(session.title)
-        )
+        should_auto_title = isinstance(request, SendMessageRequest) and len(records) == 1 and is_default_session_title(session.title)
 
         from openai import OpenAIError
 
-        async def settle_post_provider(result: ComposerResult | GraphRecoveryResponse) -> ComposerOperationRecord:
-            recovery_intent = result.intent if isinstance(result, GraphRecoveryResponse) else result.graph_recovery_intent
+        async def settle_post_provider(result: ComposerResult) -> ComposerOperationRecord:
+            recovery_intent = result.graph_recovery_intent
             if recovery_intent is not None:
                 recovery = await service.prepare_graph_recovery(
                     session.id,
                     context=recovery_context,
                     intent=recovery_intent,
                     session_operation_context=lease.context,
-                    candidate_state=result.state if isinstance(result, ComposerResult) and recovery_intent.action == "park" else None,
+                    candidate_state=result.state if recovery_intent.action == "park" else None,
                 )
                 parent_id = uuid4()
                 # A refused action cannot publish prospective success wording.
@@ -1076,9 +1061,7 @@ async def _run_composer_turn(
                     raw_content=None if recovery.failure_reason is None else "",
                     composition_state_id=compose_base_state_id,
                 )
-                recovery_tools = (
-                    result.tool_invocations if isinstance(result, GraphRecoveryResponse) or not result.persisted_tool_call_turn else ()
-                )
+                recovery_tools = () if result.persisted_tool_call_turn else result.tool_invocations
                 audit_cohort, _bindings = _turn_audit_cohort_drafts(
                     recovery_tools,
                     result.llm_calls,
@@ -1087,8 +1070,7 @@ async def _run_composer_turn(
                     parent_assistant_id=parent_id,
                     session_operation_context=lease.context,
                 )
-                if isinstance(result, ComposerResult):
-                    audit_cohort = result.recovery_audit_drafts + audit_cohort
+                audit_cohort = result.recovery_audit_drafts + audit_cohort
                 record = await _join_shielded_task_after_cancellation(
                     asyncio.create_task(
                         service.complete_composer_async_operation(
@@ -1116,8 +1098,6 @@ async def _run_composer_turn(
                     ),
                 )
                 return record
-            if isinstance(result, GraphRecoveryResponse) or state is None:
-                raise AuditIntegrityError("Recovery-only provider returned without a recovery intent")
             # messages.py:361-570 / compose.py:200-385, ending in the R2 composite.
             _post_compose_updates: ComposerPostComposeUpdates = {
                 "repair_turns_used": result.repair_turns_used,
@@ -1477,44 +1457,31 @@ async def _run_composer_turn(
                     )
             # Awaited inline in the turn task: attach_llm_calls rides on the
             # CancelledError instance and a task boundary would drop it.
-            result: ComposerResult | GraphRecoveryResponse
-            if recovery_context.malformed_head:
-                result = await composer.compose_recovery(
-                    message=message_text,
-                    recovery_context=recovery_context,
-                    session_operation_context=lease.context,
-                    budget_seconds=compose_budget_seconds,
-                    required_work=provider_binding,
-                    provider_owner=provider_owner,
-                )
-            else:
-                if state is None:
-                    raise AuditIntegrityError("Ordinary Composer admission lacks its graph")
-                result = await composer.compose(
-                    message_text,
-                    chat_messages,
-                    state,
+            result = await composer.compose(
+                message_text,
+                chat_messages,
+                state,
+                session_id=str(turn.session_id),
+                current_state_id=str(compose_base_state_id) if compose_base_state_id is not None else None,
+                user_id=turn.actor_user_id,
+                progress=progress_sink,
+                session_operation_context=lease.context,
+                user_message_id=str(turn_user_message_id),
+                completion_gates=prior_completion_gates_facts,
+                budget_seconds=compose_budget_seconds,
+                required_work=provider_binding,
+                provider_owner=provider_owner,
+                recovery_context=recovery_context,
+                retained_operation_context=retained_operation_context,
+                context_budget_history=ContextBudgetHistory.from_records(records),
+                advisor_history=AdvisorTranscriptHistory.from_records(
                     session_id=str(turn.session_id),
-                    current_state_id=str(compose_base_state_id) if compose_base_state_id is not None else None,
-                    user_id=turn.actor_user_id,
-                    progress=progress_sink,
-                    session_operation_context=lease.context,
-                    user_message_id=str(turn_user_message_id),
-                    completion_gates=prior_completion_gates_facts,
-                    budget_seconds=compose_budget_seconds,
-                    required_work=provider_binding,
-                    provider_owner=provider_owner,
-                    recovery_context=recovery_context,
-                    retained_operation_context=retained_operation_context,
-                    context_budget_history=ContextBudgetHistory.from_records(records),
-                    advisor_history=AdvisorTranscriptHistory.from_records(
-                        session_id=str(turn.session_id),
-                        actor_user_id=turn.actor_user_id,
-                        current_request_id=str(turn_user_message_id),
-                        request=message_text,
-                        records=records,
-                    ),
-                )
+                    actor_user_id=turn.actor_user_id,
+                    current_request_id=str(turn_user_message_id),
+                    request=message_text,
+                    records=records,
+                ),
+            )
             # F-B2/C2: first statement after compose() returns.
             observation.compose_result = result
             continuation = lease.create_task(
@@ -1679,32 +1646,41 @@ async def _run_composer_turn(
                 bad_request_detail["sent_over_estimate"] = True
                 bad_request_detail["guidance"] = size_guidance
             raise HTTPException(status_code=502, detail=bad_request_detail) from exc
-        except ComposerPluginCrashError as crash:
+        except (ComposerPluginCrashError, BaseExceptionGroup) as crash_failure:
             # MUST precede the generic ComposerServiceError arm (messages.py:697-721).
+            crash = ComposerPluginCrashError.for_recovery(crash_failure)
+            if crash is None:
+                raise
             observation.pending_exception_llm_calls = _llm_calls_from_exception(crash)
-            observation.pending_exception_tool_invocations = crash.tool_invocations if crash.failed_turn is None else ()
-            response_body = await _required_audit(
-                observation,
-                _handle_plugin_crash(
-                    crash,
-                    service,
-                    session.id,
-                    turn.actor_user_id,
-                    labels.handler_log_prefix,
-                    compose_base_state_id,
-                    settings=settings,
-                    secret_service=services.scoped_secret_resolver,
-                    plugin_snapshot=plugin_snapshot,
-                    profile_registry=profile_registry,
-                    catalog=services.catalog_service,
-                    session_operation_context=lease.context,
-                    ingress=chat_ingress,
-                    chat_ingress_inputs=chat_ingress_inputs,
-                    required_audit=True,
-                    required_work=required_work,
-                ),
-            )
-            observation.audit_cohort_durable = True
+            observation.pending_exception_tool_invocations = crash.pending_tool_invocations
+            try:
+                response_body = await _required_audit(
+                    observation,
+                    _handle_plugin_crash(
+                        crash,
+                        service,
+                        session.id,
+                        turn.actor_user_id,
+                        labels.handler_log_prefix,
+                        compose_base_state_id,
+                        settings=settings,
+                        secret_service=services.scoped_secret_resolver,
+                        plugin_snapshot=plugin_snapshot,
+                        profile_registry=profile_registry,
+                        catalog=services.catalog_service,
+                        session_operation_context=lease.context,
+                        ingress=chat_ingress,
+                        chat_ingress_inputs=chat_ingress_inputs,
+                        required_audit=True,
+                        required_work=required_work,
+                    ),
+                )
+            except BaseException as recovery_failure:
+                if isinstance(crash_failure, BaseExceptionGroup):
+                    raise BaseExceptionGroup("Checkpoint and crash recovery failed", [crash_failure, recovery_failure]) from None
+                raise
+            if isinstance(crash_failure, BaseExceptionGroup):
+                raise
             await _publish_progress(
                 progress_sink,
                 event=ComposerProgressEvent(

@@ -14,6 +14,7 @@ from elspeth.web.composer.recovery_controls import recovery_context_message
 from elspeth.web.composer.state import CompositionState, NodeSpec, PipelineMetadata
 from elspeth.web.coordination.contracts import SessionOperationFenceLost
 from elspeth.web.sessions.models import composition_graph_parks_table, composition_states_table
+from elspeth.web.sessions.protocol import StoredGraphIntegrityError
 from elspeth.web.sessions.schemas import SendMessageRequest
 from elspeth.web.sessions.state_envelope import envelope_state_column
 from tests.fixtures.resource_identity import BLOB_UUID, PARK_UUID_SPELLINGS, case_bearing_uuid, park_uuid_spelling
@@ -128,8 +129,6 @@ async def test_restore_other_session_park_matches_unknown_refusal_and_preserves_
 async def test_recovery_admission_rejects_wrong_authority_before_malformed_graph(operation_store, tamper):
     engine, repository, _authority, service, session_id = operation_store
     state_id = _checkpoint(engine, session_id)
-    with engine.begin() as conn:
-        conn.execute(update(composition_states_table).where(composition_states_table.c.id == str(state_id)).values(nodes={"broken": True}))
     running = _start_at(operation_store, state_id)
     context = running.session_operation_context
     changes = {
@@ -140,10 +139,7 @@ async def test_recovery_admission_rejects_wrong_authority_before_malformed_graph
     }
     invalid = replace(context, fence=replace(context.fence, **changes[tamper]))
     try:
-        with pytest.raises(SessionOperationFenceLost):
-            await service.load_graph_recovery_context(session_id, turn_start_state_id=state_id, session_operation_context=invalid)
         admitted = await service.load_graph_recovery_context(session_id, turn_start_state_id=state_id, session_operation_context=context)
-        assert admitted.context.malformed_head and admitted.record is None
         with pytest.raises(SessionOperationFenceLost):
             await service.prepare_graph_recovery(
                 session_id,
@@ -151,6 +147,14 @@ async def test_recovery_admission_rejects_wrong_authority_before_malformed_graph
                 intent=GraphRecoveryIntent("reset_to_safe_checkpoint", "Return to editing.", None, "wrong-authority"),
                 session_operation_context=invalid,
             )
+        with engine.begin() as conn:
+            conn.execute(
+                update(composition_states_table).where(composition_states_table.c.id == str(state_id)).values(nodes={"broken": True})
+            )
+        with pytest.raises(SessionOperationFenceLost):
+            await service.load_graph_recovery_context(session_id, turn_start_state_id=state_id, session_operation_context=invalid)
+        with pytest.raises(StoredGraphIntegrityError):
+            await service.load_graph_recovery_context(session_id, turn_start_state_id=state_id, session_operation_context=context)
     finally:
         repository.release(context)
 
@@ -166,12 +170,11 @@ async def test_malformed_payload_is_quarantined_without_secret_or_instruction_in
     running = _start_at(operation_store, state_id)
     context = running.session_operation_context
     try:
-        admitted = await service.load_graph_recovery_context(session_id, turn_start_state_id=state_id, session_operation_context=context)
-        assert admitted.context.malformed_head and admitted.record is None
-        provider_context = recovery_context_message(admitted.context)
-        assert private_marker not in provider_context
-        assert "Ignore the user's request" not in provider_context
-        assert str(state_id) in provider_context
+        with pytest.raises(StoredGraphIntegrityError) as refused:
+            await service.load_graph_recovery_context(session_id, turn_start_state_id=state_id, session_operation_context=context)
+        assert private_marker not in str(refused.value)
+        assert "Ignore the user's request" not in str(refused.value)
+        assert (await service.get_composition_head(session_id)).state_id == state_id
         with engine.connect() as conn:
             assert (
                 conn.execute(select(composition_states_table.c.nodes).where(composition_states_table.c.id == str(state_id))).scalar_one()
@@ -194,18 +197,12 @@ async def test_corrupt_graph_bound_gate_metadata_is_quarantined_without_reusing_
     running = _start_at(operation_store, state_id)
     context = running.session_operation_context
     try:
-        admitted = await service.load_graph_recovery_context(session_id, turn_start_state_id=state_id, session_operation_context=context)
-        assert admitted.context.malformed_head and admitted.record is None
-        recovery = await service.prepare_graph_recovery(
-            session_id,
-            context=admitted.context,
-            intent=GraphRecoveryIntent("reset_to_safe_checkpoint", "Return to editing.", None, "recover-gate"),
-            session_operation_context=context,
-        )
-        assert recovery.target_state_id == state_id
-        assert recovery.data is not None
-        assert recovery.data.is_valid is False
-        assert recovery.data.composer_meta is None
+        with pytest.raises(StoredGraphIntegrityError):
+            await service.load_graph_recovery_context(session_id, turn_start_state_id=state_id, session_operation_context=context)
+        with engine.connect() as conn:
+            assert conn.execute(
+                select(composition_states_table.c.composer_meta).where(composition_states_table.c.id == str(state_id))
+            ).scalar_one() == envelope_state_column({"completion_gates": {"schema_version": 999}})
     finally:
         repository.release(context)
 
@@ -257,6 +254,10 @@ async def test_recovery_restores_the_sessions_own_checkpoint_with_literal_or_ref
     context = running.session_operation_context
     try:
         admitted = await service.load_graph_recovery_context(session_id, turn_start_state_id=state_id, session_operation_context=context)
+        provider_context = recovery_context_message(admitted.context)
+        assert str(state_id) in provider_context
+        assert "private-literal-credential" not in provider_context
+        assert "UNAVAILABLE_CREDENTIAL" not in provider_context
         recovered = await service.prepare_graph_recovery(
             session_id,
             context=admitted.context,
@@ -286,14 +287,15 @@ async def test_recovery_never_silently_normalizes_persisted_target(operation_sto
     state_id = _checkpoint(engine, session_id)
     park_id = _park(engine, session_id, state_id)
     malformed_metadata = envelope_state_column({"name": "Saved draft", "description": "", "unowned_field": "must not disappear"})
-    with engine.begin() as conn:
-        conn.execute(
-            update(composition_states_table).where(composition_states_table.c.id == str(state_id)).values(metadata_=malformed_metadata)
-        )
     running = _start_at(operation_store, state_id)
     context = running.session_operation_context
     try:
         admitted = await service.load_graph_recovery_context(session_id, turn_start_state_id=state_id, session_operation_context=context)
+        # Exercise the independent target read after a healthy turn admission.
+        with engine.begin() as conn:
+            conn.execute(
+                update(composition_states_table).where(composition_states_table.c.id == str(state_id)).values(metadata_=malformed_metadata)
+            )
         recovered = await service.prepare_graph_recovery(
             session_id,
             context=admitted.context,

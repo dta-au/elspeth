@@ -20,6 +20,7 @@ import {
 import type { InterpretationEvent } from "@/types/interpretation";
 import {
   COMPOSE_LOADING_SESSION_MESSAGE,
+  COMPOSE_RECOVERY_REQUIRED,
 } from "@/config/composer";
 import type { BlobMetadata } from "@/types/api";
 
@@ -193,7 +194,7 @@ export function ChatInput({
   // alongside the textarea label. useId keeps it stable across renders and
   // unique per ChatInput instance.
   const hintId = useId();
-  const earlierReleaseReasonId = useId();
+  const blockedReasonId = useId();
   // Support both controlled and uncontrolled modes
   const [internalText, setInternalText] = useState("");
   const isControlled = controlledValue !== undefined;
@@ -235,8 +236,10 @@ export function ChatInput({
   const activeSessionId = useSessionStore((s) => s.activeSessionId);
   const composeTimeoutReady = useSessionStore((s) => s.compositionStateLoaded);
   const earlierReleaseConversation = useSessionStore((s) => s.earlierReleaseConversation);
+  const needsRecovery = useSessionStore((s) => s.unavailableCompositionHead !== null);
+  const blockedReason = earlierReleaseConversation ?? (needsRecovery ? COMPOSE_RECOVERY_REQUIRED : null);
   const awaitingComposeTimeout = !composeTimeoutReady;
-  const composeBlocked = awaitingComposeTimeout || earlierReleaseConversation !== null;
+  const composeBlocked = awaitingComposeTimeout || blockedReason !== null;
   // Phase 5a Task 1 — empty-state placeholder primes the user to type data
   // directly into chat (URL / a few rows / a short brief).  Reads two
   // singleton fields on sessionStore (verified: sessionStore.ts:154-155):
@@ -407,8 +410,8 @@ export function ChatInput({
           Uploading {uploadingName}…
         </div>
       )}
-      {earlierReleaseConversation !== null ? (
-        <div id={earlierReleaseReasonId} className="chat-input-bootstrapping">{earlierReleaseConversation}</div>
+      {blockedReason !== null ? (
+        <div id={blockedReasonId} className="chat-input-bootstrapping">{blockedReason}</div>
       ) : awaitingComposeTimeout && !disabled && (
         <div role="status" className="chat-input-bootstrapping">{COMPOSE_LOADING_SESSION_MESSAGE}</div>
       )}
@@ -422,7 +425,7 @@ export function ChatInput({
           placeholder={effectivePlaceholder}
           maxLength={maxLength}
           aria-label="Message input"
-          aria-describedby={earlierReleaseConversation === null ? hintId : earlierReleaseReasonId}
+          aria-describedby={blockedReason === null ? hintId : blockedReasonId}
           disabled={earlierReleaseConversation !== null}
           rows={4}
           className="chat-input-textarea"

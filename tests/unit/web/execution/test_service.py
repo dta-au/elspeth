@@ -17,6 +17,7 @@ import concurrent.futures
 import contextlib
 import hashlib
 import json
+import sys
 import threading
 from collections.abc import Callable, Coroutine, Iterator, Mapping
 from concurrent.futures import Future
@@ -116,6 +117,7 @@ from elspeth.web.interpretation_state import (
 from elspeth.web.plugin_policy.models import (
     PluginAvailabilitySnapshot,
 )
+from elspeth.web.required_executor import RequiredGenerationUnavailable
 from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale
 from elspeth.web.sessions.protocol import (
     CompositionStateRecord,
@@ -990,12 +992,9 @@ def service(
     # TestB8AsyncBridging tests _call_async itself with its own mocking.
 
     def _mock_call_async(coro: Coroutine[Any, Any, Any]) -> Any:
-        try:
-            return real_loop.run_until_complete(coro)
-        except RuntimeError:
-            # If no event loop is available, just close the coroutine
-            coro.close()
-            return None
+        # The worker bridge propagates the operation's exception, including
+        # an explicit refusal while the application is draining.
+        return real_loop.run_until_complete(coro)
 
     cast(Any, svc)._call_async = _mock_call_async
     # The fail-closed pre-run validation gate (execute() -> validate_pipeline, added
@@ -4524,6 +4523,213 @@ class TestP2aCleanupCatchNarrowing:
             await close_execute_lease_before_transfer(lease)
         assert lease.closed and obligation.release_succeeded
         assert _worker_lease is None, "P2A_UNUSED_ADOPTED_LEASE"
+
+
+class _DiagnosticRenderFailure(RuntimeError):
+    pass
+
+
+class _UnrenderableSetupFault(RuntimeError):
+    """A setup failure whose message cannot be rendered, so the operator diagnostic raises."""
+
+    def __str__(self) -> str:
+        raise _DiagnosticRenderFailure("message rendering failed")
+
+
+def _blob_backed_setup_state(mock_session_service: MagicMock, *, session_id: UUID, run_id: UUID, fault: BaseException) -> Any:
+    """Prepare an execute whose input-blob link, after run registration, raises ``fault``."""
+    blob_ref = str(uuid4())
+    canonical_path = f"/tmp/data/blobs/{session_id}/{blob_ref}_input.csv"
+    mock_session_service.create_run.return_value = _run_record_stub(id=run_id)
+    blob_service = _blob_service_stub()
+    blob_service.get_blob.return_value = _ready_csv_blob_for_execution(
+        blob_ref=blob_ref, session_id=session_id, storage_path=canonical_path
+    )
+    blob_service.link_blob_to_run.side_effect = fault
+    state = mock_session_service.get_current_state.return_value
+    state.sources = {
+        "source": {
+            "plugin": "csv",
+            "on_success": "continue",
+            "options": {"blob_ref": blob_ref, "path": canonical_path},
+            "on_validation_failure": "quarantine",
+        },
+    }
+    return blob_service
+
+
+class TestSubmissionFailureDiagnosticAndDrain:
+    """The two pre-transfer failure arms: diagnostic first, registration never stranded, original kept."""
+
+    @pytest.mark.asyncio
+    async def test_drain_refused_submission_record_leaves_the_original_alone(
+        self, service: ExecutionServiceImpl, mock_session_service: MagicMock, execution_fixture: ExecutionTestCustody
+    ) -> None:
+        """A real drain starts after run creation; submission and its failure record are both refused."""
+        session_id, run_id = uuid4(), uuid4()
+
+        async def create_run_then_drain(*_args: Any, **_kwargs: Any) -> Any:
+            # Application drain refuses new work but keeps the captured
+            # generation available to release this already acquired lease.
+            execution_fixture.recovery.instance_draining.set()
+            return _run_record_stub(id=run_id)
+
+        mock_session_service.create_run.side_effect = create_run_then_drain
+        observed = execution_fixture.observe_authority(session_id)
+        lease = await execution_fixture.acquire(
+            service.execution_lease_release_registry,
+            observed.authority,
+            session_id=session_id,
+            owner_instance_id="drain-refused-submission",
+            lease_seconds=30,
+        )
+        obligation = lease.execution_obligation
+        assert obligation is not None
+        events: list[str] = []
+        diagnosed: list[tuple[BaseException | None, dict[str, Any]]] = []
+
+        def record_error(event: str, **fields: Any) -> None:
+            events.append(event)
+            if event == "run_pipeline_submission_failed":
+                diagnosed.append((sys.exception(), fields))
+
+        def record_warning(event: str, **_fields: Any) -> None:
+            events.append(event)
+
+        try:
+            with patch("elspeth.web.execution.service.slog") as mock_slog:
+                mock_slog.error.side_effect = record_error
+                mock_slog.warning.side_effect = record_warning
+                with pytest.raises(BaseException) as raised:
+                    await service.execute(session_id, session_operation_lease=lease)
+        finally:
+            await close_execute_lease_before_transfer(lease)
+        assert not obligation.completion_required and obligation.pipeline is None
+        assert lease.closed and obligation.release_succeeded
+        assert observed.calls == [("acquire", lease.context), ("release", lease.context)]
+
+        assert not isinstance(raised.value, BaseExceptionGroup), raised.value
+        assert len(diagnosed) == 1, events
+        original, fields = diagnosed[0]
+        assert raised.value is original
+        assert type(original) is RequiredGenerationUnavailable
+        assert fields["exc_class"] == "RequiredGenerationUnavailable"
+        assert fields["traceback_frames"]
+        mock_slog.warning.assert_any_call(
+            "run_recording_deferred_during_drain",
+            run_id=str(run_id),
+            step="submission_failure",
+            refusal_class="RequiredGenerationUnavailable",
+        )
+        assert events.index("run_pipeline_submission_failed") < events.index("run_recording_deferred_during_drain")
+        assert str(run_id) not in service.get_live_run_ids()
+        mock_session_service.update_run_status.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_drain_refused_setup_record_leaves_the_original_alone(
+        self, service: ExecutionServiceImpl, mock_session_service: MagicMock, execution_fixture: ExecutionTestCustody
+    ) -> None:
+        """Setup arm: a real drain refuses the failure record; the setup failure leaves alone, diagnosed first."""
+        session_id, run_id = uuid4(), uuid4()
+        original = RuntimeError("blob storage unavailable")
+
+        async def drain_then_fail(*_args: Any, **_kwargs: Any) -> None:
+            execution_fixture.recovery.instance_draining.set()
+            raise original
+
+        blob_service = _blob_backed_setup_state(mock_session_service, session_id=session_id, run_id=run_id, fault=original)
+        blob_service.link_blob_to_run.side_effect = drain_then_fail
+        cast(Any, service)._blob_service = blob_service
+        events: list[str] = []
+
+        def record_error(event: str, **fields: Any) -> None:
+            events.append(event)
+            if event == "run_pipeline_submission_failed":
+                assert sys.exception() is original
+                assert fields["exc_class"] == "RuntimeError"
+
+        def record_warning(event: str, **_fields: Any) -> None:
+            events.append(event)
+
+        observed = execution_fixture.observe_authority(session_id)
+        lease = await execution_fixture.acquire(
+            service.execution_lease_release_registry,
+            observed.authority,
+            session_id=session_id,
+            owner_instance_id="drain-refused-setup",
+            lease_seconds=30,
+        )
+        obligation = lease.execution_obligation
+        assert obligation is not None
+        try:
+            with patch("elspeth.web.execution.service.slog") as mock_slog:
+                mock_slog.error.side_effect = record_error
+                mock_slog.warning.side_effect = record_warning
+                with pytest.raises(BaseException) as raised:
+                    await service.execute(session_id, session_operation_lease=lease)
+        finally:
+            await close_execute_lease_before_transfer(lease)
+        assert not obligation.completion_required and obligation.pipeline is None
+        assert lease.closed and obligation.release_succeeded
+        assert observed.calls == [("acquire", lease.context), ("release", lease.context)]
+
+        assert raised.value is original
+        mock_slog.warning.assert_any_call(
+            "run_recording_deferred_during_drain",
+            run_id=str(run_id),
+            step="submission_failure",
+            refusal_class="RequiredGenerationUnavailable",
+        )
+        assert events.index("run_pipeline_submission_failed") < events.index("run_recording_deferred_during_drain")
+        assert str(run_id) not in service.get_live_run_ids()
+        mock_session_service.update_run_status.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_failing_setup_diagnostic_does_not_strand_a_live_run(
+        self, service: ExecutionServiceImpl, mock_session_service: MagicMock, execution_fixture: ExecutionTestCustody
+    ) -> None:
+        """Setup arm: a diagnostic that raises still leaves the run unregistered for recovery."""
+        session_id, run_id = uuid4(), uuid4()
+        fault = _UnrenderableSetupFault()
+        cast(Any, service)._blob_service = _blob_backed_setup_state(mock_session_service, session_id=session_id, run_id=run_id, fault=fault)
+
+        with pytest.raises(_DiagnosticRenderFailure) as raised:
+            await _execute(service, session_id=session_id, execution_fixture=execution_fixture)
+
+        assert raised.value.__context__ is fault
+        assert str(run_id) not in service.get_live_run_ids()
+        mock_session_service.update_run_status.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_failing_submission_diagnostic_does_not_strand_a_live_run(
+        self, service: ExecutionServiceImpl, mock_session_service: MagicMock, execution_fixture: ExecutionTestCustody
+    ) -> None:
+        """Submission arm: a diagnostic that raises still unregisters the run and joins the watcher."""
+        session_id, run_id = uuid4(), uuid4()
+        mock_session_service.create_run.return_value = _run_record_stub(id=run_id)
+        fault = _UnrenderableSetupFault()
+        observed = execution_fixture.observe_authority(session_id)
+        lease = await execution_fixture.acquire(
+            service.execution_lease_release_registry,
+            observed.authority,
+            session_id=session_id,
+            owner_instance_id="unrenderable-submission",
+            lease_seconds=30,
+        )
+        obligation = lease.execution_obligation
+        assert obligation is not None
+        try:
+            with patch.object(obligation, "pipeline_submission_decision", side_effect=fault), pytest.raises(BaseExceptionGroup) as raised:
+                await service.execute(session_id, session_operation_lease=lease)
+        finally:
+            await close_execute_lease_before_transfer(lease)
+
+        leaves = _p2a_original_leaves(raised.value)
+        assert len(leaves) == 2 and leaves[0] is fault, leaves
+        assert type(leaves[1]) is _DiagnosticRenderFailure and leaves[1].__context__ is fault
+        assert str(run_id) not in service.get_live_run_ids()
+        assert all(owner.task is None or owner.task.done() for owner in service._loss_watcher_owners)
+        mock_session_service.update_run_status.assert_not_awaited()
 
 
 def _p2a_original_leaves(original: BaseException) -> list[BaseException]:

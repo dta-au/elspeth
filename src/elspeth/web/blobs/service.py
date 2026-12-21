@@ -34,7 +34,7 @@ from elspeth.contracts.composer_effect_receipts import (
     UserRequest,
 )
 from elspeth.contracts.enums import CreationModality
-from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.errors import AuditIntegrityError, carries_audit_integrity_failure
 from elspeth.contracts.hashing import canonical_json, canonical_json_loads
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.async_workers import run_sync_in_worker
@@ -3058,7 +3058,9 @@ class BlobServiceImpl:
         try:
             self._session_operation_authority.compare_and_swap(context)
             return self._read_blob_deletion_plan(context, blob_id)
-        except Exception:
+        except Exception as observation_error:
+            if carries_audit_integrity_failure(observation_error):
+                raise
             raise primary_exc from None
 
     def _stage_blob_deletion_plan(

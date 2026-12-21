@@ -132,7 +132,7 @@ def require_copyable_state(record: CompositionStateRecord) -> None:
         state = state_from_record(record)
     except CompositionRestoreError as exc:
         raise AuditIntegrityError("Saved composition state cannot be copied") from exc
-    refuse_unregistered_stored_decision_reviews(state)
+    require_readable_reviews(state)
 
 
 def refuse_unregistered_stored_decision_record(record: CompositionStateRecord) -> None:
@@ -145,15 +145,21 @@ def refuse_unregistered_stored_decision_record(record: CompositionStateRecord) -
     refuse_unregistered_stored_decision_pipeline({"nodes": record.nodes, "sources": record.sources})
 
 
-def require_readable_stored_state(record: CompositionStateRecord) -> None:
-    """Admit an owned checkpoint before a durable operation uses it."""
-    refuse_unregistered_stored_decision_record(record)
-    state = state_from_committed_record(record)
+def require_readable_reviews(state: CompositionState) -> None:
+    """Validate every stored row before classifying an earlier-release term."""
     for options in chain((source.options for source in state.sources.values()), (node.options for node in state.nodes)):
         try:
             parse_interpretation_requirements(options)
         except (KeyError, TypeError, ValueError) as exc:
             raise AuditIntegrityError("Saved composition state has an unreadable review row") from exc
+    refuse_unregistered_stored_decision_reviews(state)
+
+
+def require_readable_stored_state(record: CompositionStateRecord) -> CompositionState:
+    """Admit an owned checkpoint before a durable operation uses it."""
+    state = state_from_committed_record(record)
+    require_readable_reviews(state)
+    return state
 
 
 def pipeline_dict_from_record(record: CompositionStateRecord) -> LoweredPipelineDocument:
@@ -164,4 +170,4 @@ def pipeline_dict_from_record(record: CompositionStateRecord) -> LoweredPipeline
     instead of hand-partitioning those collections or round-tripping through
     YAML text.
     """
-    return generate_pipeline_dict(state_from_record(record))
+    return generate_pipeline_dict(state_from_committed_record(record))

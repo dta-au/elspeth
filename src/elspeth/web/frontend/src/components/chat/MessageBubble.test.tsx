@@ -218,6 +218,14 @@ describe("MessageBubble", () => {
       expect(screen.getByText("The AI service is temporarily unavailable. Please try again in a moment.")).toBeInTheDocument();
     });
 
+    it("keeps unsent text visible and non-forkable while recovery blocks retry", () => {
+      const message = makeMessage({ local_status: "failed", local_error: "Message not sent." });
+      render(<MessageBubble message={message} retryDisabled onRetry={vi.fn()} onFork={vi.fn()} />);
+      expect(screen.getByText("Message not sent.")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Retry" })).toBeDisabled();
+      expect(screen.queryByRole("button", { name: /edit and fork/i })).toBeNull();
+    });
+
     it("disables Retry while a compose is active (elspeth-3f38ebb1b5)", () => {
       // Retry is a compose entry point: while one freeform compose is in
       // flight it must not admit a second (the store gate refuses it, and

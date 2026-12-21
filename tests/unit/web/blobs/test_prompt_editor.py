@@ -48,6 +48,7 @@ from elspeth.web.sessions.prompt_file_approval import (
 from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale
 from elspeth.web.sessions.protocol import CompositionStateData
 from elspeth.web.sessions.state_envelope import envelope_state_column, unwrap_state_column
+from tests.helpers.earlier_release_reviews import assert_checkpoint_integrity_body
 from tests.helpers.prompt_review import reviewed_anchor_for
 from tests.helpers.session_fences import fenced_operation_context
 from tests.unit.web._sync_asgi_client import SyncASGITestClient
@@ -124,8 +125,9 @@ def test_owner_save_records_its_binding_inside_metadata_transaction(tmp_path) ->
     )
 
 
-@pytest.mark.parametrize("damage", ["malformed_source", "null_metadata"])
-def test_prompt_save_refuses_to_publish_an_unreadable_checkpoint(tmp_path: Path, damage: str) -> None:
+@pytest.mark.parametrize("damage", ["malformed_source", "null_metadata", "null_metadata_unchanged"])
+def test_prompt_save_refuses_to_publish_an_unreadable_checkpoint(tmp_path: Path, damage: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A byte-identical save copies no graph. Changing bytes requires a readable checkpoint."""
     client, service, blob_service, session_id, blob, _second, _events = _live_prompt_setup(tmp_path, production_handlers=True)
     before_bytes = client.get(f"/api/sessions/{session_id}/blobs/{blob['id']}/content").content
     head = asyncio.run(service.get_current_state(UUID(session_id)))
@@ -134,9 +136,18 @@ def test_prompt_save_refuses_to_publish_an_unreadable_checkpoint(tmp_path: Path,
     with blob_service._engine.begin() as conn:
         conn.execute(update(composition_states_table).where(composition_states_table.c.id == str(head.id)).values(**damaged))
     before = _save_side_effects(service, blob_service, session_id, blob["id"])
-    response = _save(client, session_id, blob["id"], "after\n", blob["content_hash"])
-    assert response.status_code == 500, response.text
-    assert response.json()["error_type"] == "audit_integrity_error"
+    copy_check = Mock(wraps=prompt_text_routes.require_copyable_state)
+    monkeypatch.setattr(prompt_text_routes, "require_copyable_state", copy_check)
+    if damage == "null_metadata_unchanged":
+        response = _save(client, session_id, blob["id"], before_bytes.decode("utf-8"), blob["content_hash"])
+        assert response.status_code == 200, response.text
+        assert response.json() == {"changed": False, "content_sha256": blob["content_hash"]}
+        copy_check.assert_not_called()
+    else:
+        response = _save(client, session_id, blob["id"], "after\n", blob["content_hash"])
+        assert response.status_code == 500, response.text
+        assert_checkpoint_integrity_body(response.json())
+        copy_check.assert_called_once()
     assert _save_side_effects(service, blob_service, session_id, blob["id"]) == before
     assert client.get(f"/api/sessions/{session_id}/blobs/{blob['id']}/content").content == before_bytes
 

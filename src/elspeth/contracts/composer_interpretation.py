@@ -437,6 +437,8 @@ class InterpretationEventRecord:
             )
 
     def _validate_hash_domain_pair(self) -> None:
+        if self.choice is InterpretationChoice.PENDING and (self.arguments_hash is not None or self.hash_domain_version is not None):
+            raise ValueError("Pending InterpretationEventRecord cannot carry resolution arguments_hash or hash_domain_version")
         if (self.arguments_hash is None) != (self.hash_domain_version is None):
             raise ValueError(
                 "InterpretationEventRecord arguments_hash/hash_domain_version invariant violated: "

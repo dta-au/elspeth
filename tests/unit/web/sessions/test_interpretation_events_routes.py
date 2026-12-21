@@ -27,7 +27,7 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient, Response
-from sqlalchemy import insert, select
+from sqlalchemy import insert, null, select, update
 
 from elspeth.contracts.composer_interpretation import (
     InterpretationChoice,
@@ -1719,6 +1719,37 @@ async def test_resolving_another_review_on_an_earlier_release_head_answers_the_e
 
 
 @pytest.mark.asyncio
+async def test_resolving_an_ordinary_review_on_a_null_metadata_head(test_client: TestClient, tmp_path: Path) -> None:
+    """A damaged graph cannot be used to settle a pending interpretation."""
+    from tests.unit.web.sessions.test_routes import _install_stored_review_handlers
+
+    _install_stored_review_handlers(test_client.app, tmp_path)
+    seeded = await _seed_session_with_pending_event(test_client)
+    session_id = seeded["session_id"]
+    with test_client.app.state.phase3_engine.begin() as conn:
+        conn.execute(
+            update(composition_states_table).where(composition_states_table.c.id == str(seeded["state"].id)).values(metadata_=null())
+        )
+    states_before = _state_ids(test_client, session_id)
+    service: SessionServiceImpl = test_client.app.state.session_service
+    messages_before = await service.get_messages(session_id, limit=None)
+    events_before = await service.list_interpretation_events(session_id, status="all")
+    url = f"/api/sessions/{session_id}/interpretations/{seeded['event'].id}/resolve"
+    resolution = {"choice": "accepted_as_drafted"}
+
+    response = await _post(test_client, url, json=resolution)
+
+    assert response.status_code == 500, response.text
+    assert response.json()["detail"] == {
+        "code": "interpretation_audit_integrity_error",
+        "message": "Interpretation resolution hit an audit-integrity anomaly.",
+    }
+    assert _state_ids(test_client, session_id) == states_before
+    assert await service.get_messages(session_id, limit=None) == messages_before
+    assert await service.list_interpretation_events(session_id, status="all") == events_before
+
+
+@pytest.mark.asyncio
 async def test_a_new_head_while_an_earlier_release_event_is_pending_is_refused_not_retired(test_client: TestClient) -> None:
     # The head is stored without the row, so only the dead-site sweep, which
     # reads the pending event, can meet the unregistered term. It refuses
@@ -1777,12 +1808,14 @@ async def test_resolving_a_pending_event_without_a_term_fails_closed_as_corrupt(
 
     # The route's event listing already refuses the row when it builds the
     # owned record; the resolve itself must refuse it too, not skip it.
-    with pytest.raises(ValueError, match="violates row shape"):
+    with pytest.raises(AuditIntegrityError, match="Invalid pending interpretation evidence") as failure:
         await _post(
             test_client,
             f"/api/sessions/{session_id}/interpretations/{seeded['event_id']}/resolve",
             json={"choice": "accepted_as_drafted"},
         )
+    assert isinstance(failure.value.__cause__, ValueError)
+    assert "violates row shape" in str(failure.value.__cause__)
     with pytest.raises(AuditIntegrityError, match="violates the row-shape contract"):
         await service.resolve_interpretation_event(
             session_id=session_id,

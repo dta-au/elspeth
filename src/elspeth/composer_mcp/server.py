@@ -27,7 +27,7 @@ from jsonschema import Draft202012Validator
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import CallToolResult, TextContent, Tool
-from pydantic import BaseModel
+from pydantic import BaseModel, JsonValue
 
 from elspeth.composer_mcp.audit import JsonlEventRecorder
 from elspeth.composer_mcp.session import (
@@ -51,6 +51,7 @@ from elspeth.contracts.composer_audit import (
 )
 from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
 from elspeth.contracts.composer_result_origin import ToolResultVariant
+from elspeth.contracts.errors import AuditIntegrityError, carries_audit_integrity_failure
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.secrets import DeferredSecretValueValidation
 from elspeth.core.canonical import canonical_json, stable_hash
@@ -269,6 +270,9 @@ SessionScopeProvider = Callable[[], str]
 
 class _McpClientSafeToolError(Exception):
     """Exception text intentionally safe for MCP transport error framing."""
+
+
+_INTEGRITY_STOP = "Audit integrity failure. Inspect the session and audit records before restarting the Composer server."
 
 
 def _mcp_client_safe_tool_error(exc: Exception) -> _McpClientSafeToolError:
@@ -733,12 +737,28 @@ def create_server(
             for d in tool_defs
         ]
 
+    integrity_failed = False
+
     @server.call_tool(validate_input=False)  # type: ignore[untyped-decorator]
     async def call_tool(
         name: str,
         arguments: dict[str, Any],
     ) -> CallToolResult | list[TextContent]:
-        nonlocal state_ref, audit_session
+        nonlocal integrity_failed
+        if integrity_failed:
+            raise _McpClientSafeToolError(_INTEGRITY_STOP)
+        try:
+            return await audited_call(name, arguments)
+        except Exception as exc:
+            # The SDK publishes str(exc) verbatim. Preserve the original as
+            # the local cause and expose only the fixed refusal to the client.
+            if integrity_failed or carries_audit_integrity_failure(exc):
+                integrity_failed = True
+                raise _McpClientSafeToolError(_INTEGRITY_STOP) from exc
+            raise
+
+    async def audited_call(name: str, arguments: dict[str, JsonValue]) -> CallToolResult | list[TextContent]:
+        nonlocal state_ref, audit_session, integrity_failed
         if sidecar is not None:
             sidecar.require_dispatch_ready()
         snapshot = state_ref
@@ -853,8 +873,14 @@ def create_server(
                     )
                 except Exception as exc:
                     _capture_plugin_crash(exc)
+                    if carries_audit_integrity_failure(exc):
+                        raise
                     raise _mcp_client_safe_tool_error(exc) from exc
 
+                # Another call may have stopped this server during preflight.
+                # Finish this admitted call's audit without invoking the tool.
+                if integrity_failed:
+                    raise AuditIntegrityError(_INTEGRITY_STOP)
                 _captured = preview_preflight
 
                 def _make_mcp_callback(
@@ -975,6 +1001,10 @@ def create_server(
             error_message = "cancelled"
             raise
         except BaseException as exc:
+            # Stop before recording. A recorder failure in finally can
+            # supersede the original exception at the SDK boundary.
+            if carries_audit_integrity_failure(exc):
+                integrity_failed = True
             if status not in (ComposerToolStatus.ARG_ERROR, ComposerToolStatus.PLUGIN_CRASH):
                 _capture_plugin_crash(exc)
             raise

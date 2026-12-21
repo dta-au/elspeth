@@ -56,7 +56,7 @@ from elspeth.contracts.composer_messages import (
     lower_for_provider,
 )
 from elspeth.contracts.composer_progress import ComposerProgressEvent, ComposerProgressSink, ProviderSizeReason
-from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata
+from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata, carries_audit_integrity_failure
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardTrust
 from elspeth.contracts.secrets import WebSecretResolver
@@ -96,6 +96,7 @@ from elspeth.web.composer.composer_preflight import ComposerPreflight
 from elspeth.web.composer.composition_completion import (
     CompositionCompletion,
     _append_interpretation_review_handoff_message,
+    _attempt_checkpoint_repair,
     _with_advisor_gate_decision,
 )
 from elspeth.web.composer.context_budget import (
@@ -126,7 +127,7 @@ from elspeth.web.composer.discovery_cache import (
     RuntimePreflightCache as _RuntimePreflightCache,
 )
 from elspeth.web.composer.discovery_response import admit_discovery_result, preview_source_proof_stop
-from elspeth.web.composer.graph_recovery import GraphRecoveryContext
+from elspeth.web.composer.graph_recovery import GraphRecoveryContext, qualify_editable_checkpoint
 from elspeth.web.composer.hint_projection import project_request_messages
 from elspeth.web.composer.interpretation_surfacing import InterpretationSurfacing
 from elspeth.web.composer.invariants import InvariantError
@@ -158,7 +159,6 @@ from elspeth.web.composer.protocol import (
     ComposerRuntimePreflightError,
     ComposerServiceError,
     ComposerSettings,
-    GraphRecoveryResponse,
     RetainedOperationContext,
     retained_operation_context_message,
 )
@@ -203,7 +203,6 @@ from elspeth.web.composer.strict_transport import (
 from elspeth.web.composer.tools import ToolResult, is_blob_store_only_mutation_tool
 from elspeth.web.composer.tools.generation import MalformedSourceProofClaim, ProofUnavailable
 from elspeth.web.coordination.contracts import SessionOperationFenceLost
-from elspeth.web.credential_guard import require_no_credential_material
 from elspeth.web.execution.completion_gates import (
     CompletionGateFacts,
 )
@@ -301,6 +300,24 @@ _state_is_structurally_empty = _no_tool_policy.state_is_structurally_empty
 
 
 _ADVISOR_ATTEMPTED_ACTIONS_MAX_ITEMS: Final[int] = 8
+
+
+def _checkpoint_failure_group(
+    primary: BaseException,
+    failures: tuple[BaseException, ...],
+    deferred_cancel: asyncio.CancelledError | None,
+    recorder: BufferingRecorder,
+) -> BaseExceptionGroup[BaseException]:
+    """Keep the original failures visible to settlement after tool publication."""
+    members = (primary, *failures)
+    if deferred_cancel is not None and all(deferred_cancel is not member for member in members):
+        members = (*members, deferred_cancel)
+    group = BaseExceptionGroup("Composer turn and checkpoint integrity failure", members)
+    # The crash carrier owns a dedicated drain. For all other committed
+    # outcomes the turn's generic failure drain reads the outer exception.
+    if not isinstance(primary, ComposerPluginCrashError):
+        attach_llm_calls(group, recorder)
+    return group
 
 
 def _diagnostic_value(diagnostic: StrictTransportDiagnostic | None) -> str | None:
@@ -1222,64 +1239,6 @@ class ComposerServiceImpl:
         required_work.validate_context(context)
         return required_work
 
-    async def compose_recovery(
-        self,
-        *,
-        message: str,
-        recovery_context: GraphRecoveryContext,
-        session_operation_context: SessionOperationContext,
-        required_work: RequiredWorkBinding,
-        provider_owner: ProviderInvocationOwner,
-        budget_seconds: float | None = None,
-    ) -> GraphRecoveryResponse:
-        """Ask the normal provider for a terminal action without hydrating a corrupt head."""
-        if not self._availability.available:
-            raise ComposerServiceError(self._availability.reason or "Composer is unavailable.")
-        if type(provider_owner) is not ProviderInvocationOwner:
-            raise AuditIntegrityError("Recovery provider owner must be an owned invocation authority")
-        if provider_owner.service is not self._require_sessions_service() or provider_owner.required_work is not required_work:
-            raise AuditIntegrityError("Recovery provider owner replaced the actual turn binding")
-        if type(session_operation_context) is not SessionOperationContext:
-            raise AuditIntegrityError("Recovery requires an owned session authority")
-        required_work.validate_context(session_operation_context)
-        if session_operation_context.operation_kind is not SessionOperationKind.COMPOSE:
-            raise AuditIntegrityError("Recovery requires COMPOSE session authority")
-        require_no_credential_material(message, surface="composer_recovery_request")
-        await self._chargeable_admission.require(session_operation_context)
-        remaining = self._timeout_seconds if budget_seconds is None else budget_seconds
-        if remaining <= 0:
-            raise ComposerServiceError("Recovery provider deadline expired; no graph was restored.")
-        recorder = BufferingRecorder()
-        with composer_quota_scope(self._require_sessions_service(), session_operation_context), prompt_guard_user_scope(message):
-            completion = await self._provider_gateway._call_llm_with_audit(
-                [
-                    SystemMessage(
-                        content=(
-                            "The saved graph could not be decoded. Its payload is unavailable and must not be inferred. "
-                            "Choose exactly one terminal recovery control and communicate with the user. "
-                            "reset_to_safe_checkpoint restores an editable checkpoint, or an empty authoring state when none exists. "
-                            "Saving or capturing the broken graph is not required. Do not claim recovery succeeded before the "
-                            "server receipt. Restoration is not execution readiness and does not undo external effects."
-                        ),
-                        trust=PromptGuardTrust.INSTRUCTION,
-                    ),
-                    UserMessage(recovery_context_message(recovery_context)),
-                    UserMessage(message),
-                ],
-                recovery_tool_definitions(self._planner_dialect),
-                timeout=remaining,
-                recorder=recorder,
-                provider_custody=self._new_primary_custody(provider_owner),
-            )
-        try:
-            intent = parse_recovery_tool_batch(completion.tool_batch)
-            if intent is None:
-                raise ComposerServiceError("The model did not select a recovery action; no graph was restored.")
-        except (ValueError, ComposerServiceError) as exc:
-            attach_llm_calls(exc, recorder)
-            raise
-        return GraphRecoveryResponse(intent=intent, llm_calls=recorder.llm_calls)
-
     def _terminal_recovery_result(
         self,
         completion: _AdmittedLLMCompletion,
@@ -1491,7 +1450,10 @@ class ComposerServiceImpl:
                 )
                 # Has its own partial_state; route handler persists. Do not intercept.
                 raise
-            except ComposerPluginCrashError as crash:
+            except (ComposerPluginCrashError, BaseExceptionGroup) as crash_failure:
+                crash = ComposerPluginCrashError.for_recovery(crash_failure)
+                if crash is None:
+                    raise
                 # Plugin-bug crash path. The exception already carries
                 # partial_state (populated by _compose_loop at the execute_tool
                 # site when state.version > initial_version), so the route
@@ -1547,6 +1509,8 @@ class ComposerServiceImpl:
                             original_exc_class=crash.exc_class,
                             audit_exc_class=type(audit_failure).__name__,
                         )
+                if isinstance(crash_failure, BaseExceptionGroup):
+                    raise
                 await emit_progress(
                     progress,
                     ComposerProgressEvent(
@@ -2376,15 +2340,31 @@ class ComposerServiceImpl:
                 and isinstance(terminal.response, ToolResult)
             ):
                 source_stop = preview_source_proof_stop(admit_discovery_result("preview_pipeline", terminal.response), state)
-        terminal_without_preview = _tool_batch_staged_terminal_interpretation_review_handoff(dispatch.tool_outcomes) or (
-            turn_has_mutation and composition_turns_used + 1 >= self._max_composition_turns
-        )
-        if source_stop is None and terminal_without_preview:
+        staged_handoff = _tool_batch_staged_terminal_interpretation_review_handoff(dispatch.tool_outcomes)
+        composition_exhausted = turn_has_mutation and composition_turns_used + 1 >= self._max_composition_turns
+        if source_stop is None and (staged_handoff or composition_exhausted):
             assessment = self._completion._assess_source_proof(
                 state, session_id=session_id, session_operation_context=session_operation_context
             )
             if type(assessment) in (ProofUnavailable, MalformedSourceProofClaim):
                 source_stop = cast(ProofUnavailable | MalformedSourceProofClaim, assessment)
+        if (source_stop is not None or staged_handoff) and await _attempt_checkpoint_repair(
+            state=state,
+            initial_version=initial_version,
+            llm_messages=llm_messages,
+            repair_turns_used=repair_turns_used,
+            allow_repair=source_stop is None and not composition_exhausted,
+            turns_used=composition_turns_used + discovery_turns_used + int(turn_has_mutation or turn_has_discovery),
+            recorder=recorder,
+            persisted_tool_call_turn=persisted_tool_call_turn,
+            failed_turn=failed_turn,
+        ):
+            return _ClassifyOutcome(
+                action="continue",
+                composition_turns_delta=int(turn_has_mutation),
+                discovery_turns_delta=int(turn_has_discovery and not turn_has_mutation),
+                repair_turns_delta=1,
+            )
         if source_stop is not None:
             stopped = await self._completion._terminate_source_proof(
                 proof=source_stop,
@@ -2475,7 +2455,7 @@ class ComposerServiceImpl:
         if all_cache_hits:
             return _ClassifyOutcome(action="continue")
 
-        if _tool_batch_staged_terminal_interpretation_review_handoff(dispatch.tool_outcomes):
+        if staged_handoff:
             # A pending interpretation review is a user-action boundary, not
             # another model-planning step. Complete the handoff after P4 has
             # persisted the tool-call turn so remaining structured review sites
@@ -2913,9 +2893,11 @@ class ComposerServiceImpl:
                     persisted_tool_call_turn=persisted_tool_call_turn,
                 )
                 assistant_message = completion.message
-                if not completion.tool_batch.calls:
-                    if final_delivery is not None:
-                        turn_evidence.confirm_delivery(final_delivery, recorder.llm_calls)
+                if not completion.tool_batch.calls and final_delivery is not None:
+                    turn_evidence.confirm_delivery(final_delivery, recorder.llm_calls)
+                # A last-chance recovery control above can still abandon the draft.
+                # Prose alone cannot turn a dangling graph into a checkpoint.
+                if not completion.tool_batch.calls and (await run_sync_in_worker(qualify_editable_checkpoint, state)).eligible:
                     try:
                         advisor_gate = await self._completion._evaluate_terminal_no_tool_advisor_gate(
                             state=state,
@@ -3535,7 +3517,12 @@ class ComposerServiceImpl:
                     SystemError,
                     AuditIntegrityError,
                     EarlierReleaseStoredDataError,
+                    BaseExceptionGroup,
                 ) as fatal_failure:
+                    from elspeth.web.composer.tool_batch import requires_tool_integrity_drain
+
+                    if isinstance(fatal_failure, BaseExceptionGroup) and not requires_tool_integrity_drain(fatal_failure):
+                        raise
                     current_invocations = recorder.invocations[invocation_start:]
                     if not current_invocations:
                         raise
@@ -3708,21 +3695,8 @@ class ComposerServiceImpl:
                 # complete partial-state story.
                 crash = dispatch.plugin_crash
                 if persisted_tool_call_turn:
-                    persisted_plugin_crash = ComposerPluginCrashError.capture(
-                        crash.error.original_exc,
-                        state=state,
-                        initial_version=initial_version,
-                        tool_invocations=(),
-                        llm_calls=recorder.llm_calls,
-                        failed_turn=failed_turn,
-                    )
-                    if pending_checkpoint_failures:
-                        raise persisted_plugin_crash from BaseExceptionGroup(
-                            "Tool failure retained checkpoint failures",
-                            (crash.cause, *pending_checkpoint_failures),
-                        )
-                    raise persisted_plugin_crash from crash.cause
-                if persist.unwind_audit_failed:
+                    pending_invocations: tuple[ComposerToolInvocation, ...] = ()
+                elif persist.unwind_audit_failed:
                     # P4 rolled back. Preserve only this unpersisted turn's
                     # suffix: recorder.invocations is request-cumulative, so
                     # carrying the full buffer after an earlier successful P4
@@ -3731,24 +3705,28 @@ class ComposerServiceImpl:
                     current_invocation_count = len(dispatch.tool_outcomes)
                     if current_invocation_count == 0 or current_invocation_count > len(crash.error.tool_invocations):
                         raise InvariantError("plugin crash dispatch must carry one invocation per current-turn tool outcome")
-                    unpersisted_plugin_crash = ComposerPluginCrashError.capture(
-                        crash.error.original_exc,
-                        state=state,
-                        initial_version=initial_version,
-                        tool_invocations=crash.error.tool_invocations[-current_invocation_count:],
-                        llm_calls=recorder.llm_calls,
-                        failed_turn=failed_turn,
+                    pending_invocations = crash.error.tool_invocations[-current_invocation_count:]
+                else:
+                    raise InvariantError("plugin crash on a tool turn that was neither persisted nor rolled back") from crash.cause
+                plugin_crash = ComposerPluginCrashError.capture(
+                    crash.error.original_exc,
+                    state=state,
+                    initial_version=initial_version,
+                    tool_invocations=pending_invocations,
+                    llm_calls=recorder.llm_calls,
+                    failed_turn=failed_turn,
+                )
+                if any(carries_audit_integrity_failure(failure) for failure in pending_checkpoint_failures):
+                    # Keep the crash carrier first for the turn's required
+                    # recovery drain and expose audit faults to the reducer.
+                    plugin_crash.__cause__ = crash.cause
+                    raise _checkpoint_failure_group(plugin_crash, pending_checkpoint_failures, deferred_cancel, recorder)
+                if pending_checkpoint_failures:
+                    raise plugin_crash from BaseExceptionGroup(
+                        "Tool failure retained checkpoint failures",
+                        (crash.cause, *pending_checkpoint_failures),
                     )
-                    if pending_checkpoint_failures:
-                        raise unpersisted_plugin_crash from BaseExceptionGroup(
-                            "Tool failure retained checkpoint failures",
-                            (crash.cause, *pending_checkpoint_failures),
-                        )
-                    raise unpersisted_plugin_crash from crash.cause
-                # A tool turn is either persisted or its rollback is recorded:
-                # compose is refused before the loop when there is no session
-                # to persist to. Reaching this line means neither happened.
-                raise InvariantError("plugin crash on a tool turn that was neither persisted nor rolled back") from crash.cause
+                raise plugin_crash from crash.cause
             if dispatch.credential_refusal is not None:
                 # The dispatcher's credential scan refused a call. P3 recorded
                 # it as a value-free ARG_ERROR and stopped the batch; P4 has now
@@ -3765,6 +3743,8 @@ class ComposerServiceImpl:
                 if not persisted_tool_call_turn:
                     raise InvariantError("credential refusal on a tool turn that was neither persisted nor rolled back") from refusal
                 attach_llm_calls(refusal, recorder)
+                if any(carries_audit_integrity_failure(failure) for failure in pending_checkpoint_failures):
+                    raise _checkpoint_failure_group(refusal, pending_checkpoint_failures, deferred_cancel, recorder)
                 if pending_checkpoint_failures:
                     raise refusal from BaseExceptionGroup(
                         "Credential refusal retained checkpoint failures",
@@ -3799,12 +3779,8 @@ class ComposerServiceImpl:
                         ) from None
                     raise advisor_refusal from dispatch.advisor_failure
                 if persist.effect_verification_failure is not None:
-                    prior_cause = dispatch.advisor_failure.__cause__
-                    raise dispatch.advisor_failure from BaseExceptionGroup(
-                        "Advisor failure and committed effect verification failure",
-                        (persist.effect_verification_failure,)
-                        if prior_cause is None
-                        else (prior_cause, persist.effect_verification_failure),
+                    raise _checkpoint_failure_group(
+                        dispatch.advisor_failure, (persist.effect_verification_failure,), deferred_cancel, recorder
                     )
                 raise dispatch.advisor_failure
 
@@ -3843,12 +3819,8 @@ class ComposerServiceImpl:
                     raise early_refusal from early_checkpoint_failure
                 attach_llm_calls(early_checkpoint_failure, recorder)
                 if persist.effect_verification_failure is not None:
-                    prior_cause = early_checkpoint_failure.__cause__
-                    raise early_checkpoint_failure from BaseExceptionGroup(
-                        "EARLY checkpoint failure retained committed effect verification failure",
-                        (persist.effect_verification_failure,)
-                        if prior_cause is None
-                        else (prior_cause, persist.effect_verification_failure),
+                    raise _checkpoint_failure_group(
+                        early_checkpoint_failure, (persist.effect_verification_failure,), deferred_cancel, recorder
                     )
                 raise early_checkpoint_failure
 
@@ -3870,7 +3842,7 @@ class ComposerServiceImpl:
                     failed_turn=failed_turn,
                 )
                 if persist.effect_verification_failure is not None:
-                    raise advisor_timeout from persist.effect_verification_failure
+                    raise _checkpoint_failure_group(advisor_timeout, (persist.effect_verification_failure,), deferred_cancel, recorder)
                 raise advisor_timeout
 
             if early_checkpoint_deadline_expired:
@@ -3888,7 +3860,7 @@ class ComposerServiceImpl:
                     failed_turn=failed_turn,
                 )
                 if persist.effect_verification_failure is not None:
-                    raise early_timeout from persist.effect_verification_failure
+                    raise _checkpoint_failure_group(early_timeout, (persist.effect_verification_failure,), deferred_cancel, recorder)
                 raise early_timeout
 
             if persist.effect_verification_failure is not None:

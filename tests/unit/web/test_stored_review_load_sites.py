@@ -6,8 +6,8 @@ reader of stored data meets it, so this gate enumerates, by AST, every site in
 ``src/elspeth`` that loads a stored head or reads stored review events, and
 requires each to carry a pinned disposition that the gate then proves:
 
-* ``Refuses`` -- the function itself calls a refusal (a refusal function, or a
-  name every behaviour-bearing definition of which calls one directly).
+* ``Refuses`` -- the function calls a refusal directly or through a checked
+  helper whose behaviour-bearing definitions all reach the refusal.
 * ``RefusesThrough`` -- the function calls a named choke, and that exact
   definition calls a refusal.
 * ``RefusedByCaller`` -- every function that references it (a call, or a
@@ -46,7 +46,7 @@ from __future__ import annotations
 import ast
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import NamedTuple, TypedDict
 
@@ -75,6 +75,7 @@ _RECORD_TARGETS = frozenset(
         "get_current_state",
         "get_last_validated_state",
         "get_state_versions",
+        "get_state_history_page",
         "_row_to_state_record",
         "_effective_state_record_on_connection",
         "_active_run_state_record",
@@ -88,7 +89,8 @@ _REFUSAL_PREFIX = "refuse_unregistered_stored_decision"
 _ROUTE_METHODS = frozenset({"get", "post", "put", "patch", "delete"})
 _RECEIPT_RESERVE = "reserve_or_replay_operation_receipt"
 _TURN_ADMISSION = "load_graph_recovery_context"
-_PROVIDER_CALLS = frozenset({"compose", "compose_recovery", "explain_run_diagnostics", "_litellm_acompletion", "acompletion", "completion"})
+_TURN_RUNNER = "web/sessions/composer_turn.py:_run_composer_turn"
+_PROVIDER_CALLS = frozenset({"compose", "explain_run_diagnostics", "_litellm_acompletion", "acompletion", "completion"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,6 +126,7 @@ class FunctionFacts:
     targets: set[str] = field(default_factory=set)
     target_lines: list[int] = field(default_factory=list)
     broad_arms: list[BroadArm] = field(default_factory=list)
+    exceptional_prechecks: set[int] = field(default_factory=set)
 
     @property
     def key(self) -> str:
@@ -263,6 +266,10 @@ def _function_facts(module: str, qualname: str, node: ast.FunctionDef | ast.Asyn
                 facts.target_lines.append(own.lineno)
         elif isinstance(own, (ast.Try, ast.TryStar)):
             facts.broad_arms.extend(_broad_arms(own))
+        elif isinstance(own, ast.ExceptHandler) and own.type is not None and _callee(own.type) == "EarlierReleaseStoredDataError":
+            facts.exceptional_prechecks.update(
+                call.lineno for call in _own_nodes(own) if isinstance(call, ast.Call) and _callee(call.func) == _PENDING_EVENT_REFUSAL
+            )
     return facts
 
 
@@ -295,13 +302,58 @@ def _scan_modules(modules: Iterable[tuple[str, ast.Module]]) -> dict[str, Functi
     return functions
 
 
+def _raw_reader_uses(tree: ast.Module) -> list[int]:
+    """Find raw imports (including aliases), references and qualified uses.
+
+    The readiness constructor has an injected parameter named state_from_record.
+    Plain names refer to the raw reader only where it is defined or imported.
+    """
+    bindings: list[int] = []
+    references: list[int] = []
+    qualified: list[int] = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.alias, ast.FunctionDef)) and node.name == "state_from_record":
+            bindings.append(node.lineno)
+        elif isinstance(node, ast.Name) and node.id == "state_from_record" and isinstance(node.ctx, ast.Load):
+            references.append(node.lineno)
+        elif isinstance(node, ast.Attribute) and node.attr == "state_from_record":
+            qualified.append(node.lineno)
+    return sorted(bindings + references + qualified if bindings else qualified)
+
+
+def _reviewed_modules(src: Path) -> Iterator[tuple[str, ast.Module]]:
+    # The per-function targets below are sets. Also catch an extra raw read
+    # in an already-reviewed function or a raw import behind a route alias.
+    expected = {
+        "web/sessions/converters.py": 3,  # definition, committed adapter, copy check
+        "web/composer/turn_effects.py": 2,  # import and guarded comparison
+        "web/sessions/pending_interpretation.py": 2,  # import and unsaved candidate
+        "web/sessions/service.py": 5,  # import, two fresh rows, two patch paths
+    }
+    for parsed in iter_gate_sources(src):
+        module = parsed.path.relative_to(src).as_posix()
+        if "state_from_record" in parsed.source:
+            lines = _raw_reader_uses(parsed.tree)
+            assert len(lines) == expected.pop(module, 0), (module, lines)
+        yield module, parsed.tree
+    assert not expected, f"Missing reviewed raw readers: {expected}"
+
+
 def scan(src: Path) -> dict[str, FunctionFacts]:
     """Every function in ``src`` with its calls, references, load targets and broad except arms."""
-    return _scan_modules(_parsed_modules(src))
+    return _scan_modules(_reviewed_modules(src))
+
+
+_CHECKPOINT_GUARD_CHAIN = {
+    "require_copyable_state": "require_readable_reviews",
+    "require_readable_stored_state": "require_readable_reviews",
+    "require_editable_stored_graph": "require_readable_reviews",
+    "_read_revert_target_on_connection": "require_editable_stored_graph",
+}
 
 
 def refusers(functions: dict[str, FunctionFacts]) -> frozenset[str]:
-    """Names that refuse: the refusal functions, plus any name ALL of whose definitions call one directly.
+    """Prove direct refusals and each hop of the checkpoint guard chain.
 
     Protocol and abstract stubs are not definitions with behaviour and are left
     out; a name with no other definition does not refuse.
@@ -315,7 +367,11 @@ def refusers(functions: dict[str, FunctionFacts]) -> frozenset[str]:
         for name, definitions in by_name.items()
         if all(any(call.startswith(_REFUSAL_PREFIX) for call in definition.call_names()) for definition in definitions)
     }
-    return frozenset({name for name in by_name if name.startswith(_REFUSAL_PREFIX)} | direct)
+    proven = {name for name in by_name if name.startswith(_REFUSAL_PREFIX)} | direct
+    for wrapper, downstream in _CHECKPOINT_GUARD_CHAIN.items():
+        if downstream in proven and by_name[wrapper] and all(downstream in facts.call_names() for facts in by_name[wrapper]):
+            proven.add(wrapper)
+    return frozenset(proven)
 
 
 def _is_nested(functions: dict[str, FunctionFacts], key: str) -> bool:
@@ -351,11 +407,6 @@ def _referrers(functions: dict[str, FunctionFacts], index: dict[str, list[str]],
 
 def _calls_a_refusal(facts: FunctionFacts, refusing: frozenset[str]) -> bool:
     return bool(facts.call_names() & refusing)
-
-
-def _first_refusal_line(facts: FunctionFacts, refusing: frozenset[str]) -> int | None:
-    lines = [line for name, line, _node in facts.calls if name in refusing]
-    return min(lines) if lines else None
 
 
 # --------------------------------------------------------------------------- #
@@ -417,6 +468,7 @@ _FORK_ROUTE = "web/sessions/routes/sessions.py:register_session_routes.fork_from
 _REVERT_ROUTE = "web/sessions/routes/composer/state.py:revert_state"
 _CHECKPOINT_REFUSAL = "require_readable_stored_state"
 _PENDING_EVENT_REFUSAL = "refuse_unregistered_pending_decision_events"
+_PENDING_PRECHECK = "web/sessions/service.py:SessionServiceImpl.refuse_unregistered_pending_decision_events._sync"
 _FORK_STAGING = "web/sessions/service.py:SessionServiceImpl.fork_session._sync"
 _PIPELINE_ACCEPT = "web/composer/pipeline_commit.py:prepare_pipeline_proposal_commit"
 _TOOL_GUARD = "web/interpretation_state.py:reconcile_authoritative_reviews"
@@ -426,7 +478,7 @@ _IN_TURN = "runs inside a compose turn, after the turn admission has read the he
 # load targets the function holds and its disposition.
 _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
     "web/audit_readiness/routes.py:create_audit_readiness_router.explain": (
-        frozenset({"get_current_state", "state_from_record"}),
+        frozenset({"get_current_state", "state_from_committed_record"}),
         ReadOnlyRender("GET narrative of the head; writes nothing and calls no provider"),
     ),
     "web/audit_readiness/service.py:ReadinessService.compute_snapshot": (
@@ -446,7 +498,7 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         ReadOnlyRender("reads an active run's blob references to decide whether a blob may be deleted; writes nothing from them"),
     ),
     "web/composer/tool_batch.py:run_tool_batch._do_dispatch": (
-        frozenset({"get_state_in_session", "get_last_validated_state", "state_from_record"}),
+        frozenset({"get_state_in_session", "get_last_validated_state", "state_from_committed_record"}),
         Behind((_TURN,), _IN_TURN),
     ),
     "web/composer/turn_effects.py:TurnEvidence.accept_checkpoint": (
@@ -454,7 +506,7 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         Behind((_TURN,), _IN_TURN),
     ),
     "web/composer/tutorial_service.py:_require_tutorial_launch_readiness": (
-        frozenset({"get_current_state", "state_from_record"}),
+        frozenset({"get_current_state", "state_from_committed_record"}),
         Behind((_RUN_START,), "checks the tutorial head before a run; the run itself starts through the run-start refusal"),
     ),
     "web/coordination/repository.py:_RepositoryBlobMutations._require_blob_deletion_retention_clear": (
@@ -497,12 +549,12 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         frozenset({"get_current_state", "state_from_committed_record"}),
         RefusesThrough("web/execution/service.py:ExecutionServiceImpl.validate_state"),
     ),
-    "web/sessions/composer_turn.py:_run_composer_turn": (
+    _TURN_RUNNER: (
         frozenset({"_state_from_record"}),
         Behind((_TURN,), "hydrates the head the turn admission has already read and checked"),
     ),
     "web/sessions/converters.py:pipeline_dict_from_record": (
-        frozenset({"state_from_record"}),
+        frozenset({"state_from_committed_record"}),
         Producer("record-to-runtime-dict helper; its caller is the site"),
     ),
     "web/sessions/converters.py:require_copyable_state": (
@@ -529,12 +581,16 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         frozenset({"composition_payload_from_record"}),
         Behind((_TURN,), "graph recovery runs only inside a compose turn, after its admission"),
     ),
+    "web/sessions/graph_recovery.py:require_editable_stored_graph": (
+        frozenset({"state_from_committed_record"}),
+        Refuses(),
+    ),
     "web/sessions/mutation_capabilities.py:_SessionComposerMutations.create_pipeline_composition_proposal": (
-        frozenset({"_row_to_state_record", "state_from_record"}),
+        frozenset({"_row_to_state_record", "state_from_committed_record"}),
         Behind((_TURN,), _IN_TURN),
     ),
     "web/sessions/pending_interpretation.py:_SessionPendingInterpretationPlanner.plan": (
-        frozenset({"state_from_record"}),
+        frozenset({"state_from_committed_record"}),
         Behind((_EVENT_WRITER,), "plans inside the event writer's transaction, which the dead-site sweep refuses before commit"),
     ),
     "web/sessions/pending_interpretation.py:_SessionPendingInterpretationValidator.__call__": (
@@ -542,7 +598,7 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         Behind((_EVENT_WRITER,), "validates a candidate inside the event writer's transaction, refused before commit"),
     ),
     "web/sessions/pending_interpretation.py:_source_data_contract_demand_from_state_record": (
-        frozenset({"state_from_record"}),
+        frozenset({"state_from_committed_record"}),
         Behind(
             (_EVENT_WRITER, _RESOLVE), "derives a data-contract card inside the event writer or the resolve, each refused before commit"
         ),
@@ -564,7 +620,7 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         OtherEvents("reads prompt-file approval events only"),
     ),
     "web/sessions/proposal_authority.py:_verify_committed_pipeline_authority": (
-        frozenset({"_row_to_state_record", "state_from_record"}),
+        frozenset({"_row_to_state_record", "state_from_committed_record"}),
         Behind((_PIPELINE_SETTLEMENT,), "hashes a committed head to verify a replay binding; the settlement refuses it before any write"),
     ),
     "web/sessions/routes/composer/pipeline_settlement.py:_settle_pipeline_proposal_under_compose_lock": (
@@ -582,7 +638,7 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         ReadOnlyRender("GET of the head; writes nothing and calls no provider"),
     ),
     "web/sessions/routes/composer/state.py:get_state_versions": (
-        frozenset({"get_state_versions"}),
+        frozenset({"get_state_history_page"}),
         ReadOnlyRender("GET of the version list; writes nothing and calls no provider"),
     ),
     "web/sessions/routes/composer/state.py:get_state_yaml": (
@@ -590,7 +646,7 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         Refuses(),
     ),
     "web/sessions/routes/composer/state.py:revert_state": (
-        frozenset({"get_state", "get_current_state"}),
+        frozenset({"get_state"}),
         Refuses(),
     ),
     "web/sessions/routes/composer/state.py:revert_state._repair_reverted_surfacing_debt": (
@@ -621,11 +677,11 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         RefusesThrough("web/execution/service.py:ExecutionServiceImpl.compile_approval_binding"),
     ),
     "web/sessions/routes/workflow/inspect.py:create_workflow_inspect_router.inspect_workflow_state": (
-        frozenset({"get_state_in_session", "state_from_record"}),
+        frozenset({"get_state_in_session", "state_from_committed_record"}),
         ReadOnlyRender("GET of the public workflow form; writes only its own access record"),
     ),
     "web/sessions/routes/workflow/library.py:create_library_router.publish_entry": (
-        frozenset({"get_current_state", "state_from_record"}),
+        frozenset({"get_current_state", "state_from_committed_record"}),
         Refuses(),
     ),
     "web/sessions/routes/workflow/reviews.py:create_reviews_router.attest_review": (
@@ -678,6 +734,10 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         frozenset({"_row_to_state_record"}),
         Producer("returns stored records to its caller"),
     ),
+    "web/sessions/service.py:SessionServiceImpl.get_state_history_page._sync": (
+        frozenset({"_row_to_state_record"}),
+        Refuses(),
+    ),
     "web/sessions/service.py:SessionServiceImpl._graph_review_on_connection.read_state": (
         frozenset({"state_from_committed_record"}),
         Producer("reads the committed graph review that the effective record carries"),
@@ -687,11 +747,15 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         ReadOnlyRender("lists review events for display; writes nothing"),
     ),
     "web/sessions/service.py:SessionServiceImpl.load_graph_recovery_context._sync": (
-        frozenset({"_row_to_state_record", "state_from_record", "_effective_state_record_on_connection"}),
+        frozenset({"_row_to_state_record"}),
         Refuses(),
     ),
-    "web/sessions/service.py:SessionServiceImpl._refuse_unregistered_pending_decision_events_on_connection": (
+    "web/sessions/service.py:SessionServiceImpl._pending_decision_reviews_on_connection": (
         frozenset({_EVENT_TARGET}),
+        RefusedByCaller(frozenset({_TURN, _PENDING_PRECHECK})),
+    ),
+    "web/sessions/service.py:SessionServiceImpl._read_revert_target_on_connection": (
+        frozenset({"_effective_state_record_on_connection"}),
         Refuses(),
     ),
     "web/sessions/service.py:SessionServiceImpl._load_staged_fork_from_transaction": (
@@ -710,11 +774,11 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         ),
     ),
     "web/sessions/service.py:SessionServiceImpl.read_current_composition_graph._sync": (
-        frozenset({"_row_to_state_record", "state_from_record", "_effective_state_record_on_connection"}),
-        Producer("returns the head graph to its caller"),
+        frozenset({"_row_to_state_record"}),
+        Refuses(),
     ),
     "web/sessions/service.py:SessionServiceImpl._read_pipeline_settlement_replay": (
-        frozenset({_EVENT_TARGET, "_row_to_state_record", "state_from_record"}),
+        frozenset({_EVENT_TARGET, "_row_to_state_record", "state_from_committed_record"}),
         Behind((_PIPELINE_SETTLEMENT,), "rebuilds a settled pipeline's replay; the settlement refuses the replayed head"),
     ),
     "web/sessions/service.py:SessionServiceImpl.replay_pipeline_composition_proposal._sync": (
@@ -726,11 +790,19 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         Behind((_RESOLVE,), "preflight read for the resolve, which refuses the event before any write"),
     ),
     "web/sessions/service.py:SessionServiceImpl.resolve_interpretation_event._sync": (
-        frozenset({_EVENT_TARGET, "_effective_state_record_on_connection", "state_from_record", "_row_to_state_record"}),
+        frozenset(
+            {
+                _EVENT_TARGET,
+                "_effective_state_record_on_connection",
+                "state_from_record",
+                "state_from_committed_record",
+                "_row_to_state_record",
+            }
+        ),
         Refuses(),
     ),
     "web/sessions/service.py:SessionServiceImpl.revert_state_for_operation_receipt._sync": (
-        frozenset({"_effective_state_record_on_connection", "_row_to_state_record"}),
+        frozenset({"_row_to_state_record"}),
         Refuses(),
     ),
     "web/sessions/service.py:SessionServiceImpl.save_composition_state_with_interpretations._sync": (
@@ -742,7 +814,7 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         Refuses(),
     ),
     "web/sessions/service.py:SessionServiceImpl._settle_pipeline_composition_proposal._sync": (
-        frozenset({"_row_to_state_record", "state_from_record"}),
+        frozenset({"_row_to_state_record", "state_from_record", "state_from_committed_record"}),
         Behind((_PIPELINE_SETTLEMENT,), "writes the candidate the pipeline settlement has prepared and refused"),
     ),
     "web/sessions/service.py:SessionServiceImpl._supersede_dead_site_pending_interpretation_events._build_state_record": (
@@ -753,11 +825,11 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         ),
     ),
     "web/sessions/service.py:SessionServiceImpl._validate_terminal_graph_review": (
-        frozenset({"_row_to_state_record", "state_from_record"}),
+        frozenset({"_row_to_state_record", "state_from_committed_record"}),
         Behind((_TURN,), _IN_TURN),
     ),
     "web/shareable_reviews/service.py:_build_snapshot": (
-        frozenset({"state_from_record"}),
+        frozenset({"state_from_committed_record"}),
         RefusedByCaller(frozenset({"web/shareable_reviews/service.py:ShareableReviewService.mark_ready_for_review"})),
     ),
     "web/shareable_reviews/service.py:ShareableReviewService.get_shareable_link": (
@@ -765,11 +837,11 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         ReadOnlyRender("re-mints a link for an existing mark; stores no new snapshot"),
     ),
     "web/shareable_reviews/service.py:ShareableReviewService.mark_ready_for_review": (
-        frozenset({"get_current_state", "state_from_record"}),
+        frozenset({"get_current_state", "state_from_committed_record"}),
         Refuses(),
     ),
     "web/shareable_reviews/service.py:ShareableReviewService.preview_shareable_files": (
-        frozenset({"get_current_state", "state_from_record"}),
+        frozenset({"get_current_state", "state_from_committed_record"}),
         ReadOnlyRender("previews the files a share would hold; stores nothing"),
     ),
 }
@@ -792,7 +864,7 @@ _KNOWN_REFUSING_SITES = frozenset(
 # reserve a receipt. A receipt replays only what it stored.
 _RECEIPT_OBLIGATIONS = {
     _FORK_ROUTE: (_CHECKPOINT_REFUSAL,),
-    _REVERT_ROUTE: (_CHECKPOINT_REFUSAL, _PENDING_EVENT_REFUSAL),
+    _REVERT_ROUTE: ("require_editable_stored_graph", _PENDING_EVENT_REFUSAL),
 }
 
 # Where a function's name has more than one definition, callers found by name
@@ -800,7 +872,7 @@ _RECEIPT_OBLIGATIONS = {
 # The gate proves each pinned caller references the name; a new ambiguous hop
 # stops the walk and fails the gate until its callers are pinned here.
 _PINNED_CALLERS: dict[str, frozenset[str]] = {
-    "web/composer/service.py:ComposerServiceImpl.compose": frozenset({"web/sessions/composer_turn.py:_run_composer_turn"}),
+    "web/composer/service.py:ComposerServiceImpl.compose": frozenset({_TURN_RUNNER}),
     "web/execution/service.py:ExecutionServiceImpl.execute": frozenset(
         {"web/execution/routes.py:create_execution_router.execute_pipeline", "web/composer/tutorial_service.py:_run_live_tutorial"}
     ),
@@ -834,6 +906,7 @@ _ARM_REASONS: dict[str, tuple[str, ...]] = {
     "web/composer/planning_application.py:PlanningApplication._plan_and_stage_empty_pipeline": (_IN_TURN,),
     "web/composer/tool_batch.py:run_tool_batch": (_IN_TURN, _IN_TURN, _IN_TURN),
     "web/composer/turn_audit.py:persist_turn_audit": (_IN_TURN,),
+    _TURN_RUNNER: ("plugin crash recovery re-raises the recovery failure or retains it alongside the original crash group",),
     "web/sessions/composer_turn.py:_run_composer_turn.settle_post_provider": (_IN_TURN,),
     "web/sessions/composer_async_worker.py:ComposerAsyncWorker._job": (
         "settles an unstarted operation through project_composer_operation_error, which answers the refusal's 409; otherwise re-raises",
@@ -889,6 +962,16 @@ def _load_sites(functions: dict[str, FunctionFacts]) -> dict[str, frozenset[str]
     return {key: frozenset(facts.targets) for key, facts in functions.items() if facts.targets}
 
 
+def test_raw_reader_guard_detects_aliases_and_additional_reads() -> None:
+    safe = "from elspeth.web.sessions.converters import state_from_committed_record as _state_from_record"
+    assert _raw_reader_uses(ast.parse(safe)) == []
+    assert _raw_reader_uses(ast.parse(safe.replace("state_from_committed_record", "state_from_record"))) == [1]
+    assert _raw_reader_uses(ast.parse("reader = converters.state_from_record")) == [1]
+    reader = "from elspeth.web.sessions.converters import state_from_record\ndef checked(row):\n    state_from_record(row)\n"
+    assert _raw_reader_uses(ast.parse(reader)) == [1, 3]
+    assert _raw_reader_uses(ast.parse(reader + "    state_from_record(row)\n")) == [1, 3, 4]
+
+
 def test_the_scan_finds_load_sites_of_every_kind(functions: dict[str, FunctionFacts]) -> None:
     sites = _load_sites(functions)
     found = frozenset().union(*sites.values()) if sites else frozenset()
@@ -934,6 +1017,34 @@ def _silent_refusal_sites(functions: dict[str, FunctionFacts], refusing: frozens
 
 def test_refusing_sites_call_a_refusal(functions: dict[str, FunctionFacts], refusing: frozenset[str]) -> None:
     assert _silent_refusal_sites(functions, refusing) == []
+    assert _CHECKPOINT_GUARD_CHAIN.keys() <= refusing
+    # Graph and pending-event checks protect separate records. Neither
+    # discharges the other's duty just because they share the same caller.
+    assert "require_editable_stored_graph" in functions[_TURN].call_names()
+    for caller in (_TURN, _PENDING_PRECHECK):
+        assert "refuse_unregistered_stored_decision_review_refs" in functions[caller].call_names()
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["web/sessions/converters.py:require_readable_stored_state", "web/sessions/graph_recovery.py:require_editable_stored_graph"],
+)
+def test_control_detects_missing_inner_checkpoint_review(functions: dict[str, FunctionFacts], key: str) -> None:
+    reader = functions[key]
+    remaining = [call for call in reader.calls if call[0] != "require_readable_reviews"]
+    assert len(remaining) == len(reader.calls) - 1
+    changed = {**functions, key: replace(reader, calls=remaining)}
+    refusing = refusers(changed)
+    assert "require_copyable_state" in refusing
+    silent = set(_silent_refusal_sites(changed, refusing))
+    if reader.name == _CHECKPOINT_REFUSAL:
+        assert _CHECKPOINT_REFUSAL not in refusing
+        assert {_FORK_ROUTE, _ATTEST_ROUTE} <= silent
+    else:
+        assert "require_editable_stored_graph" not in refusing
+        assert "_read_revert_target_on_connection" not in refusing
+        assert "web/sessions/service.py:SessionServiceImpl._read_revert_target_on_connection" in silent
+        assert "web/sessions/service.py:SessionServiceImpl.get_state_history_page._sync" in silent
 
 
 def test_sites_refusing_through_a_choke_call_it_and_it_refuses(functions: dict[str, FunctionFacts], refusing: frozenset[str]) -> None:
@@ -1011,14 +1122,27 @@ def _receipt_violations(functions: dict[str, FunctionFacts]) -> _ReceiptViolatio
         facts = functions[key]
         reserve_lines = [line for name, line, node in facts.calls if name == _RECEIPT_RESERVE and not _is_lookup_only(node)]
         for obligation in _RECEIPT_OBLIGATIONS[key]:
-            refusal = _first_refusal_line(facts, frozenset({obligation}))
+            # An exception-only check on an already refused target cannot
+            # discharge the normal pre-reservation obligation.
+            refusal = min(
+                (line for name, line, _node in facts.calls if name == obligation and line not in facts.exceptional_prechecks),
+                default=None,
+            )
             if refusal is None or not reserve_lines or refusal >= min(reserve_lines):
                 late.setdefault(key, {})[obligation] = {"first_refusal": refusal, "reserving_calls": reserve_lines}
     return _ReceiptViolations(reserving - pinned, pinned - reserving, late)
 
 
+def _revert_receipt_calls(functions: dict[str, FunctionFacts]) -> list[tuple[int, bool]]:
+    return [(line, _is_lookup_only(node)) for name, line, node in functions[_REVERT_ROUTE].calls if name == _RECEIPT_RESERVE]
+
+
 def test_receipt_routes_refuse_before_they_reserve(functions: dict[str, FunctionFacts]) -> None:
     assert _receipt_violations(functions) == _ReceiptViolations(frozenset(), frozenset(), {})
+    assert len(functions[_REVERT_ROUTE].exceptional_prechecks) == 1
+    # Both the initial replay and the stale-head retry must leave absent
+    # and expired receipts untouched. Only the admitted branch may reserve.
+    assert [lookup_only for _, lookup_only in _revert_receipt_calls(functions)] == [True, True, False]
 
 
 def _refusal_origins(functions: dict[str, FunctionFacts], refusing: frozenset[str]) -> dict[str, list[int]]:
@@ -1127,6 +1251,16 @@ def test_broad_except_arms_between_a_refusal_and_its_routes_are_dispositioned(
     assert _broad_arm_violations(functions, refusing) == {}
 
 
+def test_turn_recovery_arm_covers_only_post_admission_crash_handling(functions: dict[str, FunctionFacts]) -> None:
+    turn = functions[_TURN_RUNNER]
+    (crash_line,) = [line for name, line, _ in turn.calls if name == "_handle_plugin_crash"]
+    (arm,) = turn.arms_enclosing([crash_line])
+    assert arm.proven is None
+    (compose_line,) = [line for name, line, _ in turn.calls if name == "compose"]
+    assert compose_line < arm.body_start
+    assert not turn.arms_enclosing([line for name, line, _ in turn.calls if name == _TURN_ADMISSION])
+
+
 def _provider_sites(functions: dict[str, FunctionFacts]) -> dict[str, list[int]]:
     return {
         key: [line for name, line, _node in facts.calls if name in _PROVIDER_CALLS]
@@ -1141,15 +1275,13 @@ _AFTER_TURN_ADMISSION = "after_turn_admission"
 # the same function); the gateway calls inside the composer package run only
 # beneath those entries; the rest send no stored composition state.
 _PROVIDER_SITES: dict[str, str] = {
-    "web/sessions/composer_turn.py:_run_composer_turn": _AFTER_TURN_ADMISSION,
+    _TURN_RUNNER: _AFTER_TURN_ADMISSION,
     "web/composer/provider_gateway.py:_litellm_acompletion": "the gateway's single provider call; reached through the calls below",
-    "web/composer/provider_gateway.py:ProviderGateway._call_llm": "composer gateway; runs beneath compose or compose_recovery",
+    "web/composer/provider_gateway.py:ProviderGateway._call_llm": "composer gateway beneath compose",
     "web/composer/provider_gateway.py:ProviderGateway._call_text_llm": "composer gateway; runs beneath a composer service entry",
-    "web/composer/pipeline_planner.py:_complete_planner_provider": "planner call; runs beneath compose or compose_recovery",
-    "web/composer/pipeline_planner.py:_plan_pipeline_inner.call_model_body": "planner call; runs beneath compose or compose_recovery",
-    "web/composer/advisor_checkpoint.py:AdvisorCheckpointOwner._call_advisor_with_audit_body": (
-        "advisor call; runs beneath compose or compose_recovery"
-    ),
+    "web/composer/pipeline_planner.py:_complete_planner_provider": "planner call beneath compose",
+    "web/composer/pipeline_planner.py:_plan_pipeline_inner.call_model_body": "planner call beneath compose",
+    "web/composer/advisor_checkpoint.py:AdvisorCheckpointOwner._call_advisor_with_audit_body": "advisor call beneath compose",
     "web/sessions/_auto_title.py:_maybe_auto_title_session_required": "sends only the user's first message and a fixed prompt",
     "web/execution/routes.py:create_execution_router.evaluate_run_diagnostics": (
         "sends a run's diagnostics snapshot; the run was admitted at run start"
@@ -1160,6 +1292,8 @@ _PROVIDER_SITES: dict[str, str] = {
 
 
 def test_provider_calls_run_after_the_turn_admission(functions: dict[str, FunctionFacts]) -> None:
+    # A reintroduced call to the retired entry must fail even inside a pinned caller.
+    assert [key for key, facts in functions.items() if "compose_recovery" in facts.references] == []
     sites = _provider_sites(functions)
     assert sorted(sites) == sorted(_PROVIDER_SITES)
     early: dict[str, object] = {}
@@ -1167,7 +1301,7 @@ def test_provider_calls_run_after_the_turn_admission(functions: dict[str, Functi
         if _PROVIDER_SITES[key] != _AFTER_TURN_ADMISSION:
             continue
         admission = [line for name, line, _node in functions[key].calls if name == _TURN_ADMISSION]
-        if not admission or min(admission) > min(lines):
+        if len(admission) != 1 or admission[0] >= min(lines):
             early[key] = {"admission": admission, "provider_calls": lines}
     assert early == {}
 
@@ -1181,7 +1315,7 @@ def test_the_composer_service_exposes_only_the_admitted_provider_entries() -> No
         if isinstance(node, ast.ClassDef) and node.name == "ComposerService"
     )
     entries = {node.name for node in protocol.body if isinstance(node, ast.AsyncFunctionDef)}
-    assert entries == {"compose", "compose_recovery", "explain_run_diagnostics"}
+    assert entries == {"compose", "explain_run_diagnostics"}
 
 
 _ATTEST_ROUTE = "web/sessions/routes/workflow/reviews.py:create_reviews_router.attest_review"
@@ -1204,7 +1338,20 @@ class _ChangeRouteRefusal(ast.NodeTransformer):
         assert self.matches == 1, f"expected one {self.target} call in {self.route}, found {self.matches}"
         return node
 
-    def visit_Expr(self, node: ast.Expr) -> ast.Expr | ast.Try | None:
+    def visit_ExceptHandler(self, node: ast.ExceptHandler) -> ast.ExceptHandler:
+        # Leave the earlier-release arm intact when removing the live check.
+        if self.target != _PENDING_EVENT_REFUSAL:
+            self.generic_visit(node)
+        return node
+
+    def visit_Assign(self, node: ast.Assign) -> ast.stmt | None:
+        # The turn consumes its admission result; route prechecks stand alone.
+        return self._change_call(node) if self.target == _TURN_ADMISSION else node
+
+    def visit_Expr(self, node: ast.Expr) -> ast.stmt | None:
+        return self._change_call(node)
+
+    def _change_call(self, node: ast.Expr | ast.Assign) -> ast.stmt | None:
         call = node.value.value if isinstance(node.value, ast.Await) else node.value
         if not isinstance(call, ast.Call) or _callee(call.func) != self.target:
             return node
@@ -1221,12 +1368,13 @@ class _ChangeRouteRefusal(ast.NodeTransformer):
 
 
 class _DropCallKeyword(ast.NodeTransformer):
-    """Remove one keyword from the single call to ``callee`` in a route that passes it."""
+    """Remove one keyword from a particular lookup, leaving the other intact."""
 
-    def __init__(self, qualname: str, *, callee: str, keyword: str) -> None:
+    def __init__(self, qualname: str, *, callee: str, keyword: str, line: int) -> None:
         self.factory, _, self.route = qualname.rpartition(".")
         self.callee = callee
         self.keyword = keyword
+        self.line = line
         self.matches = 0
 
     def visit_Module(self, node: ast.Module) -> ast.Module:
@@ -1241,7 +1389,7 @@ class _DropCallKeyword(ast.NodeTransformer):
 
     def visit_Call(self, node: ast.Call) -> ast.Call:
         self.generic_visit(node)
-        if _callee(node.func) != self.callee or not any(keyword.arg == self.keyword for keyword in node.keywords):
+        if node.lineno != self.line or _callee(node.func) != self.callee or not _is_lookup_only(node):
             return node
         self.matches += 1
         node.keywords = [keyword for keyword in node.keywords if keyword.arg != self.keyword]
@@ -1285,7 +1433,8 @@ def test_control_detects_deleted_refusals(functions: dict[str, FunctionFacts], r
 def test_control_detects_deleted_revert_pending_event_precheck(functions: dict[str, FunctionFacts]) -> None:
     module, route = _REVERT_ROUTE.split(":")
     changed = _scan_modules(_mutated_modules({module: _ChangeRouteRefusal(route, target=_PENDING_EVENT_REFUSAL)}))
-    _, reserve_line = [line for name, line, _node in functions[_REVERT_ROUTE].calls if name == _RECEIPT_RESERVE]
+    assert changed[_REVERT_ROUTE].exceptional_prechecks == functions[_REVERT_ROUTE].exceptional_prechecks
+    (reserve_line,) = [line for line, lookup_only in _revert_receipt_calls(functions) if not lookup_only]
     assert _receipt_violations(changed) == _ReceiptViolations(
         frozenset(),
         frozenset(),
@@ -1297,8 +1446,10 @@ def test_control_detects_deleted_revert_pending_event_precheck(functions: dict[s
 def test_control_detects_a_lookup_that_can_take_over_an_expired_receipt(functions: dict[str, FunctionFacts]) -> None:
     """Without ``takeover_expired=False`` the revert's first lookup can reserve, ahead of both refusals."""
     module, route = _REVERT_ROUTE.split(":")
-    changed = _scan_modules(_mutated_modules({module: _DropCallKeyword(route, callee=_RECEIPT_RESERVE, keyword="takeover_expired")}))
-    lookup_line, reserve_line = [line for name, line, _node in functions[_REVERT_ROUTE].calls if name == _RECEIPT_RESERVE]
+    (lookup_line, _), (retry_line, _), (reserve_line, _) = _revert_receipt_calls(functions)
+    mutation = _DropCallKeyword(route, callee=_RECEIPT_RESERVE, keyword="takeover_expired", line=lookup_line)
+    changed = _scan_modules(_mutated_modules({module: mutation}))
+    assert _revert_receipt_calls(changed) == [(lookup_line, False), (retry_line, True), (reserve_line, False)]
     violations = _receipt_violations(changed)
     assert not violations.unpinned and not violations.missing
     assert violations.late.keys() == {_REVERT_ROUTE}
@@ -1319,8 +1470,18 @@ def test_control_detects_new_load_site(functions: dict[str, FunctionFacts]) -> N
 
 def test_control_detects_new_broad_except_arm(functions: dict[str, FunctionFacts], refusing: frozenset[str]) -> None:
     module, route = _FORK_ROUTE.split(":")
-    changed = _scan_modules(_mutated_modules({module: _ChangeRouteRefusal(route, wrap=True)}))
-    pinned = len(_ARM_REASONS[_FORK_ROUTE])
-    assert _broad_arm_violations(changed, refusers(changed)) == {_FORK_ROUTE: (pinned, pinned + 1)}
+    turn_module, turn = _TURN_RUNNER.split(":")
+    changed = _scan_modules(
+        _mutated_modules(
+            {
+                module: _ChangeRouteRefusal(route, wrap=True),
+                turn_module: _ChangeRouteRefusal(turn, target=_TURN_ADMISSION, wrap=True),
+            }
+        )
+    )
+    assert _broad_arm_violations(changed, refusers(changed)) == {
+        _FORK_ROUTE: (1, 2),
+        _TURN_RUNNER: (1, 2),
+    }
 
     assert _broad_arm_violations(functions, refusing) == {}

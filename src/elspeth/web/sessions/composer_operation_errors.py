@@ -20,7 +20,7 @@ from elspeth.web.coordination.repository import SessionOperationConflictError
 from elspeth.web.interpretation_state import EarlierReleaseStoredDataError
 from elspeth.web.required_executor import RequiredGenerationUnavailable
 from elspeth.web.sessions.composer_operations import CONTEXT_BUDGET_FAILURE_CODE, ComposerOperationError, ComposerRequiredRecoveryFailure
-from elspeth.web.sessions.protocol import PromptFileTooLargeError, StaleComposeStateError
+from elspeth.web.sessions.protocol import PromptFileTooLargeError, StaleComposeStateError, StoredGraphIntegrityError
 
 _JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
 _RETRYABLE_STORAGE_ERRNOS = frozenset((errno.EIO, errno.ENOSPC, errno.EROFS))
@@ -184,11 +184,22 @@ def project_composer_operation_error(
         if isinstance(leaf, AuditIntegrityError):
             body: dict[str, JsonValue] = {
                 "error_type": "audit_integrity_error",
-                "detail": "ELSPETH stopped before replying because it could not verify this session's audit trail.",
+                "detail": (
+                    StoredGraphIntegrityError.public_detail
+                    if isinstance(leaf, StoredGraphIntegrityError)
+                    else "ELSPETH stopped before replying because it could not verify this session's audit trail."
+                ),
                 "request_id": request_id,
             }
             if leaf.failed_turn is None:
-                body.update(diagnostic="no_failed_turn_metadata", reason="originated outside compose-loop annotation scope")
+                body.update(
+                    diagnostic="no_failed_turn_metadata",
+                    reason=(
+                        "stored_graph_unavailable"
+                        if isinstance(leaf, StoredGraphIntegrityError)
+                        else "originated outside compose-loop annotation scope"
+                    ),
+                )
             else:
                 failed = leaf.failed_turn
                 body["failed_turn"] = {

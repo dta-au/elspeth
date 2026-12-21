@@ -25,6 +25,10 @@ if TYPE_CHECKING:
 _VALIDATION_MEMO_MAX_ENTRIES: Final = 8
 
 
+class PluginNotEnabledError(Exception):
+    """The request's policy snapshot does not admit this plugin."""
+
+
 @dataclass(frozen=True, slots=True)
 class _MemoizedValidation:
     """One returned verdict, bound to the exact state object it judged.
@@ -217,7 +221,7 @@ class PolicyCatalogView:
 
     def _require_available(self, plugin_id: PluginId) -> None:
         if plugin_id not in self.snapshot.available:
-            raise ValueError("plugin_not_enabled")
+            raise PluginNotEnabledError("plugin_not_enabled")
 
     def unavailable_reason(self, plugin_id: PluginId) -> PluginUnavailableReason | None:
         """Return the closed policy reason for an identity, or ``None``."""

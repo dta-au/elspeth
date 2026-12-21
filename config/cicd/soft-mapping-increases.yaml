@@ -13,6 +13,26 @@ scope:
   - src/elspeth/web/shareable_reviews/
   - src/elspeth/contracts/composer
 reasons:
+  - file: src/elspeth/web/sessions/schemas.py
+    context: RevertStateRequest._parse_expected_head
+    position: param:value
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Before Pydantic coercion, a supplied rollback confirmation must already be a
+      UUID or its canonical text. Null and all other values are refused. Omission
+      is distinct and never calls this validator.
+  - file: src/elspeth/composer_mcp/server.py
+    context: create_server.audited_call
+    position: annassign:result_dict
+    form: dict[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Moved from create_server.call_tool when separating SDK error framing from
+      dispatch. This local holds different tools' results through admission and
+      wire projection before the final response is recorded.
   - file: src/elspeth/web/sessions/models.py
     context: _sqlite_private_replay_key
     position: param:**_kw

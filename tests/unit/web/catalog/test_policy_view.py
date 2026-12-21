@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import pytest
 from pydantic import SecretBytes
 
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
+from elspeth.web.catalog import policy_view as policy_view_module
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.composer.tools._common import ToolContext
@@ -16,6 +18,21 @@ from elspeth.web.plugin_policy.compiler import compile_web_plugin_policy
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry, RuntimeWebPluginConfig
 from tests.helpers.composer_tool_calls import call_declared_tool
+
+
+def _guidance_text(data: object) -> str:
+    assert isinstance(data, Mapping)
+    summary = data["summary"]
+    hints = data["composer_hints"]
+    assert isinstance(summary, str)
+    assert isinstance(hints, (list, tuple))
+    texts = [summary]
+    for hint in hints:
+        assert isinstance(hint, Mapping)
+        text = hint["text"]
+        assert isinstance(text, str)
+        texts.append(text)
+    return " ".join(texts)
 
 
 @dataclass
@@ -48,6 +65,7 @@ def _build_view(
     settings = WebSettings(
         composer_max_composition_turns=4,
         composer_context_max_prompt_tokens=200_000,
+        composer_planner_max_request_bytes=1_600_000,
         composer_max_discovery_turns=4,
         composer_timeout_seconds=60,
         composer_rate_limit_per_minute=20,
@@ -234,7 +252,7 @@ def test_azure_ai_search_web_assistance_uses_only_profile_guidance() -> None:
 
     assert result.success is True
     payload = result.to_dict()["data"]
-    guidance = " ".join((payload["summary"], *(hint["text"] for hint in payload["composer_hints"])))
+    guidance = _guidance_text(payload)
     assert "Azure RAG" in guidance
     assert "profile" in guidance.casefold()
     for private_name in (*_AZURE_SEARCH_PRIVATE_NAMES, "secret_ref", "operator-private-marker"):
@@ -268,7 +286,7 @@ def test_textract_web_assistance_uses_only_profile_guidance() -> None:
 
     assert result.success is True
     payload = result.to_dict()["data"]
-    guidance = " ".join((payload["summary"], *(hint["text"] for hint in payload["composer_hints"])))
+    guidance = _guidance_text(payload)
     assert "profile" in guidance.casefold()
     for private_name in (
         "region",
@@ -295,7 +313,7 @@ def test_trained_operator_textract_assistance_retains_raw_configuration_guidance
 
     assert result.success is True
     payload = result.to_dict()["data"]
-    guidance = " ".join((payload["summary"], *(hint["text"] for hint in payload["composer_hints"])))
+    guidance = _guidance_text(payload)
     assert "default chain" in guidance
     assert "ELSPETH secret refs" in guidance
     assert "explicit AWS credentials" in guidance
@@ -361,7 +379,7 @@ def test_s3_source_web_discovery_and_assistance_expose_only_profile_safe_authori
         ToolContext(catalog=view, plugin_snapshot=view.snapshot),
     )
     assert result.success is True
-    guidance = " ".join((result.data["summary"], *(hint["text"] for hint in result.data["composer_hints"])))
+    guidance = _guidance_text(result.data)
     assert "profile" in guidance.casefold()
     assert "relative" in guidance.casefold()
     assert "operator-private" not in guidance
@@ -370,7 +388,8 @@ def test_s3_source_web_discovery_and_assistance_expose_only_profile_safe_authori
 
 
 def test_hidden_schema_uses_sanitized_closed_error(view: PolicyCatalogView) -> None:
-    with pytest.raises(ValueError) as exc_info:
+    assert "PluginNotEnabledError" in vars(policy_view_module)
+    with pytest.raises(policy_view_module.PluginNotEnabledError) as exc_info:
         view.get_schema("transform", "azure_prompt_shield")
 
     assert str(exc_info.value) == "plugin_not_enabled"
@@ -394,7 +413,8 @@ def test_unconfigured_profiled_source_is_coherent_across_every_reader() -> None:
     assert "aws_s3" in {item.name for item in view.list_sinks()}
     assert view.unavailable_reason(source_id) is PluginUnavailableReason.PROFILE_UNAVAILABLE
     assert view.unavailable_reason(PluginId("sink", "aws_s3")) is None
-    with pytest.raises(ValueError, match="plugin_not_enabled"):
+    assert "PluginNotEnabledError" in vars(policy_view_module)
+    with pytest.raises(policy_view_module.PluginNotEnabledError, match="plugin_not_enabled"):
         view.get_schema("source", "aws_s3")
     assert view.get_schema("sink", "aws_s3").name == "aws_s3"
 

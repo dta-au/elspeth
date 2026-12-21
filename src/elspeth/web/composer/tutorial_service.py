@@ -57,7 +57,7 @@ from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginI
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
 from elspeth.web.plugin_policy.validation import PolicyValidationStage, validate_plugin_policy
 from elspeth.web.preferences.service import PreferencesService
-from elspeth.web.sessions.converters import state_from_record
+from elspeth.web.sessions.converters import state_from_committed_record
 from elspeth.web.sessions.http_group_reduction import route_session_operation
 from elspeth.web.sessions.ownership import verify_session_ownership
 from elspeth.web.sessions.protocol import (
@@ -268,7 +268,7 @@ async def _require_tutorial_launch_readiness(
             status_code=409,
             detail={"error_type": "tutorial_not_ready", "code": "tutorial_state_missing", "detail": "The tutorial pipeline is not ready."},
         )
-    state = state_from_record(record)
+    state = state_from_committed_record(record)
     snapshot: PluginAvailabilitySnapshot = request.app.state.plugin_snapshot_factory(user)
     blocker = _tutorial_launch_blocker(
         state=state,

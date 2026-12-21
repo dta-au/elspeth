@@ -29,7 +29,7 @@ from elspeth.web.coordination.repository import (
     _ForkCreationTransaction,
 )
 from elspeth.web.sessions._persist_payload import RedactedToolRow
-from elspeth.web.sessions.converters import state_from_record
+from elspeth.web.sessions.converters import state_from_committed_record
 from elspeth.web.sessions.models import (
     chat_messages_table,
     composition_states_table,
@@ -667,7 +667,7 @@ def _verify_committed_pipeline_authority(
     if state_row is None:
         raise AuditIntegrityError("committed pipeline proposal state is missing")
     state_record = service._row_to_state_record(state_row)
-    state_hash = composition_content_hash(state_from_record(state_record))
+    state_hash = composition_content_hash(state_from_committed_record(state_record))
     expected = _pipeline_accepted_payload(
         authority=authority,
         state_id=str(state_record.id),

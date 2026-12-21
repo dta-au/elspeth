@@ -17,6 +17,7 @@ import { PENDING_REVIEW_NOTICE } from "./pendingReviewNotice";
 interface MessageBubbleProps {
   message: ChatMessage;
   isComposing?: boolean;
+  retryDisabled?: boolean;
   onRetry?: (messageId: string) => void;
   onFork?: (messageId: string, newContent: string) => void;
   proposalsByToolCallId?: Map<string, CompositionProposal>;
@@ -44,6 +45,7 @@ interface MessageBubbleProps {
 export function MessageBubble({
   message,
   isComposing,
+  retryDisabled,
   onRetry,
   onFork,
   proposalsByToolCallId,
@@ -282,7 +284,7 @@ export function MessageBubble({
                 // Retry is a compose entry point: the store admission gate
                 // (elspeth-3f38ebb1b5) refuses a second compose while one is
                 // in flight, and the affordance must say so.
-                disabled={isComposing}
+                disabled={isComposing || retryDisabled}
               >
                 {isComposeRefreshOnlyFailureCode(message.local_failure_code) ? "Refresh" : "Retry"}
               </Button>

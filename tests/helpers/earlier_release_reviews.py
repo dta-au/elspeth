@@ -166,3 +166,19 @@ def earlier_release_state_dict() -> dict[str, Any]:
 def earlier_release_node() -> dict[str, Any]:
     """A fresh copy of the stored prompt_shield node that carries the row."""
     return copy.deepcopy(_EARLIER_RELEASE_STATE["nodes"][0])
+
+
+def assert_checkpoint_integrity_body(body: dict[str, Any], *, graph: bool = False) -> None:
+    """Only the public verification failure and correlation ID can leave the reader."""
+    assert type(body["request_id"]) is str and body["request_id"]
+    assert body == {
+        "error_type": "audit_integrity_error",
+        "detail": (
+            "This saved graph cannot be opened. Revert to a usable checkpoint or start an empty draft. Your session history will be kept."
+            if graph
+            else "ELSPETH stopped before replying because it could not verify this session's audit trail."
+        ),
+        "diagnostic": "no_failed_turn_metadata",
+        "reason": "stored_graph_unavailable" if graph else "originated outside compose-loop annotation scope",
+        "request_id": body["request_id"],
+    }

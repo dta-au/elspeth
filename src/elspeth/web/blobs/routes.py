@@ -47,6 +47,7 @@ from elspeth.web.coordination.contracts import SessionOperationContext, SessionO
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.credential_guard import require_no_credential_material
 from elspeth.web.sessions.http_group_reduction import http_route_template, preserve_http_exception_context, reduce_for_http
+from elspeth.web.sessions.protocol import SessionNotFoundError, SessionServiceProtocol
 
 
 def _blob_response(record: BlobRecord) -> BlobMetadataResponse:
@@ -88,10 +89,10 @@ async def _verify_session_and_get_blob_service(
     Returns 404 (not 403) for ownership failures to preserve the
     anti-IDOR pattern from the session routes.
     """
-    session_service = request.app.state.session_service
+    session_service: SessionServiceProtocol = request.app.state.session_service
     try:
         session = await session_service.get_session(session_id)
-    except ValueError:
+    except SessionNotFoundError:
         raise HTTPException(status_code=404, detail="Session not found") from None
 
     settings = request.app.state.settings

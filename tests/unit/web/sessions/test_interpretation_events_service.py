@@ -76,6 +76,7 @@ from elspeth.web.interpretation_state import (
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.inline_blob_preflight import SessionInlineBlobSnapshot
+from elspeth.web.sessions.interpretation_rows import interpretation_event_record_from_row
 from elspeth.web.sessions.models import (
     blobs_table,
     composition_states_table,
@@ -97,7 +98,6 @@ from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import (
     InterpretationPlaceholderConsumedError,
     SessionServiceImpl,
-    _interpretation_event_record_from_row,
     _patch_llm_transform_prompt,
 )
 from elspeth.web.sessions.state_envelope import envelope_state_column
@@ -2207,7 +2207,7 @@ async def test_invented_source_splice_preserves_unchecked_stored_siblings(servic
     with pytest.raises(CompositionRestoreError, match="source must be an object with text keys"):
         state_from_record(replace(restored, sources=patched_sources))
     async with _compose_operation(service, session_id) as context:
-        with pytest.raises(CompositionRestoreError, match="source must be an object with text keys"):
+        with pytest.raises(AuditIntegrityError) as refused:
             await service.resolve_interpretation_event(
                 session_id=session_id,
                 event_id=event.id,
@@ -2216,6 +2216,8 @@ async def test_invented_source_splice_preserves_unchecked_stored_siblings(servic
                 actor="user:alice",
                 session_operation_context=context,
             )
+    assert isinstance(refused.value.__cause__, CompositionRestoreError)
+    assert "source must be an object with text keys" in str(refused.value.__cause__)
     assert await service.get_state_versions(session_id) == [restored]
     assert await service.list_interpretation_events(session_id) == [event]
 
@@ -2259,7 +2261,7 @@ async def test_invented_source_resolution_does_not_republish_malformed_nodes(ser
                 await service.create_pending_interpretation_event(**kwargs)
         else:
             event = await service.create_pending_interpretation_event(**kwargs)
-            with pytest.raises(ValueError, match=match):
+            with pytest.raises(AuditIntegrityError) as refused:
                 await service.resolve_interpretation_event(
                     session_id=session_id,
                     event_id=event.id,
@@ -2268,6 +2270,8 @@ async def test_invented_source_resolution_does_not_republish_malformed_nodes(ser
                     actor="user:alice",
                     session_operation_context=context,
                 )
+            assert isinstance(refused.value.__cause__, CompositionRestoreError)
+            assert match in str(refused.value.__cause__)
     assert await service.get_state_versions(session_id) == expected_versions
     assert await service.list_interpretation_events(session_id) == ([] if event is None else [event])
 
@@ -3840,7 +3844,7 @@ def test_interpretation_row_conversion_rejects_empty_composition_state_id_as_bad
     """Tier-1 empty-string corruption must reach UUID parsing, not become None."""
     row = _interpretation_row(composition_state_id="")
     with pytest.raises(ValueError, match=r"badly formed|UUID|hexadecimal"):
-        _interpretation_event_record_from_row(row)
+        interpretation_event_record_from_row(row)
 
 
 def test_11_patch_helper_rejects_multiple_placeholders() -> None:

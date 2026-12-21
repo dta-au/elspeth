@@ -13,6 +13,7 @@ export type {
   EdgeSpec,
   CompositionState,
   CompositionStateVersion,
+  CompositionHistoryEntry,
   PipelineMetadata,
   ComposerDensityDefault,
   ComposerPreferences,

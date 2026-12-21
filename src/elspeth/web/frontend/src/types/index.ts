@@ -285,8 +285,8 @@ export interface CompositionState {
 /**
  * A version history entry for CompositionState.
  *
- * The wire payload from GET /sessions/{id}/state/versions is a full
- * CompositionStateResponse row, so fetched entries carry the content
+ * A readable row from GET /sessions/{id}/state/versions is a full
+ * CompositionStateResponse row, so readable entries carry the content
  * fields below. They are optional only because HeaderVersionSelector
  * synthesizes a slim "current" entry when the live version is not in the
  * fetched window; `node_count` exists solely for that synthesized entry
@@ -305,6 +305,18 @@ export interface CompositionStateVersion {
   metadata?: PipelineMetadata | null;
   derived_from_state_id?: string | null;
 }
+
+/** A retained historical identity with no graph or milestone verdict. */
+export interface UnavailableCompositionVersion {
+  id: string;
+  session_id: string;
+  version: number;
+  created_at: string;
+  error_type: "composition_state_unavailable" | "session_conversation_earlier_release";
+  is_milestone?: never;
+}
+
+export type CompositionHistoryEntry = CompositionStateVersion | UnavailableCompositionVersion;
 
 // ── Composer Proposal Lifecycle ────────────────────────────────────────────
 
@@ -1228,7 +1240,11 @@ export interface ApiError {
   /** Message from the typed 409 refusing an earlier-release conversation. */
   earlier_release_conversation?: string;
   /** Scalar identity of an unreadable graph; never a replacement empty graph. */
-  unavailable_state_head?: { state_id: string; version: number };
+  unavailable_state_head?: {
+    state_id: string;
+    version: number;
+    revert_target: "empty" | { state_id: string; version: number };
+  };
   /** The server's current approval state when another approver won the decision race. */
   current_state?: string;
   /** Server-measured identity storage refusal, distinct from a file-size 413. */

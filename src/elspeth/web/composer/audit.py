@@ -313,7 +313,7 @@ class ComposerToolFailure(Exception):
 
     def __init__(
         self,
-        original_exception: Exception,
+        original_exception: Exception | BaseExceptionGroup[BaseException],
         *,
         tool_invocations: tuple[ComposerToolInvocation, ...],
         llm_calls: tuple[ComposerLLMCall, ...],
