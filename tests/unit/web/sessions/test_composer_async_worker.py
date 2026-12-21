@@ -665,6 +665,93 @@ def _transient_claim_error() -> OperationalError:
     return OperationalError("UPDATE composer_operations", {}, Exception("database is locked"))
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish_before_stop", [True, False])
+async def test_poll_loop_normal_shutdown_does_not_report_worker_loss(tmp_path, monkeypatch, finish_before_stop: bool) -> None:
+    app, service, engine, _composer = _file_app(tmp_path)
+    authority = ComposerAsyncOperationAuthority(
+        engine, owner_instance_id=service.session_operation_owner_instance_id, claim_lease_seconds=30
+    )
+    worker = _worker(app, authority)
+    recovery = worker._process_recovery
+    scanned = asyncio.Event()
+    claim = worker._claim_once
+
+    async def scan() -> int:
+        count = await claim()
+        scanned.set()
+        return count
+
+    monkeypatch.setattr(worker, "_claim_once", scan)
+    try:
+        with capture_logs() as logs:
+            worker.start()
+            await asyncio.wait_for(scanned.wait(), timeout=5)
+            recovery.begin_shutdown()
+            if finish_before_stop:
+                # The application awaits membership drain before stopping the worker.
+                worker.notify_work()
+                assert worker._loop_task is not None
+                await worker._loop_task
+            await worker.stop()
+            await recovery.join_escalation()
+            worker.assert_shutdown_complete()
+        assert not [entry for entry in logs if entry["event"] == "composer_operation.worker_loop_lost"]
+        assert recovery.watchdog.reasons == [RecoveryReason.NORMAL_SHUTDOWN]
+        assert recovery.watchdog.signals == []
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", ["return", "exception", "cancel", "pending_cancel"])
+@pytest.mark.parametrize("stop_before_callback", [True, False])
+async def test_poll_loop_loss_during_drain_is_reported(tmp_path, monkeypatch, end: str, stop_before_callback: bool) -> None:
+    app, service, engine, _composer = _file_app(tmp_path)
+    authority = ComposerAsyncOperationAuthority(
+        engine, owner_instance_id=service.session_operation_owner_instance_id, claim_lease_seconds=30
+    )
+    worker = _worker(app, authority)
+    recovery = worker._process_recovery
+    ending = asyncio.Event()
+
+    async def unexpected_loop() -> None:
+        recovery.instance_draining.set()
+        # Wake the test before asyncio queues the task completion callback.
+        ending.set()
+        if end == "exception":
+            raise RuntimeError("poll failed") from ValueError("private cause")
+        if end == "cancel":
+            raise asyncio.CancelledError
+        if end == "pending_cancel":
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(worker, "_loop", unexpected_loop)
+    try:
+        with capture_logs() as logs:
+            worker.start()
+            await ending.wait()
+            assert worker._loop_task is not None
+            if end == "pending_cancel":
+                assert worker._loop_task.cancel()
+            else:
+                assert worker._loop_task.done()
+            if not stop_before_callback:
+                await asyncio.sleep(0)
+            await worker.stop()
+            await recovery.join_escalation()
+        lost = [entry for entry in logs if entry["event"] == "composer_operation.worker_loop_lost"]
+        assert len(lost) == 1
+        if end == "exception":
+            assert (lost[0]["exc_class"], lost[0]["cause_class"]) == ("RuntimeError", "ValueError")
+        if end in ("cancel", "pending_cancel"):
+            assert lost[0]["exc_class"] == "CancelledError"
+        assert recovery.watchdog.reasons == [RecoveryReason.REQUIRED_WORKER_LOST]
+        assert recovery.watchdog.signals
+    finally:
+        engine.dispose()
+
+
 async def _poll_loop_with_claim_failures(
     tmp_path,
     monkeypatch,
