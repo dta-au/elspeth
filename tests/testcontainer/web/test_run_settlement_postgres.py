@@ -57,6 +57,7 @@ from elspeth.core.landscape.schema import (
     token_work_items_table,
 )
 from elspeth.core.landscape.schema import runs_table as landscape_runs_table
+from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
 from elspeth.engine.orchestrator.abandon import abandon_leaderless_run
 from elspeth.web.app import create_app
 from elspeth.web.auth.local import LocalAuthProvider
@@ -572,7 +573,9 @@ def test_abandoned_run_after_upgrade_keeps_base_outcome(harness: _Harness, seale
     """A run already abandoned in Landscape (the operator's ``elspeth abandon``) keeps base's plain cancel after an upgrade, whether or not its input was sealed."""
     session_id, run_id = _start_in_flight(harness, sealed=sealed, hard=True)
     with LandscapeDB.from_url(harness.databases.landscape_runtime_url, create_tables=False) as db:
-        abandon_leaderless_run(db, run_id)
+        # The killed writer may have claimed a payload without sealing it.
+        binding = require_ready_payload_root(db, harness.data_dir / "payloads")
+        abandon_leaderless_run(db, run_id, payload_binding=binding)
     assert harness.abandon_count(run_id) == 1
     assert harness.run(run_id).status == "running"
     _process, pipe = _successor(harness, changed=True)
