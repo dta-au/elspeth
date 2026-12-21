@@ -26,10 +26,10 @@ def _supply_native_value(monkeypatch, value):
     monkeypatch.setattr(JSONSource, "_validate_and_yield", validate_native)
 
 
-def _run_and_check_quarantine(tmp_path, token, mode, original):
-    data = '{"id":1,"n":0}\n{"id":"invalid","n":' + token + '}\n{"id":2,"n":1}\n'
+def _run_and_check_quarantine(tmp_path, token, mode, original, *, snapshot=False, rejected_id="invalid"):
+    data = '{"id":1,"n":0}\n{"id":' + json.dumps(rejected_id) + ',"n":' + token + '}\n{"id":2,"n":1}\n'
     url = f"sqlite:///{tmp_path / 'audit.db'}"
-    options = {"format": "jsonl", "schema": {"mode": "fixed", "fields": ["id: int", "n: int"]}}
+    options = {"format": "jsonl", "schema": {"mode": "fixed", "fields": ["id: int", "n: int"]}, "snapshot_for_resume": snapshot}
     path = matrix.write_settings(tmp_path, matrix.QuarantineKind("input.jsonl", data, "json", options), url)
     settings = yaml.safe_load(path.read_text())
     settings["concurrency"] = {"max_workers": 1}
@@ -40,7 +40,8 @@ def _run_and_check_quarantine(tmp_path, token, mode, original):
     assert live.exit_code == 1, live.output
     summary = json.loads(live.output.splitlines()[-1])
     assert summary["status"] == "completed_with_failures"
-    assert json.loads((tmp_path / "bad/bad.jsonl").read_text()) == {"id": "invalid", "n": None}
+    assert json.loads((tmp_path / "bad/bad.jsonl").read_text()) == {"id": rejected_id, "n": None}
+    assert [json.loads(line) for line in (tmp_path / "out/out.jsonl").read_text().splitlines()] == [{"id": 1, "n": 0}, {"id": 2, "n": 1}]
     with LandscapeDB.from_url(url, create_tables=False) as db:
         (error,) = RecorderFactory.read_only(db).data_flow.get_validation_errors_for_run(summary["run_id"])
         assert error.row_id is not None
@@ -50,6 +51,11 @@ def _run_and_check_quarantine(tmp_path, token, mode, original):
     result = runner.invoke(app, args)
     assert result.exit_code == 4, result.output
     assert "payload hash mismatch or noncanonical evidence" in result.output
+
+
+@pytest.mark.parametrize("snapshot", [False, True], ids=["stream", "snapshot"])
+def test_json_numeric_overflow_quarantines_only_the_invalid_row(tmp_path, snapshot):
+    _run_and_check_quarantine(tmp_path, "1e999", "replay", "inf", snapshot=snapshot, rejected_id=3)
 
 
 @pytest.mark.parametrize("number,token", [(str(2**60), str(2**60)), ("nan", "null"), ("inf", "1e999")], ids=["bigint", "nan", "infinity"])

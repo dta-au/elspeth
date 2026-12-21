@@ -160,6 +160,11 @@ class QuarantineRouter:
         if validation_error_id is None:
             validation_error_id = loop_ctx.ctx.pop_pending_quarantine_validation_error_id(source_item.row)
         prepared = storable_quarantine_row(source_item.row)
+        if source_item.quarantine_substitutions:
+            if "snapshot_for_resume" not in active_source.config or active_source.config["snapshot_for_resume"] is not True:
+                raise OrchestrationInvariantError("Only a sealed source snapshot may supply quarantine substitutions")
+            if prepared.substitutions:
+                raise OrchestrationInvariantError("Sealed quarantine data requires further substitutions")
         content_hash = stable_hash(prepared.value)
 
         # ONE leader-fenced transaction (ADR-030 §C.4 row 9): the row, its
@@ -172,7 +177,7 @@ class QuarantineRouter:
             source_row_index=source_row_index,
             ingest_sequence=ingest_sequence,
             row=prepared.value,
-            substitutions=prepared.substitutions,
+            substitutions=source_item.quarantine_substitutions or prepared.substitutions,
             header_contract=source_item.quarantine_header_contract,
             validation_error_id=validation_error_id,
             quarantine_sink=quarantine_sink,

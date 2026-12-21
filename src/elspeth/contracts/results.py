@@ -32,6 +32,7 @@ from elspeth.contracts.errors import (
     FrameworkBugError,
     OrchestrationInvariantError,
     PluginContractViolation,
+    QuarantineSubstitution,
     TransformErrorReason,
     TransformSuccessReason,
 )
@@ -890,6 +891,8 @@ class SourceRow:
     validation_error_id: str | None = None
     # Display provenance only. Rejected data never acquires a validation contract.
     quarantine_header_contract: SchemaContract | None = None
+    # Engine-owned evidence for values already replaced in a sealed snapshot.
+    quarantine_substitutions: tuple[QuarantineSubstitution, ...] = ()
 
     def __post_init__(self) -> None:
         """Validate quarantine field invariants.
@@ -898,6 +901,12 @@ class SourceRow:
         Non-quarantined rows MUST NOT have quarantine fields set (prevents
         accidental misuse where quarantine metadata is silently ignored).
         """
+        if type(self.quarantine_substitutions) is not tuple or any(
+            type(item) is not QuarantineSubstitution for item in self.quarantine_substitutions
+        ):
+            raise TypeError("Quarantine substitutions must be a tuple of QuarantineSubstitution records")
+        if self.quarantine_substitutions and (not self.is_quarantined or self.validation_error_id is None):
+            raise ValueError("Quarantine substitutions require a quarantined row with a validation error identity")
         if self.is_quarantined:
             if self.quarantine_header_contract is not None:
                 _require_quarantine_headers(self.row, self.quarantine_header_contract)

@@ -1108,7 +1108,7 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # The CSV source digest appears in 15 node records and in the full history
 # of checkpoint-deterministic-resume. Restoring those values alone reproduces
 # the previous registry digest.
-EXPECTED_CASE_REGISTRY_SHA256 = "266bdd7652b845116b7141cb08baa8e7ba38238c9c360214245c9e3f5c3c58f2"
+EXPECTED_CASE_REGISTRY_SHA256 = "566889cf3097c150f57d5359ed4ebd7171b9cef4453d5c2cd589536e8657a740"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",

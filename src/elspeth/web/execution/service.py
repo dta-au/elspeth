@@ -53,7 +53,13 @@ from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.cli import ProgressEvent
 from elspeth.contracts.database_url import InvalidDatabaseURL
 from elspeth.contracts.enums import CallType, NodeStateStatus, RunStatus, is_llm_authored_creation_modality
-from elspeth.contracts.errors import AuditIntegrityError, GracefulShutdownError, IncompleteSourceResumeError
+from elspeth.contracts.errors import (
+    AuditIntegrityError,
+    GracefulShutdownError,
+    IncompleteSourceResumeError,
+    RunMembershipLostError,
+    RunWorkerEvictedError,
+)
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json_loads, stable_hash
 from elspeth.contracts.payload_identity import PayloadAssociation, PayloadBinding, PayloadLedgerError, PayloadRunMode
@@ -89,6 +95,7 @@ from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
 from elspeth.core.payload_ledger.runtime import RunPayloadContext
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.core.secrets import SecretResolutionError, collect_secret_ref_marker_sites, refuse_deferred_secret_validation_in_run
+from elspeth.engine._tier_1_chain import raise_keeping_own_links, tier_1_error_in_chain
 from elspeth.engine.orchestrator.core import Orchestrator
 from elspeth.engine.orchestrator.preflight import (
     SinkEffectCapabilityError,
@@ -4253,6 +4260,7 @@ class ExecutionServiceImpl:
         payload_context: RunPayloadContext | None = None
         prepared_start = False
         handed_to_engine = False
+        result = None
         admission_decision: ChargeableAdmissionDecision | None = None
         admission_refusal_pending = False
         prompt_snapshots: tuple[PromptReviewSnapshot, ...] = ()
@@ -5153,6 +5161,7 @@ class ExecutionServiceImpl:
                     RecorderFactory(landscape_db).run_lifecycle.assert_resumed_run_prompt_inputs(
                         run_id, _run_prompt_input_evidence(prompt_snapshots)
                     )
+                    handed_to_engine = True
                     result = orchestrator.resume(
                         resume_point,
                         pipeline_config,
@@ -5556,6 +5565,25 @@ class ExecutionServiceImpl:
                 # The terminal refusal is already durable; preserve its pending
                 # reconciliation marker so a peer retries failed cleanup.
                 raise
+            if (
+                handed_to_engine
+                and result is None
+                and isinstance(exc, (RunMembershipLostError, RunWorkerEvictedError))
+                and exc.run_id == run_id
+            ):
+                # The worker lost its authority before returning a result. Leave
+                # the saga discoverable: recovery_required would exclude it from
+                # the pass that reconciles the owner's outcome or a user cancel.
+                tier_1_error = tier_1_error_in_chain(exc)
+                if tier_1_error is not None:
+                    raise_keeping_own_links(tier_1_error)
+                slog.warning(
+                    "run_worker_eviction_deferred",
+                    run_id=run_id,
+                    exc_class=type(exc).__name__,
+                    operator_action="none; the current owner or the next recovery pass settles this run",
+                )
+                return None
             if durable_admission and isinstance(exc, (SinkEffectCapabilityError, IncompleteSourceResumeError)):
                 reason = (
                     RecoveryRequiredReason.UNSAFE_EFFECT

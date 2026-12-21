@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from elspeth.contracts.plugin_context import PluginContext
+from elspeth.plugins.sources._csv_records import CSVRecordReader
 from tests.fixtures.factories import make_context, make_source_context
 from tests.fixtures.landscape import RecorderSetup, make_recorder_with_run
 
@@ -551,7 +552,7 @@ class TestCSVSourceQuarantineYielding:
         )
 
         # Inject csv.Error on the 3rd next() call (after header + first data row)
-        original_csv_reader = csv.reader
+        original_csv_reader = CSVRecordReader
 
         def patched_reader(*args, **kwargs):
             real_reader = original_csv_reader(*args, **kwargs)
@@ -574,7 +575,7 @@ class TestCSVSourceQuarantineYielding:
 
             return ErrorInjectingReader()
 
-        with patch("elspeth.plugins.sources.csv_source.csv.reader", side_effect=patched_reader):
+        with patch("elspeth.plugins.sources.csv_source.CSVRecordReader", side_effect=patched_reader):
             results = list(source.load(ctx))
 
         # Should get: 1 valid row (alice) + 1 quarantined row (bob's csv.Error)
@@ -666,9 +667,8 @@ class TestCSVSourceQuarantineYielding:
         of silently continuing with potentially corrupted state, the source
         records the error and stops to prevent silent data loss.
 
-        Python 3.13's csv module in non-strict mode is extremely lenient and
-        rarely raises csv.Error, so we inject the error via monkeypatch to
-        exercise the code path.
+        Inject the parser error before it consumes any input, so accidentally
+        continuing would expose the excluded preamble as the header.
         """
         from unittest.mock import patch
 
@@ -686,34 +686,7 @@ class TestCSVSourceQuarantineYielding:
             }
         )
 
-        # Wrap csv.reader to inject csv.Error on the first __next__ call (the skip)
-        original_csv_reader = csv.reader
-
-        def patched_reader(*args, **kwargs):
-            real_reader = original_csv_reader(*args, **kwargs)
-            calls = {"count": 0}
-            original_next = real_reader.__next__
-
-            class ErrorInjectingReader:
-                """Proxy that raises csv.Error on the first next() call."""
-
-                def __iter__(self):
-                    return self
-
-                def __next__(self):
-                    calls["count"] += 1
-                    if calls["count"] == 1:
-                        # Simulate parser corruption: error without consuming real row
-                        raise csv.Error("injected: unmatched quote in preamble")
-                    return original_next()
-
-                @property
-                def line_num(self):
-                    return real_reader.line_num
-
-            return ErrorInjectingReader()
-
-        with patch("elspeth.plugins.sources.csv_source.csv.reader", side_effect=patched_reader):
+        with patch.object(CSVRecordReader, "skip_record", side_effect=csv.Error("injected: unmatched quote in preamble")):
             results = list(source.load(ctx))
 
         # csv.Error during skip now quarantines and stops (no data rows)
@@ -740,30 +713,7 @@ class TestCSVSourceQuarantineYielding:
             }
         )
 
-        original_csv_reader = csv.reader
-
-        def patched_reader(*args, **kwargs):
-            real_reader = original_csv_reader(*args, **kwargs)
-            calls = {"count": 0}
-            original_next = real_reader.__next__
-
-            class ErrorInjectingReader:
-                def __iter__(self):
-                    return self
-
-                def __next__(self):
-                    calls["count"] += 1
-                    if calls["count"] == 1:
-                        raise csv.Error(f"injected: preamble row {calls['count']}")
-                    return original_next()
-
-                @property
-                def line_num(self):
-                    return real_reader.line_num
-
-            return ErrorInjectingReader()
-
-        with patch("elspeth.plugins.sources.csv_source.csv.reader", side_effect=patched_reader):
+        with patch.object(CSVRecordReader, "skip_record", side_effect=csv.Error("injected: preamble row 1")):
             results = list(source.load(ctx))
 
         # Stops on first csv.Error, yields quarantine row
@@ -855,7 +805,7 @@ class TestCSVSourceQuarantineYielding:
         from elspeth.plugins.sources.csv_source import CSVSource
 
         csv_file = tmp_path / "bad_header.csv"
-        csv_file.write_text("id,verylongheadername\n1,alice\n")
+        csv_file.write_text("id," + "h" * 1_000_001 + "\n1,alice\n")
 
         source = CSVSource(
             {
@@ -865,12 +815,7 @@ class TestCSVSourceQuarantineYielding:
             }
         )
 
-        old_limit = csv.field_size_limit()
-        try:
-            csv.field_size_limit(10)
-            results = list(source.load(ctx))
-        finally:
-            csv.field_size_limit(old_limit)
+        results = list(source.load(ctx))
 
         assert len(results) == 1
         quarantined = results[0]
@@ -878,7 +823,7 @@ class TestCSVSourceQuarantineYielding:
         assert quarantined.quarantine_destination == "quarantine"
         assert quarantined.quarantine_error is not None
         assert "CSV parse error" in quarantined.quarantine_error
-        assert "field larger than field limit" in quarantined.quarantine_error
+        assert "CSV field exceeds 1000000 characters" in quarantined.quarantine_error
         assert "file_path" in quarantined.row
         assert quarantined.row["__line_number__"] == 1
 
@@ -887,7 +832,7 @@ class TestCSVSourceQuarantineYielding:
         from elspeth.plugins.sources.csv_source import CSVSource
 
         csv_file = tmp_path / "bad_header_discard.csv"
-        csv_file.write_text("id,verylongheadername\n1,alice\n")
+        csv_file.write_text("id," + "h" * 1_000_001 + "\n1,alice\n")
 
         source = CSVSource(
             {
@@ -897,12 +842,7 @@ class TestCSVSourceQuarantineYielding:
             }
         )
 
-        old_limit = csv.field_size_limit()
-        try:
-            csv.field_size_limit(10)
-            results = list(source.load(ctx))
-        finally:
-            csv.field_size_limit(old_limit)
+        results = list(source.load(ctx))
 
         assert results == []
 
@@ -1304,32 +1244,7 @@ class TestCSVSourceSkipRowsAudit:
             }
         )
 
-        # Inject csv.Error during skip (simulates corrupted parser state)
-        original_csv_reader = csv.reader
-
-        def patched_reader(*args, **kwargs):
-            real_reader = original_csv_reader(*args, **kwargs)
-            calls = {"count": 0}
-            original_next = real_reader.__next__
-
-            class ErrorInjectingReader:
-                def __iter__(self):
-                    return self
-
-                def __next__(self):
-                    calls["count"] += 1
-                    if calls["count"] == 1:
-                        # Do NOT consume the real row — simulate parser corruption
-                        raise csv.Error("injected: unmatched quote corrupted state")
-                    return original_next()
-
-                @property
-                def line_num(self):
-                    return real_reader.line_num
-
-            return ErrorInjectingReader()
-
-        with patch("elspeth.plugins.sources.csv_source.csv.reader", side_effect=patched_reader):
+        with patch.object(CSVRecordReader, "skip_record", side_effect=csv.Error("injected: unmatched quote corrupted state")):
             results = list(source.load(ctx))
 
         # Should yield exactly 1 quarantined row and STOP (no data rows)
@@ -1359,30 +1274,7 @@ class TestCSVSourceSkipRowsAudit:
             }
         )
 
-        original_csv_reader = csv.reader
-
-        def patched_reader(*args, **kwargs):
-            real_reader = original_csv_reader(*args, **kwargs)
-            calls = {"count": 0}
-            original_next = real_reader.__next__
-
-            class ErrorInjectingReader:
-                def __iter__(self):
-                    return self
-
-                def __next__(self):
-                    calls["count"] += 1
-                    if calls["count"] == 1:
-                        raise csv.Error("injected: corrupted state")
-                    return original_next()
-
-                @property
-                def line_num(self):
-                    return real_reader.line_num
-
-            return ErrorInjectingReader()
-
-        with patch("elspeth.plugins.sources.csv_source.csv.reader", side_effect=patched_reader):
+        with patch.object(CSVRecordReader, "skip_record", side_effect=csv.Error("injected: corrupted state")):
             results = list(source.load(ctx))
 
         # Discard mode: no quarantined rows yielded, but processing stopped
@@ -1408,30 +1300,7 @@ class TestCSVSourceSkipRowsAudit:
             }
         )
 
-        original_csv_reader = csv.reader
-
-        def patched_reader(*args, **kwargs):
-            real_reader = original_csv_reader(*args, **kwargs)
-            calls = {"count": 0}
-            original_next = real_reader.__next__
-
-            class ErrorInjectingReader:
-                def __iter__(self):
-                    return self
-
-                def __next__(self):
-                    calls["count"] += 1
-                    if calls["count"] == 1:
-                        raise csv.Error("injected")
-                    return original_next()
-
-                @property
-                def line_num(self):
-                    return real_reader.line_num
-
-            return ErrorInjectingReader()
-
-        with patch("elspeth.plugins.sources.csv_source.csv.reader", side_effect=patched_reader):
+        with patch.object(CSVRecordReader, "skip_record", side_effect=csv.Error("injected")):
             list(source.load(ctx))
 
         errors = setup.factory.data_flow.get_validation_errors_for_run(ctx.run_id)

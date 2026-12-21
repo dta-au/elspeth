@@ -49,10 +49,22 @@ or an image.
   fields. The planner rejects the entire response if a block contains
   unsupported fields, even when it includes a valid final proposal. The
   existing retry limits apply. A retry can incur another provider charge.
-- **Finish interrupted CSV runs before upgrading.** The CSV source now
-  gives shorter instructions for reviewing a staged source in Composer.
-  Its plugin hash has changed. Runs admitted before the plugin hash change
-  refuse to resume.
+- **Review CSV inputs and finish interrupted source runs before upgrading.**
+  Local and Azure CSV now accept up to 1,000,000 decoded characters per
+  field and 10,000,000 per record. Very wide records can exceed the new
+  limit. Split them upstream. S3 keeps its configured record limit.
+  A complete oversized data row follows `on_validation_failure` and
+  reading continues when the next record boundary is known. The S3 record
+  limit remains a hard stop. Dataverse now retains nested values in
+  quarantined rows. The CSV source also gives shorter instructions for
+  reviewing a staged source in Composer. The `csv`, `azure_blob`, `aws_s3`
+  and `dataverse` source plugin hashes changed. Runs admitted before the
+  plugin hash change refuse to resume.
+- **Finish runs that use source snapshots with the build that started
+  them.** Snapshot version 2 records substitutions for values that cannot
+  be stored as JSON in rejected rows. This build refuses version 1
+  snapshots and checkpoints with numbers outside the finite range.
+  Keep the original evidence and start a new run from the source.
 - **Check nested collectors.** A successful collector inside another scope
   or a branch ending at a coalesce or row union must return exactly one row
   per enclosing member. Use a single summary such as `batch_stats` without

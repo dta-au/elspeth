@@ -27,6 +27,7 @@ from elspeth.contracts.contract_builder import ContractBuilder, ContractFieldLim
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError, LimiterWaitExceeded
 from elspeth.contracts.events import DataverseLoadStatistics
+from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
 from elspeth.contracts.schema_contract_factory import create_contract_from_config
@@ -308,7 +309,7 @@ class DataverseSource(BaseSource):
     _normalizes_external_names = True
     name = "dataverse"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:b6220acef6c0ea66"
+    source_file_hash: str | None = "sha256:4d00a78da51566ba"
     determinism = Determinism.EXTERNAL_CALL  # Live REST API, not static file read
     config_model = DataverseSourceConfig
 
@@ -1001,8 +1002,10 @@ class DataverseSource(BaseSource):
                 self._record_page_call(ctx, url=page.request_url, page=page)
                 self._pages_fetched += 1
 
-                # Process rows
-                for raw_row in page.rows:
+                for frozen_row in page.rows:
+                    # Restore the page's JSON containers before any rejection path.
+                    # Quarantine storage cannot preserve nested mapping proxies.
+                    raw_row = deep_thaw(frozen_row)
                     current_source_row_index = source_row_index
                     source_row_index += 1
                     # Strip OData metadata

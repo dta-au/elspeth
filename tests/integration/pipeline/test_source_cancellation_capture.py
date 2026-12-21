@@ -72,7 +72,7 @@ def test_source_cancellation_does_not_advance_or_seal_an_incomplete_input(
     original_store = RunPayloadStore.store
 
     def observe_store(self: RunPayloadStore, content: bytes) -> str:
-        if content.startswith(b'{"version": 1, "source_name":'):
+        if content.startswith(b'{"version": 2, "source_name":'):
             snapshots.append(content)
         return original_store(self, content)
 
@@ -215,7 +215,7 @@ def test_cancellation_during_snapshot_publication_preserves_cold_resume(
     original_store = RunPayloadStore.store
 
     def stop_during_publication(self: RunPayloadStore, content: bytes) -> str:
-        if content.startswith(b'{"version": 1, "source_name":'):
+        if content.startswith(b'{"version": 2, "source_name":'):
             with db.connection() as connection:
                 operation = connection.execute(
                     select(operations_table.c.status, operations_table.c.output_data_ref).where(

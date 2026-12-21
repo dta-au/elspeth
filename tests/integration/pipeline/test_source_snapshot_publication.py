@@ -49,7 +49,7 @@ def test_live_snapshot_child_precedes_metadata_and_first_row(tmp_path: Path, mon
 
         def store(self: RunPayloadStore, content: bytes) -> str:
             require_no_active_transaction(db.engine)
-            if content.startswith(b'{"version": 1, "source_name":'):
+            if content.startswith(b'{"version": 2, "source_name":'):
                 with db.read_only_connection() as conn:
                     status = conn.execute(select(op.status).where(op.operation_type == "source_load")).scalar_one()
                 seen.append((status, sha256(content).hexdigest()))
