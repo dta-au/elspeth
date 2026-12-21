@@ -15469,7 +15469,8 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     # The bounded SQLite writer supplies an optional busy wait before BEGIN.
     # Staging permit checks leave the EMPTY-only stamp unchanged.
     # Locked inspection changes read-only SQLite URIs only. Schema stamping still needs the empty-store proof.
-    "src/elspeth/core/landscape/database.py": "55d32bf7036c94f84faac242158d594eff4bd45f01c87a15df71a6b8f51fe096",
+    # Journal override validation compares file destinations before recovery and does not open the store.
+    "src/elspeth/core/landscape/database.py": "701d347551f9758658dc764e0c615095bcccce226b4a43c12bbe659aff6c472c",
     "src/elspeth/core/schema_shape.py": "5b32f7faf09a03a7c482b48a092eb0f7cf5811eb927302ad72820fde81ceccb0",
 }
 
@@ -17428,7 +17429,8 @@ _REVIEWED_REGISTRY_MODULES = {
     # All three engine constructors install the deadline guard before the
     # payload guard. Bind the latter as well, including its exact outer
     # transaction, final durability check and PostgreSQL commit exemption.
-    "src/elspeth/core/landscape/database.py": "4001be92d020ab1c455da3053b59ef1cede6a4da188aa74820e0c0558d7583f2",
+    # Journal override validation leaves the engine constructors and deadline guard order unchanged.
+    "src/elspeth/core/landscape/database.py": "f47ac07570ea785bd54bfd55f276c373cf752967c639505b1a5426e51b4ead7e",
     _PAYLOAD_DURABILITY_PATH: "ed3327b4eec3af3ccbcf85d5712ed55ab72ffb483e6135c27bd4b4fe3de30fd7",
     _PAYLOAD_ARBITRATION_PATH: "bd4f726c8268f0de2a4d7fd5332233b930425414f53b25672fa19ddf18ce5113",
 }
