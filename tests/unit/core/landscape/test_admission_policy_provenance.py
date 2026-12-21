@@ -14,6 +14,7 @@ from elspeth.contracts.secrets import AdmittedSecretSites
 from elspeth.core.landscape.export_read_model import open_export_read_transaction
 from elspeth.core.landscape.exporter import LandscapeExporter
 from elspeth.core.landscape.schema import run_web_plugin_policy_table
+from elspeth.core.payload_ledger.permit import stage_for_permit
 from elspeth.web.execution.envelope import (
     build_run_execution_input,
     capture_execution_envelope,
@@ -22,7 +23,6 @@ from elspeth.web.execution.envelope import (
 )
 from elspeth.web.execution.protocol import FrozenRunSettings
 from elspeth.web.secrets.wiring_policy import EMPTY_SECRET_WIRING_POLICY, SecretWiringPolicy, SecretWiringRule
-from tests.fixtures.run_payload_admission import reserve_run_payload
 from tests.unit.core.landscape.test_run_lifecycle_repository import _make_repo, _web_policy_evidence
 from tests.unit.web.execution.test_execution_envelope import SecretStore, snapshot
 
@@ -120,7 +120,7 @@ def test_extended_evidence_survives_envelope_projection() -> None:
 def test_permit_retry_cannot_replace_frozen_wiring_decision(tmp_path: Path) -> None:
     db, repo = _make_repo()
     binding = RunStartPermitBinding("policy", "permit", 1, "a" * 64)
-    payload = reserve_run_payload(db, tmp_path / "payload", binding.run_id)
+    payload = stage_for_permit(db, root=tmp_path / "payload", permit=binding).admission
     decision = _decision()
     evidence = replace(_web_policy_evidence(), admission_decision=decision)
     first = repo.begin_run(

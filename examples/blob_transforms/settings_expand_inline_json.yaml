@@ -1,6 +1,6 @@
 # blob_json_expand, INLINE arm (`source: field`).
 #
-# No payload store, no blob_ref, no staging script: the JSON document arrives
+# No blob_ref or staging script. The JSON document arrives
 # as an ordinary column of the input file. Two things this shows that the blob
 # arm cannot:
 #   * `format` is REQUIRED here — an inline row field carries no stored content
@@ -68,3 +68,8 @@ sinks:
 
 landscape:
   url: sqlite:///examples/blob_transforms/runs/inline_json_audit.db
+
+# Only the audit trail needs storage. The expander reads the row field.
+payload_store:
+  backend: filesystem
+  base_path: examples/blob_transforms/payloads/inline_json

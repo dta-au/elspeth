@@ -12,10 +12,10 @@ from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 from threading import Event
-from unittest.mock import patch
+from unittest.mock import DEFAULT, patch
 
 import pytest
-from sqlalchemy import Connection, select
+from sqlalchemy import Connection, event, select
 
 from elspeth.contracts import ReproducibilityGrade as Grade
 from elspeth.contracts import RunStatus
@@ -38,13 +38,13 @@ from elspeth.core.landscape.schema import payload_retirements_table as retiremen
 from elspeth.core.landscape.schema import payload_work_table as work
 from elspeth.core.landscape.schema import runs_table as runs
 from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
-from elspeth.core.payload_ledger import arbitration, closure, effects, executor, issuance
+from elspeth.core.payload_ledger import arbitration, closure, effects, executor, issuance, semantics
 from elspeth.core.payload_ledger.arbitration import PayloadContentionError
 from elspeth.core.payload_ledger.binding import PayloadBindingError, PayloadIdentityCorruptError
 from elspeth.core.payload_ledger.discovery import PurgeCursor
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown, durable_transaction
 from elspeth.core.payload_ledger.grants import ShareGrants
-from elspeth.core.payload_ledger.liveness import AdvisoryFallback
+from elspeth.core.payload_ledger.liveness import AdvisoryFallback, LockMode, NestedAcquisitionError, liveness_lock
 from elspeth.core.payload_ledger.protection import PayloadProtectionError, quarantine_on
 from elspeth.core.payload_ledger.provisioning import provision_payload_root, provision_share_root
 from elspeth.core.payload_ledger.retirement import PayloadRetirementContradiction, retire_on, retirement_page_on
@@ -388,6 +388,95 @@ class ExecutorCases:
         with ledger_db.connection() as conn:
             assert conn.scalar(select(retirements.c.retirement_id)) is None
         assert _file(binding, digest).exists()
+
+    def test_slow_coverage_does_not_consume_the_first_work_window(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        binding, (digest,) = _retired(ledger_db, tmp_path, b"delayed coverage")
+        check = semantics.require_complete_on
+        clock = executor.monotonic
+        delay = 0.0
+
+        def elapsed() -> float:
+            return clock() + delay
+
+        def slow(conn: Connection, target: PayloadBinding) -> None:
+            nonlocal delay
+            check(conn, target)
+            delay += _policy().batch_seconds + 1
+
+        with (
+            patch.object(semantics, "require_complete_on", slow),
+            patch.object(executor, "monotonic", elapsed),
+            patch.object(arbitration, "monotonic", elapsed),
+        ):
+            result = _execute(ledger_db, binding)
+        assert delay > _policy().batch_seconds
+        assert not result.stopped and result.physical_removals == 1
+        assert not _file(binding, digest).exists()
+
+    def test_one_closed_read_snapshot_per_purge_or_reconciliation_call(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        binding, _ = _retired(ledger_db, tmp_path, b"first", b"second")
+        check = semantics.require_complete_on
+        acquire = arbitration.arbitrate
+        snapshots: list[Connection] = []
+
+        def observed(conn: Connection, target: PayloadBinding) -> None:
+            check(conn, target)
+            snapshots.append(conn)
+            if conn.dialect.name == "sqlite":
+                assert conn.exec_driver_sql("PRAGMA query_only").scalar_one() == 1
+            else:
+                assert conn.get_isolation_level() == "REPEATABLE READ"
+                assert conn.exec_driver_sql("SHOW transaction_read_only").scalar_one() == "on"
+
+        with patch.object(semantics, "require_complete_on", observed), patch.object(arbitration, "arbitrate", wraps=acquire) as lock:
+
+            def verify_closed(*args: object, **kwargs: object) -> object:
+                assert snapshots and snapshots[-1].closed
+                return DEFAULT
+
+            lock.side_effect = verify_closed
+            result = _pass(ledger_db, binding, cutoff=_cutoff(ledger_db))
+            assert result.complete and result.physical_removals == 2 and len(result.batches) >= 2
+            assert len(snapshots) == 1
+            _execute(ledger_db, binding)
+            assert len(snapshots) == 2
+            _reconcile(ledger_db, binding, ())
+            assert len(snapshots) == 3
+
+    @pytest.mark.parametrize("already_stopped", [False, True])
+    def test_stopped_preflight_never_takes_the_window(self, ledger_db: LandscapeDB, tmp_path: Path, already_stopped: bool) -> None:
+        binding, (digest,) = _retired(ledger_db, tmp_path, b"keep")
+        stop = Event()
+        if already_stopped:
+            stop.set()
+
+        def cancel(conn: Connection, target: PayloadBinding) -> None:
+            stop.set()
+
+        with (
+            patch.object(semantics, "require_complete_on", side_effect=cancel) as check,
+            patch.object(arbitration, "arbitrate", wraps=arbitration.arbitrate) as lock,
+        ):
+            progress = _execute(ledger_db, binding, stop=stop)
+            assert progress.stopped and progress.more and not progress.retirements
+            assert check.call_count == (0 if already_stopped else 1)
+            lock.assert_not_called()
+        assert _file(binding, digest).exists()
+
+    def test_nested_purge_refuses_before_snapshot_checkout(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        binding, _ = _retired(ledger_db, tmp_path, b"nested")
+        cutoff = _cutoff(ledger_db)
+
+        def unexpected(*args: object) -> None:
+            pytest.fail("checked out an additional connection inside arbitration")
+
+        with liveness_lock(binding, LockMode.SHARED, budget_seconds=0):
+            event.listen(ledger_db.engine, "checkout", unexpected)
+            try:
+                with pytest.raises(NestedAcquisitionError):
+                    _execute(ledger_db, binding, cutoff=cutoff)
+            finally:
+                event.remove(ledger_db.engine, "checkout", unexpected)
 
     @pytest.mark.parametrize("point", ["confirmed", "unknown", "acknowledged", "syscall"])
     def test_interrupted_request_disposition(self, ledger_db: LandscapeDB, tmp_path: Path, point: str) -> None:

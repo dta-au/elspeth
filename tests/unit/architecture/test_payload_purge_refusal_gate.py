@@ -696,6 +696,11 @@ def test_payload_inventory_plant(path: str, source: str, kind: str, expression: 
     [
         ("web/readiness.py", '".readiness-probe-"', '".another-probe-"'),
         ("core/payload_store.py", "os.unlink(path.name, dir_fd=dir_fd)", "os.unlink(path.name)"),
+        (
+            "core/landscape/data_flow/tokens.py",
+            "for_claim(store, member_token=member_token, work_item=work_item)\n                if work_item is not None",
+            "for_claim(store, member_token=member_token, work_item=other)\n                if work_item is not None",
+        ),
         ("core/payload_ledger/effects.py", "os.unlink(key, dir_fd=shard_fd)", "os.unlink(key, dir_fd=root_fd)"),
         ("core/payload_ledger/effects.py", "os.unlink(name, dir_fd=shard_fd)", "os.unlink(key, dir_fd=shard_fd)"),
         (
@@ -706,6 +711,22 @@ def test_payload_inventory_plant(path: str, source: str, kind: str, expression: 
         ("core/payload_ledger/files.py", "src_dir_fd=shard_fd, dst_dir_fd=shard_fd", "src_dir_fd=shard_fd, dst_dir_fd=root_fd"),
         ("web/app.py", "provision_share_root(db, parent)", "provision_share_root(db, other)"),
         ("web/app.py", "grants=share_grants,", "grants=other.share_grants,"),
+        ("cli.py", "if run_requires_payload_binding(db, run_id) else None", "if run_requires_payload_binding(db, other_id) else None"),
+        (
+            "cli.py",
+            "ready_binding(db, settings_config.payload_store) if run_requires_payload_binding",
+            "ready_binding(db, other.payload_store) if run_requires_payload_binding",
+        ),
+        (
+            "web/execution/service.py",
+            "return require_ready_payload_root(db, self._settings.get_payload_store_path())",
+            "return require_ready_payload_root(other, self._settings.get_payload_store_path())",
+        ),
+        (
+            "web/execution/service.py",
+            "return require_ready_payload_root(db, self._settings.get_payload_store_path())",
+            "return require_ready_payload_root(db, other.get_payload_store_path())",
+        ),
         ("web/execution/service.py", "FilesystemPayloadStore.open_existing(binding)", "FilesystemPayloadStore.open_existing(other)"),
         ("web/shareable_reviews/service.py", "snapshot=snapshot.canonical_bytes,", "snapshot=other.canonical_bytes,"),
         ("plugins/transforms/llm/transform.py", "execute = self._execute_parallel if", "execute = self._execute_sequential if"),
@@ -738,9 +759,22 @@ def test_payload_operand_change(path: str, before: str, after: str) -> None:
     ("path", "scope", "kind", "expression"),
     [
         ("core/payload_store.py", "FilesystemPayloadStore.delete", "filesystem", "os.unlink(path.name, dir_fd=dir_fd)"),
+        (
+            "core/landscape/data_flow/tokens.py",
+            "RowTokenRepository.expand_token",
+            "route",
+            "for_claim(store, member_token=member_token, work_item=work_item)",
+        ),
         ("core/payload_ledger/effects.py", "PayloadIssuer.dispatch", "filesystem", "os.unlink(key, dir_fd=shard_fd)"),
         ("core/payload_ledger/effects.py", "cleanup_temp", "filesystem", "os.unlink(name, dir_fd=shard_fd)"),
         ("web/readiness.py", "_probe_directory", "filesystem", "tempfile.mkstemp(prefix='.readiness-probe-', dir=directory)"),
+        ("cli.py", "abandon", "argument", "ready_binding[1] = settings_config.payload_store"),
+        (
+            "web/execution/service.py",
+            "ExecutionServiceImpl.recovery_payload_binding",
+            "route",
+            "require_ready_payload_root(db, self._settings.get_payload_store_path())",
+        ),
         (
             "web/shareable_reviews/service.py",
             "ShareableReviewService.mark_ready_for_review",

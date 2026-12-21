@@ -17,7 +17,7 @@ from threading import Event
 from time import monotonic
 from uuid import uuid4
 
-from sqlalchemy import Connection, and_, select
+from sqlalchemy import Connection, and_, select, text
 
 from elspeth.contracts import errors as contract_errors
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, mint_worker_id
@@ -45,7 +45,10 @@ from elspeth.core.payload_ledger.supervision import LocalSupervisor
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class PurgePolicy:
-    """Explicit limits for one batch, including its advisory wait, and final disposition."""
+    """Limits on each batch including advisory wait, and on final disposition.
+
+    The invocation's read-only evidence check precedes the first batch.
+    """
 
     arbitration: ArbitrationLimits
     page_size: int
@@ -348,7 +351,6 @@ class _Batch:
         scope = self.scope
         limit = min(self.policy.page_size, scope.batch_limit)
         with scope.transaction() as conn:
-            semantics.require_complete_on(conn, self.binding)
             closure._cutoff(conn, self.cutoff)
         self._admitting()
         self.expired_stages = cleanup.expire_staging(scope, limit=limit)
@@ -747,7 +749,6 @@ class _Batch:
         """Recount singletons only. A directory observation cannot retire an owner."""
         limit = min(self.policy.page_size, self.scope.batch_limit)
         with self.scope.transaction() as conn:
-            semantics.require_complete_on(conn, self.binding)
             closure._cutoff(conn, self.cutoff)
             recovery = closure.pending_closures_on(
                 conn, self.binding, after=self.cursor.recovery, limit=limit, kind=PayloadWorkKind.RECONCILE
@@ -976,11 +977,13 @@ class _Batch:
                 self.close = CloseState.FAILED
                 self.contention = True
 
-    def execute(self) -> PurgeProgress:
-        deadline = monotonic() + self.policy.batch_seconds
+    def execute_window(self) -> PurgeProgress:
         fallback = None
         waited = 0.0
         try:
+            if self.stop is not None and self.stop.is_set():
+                raise effects.EffectStopped("Payload admission stopped")
+            deadline = monotonic() + self.policy.batch_seconds
             with arbitration.arbitrate(
                 self.db, self.binding, LockMode.EXCLUSIVE, limits=self.policy.arbitration, deadline=deadline, owner_id=self.planner_id
             ) as scope:
@@ -1071,17 +1074,43 @@ def execute_purge_pass(
     """Walk one bounded pass without repeatedly retrying a blocked request."""
     if type(max_batches) is not int or not 1 <= max_batches < 2**31:
         raise PayloadLedgerError("Expected a positive purge pass bound")
+    first = _batch(db, binding, cutoff, actor_id, policy, qualification, None, stop, None)
+    return _execute_pass(first, max_batches)
+
+
+def _execute_pass(first: _Batch, max_batches: int) -> PurgePass:
+    """Check all retained evidence once per call, outside the exclusive windows.
+
+    The snapshot detects incomplete history. It grants no authority. New
+    publications commit with their claims, and each decision still rechecks
+    current ownership and protection under its own locks. A continuation on
+    a later call must take a new snapshot, even on the same deployment.
+    """
+    if first.stop is not None and first.stop.is_set():
+        first.stopped = first.more = True
+        return PurgePass((first._progress(None, 0.0),))
+    with first.db.read_only_connection() as conn:
+        if conn.dialect.name == "postgresql":
+            conn.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+        semantics.require_complete_on(conn, first.binding)
+
     batches: list[PurgeProgress] = []
-    failed: set[issuance.PurgeMember] = set()
-    cursor = PurgeCursor()
+    work = first
     for _ in range(max_batches):
-        work = _batch(db, binding, cutoff, actor_id, policy, qualification, cursor, stop, None)
-        work.failed = failed
-        batch = work.execute()
+        batch = work.execute_window()
         batches.append(batch)
-        if not batch.more or batch.stopped or batch.contention or batch.close not in (CloseState.NO_EPOCH, CloseState.CLOSED):
+        if (
+            len(batches) == max_batches
+            or not batch.more
+            or batch.stopped
+            or batch.contention
+            or batch.close not in (CloseState.NO_EPOCH, CloseState.CLOSED)
+        ):
             break
-        cursor = batch.cursor
+        work = _batch(
+            first.db, first.binding, first.cutoff, first.actor_id, first.policy, first.qualification, batch.cursor, first.stop, None
+        )
+        work.failed = first.failed
     return PurgePass(tuple(batches))
 
 
@@ -1097,7 +1126,8 @@ def execute_purge_batch(
     stop: Event | None = None,
 ) -> PurgeProgress:
     """Use one exclusive window and one fixed database cutoff. No public dispatch."""
-    return _batch(db, binding, cutoff, actor_id, policy, qualification, cursor, stop, None).execute()
+    first = _batch(db, binding, cutoff, actor_id, policy, qualification, cursor, stop, None)
+    return _execute_pass(first, 1).batches[0]
 
 
 def execute_reconcile_batch(
@@ -1121,7 +1151,7 @@ def execute_reconcile_batch(
         or tuple(sorted(set(candidates))) != candidates
     ):
         raise PayloadLedgerError("Expected one bounded sorted page of unique reconciliation digests")
-    return batch.execute()
+    return _execute_pass(batch, 1).batches[0]
 
 
 def _batch(
@@ -1135,7 +1165,7 @@ def _batch(
     stop: Event | None,
     candidates: tuple[str, ...] | None,
 ) -> _Batch:
-    require_no_active_transaction(db.engine)
+    arbitration.require_arbitration_entry(db, binding)
     if type(qualification) is not PurgeQualification:
         raise PayloadBindingError("Missing explicit purge qualification")
     qualification.require_target(db, binding)

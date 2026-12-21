@@ -28,11 +28,12 @@ from elspeth.core.landscape.schema import (
 from elspeth.core.payload_ledger.attempts import claim_on
 from elspeth.core.payload_ledger.binding import PayloadBindingError
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+from elspeth.core.payload_ledger.permit import stage_for_permit
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.orchestrator import Orchestrator
 from tests.fixtures.landscape import leader_token_for, make_factory, register_test_node
-from tests.fixtures.run_payload_admission import active_run_payload, reserve_run_payload
+from tests.fixtures.run_payload_admission import active_run_payload
 from tests.fixtures.stores import MockPayloadStore
 
 
@@ -99,7 +100,7 @@ def test_checkpoint_resume_requires_an_executing_permit(tmp_path: Path, executin
     with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'audit.db'}") as db:
         manager = CheckpointManager(db)
         permit = RunStartPermitBinding("permitted", "permit", 1, "d" * 64)
-        payload = reserve_run_payload(db, tmp_path / "payloads", permit.run_id)
+        payload = stage_for_permit(db, root=tmp_path / "payloads", permit=permit).admission
         make_factory(db).run_lifecycle.begin_run({}, "v1", run_id=permit.run_id, run_start_permit=permit, payload_admission=payload)
         if executing:
             RunStartAdmissionRepository(db).mark_executing(permit, coordination_token=leader_token_for(db, permit.run_id))

@@ -260,6 +260,7 @@ def exercise_pre_hold_reset_is_fenced_and_readopts_once(db: LandscapeDB, payload
         _member_token_id,
         _members_by_ordinal,
         _real_collector_executor,
+        _resume_barrier_factory,
         _takeover_collector_processor,
         _work_rows,
     )
@@ -269,11 +270,10 @@ def exercise_pre_hold_reset_is_fenced_and_readopts_once(db: LandscapeDB, payload
 
     from elspeth.contracts.errors import RunLeadershipLostError
     from elspeth.contracts.scheduler import TokenWorkStatus
-    from elspeth.core.landscape.factory import RecorderFactory
     from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
     from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
     from elspeth.core.landscape.schema import node_states_table, run_coordination_events_table, token_work_items_table
-    from elspeth.core.payload_store import FilesystemPayloadStore
+    from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
     from elspeth.engine.barrier_coordination import BarrierJournalRestoreContext
     from elspeth.engine.clock import MockClock
 
@@ -285,7 +285,11 @@ def exercise_pre_hold_reset_is_fenced_and_readopts_once(db: LandscapeDB, payload
     def depose_the_restorer() -> None:
         expire_leader_seat(db, RUN_ID)
         RunCoordinationRepository(db.engine).acquire_run_leadership(
-            run_id=RUN_ID, worker_id=_INTERLOPER, window_seconds=300, entry_point="resume"
+            run_id=RUN_ID,
+            worker_id=_INTERLOPER,
+            window_seconds=300,
+            entry_point="resume",
+            payload_binding=require_ready_payload_root(db, Path(payload_path)),
         )
 
     resets = _record_resets(monkeypatch, before_first=depose_the_restorer)
@@ -313,7 +317,7 @@ def exercise_pre_hold_reset_is_fenced_and_readopts_once(db: LandscapeDB, payload
     (pre_hold_work_item_id,) = resets[0][0]
 
     # The live successor restores: exactly the pre-hold row is reset to intake-pending.
-    factory = RecorderFactory(db, payload_store=FilesystemPayloadStore(Path(payload_path)))
+    factory = _resume_barrier_factory(db, payload_path, takeover=False)
     clock = MockClock(start=_T0 + 20)
     executor = _real_collector_executor(factory, clock)
     processor = _collector_processor(
@@ -367,11 +371,15 @@ def exercise_holdless_row_with_group_history_is_not_reset(db: LandscapeDB, paylo
     from tests.fixtures.landscape import leader_token_for
     from tests.integration.pipeline.test_barrier_intake_dispositions import RUN_ID
 
+    from elspeth.contracts.errors import AuditIntegrityError
+
     _adopted_pre_hold_image(db, payload_path, monkeypatch, complete_first_hold=True)
     crashed_epoch = leader_token_for(db, RUN_ID).leader_epoch
     resets = _record_resets(monkeypatch, before_first=None)
 
-    _takeover_collector_processor(db, payload_path, page_fails=None, checkpoint_id="pre-hold-history")
+    # Completing a hold alone writes neither a group release nor a failure verdict.
+    with pytest.raises(AuditIntegrityError, match="have BLOCKED members but no release record or recorded group failure"):
+        _takeover_collector_processor(db, payload_path, page_fails=None, checkpoint_id="pre-hold-history")
 
     assert resets == [], "group history at the row's own collector must keep it off the reset"
     with db.connection() as conn:
@@ -513,6 +521,7 @@ def exercise_holdless_row_with_its_own_collector_state_is_not_reset(
     from tests.fixtures.landscape import leader_token_for
     from tests.integration.pipeline.test_barrier_intake_dispositions import RUN_ID
 
+    from elspeth.contracts.errors import AuditIntegrityError
     from elspeth.contracts.scheduler import TokenWorkStatus
 
     factory, processor = _live_leader(db, payload_path, page_fails=False)
@@ -525,7 +534,8 @@ def exercise_holdless_row_with_its_own_collector_state_is_not_reset(
         assert _node_state_rows(conn, _COLLECTOR_NODE) == {children[0].token_id: ("completed", True)}
     resets = _record_resets(monkeypatch, before_first=None)
 
-    _takeover_collector_processor(db, payload_path, page_fails=None, checkpoint_id="holdless-own-state")
+    with pytest.raises(AuditIntegrityError, match="have BLOCKED members but no release record or recorded group failure"):
+        _takeover_collector_processor(db, payload_path, page_fails=None, checkpoint_id="holdless-own-state")
 
     assert resets == [], "the row's own collector state must keep it off the reset"
     with db.connection() as conn:
@@ -534,21 +544,24 @@ def exercise_holdless_row_with_its_own_collector_state_is_not_reset(
 
 def exercise_holdless_row_with_a_terminal_outcome_is_not_reset(db: LandscapeDB, payload_path: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """A holdless adopted row whose token already has a terminal outcome is not reset; the strict restore refuses it."""
-    from tests.e2e.recovery.test_barrier_process_death_matrix import _member_token_id, _takeover_collector_processor, _work_rows
+    from tests.e2e.recovery.test_barrier_process_death_matrix import (
+        _member_token_id,
+        _resume_barrier_factory,
+        _takeover_collector_processor,
+        _work_rows,
+    )
     from tests.fixtures.landscape import leader_token_for
     from tests.integration.pipeline.test_barrier_intake_dispositions import RUN_ID
 
     from elspeth.contracts.audit import TokenRef
     from elspeth.contracts.enums import TerminalOutcome, TerminalPath
     from elspeth.contracts.errors import AuditIntegrityError
-    from elspeth.core.landscape.factory import RecorderFactory
-    from elspeth.core.payload_store import FilesystemPayloadStore
 
     _adopted_pre_hold_image(db, payload_path, monkeypatch, complete_first_hold=False)
     crashed_epoch = leader_token_for(db, RUN_ID).leader_epoch
     pre_hold_token = _member_token_id(db, 1)
     held_token = _member_token_id(db, 0)
-    RecorderFactory(db, payload_store=FilesystemPayloadStore(Path(payload_path))).data_flow.record_token_outcome_leader(
+    _resume_barrier_factory(db, payload_path, takeover=False).data_flow.record_token_outcome_leader(
         TokenRef(token_id=pre_hold_token, run_id=RUN_ID),
         TerminalOutcome.FAILURE,
         TerminalPath.UNROUTED,

@@ -2,12 +2,11 @@
 #
 # Demonstrates the payload store and retention configuration:
 #
-#   source ─(validated)─> passthrough ─(processed)─> [classification_gate] ─┬─ public.csv
-#                                                                            └─ restricted.csv
+#   source ─(validated)─> passthrough ─(processed)─> [classification_gate] ─┬─ public_docs.csv
+#                                                                        └─ restricted_docs.csv
 #
 # The payload_store section configures where large blobs are stored.
-# Payload purge is not available in this release: after a run the
-# payloads are retained and the audit trail records their hashes.
+# This standalone example retains the payloads and records their hashes.
 
 sources:
   primary:
@@ -69,8 +68,7 @@ landscape:
   url: sqlite:///examples/retention_purge/runs/audit.db
 
 # Payload store configuration.
-# retention_days has no effect in this release: payload purge is not
-# available, so payloads are retained.
+# Managed cleanup uses this cutoff. It never schedules deletion.
 payload_store:
   backend: filesystem
   base_path: examples/retention_purge/runs/payloads
