@@ -34,7 +34,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Final, Literal, cast
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, JsonValue, field_validator, model_validator
 
 from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import LifecycleContext, TransformContext
@@ -47,6 +47,7 @@ from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.contracts.source_read_verification import MAX_JSON_DEPTH
+from elspeth.core.canonical import is_non_canonical_number
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.config_base import NormalizedFieldMappingOption, TextEncoding, TransformDataConfig
 from elspeth.plugins.infrastructure.results import TransformResult
@@ -333,6 +334,70 @@ def _reject_non_finite_constant(constant: str) -> None:
     raise _NonFiniteJSONConstantError(f"non-standard JSON constant {constant!r} is not allowed; use null, not NaN/Infinity")
 
 
+def _decode_json(text: str, *, line_number: int | None = None) -> JsonValue:
+    """Decode a document or one JSONL line, keeping its physical location."""
+    phase = "document" if line_number is None else "jsonl_line"
+    location = {} if line_number is None else {"line_number": line_number}
+    _check_json_nesting(text, phase=phase, line_number=line_number)
+    try:
+        decoded: JsonValue = json.loads(text, parse_constant=_reject_non_finite_constant)
+        return decoded
+    except _NonFiniteJSONConstantError as exc:
+        raise _BlobJSONParseError(
+            _json_error_reason("invalid_json", error_type="non_finite_constant", phase=phase, **location, error=str(exc))
+        ) from exc
+    except json.JSONDecodeError as exc:
+        raise _BlobJSONParseError(
+            _json_error_reason("invalid_json", phase=phase, line_number=exc.lineno if line_number is None else line_number, error=str(exc))
+        ) from exc
+    except ValueError as exc:
+        # CPython's decimal integer conversion limit raises plain ValueError.
+        raise _BlobJSONParseError(
+            _json_error_reason(
+                "invalid_json",
+                error_type="integer_digit_limit",
+                phase=phase,
+                **location,
+                error="JSON integer exceeds the decoder digit limit",
+            )
+        ) from exc
+
+
+def _check_projected_values(record: dict[str, JsonValue], *, record_number: int) -> None:
+    """Only emitted fields have to survive contract inference and audit hashing."""
+    pending: list[object] = list(record.values())
+    while pending:
+        value = pending.pop()
+        if type(value) is dict:
+            pending.extend(value.keys())
+            pending.extend(value.values())
+        elif type(value) is list:
+            pending.extend(value)
+        elif type(value) is str:
+            # JSON escapes can decode to unpaired surrogates even when the
+            # original blob was valid UTF-8. Nested keys are hashed too.
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise _BlobJSONParseError(
+                    _json_error_reason(
+                        "invalid_json",
+                        error_type="unencodable_text",
+                        error="Projected JSON text cannot be encoded as UTF-8",
+                        row_number=record_number,
+                    )
+                ) from exc
+        elif type(value) in (int, float) and is_non_canonical_number(value):
+            raise _BlobJSONParseError(
+                _json_error_reason(
+                    "invalid_json",
+                    error_type="number_out_of_range",
+                    error="Projected JSON number is outside the canonical range",
+                    row_number=record_number,
+                )
+            )
+
+
 def _is_payload_hash(value: str) -> bool:
     return len(value) == 64 and all(char in _SHA256_HEX_CHARS for char in value)
 
@@ -397,7 +462,7 @@ class BlobJSONExpand(BaseTransform):
     name = "blob_json_expand"
     determinism = Determinism.IO_READ
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:3301f67d67fb1189"
+    source_file_hash: str | None = "sha256:34f5863ad3a50ccc"
     config_model = BlobJSONExpandConfig
     usage_when_to_use: str = (
         "Use when a row carries a JSON document — either a payload-store reference from blob_fetch or JSON text in a "
@@ -887,30 +952,10 @@ class BlobJSONExpand(BaseTransform):
                 line = raw_line.removesuffix("\r")
                 if not line.strip():
                     continue
-                _check_json_nesting(line, phase="jsonl_line", line_number=line_number)
-                try:
-                    elements.append(json.loads(line, parse_constant=_reject_non_finite_constant))
-                except _NonFiniteJSONConstantError as exc:
-                    raise _BlobJSONParseError(
-                        _json_error_reason(
-                            "invalid_json", error_type="non_finite_constant", phase="jsonl_line", line_number=line_number, error=str(exc)
-                        )
-                    ) from exc
-                except json.JSONDecodeError as exc:
-                    raise _BlobJSONParseError(
-                        _json_error_reason("invalid_json", phase="jsonl_line", line_number=line_number, error=str(exc))
-                    ) from exc
+                elements.append(_decode_json(line, line_number=line_number))
             return tuple(elements)
 
-        _check_json_nesting(text, phase="document")
-        try:
-            document = json.loads(text, parse_constant=_reject_non_finite_constant)
-        except _NonFiniteJSONConstantError as exc:
-            raise _BlobJSONParseError(
-                _json_error_reason("invalid_json", error_type="non_finite_constant", phase="document", error=str(exc))
-            ) from exc
-        except json.JSONDecodeError as exc:
-            raise _BlobJSONParseError(_json_error_reason("invalid_json", phase="document", line_number=exc.lineno, error=str(exc))) from exc
+        document = _decode_json(text)
 
         if self._data_key is not None:
             if type(document) is not dict:
@@ -1013,7 +1058,9 @@ class BlobJSONExpand(BaseTransform):
                     available_fields=sorted(normalized),
                 )
             )
-        return {name: normalized[name] for name in self._fields}
+        projected = {name: normalized[name] for name in self._fields}
+        _check_projected_values(projected, record_number=record_number)
+        return projected
 
     def close(self) -> None:
         pass

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import gzip
 import json
+import sys
 import threading
 import zlib
 from collections.abc import Iterator
@@ -1002,6 +1003,40 @@ def test_preflight_completion_keeps_transport_and_semantic_verdicts(harness: _Ha
     http, llm = harness.setup.factory.execution.get_operation_calls(harness.parent.operation_id)[-2:]
     assert (http.call_type, http.status) == (CallType.HTTP, CallStatus.SUCCESS)
     assert (llm.call_type, llm.status) == (CallType.LLM, CallStatus.SUCCESS if finish == "stop" else CallStatus.ERROR)
+
+
+@respx.mock
+def test_image_noncanonical_integer_records_bounded_refusal(harness: _Harness) -> None:
+    image = ImagePart.from_bytes(format="png", data=b"\x89PNG\r\n\x1a\nprivate-image-marker", blob_ref=None)
+    digits = sys.get_int_max_str_digits()
+    assert digits > 0
+    body = b'{"private-provider-marker":' + b"9" * (digits + 1) + b"}"
+    headers = {"content-type": "application/json", "X-ELSPETH-LLM-Gateway-Contract": "1"}
+    route = respx.post(harness.url).mock(return_value=httpx.Response(200, headers=headers, content=body))
+    with pytest.raises(LLMClientError) as caught:
+        _query(harness, [ChatMessage(role="user", content=(image,))])
+    assert route.call_count == 1 and not caught.value.retryable
+    assert isinstance(caught.value.__cause__, HTTPResponseAuditRejectedError)
+    calls = harness.setup.factory.execution.get_operation_calls(harness.parent.operation_id)
+    assert len(calls) == 2 and {call.call_type for call in calls} == {CallType.HTTP, CallType.LLM}
+    for call in calls:
+        assert call.status is CallStatus.ERROR and call.error_json is not None
+        assert "private-provider-marker" not in call.error_json
+        if call.call_type is CallType.HTTP:
+            assert json.loads(call.error_json)["type"] == "HTTPResponseAuditRejectedError"
+            assert call.response_ref is not None
+            assert json.loads(harness.store.retrieve(call.response_ref)) == {
+                "status_code": 200,
+                "headers": {},
+                "body_size": len(body),
+                "body": {"_redacted": True, "_reason": "audit_response_rejected"},
+            }
+        else:
+            assert call.response_ref is None
+    for event in harness.events:
+        if isinstance(event, ExternalCallCompleted) and event.response_payload is not None:
+            retained = json.dumps(event.response_payload.to_dict())
+            assert "private-provider-marker" not in retained and "body_b64" not in retained
 
 
 @pytest.mark.parametrize("outcome", ["success", "provider_error", "network_error"])

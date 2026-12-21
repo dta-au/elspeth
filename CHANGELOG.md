@@ -60,6 +60,22 @@ or an image.
   reviewing a staged source in Composer. The `csv`, `azure_blob`, `aws_s3`
   and `dataverse` source plugin hashes changed. Runs admitted before the
   plugin hash change refuse to resume.
+- **Review consumers of plugin diagnostics.** For Azure AI Search, a
+  skipped result without an identifier records `key_count` in place of
+  key names. Other skips can carry `id_status` in place of an invalid,
+  redacted or oversized identifier. The identifier limit is 256 bytes
+  including JSON encoding. For `batch_replicate`, the first 512 invalid
+  rows have individual diagnostics. A larger batch reports the number of
+  additional entries in `row_errors_omitted` or `quarantined_omitted`.
+  Every invalid member still receives its disposition.
+- **Check image provider responses and projected JSON fields.** A response
+  to an image request that cannot be inspected for recording is refused.
+  Check the provider's response format before retrying. In
+  `blob_json_expand`, integers over the decoder's digit limit and projected
+  text or numbers outside the canonical JSON range follow the transform's
+  error route. Correct those values in the source document.
+  The `blob_json_expand` and `batch_replicate` plugin hashes changed.
+  Runs admitted before the plugin hash change refuse to resume.
 - **Check call and error evidence before replay.** When Dataverse explicitly
   marks a page as final and its paging cookie cannot be encoded, the run
   can use the rows. The audit record preserves the request and marks the

@@ -12,13 +12,15 @@ row, with parent linkage to track deaggregation lineage.
 """
 
 import copy
+from itertools import islice
 from typing import Any
 
 from pydantic import Field, model_validator
 
 from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import TransformContext
-from elspeth.contracts.errors import TransformSuccessReason
+from elspeth.contracts.credential_material import DEFAULT_CREDENTIAL_TRAVERSAL_POLICY
+from elspeth.contracts.errors import TransformErrorReason, TransformSuccessReason
 from elspeth.contracts.field_collision import detect_field_collisions
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition
@@ -132,7 +134,7 @@ class BatchReplicate(BaseTransform):
     name = "batch_replicate"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:ee73f9689dfd403d"
+    source_file_hash: str | None = "sha256:e14b4a0ce1b5aa4b"
     config_model = BatchReplicateConfig
     is_batch_aware = True  # CRITICAL: Engine buffers rows for batch processing
     # Not passthrough-capable: each row asks for its own number of copies.
@@ -305,7 +307,6 @@ class BatchReplicate(BaseTransform):
 
         valid_rows: list[dict[str, Any]] = []
         emitted_contracts: list[SchemaContract] = []
-        quarantined: list[dict[str, Any]] = []
         quarantined_indices: list[int] = []
 
         for row_index, row in enumerate(rows):
@@ -339,17 +340,6 @@ class BatchReplicate(BaseTransform):
                 # Value-level validation: copies must be >= 1 and <= max_copies
                 # Tier 2 operation safety - type is correct but value is unsafe
                 if raw_copies < 1 or raw_copies > self._max_copies:
-                    # Record the row INDEX and field NAME for traceability, never
-                    # a row value: neither row.to_dict() nor the copies count
-                    # itself may leak into the audit success_reason (prior
-                    # row-content-leak bug family).
-                    quarantined.append(
-                        {
-                            "reason": "invalid_copies",
-                            "field": self._copies_field,
-                            "row_index": row_index,
-                        }
-                    )
                     quarantined_indices.append(row_index)
                     continue
 
@@ -378,16 +368,22 @@ class BatchReplicate(BaseTransform):
                     output[COPY_INDEX_FIELD] = copy_idx
                 valid_rows.append(output)
 
-        # If ALL rows were quarantined, return error — no valid output to expand
+        # The engine needs every index for member disposition and recovery.
+        # Only diagnostic details share the scrubber's width limit. Never
+        # include the copies value or the original row in those details.
+        count = len(quarantined_indices)
+        limit = DEFAULT_CREDENTIAL_TRAVERSAL_POLICY.max_width
+        diagnostic_indices = islice(quarantined_indices, limit)
         if not valid_rows:
-            return TransformResult.error(
-                {
-                    "reason": "all_rows_failed",
-                    "error": f"All {len(quarantined)} rows quarantined: invalid copies values",
-                    "row_errors": [{"row_index": q["row_index"], "reason": q["reason"]} for q in quarantined],
-                },
-                retryable=False,
-            )
+            reason: TransformErrorReason = {
+                "reason": "all_rows_failed",
+                "error": f"All {count} rows quarantined: invalid copies values",
+                "batch_size": len(rows),
+                "row_errors": [{"row_index": index, "reason": "invalid_copies"} for index in diagnostic_indices],
+            }
+            if count > limit:
+                reason["row_errors_omitted"] = count - limit
+            return TransformResult.error(reason, retryable=False)
 
         # Build the emitted contract from rows that actually produced output.
         # Quarantined-only fields must not leak into successful child tokens.
@@ -425,12 +421,16 @@ class BatchReplicate(BaseTransform):
             "action": "processed",
             "fields_added": [COPY_INDEX_FIELD] if self._include_copy_index else [],
         }
-        if quarantined:
+        if quarantined_indices:
             success_reason["metadata"] = {
-                "quarantined_count": len(quarantined),
-                "quarantined": quarantined,
+                "quarantined_count": count,
+                "quarantined": [
+                    {"reason": "invalid_copies", "field": self._copies_field, "row_index": index} for index in diagnostic_indices
+                ],
                 "quarantined_indices": quarantined_indices,
             }
+            if count > limit:
+                success_reason["metadata"]["quarantined_omitted"] = count - limit
 
         # Return only valid replicated rows — quarantined rows are in success_reason
         return TransformResult.success_multi(
