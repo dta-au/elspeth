@@ -502,6 +502,7 @@ def _optional_enum_in_check(column_name: str, enum_type: type[StrEnum]) -> str:
 #        a run foreign key, before its first provider call.
 #   52 → calls records limiter wait separately from provider latency.
 #        runs records the effective rate limit policy at startup.
+#        Group releases are indexed by the group they closed.
 SQLITE_SCHEMA_EPOCH = 52
 
 schema_identity_table = create_schema_identity_table(metadata)
@@ -1482,6 +1483,7 @@ Index(
     group_records_table.c.opener_token_id,
     unique=True,
 )
+Index("ix_group_records_closed", group_records_table.c.run_id, group_records_table.c.closes_group_id)
 
 collector_group_failures_table = Table(
     "collector_group_failures",

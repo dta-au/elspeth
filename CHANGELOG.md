@@ -45,6 +45,8 @@ or an image.
 - **Preserve the old Landscape store and provision a new epoch-52 Landscape store.**
   ELSPETH refuses epoch-51 Landscape stores, including those from 0.8.20.
   Adding indexes cannot supply the new run policy and call timing evidence.
+  Preserve and replace earlier development stores that lack the group release
+  index (`ix_group_records_closed`), even if the epoch number matches.
   This authorizes no migration, reset, restamping or downgrade.
 - **Upgrading from 0.8.19 or earlier: apply the 0.8.20 and 0.8.19 upgrade
   notes first.**

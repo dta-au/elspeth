@@ -1676,6 +1676,47 @@ def test_owed_failure_reads_are_flat_for_settled_histories(tmp_path: Path, monke
     assert (large[1], large[2]) == (small[1], small[2]), {"statements": (small[1], large[1]), "rows": (small[2], large[2])}
 
 
+def test_mixed_collector_history_uses_bounded_activity_probes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unrelated successful attempt must not be scanned per settled failure."""
+    shape = _install_best_effort_scope(monkeypatch, late_sibling=False, loses=_both_collector_items)
+
+    def measure(size: int) -> tuple[int, int]:
+        root = tmp_path / str(size)
+        docs = [dict(_DOCS[0], id=i, items=[3, 4] if i % 2 else [1, 2]) for i in range(size)]
+        env = _build(root, shape, docs=docs)
+        db: LandscapeDB = env["db"]
+        try:
+            _run(env, threading.Event())
+            assert _status(env) == "completed_with_failures"
+            assert not _undecided_tokens(env)
+            bindings = group_binding_view_from_graph(env["graph"])
+            node = bindings.collector_closer_nodes["stitch"]
+            factory = RecorderFactory(db)
+            restore = factory.barrier_restore
+            settlement = GroupSettlementReads(execution=factory.execution, data_flow=factory.data_flow, scheduler=factory.scheduler)
+            losses, groups = group_losses_table.c, group_records_table.c
+            with db.connection() as conn:
+                run_id = conn.execute(select(runs_table.c.run_id)).scalar_one()
+                lost = conn.execute(select(losses.group_id).where(losses.closer_name == "stitch").distinct()).scalars().all()
+                released = conn.execute(select(groups.closes_group_id).where(groups.closes_group_id.is_not(None))).scalars().all()
+                assert len(lost) == len(released) == size // 2
+                assert set(lost).isdisjoint(released)
+                opener = conn.execute(select(groups.opener_token_id).where(groups.group_id == lost[0])).scalar_one()
+            with _capture_sqlite_reads(db) as reads:
+                assert not settlement.has_owed_group_failure(run_id=run_id, bindings=bindings, restore=restore)
+                assert not restore.has_collector_activity(run_id=run_id, group_id=lost[0], node_id=node, opener_token_id=opener)
+            page, point = reads
+            with closing(sqlite3.connect(root / "audit.db")) as snapshot:
+                return _replay_sqlite_read(snapshot, page)[1], _replay_sqlite_read(snapshot, point)[1]
+        finally:
+            db.close()
+
+    small, large = measure(8), measure(48)
+    # Allow plan and bytecode variation but no repeated run-wide miss.
+    assert large[0] <= 2 * 6 * small[0], (small, large)
+    assert large[1] <= 2 * small[1], (small, large)
+
+
 @pytest.mark.parametrize("history", ["partial-release", "empty-verdict"])
 def test_failure_candidate_prune_agrees_with_its_point_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, history: str) -> None:
     is_release = history == "partial-release"

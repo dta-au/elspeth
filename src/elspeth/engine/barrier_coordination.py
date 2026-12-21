@@ -1574,7 +1574,11 @@ class BarrierIntakeCoordinator:
     def _park_enclosing_loss(self, closer_name: str, group_id: str, note: _EnclosingLoss) -> None:
         # Restored evidence and live loss replay may describe the same close.
         # Preserve the original note and reject a contradictory disposition.
-        previous = self._failed_group_notes.setdefault((closer_name, group_id), note)
+        key = (closer_name, group_id)
+        if key not in self._failed_group_notes:
+            self._failed_group_notes[key] = note
+            return
+        previous = self._failed_group_notes[key]
         if previous.ledger_reason != note.ledger_reason:
             raise AuditIntegrityError(
                 f"Group {group_id!r} at {closer_name!r} has conflicting enclosing losses "

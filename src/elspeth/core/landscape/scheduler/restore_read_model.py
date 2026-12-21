@@ -1049,29 +1049,30 @@ class BarrierRestoreReadModel:
         """A collector that lost its entire roster cannot have held, flushed or released it."""
         states = node_states_table.c
         frames = token_lineage_frames_table.c
-        groups = group_records_table.c
+        releases = group_records_table.alias("collector_releases")
         opener = (
             select(1)
             .where(states.run_id == run_id, states.node_id == node_id, states.token_id == opener_token_id)
             .correlate_except(node_states_table)
         )
+        # Check just this group's carriers. A join can put every attempt at
+        # the collector in the outer loop, including unrelated successful rows.
+        attempt = (
+            select(1)
+            .where(states.token_id == frames.token_id, states.node_id == node_id, states.run_id == frames.run_id)
+            .correlate_except(node_states_table)
+            .limit(1)
+            .scalar_subquery()
+        )
         held = (
             select(1)
-            .join_from(
-                token_lineage_frames_table,
-                node_states_table,
-                and_(states.run_id == frames.run_id, states.token_id == frames.token_id),
-            )
-            .where(
-                frames.run_id == run_id,
-                frames.group_id == group_id,
-                states.node_id == node_id,
-            )
-            .correlate_except(token_lineage_frames_table, node_states_table)
+            .where(frames.run_id == run_id, frames.group_id == group_id, attempt.is_not(None))
+            .correlate_except(token_lineage_frames_table)
+            .limit(1)
+            .scalar_subquery()
         )
-        # The release column is not indexed. Read it once per page, not once per group.
-        released = select(groups.closes_group_id).where(groups.run_id == run_id, groups.closes_group_id.is_not(None)).correlate(None)
-        return or_(opener.exists(), held.exists(), group_id.in_(released))
+        released = select(1).where(releases.c.run_id == run_id, releases.c.closes_group_id == group_id).correlate_except(releases)
+        return or_(opener.exists(), held.is_not(None), released.exists())
 
     def has_collector_activity(self, *, run_id: str, group_id: str, node_id: str, opener_token_id: str) -> bool:
         activity = self._collector_activity(run_id=run_id, group_id=literal(group_id), node_id=node_id, opener_token_id=opener_token_id)

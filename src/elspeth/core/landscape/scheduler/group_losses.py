@@ -92,6 +92,8 @@ def group_member_candidates(
     member = token_lineage_frames_table.alias("member_frame")
     deeper = token_lineage_frames_table.alias("deeper_frame")
     record = group_records_table.alias("suffix_record")
+    # A bounded scalar probe keeps the suffix lookup local to this carrier
+    # even before PostgreSQL has statistics on the newly populated frames.
     unclosed = (
         select(1)
         .select_from(deeper.outerjoin(record, and_(record.c.run_id == deeper.c.run_id, record.c.group_id == deeper.c.group_id)))
@@ -102,7 +104,8 @@ def group_member_candidates(
             or_(deeper.c.kind != FrameKind.EXPAND.value, record.c.kind != FrameKind.EXPAND.value, record.c.closes_group_id.is_(None)),
         )
         .correlate(member)
-        .exists()
+        .limit(1)
+        .scalar_subquery()
     )
     return (
         select(member.c.token_id)
@@ -111,7 +114,7 @@ def group_member_candidates(
             member.c.kind == kind.value,
             member.c.group_id == group_id,
             member.c.member_key == member_key,
-            ~unclosed,
+            unclosed.is_(None),
         )
         .correlate_except(member)
     )
