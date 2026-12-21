@@ -48,6 +48,7 @@ from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.base_classes import as_sink, as_source
 from tests.fixtures.pipeline import build_linear_pipeline
 from tests.fixtures.plugins import CollectSink, ListSource
+from tests.helpers.checkpoint import current_run_manifest_json
 
 # ---------------------------------------------------------------------------
 # Shared helpers
@@ -188,6 +189,7 @@ class TestResumeRejection:
                     settings_json="{}",
                     rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                     canonical_version=CANONICAL_VERSION,
+                    runtime_val_manifest_json=current_run_manifest_json(),
                     status=RunStatus.FAILED,
                     openrouter_catalog_sha256="0" * 64,
                     openrouter_catalog_source="bundled",

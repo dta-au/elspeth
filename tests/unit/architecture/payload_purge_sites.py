@@ -102,7 +102,7 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
     "composer_mcp/audit.py": (
         ("JsonlEventRecorder._append", "filesystem", "path.parent.mkdir(parents=True, exist_ok=True)"),
         ("JsonlEventRecorder._append", "filesystem", "open(path, 'a', encoding='utf-8')"),
-        ("verify_events_sidecar_integrity", "filesystem", "path.open('r', encoding='utf-8')"),
+        ("verify_events_sidecar_integrity", "filesystem", "path.open('rb')"),
     ),
     "composer_mcp/session.py": (
         ("SessionManager.save_if_current", "filesystem", "self._dir.mkdir(parents=True, exist_ok=True)"),

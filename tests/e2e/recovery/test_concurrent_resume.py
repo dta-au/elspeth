@@ -9,9 +9,9 @@ coverage for the three gaps that ticket names:
    after lease expiry (attempt bump + work_item_id rotation), the run
    completes, and the audit DB shows exactly-once terminal token outcomes.
 2. **Expired-lease reclaim under contention** — a population of crashed
-   workers' leases with different expiries: the drain refuses atomically
-   while ANY peer lease is still live (ADR-026 Precondition #9), then
-   reclaims everything once all leases age out, with per-item attempt
+   workers' leases with different expiries: the drain recovers expired
+   work and waits for the live peer before refusing finalization, then
+   reclaims the remaining work after expiry, with per-item attempt
    offsets visible in both the journal ``attempt`` column and the
    ``node_states`` attempt identity.
 3. **Two resume() calls racing on the same run_id** — DESIGNED CONTRACTS at
@@ -48,6 +48,7 @@ from __future__ import annotations
 import json
 import re
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -74,6 +75,7 @@ from elspeth.core.landscape.schema import (
 )
 from elspeth.engine.clock import MockClock
 from elspeth.engine.orchestrator import Orchestrator
+from elspeth.engine.orchestrator.leader_follower_drain import LeaderFollowerDrain
 from tests.e2e.recovery.harness import (
     _DEFAULT_LEASE_SECONDS,
     _SOURCE_ROWS,
@@ -441,7 +443,7 @@ class TestExpiredLeaseReclaimUnderContention:
           no AuditIntegrityError; recover_expired_leases reaps token-3
           (expired + stale run_workers heartbeat → owner_registry_dead=True); token-4
           is NOT expired so its lease is untouched; token-3 is processed
-          (journal TERMINAL, outcome recorded in audit trail) but its result
+          (journal PENDING_SINK) but its result
           does NOT reach the sink — the OrchestrationInvariantError for
           "non-terminal scheduler work" (token-4 still LEASED) is raised
           INSIDE run_resume_processing_loop before flush_and_write_sinks is
@@ -495,7 +497,7 @@ class TestExpiredLeaseReclaimUnderContention:
         # ---- Resume #1: token-3 expired; token-4's 7200s lease is NOT expired ----
         # Slice-4 behavior: no AuditIntegrityError refusal. The drain proceeds,
         # recovers token-3 (expired + no registry row → dead) and processes it
-        # (journal TERMINAL, outcome written to audit trail). Then
+        # (journal PENDING_SINK). Then
         # has_unresolved_scheduler_work() sees token-4 still LEASED → raises
         # OrchestrationInvariantError BEFORE flush_and_write_sinks is called.
         # Token-3's lease lapses on the database clock before resume #1;
@@ -505,8 +507,16 @@ class TestExpiredLeaseReclaimUnderContention:
         resume_point = _resume_point(crashed)
         assert resume_point is not None
         config_1, graph_1, sink_1, _source_1 = _build_pipeline(_SOURCE_ROWS)
-        with pytest.raises(OrchestrationInvariantError, match=r"non-terminal scheduler work"):
+        # Exhaust the real drain's wait budget without sleeping through a lease.
+        # The database clock and the peer's still-live lease are independent.
+        wait_clock = MockClock()
+        drain = partial(LeaderFollowerDrain, monotonic=wait_clock.monotonic, sleep=wait_clock.sleep)
+        with (
+            patch("elspeth.engine.orchestrator.leader_drain.LeaderFollowerDrain", drain),
+            pytest.raises(OrchestrationInvariantError, match=r"non-terminal scheduler work"),
+        ):
             crashed.resume_orchestrator().resume(resume_point, config_1, graph_1, payload_store=crashed.payload_store)
+        assert wait_clock.monotonic() > 0
 
         # Token-3 WAS recovered (expired, stale registry heartbeat → dead) and
         # processed (journal TERMINAL, outcome recorded in audit trail), but

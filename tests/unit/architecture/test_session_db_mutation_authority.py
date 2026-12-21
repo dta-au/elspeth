@@ -5037,7 +5037,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         table="<sessions-write-connection>",
         operation="write_connection",
         # The URL and filename are checked before opening. The engine is disposed after the single SELECT.
-        fingerprint="2e9bb6339515c672",
+        fingerprint="42da23b74236977c",
         ordinal=1,
         authority=None,
         connection_escape=False,
