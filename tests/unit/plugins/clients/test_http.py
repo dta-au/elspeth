@@ -23,13 +23,12 @@ import httpx
 import pytest
 import respx
 
-from elspeth.contracts import CallStatus, CallType, NodeType
+from elspeth.contracts import CallStatus, CallType
 from elspeth.contracts.call_data import HTTPCallError, HTTPCallRequest, HTTPCallResponse
 from elspeth.contracts.call_mode import ReplayCallEvidence, VerificationDecision
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
-from elspeth.contracts.enums import RunMode
+from elspeth.contracts.enums import RunMode, RunStatus
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError, VerificationMismatchError
-from elspeth.contracts.hashing import CANONICAL_VERSION
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.contracts.http_policy import HTTPAuditPolicy
 from elspeth.contracts.malformed_response import (
@@ -45,15 +44,15 @@ from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.token_usage import TokenUsage
 from elspeth.core.landscape.factory import RecorderFactory
-from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.core.security.web import SSRFBlockedError, SSRFSafeRequest
 from elspeth.engine.orchestrator.call_mode_session import AuditedCallModeSession
 from elspeth.plugins.infrastructure.clients.base import CallTiming
 from elspeth.plugins.infrastructure.clients.deadline import DeadlineBoundTransport, DeadlineHTTPTransport, GuardedClient
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient, HTTPResponseBodyRefused, ResponseParse
 from tests.fixtures.factories import accept_http_response
-from tests.fixtures.landscape import leader_coordination_token, make_recorder_with_run, register_test_node
+from tests.fixtures.landscape import make_recorder_with_run, register_test_node
 from tests.fixtures.mock_audit import mock_audit_authority
+from tests.fixtures.provider_runs import make_comparison_run, make_provider_run
 
 
 @pytest.mark.parametrize(
@@ -675,28 +674,17 @@ def test_header_refusal_keeps_wait_without_dispatch(path, tmp_path, monkeypatch)
     monkeypatch.setattr(DeadlineBoundTransport, "handle_request", unexpected_send)
     monkeypatch.setattr(DeadlineHTTPTransport, "handle_request", unexpected_send)
     monkeypatch.setattr("elspeth.plugins.infrastructure.clients.base.time", SimpleNamespace(perf_counter=lambda: now))
-    store = FilesystemPayloadStore(tmp_path / "payloads")
-    source = make_recorder_with_run(run_id=RunMode.LIVE.value, payload_store=store)
-    execution = source.execution
+    source = make_provider_run(tmp_path / "payloads", run_id=RunMode.LIVE.value)
     with closing(source.db):
         for mode in (RunMode.LIVE, RunMode.REPLAY, RunMode.VERIFY):
-            if mode is not RunMode.LIVE:
-                source.run_lifecycle.begin_run(
-                    config={},
-                    canonical_version=CANONICAL_VERSION,
-                    run_id=mode.value,
-                    run_mode=mode,
-                    replay_from_run_id=source.run_id,
-                    openrouter_catalog_sha256="0" * 64,
-                    openrouter_catalog_source="bundled",
-                )
-                register_test_node(source.data_flow, mode.value, source.source_node_id, node_type=NodeType.SOURCE, plugin_name="source")
-            token = leader_coordination_token(source.factory, mode.value)
-            operation = execution.begin_operation(source.source_node_id, "source_load", coordination_token=token)
+            current = source if mode is RunMode.LIVE else make_comparison_run(source, mode, run_id=mode.value)
+            token = current.coordination_token
+            execution = current.execution
+            operation = execution.begin_operation(current.source_node_id, "source_load", coordination_token=token)
             session = None
             if mode is not RunMode.LIVE:
                 session = AuditedCallModeSession(
-                    source.factory, current_run_id=mode.value, source_run_id=source.run_id, mode=mode, coordination_token=token
+                    current.factory, current_run_id=current.run_id, source_run_id=source.run_id, mode=mode, coordination_token=token
                 )
             events = []
             with (
@@ -736,12 +724,17 @@ def test_header_refusal_keeps_wait_without_dispatch(path, tmp_path, monkeypatch)
                 "message": "Outbound HTTP header value rejected.",
                 "request_sent": False,
             }
+            store = current.factory.payload_store
+            assert store is not None
             assert call.request_ref and marker not in repr((caught.value, vars(caught.value), store.retrieve(call.request_ref), event))
             expected_wait = 250.0 if mode is RunMode.VERIFY else 125.0
             assert timing.limiter_wait_ms == call.limiter_wait_ms == event.limiter_wait_ms == expected_wait
             assert timing.latency_ms is call.latency_ms is event.latency_ms is None
             if mode is RunMode.LIVE:
                 source_call_id = call.call_id
+                execution.complete_operation(operation.operation_id, "completed", coordination_token=token, duration_ms=expected_wait)
+                source.run_lifecycle.finalize_run(RunStatus.COMPLETED, coordination_token=token)
+                source.factory.run_coordination.release_seat(token=token)
             elif mode is RunMode.REPLAY:
                 assert call.source_call_id == source_call_id
             else:
@@ -1452,8 +1445,7 @@ def test_http_verify_submits_live_transport_and_call_identity(mock_execution, mo
 def test_classified_http_verify_persists_decision(tmp_path: Path, pinned: bool, matches: bool) -> None:
     request = SSRFSafeRequest("https://api.example.com/raw", "93.184.216.34", "api.example.com", 443, "/raw", "https", "api.example.com")
     route = respx.get(request.connection_url if pinned else request.original_url).respond(200, content=b"ok")
-    source = make_recorder_with_run(run_id="source", payload_store=FilesystemPayloadStore(tmp_path / "payloads"))
-    execution = source.execution
+    source = make_provider_run(tmp_path / "payloads")
 
     def classify(_response: httpx.Response) -> MalformedResponseReason:
         return MalformedResponseReason.INVALID_JSON
@@ -1465,10 +1457,10 @@ def test_classified_http_verify_persists_decision(tmp_path: Path, pinned: bool, 
         return client.get(request.original_url, response_classifier=classifier)
 
     with closing(source.db):
-        source_op = execution.begin_operation(source.source_node_id, "source_load", coordination_token=source.coordination_token)
+        source_op = source.execution.begin_operation(source.source_node_id, "source_load", coordination_token=source.coordination_token)
         with closing(
             AuditedHTTPClient(
-                execution=execution,
+                execution=source.execution,
                 state_id=None,
                 operation_id=source_op.operation_id,
                 run_id=source.run_id,
@@ -1478,20 +1470,16 @@ def test_classified_http_verify_persists_decision(tmp_path: Path, pinned: bool, 
         ) as source_client:
             send(source_client, classify if matches else accept_http_response)
 
-        current = source.run_lifecycle.begin_run(
-            config={},
-            canonical_version=CANONICAL_VERSION,
-            run_id="current",
-            run_mode=RunMode.VERIFY,
-            replay_from_run_id=source.run_id,
-            openrouter_catalog_sha256="0" * 64,
-            openrouter_catalog_source="bundled",
+        source.execution.complete_operation(
+            source_op.operation_id, "completed", coordination_token=source.coordination_token, duration_ms=1.0
         )
-        register_test_node(source.data_flow, current.run_id, source.source_node_id, node_type=NodeType.SOURCE, plugin_name="source")
-        token = leader_coordination_token(source.factory, current.run_id)
-        current_op = execution.begin_operation(source.source_node_id, "source_load", coordination_token=token)
+        source.run_lifecycle.finalize_run(RunStatus.COMPLETED, coordination_token=source.coordination_token)
+        source.factory.run_coordination.release_seat(token=source.coordination_token)
+        current = make_comparison_run(source, RunMode.VERIFY)
+        token = current.coordination_token
+        current_op = current.execution.begin_operation(current.source_node_id, "source_load", coordination_token=token)
         session = AuditedCallModeSession(
-            source.factory,
+            current.factory,
             current_run_id=current.run_id,
             source_run_id=source.run_id,
             mode=RunMode.VERIFY,
@@ -1499,7 +1487,7 @@ def test_classified_http_verify_persists_decision(tmp_path: Path, pinned: bool, 
         )
         with closing(
             AuditedHTTPClient(
-                execution=execution,
+                execution=current.execution,
                 state_id=None,
                 operation_id=current_op.operation_id,
                 run_id=current.run_id,
@@ -1510,9 +1498,9 @@ def test_classified_http_verify_persists_decision(tmp_path: Path, pinned: bool, 
         ) as current_client:
             assert send(current_client, classify).content == b"ok"
 
-        [source_call] = execution.get_operation_calls(source_op.operation_id)
-        [current_call] = execution.get_operation_calls(current_op.operation_id)
-        [decision] = execution.get_verification_decisions_for_run(current.run_id)
+        [source_call] = source.execution.get_operation_calls(source_op.operation_id)
+        [current_call] = current.execution.get_operation_calls(current_op.operation_id)
+        [decision] = current.execution.get_verification_decisions_for_run(current.run_id)
         assert route.call_count == 2
         assert current_call.status is CallStatus.ERROR
         assert (decision.current_call_id, decision.source_call_id) == (current_call.call_id, source_call.call_id)
