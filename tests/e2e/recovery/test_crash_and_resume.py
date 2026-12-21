@@ -74,7 +74,7 @@ from tests.fixtures.base_classes import (
 )
 from tests.fixtures.factories import wire_transforms
 from tests.fixtures.landscape import insert_crashed_leader_seat, leader_coordination_token, make_factory
-from tests.helpers.checkpoint import create_checkpoint
+from tests.helpers.checkpoint import create_checkpoint, current_run_manifest_json
 
 # ---------------------------------------------------------------------------
 # Shared helpers
@@ -844,6 +844,7 @@ class TestCheckpointRecovery:
                     settings_json="{}",
                     rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                     canonical_version=CANONICAL_VERSION,
+                    runtime_val_manifest_json=current_run_manifest_json(),
                     status=RunStatus.FAILED,
                     source_schema_json=source_schema_json,
                     openrouter_catalog_sha256="0" * 64,

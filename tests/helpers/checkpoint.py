@@ -5,11 +5,31 @@ from __future__ import annotations
 from elspeth.contracts import Checkpoint, CheckpointDraft
 from elspeth.contracts.barrier_scalars import BarrierScalars
 from elspeth.contracts.coordination import CoordinationToken
+from elspeth.contracts.hashing import canonical_json, canonical_json_loads
+from elspeth.contracts.runtime_val_manifest import cached_frozen_runtime_val_manifest_json
 from elspeth.core.checkpoint import CheckpointCompatibilityValidator
 from elspeth.core.checkpoint.manager import CheckpointManager
 from elspeth.core.dag import ExecutionGraph
+from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
+from elspeth.core.landscape.schema import runs_table
+from elspeth.engine.orchestrator import prepare_for_run
 from tests.fixtures.landscape import expire_leader_seat, leader_token_for
+
+
+def current_run_manifest_json() -> str:
+    """Supply the same manifest as begin_run for runs inserted directly by recovery tests."""
+    prepare_for_run()
+    return cached_frozen_runtime_val_manifest_json()
+
+
+def remove_recorded_engine_version(db: LandscapeDB, run_id: str) -> None:
+    """Model a run recorded before the manifest included release identity."""
+    manifest = canonical_json_loads(RecorderFactory.read_only(db).run_lifecycle.get_runtime_val_manifest(run_id))
+    manifest.pop("engine_version", None)
+    with db.write_connection() as conn:
+        conn.execute(runs_table.update().where(runs_table.c.run_id == run_id).values(runtime_val_manifest_json=canonical_json(manifest)))
 
 
 def checkpoint_draft(

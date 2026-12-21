@@ -27,6 +27,15 @@ or an image.
 
 ### Upgrade notes
 
+- **Finish interrupted runs with the release that started them.** Resume
+  now checks the ELSPETH version recorded in the run manifest. A different
+  release, an older manifest without that field or an uninstalled development
+  build with an unknown version requires a fresh run. Check the audit trail
+  for existing sink writes before restarting. A release mismatch alone leaves
+  pending tokens and open sink effects unchanged when you abandon a run.
+  The JSON preview reports the number of new abandonment records in
+  `forecast_abandoned_tokens`. A null value means no sweep would run.
+  After execution, `abandoned_tokens` counts the entire run.
 - **Check provider text blocks used by the Composer planner.** Each text
   block must contain `type: text` and a string `text`. The optional
   `cache_control` may be null or use `type: ephemeral` with an optional

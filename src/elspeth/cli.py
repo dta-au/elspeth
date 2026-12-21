@@ -3264,8 +3264,9 @@ def _emit_interrupted_resume_guidance(db: LandscapeDB, run_id: str) -> None:
     shutdown that lands mid-source records an incomplete source lifecycle,
     and both the advisory gate and ``resume()`` refuse such runs — an
     unconditional "Resume with: ... --execute" here is a false promise.
-    Consult the shared source-lifecycle gate plus the resume-baseline row
-    and print the refuse reason instead when the run is not resumable.
+    Check run status and mode, canonical version, engine release, source
+    lifecycle, resume baseline and recorded work. Print the refusal reason
+    when a check rules out resuming the run.
     Graph-dependent checks (topology, contract integrity) stay with the
     resume pre-flight: they need the rebuilt validation graph, and
     evaluating them here could refuse falsely.
@@ -3275,19 +3276,37 @@ def _emit_interrupted_resume_guidance(db: LandscapeDB, run_id: str) -> None:
     with the failure surfaced.
     """
     from elspeth.core.checkpoint import CheckpointManager
-    from elspeth.core.checkpoint.recovery import check_run_status_resumable, check_source_lifecycle_resumable
+    from elspeth.core.checkpoint.recovery import (
+        check_recorded_work_resumable,
+        check_run_canonical_version_resumable,
+        check_run_engine_version_resumable,
+        check_run_status_resumable,
+        check_source_lifecycle_resumable,
+    )
 
     try:
         gate = check_source_lifecycle_resumable(db, run_id)
-        if not gate.check.can_resume:
-            typer.echo(f"This run cannot be resumed: {gate.check.reason}")
-            return
         _status, check = check_run_status_resumable(db, run_id)
         if not check.can_resume:
             typer.echo(f"This run cannot be resumed: {check.reason}")
             return
+        version_check = check_run_canonical_version_resumable(db, run_id)
+        if not version_check.can_resume:
+            typer.echo(f"This run cannot be resumed: {version_check.reason}")
+            return
+        engine_check = check_run_engine_version_resumable(db, run_id)
+        if not engine_check.can_resume:
+            typer.echo(f"This run cannot be resumed: {engine_check.reason}")
+            return
+        if not gate.check.can_resume:
+            typer.echo(f"This run cannot be resumed: {gate.check.reason}")
+            return
         if CheckpointManager(db).get_latest_checkpoint(run_id) is None:
             typer.echo("This run cannot be resumed: no resume baseline exists (checkpointing was disabled). Start a fresh run.")
+            return
+        work_check = check_recorded_work_resumable(run_id, gate.lifecycle_by_source)
+        if not work_check.can_resume:
+            typer.echo(f"This run cannot be resumed: {work_check.reason}")
             return
     except Exception as exc:  # guidance must not mask the interrupted exit (see docstring)
         typer.echo(f"Resumability check failed ({type(exc).__name__}: {exc}); probe with: elspeth resume {run_id}")
@@ -3486,7 +3505,7 @@ def _emit_not_resumable_event(
         reason = "source_not_exhausted"
         message = str(error)
     else:
-        reason = "no_recorded_work"
+        reason = ResumeRefusalCause.NO_RECORDED_WORK.value
         message = str(error)
     hint: str | None = None
     hint_failure: str | None = None
@@ -4240,6 +4259,7 @@ class _AbandonPreflightPayload(TypedDict):
     source_lifecycle: dict[str, str]
     work_item_counts: dict[str, int]
     undecided_tokens: int
+    forecast_abandoned_tokens: int | None
     resumable: bool
     resume_reason: str | None
     admissible: bool
@@ -4275,19 +4295,20 @@ def abandon(
         help="Output format: 'console' (human-readable) or 'json' (structured JSON).",
     ),
 ) -> None:
-    """Finalize a run whose leader died, recording its undecided work as abandoned.
+    """Finalize a RUNNING run with a vacant or expired leader seat.
 
-    When a multi-worker leader is killed mid-run the run stays RUNNING with an
-    expired seat. `elspeth resume` refuses it while any source is still
-    loading (resume replays only persisted rows, so unread source rows may
-    exist), and nothing else can reach it. This verb takes the dead seat
-    through the same takeover CAS resume uses and finalizes the run as
-    INTERRUPTED under it: every token nothing will ever decide is recorded
-    ABANDONED (ADR-038), open sink effects are failed, followers are departed,
-    and the seat is vacated. A run the gates still consider resumable is
-    finalized without abandoning anything and stays resumable.
+    With --execute, abandon takes the seat, marks the run INTERRUPTED,
+    records follower departures and releases the seat.
 
-    By default, shows what WOULD happen (dry run). Use --execute to act.
+    For a replay or verify run, or a run with no checkpoint, no source
+    records or an incomplete source, abandon also records undecided tokens
+    as ABANDONED and marks open sink effects as failed (ADR-038).
+    An engine or canonical version mismatch alone leaves pending tokens
+    and open sink effects unchanged even though it prevents resume.
+
+    The default dry run forecasts new abandonment records. Execution reports
+    the run total, including earlier abandonments. Prefer `elspeth resume`
+    if the run is resumable.
 
     Examples:
 
@@ -4360,6 +4381,7 @@ def abandon(
             "source_lifecycle": dict(preflight.source_lifecycle),
             "work_item_counts": dict(preflight.work_item_counts),
             "undecided_tokens": preflight.undecided_tokens,
+            "forecast_abandoned_tokens": preflight.forecast_abandoned_tokens,
             "resumable": preflight.resume_check.can_resume,
             "resume_reason": preflight.resume_check.reason,
             "admissible": preflight.admissible,
@@ -4398,8 +4420,11 @@ def abandon(
                 typer.echo(f"  Resumable: no — this run cannot be resumed: {preflight.resume_check.reason}")
             if not execute:
                 typer.echo("\nDry run - use --execute to take the dead leader's seat and finalize the run as interrupted.")
-                if not preflight.resume_check.can_resume:
-                    typer.echo(f"  {preflight.undecided_tokens} undecided token(s) would be recorded as abandoned (ADR-038).")
+                if preflight.forecast_abandoned_tokens is not None:
+                    typer.echo(f"  New abandonment records expected: {preflight.forecast_abandoned_tokens} (ADR-038)")
+                    typer.echo("  Open sink effects would be marked as failed.")
+                else:
+                    typer.echo("  Pending tokens and open sink effects would remain unchanged.")
 
         if not execute:
             return
@@ -4465,7 +4490,8 @@ def abandon(
             typer.echo(
                 f"\nRun {outcome.run_id} finalized as {outcome.run_status.value} by {outcome.worker_id} (epoch {outcome.leader_epoch})."
             )
-            typer.echo(f"  Tokens abandoned: {outcome.abandoned_tokens if outcome.abandoned_tokens is not None else 'count unavailable'}")
+            total = outcome.abandoned_tokens if outcome.abandoned_tokens is not None else "count unavailable"
+            typer.echo(f"  Tokens abandoned (run total): {total}")
             if outcome.abandoned_tokens:
                 typer.echo("Start a fresh run to reprocess the source; the abandoned work is recorded in the audit trail.")
     finally:

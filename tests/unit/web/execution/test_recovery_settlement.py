@@ -8,6 +8,7 @@ from elspeth.web.coordination.contracts import RecoveryRequiredReason
 from elspeth.web.execution.envelope import EnvelopeRecoveryReason
 from elspeth.web.execution.recovery import RecoveryObservation, should_settle_mid_read
 from elspeth.web.execution.settlement import (
+    BUILD_CHANGED_IMPLEMENTATION,
     ENGINE_CANNOT_CONTINUE,
     MID_READ,
     RUNTIME_CHANGED,
@@ -59,6 +60,23 @@ def test_each_drift_cause_keeps_its_stored_reason(
     assert mid_read is MID_READ
     assert mid_read.kind is RecoverySettlementKind.INTERRUPTED_MID_READ
     assert mid_read.reason is RecoveryRequiredReason.INCOMPLETE_SOURCE
+
+
+def test_run_manifest_refusals_select_their_own_settlement() -> None:
+    expected = {
+        "engine_version_changed": BUILD_CHANGED_IMPLEMENTATION,
+        "runtime_val_manifest_changed": ENGINE_CANNOT_CONTINUE,
+    }
+    selected = {
+        cause.value: select_recovery_settlement(sources_complete=True, cause=cause, user_intent=False)
+        for cause in ResumeRefusalCause
+        if cause.value in expected
+    }
+    assert selected == expected
+    for cause in (ResumeRefusalCause.ENGINE_VERSION_CHANGED, ResumeRefusalCause.RUNTIME_VAL_MANIFEST_CHANGED):
+        assert select_recovery_settlement(sources_complete=None, cause=cause, user_intent=False) is expected[cause.value]
+        assert select_recovery_settlement(sources_complete=False, cause=cause, user_intent=False) is MID_READ
+        assert select_recovery_settlement(sources_complete=True, cause=cause, user_intent=True) is None
 
 
 def test_non_drift_and_user_intent_keep_mid_read_precedence() -> None:
