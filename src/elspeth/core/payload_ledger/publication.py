@@ -260,8 +260,10 @@ class _EdgeRow(TypedDict):
 type _Pair = tuple[PayloadNeighbor, PayloadNeighbor]
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _Projection:
+    """Transaction-local SQL parameters rebuilt from the immutable receipt for each write or readback."""
+
     members: list[_ObligationRow]
     fields: list[_AssociationRow]
     declaration: _DeclarationRow

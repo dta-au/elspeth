@@ -21,6 +21,7 @@ from elspeth.contracts.audit_export import (
 from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import RunStatus
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.sink_effects import SinkEffectAttemptAction, SinkEffectAttemptState, SinkEffectState
 from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.config import ElspethSettings
@@ -335,6 +336,61 @@ class ExportRenewalCases:
 
 class TestSQLiteExportRenewal(ExportRenewalCases):
     pass
+
+
+@pytest.mark.parametrize(
+    ("body", "worker", "worker_first"),
+    [
+        (OSError("snapshot"), AuditIntegrityError("renewal"), True),
+        (AuditIntegrityError("snapshot"), OSError("renewal"), False),
+        (AuditIntegrityError("snapshot"), SystemExit(2), True),
+        (OSError("snapshot"), PayloadCommitUnknown("renewal"), False),
+    ],
+)
+def test_concurrent_export_and_renewal_failures(
+    export_db: LandscapeDB, monkeypatch: pytest.MonkeyPatch, body: BaseException, worker: BaseException, worker_first: bool
+) -> None:
+    from elspeth.engine.orchestrator import export_renewal
+
+    repository = RunCoordinationRepository(export_db.engine)
+    renewal = export_renewal.ExportRenewal(export_db, repository)
+    exporting, failed = Event(), Event()
+    monkeypatch.setattr(export_renewal, "DEFAULT_RUN_HEARTBEAT_SECONDS", 0.05)
+
+    def heartbeat(*, token: CoordinationToken, window_seconds: float, reserved: Connection | None = None) -> None:
+        if exporting.is_set():
+            failed.set()
+            raise worker
+
+    primary, secondary = (worker, body) if worker_first else (body, worker)
+    original = ValueError("snapshot input") if isinstance(body, OSError) else None
+    with patch.object(repository, "renew_export_leadership", heartbeat), pytest.raises(type(primary)) as caught, renewal.reserve():
+        renewal.activate(CoordinationToken(_RUN, "exporter", 1))
+        exporting.set()
+        assert failed.wait(10)
+        raise body from original
+    assert caught.value is primary
+    if primary is body and original is not None:
+        assert isinstance(caught.value.__cause__, BaseExceptionGroup)
+        assert caught.value.__cause__.exceptions == (original, secondary)
+    else:
+        assert caught.value.__cause__ is secondary
+
+
+def test_renewal_check_does_not_chain_integrity_failure_to_itself(export_db: LandscapeDB) -> None:
+    from elspeth.engine.orchestrator import export_renewal
+
+    repository = RunCoordinationRepository(export_db.engine)
+    renewal = export_renewal.ExportRenewal(export_db, repository)
+    error = AuditIntegrityError("renewal")
+    with (
+        patch.object(repository, "renew_export_leadership", side_effect=error),
+        pytest.raises(AuditIntegrityError) as caught,
+        renewal.reserve(),
+    ):
+        renewal.activate(CoordinationToken(_RUN, "exporter", 1))
+    assert caught.value is error
+    assert caught.value.__cause__ is None
 
 
 @pytest.mark.parametrize("shared", [True, False])

@@ -1,10 +1,12 @@
-"""Managed purge command on a live, pinned deployment. Also exercised on PostgreSQL."""
+"""Managed purge on a pinned deployment with idle SQLite and online PostgreSQL previews."""
 
 from __future__ import annotations
 
 import hashlib
+from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import typer
@@ -17,6 +19,7 @@ from elspeth.cli import _validate_existing_sqlite_db_url, app
 from elspeth.contracts import ReproducibilityGrade
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.schema import metadata
+from elspeth.core.payload_ledger import activation
 from elspeth.core.payload_ledger.activation import ActivationError
 from elspeth.core.retention.purge import PurgeManager
 from tests.fixtures.public_purge import PublicPurgeDeployment, enrolled_deployment
@@ -83,13 +86,22 @@ def tree_listing(root: Path) -> dict[str, tuple[str, str, int]]:
 
 def assert_managed_purge(tmp_path: Path, landscape_url: str) -> None:
     """All refusals and previews face the same data the final command removes."""
-    with enrolled_deployment(landscape_url, tmp_path) as case:
+    with ExitStack() as clients:
+        case = clients.enter_context(enrolled_deployment(landscape_url, tmp_path))
         config = yaml.safe_load(case.settings.read_text())
         config["payload_store"]["retention_days"] = 60
         case.settings.write_text(yaml.safe_dump(config))
         case.published_run("expired", b"old", grade=ReproducibilityGrade.REPLAY_REPRODUCIBLE, critical=True, age_days=70)
         case.published_run("recent", b"new", grade=ReproducibilityGrade.REPLAY_REPRODUCIBLE, critical=True, age_days=30)
-        _assert_refusals_and_previews(case, tmp_path)
+        other = _assert_refusals(case, tmp_path)
+        sqlite = case.db.engine.dialect.name == "sqlite"
+        if sqlite:
+            clients.close()
+        _assert_previews(case, tmp_path, other)
+        if sqlite:
+            clients.enter_context(case.target.launch())
+            db = clients.enter_context(LandscapeDB.from_url(landscape_url, create_tables=False))
+            case = replace(case, db=db)
 
         for args, removed, retained in [
             ((), "expired", "recent"),
@@ -106,7 +118,7 @@ def assert_managed_purge(tmp_path: Path, landscape_url: str) -> None:
             assert not case.store.exists(hashlib.sha256(data).hexdigest())
 
 
-def _assert_refusals_and_previews(case: PublicPurgeDeployment, tmp_path: Path) -> None:
+def _assert_refusals(case: PublicPurgeDeployment, tmp_path: Path) -> Path:
     shared = tmp_path / "shared.yaml"
     other = tmp_path / "other.yaml"
     config = yaml.safe_load(case.settings.read_text())
@@ -148,7 +160,6 @@ def _assert_refusals_and_previews(case: PublicPurgeDeployment, tmp_path: Path) -
     refuse("--yes", "--retention-days", "invalid")
     refuse("--yes", settings=shared)
     refuse("--yes", settings=other)
-    refuse("--dry-run", settings=other)
     refuse("--yes", managed=False)
     no_pin: dict[str, str | None] = {name: None for name in case.env if name.startswith("ELSPETH_ACTIVATION_")}
     refuse("--yes", managed=False, pin=no_pin)
@@ -156,18 +167,67 @@ def _assert_refusals_and_previews(case: PublicPurgeDeployment, tmp_path: Path) -
     refuse("--yes", pin={"ELSPETH_ACTIVATION_GENERATION": None})
     refuse("--yes", pin={"ELSPETH_ACTIVATION_DEPLOYMENT": "other"})
     refuse("--yes", pin={"ELSPETH_ACTIVATION_GENERATION": str(stale.generation)})
-    refuse("--dry-run", pin={"ELSPETH_ACTIVATION_GENERATION": str(stale.generation)})
     refuse("--yes", pin={"ELSPETH_ACTIVATION_RECORD": str(tmp_path / "control" / "unbound")})
+    return other
+
+
+def _assert_previews(case: PublicPurgeDeployment, tmp_path: Path, other: Path) -> None:
+    def snapshot() -> dict[str, list[tuple[object, ...]]]:
+        with (
+            case.target.launch(inspect_only=True),
+            LandscapeDB.from_url(case.landscape_url, create_tables=False, read_only=True) as db,
+        ):
+            return _database_rows(db)
+
+    tree = tree_listing(tmp_path)
+    rows = snapshot()
+    assert tree_listing(tmp_path) == tree
+    stale = {**case.env, "ELSPETH_ACTIVATION_GENERATION": str(case.target.generation - 1)}
+    for settings, env in [(other, case.env), (case.settings, stale)]:
+        result = runner.invoke(app, ["--managed", "purge", "--settings", str(settings), "--dry-run"], env=env)
+        assert result.exit_code in {1, 2} and isinstance(result.exception, SystemExit), (result.output, result.exception)
+        assert result.output
+        assert tree_listing(tmp_path) == tree
+        assert snapshot() == rows
 
     for args, count in [((), 1), (("--retention-days", "1"), 2)]:
         result = runner.invoke(app, ["--managed", "purge", "--settings", str(case.settings), "--dry-run", *args], env=case.env)
         assert result.exit_code == 0, (result.output, result.exception)
         assert f"Dry run. {count} eligible associations" in result.output
-        unchanged()
+        assert tree_listing(tmp_path) == tree
+        assert snapshot() == rows
 
 
 def test_managed_purge_sqlite(tmp_path: Path) -> None:
     assert_managed_purge(tmp_path, f"sqlite:///{tmp_path / 'landscape.db'}")
+
+
+def test_sqlite_preview_requires_idle_deployment_and_retries_after_shutdown(tmp_path: Path) -> None:
+    database = tmp_path / "landscape.db"
+    wal, shm = Path(f"{database}-wal"), Path(f"{database}-shm")
+    with enrolled_deployment(f"sqlite:///{database}", tmp_path) as case:
+        case.published_run("expired", b"old", grade=ReproducibilityGrade.REPLAY_REPRODUCIBLE, critical=True, age_days=90)
+        args = ["--managed", "purge", "--settings", str(case.settings), "--dry-run"]
+        env = case.env
+        assert wal.stat().st_size > 0 and shm.is_file()
+        with patch.object(activation, "inspect_locked_files", wraps=activation.inspect_locked_files) as inspect:
+            for live_writer in (True, False):
+                if not live_writer:
+                    case.db.close()
+                    assert not wal.exists() and not shm.exists()
+                baseline = tree_listing(tmp_path)
+                result = runner.invoke(app, args, env=env)
+                inspect.assert_not_called()
+                assert result.exit_code == 1 and isinstance(result.exception, SystemExit), (result.output, result.exception)
+                assert "SQLite preview requires an idle deployment" in result.output
+                assert "stop all managed clients and retry" in result.output
+                assert tree_listing(tmp_path) == baseline
+    baseline = tree_listing(tmp_path)
+    with patch.object(activation, "inspect_locked_files", wraps=activation.inspect_locked_files) as inspect:
+        result = runner.invoke(app, args, env=env)
+        inspect.assert_called_once_with((database,))
+    assert result.exit_code == 0 and "Dry run. 1 eligible associations" in result.output, (result.output, result.exception)
+    assert tree_listing(tmp_path) == baseline
 
 
 @pytest.mark.parametrize("preview", [True, False], ids=["dry-run", "cancel"])

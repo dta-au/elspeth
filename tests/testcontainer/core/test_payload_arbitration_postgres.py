@@ -3,12 +3,15 @@
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from queue import Queue
 from threading import Event
+from time import monotonic, sleep
 from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import Connection, create_engine, make_url, select
+from sqlalchemy import Connection, create_engine, make_url, select, text
+from sqlalchemy.exc import OperationalError
 from tests.helpers.postgres_target import postgres_test_target
 from tests.unit.core.payload_ledger.test_arbitration import ArbitrationCases, limits, writer
 from tests.unit.core.payload_ledger.test_arbitration import supplied_binding as supplied_binding
@@ -54,6 +57,55 @@ def _settings(conn: Connection) -> dict[str, int]:
 
 
 class TestPostgresArbitration(ArbitrationCases):
+    @pytest.mark.parametrize("cancel", [False, True], ids=["queued-timeout", "user-cancel"])
+    def test_namespace_wait_cancellation(self, ledger_db: LandscapeDB, binding: PayloadBinding, cancel: bool) -> None:
+        # The second waiter waits on the first waiter's tuple lock, then
+        # on the holder's transaction. Each wait gets a fresh lock timeout.
+        first_pid: Queue[int] = Queue()
+
+        def announce(conn: Connection) -> None:
+            first_pid.put(conn.exec_driver_sql("SELECT pg_backend_pid()").scalar_one())
+
+        def wait_for_namespace(*, first: bool) -> None:
+            budget = replace(limits(), lock_timeout_ms=800 if first else 1200, statement_timeout_ms=1350)
+            with (
+                arbitration.arbitrate(ledger_db, binding, LockMode.SHARED, limits=budget, deadline=monotonic() + 15) as scope,
+                scope.transaction(before_binding=announce if first else None),
+            ):
+                pytest.fail("namespace still locked")
+
+        with ThreadPoolExecutor(max_workers=2) as pool, ledger_db.write_connection() as blocker:
+            blocker.execute(select(payload_namespaces_table).with_for_update()).one()
+            first = pool.submit(wait_for_namespace, first=True)
+            pid = first_pid.get(timeout=10)
+            blocked = text("SELECT pg_backend_pid() = ANY(pg_blocking_pids(:pid))")
+            while not blocker.scalar(blocked, {"pid": pid}):
+                assert not first.done()
+                sleep(0.01)
+            if cancel:
+                assert blocker.scalar(text("SELECT pg_cancel_backend(:pid)"), {"pid": pid})
+                with pytest.raises(OperationalError) as cancelled:
+                    first.result()
+                assert cancelled.value.orig.diag.sqlstate == "57014"
+                return
+            second = pool.submit(wait_for_namespace, first=False)
+            for waiter, code in ((first, "55P03"), (second, "57014")):
+                with pytest.raises(arbitration.PayloadContentionError) as failure:
+                    waiter.result()
+                cause = failure.value.__cause__
+                assert isinstance(cause, OperationalError)
+                assert cause.orig.diag.sqlstate == code
+
+    def test_non_lock_statement_timeout_is_not_contention(self, ledger_db: LandscapeDB, binding: PayloadBinding) -> None:
+        budget = replace(limits(), statement_timeout_ms=250)
+        with (
+            arbitration.arbitrate(ledger_db, binding, LockMode.SHARED, limits=budget, deadline=monotonic() + 10) as scope,
+            pytest.raises(OperationalError) as failure,
+            scope.transaction() as conn,
+        ):
+            conn.exec_driver_sql("SELECT pg_sleep(2)")
+        assert failure.value.orig.diag.sqlstate == "57014"
+
     def test_remaining_budget_after_holder_is_respected(self, ledger_db: LandscapeDB, binding: PayloadBinding) -> None:
         budget = replace(limits(), lock_timeout_ms=1000)
         with (

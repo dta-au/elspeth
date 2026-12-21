@@ -1,7 +1,7 @@
 """A disposable, enrolled Landscape and payload root for public retention tests."""
 
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -63,6 +63,7 @@ class RetentionLandscape:
     db: LandscapeDB
     store: FilesystemPayloadStore
     target: ActivationTarget
+    clients: ExitStack
 
     def start(
         self, run_id: str, *, determinism: Determinism = Determinism.DETERMINISTIC, graph: ExecutionGraph | None = None
@@ -87,8 +88,18 @@ class RetentionLandscape:
         return RetentionRun(store, factory, leader)
 
     def preview(self, days: int) -> PurgeProjection:
-        with self.target.launch(inspect_only=True) as active:
-            return PurgeManager(self.db, self.store).preview(active=active, retention_days=days)
+        # End the simulated service, including pooled connections. Keep the
+        # engine object so existing test writers can reconnect after restart.
+        self.db.engine.dispose()
+        self.clients.close()
+        try:
+            with (
+                self.target.launch(inspect_only=True) as active,
+                LandscapeDB.from_url(self.db.connection_string, read_only=True, create_tables=False) as inspection,
+            ):
+                return PurgeManager(inspection, self.store).preview(active=active, retention_days=days)
+        finally:
+            self.clients.enter_context(self.target.launch())
 
     def purge(self, days: int) -> PurgePass:
         return PurgeManager(self.db, self.store).purge_payloads(target=self.target, retention_days=days, actor_id="retention-test")
@@ -115,4 +126,7 @@ def enrolled_landscape(directory: Path) -> Iterator[RetentionLandscape]:
     with target.provision(url, root, fresh_only=True) as cold, LandscapeDB.from_url(url) as db:
         parent = provision_payload_root(db, root)
         cold.bind(parent)
-        yield RetentionLandscape(db, FilesystemPayloadStore.open_existing(parent), target)
+    with ExitStack() as clients:
+        clients.enter_context(target.launch())
+        with LandscapeDB.from_url(url, create_tables=False) as db:
+            yield RetentionLandscape(db, FilesystemPayloadStore.open_existing(parent), target, clients)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import nullcontext
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -15,6 +16,7 @@ from structlog.testing import capture_logs
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.landscape import journal as journal_module
+from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.journal import JournalStatus, JournalTicket, LandscapeJournal, defer_journal_delivery
 from elspeth.core.landscape.schema import sidecar_journal_outbox_table, sidecar_journal_receipts_table
 from elspeth.core.payload_ledger.durability import PayloadDurabilityError
@@ -177,6 +179,54 @@ def test_postcommit_contention_reports_exact_ticket_for_retry(tmp_path: Path) ->
         assert journal.drain_page() == (ticket,)
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize("deferred", [False, True], ids=["immediate", "deferred"])
+@pytest.mark.parametrize("interface", [False, True], ids=["operational", "interface"])
+def test_sqlcipher_postcommit_failure_leaves_exact_ticket_for_retry(tmp_path: Path, deferred: bool, interface: bool) -> None:
+    sqlcipher = pytest.importorskip("sqlcipher3")
+    error = sqlcipher.InterfaceError if interface else sqlcipher.OperationalError
+    open_db = LandscapeDB.from_url if deferred else LandscapeDB
+    with open_db(f"sqlite:///{tmp_path / 'audit.db'}", passphrase="journal test", dump_to_jsonl=True) as db:
+        journal = db.journal
+        assert journal is not None
+        with db.engine.begin() as conn:
+            assert isinstance(conn.connection.driver_connection, sqlcipher.Connection)
+            conn.exec_driver_sql("CREATE TABLE journal_probe(id integer)")
+        with patch.object(journal, "_read_page", side_effect=error("driver detail")), capture_logs() as events:
+            with defer_journal_delivery(db.engine) if deferred else nullcontext(), db.engine.begin() as conn:
+                conn.exec_driver_sql("INSERT INTO journal_probe VALUES (1)")
+            with pytest.raises(error, match="driver detail"):
+                journal.recover_pending(db.engine)
+        with db.engine.connect() as conn:
+            assert conn.scalars(text("SELECT id FROM journal_probe")).all() == [1]
+            ticket = JournalTicket(journal._owner_key, conn.execute(select(sidecar_journal_outbox_table.c.batch_id)).scalar_one())
+        (failure,) = [entry for entry in events if entry["event"] == "journal_outbox_delivery_unknown"]
+        assert failure["owner"] == ticket.journal_owner
+        assert failure["batches"] == [ticket.batch_id]
+        assert failure["status"] == "unknown" and failure["error_type"] == error.__name__
+        assert "driver detail" not in str(failure)
+        assert journal.resolve(ticket) is JournalStatus.PENDING
+        assert journal.drain_page() == (ticket,)
+        assert journal.resolve(ticket) is JournalStatus.DELIVERED
+        assert journal.drain_page() == ()
+
+
+@pytest.mark.parametrize("kind", ["programming", "integrity", "interrupt"])
+def test_sqlcipher_postcommit_preserves_fatal_errors(tmp_path: Path, kind: str) -> None:
+    sqlcipher = pytest.importorskip("sqlcipher3")
+    error = {"programming": sqlcipher.ProgrammingError, "integrity": AuditIntegrityError, "interrupt": KeyboardInterrupt}[kind]
+    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'audit.db'}", passphrase="journal test", dump_to_jsonl=True) as db:
+        journal = db.journal
+        assert journal is not None
+        with db.engine.begin() as conn:
+            conn.exec_driver_sql("CREATE TABLE journal_probe(id integer)")
+        with (
+            patch.object(journal, "_read_page", side_effect=error("fatal")),
+            pytest.raises(error, match="fatal"),
+            db.engine.begin() as conn,
+        ):
+            conn.exec_driver_sql("INSERT INTO journal_probe VALUES (1)")
 
 
 def test_live_drain_bounds_backlog_and_preserves_exact_receipts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

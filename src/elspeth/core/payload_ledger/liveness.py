@@ -56,7 +56,7 @@ def _verify_identity(root_fd: int, binding: PayloadBinding) -> None:
 
 
 def _attempt_lock(
-    stack: ExitStack, root_fd: int, binding: PayloadBinding, mode: LockMode, budget_seconds: float, retry_seconds: float
+    stack: ExitStack, root_fd: int, binding: PayloadBinding, mode: LockMode, deadline: float, retry_seconds: float
 ) -> LockReport:
     start = monotonic()
     attempts = 0
@@ -78,7 +78,6 @@ def _attempt_lock(
         return report(AdvisoryFallback.OPEN)
 
     operation = fcntl.LOCK_SH if mode is LockMode.SHARED else fcntl.LOCK_EX
-    deadline = start + budget_seconds
     while True:
         attempts += 1
         try:
@@ -120,12 +119,15 @@ def liveness_lock(binding: PayloadBinding, mode: LockMode, *, budget_seconds: fl
     except OverflowError as exc:
         raise PayloadLedgerError("lock interval exceeds the floating-point range") from exc
 
+    # Opening and verifying the bound directory spend the same advisory
+    # budget as retries. Even after expiry allow one nonblocking attempt.
+    deadline = monotonic() + budget_seconds
     token = _active.set(True)
     try:
         root_fd = _open_root(binding.root)
         with _owned_fd(root_fd), ExitStack() as stack:
             _verify_identity(root_fd, binding)
-            result = _attempt_lock(stack, root_fd, binding, mode, budget_seconds, retry_seconds)
+            result = _attempt_lock(stack, root_fd, binding, mode, deadline, retry_seconds)
             if result.fallback is not None:
                 stack.close()
             yield result

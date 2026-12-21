@@ -23,7 +23,7 @@ from elspeth.contracts.auth import AuthProviderType
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import is_lower_sha256_hex, stable_hash
 from elspeth.contracts.payload_identity import HolderKey, ImportAcceptance, PayloadHolderKind, PayloadPinError, ShareGrant
-from elspeth.core.payload_ledger.grants import ShareGrants
+from elspeth.core.payload_ledger.grants import ImportPending, ShareGrants
 from elspeth.web.coordination.database_clock import database_now
 from elspeth.web.sessions.models import (
     blobs_table,
@@ -570,9 +570,17 @@ class SessionImportRepository:
         """The pin owner resolves uncertainty before this repository can discard anything."""
         if not isinstance(grants, ShareGrants):
             raise AuditIntegrityError("Expected the registered share grant authority")
-        receipt = grants.resolve_import(
-            manifest.grant, import_id=manifest.import_id, destination_id=str(manifest.destination_id), manifest_hash=manifest.manifest_hash
-        )
+        try:
+            receipt = grants.resolve_import(
+                manifest.grant,
+                import_id=manifest.import_id,
+                destination_id=str(manifest.destination_id),
+                manifest_hash=manifest.manifest_hash,
+            )
+        except ImportPending:
+            raise
+        except PayloadPinError as exc:
+            raise AuditIntegrityError("Stored shared import disagrees with its Landscape evidence") from exc
         if receipt is not None:
             return self.accept(manifest, receipt)
         # None proves an irrevocably released pin and no receipt. No subsequent
@@ -650,10 +658,10 @@ class SessionImportRepository:
             )
         settled = 0
         for row in page:
+            manifest = _record(row).manifest
             try:
-                self.resolve(_record(row).manifest, grants)
-            except PayloadPinError:
-                # A live or uncertain pin retains the whole pending destination.
+                self.resolve(manifest, grants)
+            except ImportPending:
                 continue
             settled += 1
         return settled

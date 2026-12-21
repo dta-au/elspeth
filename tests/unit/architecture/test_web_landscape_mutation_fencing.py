@@ -852,7 +852,7 @@ _EXPECTED_DML_COUNT = 257
 # Payload provisioning and digest transitions add six identities. Digest and
 # decision inserts return the written rows for verification.
 # Include each ledger writer and its callers' receipt-bound mutations.
-_EXPECTED_DML_INVENTORY_SHA256 = "a7c78b318493542cf4afe27f0e368d2b8b93d060d4710f02ad48e682f1c5850f"
+_EXPECTED_DML_INVENTORY_SHA256 = "20809e28ebaf5bdaedd2d8242cf08b24f2ea5a05e60d43cda4d9c0f6a18d2a18"
 _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
     {
         ("aggregation_result_members", "insert"),
@@ -5862,12 +5862,12 @@ def _export_seat_routes_are_proven(units: tuple[SourceUnit, ...]) -> bool:
     # latch, checked request sequence, join and release together. Reordering
     # these sites leaves the caller and DML inventory cardinalities unchanged.
     if hashlib.sha256(_registry_executable_ast(sources[_EXPORT_RENEWAL]).encode()).hexdigest() != (
-        "47cb17d1c38d3e5f9aa753dc15813424d17fee22854274ba69972178ec6f4d4b"
+        "aa6b8e0daa844ef45790e2865a051a05ea2bc32409613b1d9fec41b72dd4c69a"
     ):
         return False
     for path, symbol, digest in (
         (_EXPORT_DRIVER, "resume_audit_export", "8d68f75beafee66e920a3ca57310845664e8e4255c141dc5856b9ce6a67c66aa"),
-        (_PURGE_DRIVER, "PurgeManager.purge_payloads", "b9c6819ecb306d37843798fe6265a0e6f5a12da04a26aaa4d9c1cb7a8360de92"),
+        (_PURGE_DRIVER, "PurgeManager.purge_payloads", "1112518493ea0389815bde12555322c6393945d0967475f1cb7f3896434be2bc"),
     ):
         unit = next(unit for unit in selected if unit.path == path)
         owners = [node for node in ast.walk(unit.tree) if isinstance(node, ast.FunctionDef) and _symbol(node) == symbol]
@@ -11051,7 +11051,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/core/landscape/execution/result_payloads.py",
             "SinkPayloads",
-            "7302734b623766e53a2077ed753f833c41d43a1d2d76778c88ff1c6f96617633",
+            "328045dd5dd0cd6310d390976a6c5825e969e597f09ddb8923bb5fc4c418b591",
         ),
         (
             "src/elspeth/core/landscape/execution/result_payloads.py",
@@ -11061,7 +11061,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/engine/orchestrator/export_renewal.py",
             "ExportRenewal",
-            "39ebe185efbf6e3d34db274a89cf0562135a288dc6d516d3dfb210ded3d889b0",
+            "a6e3a6d2ec85f60b91220ca8e82a3895afcdb3b34264a7f4bbe5677d49e9e295",
         ),
         (
             "src/elspeth/engine/orchestrator/resume.py",
@@ -15079,7 +15079,7 @@ def _payload_mismatch_read(node: ast.Call, resolver: _Resolver) -> bool:
     if (
         ast.unparse(node) != "conn.execute(self.query.add_columns(*columns).limit(1))"
         or hashlib.sha256(_registry_executable_ast(unit.source).encode()).hexdigest()
-        != "f8f38389a49fe53f243f5f2662031fac642a6298bf4a839b86a7350230a816d7"
+        != "a80f511c2f9e84b45e3ab11ab08ee6d776732a0290a86bcc09de0cd697da2aa0"
         or stable_ast_dump(unit.tree) != stable_ast_dump(ast.parse(unit.source))
     ):
         return False
@@ -17367,7 +17367,7 @@ _REVIEWED_REGISTRY_MODULES = {
     # The journal opener hands off the verified descriptor to the stream constructor.
     # The outbox stays in the deciding transaction. Check durable delivery,
     # rollback and the deferred drain after resource release independently.
-    "src/elspeth/core/landscape/journal.py": "9064215d605f41b2bbcd0d4cd6d019a9483d861584679700f4490b29273f4990",
+    "src/elspeth/core/landscape/journal.py": "52034fdbf1fdecb371f7e59b5bb2ba5a2b7aa394ed18b8cc6c15334a4f17d70c",
     # Installation in both engine constructors and bare-engine begin_write;
     # transaction ownership and engine/Connection event setup are also bound.
     # a41206e2… -> d9712b63… on the first 0.8.0 integration: release 9768ede9d
@@ -17430,7 +17430,7 @@ _REVIEWED_REGISTRY_MODULES = {
     # transaction, final durability check and PostgreSQL commit exemption.
     "src/elspeth/core/landscape/database.py": "4001be92d020ab1c455da3053b59ef1cede6a4da188aa74820e0c0558d7583f2",
     _PAYLOAD_DURABILITY_PATH: "ed3327b4eec3af3ccbcf85d5712ed55ab72ffb483e6135c27bd4b4fe3de30fd7",
-    _PAYLOAD_ARBITRATION_PATH: "ed8416e47e13490dc54cd17373693b1eef7982a923300c5a7805145a5e8c459c",
+    _PAYLOAD_ARBITRATION_PATH: "bd4f726c8268f0de2a4d7fd5332233b930425414f53b25672fa19ddf18ce5113",
 }
 
 
@@ -18660,7 +18660,7 @@ _FINALIZATION_PAYLOAD_MODULES = {
     # verified publication seals, and same-seat prior-epoch invalidation.
     f"{_PAYLOAD_LEDGER_PREFIX}admission.py": "a83f53853ec25e2b4fd8301a014371b670f5be02a4ad820590ae4e2ca36f6efa",
     f"{_PAYLOAD_LEDGER_PREFIX}authority.py": "865bc9e56ddbfd414d0ddf36166c4c1a62bf508362d83983903eb6f2e9d9c79d",
-    f"{_PAYLOAD_LEDGER_PREFIX}publication.py": "934d80cae291939cfb27626de11443c2a92930130cf0358971db1b644a69f361",
+    f"{_PAYLOAD_LEDGER_PREFIX}publication.py": "de781c7d2ff72c0fbf91f9f034f84be8b75d816848790563439b1e1571bebe30",
     f"{_PAYLOAD_LEDGER_PREFIX}seat.py": "ccfc0b50494f5a2019588923af2339277ee1122091b1f2ba49712c82f063aaf5",
 }
 _FINALIZATION_PAYLOAD_PATHS = frozenset({_PAYLOAD_DURABILITY_PATH, _PAYLOAD_ARBITRATION_PATH, *_FINALIZATION_PAYLOAD_MODULES})
@@ -26328,7 +26328,8 @@ def test_target_lock_refuses_connection_callable_alias_escape(action):
         ("database", "    install_deadline_guard(engine)\n    install_durability_guard(engine)", "    install_durability_guard(engine)"),
         ("journal", "self._require_durable_commit(dbapi_connection, cursor)", "pass"),
         ("journal", "self._rollback_driver(dbapi_connection)", "pass"),
-        ("journal", "delivery.tickets.extend(tickets)", "self._deliver_committed(tickets, dbapi_connection)"),
+        ("journal", "delivery.tickets.extend(tickets)", "self._deliver_committed(tickets, dbapi_connection, sqlite_errors=sqlite_errors)"),
+        ("journal", "delivery.sqlite_errors = sqlite_errors", "delivery.sqlite_errors = ()"),
         (
             "lease_deadlines",
             "_INSTALL_LOCK = Lock()",
@@ -28544,6 +28545,7 @@ def test_payload_arbitration_opener_and_settings_require_the_guarded_transaction
         ("if actual !=", "if actual =="),
         ("from elspeth.contracts.payload_policy import ArbitrationLimits", "from foreign import ArbitrationLimits"),
         ("statement - 1", "statement + 1"),
+        ('diag.sqlstate == "57014"', "True"),
         ("SET LOCAL lock_timeout", "SET lock_timeout"),
         ("'{statement}ms'", "'{lock}ms'"),
         ("'{idle}ms'", "'{request}ms'"),
@@ -28721,7 +28723,7 @@ def _retirement_writer_is_proven(units: tuple[SourceUnit, ...]) -> bool:
         return False
     executor = next(u for u in selected if u.path == _PAYLOAD_EXECUTOR_PATH)
     if hashlib.sha256(_registry_executable_ast(executor.source).encode()).hexdigest() != (
-        "2469086b202d567eec90777c18d4c49fd61cf9f589e9c3e8f6c95124c7ee9177"
+        "191d78050242ab9ce536ea5988afbb1a94340a15ba28e9bb4683cbf0c944167b"
     ):
         return False
     if any(stable_ast_dump(u.tree) != stable_ast_dump(ast.parse(u.source)) for u in selected):
@@ -28847,6 +28849,8 @@ def test_purge_executor_acquires_and_releases_its_terminal_seat_and_rechecks_the
         ("issuance.confirm_reservation_on(conn, item) for item in reserved", "True for item in reserved"),
         ("r.disposition_id == close_id", "True"),
         ("interrupted = self.request_id", "interrupted = other"),
+        ("effects._require_exclusive(scope)", "pass"),
+        ("except contract_errors.TIER_1_ERRORS as integrity:", "except LookupError as integrity:"),
         ("isinstance(primary.__cause__, PayloadDeadlineError)", "True"),
         ("and self.close is CloseState.CLOSED", "and True"),
         ("self.settled[-1].issuance.issuance_id == interrupted", "True"),

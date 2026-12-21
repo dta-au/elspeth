@@ -16,11 +16,9 @@ from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
 from elspeth.core.payload_ledger import effects
 from elspeth.core.payload_ledger.activation import ActivationTarget, ActiveDeployment
-from elspeth.core.payload_ledger.arbitration import arbitrate
 from elspeth.core.payload_ledger.binding import PayloadBindingError
 from elspeth.core.payload_ledger.discovery import PurgeCursor, PurgeProjection, preview_purge
 from elspeth.core.payload_ledger.executor import PurgePass, PurgePolicy, PurgeQualification, execute_purge_pass
-from elspeth.core.payload_ledger.liveness import LockMode
 from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
 from elspeth.core.payload_ledger.supervision import LocalSupervisor
 from elspeth.core.payload_store import FilesystemPayloadStore
@@ -86,10 +84,7 @@ class PurgeManager:
         with target.launch() as active:
             binding, cutoff = self._admit(active, retention_days)
             activation_id = active.activation_id
-            with arbitrate(
-                self._db, binding, LockMode.EXCLUSIVE, limits=_POLICY.arbitration, deadline=_LOCAL.deadline(), owner_id=actor_id
-            ) as scope:
-                mount = effects.observe_mount(scope)
+            mount = effects.observe_mount(binding)
             if supervisor is not None and (
                 type(supervisor) is not LocalSupervisor or not supervisor.matches(binding=binding, activation_id=activation_id, mount=mount)
             ):

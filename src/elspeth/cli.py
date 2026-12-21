@@ -84,6 +84,7 @@ if TYPE_CHECKING:
     from elspeth.telemetry import TelemetryManager
     from elspeth.web.auth.audit import AuthAuditRecorder
     from elspeth.web.auth.local import LocalAuthProvider, RetireIdentity
+    from elspeth.web.config import WebSettings
     from elspeth.web.coordination.identity_authority import IdentityRetired
 __all__ = [
     "app",
@@ -591,7 +592,7 @@ def main(
     configure_logging(json_output=json_logs, level=log_level)
 
     if managed:
-        if ctx.invoked_subcommand not in PIPELINE_COMMANDS | {"web", "purge"} or env_file is not None:
+        if ctx.invoked_subcommand not in PIPELINE_COMMANDS | {"web", "purge", "composer"} or env_file is not None:
             raise click.ClickException("Managed activation requires a supported deployment command without an environment file.")
     elif activation_configured():
         raise click.ClickException("Deployment activation requires --managed.")
@@ -2565,6 +2566,58 @@ def plugins_inspect(
     typer.echo(format_plugin_inspect_text(payload), nl=False)
 
 
+@composer_app.callback()
+def _composer_command(ctx: typer.Context) -> None:
+    options = ctx.find_root().obj
+    if type(options) is _LaunchOptions and options.managed and ctx.invoked_subcommand != "users":
+        raise click.ClickException("Managed Composer supports local account setup only.")
+
+
+@composer_users_app.callback()
+def _composer_users_command(ctx: typer.Context) -> None:
+    options = ctx.find_root().obj
+    if type(options) is _LaunchOptions and options.managed and ctx.invoked_subcommand not in {"add", "bootstrap-admin"}:
+        raise click.ClickException("Managed Composer supports add and bootstrap-admin only.")
+
+
+def _enter_managed_web(ctx: typer.Context) -> WebSettings:
+    import sqlite3
+
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from elspeth.core.landscape.database import SchemaCompatibilityError
+    from elspeth.web.managed_launch import managed_web_launch
+
+    try:
+        return ctx.with_resource(managed_web_launch())
+    except (PayloadLedgerError, SchemaCompatibilityError, OSError, ValueError, RuntimeError, SQLAlchemyError, sqlite3.Error) as exc:
+        raise click.ClickException(
+            f"Deployment activation failed ({type(exc).__name__}). Verify the generation, profile and enrolled stores."
+        ) from None
+
+
+def _managed_account_settings(ctx: typer.Context, local_username: str, *, identity_username: str | None = None) -> WebSettings | None:
+    options = ctx.find_root().obj
+    if type(options) is not _LaunchOptions or not options.managed:
+        return None
+    from elspeth.core.landscape.auth_audit_repository import AUTH_AUDIT_PRINCIPAL_MAX_LENGTH
+    from elspeth.web.validation import has_visible_content
+
+    # A first administrator must be able to present the exact local subject at Web login.
+    for username in (local_username, identity_username):
+        if username is not None and (len(username) > AUTH_AUDIT_PRINCIPAL_MAX_LENGTH or not has_visible_content(username)):
+            raise click.ClickException(
+                f"Managed local usernames must contain visible text and be at most {AUTH_AUDIT_PRINCIPAL_MAX_LENGTH} characters."
+            )
+    for name in ("data_dir", "auth_db", "session_db_url", "landscape_url"):
+        if name in ctx.params and ctx.get_parameter_source(name) is not click.core.ParameterSource.DEFAULT:
+            raise click.ClickException("Managed account setup uses the enrolled stores. Omit storage overrides.")
+    settings = _enter_managed_web(ctx)
+    if settings.auth_provider != "local":
+        raise click.ClickException("Managed account setup requires an enrolled local authentication provider.")
+    return settings
+
+
 def _resolve_composer_auth_db(*, data_dir: Path, auth_db: Path | None) -> Path:
     path = auth_db if auth_db is not None else data_dir / "auth.db"
     return path.expanduser().resolve()
@@ -2716,6 +2769,7 @@ def _composer_auth_provider(auth_db: Path, *, retire_identity: RetireIdentity) -
 
 @composer_users_app.command("add", cls=ElspethCommand)
 def composer_users_add(
+    ctx: typer.Context,
     username: str = typer.Argument(..., help="Local composer username to create."),
     password: str = typer.Option(
         ...,
@@ -2743,14 +2797,16 @@ def composer_users_add(
     ),
 ) -> None:
     """Add a local user for the Composer web interface."""
-    db_path = _resolve_composer_auth_db(data_dir=data_dir, auth_db=auth_db)
-    provider = _composer_auth_provider(
-        db_path,
-        retire_identity=_deferred_identity_retirer(
-            _resolve_composer_session_db_url(data_dir=data_dir, session_db_url=None),
-            _resolve_composer_landscape_url(data_dir=data_dir, landscape_url=None),
-        ),
-    )
+    settings = _managed_account_settings(ctx, username)
+    if settings is None:
+        db_path = _resolve_composer_auth_db(data_dir=data_dir, auth_db=auth_db)
+        sessions = _resolve_composer_session_db_url(data_dir=data_dir, session_db_url=None)
+        landscape = _resolve_composer_landscape_url(data_dir=data_dir, landscape_url=None)
+    else:
+        db_path = settings.data_dir / "auth.db"
+        sessions = settings.get_session_db_url()
+        landscape = settings.get_landscape_url()
+    provider = _composer_auth_provider(db_path, retire_identity=_deferred_identity_retirer(sessions, landscape))
     try:
         provider.create_user(
             username,
@@ -2887,6 +2943,7 @@ _AUTH_PROVIDER_NAMES: frozenset[str] = frozenset(get_args(AuthProviderType))
 
 @composer_users_app.command("bootstrap-admin", cls=ElspethCommand)
 def composer_users_bootstrap_admin(
+    ctx: typer.Context,
     provider: str = typer.Argument(..., help="Identity provider of the subject: local, oidc, entra, vanguard or google."),
     subject: str = typer.Argument(..., help="The IdP subject (``sub``) of the person who becomes the first admin."),
     username: str | None = typer.Option(None, "--username", help="Username for a row that does not exist yet; defaults to the subject."),
@@ -2938,15 +2995,29 @@ def composer_users_bootstrap_admin(
     # Narrowed by the closed-set check above; the Literal cannot be
     # constructed from a str any other way.
     provider_type = cast("AuthProviderType", provider)
+    settings = _managed_account_settings(ctx, subject, identity_username=username)
     claims = IdentityClaims(
         provider=provider_type,
         subject=subject,
         username=subject if username is None else username,
         organisation_id=organisation_id,
     )
-    resolved_session_db_url = _resolve_composer_session_db_url(data_dir=data_dir, session_db_url=session_db_url)
+    if settings is None:
+        resolved_session_db_url = _resolve_composer_session_db_url(data_dir=data_dir, session_db_url=session_db_url)
+        recorder = _composer_auth_audit_recorder(_resolve_composer_landscape_url(data_dir=data_dir, landscape_url=landscape_url))
+    else:
+        from elspeth.web.auth.audit import AuthAuditRecorder
+
+        if provider != "local":
+            raise click.ClickException("Managed bootstrap requires the local provider.")
+        resolved_session_db_url = settings.get_session_db_url()
+        accounts = _composer_auth_provider(
+            settings.data_dir / "auth.db", retire_identity=_deferred_identity_retirer(resolved_session_db_url, settings.get_landscape_url())
+        )
+        if accounts.read_user(subject) is None:
+            raise click.ClickException("Create the managed local account before bootstrapping its administrator.")
+        recorder = AuthAuditRecorder.from_settings(settings)
     session_engine = _composer_session_engine(resolved_session_db_url)
-    recorder = _composer_auth_audit_recorder(_resolve_composer_landscape_url(data_dir=data_dir, landscape_url=landscape_url))
 
     def record(event: IdentityActivated) -> None:
         # Inside the authority's transaction: a bootstrap the trail cannot
@@ -3029,6 +3100,8 @@ def purge(
     Pending work from earlier invocations keeps its original cutoff. Review the
     audit before retrying an incomplete pass. Purged runs can lose replayability.
     """
+    import sqlite3
+
     from sqlalchemy.exc import SQLAlchemyError
 
     from elspeth.cli_helpers import resolve_audit_passphrase
@@ -3061,12 +3134,18 @@ def purge(
                     default=False,
                     abort=True,
                 )
-            passphrase = resolve_audit_passphrase(config.landscape)
-            active.verify_existing(landscape_url=url, passphrase=passphrase)
-            if active.has_web_stores:
-                from elspeth.web.managed_launch import admit_managed_web
+            try:
+                passphrase = resolve_audit_passphrase(config.landscape)
+                active.verify_existing(landscape_url=url, passphrase=passphrase)
+                if active.has_web_stores:
+                    from elspeth.web.managed_launch import admit_managed_web
 
-                admit_managed_web(active)
+                    admit_managed_web(active)
+            except (RuntimeError, sqlite3.Error) as exc:
+                raise click.ClickException(
+                    f"Purge setup failed ({type(exc).__name__}). Check the settings, service environment, "
+                    "audit key configuration and enrolled stores before retrying."
+                ) from None
             with LandscapeDB.from_url(url, passphrase=passphrase, create_tables=False, read_only=dry_run) as db:
                 binding = ready_binding(db, store)
                 manager = PurgeManager(db, FilesystemPayloadStore.open_existing(binding))
@@ -5307,21 +5386,9 @@ def web(
 
     options = ctx.find_root().obj
     if type(options) is _LaunchOptions and options.managed:
-        import sqlite3
-
-        from sqlalchemy.exc import SQLAlchemyError
-
-        from elspeth.core.landscape.database import SchemaCompatibilityError
-        from elspeth.web.managed_launch import managed_web_launch
-
         if reload or auth is not None:
             raise click.ClickException("Managed activation requires a single process and the enrolled provider.")
-        try:
-            ctx.with_resource(managed_web_launch())
-        except (PayloadLedgerError, SchemaCompatibilityError, OSError, ValueError, RuntimeError, SQLAlchemyError, sqlite3.Error) as exc:
-            raise click.ClickException(
-                f"Deployment activation failed ({type(exc).__name__}). Verify the generation, profile and enrolled stores."
-            ) from None
+        _enter_managed_web(ctx)
 
     uvicorn.run(
         "elspeth.web.app:create_app",

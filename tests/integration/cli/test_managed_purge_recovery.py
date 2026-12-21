@@ -12,6 +12,7 @@ from typer.testing import CliRunner
 from elspeth.cli import app
 from elspeth.contracts.payload_admission import ClaimRequest
 from elspeth.contracts.payload_policy import RunPayloadPolicy
+from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.schema import PayloadAttemptState, PayloadHolderState
 from elspeth.core.landscape.schema import payload_attempts_table as attempts
@@ -53,34 +54,38 @@ def assert_managed_purge_recovery(landscape_url: str, tmp_path: Path, monkeypatc
             now = read_landscape_decision_time(conn)
             assert conn.scalars(select(holders.c.holder_id).where(holders.c.expires_at <= now)).all() == ["expired"]
 
-        runner = CliRunner()
-        command = ["--managed", "purge", "--settings", str(case.settings), "--retention-days", "1"]
-        for mode in ("--dry-run", "--yes"):
-            result = runner.invoke(app, [*command, mode], env=case.env)
-            assert result.exit_code == 0, (result.output, result.exception)
-            with case.db.read_only_connection() as conn:
-                stages = dict(conn.execute(select(holders.c.holder_id, holders.c.state)).tuples().all())
-                states = dict(conn.execute(select(attempts.c.holder_id, attempts.c.state)).tuples().all())
-            assert stages["live"] == PayloadHolderState.STAGING
-            assert states["live"] == PayloadAttemptState.PENDING
-            assert case.store.retrieve(shared) == b"shared"
-            if mode == "--dry-run":
-                assert "Expired staging yes" in result.output
-                assert stages["expired"] == PayloadHolderState.STAGING
-                assert states["expired"] == PayloadAttemptState.PENDING
-                assert case.store.retrieve(orphan) == b"orphan"
-            else:
-                assert stages["expired"] == PayloadHolderState.RETIRED, result.output
-                assert states["expired"] == PayloadAttemptState.REAPED
-                assert not case.store.exists(orphan)
-                assert "Expired stages 1, reaped attempts 1" in result.output
-                assert "Physical removals 1" in result.output
-
-        replay = runner.invoke(app, [*command, "--yes"], env=case.env)
-        assert replay.exit_code == 0, (replay.output, replay.exception)
-        assert "Physical removals 0" in replay.output
-        assert "Expired stages 0, reaped attempts 0" in replay.output
+    runner = CliRunner()
+    command = ["--managed", "purge", "--settings", str(case.settings), "--retention-days", "1"]
+    for mode in ("--dry-run", "--yes"):
+        result = runner.invoke(app, [*command, mode], env=case.env)
+        assert result.exit_code == 0, (result.output, result.exception)
+        with (
+            case.target.launch(inspect_only=True),
+            LandscapeDB.from_url(landscape_url, read_only=True, create_tables=False) as inspection,
+            inspection.read_only_connection() as conn,
+        ):
+            stages = dict(conn.execute(select(holders.c.holder_id, holders.c.state)).tuples().all())
+            states = dict(conn.execute(select(attempts.c.holder_id, attempts.c.state)).tuples().all())
+        assert stages["live"] == PayloadHolderState.STAGING
+        assert states["live"] == PayloadAttemptState.PENDING
         assert case.store.retrieve(shared) == b"shared"
+        if mode == "--dry-run":
+            assert "Expired staging yes" in result.output
+            assert stages["expired"] == PayloadHolderState.STAGING
+            assert states["expired"] == PayloadAttemptState.PENDING
+            assert case.store.retrieve(orphan) == b"orphan"
+        else:
+            assert stages["expired"] == PayloadHolderState.RETIRED, result.output
+            assert states["expired"] == PayloadAttemptState.REAPED
+            assert not case.store.exists(orphan)
+            assert "Expired stages 1, reaped attempts 1" in result.output
+            assert "Physical removals 1" in result.output
+
+    replay = runner.invoke(app, [*command, "--yes"], env=case.env)
+    assert replay.exit_code == 0, (replay.output, replay.exception)
+    assert "Physical removals 0" in replay.output
+    assert "Expired stages 0, reaped attempts 0" in replay.output
+    assert case.store.retrieve(shared) == b"shared"
 
 
 def test_managed_purge_reaps_only_expired_direct_stage_after_replace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

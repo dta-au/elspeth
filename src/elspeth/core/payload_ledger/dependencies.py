@@ -19,6 +19,7 @@ from elspeth.contracts.call_data import MultipartPart, multipart_min_body_size
 from elspeth.contracts.chat_parts import IMAGE_FORMATS
 from elspeth.contracts.enums import NodeType, RoutingMode
 from elspeth.contracts.errors import AuditIntegrityError, TransformSuccessReason
+from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.hashing import canonical_json, canonical_json_loads, is_lower_sha256_hex
 from elspeth.contracts.payload_dependencies import (
     DependencyFailure,
@@ -73,6 +74,9 @@ class _Projection:
     source: Mapping[str, PayloadDependency] | None
     fetch: tuple[str, DependencyKind] | None
     pdf: _PdfOutput | None
+
+    def __post_init__(self) -> None:
+        freeze_fields(self, "routes", "source")
 
 
 def _name(value: object) -> str:
@@ -157,7 +161,7 @@ def _source(info: NodeInfo) -> Mapping[str, PayloadDependency] | None:
     if info.node_type is not NodeType.SOURCE:
         return None
     if info.plugin_name != "blob_rows":
-        return MappingProxyType({})
+        return {}
     blobs = info.config["blobs"] if "blobs" in info.config else None
     if (type(blobs) is not list and type(blobs) is not tuple) or not 1 <= len(blobs) <= 1000:
         raise AuditIntegrityError("Missing blob_rows descriptors")
@@ -180,7 +184,7 @@ def _source(info: NodeInfo) -> Mapping[str, PayloadDependency] | None:
         refs[key] = PayloadDependency(digest, info.node_id, "blobs.payload_ref", DependencyKind.SOURCE, i)
     if len(refs) != len(blobs) or len({r.sha256 for r in refs.values()}) != len(blobs):
         raise AuditIntegrityError("Duplicate blob_rows descriptors")
-    return MappingProxyType(refs)
+    return refs
 
 
 def _before(info: NodeInfo, reads: tuple[_Read, ...], produced: tuple[_Read, ...]) -> tuple[_Read, ...]:
@@ -221,6 +225,9 @@ class PayloadDependencyPlan:
     _barriers: Mapping[str, str]
     _collectors: Mapping[CollectorName, NodeID]
 
+    def __post_init__(self) -> None:
+        freeze_fields(self, "_nodes", "_barriers", "_collectors")
+
     @classmethod
     def from_graph(cls, graph: ExecutionGraph) -> PayloadDependencyPlan:
         nodes: dict[str, _Projection] = {}
@@ -256,12 +263,12 @@ class PayloadDependencyPlan:
                         _option(info, "page_blob_ref_field", "page_blob_ref"),
                         _limit(info.config["max_pages"]) if "max_pages" in info.config else 200,
                     )
-            nodes[node] = _Projection(inputs, produced + following, MappingProxyType(routes), _source(info), fetch, pdf)
+            nodes[node] = _Projection(inputs, produced + following, routes, _source(info), fetch, pdf)
         for name, target in (*graph.get_coalesce_id_map().items(), *graph.get_row_union_id_map().items()):
             if name in barriers or target not in nodes:
                 raise AuditIntegrityError("Ambiguous or missing payload barrier node")
             barriers[name] = target
-        return cls(MappingProxyType(nodes), MappingProxyType(barriers), MappingProxyType(graph.get_collector_id_map()))
+        return cls(nodes, barriers, graph.get_collector_id_map())
 
     def _node(self, node_id: str) -> _Projection:
         if type(node_id) is not str or node_id not in self._nodes:

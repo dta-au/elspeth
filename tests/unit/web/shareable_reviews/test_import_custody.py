@@ -21,6 +21,9 @@ from elspeth.contracts.payload_identity import HolderKey, ImportAcceptance, Payl
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
+from elspeth.core.landscape.schema import payload_pins_table
+from elspeth.core.payload_ledger import grants as grant_module
+from elspeth.core.payload_ledger import pins
 from elspeth.core.payload_ledger.grants import ShareGrants
 from elspeth.core.payload_ledger.provisioning import provision_payload_root, provision_share_root
 from elspeth.web.coordination.lifecycle import SessionOperationLease
@@ -423,6 +426,68 @@ class ImportCustodyCases:
             repository.lookup(manifest.request)
         with pytest.raises(ImportConflict), sessions.begin() as conn:
             shared_imports.attach_import_on(conn, accepted, session_id=_session(conn))
+
+    @pytest.mark.parametrize("operation", ["resolve", "reconcile"])
+    @pytest.mark.parametrize("damage", ["missing_pin", "partial_release", "acceptance"])
+    def test_inconsistent_import_evidence_fails_and_preserves_the_copy(
+        self, sessions: Engine, tmp_path: Path, operation: str, damage: str
+    ) -> None:
+        repository = SessionImportRepository(sessions, private_file_limit=2048)
+        copy = _copy(sessions)
+        with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'grants.db'}") as db:
+            parent = provision_payload_root(db, tmp_path / "payloads")
+            grants = ShareGrants(db, provision_share_root(db, parent))
+            with db.connection() as conn:
+                deadline = read_landscape_decision_time(conn) + timedelta(minutes=5)
+            grant = grants.create(grant_id=uuid4().hex, scope="import", expires_at=deadline, snapshot=copy.snapshot, files=copy.files)
+            manifest = replace(copy.manifest, grant=grant)
+            if damage == "partial_release":
+                # Only the header was settled. Members still report an unreleased pin.
+                with db.write_connection() as conn:
+                    pin = pins.issue_share_pin_on(
+                        conn, grants.binding, grant, pin_id=manifest.import_id, owner_id="recipient", duration=timedelta(minutes=1)
+                    )
+                    conn.execute(
+                        payload_pins_table.update().where(payload_pins_table.c.pin_id == pin.pin_id).values(released_at=pin.issued_at)
+                    )
+            elif damage == "acceptance":
+                with grants.hold(grant, owner_id="recipient") as held:
+                    manifest = replace(manifest, import_id=held.pin_id)
+                    held.accept_import(import_id=held.pin_id, destination_id=str(manifest.destination_id), manifest_hash="0" * 64)
+            prepared = replace(copy, manifest=manifest)
+            repository.prepare(prepared)
+            with pytest.raises(AuditIntegrityError):
+                if operation == "resolve":
+                    repository.resolve(manifest, grants)
+                else:
+                    repository.reconcile(grants, limit=1)
+            record = repository.lookup(manifest.request)
+            assert record is not None and record.status is shared_imports.ImportStatus.PREPARED
+            assert repository.read_copy(manifest) == prepared
+
+    def test_expired_pin_preserves_copy_until_committed_release(
+        self, sessions: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        repository = SessionImportRepository(sessions, private_file_limit=2048)
+        copy = _copy(sessions)
+        with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'grants.db'}") as db:
+            parent = provision_payload_root(db, tmp_path / "payloads")
+            grants = ShareGrants(db, provision_share_root(db, parent))
+            with db.connection() as conn:
+                deadline = read_landscape_decision_time(conn) + timedelta(minutes=5)
+            grant = grants.create(grant_id=uuid4().hex, scope="import", expires_at=deadline, snapshot=copy.snapshot, files=copy.files)
+            with grants.hold(grant, owner_id="recipient") as held:
+                manifest = replace(copy.manifest, grant=grant, import_id=held.pin_id)
+                prepared = replace(copy, manifest=manifest)
+                repository.prepare(prepared)
+                monkeypatch.setattr(grant_module, "read_landscape_decision_time", lambda _: deadline)
+                monkeypatch.setattr(pins, "read_landscape_decision_time", lambda _: deadline)
+                assert repository.reconcile(grants, limit=1) == 0
+                assert repository.read_copy(manifest) == prepared
+                assert grants.cleanup(limit=1) == 1
+                assert repository.reconcile(grants, limit=1) == 1
+                with pytest.raises(shared_imports.ImportGone):
+                    repository.lookup(manifest.request)
 
     def test_cleanup_proves_pin_release_or_recovers_the_actual_acceptance(self, sessions: Engine, tmp_path: Path) -> None:
         repository = SessionImportRepository(sessions, private_file_limit=2048)

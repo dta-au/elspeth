@@ -25,6 +25,12 @@ class ExportAuthorityLost(RuntimeError):
         super().__init__(_PARTIAL)
 
 
+def _failure_priority(error: BaseException) -> int:
+    if not isinstance(error, Exception):
+        return 2
+    return 1 if isinstance(error, contract_errors.TIER_1_ERRORS) else 0
+
+
 class ExportRenewal:
     """One worker holds a connection, with no open transaction between beats.
 
@@ -49,6 +55,7 @@ class ExportRenewal:
         if isinstance(self._db.engine.pool, (StaticPool, SingletonThreadPool)):
             raise RuntimeError(_CAPACITY)
         thread: Thread | None = None
+        body_error: BaseException | None = None
         try:
             try:
                 with self._db.engine.connect() as snapshot:
@@ -61,13 +68,27 @@ class ExportRenewal:
                             raise self._failure
             except PoolTimeout as exc:
                 raise RuntimeError(_CAPACITY) from exc
-            yield
+            try:
+                yield
+            except BaseException as exc:
+                body_error = exc
+                raise
         finally:
             if thread is not None:
                 with self._condition:
                     self._stopping = True
                     self._condition.notify_all()
                 thread.join()
+            # A periodic beat may fail independently while the body unwinds.
+            # check() already forwards the same failure directly or as its cause.
+            failure = self._failure
+            if body_error is not None and failure is not None and failure is not body_error and failure is not body_error.__cause__:
+                primary, secondary = body_error, failure
+                if _failure_priority(failure) > _failure_priority(body_error):
+                    primary, secondary = failure, body_error
+                if primary.__cause__ is not None:
+                    raise primary from BaseExceptionGroup("Concurrent export failures", [primary.__cause__, secondary])
+                raise primary from secondary
         self._raise_failure()
 
     def activate(self, token: CoordinationToken) -> None:
@@ -92,7 +113,7 @@ class ExportRenewal:
         failure = self._failure
         if failure is None:
             return
-        if isinstance(failure, contract_errors.TIER_1_ERRORS) or not isinstance(failure, Exception):
+        if _failure_priority(failure):
             raise failure
         raise ExportAuthorityLost() from failure
 

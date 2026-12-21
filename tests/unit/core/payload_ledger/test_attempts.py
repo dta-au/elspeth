@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import multiprocessing
 import os
+import sqlite3
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -37,7 +39,7 @@ from elspeth.core.landscape.schema import payload_holders_table as holders
 from elspeth.core.landscape.schema import payload_manifest_members_table as manifest
 from elspeth.core.landscape.schema import payload_quarantine_table as quarantine
 from elspeth.core.payload_ledger import authority as authority_module
-from elspeth.core.payload_ledger.attempts import abort_on, claim_on, reap_on, require_seal_on, seal_on
+from elspeth.core.payload_ledger.attempts import abort_on, claim_on, matches_attempt_on, reap_on, require_seal_on, seal_on
 from elspeth.core.payload_ledger.authority import reserve_holder_on, retire_staging_on
 from elspeth.core.payload_ledger.binding import PayloadBindingError
 from elspeth.core.payload_ledger.provisioning import provision_payload_root
@@ -863,8 +865,120 @@ def _exit_after_claim(url: str, binding: PayloadBinding, authority: PayloadAutho
         os._exit(73)
 
 
+@dataclass
+class _SQLiteWork:
+    steps: int = 0
+
+
+@contextmanager
+def _sqlite_work(conn: Connection) -> Iterator[_SQLiteWork]:
+    """Count executed VM instructions separately from statement preparation."""
+    raw = conn.connection.driver_connection
+    assert isinstance(raw, sqlite3.Connection)
+    executing = False
+    work = _SQLiteWork()
+
+    def preparing(*args: object) -> None:
+        nonlocal executing
+        executing = False
+
+    def started(query: str) -> None:
+        nonlocal executing
+        executing = True
+
+    def tick() -> int:
+        if executing:
+            work.steps += 1
+        return 0
+
+    # SQLite can also call the progress handler while compiling SQL, which
+    # varies with statement cache reuse. Trace starts after preparation.
+    event.listen(conn, "before_cursor_execute", preparing)
+    raw.set_trace_callback(started)
+    raw.set_progress_handler(tick, 1)
+    try:
+        yield work
+    finally:
+        raw.set_progress_handler(None, 0)
+        raw.set_trace_callback(None)
+        event.remove(conn, "before_cursor_execute", preparing)
+
+
 class TestSQLiteAttempts(AttemptCases):
     """Run the same cases against a file-backed SQLite database."""
+
+    @pytest.mark.parametrize("operation", ["readback", "publication", "seal", "freeze"])
+    def test_one_attempt_work_is_bounded_as_the_run_accumulates_claims(self, ledger: _Ledger, operation: str) -> None:
+        """Use SQLite VM steps to distinguish one member lookup from a scan of unrelated claims or past closures."""
+        from elspeth.core.landscape.schema import payload_members_table, payload_work_table
+        from elspeth.core.payload_ledger.protection import require_unfrozen_on
+
+        if operation == "seal":
+            # Equal-cost indexes can be created in either order. Exercise
+            # the order where a digest-only lookup walks every attempt.
+            with ledger.db.write_connection() as conn:
+                (current,) = (idx for idx in claims.indexes if idx.name == "ix_payload_claim_current")
+                current.drop(conn)
+                current.create(conn)
+        sealed = ledger.seal(ledger.claim(X))
+
+        def measure(conn: Connection) -> int:
+            if operation == "seal":
+                pending = claim_on(
+                    conn, ledger.binding, ledger.authority, attempt_id=uuid4().hex, members=(ClaimRequest(X, True), ClaimRequest(Z, True))
+                )
+            with _sqlite_work(conn) as work:
+                if operation == "publication":
+                    require_seal_on(conn, ledger.binding, sealed)
+                elif operation == "readback":
+                    assert matches_attempt_on(conn, ledger.binding, sealed)
+                elif operation == "seal":
+                    verified = tuple(VerifiedMember.for_attempt(pending, m, byte_receipt="verified") for m in pending.members)
+                    seal_on(conn, ledger.binding, pending, verified=verified)
+                else:
+                    require_unfrozen_on(conn, ledger.binding, ((X, 1),))
+            return work.steps
+
+        with ledger.db.write_connection() as conn:
+            small = measure(conn)
+            if operation == "seal":
+                for _ in range(512):
+                    claim_on(conn, ledger.binding, ledger.authority, attempt_id=uuid4().hex, members=(ClaimRequest(X, True),))
+            elif operation == "freeze":
+                keys = [f"{i:064x}" for i in range(256)]
+                now = read_landscape_decision_time(conn)
+                conn.execute(
+                    payload_work_table.insert().values(
+                        namespace=ledger.binding.namespace,
+                        kind="PURGE",
+                        seed_incarnation=1,
+                        revision=1,
+                        topology_revision=0,
+                        state="WITHDRAWN",
+                        planner_id="owner",
+                        created_at=now,
+                        cutoff=now,
+                        completed_at=now,
+                        member_count=1,
+                    ),
+                    [{"work_id": key, "seed_sha256": key} for key in keys],
+                )
+                conn.execute(
+                    payload_members_table.insert().values(
+                        namespace=ledger.binding.namespace,
+                        incarnation=1,
+                        discovery_ordinal=0,
+                        state="RELEASED",
+                    ),
+                    [{"work_id": key, "sha256": key} for key in keys],
+                )
+            else:
+                keys = [f"{i:064x}" for i in range(256)]
+                claim_on(
+                    conn, ledger.binding, ledger.authority, attempt_id=uuid4().hex, members=tuple(ClaimRequest(key, True) for key in keys)
+                )
+            large = measure(conn)
+        assert small > 0 and 0 < large < 2 * small, (small, large)
 
     @pytest.mark.timing_sensitive
     def test_process_loss_after_committed_claim(self, ledger: _Ledger, tmp_path: Path) -> None:

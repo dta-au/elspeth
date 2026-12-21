@@ -138,7 +138,7 @@ _OPERATIONS: dict[str, tuple[str, ...]] = {
 # check the resolved imports and transferred connection separately.
 _OWNERS: dict[str, tuple[str, tuple[str, ...]]] = {
     "arbitration._window": ("97c23850c0a8d4a9e0eb3b0b", ("arbitration._reserve_on", "arbitration._clear_on")),
-    "cleanup.expire_staging": ("eda95c3341f1ae72d7e66d8d", ("authority.retire_staging_on",)),
+    "cleanup.expire_staging": ("55f77bf0f3cf9c73555ba74a", ("authority.retire_staging_on",)),
     "cleanup.reap_invalidated": ("ed4471ed8f49b685390c8a20", ("attempts.reap_on",)),
     "effects.PayloadIssuer.__init__": ("059e0363736498e932c3a3d4", ("issuance.open_epoch_on",)),
     "effects.PayloadIssuer._record": ("640c3ee27ddcd03a0cdceb7a", ("issuance.issue_on", "issuance.retry_on")),
@@ -188,7 +188,7 @@ _PAGED = {
     "attempts.claim_on": "f256e891f6c7ca90ea0244b5",
     "attempts.end_attempt_protection_on": "12784606c4d1ee56c4c92cc2",
     "attempts.retire_holder_attempts_on": "8b117a913a4adb10063548bd",
-    "attempts.seal_on": "369abdee90037913da556a74",
+    "attempts.seal_on": "b9dc517b119460059aa7fab6",
     "authority.reserve_holder_on": "780b75dcc5afd679a442fc8b",
     "closure._discover": "ed98a65f629b50ea84b5b050",
     "closure._release": "b5058d31bbba5d0489ed8271",
@@ -223,7 +223,14 @@ _UNCALLED = {
 _CALLBACKS = {
     "admission.admit_run_on": "961f26b42e0a8782f04ebabd",
     _BRIDGE: "6c8468ae1e57c45040701238",
+    # Seal pages use the digest and incarnation of each locked acquisition.
+    "attempts._coverage_on": "b7e45f2e29d61ba9851ef8cc",
+    "attempts._member_evidence_on": "47bc3cf0199f506dd2a53db4",
+    # Both nomination and the locked recheck exclude runs and admissions.
+    "cleanup._expired": "3191dc2139f53d3cf797771d",
+    "cleanup._unadmitted": "7cc978f8641a701502c9ea38",
     "cleanup._limit": "2b53083e3694407092d52fc0",
+    "cleanup._Stage.identity": "20fe1684ec6e5d61cc3db08c",
     "cleanup._Stage.lock_on": "44b7f5597191660a68500f36",
     "cleanup._Stage.confirmed_on": "7059d61ffb625fd3501d5c84",
     "executor._Batch._confirm_transfer": "9cd7938ccee8705f67a6ea62",
@@ -293,6 +300,12 @@ _TERMINALS = {name.rsplit(".", 1)[-1] for name in _OPERATIONS} | _BRIDGE_METHODS
 _FACTORIES = {
     "partial": "functools.partial",
     "batched": "itertools.batched",
+    "tuple_": "sqlalchemy.tuple_",
+    "_coverage_on": _PREFIX + "attempts._coverage_on",
+    "_member_evidence_on": _PREFIX + "attempts._member_evidence_on",
+    "_expired": _PREFIX + "cleanup._expired",
+    "_unadmitted": _PREFIX + "cleanup._unadmitted",
+    "read_landscape_decision_time": _BUSINESS + "database_clock.read_landscape_decision_time",
     "verify_membership_fence": _BUSINESS + "run_coordination_repository.verify_membership_fence",
     "verify_and_extend_leader_fence": _BUSINESS + "run_coordination_repository.verify_and_extend_leader_fence",
     "require_no_active_transaction": _BUSINESS + "transaction_ownership.require_no_active_transaction",

@@ -40,7 +40,7 @@ from elspeth.core.landscape.schema import runs_table as runs
 from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
 from elspeth.core.payload_ledger import arbitration, closure, effects, executor, issuance
 from elspeth.core.payload_ledger.arbitration import PayloadContentionError
-from elspeth.core.payload_ledger.binding import PayloadBindingError
+from elspeth.core.payload_ledger.binding import PayloadBindingError, PayloadIdentityCorruptError
 from elspeth.core.payload_ledger.discovery import PurgeCursor
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown, durable_transaction
 from elspeth.core.payload_ledger.grants import ShareGrants
@@ -84,10 +84,9 @@ def _approved(db: LandscapeDB, binding: PayloadBinding, key: str) -> closure.Clo
 
 def _approval(db: LandscapeDB, binding: PayloadBinding) -> executor.PurgeQualification:
     # The test explicitly qualifies this disposable fixture alone.
-    with purge(db, binding) as scope:
-        return executor.PurgeQualification(
-            db=db, binding=binding, storage=effects.StorageProfile.LOCAL, mount=effects.observe_mount(scope), activation_id="fixture"
-        )
+    return executor.PurgeQualification(
+        db=db, binding=binding, storage=effects.StorageProfile.LOCAL, mount=effects.observe_mount(binding), activation_id="fixture"
+    )
 
 
 def _policy() -> executor.PurgePolicy:
@@ -246,6 +245,18 @@ def _connected(db: LandscapeDB, tmp_path: Path, *, outputs: int = 2) -> tuple[Pa
 
 
 class ExecutorCases:
+    def test_closure_confirmation_preserves_corrupt_registration(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        binding, (key,) = _retired(ledger_db, tmp_path, b"content")
+        plan = _approved(ledger_db, binding, key)
+        corruption = PayloadIdentityCorruptError("Unexpected namespace epoch")
+        with (
+            patch.object(closure, "require_ready_registration_on", autospec=True, side_effect=corruption),
+            pytest.raises(PayloadCommitUnknown) as raised,
+            durable_transaction(ledger_db, confirm=lambda conn: closure.matches_closure_on(conn, binding, plan)),
+        ):
+            pass
+        assert raised.value.__cause__ is corruption
+
     def test_confirm_exact_closure_page_before_issue(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         binding, (key,) = _retired(ledger_db, tmp_path, b"content")
         plan = _approved(ledger_db, binding, key)

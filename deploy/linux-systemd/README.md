@@ -46,7 +46,9 @@ sudo systemctl cat elspeth-web.service elspeth-enroll.service
 Review the effective units. Both must require the same two root-owned
 environment files. Supply the [Web settings](elspeth-web.env.example)
 and real secrets privately in `managed-web.env`. Leave database URLs
-unset and keep the chosen authentication provider fixed. In
+unset and keep the chosen authentication provider fixed. For local authentication
+with closed registration set `ELSPETH_WEB__AUTH_PROVIDER=local` and
+`ELSPETH_WEB__REGISTRATION_MODE=closed` before enrollment. In
 [activation.env](activation.env.example), assign a unique deployment ID
 of 1–64 ASCII letters, digits, underscores or hyphens. Keep generation 1
 for first enrollment. This file takes precedence for storage paths,
@@ -79,8 +81,39 @@ fi
 Expect the data directory at 0700 and local `data/auth.db`, if used, at
 0600 owned by Web. Expect the control directory and record to belong to
 `elspeth-enroll:elspeth-managed`. Confirm ordinary accounts cannot enter
-either private tree. Start with `sudo systemctl start elspeth-web.service`
-and check application readiness before admitting traffic.
+either private tree. Keep Web stopped through first-user setup.
+
+### First administrator with closed local registration
+
+For a new local-auth installation with registration closed, use the following
+reviewed transient units in an operator's Bash terminal after the ownership
+transfer. Use the intended administrator's username in both commands. Enter
+and confirm the password at the interactive prompt. Stop if either step fails.
+
+```bash
+managed_local_users=(
+  sudo systemd-run --wait --pty --collect
+  --uid=elspeth-managed --gid=elspeth-managed --working-directory=/opt/elspeth
+  --property=EnvironmentFile=/etc/elspeth/managed-web.env
+  --property=EnvironmentFile=/etc/elspeth/activation.env
+  --property=UMask=0077 --property=NoNewPrivileges=yes
+  --property=ProtectSystem=strict --property=ReadWritePaths=/var/lib/elspeth-managed
+  /opt/elspeth/.venv/bin/elspeth --managed composer users
+)
+"${managed_local_users[@]}" add alice &&
+  "${managed_local_users[@]}" bootstrap-admin local alice --note 'Initial installation'
+```
+
+Bootstrap checks that this is the first administrator. If setting an allowance,
+supply both `--quota-tokens-per-day` and `--quota-storage-bytes` on the
+bootstrap command. Otherwise omit both. Leave registration closed. Managed
+commands use the enrolled paths and environment. Omit path and URL overrides
+and `--env-file`. Managed mode excludes `composer users remove`.
+
+### Start and recover Web
+
+Start with `sudo systemctl start elspeth-web.service` and check application
+readiness before admitting traffic.
 
 The managed process holds its activation lease through server shutdown.
 Keep boot activation and external restarts disabled. Every exit, including
@@ -91,3 +124,71 @@ stays offline. Only after successful activation update the independent
 generation pin to the returned successor, verify restored ownership and
 access again, then start manually. Never derive the pin from restored
 data or the record. Enrollment is solely for first installation.
+Follow the [enrolled SQLite restore procedure](../../docs/runbooks/backup-and-recovery.md#restore-an-enrolled-sqlite-deployment)
+before moving any files. If activation's reply is lost, keep Web offline
+and confirm the same backup with the outgoing pin before updating
+`ELSPETH_ACTIVATION_GENERATION` in `/etc/elspeth/activation.env`.
+
+## Payload maintenance
+
+Review the [retirement effects and retry rules](../../docs/runbooks/database-maintenance.md#payload-retention).
+Web enrollment uses environment files. Purge also requires a complete pipeline
+settings file. For the paths above, install the following as
+`/opt/elspeth/managed-purge.yaml`, owned by `root:elspeth-managed`, mode 0640.
+Review the retention period before use. Purge reads the settings without
+running the example source or sink.
+
+```yaml
+landscape:
+  backend: sqlite
+  url: sqlite:////var/lib/elspeth-managed/data/runs/audit.db
+payload_store:
+  backend: filesystem
+  base_path: /var/lib/elspeth-managed/payloads
+  shared: false
+  retention_days: 90
+sources:
+  primary:
+    plugin: csv
+    on_success: output
+    options:
+      path: input.csv
+      schema: {mode: observed}
+      on_validation_failure: discard
+sinks:
+  output:
+    plugin: csv
+    on_write_failure: discard
+    options:
+      path: output.csv
+      schema: {mode: observed}
+```
+
+Drain traffic, stop Web and all other managed clients, then run this reviewed
+transient systemd unit from an operator's Bash shell. The system manager
+reads both private files in service order. The command runs as the owner
+of the Web stores, including local credentials.
+
+```bash
+sudo systemctl stop elspeth-web.service || exit 1
+managed_web_purge=(
+  sudo systemd-run --wait --pipe --collect --unit=elspeth-managed-purge
+  --uid=elspeth-managed --gid=elspeth-managed --working-directory=/opt/elspeth
+  --property=EnvironmentFile=/etc/elspeth/managed-web.env
+  --property=EnvironmentFile=/etc/elspeth/activation.env
+  --property=UMask=0077 --property=NoNewPrivileges=yes
+  --property=ProtectSystem=strict --property=ReadWritePaths=/var/lib/elspeth-managed
+  /opt/elspeth/.venv/bin/elspeth --managed purge --settings /opt/elspeth/managed-purge.yaml
+)
+"${managed_web_purge[@]}" --dry-run
+```
+
+Stop on any error. After reviewing the preview and confirming approval,
+run the following in the same shell. This skips the confirmation prompt.
+
+```bash
+"${managed_web_purge[@]}" --yes
+```
+
+Save the output and review the exit status and any outstanding work before
+restarting Web manually.

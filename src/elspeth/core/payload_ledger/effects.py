@@ -367,10 +367,12 @@ def _observe_mount(root_fd: int) -> MountObservation:
     raise PayloadBindingError("Unqualified local payload storage")
 
 
-def observe_mount(scope: ArbitrationScope) -> MountObservation:
-    """Observation alone does not qualify any filesystem or deployment."""
-    _require_exclusive(scope)
-    with _root(scope.binding) as root_fd:
+def observe_mount(binding: PayloadBinding) -> MountObservation:
+    """Sample the bound root without taking a purge preference ticket.
+
+    Every batch must verify this observation again under exclusive arbitration.
+    """
+    with _root(binding) as root_fd:
         return _observe_mount(root_fd)
 
 

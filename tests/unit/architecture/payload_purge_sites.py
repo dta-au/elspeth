@@ -910,8 +910,6 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
     ),
     # Validate effective settings before any managed pipeline opens the registered payload root.
     "managed.py": (("admit_pipeline_settings", "argument", "admit_pipeline_stores[1] = config.payload_store"),),
-    # Read only the journal mode of an enrolled SQLite database.
-    "core/sqlite_inspection.py": (("inspect_locked_files", "filesystem", "path.open('rb')"),),
     # Verified root, advisory sidecar only.
     "core/payload_ledger/liveness.py": (
         ("", "import", "elspeth.core.payload_ledger.provisioning._open_root"),

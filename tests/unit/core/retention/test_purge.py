@@ -44,8 +44,9 @@ from elspeth.core.landscape.schema import (
 )
 from elspeth.core.payload_ledger import retirement
 from elspeth.core.payload_ledger.discovery import PurgeCursor, dry_run_on
-from elspeth.core.payload_ledger.executor import PurgePass
+from elspeth.core.payload_ledger.executor import PurgePass, PurgeQualification
 from elspeth.core.payload_ledger.files import MissingPayloadError
+from elspeth.core.payload_ledger.liveness import LockMode
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.payload_ledger.semantics import PayloadEvidenceError, iter_attributions_on, require_complete_on
 from elspeth.core.retention.purge import PurgeManager
@@ -241,6 +242,8 @@ def test_corrupt_grade_aborts_before_effects_even_if_seat_release_fails(deployme
             deployment.purge(30)
         release.assert_called_once()
         assert raised.value.__notes__ == ["Purge disposition needs verification after OperationalError"]
+        assert raised.value.__context__ is release_error
+        assert isinstance(raised.value.__cause__, ValueError)
     else:
         with pytest.raises(AuditIntegrityError, match="grade"):
             deployment.purge(30)
@@ -250,6 +253,37 @@ def test_corrupt_grade_aborts_before_effects_even_if_seat_release_fails(deployme
         assert conn.scalar(select(runs_table.c.payloads_purged_at)) is None
         assert conn.scalar(select(payload_retirements_table.c.retirement_id)) is None
         assert conn.scalar(select(payload_permits_table.c.issuance_id)) is None
+
+
+@pytest.mark.parametrize("primary_type", [RuntimeError, AuditIntegrityError, KeyboardInterrupt])
+def test_purge_preserves_seat_release_integrity_error(deployment: RetentionLandscape, primary_type: type[BaseException]) -> None:
+    run = deployment.start("release-integrity")
+    ref = run.row(0, {"value": "retained"})
+    _finish(deployment, run)
+    primary = primary_type("retirement failed")
+    cleanup = AuditIntegrityError("contradictory seat membership")
+    expected, secondary = (cleanup, primary) if primary_type is RuntimeError else (primary, cleanup)
+    with (
+        patch.object(retirement, "retire_on", autospec=True, side_effect=primary),
+        patch.object(RunCoordinationRepository, "release_seat", autospec=True, side_effect=cleanup) as release,
+        pytest.raises(type(expected)) as raised,
+    ):
+        deployment.purge(30)
+    release.assert_called_once()
+    assert raised.value is expected
+    assert raised.value.__context__ is secondary
+    assert raised.value.__cause__ is secondary
+    assert deployment.store.exists(ref)
+
+
+def test_first_batch_uses_the_available_preference(deployment: RetentionLandscape) -> None:
+    # A mount probe must not take the only ticket and leave the actual work in cooldown.
+    with patch.object(PurgeQualification, "qualify", autospec=True, side_effect=PurgeQualification.qualify) as qualify:
+        result = deployment.purge(1)
+    assert result.batches
+    scopes = [call.args[1] for call in qualify.call_args_list]
+    assert scopes[0].ticket is not None
+    assert all(scope.lock_report.mode is LockMode.EXCLUSIVE for scope in scopes)
 
 
 class TestPublicPurge:

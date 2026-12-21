@@ -3857,7 +3857,12 @@ payload_store:
 | `backend` | string | `filesystem` | Storage backend |
 | `base_path` | path | `.elspeth/payloads` | Base path for filesystem backend |
 | `shared` | boolean | `false` | Set to `true` for a shared mount or if local visibility is uncertain. The CLI retries missing payload reads for a bounded interval and reports unresolved visibility as temporary. This setting grants no deletion authority. |
-| `retention_days` | int | `90` | Payload retention in days. Accepted, but has no effect in this release: payload purge is not available, so stored payloads are kept. |
+| `retention_days` | int | `90` | Positive whole days for explicit managed purge. Override with `--retention-days` for new work. |
+
+ELSPETH schedules no automatic cleanup. The Web setting
+`payload_store_retention_days` also requires a positive value but does not
+set the purge cutoff. For manual cleanup, [enroll before first use](../runbooks/database-maintenance.md#payload-retention)
+and keep `shared: false` on supported local storage. Purge refuses shared stores.
 
 ---
 

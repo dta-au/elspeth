@@ -97,7 +97,11 @@ a control the deployment requires is refused and changes nothing. In an
 admitted Sessions store, Composer conversations with tool calls recorded by an
 earlier release cannot show their transcript or continue; the pipeline, its
 YAML export and its runs stay readable. Composer reads saved graphs only in the
-current snapshot format, and payload purge is not available in this release.
+current snapshot format. Payload purge requires an enrolled single-host Linux deployment.
+There is no automatic cleanup. Before first use, review the
+[enrollment and purge procedure](docs/runbooks/database-maintenance.md#payload-retention).
+Once purge marks a run, you cannot resume it, copy its payloads for replay
+or restart its audit export, even if another run keeps the same bytes.
 See the [release notes](CHANGELOG.md) for the specific behaviour and upgrade
 actions.
 

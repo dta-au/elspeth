@@ -213,14 +213,13 @@ has no live-file fallback. Snapshot eligibility does not override checkpoint,
 graph, coordination, or external-effect admission. See the
 [resume runbook](../runbooks/resume-failed-run.md) for supported sources and limits.
 
-Payload purge is not available in this release: `elspeth purge` prints an
-error, exits non-zero and changes nothing, so payloads are retained. The
-[purge manager](../../src/elspeth/core/retention/purge.py) follows retained
-source-output dependencies, including the snapshot referenced by source-load
-metadata. Active/interrupted runs and retained outputs protect their required
-payloads. Corrupt dependency evidence refuses the affected purge; a failed
-child deletion keeps its discovery metadata available for retry. Reproducibility
-updates account for payloads already absent on an idempotent purge retry.
+[Managed purge](../runbooks/database-maintenance.md#payload-retention)
+retires eligible associations in the registered Landscape parent store.
+The ledger records the run mark before physical removal. Active and interrupted
+runs retain protection, so identical bytes can outlive a retired association.
+Once marked, a run cannot resume, supply payloads for replay or verification,
+or restart its audit export. Landscape retains hashes and lineage. Unfinished
+cleanup keeps its original cutoff across invocations.
 
 ### Replay, verification, and portable export
 

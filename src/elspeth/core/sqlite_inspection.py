@@ -7,6 +7,7 @@ ignore a WAL. It may contain the only copy of a committed transaction.
 
 from __future__ import annotations
 
+import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -16,27 +17,19 @@ _static_files: ContextVar[set[Path] | None] = ContextVar("static_sqlite_inspecti
 
 
 @contextmanager
-def inspect_locked_files(files: tuple[Path, ...], *, exclusive: bool) -> Iterator[None]:
+def inspect_locked_files(files: tuple[Path, ...], *, restore: bool = False) -> Iterator[None]:
     """Scope static reads to enrolled files through the last connection close."""
     static: set[Path] = set()
     for path in files:
         if not path.is_file() or path.is_symlink():
             raise ValueError("Expected an existing SQLite database for inspection")
-        wal = Path(f"{path}-wal")
-        shm = Path(f"{path}-shm")
-        if wal.is_file() and shm.is_file():
+        if _has_wal_frames(path):
+            if not restore:
+                raise ValueError("SQLite preview requires a checkpointed database")
+            # Restore must inspect the current authority, including committed
+            # frames. Leave it on the ordinary WAL-aware reader.
             continue
-        # Refuse an incomplete sidecar set rather than creating a missing
-        # file. A rollback-journal database uses neither WAL sidecar.
-        if wal.exists() or shm.exists() or Path(f"{path}-journal").exists():
-            raise ValueError("SQLite inspection requires a consistent sidecar set")
-        if exclusive:
-            static.add(path)
-        else:
-            with path.open("rb") as stream:
-                header = stream.read(20)
-            if not header.startswith(b"SQLite format 3\x00") or header[18:20] != b"\x01\x01":
-                raise ValueError("SQLite inspection requires live WAL sidecars or an idle deployment")
+        static.add(path)
     token = _static_files.set(static)
     try:
         yield
@@ -45,11 +38,30 @@ def inspect_locked_files(files: tuple[Path, ...], *, exclusive: bool) -> Iterato
         _static_files.reset(token)
 
 
+def _sidecar_size(path: Path, suffix: str) -> int | None:
+    try:
+        info = Path(f"{path}{suffix}").lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("Unexpected SQLite sidecar type")
+    return info.st_size
+
+
+def _has_wal_frames(path: Path) -> bool:
+    """Under the exclusive deployment lock an empty WAL holds no committed data."""
+    wal = _sidecar_size(path, "-wal")
+    shm = _sidecar_size(path, "-shm")
+    if _sidecar_size(path, "-journal") is not None or (wal is None) != (shm is None):
+        raise ValueError("Incomplete SQLite shutdown")
+    return wal is not None and wal > 0
+
+
 def static_sqlite_read(path: Path) -> bool:
     """Use only when opening a read-only connection inside the inspection."""
     static = _static_files.get()
     if not static or path.resolve() not in static:
         return False
-    if any(Path(f"{path}{suffix}").exists() for suffix in ("-wal", "-shm", "-journal")):
-        raise ValueError("Unexpected SQLite sidecars during offline inspection")
+    if _has_wal_frames(path):
+        raise ValueError("Unexpected WAL data during offline inspection")
     return True

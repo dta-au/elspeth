@@ -423,7 +423,9 @@ def _member_evidence_on(
             digest.state == PayloadDigestState.ACTIVE,
             digest.protection_hint == 1,
         )
-        .order_by(digest.sha256)
+        # The join equates both hashes. Ordering by the acquisition uses
+        # the attempt's key range even when a run has many other claims.
+        .order_by(acquired.sha256)
     )
     if lock:
         coverage = coverage.with_for_update(of=digests)
@@ -563,20 +565,20 @@ def seal_on(
             )
             if updated.rowcount != len(page):
                 raise PayloadAttemptError("Missing payload acquisition receipts")
-        for page in batched((member.sha256 for member in sealed), _PAGE, strict=False):
+        for claim_page in batched(((member.sha256, member.incarnation) for member in sealed), _PAGE, strict=False):
             updated = conn.execute(
                 claims.update()
                 .where(
                     claims.c.namespace == binding.namespace,
                     claims.c.attempt_id == pending.attempt_id,
-                    claims.c.sha256.in_(page),
+                    tuple_(claims.c.sha256, claims.c.incarnation).in_(claim_page),
                     claims.c.retirement_id.is_(None),
                     claims.c.protection_ended_by.is_(None),
                     claims.c.state == PayloadClaimState.PENDING,
                 )
                 .values(state=PayloadClaimState.SEALED)
             )
-            if updated.rowcount != len(page):
+            if updated.rowcount != len(claim_page):
                 raise PayloadAttemptError("Missing pending payload claims")
         updated = conn.execute(
             attempts.update()

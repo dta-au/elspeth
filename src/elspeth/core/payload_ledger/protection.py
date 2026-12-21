@@ -707,10 +707,13 @@ def require_unfrozen_on(conn: Connection, binding: PayloadBinding, versions: Ite
     """
     m = members.c
     p = permits.c
+    # Render the fixed states exactly as in the partial index. With bind
+    # parameters SQLite also visits every released member in the namespace.
+    frozen = tuple(literal(state, type_=String, literal_execute=True) for state in FROZEN_MEMBER_STATES)
     for page in batched(versions, 100, strict=False):
         blocked = select(m.work_id).where(
             m.namespace == binding.namespace,
-            m.state.in_(FROZEN_MEMBER_STATES),
+            m.state.in_(frozen),
             tuple_(m.sha256, m.incarnation).in_(page),
         )
         issued = select(p.issuance_id).where(

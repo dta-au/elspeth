@@ -64,6 +64,10 @@ _PAGE = 100
 _PIN_DURATION = timedelta(minutes=5)
 
 
+class ImportPending(PayloadPinError):
+    """The original pin remains unreleased and no acceptance has committed."""
+
+
 def _publication_id(holder: HolderKey) -> str:
     return stable_hash(("share", holder.holder_id, str(holder.generation)))
 
@@ -433,8 +437,12 @@ class ShareGrants:
             if pin.holder != grant.holder:
                 raise PayloadPinError("Import is outside this share")
             rows = conn.execute(select(imports).where(or_(i.import_id == import_id, i.destination_id == destination_id)).limit(2)).all()
-            if not rows and pins.matches_release_on(conn, pin):
-                return None
+            if not rows:
+                if pins.matches_release_on(conn, pin):
+                    return None
+                if pins.matches_pin_on(conn, pin):
+                    # Elapsed time alone cannot settle the original pin.
+                    raise ImportPending("Shared import awaits acceptance or pin release")
             if len(rows) != 1:
                 raise PayloadPinError("Expected one exact acceptance or a committed release")
             receipt = ImportAcceptance(import_id, import_id, destination_id, manifest_hash, _utc(rows[0].accepted_at))

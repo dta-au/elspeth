@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from sqlalchemy import select
 
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import canonical_json, stable_hash
 from elspeth.contracts.payload_identity import HolderKey, PayloadAssociation, PayloadHolderKind, PayloadRunMode
 from elspeth.core.landscape.execution.node_payloads import node_writer
@@ -132,7 +133,10 @@ class SinkPayloads:
     """Prepare by digest, then bind to the final dense ordinal assigned under the stream lock."""
 
     store: RunPayloadStore
-    holds: dict[str, JournalHold]
+    holds: Mapping[str, JournalHold]
+
+    def __post_init__(self) -> None:
+        freeze_fields(self, "holds")
 
     @classmethod
     def acquire(

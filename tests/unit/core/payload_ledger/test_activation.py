@@ -320,12 +320,74 @@ def test_cold_restore_retries_after_successor_record_write_interruption(tmp_path
     assert component_digest(tmp_path) == ready
     with pytest.raises(ActivationError, match="offline"):
         target.require_active()
+    with pytest.raises(ActivationError):
+        target.confirm_restored(backup)
     with target.restore(backup) as resumed:
         successor = resumed.activate()
     assert successor == replace(target, generation=2)
     successor.require_active()
     assert not Path(f"{database}-shm").exists()
     assert not Path(f"{database}-wal").exists()
+
+
+def test_lost_activation_reply_requires_exact_completed_successor(tmp_path: Path) -> None:
+    outgoing = _enroll(tmp_path)
+    source = tmp_path / "backup"
+    _enroll(source)
+    database, root = tmp_path / "landscape.db", tmp_path / "payloads"
+    backup = BackupSet(
+        backup_id="selected", landscape=component_digest(source / database.name), payloads=component_digest(source / root.name)
+    )
+    write = activation._Control.write
+
+    def lose_reply(control: activation._Control, record: activation._Record, *, successor: ActivationTarget) -> None:
+        write(control, record, successor=successor)
+        raise InterruptedError("lost acknowledgement")
+
+    with outgoing.restore(backup) as operation:
+        for path in (database, root):
+            path.rename(tmp_path / f"old-{path.name}")
+            (source / path.name).rename(path)
+        operation.complete("landscape")
+        operation.complete("payloads")
+        with patch.object(activation._Control, "write", lose_reply), pytest.raises(InterruptedError, match="lost acknowledgement"):
+            operation.activate()
+
+    installed = component_digest(tmp_path)
+    published = outgoing.record_path.stat()
+    with pytest.raises(ActivationError):
+        outgoing.require_active()
+    for wrong in (backup.model_copy(update={"backup_id": "other"}), backup.model_copy(update={"landscape": "0" * 64})):
+        with pytest.raises(ActivationError):
+            outgoing.confirm_restored(wrong)
+    with pytest.raises(ActivationError):
+        replace(outgoing, deployment_id="unrelated").confirm_restored(backup)
+    successor = outgoing.confirm_restored(backup, passphrase=None)
+    assert successor == replace(outgoing, generation=outgoing.generation + 1)
+    assert outgoing.confirm_restored(backup) == successor
+    with successor.launch(), pytest.raises(ActivationError):
+        outgoing.confirm_restored(backup)
+    assert component_digest(tmp_path) == installed
+    assert os.path.samestat(published, outgoing.record_path.stat())
+
+    extra = root / "changed"
+    extra.write_bytes(b"later write")
+    with pytest.raises(ActivationError):
+        outgoing.confirm_restored(backup)
+    extra.rename(tmp_path / "preserved")
+    database.rename(tmp_path / "installed.db")
+    database.write_bytes(b"changed")
+    with pytest.raises(ActivationError):
+        outgoing.confirm_restored(backup)
+    database.rename(tmp_path / "preserved.db")
+    (tmp_path / "installed.db").rename(database)
+    with successor.restore(backup) as later:
+        later.complete("landscape")
+        later.complete("payloads")
+        next_target = later.activate()
+    assert successor.confirm_restored(backup) == next_target
+    with pytest.raises(ActivationError):
+        outgoing.confirm_restored(backup)
 
 
 def test_rejected_installed_drain_can_be_checked_again_without_changing_the_backup(tmp_path: Path) -> None:

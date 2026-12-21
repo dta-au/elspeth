@@ -7,6 +7,7 @@ a fresh write transaction, caller authority and locked namespace validation.
 from __future__ import annotations
 
 import math
+import re
 import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -91,7 +92,21 @@ def _contention(exc: OperationalError, db: LandscapeDB) -> bool:
         return False
     # Both supported PostgreSQL dialects expose these driver exception types.
     errors = db.engine.dialect.loaded_dbapi.errors
-    return isinstance(exc.orig, (errors.LockNotAvailable, errors.DeadlockDetected))
+    if isinstance(exc.orig, (errors.LockNotAvailable, errors.DeadlockDetected)):
+        return True
+    if not isinstance(exc.orig, errors.QueryCanceled):
+        return False
+    # A queue can consume several per-lock budgets in one FOR UPDATE.
+    # 57014 also covers user cancellation. Only recognise the server's
+    # exact C-locale timeout and namespace row-lock diagnostics. Propagate
+    # translated, missing or unfamiliar evidence as the original error.
+    diag = exc.orig.diag
+    return (
+        diag.sqlstate == "57014"
+        and diag.message_primary == "canceling statement due to statement timeout"
+        and isinstance(diag.context, str)
+        and re.fullmatch(r'while locking tuple \([0-9]+,[0-9]+\) in relation "payload_namespaces"', diag.context) is not None
+    )
 
 
 _CONFIRMATION = "elspeth_payload_confirmation_budget"

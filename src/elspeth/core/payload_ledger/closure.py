@@ -41,7 +41,7 @@ from elspeth.core.landscape.schema import payload_reservations_table as reservat
 from elspeth.core.landscape.schema import payload_retirements_table as retirements
 from elspeth.core.landscape.schema import payload_topology_table as topology
 from elspeth.core.landscape.schema import payload_work_table as work
-from elspeth.core.payload_ledger.binding import recheck_payload_binding
+from elspeth.core.payload_ledger.binding import PayloadBindingError, recheck_payload_binding
 from elspeth.core.payload_ledger.protection import (
     PayloadProtectionError,
     ProtectionState,
@@ -296,7 +296,7 @@ def matches_closure_on(conn: Connection, binding: PayloadBinding, plan: ClosureP
         return False
     try:
         require_ready_registration_on(conn, binding)
-    except PayloadLedgerError:
+    except PayloadBindingError:
         return False
     row = conn.execute(select(work).where(work.c.namespace == binding.namespace, work.c.work_id == plan.work_id)).mappings().one_or_none()
     terminal = plan.state in (PayloadWorkState.WITHDRAWN, PayloadWorkState.COMPLETE)

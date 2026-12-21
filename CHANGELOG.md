@@ -17,7 +17,7 @@ store, Composer conversations with tool calls recorded by an earlier release
 cannot show their transcript or continue in this release; the pipeline, its
 YAML export and its runs stay readable. Composer reads saved graphs only in the
 current snapshot format, and this release does not migrate stored graphs.
-Payload purge is not available in this release. The session epoch moves to 82
+Payload purge requires explicit enrollment. The session epoch moves to 82
 and the Landscape epoch moves to 53. Preserve both old stores with the
 application that recorded them and provision new stores. Earlier releases
 refuse stores created by 0.8.21. Resuming a run
@@ -172,7 +172,18 @@ or an image.
 - If a pipeline in an admitted Sessions store contains a review of a control that an earlier Composer version added automatically, operations on that pipeline return HTTP 409 (`session_conversation_earlier_release`). This affects messages, review decisions, proposal acceptance, validation, execution, approval requests, prompt file saves, YAML export, library publication, marking the session ready for review and the audit-readiness view. Forking, reverting and attesting a review return HTTP 409 when the selected version holds such a review. Sending a message and reverting are also refused while such a review awaits a decision. Start a new session to continue. This release does not migrate those reviews.
 - SQLite databases ELSPETH writes now use full synchronous commits, so SQLite writes may be slower on slow disks. A sessions database that cannot be set to full sync refuses to start, naming the setting. The Azure Container Apps acceptance checks accept PostgreSQL database URLs only. Full sync changes no stored data.
 - This release does not migrate or clean up records stored by earlier releases. These upgrade notes list the stored records it refuses.
-- Payload purge is not available in this release. `elspeth purge` prints an error, exits 1 and changes nothing, whatever options are given; its earlier options are no longer listed. Remove or disable scheduled purge jobs. Stored payloads are kept: `payload_store.retention_days` and the web setting `payload_store_retention_days` are still accepted but have no effect, so plan payload storage accordingly. The audit-readiness Retention row and the Explain narrative state that payload purge is not available instead of showing a retention period. Library callers: `PurgeManager.purge_payloads` raises `PurgeUnavailableError`, and `elspeth.core.retention` no longer re-exports `PurgeManager` or `PurgeResult`.
+- **Replace directory-based purge jobs.** Disable old jobs before upgrading.
+  [Enroll a fresh deployment](docs/runbooks/database-maintenance.md#payload-retention)
+  before its first run if you need purge. Shared storage is excluded. Use
+  `elspeth --managed purge --settings settings.yaml --dry-run` to preview.
+  Both retention settings require positive days. Only the pipeline's
+  `payload_store.retention_days` sets the default cutoff. Cleanup is manual.
+  Library callers must use the deployment-bound API in `elspeth.core.retention.purge`.
+- **Finish exports before retiring payloads.** Once purge marks an expired
+  run, ELSPETH refuses resume, copying payloads for replay or verification,
+  and restarting the audit export. Another holder can keep the same bytes.
+  An interrupted export may require a new run from the original source.
+  Check partial progress before retrying. Pending work keeps its original cutoff.
 - A Dataverse write already recorded as UNKNOWN before upgrading stays UNKNOWN when its run is resumed. Start a new run of the affected pipeline to perform the write.
 - A sink that declares `FreshMemberReconcileCapability` must implement `reconcile_fresh_member_effect`. Preflight refuses a sink that does not, before the run starts.
 - CI no longer runs on pushes to `release/**`. A release pull request into main runs CI when it is marked ready for review or labelled `ci:run-release`. The required `CI Success` check fails unless every gating job succeeded, and required checks test the exact head commit they report on. Runtime behaviour does not change.

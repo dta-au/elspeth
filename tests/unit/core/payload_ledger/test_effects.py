@@ -129,7 +129,7 @@ def _temp(scope: ArbitrationScope, pending: PendingAttempt) -> effects.TempClean
 
 def _local(scope: ArbitrationScope) -> effects.LocalQualification:
     # Approval is limited to this fixture's disposable root and active scope.
-    return effects.LocalQualification(scope=scope, mount=effects.observe_mount(scope))
+    return effects.LocalQualification(scope=scope, mount=effects.observe_mount(scope.binding))
 
 
 def test_cleanup_requires_committed_exact_invalidation_and_handles_late_temp(scope: ArbitrationScope, canonical: Path) -> None:

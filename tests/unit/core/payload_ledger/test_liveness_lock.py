@@ -141,6 +141,34 @@ def test_monotonic_budget(binding: PayloadBinding, available: bool) -> None:
         assert result.wait_seconds == sum(delays)
 
 
+@pytest.mark.parametrize(("setup", "remaining"), [(0.125, 0.125), (0.375, 0.0)])
+def test_identity_check_uses_the_same_advisory_budget(binding: PayloadBinding, setup: float, remaining: float) -> None:
+    now = 10.0
+    verify = liveness._verify_identity
+    waits: list[float] = []
+
+    def check(fd: int, target: PayloadBinding) -> None:
+        nonlocal now
+        verify(fd, target)
+        now += setup
+
+    def advance(seconds: float) -> None:
+        nonlocal now
+        waits.append(seconds)
+        now += seconds
+
+    with (
+        patch.object(liveness, "monotonic", lambda: now),
+        patch.object(liveness, "_verify_identity", check),
+        patch.object(liveness, "sleep", advance),
+        patch.object(fcntl, "flock", side_effect=BlockingIOError(errno.EAGAIN, "busy")),
+        liveness_lock(binding, LockMode.SHARED, budget_seconds=0.25, retry_seconds=0.5) as result,
+    ):
+        assert result.fallback is AdvisoryFallback.TIMEOUT
+        assert result.attempts == 1
+        assert waits == ([remaining] if remaining else [])
+
+
 def test_stable_inode(binding: PayloadBinding) -> None:
     """Check repeated entries preserve an open inode and its contents, without claiming crash durability."""
     path = binding.root / LOCK
@@ -246,22 +274,26 @@ def test_integer_intervals(binding: PayloadBinding) -> None:
         assert result.attempts == 1
 
 
-@pytest.mark.parametrize("existing", [False, True], ids=["dangling", "regular"])
-def test_symlink_lock_open_fallback(binding: PayloadBinding, existing: bool) -> None:
+@pytest.mark.parametrize("target_kind", ["dangling", "regular", "provisioned"])
+def test_symlink_lock_open_fallback(binding: PayloadBinding, target_kind: str) -> None:
     """Check local OPEN fallback and target preservation, without testing concurrent replacement."""
     target = binding.root.with_name("target")
-    if existing:
-        target.write_bytes(b"marker")
-    original = target.stat() if existing else None
-    (binding.root / LOCK).unlink()
-    (binding.root / LOCK).symlink_to(target)
+    lock = binding.root / LOCK
+    if target_kind == "provisioned":
+        lock.rename(target)
+    else:
+        lock.unlink()
+        if target_kind == "regular":
+            target.write_bytes(b"marker")
+    original = target.stat() if target_kind != "dangling" else None
+    lock.symlink_to(target)
     with patch.object(fcntl, "flock", wraps=fcntl.flock) as flock, liveness_lock(binding, LockMode.SHARED, budget_seconds=0) as result:
         assert result.fallback is AdvisoryFallback.OPEN
         assert result.attempts == 0
         flock.assert_not_called()
     if original is not None:
         assert os.path.samestat(original, target.stat())
-        assert target.read_bytes() == b"marker"
+        assert target.read_bytes() == (lock_bytes(binding.store_id, binding.root_id) if target_kind == "provisioned" else b"marker")
     else:
         assert not target.exists()
 

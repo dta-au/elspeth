@@ -223,11 +223,7 @@ def _check_manager(tree: ast.Module) -> None:
     ]
     execution = launched[2:]
     assert len(execution) == 4
-    observe = _with(
-        execution[0],
-        "arbitrate(self._db, binding, LockMode.EXCLUSIVE, limits=_POLICY.arbitration, deadline=_LOCAL.deadline(), owner_id=actor_id) as scope",
-    )
-    assert _single(observe) == "mount = effects.observe_mount(scope)"
+    assert ast.unparse(execution[0]) == "mount = effects.observe_mount(binding)"
     _guard(
         execution[1],
         "supervisor is not None and (type(supervisor) is not LocalSupervisor or "
@@ -260,7 +256,7 @@ def test_manager_admits_preview_and_qualified_execution() -> None:
         ("return binding, cutoff", "return other, cutoff"),
         ("active.require_inspection()", "pass"),
         ("activation_id = active.activation_id", "activation_id = other.activation_id"),
-        ("LockMode.EXCLUSIVE", "LockMode.SHARED"),
+        ("effects.observe_mount(binding)", "effects.observe_mount(other)"),
         ("not supervisor.matches", "supervisor.matches"),
         ("storage=effects.StorageProfile.LOCAL", "storage=other"),
         ("qualification=qualification", "qualification=None"),
@@ -296,6 +292,7 @@ def _check_cli(entry: ast.FunctionDef) -> None:
     _check_cli_options(entry)
     body = _body(entry)
     assert {ast.unparse(item) for item in body[:-4]} == {
+        "import sqlite3",
         "from sqlalchemy.exc import SQLAlchemyError",
         "from elspeth.cli_helpers import resolve_audit_passphrase",
         "from elspeth.cli_purge import report_preview, report_purge, stop_after_disposition",
@@ -312,7 +309,7 @@ def _check_cli(entry: ast.FunctionDef) -> None:
     assert attempt.handlers and all(isinstance(handler.body[-1], ast.Raise) for handler in attempt.handlers)
     assert len(attempt.body) == 2 and ast.unparse(attempt.body[0]) == "target = activation_target()"
     lease = _with(attempt.body[1], "target.launch(inspect_only=dry_run) as active")
-    assert len(lease) == 12
+    assert len(lease) == 10
     assert ast.unparse(lease[0]) == "config = load_settings(settings)"
     assert ast.unparse(lease[1]) == "store = config.payload_store"
     _guard(lease[2], "store.shared or store.backend != 'filesystem'")
@@ -322,11 +319,15 @@ def _check_cli(entry: ast.FunctionDef) -> None:
         "url = config.landscape.url",
         "active.require_landscape(url)",
     ]
-    assert [ast.unparse(stmt) for stmt in lease[8:10]] == [
+    setup = lease[8]
+    assert isinstance(setup, ast.Try) and not setup.orelse and not setup.finalbody
+    assert len(setup.handlers) == 1 and isinstance(setup.handlers[0].body[-1], ast.Raise)
+    assert len(setup.body) == 3
+    assert [ast.unparse(stmt) for stmt in setup.body[:2]] == [
         "passphrase = resolve_audit_passphrase(config.landscape)",
         "active.verify_existing(landscape_url=url, passphrase=passphrase)",
     ]
-    web = lease[10]
+    web = setup.body[2]
     assert isinstance(web, ast.If) and ast.unparse(web.test) == "active.has_web_stores" and not web.orelse
     assert [ast.unparse(stmt) for stmt in web.body] == [
         "from elspeth.web.managed_launch import admit_managed_web",
@@ -339,7 +340,7 @@ def _check_cli(entry: ast.FunctionDef) -> None:
     assert isinstance(confirm, ast.Call) and ast.unparse(confirm.func) == "typer.confirm"
     assert [ast.unparse(keyword) for keyword in confirm.keywords] == ["default=False", "abort=True"]
 
-    database = _with(lease[11], "LandscapeDB.from_url(url, passphrase=passphrase, create_tables=False, read_only=dry_run) as db")
+    database = _with(lease[9], "LandscapeDB.from_url(url, passphrase=passphrase, create_tables=False, read_only=dry_run) as db")
     assert len(database) == 4
     assert ast.unparse(database[0]) == "binding = ready_binding(db, store)"
     assert ast.unparse(database[1]) == "manager = PurgeManager(db, FilesystemPayloadStore.open_existing(binding))"

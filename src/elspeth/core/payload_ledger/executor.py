@@ -19,6 +19,7 @@ from uuid import uuid4
 
 from sqlalchemy import Connection, and_, select
 
+from elspeth.contracts import errors as contract_errors
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, mint_worker_id
 from elspeth.contracts.errors import RunLeadershipLostError, WriteLockHeldError
 from elspeth.contracts.hashing import is_lower_sha256_hex
@@ -94,6 +95,7 @@ class PurgeQualification:
 
     def qualify(self, scope: ArbitrationScope) -> effects.LocalQualification:
         self.require_target(scope.db, scope.binding)
+        effects._require_exclusive(scope)
         local = effects.LocalQualification(scope=scope, mount=self.mount)
         with effects._root(scope.binding) as fd:
             effects._require_local(scope, fd, local)
@@ -996,8 +998,17 @@ class _Batch:
             interrupted = self.request_id
             try:
                 self._finish_after_yield()
-            except Exception as cleanup:
-                primary.add_note(f"Purge disposition needs verification after {type(cleanup).__name__}")
+            except contract_errors.TIER_1_ERRORS as integrity:
+                # Surface corruption ahead of an ordinary failure. Preserve
+                # process control and the first integrity failure otherwise.
+                if isinstance(primary, Exception) and not isinstance(primary, contract_errors.TIER_1_ERRORS):
+                    raise integrity from primary if integrity.__cause__ is None else integrity.__cause__
+                raise primary from integrity if primary.__cause__ is None else primary.__cause__
+            except Exception as cleanup_error:
+                primary.add_note(f"Purge disposition needs verification after {type(cleanup_error).__name__}")
+                # Retain the cleanup exception as context without replacing
+                # the original cause of the failed operation.
+                raise primary from cleanup_error if primary.__cause__ is None else primary.__cause__
             else:
                 # A deadline can expire between COMMIT and confirmation. Only
                 # the joined issuer's fresh, exact receipt can resolve that gap.

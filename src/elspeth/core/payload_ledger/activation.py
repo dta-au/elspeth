@@ -263,7 +263,20 @@ class _Control:
     target: ActivationTarget
     directory: int
     provisioning: bool = False
-    exclusive: bool = False
+
+    def require_idle(self, record: _Record) -> None:
+        """Upgrade for an offline SQLite inspection and recheck after the lock conversion."""
+        import fcntl
+
+        try:
+            fcntl.flock(self.directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ActivationError("SQLite preview requires an idle deployment. Please stop all managed clients and retry.") from exc
+        except OSError as exc:
+            raise ActivationError("Cannot lock the deployment for inspection") from exc
+        # A shared-to-exclusive conversion can briefly drop the old lock.
+        if self.read() != record:
+            raise ActivationError("Deployment activation changed before inspection")
 
     def read(self, *, initial: bool = False) -> _Record | None:
         try:
@@ -320,7 +333,7 @@ class _Control:
 
 
 @contextmanager
-def _lock(target: ActivationTarget, *, exclusive: bool = False, provision: bool = False, inspect_only: bool = False) -> Iterator[_Control]:
+def _lock(target: ActivationTarget, *, exclusive: bool = False, provision: bool = False) -> Iterator[_Control]:
     """The directory is never replaced. Serialise cold writers without dropping the lifetime lock."""
     with ExitStack() as stack:
         try:
@@ -332,23 +345,16 @@ def _lock(target: ActivationTarget, *, exclusive: bool = False, provision: bool 
             mode = os.fstat(directory).st_mode
             if mode & stat.S_IWOTH or (mode & stat.S_ISGID and mode & stat.S_IWGRP):
                 raise ActivationError("Only the operator may replace activation records")
-            if inspect_only and not exclusive:
-                # A running service holds a shared lock. Its WAL must stay
-                # visible. With no service, pin the cold files until close.
-                try:
-                    fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    exclusive = True
-                except BlockingIOError:
-                    fcntl.flock(directory, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            else:
-                fcntl.flock(directory, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+            fcntl.flock(directory, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
             if provision:
                 writer = os.open(".provision", os.O_RDONLY | os.O_NOFOLLOW | os.O_CREAT | os.O_NONBLOCK, 0o600, dir_fd=directory)
                 stack.enter_context(_owned_fd(writer))
                 fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ActivationError("Deployment control in use. Wait for the current operation to finish and retry.") from exc
         except (ImportError, OSError) as exc:
             raise ActivationError("Deployment control unavailable or in use") from exc
-        control = _Control(target, directory, provision, exclusive)
+        control = _Control(target, directory, provision)
         try:
             yield control
         finally:
@@ -377,12 +383,22 @@ class ActivationTarget:
     @contextmanager
     def launch(self, *, inspect_only: bool = False) -> Iterator[ActiveDeployment]:
         """Hold until all clients, including background work, have stopped."""
-        with _lock(self, inspect_only=inspect_only) as control:
+        with _lock(self) as control:
             record = control.read()
             if record is None or record.state != "ACTIVE":
                 raise ActivationError("Deployment is offline")
             if inspect_only:
-                with inspect_locked_files(record.stores.sqlite_files(), exclusive=control.exclusive):
+                files = record.stores.sqlite_files()
+                if files:
+                    control.require_idle(record)
+                with ExitStack() as inspection:
+                    try:
+                        inspection.enter_context(inspect_locked_files(files))
+                    except (ValueError, OSError) as exc:
+                        raise ActivationError(
+                            "SQLite preview requires a cleanly shut down deployment. Verify the stores, "
+                            "stop all managed clients and retry. Preserve any journal and WAL files."
+                        ) from exc
                     yield ActiveDeployment(self, record, control)
             else:
                 yield ActiveDeployment(self, record)
@@ -391,6 +407,28 @@ class ActivationTarget:
         """Read a fresh snapshot. A managed service must retain launch() as well."""
         with self.launch() as active:
             return active
+
+    def confirm_restored(self, backup: BackupSet, *, passphrase: str | None = None) -> ActivationTarget:
+        """Recover a lost activate() reply before restarting any clients.
+
+        Derive the only possible successor from the operator's outgoing pin.
+        Do not select a recovery set, replace files or advance the generation.
+        """
+        successor = replace(self, generation=self.generation + 1)
+        with _lock(successor, exclusive=True) as control:
+            record = control.read()
+            if (
+                record is None
+                or record.state != "ACTIVE"
+                or record.restore is None
+                or record.restore.generation != self.generation
+                or type(backup) is not BackupSet
+                or record.restore.backup != backup
+            ):
+                raise ActivationError("No completed activation for this deployment and recovery set")
+            if _verify_installation(record.stores, record.restore, passphrase=passphrase) != record.identity:
+                raise ActivationError("Unable to verify the restored deployment")
+            return successor
 
     @contextmanager
     def restore(self, backup: BackupSet, *, passphrase: str | None = None) -> Iterator[RestoreOperation]:
@@ -599,7 +637,7 @@ def _inspect(stores: _Stores, *, url: str | None = None, passphrase: str | None,
 def _inspect_restore(stores: _Stores, *, passphrase: str | None) -> _Identity:
     """Inspect only Landscape under the exclusive restore lock, preserving a retryable installation."""
     try:
-        with inspect_locked_files((Path(stores.landscape),), exclusive=True):
+        with inspect_locked_files((Path(stores.landscape),), restore=True):
             return _inspect(stores, passphrase=passphrase, require_drained=True)
     except (OSError, ValueError) as exc:
         raise ActivationError("Cannot inspect the restore Landscape") from exc
@@ -664,6 +702,15 @@ def _verify_component(role: _Role, path: Path, expected: str) -> None:
         raise ActivationError("Installed component differs from the selected backup")
 
 
+def _verify_installation(stores: _Stores, proof: _Restore, *, passphrase: str | None) -> _Identity:
+    components = stores.components(proof.backup)
+    if components.keys() != set(proof.completed):
+        raise ActivationError("Incomplete deployment restore")
+    for role, (path, expected) in components.items():
+        _verify_component(role, path, expected)
+    return _inspect_restore(stores, passphrase=passphrase)
+
+
 @dataclass(slots=True)
 class RestoreOperation:
     """Valid only while the operator holds the exclusive deployment lock."""
@@ -694,12 +741,7 @@ class RestoreOperation:
     def activate(self) -> ActivationTarget:
         """Require every completion and reverify the entire installed set."""
         proof = self._current()
-        components = self._record.stores.components(proof.backup)
-        if components.keys() != set(proof.completed):
-            raise ActivationError("Incomplete deployment restore")
-        for role, (path, expected) in components.items():
-            _verify_component(role, path, expected)
-        identity = _inspect_restore(self._record.stores, passphrase=self._passphrase)
+        identity = _verify_installation(self._record.stores, proof, passphrase=self._passphrase)
         successor = replace(self._control.target, generation=proof.generation + 1)
         active = self._record.model_copy(update={"state": "ACTIVE", "generation": successor.generation, "identity": identity})
         self._control.write(active, successor=successor)

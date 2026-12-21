@@ -103,6 +103,7 @@ class JournalDelivery:
     engine: Engine
     tickets: list[JournalTicket] = field(default_factory=list)
     journal: LandscapeJournal | None = None
+    sqlite_errors: tuple[type[Exception], ...] = ()
 
 
 _delivery: ContextVar[JournalDelivery | None] = ContextVar("journal_delivery", default=None)
@@ -122,7 +123,7 @@ def defer_journal_delivery(engine: Engine) -> Iterator[JournalDelivery]:
     finally:
         _delivery.reset(token)
     if delivery.journal is not None:
-        delivery.journal._deliver_committed(delivery.tickets)
+        delivery.journal._deliver_committed(delivery.tickets, sqlite_errors=delivery.sqlite_errors)
 
 
 @dataclass(frozen=True, slots=True)
@@ -302,8 +303,14 @@ class LandscapeJournal:
 
         def committed_do_commit(dbapi_connection: Any) -> None:
             pending = dbapi_connection.info.pop(_PENDING_BATCH_IDS_KEY, ())
+            sqlite_errors: tuple[type[Exception], ...] = ()
             try:
                 if pending:
+                    # SQLCipher uses the pysqlite dialect but raises its own DBAPI
+                    # errors. Keep the classes, never the connection, for deferred delivery.
+                    if self._dialect_name == "sqlite":
+                        raw = dbapi_connection.driver_connection
+                        sqlite_errors = (raw.OperationalError, raw.InterfaceError)
                     with closing(dbapi_connection.cursor()) as cursor:
                         self._require_durable_commit(dbapi_connection, cursor)
                 original_do_commit(dbapi_connection)
@@ -317,9 +324,10 @@ class LandscapeJournal:
             delivery = _delivery.get()
             if delivery is not None and delivery.engine is engine:
                 delivery.journal = self
+                delivery.sqlite_errors = sqlite_errors
                 delivery.tickets.extend(tickets)
                 return
-            self._deliver_committed(tickets, dbapi_connection)
+            self._deliver_committed(tickets, dbapi_connection, sqlite_errors=sqlite_errors)
 
         engine.dialect.do_commit = committed_do_commit  # type: ignore[method-assign]
         event.listen(engine, "after_cursor_execute", self._after_cursor_execute)
@@ -478,17 +486,27 @@ class LandscapeJournal:
     # After this many consecutive failures, disable until next success
     _MAX_CONSECUTIVE_FAILURES = 5
 
-    def _deliver_committed(self, tickets: Sequence[JournalTicket], connection: Any = None) -> None:
+    def _deliver_committed(
+        self, tickets: Sequence[JournalTicket], connection: Any = None, *, sqlite_errors: tuple[type[Exception], ...]
+    ) -> None:
         """An operational drain failure must never prompt replay of committed work."""
         if self._engine is None or self._dialect_do_commit is None:
             raise RuntimeError("LandscapeJournal must be attached before delivery")
         driver = self._engine.dialect.loaded_dbapi
+        delivery_errors: tuple[type[Exception], ...] = (
+            *sqlite_errors,
+            driver.OperationalError,
+            driver.InterfaceError,
+            sa_exc.OperationalError,
+            sa_exc.InterfaceError,
+            sa_exc.TimeoutError,
+        )
         try:
             if connection is None:
                 self.drain_page()
             else:
                 self._drain_committed_outbox(connection, self._dialect_do_commit)
-        except (driver.OperationalError, driver.InterfaceError, sa_exc.OperationalError, sa_exc.InterfaceError, sa_exc.TimeoutError) as exc:
+        except delivery_errors as exc:
             logger.error(
                 "journal_outbox_delivery_unknown",
                 owner=self._owner_key,

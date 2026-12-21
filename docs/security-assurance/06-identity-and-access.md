@@ -673,11 +673,9 @@ into a new session of their own (ADR-022 D9).
 - **Expiry.** The owner picks 1, 7 or 30 days for each link, up to
   `shareable_link_lifetime_seconds` (default 30 days), which is the maximum;
   the server refuses a longer lifetime. An expired link stops working for
-  viewing and import alike. Nothing in the web application deletes stored
-  snapshots or frozen files. New shares use `<web payload store base>/shares`;
-  an imported copy is unaffected by expiry. Pre-change links fall back to the
-  parent store. Payload purge is not available in this release, so payloads in
-  the parent store are retained.
+  viewing and import alike. Expiry leaves imported copies intact.
+  Share grants refer to `<web payload store base>/shares`, separate from the
+  Landscape parent store targeted by purge. Old links stop working at upgrade.
 - **Revocation.** Rotating `shareable_link_signing_key` invalidates every
   outstanding link at once. Copies already imported are separate sessions and
   are not affected. The deployment records its treatment of link
