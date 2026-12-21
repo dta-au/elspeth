@@ -18,11 +18,10 @@ import ast
 import dataclasses
 from pathlib import Path
 
-from tests.helpers.tree_gate import iter_gate_sources
-
 from elspeth.contracts.identity import TokenInfo
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.core.landscape import schema
+from tests.helpers.tree_gate import iter_gate_sources
 
 SRC_ROOT = Path(__file__).resolve().parents[3] / "src" / "elspeth"
 

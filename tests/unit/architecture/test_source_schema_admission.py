@@ -6,6 +6,7 @@ import ast
 from pathlib import Path
 
 import pytest
+
 from tests.helpers.tree_gate import iter_gate_sources
 
 ROOT = Path(__file__).parents[3]

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+
 from tests.helpers.tree_gate import iter_gate_files
 
 _SRC = Path(__file__).resolve().parents[3] / "src"

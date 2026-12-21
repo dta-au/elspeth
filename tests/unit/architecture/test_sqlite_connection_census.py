@@ -17,6 +17,7 @@ from typing import Literal
 from urllib.parse import parse_qs
 
 import pytest
+
 from tests.helpers.tree_gate import iter_gate_sources
 
 _SRC = Path(__file__).resolve().parents[3] / "src" / "elspeth"

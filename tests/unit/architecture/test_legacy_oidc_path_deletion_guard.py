@@ -29,9 +29,8 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-from tests.helpers.tree_gate import iter_gate_sources
-
 from elspeth.web.config import WebSettings
+from tests.helpers.tree_gate import iter_gate_sources
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SRC_ROOT = REPO_ROOT / "src" / "elspeth"
