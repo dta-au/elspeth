@@ -547,6 +547,36 @@ class RetirementCases:
                 assert conn.scalar(select(receipts.c.retirement_id)) is None
                 assert conn.scalar(select(runs.c.payloads_purged_at)) is None
 
+    def test_retirement_seek_checks_namespace_even_for_identical_digests(self, writer: _Writer) -> None:
+        from elspeth.contracts.payload_identity import PayloadHolderKind
+        from elspeth.core.payload_ledger.authority import reserve_holder_on
+        from elspeth.core.payload_ledger.provisioning import provision_share_root
+        from tests.unit.core.payload_ledger import test_pins
+
+        shares = provision_share_root(writer.db, writer.binding)
+        with writer.db.write_connection() as conn:
+            stage = reserve_holder_on(
+                conn,
+                shares,
+                kind=PayloadHolderKind.SHARE,
+                holder_id="share",
+                owner_id="issuer",
+                request_id="share-request",
+                expires_at=read_landscape_decision_time(conn) + timedelta(minutes=5),
+            )
+        sealed = test_pins._seal(writer.db, shares, stage)
+        digest = sealed.members[0].sha256
+        writer.seal(digest)
+        cutoff = _finish(writer)
+        with writer.db.write_connection() as conn:
+            retire_staging_on(conn, shares, stage, retirement_id="closed")
+            (parent,) = retirement_page_on(conn, writer.binding, cutoff=cutoff)
+            assert (parent.holder.kind, parent.sha256) == (PayloadHolderKind.RUN, digest)
+            children = retirement_page_on(conn, shares, cutoff=cutoff)
+            assert [(child.holder.kind, child.sha256) for child in children] == [
+                (PayloadHolderKind.SHARE, member.sha256) for member in sealed.members
+            ]
+
     def test_sealed_and_pending_claims_cannot_be_split(self, writer: _Writer) -> None:
         from elspeth.contracts.payload_admission import ClaimRequest
         from elspeth.core.payload_ledger.attempts import claim_on
@@ -743,15 +773,20 @@ class RetirementCases:
             assert matches_retirement_on(conn, receipt)
             assert retire_on(conn, writer.binding, candidate, actor_id="planner", retirement_id="decision") == receipt
 
+    @pytest.mark.parametrize("page_size", [1, 2])
     def test_ended_acquisition_missing_its_claim_aborts_the_entire_member(
-        self, ledger_db: LandscapeDB, tmp_path: Path, guards: GuardMutations
+        self, ledger_db: LandscapeDB, tmp_path: Path, guards: GuardMutations, monkeypatch: pytest.MonkeyPatch, page_size: int
     ) -> None:
+        from elspeth.core.payload_ledger import retirement
+
         stage = _reserve(ledger_db, tmp_path)
         first = _seal(ledger_db, stage, "1")
         _seal(ledger_db, stage, "1")
         with ledger_db.write_connection() as conn:
             retire_staging_on(conn, stage.binding, stage.staging, retirement_id="closed")
             (candidate,) = retirement_page_on(conn, stage.binding, cutoff=read_landscape_decision_time(conn))
+            # Two attempts exercise both the holder and digest search paths.
+            monkeypatch.setattr(retirement, "_PAGE", page_size)
             with conn.begin_nested() as mutation:
                 conn.exec_driver_sql(guards.delete_claim)
                 assert conn.execute(claims.delete().where(claims.c.attempt_id == first.attempt_id)).rowcount == 1
@@ -765,3 +800,69 @@ class RetirementCases:
 
 class TestRetirementSQLite(RetirementCases):
     """Shared retirement cases on SQLite."""
+
+    @pytest.mark.parametrize("same_run", [True, False], ids=["other-digest", "other-owner"])
+    def test_member_projection_ignores_unrelated_attempts(self, ledger_db: LandscapeDB, tmp_path: Path, same_run: bool) -> None:
+        from elspeth.contracts.payload_admission import ClaimRequest
+        from elspeth.core.payload_ledger.attempts import claim_on
+        from elspeth.core.payload_ledger.retirement import _projection
+        from tests.unit.core.payload_ledger.test_attempts import _sqlite_work
+
+        def measure(run_id: str, extra: int) -> tuple[int, int]:
+            writer = _writer(ledger_db, tmp_path, run_id)
+            writer.seal(X)
+            other = writer if same_run else _writer(ledger_db, tmp_path, f"{run_id}-other")
+            members = (ClaimRequest(Y if same_run else X, True),)
+            with other.transaction() as conn:
+                for _ in range(extra):
+                    claim_on(conn, other.binding, other.authority, attempt_id=uuid4().hex, members=members)
+            cutoff = _finish(writer)
+            with ledger_db.write_connection() as conn:
+                candidate = next(
+                    item for item in retirement_page_on(conn, writer.binding, cutoff=cutoff) if item.holder.holder_id == run_id
+                )
+                assert candidate.sha256 == X
+                with _sqlite_work(conn) as work:
+                    projection = _projection(conn, candidate, None)
+                assert projection.claims == 1
+                with _sqlite_work(conn) as scan:
+                    run_attempts = conn.scalars(select(attempts.c.attempt_id).where(attempts.c.holder_id.like(f"{run_id}%"))).all()
+                assert len(run_attempts) == 1 + extra
+            return work.steps, scan.steps
+
+        # Compare growth beyond a full page so both measurements include
+        # the same fixed cost of choosing the search direction.
+        small, baseline = measure("small", 100)
+        large, control = measure("large", 512)
+        assert control > 4 * baseline > 0
+        assert 0 < large < 2 * small, (small, large)
+
+    def test_retirement_seek_ignores_unrelated_tail(self, writer: _Writer, tmp_path: Path) -> None:
+        """A full page and its lookahead must not walk the remaining eligible claims."""
+        from tests.unit.core.payload_ledger.test_attempts import _sqlite_work
+
+        keys = tuple(f"{i:064x}" for i in range(16))
+        writer.seal(*keys)
+        writer.seal(*keys[:3])
+        cutoff = _finish(writer)
+
+        def measure() -> tuple[int, int, int]:
+            with writer.db.write_connection() as conn:
+                with _sqlite_work(conn) as page_work:
+                    page = retirement_page_on(conn, writer.binding, cutoff=cutoff, limit=10)
+                with _sqlite_work(conn) as next_work:
+                    following = retirement_page_on(conn, writer.binding, cutoff=cutoff, after=page[-1].cursor, limit=1)
+                assert tuple(candidate.sha256 for candidate in page + following) == keys[:11]
+                with _sqlite_work(conn) as scan:
+                    count = len(conn.scalars(select(claims.c.attempt_id)).all())
+                assert scan.steps >= count
+            return page_work.steps, next_work.steps, scan.steps
+
+        small = measure()
+        tail = _writer(writer.db, tmp_path, "tail")
+        tail.seal(*(f"{i:064x}" for i in range(256)))
+        cutoff = _finish(tail)
+        large = measure()
+        assert large[2] > 5 * small[2] > 0
+        assert 0 < large[0] < 2 * small[0], (small, large)
+        assert 0 < large[1] < 2 * small[1], (small, large)

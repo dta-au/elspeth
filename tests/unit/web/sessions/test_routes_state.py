@@ -5011,28 +5011,86 @@ transforms:
 
     @pytest.mark.asyncio
     async def test_seed_records_shared_import_meta(self, tmp_path: Path) -> None:
+        from datetime import timedelta
+
         from starlette.requests import Request as StarletteRequest
 
         from elspeth.contracts.freeze import deep_thaw
+        from elspeth.contracts.payload_identity import HolderKey, ImportAcceptance, PayloadHolderKind, ShareGrant
+        from elspeth.web.sessions.protocol import SessionNotFoundError
         from elspeth.web.sessions.routes.composer.state import (
             ImportStateYamlRequest,
             SharedImportMetaUpdates,
             seed_state_from_runtime_yaml,
         )
+        from elspeth.web.sessions.shared_imports import CopyManifest, ImportRequest, ImportStatus, PreparedImport, SessionImportRepository
 
         app, service = _make_app(tmp_path)
-        # The fixture's provisioned identity stands in for Chris.
-        session = await service.create_session("alice", "Copy of Tom's pipeline", "local")
-        blob = _hashed_blob(blob_id=uuid.uuid4(), session_id=session.id, content_hash=_REBIND_DIGEST_A)
+        field_path = "node:lookup.options.tables.t.reference_content"
+        content = b"location\nPerth\n"
+        digest = hashlib.sha256(content).hexdigest()
+        snapshot = json.dumps(
+            {
+                "pipeline_metadata": {},
+                "composition_snapshot": {},
+                "yaml": _REBIND_NODE_YAML,
+                "audit_readiness": {},
+                "created_by_user_id": "tom",
+                "created_by_username": "Tom",
+                "compartment_id": None,
+                "import_allowed": True,
+                "sink_paths": [],
+                "files": [
+                    {
+                        "sha256": digest,
+                        "size_bytes": len(content),
+                        "filename": "reference.csv",
+                        "mime_type": "text/csv",
+                        "bindings": [
+                            {
+                                "kind": "inline_content",
+                                "source_name": None,
+                                "row_index": None,
+                                "field_path": field_path,
+                                "encoding": "utf-8",
+                            }
+                        ],
+                    }
+                ],
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+        now = datetime.now(UTC)
+        grant = ShareGrant(
+            "shares",
+            HolderKey(PayloadHolderKind.SHARE, "share", 1),
+            "import",
+            hashlib.sha256(snapshot).hexdigest(),
+            now + timedelta(hours=1),
+        )
+        key = ImportRequest("alice", "local", uuid.uuid4(), hashlib.sha256(b"link").hexdigest(), keyed=True)
+        manifest = CopyManifest(key, uuid.uuid4().hex, uuid.uuid4(), grant, uuid.uuid4(), uuid.uuid4(), 1, len(snapshot) + len(content))
+        imports = SessionImportRepository(
+            app.state.session_engine, private_file_limit=app.state.settings.max_blob_storage_per_session_bytes
+        )
+        imports.prepare(PreparedImport(manifest, snapshot, (content,)))
+        receipt = ImportAcceptance(manifest.import_id, manifest.import_id, str(manifest.destination_id), manifest.manifest_hash, now)
+        accepted = imports.accept(manifest, receipt)
+        session = await service.create_session("alice", "Copy of Tom's pipeline", "local", shared_import=accepted)
+        with pytest.raises(SessionNotFoundError):
+            await service.get_session(session.id)
+        blob = replace(_hashed_blob(blob_id=uuid.uuid4(), session_id=session.id, content_hash=digest), size_bytes=len(content))
+        _install_import_prompt_blob_read(service, blob, content)
         app.state.blob_service = _blob_service_for(blob)
         facts: SharedImportMetaUpdates = {
             "shared_import": {
-                "payload_digest": "c3" * 32,
+                "payload_digest": "sha256:" + grant.grant_hash,
                 "shared_by_user_id": "tom",
                 "shared_by_username": "Tom",
-                "shared_from_session_id": str(uuid.uuid4()),
-                "shared_from_state_id": str(uuid.uuid4()),
-                "files": [{"sha256": _REBIND_DIGEST_A, "blob_id": str(blob.id)}],
+                "shared_from_session_id": str(manifest.source_session_id),
+                "shared_from_state_id": str(manifest.source_state_id),
+                "files": [{"sha256": digest, "blob_id": str(blob.id)}],
             }
         }
 
@@ -5041,7 +5099,7 @@ transforms:
                 session=session,
                 body=ImportStateYamlRequest(
                     yaml=_REBIND_NODE_YAML,
-                    inline_blob_bindings={"node:lookup.options.tables.t.reference_content": {"blob_id": str(blob.id)}},
+                    inline_blob_bindings={field_path: {"blob_id": str(blob.id)}},
                 ),
                 request=StarletteRequest({"type": "http", "app": app}),
                 user=UserIdentity(user_id="alice", username="alice"),
@@ -5050,6 +5108,8 @@ transforms:
 
         record = await service.get_current_state(session.id)
         assert record is not None and record.composer_meta is not None and response.id == str(record.id)
+        assert (await service.get_session(session.id)).id == session.id
+        assert imports.lookup(key) == replace(accepted, status=ImportStatus.PUBLISHED, session_id=session.id, state_id=record.id)
         assert deep_thaw(record.composer_meta["shared_import"]) == facts["shared_import"]
         assert "ingress" in record.composer_meta
         assert record.nodes[0]["options"]["tables"]["t"]["reference_content"]["blob_ref"] == str(blob.id)

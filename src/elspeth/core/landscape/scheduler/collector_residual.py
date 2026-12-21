@@ -20,11 +20,17 @@ from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.collector_success import collector_flush_summary, collector_quarantine_error, collector_quarantine_hash
 from elspeth.core.landscape.lineage_frames import load_lineage_frame
 from elspeth.core.landscape.model_loaders import NodeStateLoader, TokenOutcomeLoader
-from elspeth.core.landscape.scheduler.group_losses import group_member_loss_query, is_own_group_frame, validated_member_loss_reasons
+from elspeth.core.landscape.scheduler.group_losses import (
+    group_loss_has_frame,
+    group_member_loss_scope,
+    is_own_group_frame,
+    validated_member_loss_reasons,
+)
 from elspeth.core.landscape.scheduler.payload_codec import deserialize_row_payload
 from elspeth.core.landscape.scheduler.work_items import item_from_mapping, parse_collector_barrier_key
 from elspeth.core.landscape.schema import (
     collector_group_failures_table,
+    group_losses_table,
     group_records_table,
     node_states_table,
     token_lineage_frames_table,
@@ -120,7 +126,11 @@ def _ordered_arrivals(
     if len(roster) != release.roster_size or any(row.ordinal != i for i, row in enumerate(roster)):
         raise AuditIntegrityError(f"Invalid collector expansion ordinals for {group_id!r}")
     losses = validated_member_loss_reasons(
-        snapshot.select_all(group_member_loss_query(run_id=run_id, closer_name=name, group_id=group_id, kind=FrameKind.EXPAND))
+        snapshot.select_all(
+            select(group_losses_table, group_loss_has_frame(kind=FrameKind.EXPAND).label("has_frame")).where(
+                group_member_loss_scope(run_id=run_id, closer_name=name, group_id=group_id)
+            )
+        )
     )
     arrivals: dict[str, TokenWorkItem] = {}
     bases: set[tuple[LineageFrame, ...]] = set()

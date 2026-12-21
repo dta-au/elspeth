@@ -57,6 +57,7 @@ from elspeth.core.landscape.schema import (
     token_work_items_table,
 )
 from elspeth.core.landscape.schema import runs_table as landscape_runs_table
+from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
 from elspeth.engine.orchestrator.abandon import abandon_leaderless_run
 from elspeth.web.app import create_app
 from elspeth.web.auth.local import LocalAuthProvider
@@ -84,11 +85,10 @@ _ROWS = 5_000
 _DEADLINE = 240.0
 # A saga wait fails once the run's recorded work has not changed for _STALL_SECONDS, and otherwise keeps
 # waiting up to _SAGA_CEILING_SECONDS. A fixed deadline cannot hold: the same quiet resume took 179.5 s and
-# 238.4 s in two runs, and on a loaded host it took 358 s while the work kept moving. The longest measured
-# stretch without a change in the recorded work, across every phase and under load, is about 45 s.
+# 238.4 s in two runs, and on a loaded host it took 358 s while the work kept moving.
 _STALL_SECONDS = 120.0
 _SAGA_CEILING_SECONDS = 900.0
-# Each poll reads the run row twice (for the condition and for the snapshot) and eight work counts; a 120 s
+# Each poll reads the run row twice (for the condition and for the snapshot) and nine work counts; a 120 s
 # stall limit needs no finer sampling, and the polls must not add load to the host whose speed they measure.
 _SAGA_POLL_SECONDS = 1.0
 # The engine's default scheduler item lease (300 s) plus slack.
@@ -380,6 +380,7 @@ class _Harness:
                 "cancellation_source": row.cancellation_source,
                 "recovery_required_reason": row.recovery_required_reason,
                 "landscape": self.landscape_view(run_id),
+                "work": self.work_progress(run_id),
             }
             return f"waiting for saga {saga_state!r}; reached {state}"
 
@@ -572,7 +573,9 @@ def test_abandoned_run_after_upgrade_keeps_base_outcome(harness: _Harness, seale
     """A run already abandoned in Landscape (the operator's ``elspeth abandon``) keeps base's plain cancel after an upgrade, whether or not its input was sealed."""
     session_id, run_id = _start_in_flight(harness, sealed=sealed, hard=True)
     with LandscapeDB.from_url(harness.databases.landscape_runtime_url, create_tables=False) as db:
-        abandon_leaderless_run(db, run_id)
+        # The killed writer may have claimed a payload without sealing it.
+        binding = require_ready_payload_root(db, harness.data_dir / "payloads")
+        abandon_leaderless_run(db, run_id, payload_binding=binding)
     assert harness.abandon_count(run_id) == 1
     assert harness.run(run_id).status == "running"
     _process, pipe = _successor(harness, changed=True)

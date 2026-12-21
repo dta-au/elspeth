@@ -35,7 +35,6 @@ from elspeth.contracts.tier_registry import freeze_tier_registry
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import run_coordination_table, run_workers_table
-from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.composer import yaml_generator
 from elspeth.web.coordination.contracts import SessionOperationKind
@@ -117,7 +116,8 @@ def _die_after_engine_result(session_url, landscape_url, data_dir, terminal, con
         freeze_declaration_registry()
         freeze_tier_registry()
         with LandscapeDB.from_url(landscape_url) as db:
-            repositories = RecorderFactory(db, payload_store=FilesystemPayloadStore(Path(data_dir) / "payloads"))
+            # The Landscape fixture is audit-only. The output under recovery belongs to the Web blob service.
+            repositories = RecorderFactory(db)
             repositories.run_lifecycle.begin_run(
                 config={},
                 canonical_version="v1",

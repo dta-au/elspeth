@@ -2415,17 +2415,42 @@ def test_scheduler_repository_rejects_duplicate_enqueue_with_incompatible_cursor
 
 @pytest.mark.parametrize("transition", ["blocked", "terminal", "failed"])
 def test_scheduler_transitions_raise_for_missing_work_item(transition: _SchedulerTransition) -> None:
+    from sqlite3 import Cursor
+
+    from elspeth.contracts.errors import SchedulerLeaseLostError
     from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
+    from elspeth.core.landscape.schema import scheduler_events_table
 
     engine = _make_tier1_engine()
     repo = TokenSchedulerRepository(engine)
     landscape_database_now(engine)
     _enqueue_scheduler_test_item(repo, engine=engine)
 
-    with pytest.raises(AuditIntegrityError, match=f"transition to .*work_item_id='missing-{transition}'"):
-        _apply_scheduler_transition(
-            repo, transition, member_token=_scheduler_member(engine, "worker-a"), work_item_id=f"missing-{transition}"
-        )
+    member = _scheduler_member(engine, "worker-a")
+    missing = f"missing-{transition}"
+    with engine.connect() as conn:
+        item_before = conn.execute(select(token_work_items_table)).one()
+        events_before = conn.execute(select(scheduler_events_table)).all()
+
+    # A claimed item can disappear during legitimate lease recovery. Check
+    # the requested transition reached the write before testing that distinction.
+    updates: list[tuple[str, int]] = []
+
+    @event.listens_for(engine, "after_cursor_execute", named=True)
+    def observe_transition(cursor: Cursor, context: DefaultExecutionContext, **kwargs: object) -> None:
+        if _is_token_work_items_update(context):
+            updates.append((context.compiled_parameters[0]["status"], cursor.rowcount))
+
+    with pytest.raises(AuditIntegrityError, match=r"^Missing claimed scheduler item without a recovery event$") as refused:
+        _apply_scheduler_transition(repo, transition, member_token=member, work_item_id=missing)
+
+    assert updates == [(transition, 0)]
+    lost = refused.value.__cause__
+    assert isinstance(lost, SchedulerLeaseLostError)
+    assert (lost.run_id, lost.work_item_id, lost.lease_owner) == ("run-1", missing, "worker-a")
+    with engine.connect() as conn:
+        assert conn.execute(select(token_work_items_table)).one() == item_before
+        assert conn.execute(select(scheduler_events_table)).all() == events_before
 
 
 @pytest.mark.parametrize("transition", ["blocked", "terminal", "failed"])

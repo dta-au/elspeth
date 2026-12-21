@@ -115,6 +115,8 @@ _INVENTORY: dict[tuple[str, str], dict[str, str]] = {
     ("sessions", "composer_async_operations"): {"request_hash": "hex64", "result_sha256": "hex64"},
     ("sessions", "session_operation_receipt_events"): {"request_hash": "hex64", "terminal_hash": "hex64"},
     ("sessions", "session_operation_receipts"): {"request_hash": "hex64", "response_hash": "hex64"},
+    ("sessions", "shared_import_files"): {"sha256": "hex64"},
+    ("sessions", "shared_imports"): {"token_hash": "hex64", "grant_hash": "hex64", "manifest_hash": "hex64"},
     ("sessions", "skill_markdown_history"): {"hash": "hex64"},
     ("sessions", "sso_handoffs"): {"code_hash": "hex64"},
     ("sessions", "websocket_tickets"): {"ticket_digest": "hex64"},

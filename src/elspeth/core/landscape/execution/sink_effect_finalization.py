@@ -248,11 +248,12 @@ class SinkEffectFinalization:
         if current_state_ids != optimistic.state_ids_by_ordinal:
             raise _WitnessChanged
 
+        state_ids = dict(current_state_ids)
         # Task 1a is the one shared state prelock/completion primitive. It
         # deduplicates and locks state IDs ascending before its first read.
         completions = tuple(
             (
-                dict(current_state_ids)[member.ordinal],
+                state_ids[member.ordinal],
                 deep_thaw(member.output_data),
                 member.duration_ms,
             )
@@ -318,7 +319,6 @@ class SinkEffectFinalization:
             raise LandscapeRecordError("sink effect operation completion CAS lost")
 
         member_by_ordinal = {int(member.ordinal): member for member in members}
-        state_ids = dict(current_state_ids)
         outcome_ids = self._outcomes.record_token_outcomes_on(
             conn,
             run_id=str(effect.run_id),

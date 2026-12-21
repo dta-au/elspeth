@@ -19,6 +19,10 @@ from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import group_losses_table, node_states_table, scheduler_events_table, token_work_items_table
+from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+from elspeth.core.payload_ledger.member import member_payload_store
+from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.engine.clock import MockClock
 from elspeth.engine.coalesce_executor import CoalesceExecutor, CoalesceOutcome
 from elspeth.engine.orchestrator import Orchestrator
@@ -51,22 +55,25 @@ def test_timeout_merge_published_once_before_collector_intake(tmp_path: Path, mo
     clock = MockClock(start=1_750_000_000.0)
     orchestrator = Orchestrator(db, clock=clock)
     env["orchestrator"] = orchestrator
-    store = env["payload_store"]
-    factory = RecorderFactory(db, payload_store=store)
     graph = env["graph"]
+    dependencies = PayloadDependencyPlan.from_graph(graph)
     right_node = graph.get_transform_id_map()[2]
     claim = TokenSchedulerRepository.claim_ready
     check = CoalesceExecutor.check_timeouts
     fire = RowProcessor._complete_coalesce_fire
     held: TokenWorkItem | None = None
     right: WorkerMembershipToken | None = None
+    right_store: RunPayloadStore | None = None
     timed_out: list[str] = []
     work = token_work_items_table.c
 
-    def join(run_id: str) -> WorkerMembershipToken:
-        return orchestrator.join_run(run_id, settings, config=env["config"], graph=graph)
+    def join(run_id: str) -> tuple[WorkerMembershipToken, RunPayloadStore]:
+        binding = require_ready_payload_root(db, env["payload_store"].base_path)
+        member = orchestrator.join_run(run_id, settings, config=env["config"], graph=graph, payload_binding=binding)
+        return member, member_payload_store(db, binding=binding, member_token=member, dependencies=dependencies)
 
-    def drain(member: WorkerMembershipToken) -> None:
+    def drain(member: WorkerMembershipToken, store: RunPayloadStore) -> None:
+        factory = RecorderFactory(db, payload_store=store)
         follower = build_follower_processor(
             factory=factory,
             member_token=member,
@@ -84,7 +91,7 @@ def test_timeout_merge_published_once_before_collector_intake(tmp_path: Path, mo
             factory.run_coordination.depart_worker(member_token=member)
 
     def interleave(self: TokenSchedulerRepository, **kwargs: Any) -> TokenWorkItem | None:
-        nonlocal held, right
+        nonlocal held, right, right_store
         if right is None:
             with db.connection() as conn:
                 first = conn.execute(
@@ -94,8 +101,9 @@ def test_timeout_merge_published_once_before_collector_intake(tmp_path: Path, mo
                     .limit(1)
                 ).first()
             if first and first.node_id == right_node:
-                right = join(first.run_id)
-                held = claim(self, member_token=right, lease_owner=right.worker_id, lease_seconds=300)
+                right, right_store = join(first.run_id)
+                scheduler = TokenSchedulerRepository(db.engine, payload_store=right_store)
+                held = claim(scheduler, member_token=right, lease_owner=right.worker_id, lease_seconds=300)
                 assert held is not None and held.node_id == right_node
         elif kwargs["member_token"] == right:
             if held is None:
@@ -117,13 +125,13 @@ def test_timeout_merge_published_once_before_collector_intake(tmp_path: Path, mo
         fire(self, **kwargs)
         if kwargs["coalesce_name"] != "inner_merge":
             return
-        assert held is not None and right is not None
+        assert held is not None and right is not None and right_store is not None
         (ready,) = nested._inner_continuations(env)
         assert timed_out == [ready.token_id]
         assert ready.status == "ready" and TokenSchedulerRepository.deserialize_row_payload(ready.row_payload_json)["item"] == 3
         if peer_advances:
-            peer = join(ready.run_id)
-            drain(peer)
+            peer, peer_store = join(ready.run_id)
+            drain(peer, peer_store)
             (blocked,) = nested._inner_continuations(env)
             assert blocked.work_item_id == ready.work_item_id and blocked.status == "blocked"
             assert blocked.barrier_adopted_epoch is None and blocked.collector_name == "page_stitcher"
@@ -136,7 +144,7 @@ def test_timeout_merge_published_once_before_collector_intake(tmp_path: Path, mo
                     ).scalar_one()
                     == peer.worker_id
                 )
-        drain(right)
+        drain(right, right_store)
         if not peer_advances:
             (untouched,) = nested._inner_continuations(env)
             assert untouched.status == "ready" and untouched.row_payload_json == ready.row_payload_json

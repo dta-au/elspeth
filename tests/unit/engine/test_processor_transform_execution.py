@@ -9,6 +9,7 @@ from __future__ import annotations
 import builtins
 import json
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, create_autospec, patch
@@ -32,8 +33,11 @@ from elspeth.contracts.errors import (
 )
 from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.types import BranchName, CoalesceName, NodeID, RowUnionName
+from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+from elspeth.core.payload_ledger.inspection import DiagnosticPayloadStore
 from elspeth.engine.admission import work_was_prevented
 from elspeth.engine.coalesce_executor import CoalesceExecutor
 from elspeth.engine.executors.state_guard import stamp_node_state_id
@@ -45,7 +49,8 @@ from elspeth.engine.scheduler_drain import ClaimProgress
 from elspeth.plugins.infrastructure.clients.llm import LLMClientError
 from elspeth.testing import make_row, make_token_info
 from tests.fixtures.factories import make_context
-from tests.fixtures.landscape import leader_coordination_token, make_recorder_with_run
+from tests.fixtures.landscape import RecorderSetup, leader_coordination_token, make_landscape_db, register_test_node
+from tests.fixtures.run_payload_admission import active_run_payload
 from tests.unit.engine.test_processor import (
     _DYNAMIC_SCHEMA,
     _TEST_LEADER_WORKER_ID,
@@ -59,6 +64,34 @@ from tests.unit.engine.test_processor import (
     _persist_token_for_scheduler,
     _record_error_sink_outcome,
 )
+
+
+def _error_routing_run(tmp_path: Path, run_id: str) -> tuple[RecorderSetup, DiagnosticPayloadStore]:
+    """Publish the routing reason under the same run as the scheduler claim."""
+    db = make_landscape_db()
+    graph = ExecutionGraph()
+    graph.add_node("source-0", node_type=NodeType.SOURCE, plugin_name="csv")
+    graph.add_node("t1", node_type=NodeType.TRANSFORM, plugin_name="llm")
+    graph.add_node("error-sink", node_type=NodeType.SINK, plugin_name="csv")
+    graph.add_edge("source-0", "t1", label="continue")
+    graph.add_edge("t1", "error-sink", label="__error_0__", mode=RoutingMode.DIVERT)
+    store = active_run_payload(
+        db, tmp_path / "payloads", run_id, leader_worker_id=_TEST_LEADER_WORKER_ID, dependencies=PayloadDependencyPlan.from_graph(graph)
+    )
+    factory = RecorderFactory(db, payload_store=store)
+    for node in graph.get_nodes():
+        register_test_node(factory.data_flow, run_id, node.node_id, node_type=node.node_type, plugin_name=node.plugin_name)
+    leader = leader_coordination_token(factory, run_id)
+    factory.data_flow.register_edge(
+        from_node_id="t1",
+        to_node_id="error-sink",
+        label="__error_0__",
+        mode=RoutingMode.DIVERT,
+        edge_id="error-edge-1",
+        coordination_token=leader,
+    )
+    return RecorderSetup(db, factory, run_id, "source-0", leader), DiagnosticPayloadStore(db, store.binding.root, run_id=run_id)
+
 
 # =============================================================================
 # _execute_transform_with_retry: No retry manager
@@ -485,17 +518,8 @@ class TestExecuteTransformNoRetry:
     def test_retryable_exception_text_is_scrubbed_before_audit_routing_and_export(self, tmp_path: Any, with_response: bool) -> None:
         """Retryable exception conversion must not persist raw provider secrets."""
         from elspeth.core.landscape.exporter import LandscapeExporter
-        from elspeth.core.payload_store import FilesystemPayloadStore
-        from tests.fixtures.landscape import register_test_node
 
-        payload_store = FilesystemPayloadStore(tmp_path / "payloads")
-        setup = make_recorder_with_run(
-            run_id="run-secret-scrub",
-            source_node_id="source-0",
-            source_plugin_name="csv",
-            payload_store=payload_store,
-            leader_worker_id=_TEST_LEADER_WORKER_ID,
-        )
+        setup, payload_store = _error_routing_run(tmp_path, "run-secret-scrub")
         factory = setup.factory
         processor = _make_processor(
             factory,
@@ -504,15 +528,6 @@ class TestExecuteTransformNoRetry:
             node_step_map={NodeID("t1"): 1},
         )
         processor._error_edge_ids = {NodeID("t1"): "error-edge-1"}
-        register_test_node(factory.data_flow, setup.run_id, "error-sink", node_type=NodeType.SINK, plugin_name="csv")
-        factory.data_flow.register_edge(
-            from_node_id="t1",
-            to_node_id="error-sink",
-            label="__error_0__",
-            mode=RoutingMode.DIVERT,
-            edge_id="error-edge-1",
-            coordination_token=leader_coordination_token(factory, setup.run_id),
-        )
         transform = _make_mock_transform(node_id="t1", on_error="error-sink")
         token = make_token_info(data={"value": 42})
         _persist_token_for_scheduler(
@@ -611,17 +626,8 @@ class TestExecuteTransformNoRetry:
     def test_returned_transform_error_text_is_scrubbed_before_audit_routing_scheduler_and_export(self, tmp_path: Any) -> None:
         """TransformResult.error(reason['error']) must not persist raw provider secrets."""
         from elspeth.core.landscape.exporter import LandscapeExporter
-        from elspeth.core.payload_store import FilesystemPayloadStore
-        from tests.fixtures.landscape import register_test_node
 
-        payload_store = FilesystemPayloadStore(tmp_path / "payloads")
-        setup = make_recorder_with_run(
-            run_id="run-returned-error-scrub",
-            source_node_id="source-0",
-            source_plugin_name="csv",
-            payload_store=payload_store,
-            leader_worker_id=_TEST_LEADER_WORKER_ID,
-        )
+        setup, payload_store = _error_routing_run(tmp_path, "run-returned-error-scrub")
         factory = setup.factory
         raw_secret = "https://blob.example/path?sig=ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
         transform = _make_mock_transform(
@@ -631,16 +637,6 @@ class TestExecuteTransformNoRetry:
             result=TransformResult.error({"reason": "api_error", "error": f"provider failed: {raw_secret}"}),
         )
         transform._on_start_called = True
-        register_test_node(factory.data_flow, setup.run_id, "t1", node_type=NodeType.TRANSFORM, plugin_name="llm")
-        register_test_node(factory.data_flow, setup.run_id, "error-sink", node_type=NodeType.SINK, plugin_name="csv")
-        factory.data_flow.register_edge(
-            from_node_id="t1",
-            to_node_id="error-sink",
-            label="__error_0__",
-            mode=RoutingMode.DIVERT,
-            edge_id="error-edge-1",
-            coordination_token=leader_coordination_token(factory, setup.run_id),
-        )
         processor = _make_processor(
             factory,
             run_id=setup.run_id,
@@ -712,28 +708,9 @@ class TestExecuteTransformNoRetry:
     def test_returned_error_reason_is_scrubbed_before_audit_routing_and_export(self, tmp_path: Any) -> None:
         """TransformResult.error reasons must not persist raw provider secrets."""
         from elspeth.core.landscape.exporter import LandscapeExporter
-        from elspeth.core.payload_store import FilesystemPayloadStore
-        from tests.fixtures.landscape import register_test_node
 
-        payload_store = FilesystemPayloadStore(tmp_path / "payloads")
-        setup = make_recorder_with_run(
-            run_id="run-returned-error-scrub",
-            source_node_id="source-0",
-            source_plugin_name="csv",
-            payload_store=payload_store,
-            leader_worker_id=_TEST_LEADER_WORKER_ID,
-        )
+        setup, payload_store = _error_routing_run(tmp_path, "run-returned-error-scrub")
         factory = setup.factory
-        register_test_node(factory.data_flow, setup.run_id, "t1", node_type=NodeType.TRANSFORM, plugin_name="llm")
-        register_test_node(factory.data_flow, setup.run_id, "error-sink", node_type=NodeType.SINK, plugin_name="csv")
-        factory.data_flow.register_edge(
-            from_node_id="t1",
-            to_node_id="error-sink",
-            label="__error_0__",
-            mode=RoutingMode.DIVERT,
-            edge_id="error-edge-1",
-            coordination_token=leader_coordination_token(factory, setup.run_id),
-        )
         raw_secret = "https://blob.example/path?sig=ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
         api_key = "FAKE_TOKEN_PLACEHOLDER"
         transform = _make_mock_transform(

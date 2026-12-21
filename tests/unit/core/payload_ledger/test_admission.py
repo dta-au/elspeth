@@ -42,6 +42,7 @@ from elspeth.core.payload_ledger import admission as admission_module
 from elspeth.core.payload_ledger.admission import RunAdmissionResult, admit_run_on, resolve_run_authority_on
 from elspeth.core.payload_ledger.attempts import claim_on, seal_on
 from elspeth.core.payload_ledger.authority import _utc, permit_stage_identity, reserve_holder_on
+from elspeth.core.payload_ledger.binding import PayloadBindingError
 from elspeth.core.payload_ledger.durability import durable_transaction
 from elspeth.core.payload_ledger.provisioning import provision_payload_root
 
@@ -146,6 +147,16 @@ def _seat(conn: Connection, coordination: RunCoordinationRepository, *, run_id: 
 
 
 class AdmissionCases:
+    def test_takeover_cannot_classify_an_unbound_or_missing_header_as_audit_only(self, ledger_db: LandscapeDB) -> None:
+        from elspeth.core.payload_ledger.inspection import run_requires_payload_binding
+
+        with ledger_db.write_connection() as conn:
+            _header(conn, None, permit=None)
+        with pytest.raises(PayloadBindingError):
+            run_requires_payload_binding(ledger_db, _RUN)
+        with pytest.raises(PayloadBindingError):
+            run_requires_payload_binding(ledger_db, "absent")
+
     def test_unbound_run_is_neither_audit_only_nor_an_active_payload_generation(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         binding = provision_payload_root(ledger_db, tmp_path / "payload")
         coordinator = RunCoordinationRepository(ledger_db.engine)
@@ -515,6 +526,8 @@ class AdmissionCases:
             assert observer.scalars(select(payload_holders_table.c.state)).all() == [PayloadHolderState.STAGING]
 
     def test_pre_promotion_cancellation_settles_all_staged_work(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        from elspeth.core.payload_ledger.inspection import run_requires_payload_binding
+
         request = _reserve(ledger_db, tmp_path, permit=_PERMIT)
         sealed = _seal(ledger_db, request, "a")
         with ledger_db.write_connection() as conn:
@@ -523,6 +536,7 @@ class AdmissionCases:
         with ledger_db.write_connection() as conn, admit_run_on(conn, run_id=_RUN, admission=cancelled, permit=_PERMIT) as result:
             _header(conn, result)
             conn.execute(run_coordination_table.insert().values(run_id=_RUN, leader_epoch=1, updated_at=read_landscape_decision_time(conn)))
+        assert not run_requires_payload_binding(ledger_db, _RUN)
         with ledger_db.write_connection() as conn:
             assert admission_module.matches_admission_on(conn, run_id=_RUN, admission=cancelled, permit=_PERMIT)
             _assert_reservation_refused(conn, request.binding)
@@ -539,11 +553,14 @@ class AdmissionCases:
                     pytest.fail("cancellation rebound")
 
     def test_audit_only_is_explicit_and_cannot_supply_payload_authority(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        from elspeth.core.payload_ledger.inspection import run_requires_payload_binding
+
         coordinator = RunCoordinationRepository(ledger_db.engine)
         with ledger_db.write_connection() as conn, admit_run_on(conn, run_id=_RUN, admission=AuditOnlyAdmission(), permit=None) as result:
             assert (result.mode, result.generation, result.admission_hash) == (PayloadRunMode.AUDIT_ONLY, None, None)
             _header(conn, result, permit=None)
             token = _seat(conn, coordinator)
+        assert not run_requires_payload_binding(ledger_db, _RUN)
         binding = provision_payload_root(ledger_db, tmp_path / "payload")
         with ledger_db.write_connection() as conn:
             assert admission_module.matches_admission_on(conn, run_id=_RUN, admission=AuditOnlyAdmission(), permit=None)

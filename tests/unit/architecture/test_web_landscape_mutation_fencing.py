@@ -5371,18 +5371,20 @@ _ADMISSION_REFUSAL_CALLER = (
     "src/elspeth/web/execution/service.py",
     "ExecutionServiceImpl._settle_admission_refusal.reconcile_landscape",
 )
+_TERMINAL_RECOVERY_CALLER = ("src/elspeth/web/execution/recovery.py", "RunRecoveryCoordinator._reconcile_resumable_terminal")
 # Closed recipe: closure-bound UUID; observed terminal status; distinct running
 # and reconciliation leaders; cleanup held inside the latter's current fence.
 # Equality includes both finally releases and the durable completion ordering.
 # A running run that ends on its own before the refusal's takeover is
 # reconciled with the status it ended with: 1c89bb09… -> d1623029…. A refused
 # takeover or reconciliation seat returns its cause from the lease-owned task,
-# never raised, and is logged as a deferral: d1623029… -> the value below.
-_ADMISSION_REFUSAL_RECIPE_SHA256 = "753ee1a1820c7626888813c276d2eb9edcb87c2eedd269a50dace9bc8d8be85c"
+# never raised, and is logged as a deferral: d1623029… -> 753ee1a1….
+# Both seats now share the payload binding verified after the missing-run check.
+_ADMISSION_REFUSAL_RECIPE_SHA256 = "5d0a2b05b71d4d40de6f668648b33e7598eb62dfd25dc65fb88d8ca3220efaeb"
 _EXACT_ESTABLISHMENT_CALLERS = {
     "acquire_reconciliation_leadership": frozenset(
         {
-            ("src/elspeth/web/execution/recovery.py", "RunRecoveryCoordinator._reconcile_resumable_terminal"),
+            _TERMINAL_RECOVERY_CALLER,
             (_PAYLOAD_EXECUTOR_PATH, "_Batch._retire"),
             _ADMISSION_REFUSAL_CALLER,
         }
@@ -5516,6 +5518,24 @@ def _admission_refusal_establishment_is_proven(owner: ast.FunctionDef | ast.Asyn
     outer = outers[0]
     if hashlib.sha256(_finalization_recipe_dump(outer).encode()).hexdigest() != _ADMISSION_REFUSAL_RECIPE_SHA256:
         return False
+    suppliers = [
+        node
+        for node in ast.walk(resolver.unit.tree)
+        if isinstance(node, ast.FunctionDef) and _symbol(node) == "ExecutionServiceImpl.recovery_payload_binding"
+    ]
+    if len(suppliers) != 1 or _finalization_recipe_dump(suppliers[0]) != _finalization_recipe_dump(
+        ast.parse(
+            "def recovery_payload_binding(self, db: LandscapeDB, run_id: str) -> PayloadBinding | None:\n"
+            "    if not run_requires_payload_binding(db, run_id):\n"
+            "        return None\n"
+            "    return require_ready_payload_root(db, self._settings.get_payload_store_path())"
+        ).body[0]
+    ):
+        return False
+    for name, module in (("run_requires_payload_binding", "inspection"), ("require_ready_payload_root", "provisioning")):
+        qualified = f"elspeth.core.payload_ledger.{module}.{name}"
+        if resolver.qualified_name(ast.Name(id=name, ctx=ast.Load()), use=suppliers[0]) != qualified:
+            return False
     # The body binds local imports; nominal global dependencies must also resolve
     # to their owned definitions, rather than merely having familiar spellings.
     dependencies = {
@@ -5538,6 +5558,14 @@ def _admission_refusal_establishment_is_proven(owner: ast.FunctionDef | ast.Asyn
     [
         (None, None),
         ('entry_point="web-admission-refusal"', 'entry_point="resume"'),
+        ("self.recovery_payload_binding(db, str(run_id))", "self.recovery_payload_binding(other, str(run_id))"),
+        ("self.recovery_payload_binding(db, str(run_id))", "self.recovery_payload_binding(db, str(other_id))"),
+        ("if not run_requires_payload_binding(db, run_id):", "if not run_requires_payload_binding(db, other_id):"),
+        ("return require_ready_payload_root(db, self._settings.get_payload_store_path())", "return require_ready_payload_root(db, other)"),
+        (
+            "from elspeth.core.payload_ledger.inspection import run_requires_payload_binding",
+            "from other import run_requires_payload_binding",
+        ),
         ("expected_status = ended.status", "expected_status = RunStatus.FAILED"),
         (
             "from elspeth.core.checkpoint.recovery import NonResumableRunError,",
@@ -5626,12 +5654,35 @@ def _establishment_call_shape_violation(method: str, call: ast.Call) -> str | No
             or ast.unparse(arguments["entry_point"]) != "'resume'"
         ):
             return "resume takeover must forward the exact snapshot payload binding"
-    elif set(arguments) - required - {"now"}:
-        return f"{method} must use one explicit complete keyword-bound authority subject"
-    if identity == _ADMISSION_REFUSAL_CALLER:
+    elif method == "acquire_run_leadership" and _EXACT_TAKEOVER_HELPERS.get(identity) == "abandon":
+        if (
+            set(arguments) != required | {"payload_binding"}
+            or _dotted_name(arguments["payload_binding"]) != "payload_binding"
+            or _subject_rebound(owner, "payload_binding")
+            or not any(
+                arg.arg == "payload_binding" and default is None and ast.unparse(arg) == "payload_binding: PayloadBinding | None"
+                for arg, default in zip(owner.args.kwonlyargs, owner.args.kw_defaults, strict=True)
+            )
+            or resolver.qualified_name(ast.Name(id="PayloadBinding", ctx=ast.Load()), use=owner)
+            != "elspeth.contracts.payload_identity.PayloadBinding"
+        ):
+            return "abandon must forward the unchanged required payload binding"
+    elif method == "acquire_reconciliation_leadership" and identity == _TERMINAL_RECOVERY_CALLER:
+        if (
+            set(arguments) != required | {"payload_binding"}
+            or ast.unparse(arguments["payload_binding"]) != "self._execution.recovery_payload_binding(db, str(run.id))"
+            or _subject_rebound(owner, "db")
+            or _subject_rebound(owner, "self")
+        ):
+            return "terminal recovery must verify the payload root for this database and run"
+    elif identity == _ADMISSION_REFUSAL_CALLER:
+        if set(arguments) != required | {"payload_binding"} or _dotted_name(arguments["payload_binding"]) != "payload_binding":
+            return "admission refusal must forward the same verified payload binding to both seats"
         if not _admission_refusal_establishment_is_proven(owner, resolver):
             return "admission refusal lacks its exact observed-status and fenced cleanup recipe"
         return None
+    elif set(arguments) - required - {"now"}:
+        return f"{method} must use one explicit complete keyword-bound authority subject"
     if method == "acquire_reconciliation_leadership" or identity in _EXACT_PERMIT_TAKEOVER_CALLERS:
         if method == "acquire_reconciliation_leadership":
             status = arguments["expected_status"]
@@ -17564,7 +17615,8 @@ _REVIEWED_REGISTRY_MODULES = {
     # Journal override validation leaves the engine constructors and deadline guard order unchanged.
     "src/elspeth/core/landscape/database.py": "f47ac07570ea785bd54bfd55f276c373cf752967c639505b1a5426e51b4ead7e",
     _PAYLOAD_DURABILITY_PATH: "ed3327b4eec3af3ccbcf85d5712ed55ab72ffb483e6135c27bd4b4fe3de30fd7",
-    _PAYLOAD_ARBITRATION_PATH: "bd4f726c8268f0de2a4d7fd5332233b930425414f53b25672fa19ddf18ce5113",
+    # Arbitration and purge preflight now share the same entry checks before checkout.
+    _PAYLOAD_ARBITRATION_PATH: "feca91daf93d92978cb894b8f76d8c3055757decdaff7e1414ce1422b22c282b",
 }
 
 
@@ -20820,6 +20872,71 @@ def test_cancellation_uses_the_current_root_for_both_promotion_and_executing_tak
     ):
         assert before in source
         assert not proven(source.replace(before, after)), before
+
+
+@pytest.mark.parametrize(
+    ("path", "symbol", "method"),
+    [
+        ("src/elspeth/engine/orchestrator/abandon.py", "_acquire_leaderless_run_seat", "acquire_run_leadership"),
+        (*_ADMISSION_REFUSAL_CALLER, "acquire_run_leadership"),
+        (*_ADMISSION_REFUSAL_CALLER, "acquire_reconciliation_leadership"),
+        (*_TERMINAL_RECOVERY_CALLER, "acquire_reconciliation_leadership"),
+    ],
+)
+def test_takeover_requires_the_current_run_payload_binding(path: str, symbol: str, method: str) -> None:
+    source = (_repo_root() / path).read_text(encoding="utf-8")
+
+    def acquisition(candidate: str) -> ast.Call:
+        unit = _parse_source(path, candidate)
+        owner = _function_index((unit,))[path, symbol]
+        (call,) = [node for node in ast.walk(owner) if isinstance(node, ast.Call) and _call_name(node) == method]
+        return call
+
+    call = acquisition(source)
+    assert _establishment_call_shape_violation(method, call) is None
+    original = ast.get_source_segment(source, call)
+    assert original is not None and source.count(original) == 1
+    target = "payload_binding=payload_binding,"
+    replacements = ["", "payload_binding=None,", "payload_binding=other,"]
+    if (path, symbol) == _TERMINAL_RECOVERY_CALLER:
+        target = "payload_binding=self._execution.recovery_payload_binding(db, str(run.id)),"
+        replacements.extend([target.replace("(db,", "(other,"), target.replace("run.id", "other.id")])
+    assert original.count(target) == 1
+    for replacement in replacements:
+        mutated = source.replace(original, original.replace(target, replacement))
+        assert _establishment_call_shape_violation(method, acquisition(mutated)) is not None, replacement
+
+
+@pytest.mark.parametrize(
+    ("path", "symbol", "expected"),
+    [
+        (
+            "src/elspeth/web/execution/recovery.py",
+            "RunRecoveryCoordinator._settle_recovery.abandon",
+            "abandon_leaderless_run(db, str(run.id), payload_binding=self._execution.recovery_payload_binding(db, str(run.id)))",
+        ),
+        (
+            "src/elspeth/engine/orchestrator/abandon.py",
+            "abandon_leaderless_run",
+            "_acquire_leaderless_run_seat(factory, run_id=run_id, payload_binding=payload_binding)",
+        ),
+    ],
+)
+def test_recovery_abandon_forwards_the_same_payload_binding(path: str, symbol: str, expected: str) -> None:
+    source = (_repo_root() / path).read_text(encoding="utf-8")
+    method = expected.split("(", 1)[0]
+
+    def forwards(candidate: str) -> bool:
+        unit = _parse_source(path, candidate)
+        owner = _function_index((unit,))[path, symbol]
+        calls = [node for node in ast.walk(owner) if isinstance(node, ast.Call) and _call_name(node) == method]
+        return len(calls) == 1 and ast.unparse(calls[0]) == expected and not _subject_rebound(owner, "payload_binding")
+
+    assert forwards(source)
+    assert source.count(expected) == 1
+    prefix = expected.split(", payload_binding=", 1)[0]
+    for suffix in (")", ", payload_binding=None)", ", payload_binding=other)"):
+        assert not forwards(source.replace(expected, prefix + suffix))
 
 
 def test_resume_uses_the_same_snapshot_for_payload_binding_and_coordination():
@@ -24491,19 +24608,32 @@ def test_establishment_rejects_shadowed_default_and_mismatched_resume_snapshot()
 @pytest.mark.parametrize(("path", "helper"), sorted(_EXACT_TAKEOVER_HELPERS))
 def test_establishment_orphan_extraction_is_one_named_helper_with_one_run_bound_mint(path: str, helper: str) -> None:
     entry_point = _EXACT_TAKEOVER_HELPERS[(path, helper)]
+    parameter = ", payload_binding: PayloadBinding | None" if entry_point == "abandon" else ""
+    forwarding = ", payload_binding=payload_binding" if entry_point == "abandon" else ""
     source = (
         "from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, mint_worker_id\n"
-        f"def {helper}(repositories, *, run_id):\n"
+        "from elspeth.contracts.payload_identity import PayloadBinding\n"
+        f"def {helper}(repositories, *, run_id{parameter}):\n"
         "    return repositories.run_coordination.acquire_run_leadership(run_id=run_id, worker_id=mint_worker_id(run_id), "
-        f"window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, entry_point={entry_point!r})\n"
+        f"window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, entry_point={entry_point!r}{forwarding})\n"
     )
     call = _establishment_test_call(source, "acquire_run_leadership", path=path)
     assert _establishment_call_shape_violation("acquire_run_leadership", call) is None
-    for mutated in (
+    mutations = [
         source.replace("mint_worker_id(run_id)", "mint_worker_id(other)"),
         source.replace(f"def {helper}", "def other_helper"),
         source.replace(f"entry_point={entry_point!r}", "entry_point='resume-later'"),
-    ):
+    ]
+    if entry_point == "abandon":
+        mutations.extend(
+            [
+                source.replace(parameter, parameter + " = None"),
+                source.replace("PayloadBinding | None", "object"),
+                source.replace("*, run_id", "run_id"),
+                source.replace("    return", "    payload_binding = other\n    return"),
+            ]
+        )
+    for mutated in mutations:
         call = _establishment_test_call(mutated, "acquire_run_leadership", path=path)
         assert _establishment_call_shape_violation("acquire_run_leadership", call) is not None
 
@@ -28681,6 +28811,10 @@ def test_payload_arbitration_opener_and_settings_require_the_guarded_transaction
     assert len(_payload_transaction_calls(live)) == 5
     assert not _payload_transaction_calls(_parse_source(f"{_PAYLOAD_LEDGER_PREFIX}copy.py", source))
     for before, after in (
+        ("require_arbitration_entry(db, binding)", "require_arbitration_entry(db, other)"),
+        ("require_no_active_transaction(db.engine)\n    if _owner.active", "if _owner.active"),
+        ("_owner.active is not None or liveness._active.get()", "_owner.active is not None"),
+        ("db.is_read_only or not isinstance(binding, PayloadBinding)", "db.is_read_only"),
         ("context = db.write_connection()", "context = other.write_connection()"),
         ("context = db.write_connection()", "context = db.write_connection()\n            db.write_connection()"),
         ("sqlite_busy_timeout_ms=lambda: min(limits.lock_timeout_ms, _remaining_ms(deadline))", "sqlite_busy_timeout_ms=None"),
@@ -28834,7 +28968,7 @@ def _payload_retirement_mark_is_proven(sources: Mapping[str, str]) -> bool:
     authority = f"{_PAYLOAD_LEDGER_PREFIX}authority.py"
     reviewed = {
         authority: _FINALIZATION_PAYLOAD_MODULES[authority],
-        retirement: "decc11eb555b8c8430ca8592f35c2620e3eb4b816989981fc6c1d7f54d18ae56",
+        retirement: "4039be2de2cf00bcba964d669d2ba4ca393c71250c130e693dbb0f635a477deb",
     }
     if not reviewed.keys() <= sources.keys():
         return False
@@ -28856,6 +28990,8 @@ def _payload_retirement_mark_is_proven(sources: Mapping[str, str]) -> bool:
 def _retirement_writer_is_proven(units: tuple[SourceUnit, ...]) -> bool:
     """Bind the only cross-owner UPDATE to its terminal-seat and durable disposition graph.
 
+    The pass checks retained evidence on a read-only snapshot before its
+    exclusive windows. Each window still checks current ownership.
     The executor groups by holder, acquires the observed terminal subject,
     binds the exact scoped fence, confirms on a fresh reader and releases on
     both the success and failure paths. Its alternative opener takes the
@@ -28867,7 +29003,7 @@ def _retirement_writer_is_proven(units: tuple[SourceUnit, ...]) -> bool:
         return False
     executor = next(u for u in selected if u.path == _PAYLOAD_EXECUTOR_PATH)
     if hashlib.sha256(_registry_executable_ast(executor.source).encode()).hexdigest() != (
-        "191d78050242ab9ce536ea5988afbb1a94340a15ba28e9bb4683cbf0c944167b"
+        "04283c5d8f3e758131f9b35d58ff9065d096f0a7dec52c9bc7b7a498d340c352"
     ):
         return False
     if any(stable_ast_dump(u.tree) != stable_ast_dump(ast.parse(u.source)) for u in selected):
@@ -28915,6 +29051,17 @@ def test_payload_retirement_mark_requires_all_local_authority_checks() -> None:
         (retirement, "g.namespace == h.namespace", "g.namespace != h.namespace"),
         (retirement, "g.closed_at == h.retired_at", "g.closed_at != h.retired_at"),
         (retirement, "r.completed_at < cutoff", "r.completed_at <= cutoff"),
+        (retirement, "d.namespace == namespace", "True"),
+        (retirement, "d.namespace == c.namespace", "True"),
+        (retirement, "d.sha256 == c.sha256", "True"),
+        (retirement, "d.incarnation == c.incarnation", "True"),
+        (retirement, "d.state == PayloadDigestState.ACTIVE,", "True,"),
+        (retirement, "t.generation == key.generation", "True"),
+        (retirement, "owner, member, t.attempt_id", "owner, owner, t.attempt_id"),
+        (retirement, "member, owner, a.attempt_id", "member, member, a.attempt_id"),
+        (retirement, "other.where(t.attempt_id == a.attempt_id).exists()", "other.exists()"),
+        (retirement, "c.attempt_id == attempt_id, *_claim_member(candidate)", "c.attempt_id == attempt_id"),
+        (retirement, "if _has_unclaimed_acquisition(conn, candidate):", "if False:"),
         (retirement, "_verify_current(conn, binding, candidate)", "_verify_current(other, binding, candidate)"),
         (retirement, "except ValueError as exc:", "except Exception as exc:"),
         (
@@ -28957,6 +29104,14 @@ def test_purge_executor_acquires_and_releases_its_terminal_seat_and_rechecks_the
     assert not _retirement_writer_is_proven(tuple(u for u in units if u.path != _PAYLOAD_ARBITRATION_PATH))
     assert not _retirement_writer_is_proven((*units, _parse_source("src/elspeth/engine/other.py", "retirement.retire_on(other)")))
     for before, after in (
+        ("arbitration.require_arbitration_entry(db, binding)", "pass"),
+        ("with first.db.read_only_connection() as conn:", "with first.db.write_connection() as conn:"),
+        ("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"),
+        ("semantics.require_complete_on(conn, first.binding)", "pass"),
+        ("semantics.require_complete_on(conn, first.binding)", "semantics.require_complete_on(conn, other)"),
+        ("first.db, first.binding, first.cutoff", "first.db, other, first.cutoff"),
+        ("return _execute_pass(first, 1).batches[0]", "return first.execute_window()"),
+        ("return _execute_pass(batch, 1).batches[0]", "return batch.execute_window()"),
         ("scope = self.scope", "scope = other"),
         ("cutoff=self.cutoff, after=self.cursor.retirement", "cutoff=other, after=self.cursor.retirement"),
         ("self.coordinator = RunCoordinationRepository(self.db.engine)", "self.coordinator = other"),
