@@ -163,6 +163,19 @@ or an image.
   representation. Finish interrupted runs before upgrading. The
   `aws_textract_document_analysis` plugin hash changed. Runs admitted before
   the plugin hash change refuse to resume.
+- **Update failure comparisons.** For a transform failure discarded or routed
+  to an error sink, and a batch failure sent to a named sink, `error_hash`
+  uses the first 16 hex digits of the SHA-256 digest of the recorded UTF-8
+  reason text. Compare the stored text when checking a new outcome. Older
+  hashes can differ and remain unchanged. An `expand_width_exceeded`
+  refusal still hashes the Python rendering of the reason. It has no
+  transform error row to compare.
+- **Check custom transform error details.** Return a dictionary with string
+  keys and a valid `reason`. Use dictionaries for nested mappings and
+  materialize set views such as `dict.keys()` as lists. The root fields
+  `repr`, `representation`, `serialization_error` and `__non_canonical__`
+  belong to the recorder. The key `__evidence_redacted__` is reserved at
+  every level. Unsupported shapes and reserved fields stop the run.
 - **Provision a matching payload store.** Stop all users of the old store.
   Preserve it alongside its original databases and application. Move it
   aside before provisioning a new store, including when you use the default
