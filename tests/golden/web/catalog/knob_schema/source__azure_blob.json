@@ -59,7 +59,7 @@
       },
       {
         "default": null,
-        "description": "Azure Storage account URL (e.g., https://mystorageaccount.blob.core.windows.net)",
+        "description": "Azure Storage account URL supplied by the user for this deployment.",
         "kind": "text",
         "label": "Account URL",
         "name": "account_url",

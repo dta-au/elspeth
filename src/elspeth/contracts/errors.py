@@ -1107,6 +1107,13 @@ class AuditIntegrityError(Exception):
         self.failed_turn = failed_turn
 
 
+def carries_audit_integrity_failure(error: BaseException) -> bool:
+    """Detect an audit fault directly or among group members without splitting the original failure."""
+    return isinstance(error, AuditIntegrityError) or (
+        isinstance(error, BaseExceptionGroup) and error.subgroup(AuditIntegrityError) is not None
+    )
+
+
 # TIER-2: An earlier release could legitimately record this format. AuditIntegrityError still stops resume.
 class EarlierReleaseTransformVerdictError(AuditIntegrityError):
     """An earlier release recorded a transform verdict in its fallback format.
@@ -1994,6 +2001,29 @@ class LimiterWaitExceeded(PluginRetryableError, AuditEvidenceBase):
         if data != expected:
             raise AuditIntegrityError(message)
         return refusal
+
+
+# TIER-2: Delivery expiry remains a retryable row timeout after a verified worker success.
+class BatchDeliveryTimeout(TimeoutError, AuditEvidenceBase):
+    """The worker completed but the waiting attempt missed its delivery deadline."""
+
+    MESSAGE = "Batch result delivery timed out after worker completion"
+
+    def __init__(self, *, token_id: str, state_id: str, flight_id: str) -> None:
+        super().__init__(self.MESSAGE)
+        self.token_id = token_id
+        self.state_id = state_id
+        self.flight_id = flight_id
+
+    def to_audit_dict(self) -> Mapping[str, str]:
+        return {
+            "token_id": self.token_id,
+            "state_id": self.state_id,
+            "flight_id": self.flight_id,
+            "role": "leader" if self.state_id == self.flight_id else "follower",
+            "worker_status": "success",
+            "decision": "batch_delivery_timeout",
+        }
 
 
 # TIER-2: Transient S3 proof failure stays row-retryable while carrying its audited flight identity.

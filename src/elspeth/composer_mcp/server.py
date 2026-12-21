@@ -27,7 +27,7 @@ from jsonschema import Draft202012Validator
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import CallToolResult, TextContent, Tool
-from pydantic import BaseModel
+from pydantic import BaseModel, JsonValue
 
 from elspeth.composer_mcp.audit import JsonlEventRecorder
 from elspeth.composer_mcp.session import (
@@ -51,6 +51,7 @@ from elspeth.contracts.composer_audit import (
 )
 from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
 from elspeth.contracts.composer_result_origin import ToolResultVariant
+from elspeth.contracts.errors import AuditIntegrityError, carries_audit_integrity_failure
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.secrets import DeferredSecretValueValidation
 from elspeth.core.canonical import canonical_json, stable_hash
@@ -73,7 +74,6 @@ from elspeth.web.composer.tools import (
     _DISCOVERY_TOOLS,
     _MUTATION_TOOLS,
     RuntimePreflight,
-    _apply_merge_patch,
     execute_tool,
     get_tool_definitions,
     validate_composer_file_sink_collision_policy,
@@ -188,87 +188,15 @@ def _state_file_sink_collision_control_error(state: CompositionState) -> str | N
     return None
 
 
-def _tool_file_sink_collision_control_error(
-    tool_name: str,
-    arguments: Mapping[str, Any],
-    state: CompositionState,
-) -> str | None:
-    """Validate MCP mutation args that can create or update file sink options."""
-    if tool_name == "set_output":
-        if "sink_name" not in arguments or "plugin" not in arguments or "options" not in arguments:
-            return None
-        sink_name = arguments["sink_name"]
-        plugin = arguments["plugin"]
-        if not isinstance(sink_name, str) or not isinstance(plugin, str):
-            return None
-        set_output_options = arguments["options"]
-        if not isinstance(set_output_options, Mapping):
-            return None
-        return validate_composer_file_sink_collision_policy(
-            plugin,
-            set_output_options,
-            require_explicit=True,
-        )
-
-    if tool_name == "set_pipeline":
-        if "outputs" not in arguments:
-            return None
-        outputs = arguments["outputs"]
-        if not isinstance(outputs, list):
-            return None
-        for out_args in outputs:
-            if not isinstance(out_args, Mapping):
-                return None
-            if "plugin" not in out_args:
-                return None
-            if "sink_name" not in out_args:
-                return None
-            output_name = out_args["sink_name"]
-            plugin = out_args["plugin"]
-            if not isinstance(output_name, str) or not isinstance(plugin, str):
-                return None
-            # ``options`` is optional in the set_pipeline output schema; absence
-            # legitimately means "no options" → empty mapping, which the policy
-            # validator rejects with the explicit-collision-policy control error.
-            out_options = out_args["options"] if "options" in out_args else {}
-            if not isinstance(out_options, Mapping):
-                return None
-            error = validate_composer_file_sink_collision_policy(
-                plugin,
-                out_options,
-                require_explicit=True,
-            )
-            if error is not None:
-                return f"Output '{output_name}': {error}"
-        return None
-
-    if tool_name == "patch_output_options":
-        if "sink_name" not in arguments or "patch" not in arguments:
-            return None
-        sink_name = arguments["sink_name"]
-        patch = arguments["patch"]
-        if not isinstance(sink_name, str) or not isinstance(patch, dict):
-            return None
-        patch_dict = cast(dict[str, Any], patch)
-        current = next((o for o in state.outputs if o.name == sink_name), None)
-        if current is None:
-            return None
-        new_options = _apply_merge_patch(current.options, patch_dict)
-        return validate_composer_file_sink_collision_policy(
-            current.plugin,
-            new_options,
-            require_explicit=True,
-        )
-
-    return None
-
-
 McpRuntimePreflight = Callable[[CompositionState], Awaitable[ValidationResult]]
 SessionScopeProvider = Callable[[], str]
 
 
 class _McpClientSafeToolError(Exception):
     """Exception text intentionally safe for MCP transport error framing."""
+
+
+_INTEGRITY_STOP = "Audit integrity failure. Inspect the session and audit records before restarting the Composer server."
 
 
 def _mcp_client_safe_tool_error(exc: Exception) -> _McpClientSafeToolError:
@@ -335,13 +263,6 @@ def _dispatch_tool(
     if tool_name in _COMPOSER_TOOL_NAMES:
         argument_error = _validate_tool_arguments(tool_name, arguments, state, raise_on_error=True)
         assert argument_error is None
-        control_error = _tool_file_sink_collision_control_error(tool_name, arguments, state)
-        if control_error is not None:
-            return {
-                "success": False,
-                "error": control_error,
-                "state": state.to_dict(),
-            }
         plugin_snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
         policy_catalog = PolicyCatalogView.for_trained_operator(catalog, plugin_snapshot)
         result = execute_tool(
@@ -355,6 +276,7 @@ def _dispatch_tool(
             runtime_preflight=runtime_preflight,
             validate_arguments=True,
             require_data_dir_for_paths=True,
+            require_explicit_file_sink_policy=True,
             mcp_root_authority=mcp_root_authority,
             current_state_id=working_revision if tool_name in ("inspect_prompt_targets", "change_substring") else None,
             raise_schema_argument_errors=True,
@@ -733,12 +655,28 @@ def create_server(
             for d in tool_defs
         ]
 
+    integrity_failed = False
+
     @server.call_tool(validate_input=False)  # type: ignore[untyped-decorator]
     async def call_tool(
         name: str,
         arguments: dict[str, Any],
     ) -> CallToolResult | list[TextContent]:
-        nonlocal state_ref, audit_session
+        nonlocal integrity_failed
+        if integrity_failed:
+            raise _McpClientSafeToolError(_INTEGRITY_STOP)
+        try:
+            return await audited_call(name, arguments)
+        except Exception as exc:
+            # The SDK publishes str(exc) verbatim. Preserve the original as
+            # the local cause and expose only the fixed refusal to the client.
+            if integrity_failed or carries_audit_integrity_failure(exc):
+                integrity_failed = True
+                raise _McpClientSafeToolError(_INTEGRITY_STOP) from exc
+            raise
+
+    async def audited_call(name: str, arguments: dict[str, JsonValue]) -> CallToolResult | list[TextContent]:
+        nonlocal state_ref, audit_session, integrity_failed
         if sidecar is not None:
             sidecar.require_dispatch_ready()
         snapshot = state_ref
@@ -853,8 +791,14 @@ def create_server(
                     )
                 except Exception as exc:
                     _capture_plugin_crash(exc)
+                    if carries_audit_integrity_failure(exc):
+                        raise
                     raise _mcp_client_safe_tool_error(exc) from exc
 
+                # Another call may have stopped this server during preflight.
+                # Finish this admitted call's audit without invoking the tool.
+                if integrity_failed:
+                    raise AuditIntegrityError(_INTEGRITY_STOP)
                 _captured = preview_preflight
 
                 def _make_mcp_callback(
@@ -975,6 +919,10 @@ def create_server(
             error_message = "cancelled"
             raise
         except BaseException as exc:
+            # Stop before recording. A recorder failure in finally can
+            # supersede the original exception at the SDK boundary.
+            if carries_audit_integrity_failure(exc):
+                integrity_failed = True
             if status not in (ComposerToolStatus.ARG_ERROR, ComposerToolStatus.PLUGIN_CRASH):
                 _capture_plugin_crash(exc)
             raise

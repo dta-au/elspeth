@@ -53,6 +53,12 @@ last operation may already have changed the session, and the record
 may have reached disk. Check the session and event file before
 restarting the server or repeating the operation.
 
+An audit integrity failure also stops tool dispatch on that server.
+The client receives a fixed diagnostic. A preview still waiting for
+preflight cannot run its tool after the failure. Inspect the session
+and audit records before restarting the server. Embedded hosts must
+create a new server instance to resume tool calls.
+
 Every record carries `display_result_variant`. When the server retains a
 canonical result, the record also carries `result_variant`. A completed
 call can contain a refusal. Read `status` to distinguish success from a

@@ -45,7 +45,7 @@ from elspeth.web.middleware.rate_limit import (
     WebRateLimiter,
     get_audit_readiness_rate_limiter,
 )
-from elspeth.web.sessions.converters import state_from_record
+from elspeth.web.sessions.converters import state_from_committed_record
 from elspeth.web.sessions.http_group_reduction import http_route_template, preserve_http_exception_context, reduce_for_http
 from elspeth.web.sessions.ownership import verify_session_ownership
 from elspeth.web.sessions.protocol import SessionServiceProtocol
@@ -156,7 +156,7 @@ def create_audit_readiness_router() -> APIRouter:
                 detail="No composition state for this session",
             )
         try:
-            state = state_from_record(record)
+            state = state_from_committed_record(record)
             result = AuditReadinessExplain(
                 session_id=str(session_id),
                 composition_version=state.version,

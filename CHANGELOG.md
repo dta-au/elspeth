@@ -27,6 +27,10 @@ or an image.
 
 ### Upgrade notes
 
+- **Supply deployment values for connection options.** Saved pipelines with
+  unfilled example values fail validation, including the marked table name
+  in the database sink example. Replace them before starting a run. Finish
+  interrupted runs with their original plugin versions.
 - **Register external payloads before running a managed pipeline.**
   A digest alone cannot establish that the configured store holds the
   bytes. A reference without a current registration stops the run before
@@ -49,6 +53,36 @@ or an image.
   fields. The planner rejects the entire response if a block contains
   unsupported fields, even when it includes a valid final proposal. The
   existing retry limits apply. A retry can incur another provider charge.
+- **Recover an unavailable Composer draft before editing.** If the current
+  saved graph cannot be opened, the turn stops before calling the planner.
+  Copy any unsent text from this tab before reloading. Choose **Recover
+  draft** to confirm the offered earlier version, or start an empty draft
+  when no editable version exists. Session history is retained. Unavailable
+  versions cannot be selected for restoration. Check the restored graph
+  before sending your message again.
+
+  API clients reading the current state can receive HTTP 409 with
+  `composition_state_unavailable`. Use its `revert_target` and send the
+  unavailable version's `state_id` as `expected_current_state_id` on revert.
+  Reload and confirm again if the current version has changed. A turn that
+  encounters this condition reports `stored_graph_unavailable` in its
+  integrity error.
+- **Recheck Textract runs used for replay.** After bucket verification,
+  `aws_textract_document_analysis` records connection failures and timeouts
+  during submission and polling with the attempt they belong to. Earlier
+  readers may refuse these records. If an archive lacks the association,
+  keep it for inspection and run the source pipeline again to produce
+  replayable evidence. Do not infer an association from call order.
+  When the worker finishes successfully but the engine times out waiting
+  for delivery, the failed attempt records `BatchDeliveryTimeout`. Replay
+  checks the recorded calls, then repeats the timeout and any retry.
+  If the worker had yet to confirm completion when the wait expired, that
+  timeout remains unavailable for replay. Verify still uses live outcomes,
+  which can differ from the original run.
+  The `aws_textract_document_analysis` plugin hash changed. This version
+  cannot resume, replay or verify a run that used the previous plugin hash.
+  Complete those operations before upgrading, or run the pipeline again
+  with this version to create a new source for replay and verification.
 - **Review CSV inputs and finish interrupted source runs before upgrading.**
   Local and Azure CSV now accept up to 1,000,000 decoded characters per
   field and 10,000,000 per record. Very wide records can exceed the new
@@ -176,9 +210,7 @@ or an image.
   `__evidence_redacted__` before relying on nested fields. A
   `__non_canonical__` record carries the serialization diagnostic.
   This release refuses earlier error records containing a Python
-  representation. Finish interrupted runs before upgrading. The
-  `aws_textract_document_analysis` plugin hash changed. Runs admitted before
-  the plugin hash change refuse to resume.
+  representation. Finish interrupted runs before upgrading.
 - **Update failure comparisons.** For a transform failure discarded or routed
   to an error sink, and a batch failure sent to a named sink, `error_hash`
   uses the first 16 hex digits of the SHA-256 digest of the recorded UTF-8

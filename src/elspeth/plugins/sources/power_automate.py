@@ -20,7 +20,13 @@ from elspeth.contracts.source_read_verification import CanonicalJSONSourceReadCa
 from elspeth.core.config import sanitize_node_config_for_audit
 from elspeth.plugins.infrastructure.base import BaseSource
 from elspeth.plugins.infrastructure.clients.power_automate import PowerAutomateOperationClient
-from elspeth.plugins.infrastructure.power_automate import PROTOCOL, PowerAutomateReadPage, PowerAutomateSourceConfig, parse_read_response
+from elspeth.plugins.infrastructure.power_automate import (
+    EXAMPLE_READ_TRIGGER_URL,
+    PROTOCOL,
+    PowerAutomateReadPage,
+    PowerAutomateSourceConfig,
+    parse_read_response,
+)
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.sources._schema_admission import admit_source_row
 from elspeth.plugins.sources.field_normalization import (
@@ -72,7 +78,7 @@ class PowerAutomateSource(BaseSource, CanonicalJSONSourceReadCapability):
     name = "power_automate"
     plugin_version = "1.0.0"
     determinism = Determinism.EXTERNAL_CALL
-    source_file_hash: str | None = "sha256:72d843df18de281a"
+    source_file_hash: str | None = "sha256:df8a01be9589e5c5"
     config_model = PowerAutomateSourceConfig
     _normalizes_external_names = True
     observed_value_type: ClassVar[str | None] = None
@@ -85,7 +91,8 @@ class PowerAutomateSource(BaseSource, CanonicalJSONSourceReadCapability):
         "Do not use for push subscriptions, unbounded streams or arbitrary HTTP APIs; the flow must implement the documented read protocol."
     )
     capability_tags: tuple[str, ...] = ("http", "power-automate", "pagination", "snapshot")
-    example_use: str | None = """sources:
+    example_use: str | None = (
+        """sources:
   approved_records:
     plugin: power_automate
     on_success: output
@@ -93,12 +100,15 @@ class PowerAutomateSource(BaseSource, CanonicalJSONSourceReadCapability):
       auth:
         method: managed_identity
         client_id: approved-user-assigned-identity
-      trigger_url: https://flows.example.org/read
+      trigger_url: """
+        + EXAMPLE_READ_TRIGGER_URL
+        + """
       allowed_origin: https://flows.example.org
       query: {dataset: approved_records}
       schema: {mode: observed}
       on_validation_failure: discard
 """
+    )
 
     def __init__(self, config: dict[str, Any]) -> None:
         cfg = PowerAutomateSourceConfig.from_dict(config, plugin_name=self.name)

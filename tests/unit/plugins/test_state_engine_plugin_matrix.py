@@ -10,6 +10,8 @@ from pathlib import Path
 import pytest
 from scripts import state_engine_plugin_matrix as plugin_matrix
 
+from elspeth.plugins.infrastructure.config_base import PluginConfigError
+from elspeth.plugins.sources.aws_s3_source import SAMPLE_CONNECTION_VALUES, AWSS3Source
 from elspeth.plugins.sources.csv_source import CSVSource
 from elspeth.plugins.sources.null_source import NullSource
 
@@ -86,6 +88,27 @@ def test_production_config_validation_traverses_fallback_default_plugins(monkeyp
 
     with pytest.raises(ValueError, match="source:csv"):
         plugin_matrix._validate_variant_configs(plugin_matrix._variant_map())
+
+
+@pytest.mark.parametrize("bucket", [None, "other-sample-bucket"])
+def test_deployment_fixture_requires_the_registered_example(monkeypatch: pytest.MonkeyPatch, bucket: str | None) -> None:
+    (sample,) = SAMPLE_CONNECTION_VALUES
+    changed = AWSS3Source.example_use.replace(f"bucket: {sample}", "" if bucket is None else f"bucket: {bucket}")
+    assert changed != AWSS3Source.example_use
+    monkeypatch.setattr(AWSS3Source, "example_use", changed)
+
+    with pytest.raises(ValueError, match=r"source:aws_s3.*bucket"):
+        plugin_matrix._validate_default_config("source:aws_s3", AWSS3Source)
+
+
+def test_deployment_fixture_preserves_other_config_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    changed = AWSS3Source.example_use.replace("format: jsonl", "format: invalid")
+    assert changed != AWSS3Source.example_use
+    monkeypatch.setattr(AWSS3Source, "example_use", changed)
+
+    with pytest.raises(PluginConfigError, match="format") as exc:
+        plugin_matrix._validate_default_config("source:aws_s3", AWSS3Source)
+    assert "bucket" not in str(exc.value)
 
 
 def test_default_without_config_model_uses_the_production_constructor(monkeypatch: pytest.MonkeyPatch) -> None:

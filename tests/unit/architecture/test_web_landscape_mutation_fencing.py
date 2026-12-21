@@ -6557,7 +6557,7 @@ _reserve_CANCEL_ROUTE_PATH = "src/elspeth/web/sessions/routes/composer/operation
 _reserve_CANCEL_ROUTE_SHA256 = "04f8b27323e16ba9c21551911316e915158cd6ac7d4e662da17a81b18bf87187"
 _reserve_CANCEL_CONSUMERS = {
     "src/elspeth/web/composer_watch_reads.py": "099b7e92f3617d5d9f39b479c1f21f229375e24e20208d294c822d7099cf6e3f",
-    "src/elspeth/web/sessions/composer_turn.py": "f0aa61785684d3050708585ddf2ed006f371c067b0d84274890b3f2ca9e64841",
+    "src/elspeth/web/sessions/composer_turn.py": "ee051ff50c4d7f6d1f54bb22d28b162d04d4730b2a4cb89ea4016e701a01d468",
     "src/elspeth/web/sessions/composer_async_worker.py": "6f401e07f254066a90e0941356d6e4f7bf62748704ae67773f9323560bbd210f",
 }
 
@@ -10384,6 +10384,7 @@ def _reserve_captured_composer_receiver(units, dto_read, compose_call):
         or not suffix[4].body
         or not isinstance(suffix[4].body[-1], ast.Raise)
         or dispatch is None
+        or len(dispatch) != 1
         or (turn_path, id(dispatch[0])) != compose_call
     ):
         return ["captured composer receiver interval has an unreviewed effect"], None
@@ -10431,7 +10432,7 @@ def _reserve_captured_composer_receiver(units, dto_read, compose_call):
         for node in ast.walk(turn)
     ):
         return ["captured composer local is rebound or deleted"], None
-    return [], (turn_path, id(capture), id(dispatch[0]), id(dispatch[1]))
+    return [], ((turn_path, id(capture)), (turn_path, id(dispatch[0])))
 
 
 def _reserve_coordinator_self_call_receipts(units):
@@ -12094,7 +12095,7 @@ def _reserve_supported_boundary(units):
     dto_return = dto_factory.body[-1] if dto_factory is not None and dto_factory.body else None
     receiver_nodes = (receiver["app_state_install"], receiver["dto_constructor"])
     if (
-        len(transferred) != 3
+        len(transferred) != 2
         or not transferred <= actual_nodes
         or len(self_calls) != 7
         or not self_calls <= actual_nodes
@@ -12147,10 +12148,8 @@ def _reserve_supported_boundary(units):
         or not isinstance(dto_return.value, ast.Call)
         or (dto_units[0].path, id(dto_return.value)) != receiver["dto_constructor"]
         or receiver["compose_call"] not in transferred
-        or receiver["recovery_call"] not in transferred
         or receiver["turn_receiver_read"] not in actual_nodes
         or receiver["compose_method"] not in actual_nodes
-        or receiver["recovery_method"] not in actual_nodes
         or mint["mint_return"] not in actual_nodes
         or mint["custody_constructor_call"] not in actual_nodes
         or not set(mint["owner_constructor_calls"]) <= actual_nodes
@@ -12174,8 +12173,10 @@ def _reserve_supported_boundary(units):
     if app_transfer_failures:
         return _reserve_ProtectedBoundary(app_transfer_failures, (), (), (), ())
     capture_failures, capture_receipt = _reserve_captured_composer_receiver(units, receiver["dto_read"], receiver["compose_call"])
-    if capture_failures or capture_receipt is None:
+    if capture_failures:
         return _reserve_ProtectedBoundary(capture_failures, (), (), (), ())
+    if capture_receipt != (receiver["turn_receiver_binding"], receiver["compose_call"]):
+        return _reserve_ProtectedBoundary(("captured composer binding or dispatch identity changed",), (), (), (), ())
     registration_failures, registration_call = _reserve_exception_registration_effect(units, whole_worker["app_direct_call_uses"])
     if registration_failures:
         return _reserve_ProtectedBoundary(registration_failures, (), (), (), ())
@@ -19991,7 +19992,7 @@ def _failed_web_stage_is_proven(unit: SourceUnit) -> bool:
     # confirmation, unknown-commit refusal, handoff split and callback argument.
     branches = [node for node in _ancestors(call) if isinstance(node, ast.If)]
     if len(branches) != 2 or hashlib.sha256(stable_ast_dump(branches[-1]).encode()).hexdigest() != (
-        "f949bea97e1d727c5c2cc63372d979dc10881961f4d17949b09b0f0b6512d6bf"
+        "4a99e8a05eee5f47ec587066e193e831beda9e2605d0f10ed9e6d2ab16a95c27"
     ):
         return False
     dependencies = {
@@ -21137,6 +21138,8 @@ def test_failed_web_stage_requires_exact_disposition_and_confirmed_pre_handoff_f
         ("pre_effect_guard=session_operation_lease.guard_external_effect", "pre_effect_guard=other"),
         ("pre_effect_guard=pre_effect_guard", "pre_effect_guard=other"),
         ("not prepared_start and not handed_to_engine", "not prepared_start"),
+        ('_preserve_original_on_drain(exc, run_id=run_id, step="failure_event")', "nullcontext()"),
+        ("diagnosed_failure = exc", "diagnosed_failure = None"),
         ("if not failure_confirmed or isinstance(exc, PayloadCommitUnknown):", "if not failure_confirmed:"),
         (
             "disposed = _dispose_failed_web_stage(\n                            payload_context,",

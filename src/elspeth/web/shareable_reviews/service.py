@@ -93,7 +93,7 @@ from elspeth.web.config import WebSettings
 from elspeth.web.coordination.repository import SessionDerivedCustodyError
 from elspeth.web.execution.completion_gates import CompletionGateFacts, parse_completion_gates
 from elspeth.web.interpretation_state import refuse_unregistered_stored_decision_reviews
-from elspeth.web.sessions.converters import state_from_record
+from elspeth.web.sessions.converters import state_from_committed_record
 from elspeth.web.sessions.models import composer_completion_events_table
 from elspeth.web.sessions.protocol import SessionOperationAuthority
 from elspeth.web.shareable_reviews.file_manifest import (
@@ -578,7 +578,7 @@ def _build_snapshot(
     point-in-time copy on purpose — a later rename must not silently
     restate who signed this snapshot.
     """
-    composition_state = state_from_record(state_record)
+    composition_state = state_from_committed_record(state_record)
     yaml_text = generate_public_yaml(composition_state)
     composition_dict = generate_public_composition_dict(composition_state)
     # ``metadata`` is normalised to ``{"name", "description"}`` by
@@ -775,7 +775,7 @@ class ShareableReviewService:
                 reason="state_missing",
                 detail="No composition state exists for this session",
             )
-        composition_state = state_from_record(state_record)
+        composition_state = state_from_committed_record(state_record)
         # The mark attests the stored head; a head holding a decision review
         # this release does not register is an earlier release's session and
         # is refused before validation or any write.
@@ -1196,7 +1196,7 @@ class ShareableReviewService:
                 manifest_fingerprint=None,
             )
         inspected, collect_refusal = await self._inspect_bound_files(
-            state_from_record(state_record), session_operation_context=session_operation_context, read_content=False
+            state_from_committed_record(state_record), session_operation_context=session_operation_context, read_content=False
         )
         reason = collect_refusal
         views: dict[str, ShareableFileView] = {}

@@ -44,6 +44,7 @@ from elspeth.plugins.infrastructure.config_base import (
     declared_source_schema_field_names,
 )
 from elspeth.plugins.infrastructure.config_content import reject_nonfinite_constant
+from elspeth.plugins.infrastructure.sample_connection_options import require_deployment_connection_value
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.infrastructure.text_decoding import (
     BYTE_ESCAPE_ERRORS,
@@ -68,6 +69,9 @@ if TYPE_CHECKING:
     from azure.storage.blob import BlobClient, BlobServiceClient
 
 logger = structlog.get_logger(__name__)
+
+_EXAMPLE_ACCOUNT_URL = "https://records.blob.core.windows.net"
+SAMPLE_CONNECTION_VALUES = frozenset({_EXAMPLE_ACCOUNT_URL})
 
 _DOWNLOAD_CHUNK_BYTES = 64 * 1024
 
@@ -129,32 +133,8 @@ class AzureBlobSourceConfig(DataPluginConfig):
     _plugin_component_type overrides DataPluginConfig (None) because this
     config extends DataPluginConfig directly, bypassing SourceDataConfig.
 
-    Example configurations:
-
-        # Option 1: Connection string (simplest)
-        connection_string: "${AZURE_STORAGE_CONNECTION_STRING}"
-        container: "my-container"
-        blob_path: "data/input.csv"
-
-        # Option 2: SAS token
-        sas_token: "${AZURE_STORAGE_SAS_TOKEN}"
-        account_url: "https://mystorageaccount.blob.core.windows.net"
-        container: "my-container"
-        blob_path: "data/input.csv"
-
-        # Option 3: Managed Identity (for Azure-hosted workloads)
-        use_managed_identity: true
-        account_url: "https://mystorageaccount.blob.core.windows.net"
-        container: "my-container"
-        blob_path: "data/input.csv"
-
-        # Option 4: Service Principal
-        tenant_id: "${AZURE_TENANT_ID}"
-        client_id: "${AZURE_CLIENT_ID}"
-        client_secret: "${AZURE_CLIENT_SECRET}"
-        account_url: "https://mystorageaccount.blob.core.windows.net"
-        container: "my-container"
-        blob_path: "data/input.csv"
+    For methods that require account_url, use the URL the user supplied
+    for this deployment or ask for it.
     """
 
     _plugin_component_type: ClassVar[str | None] = "source"
@@ -185,9 +165,16 @@ class AzureBlobSourceConfig(DataPluginConfig):
     )
     account_url: str | None = Field(
         default=None,
-        description="Azure Storage account URL (e.g., https://mystorageaccount.blob.core.windows.net)",
+        description="Azure Storage account URL supplied by the user for this deployment.",
         repr=False,
     )
+
+    @field_validator("account_url")
+    @classmethod
+    def require_deployment_account_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return require_deployment_connection_value(value, field_name="account_url", samples=SAMPLE_CONNECTION_VALUES)
 
     # Auth Option 4: Service Principal
     tenant_id: str | None = Field(
@@ -407,7 +394,7 @@ class AzureBlobSource(BaseSource):
     name = "azure_blob"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:848ec25cbb95a5f9"
+    source_file_hash: str | None = "sha256:5af1c90e0e143ec9"
     config_model = AzureBlobSourceConfig
 
     usage_when_to_use: str = (
@@ -417,13 +404,13 @@ class AzureBlobSource(BaseSource):
     usage_when_not_to_use: str = (
         "Do not use for Composer uploads, prefix or whole-container reads, event streams, or objects larger than max_object_bytes."
     )
-    example_use: str = """sources:
+    example_use: str = f"""sources:
   azure_input:
     plugin: azure_blob
     on_success: output
     options:
       use_managed_identity: true
-      account_url: https://records.blob.core.windows.net
+      account_url: {_EXAMPLE_ACCOUNT_URL}
       container: inbound
       blob_path: data/customers.jsonl
       format: jsonl

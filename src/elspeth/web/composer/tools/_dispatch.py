@@ -874,6 +874,7 @@ def execute_tool(
     effect_origin: ProposalAcceptance | Callable[[], ComposerToolCall] | None = None,
     validate_arguments: bool = False,
     require_data_dir_for_paths: bool = False,
+    require_explicit_file_sink_policy: bool = False,
     mcp_root_authority: McpConfiguredRootAuthority | None = None,
     raise_schema_argument_errors: bool = False,
     _interpretation_requirements_are_internal: bool = False,
@@ -953,6 +954,8 @@ def execute_tool(
         require_data_dir_for_paths: Fail closed when source-local paths are
             supplied without a dispatcher data directory. Public LLM/MCP
             entry points must enable this.
+        require_explicit_file_sink_policy: Require explicit file write controls
+            on runnable candidates independently of path authority.
         raise_schema_argument_errors: Raise a typed refusal even when
             validate_arguments is set. Direct calls raise by default.
         _interpretation_requirements_are_internal: Private server-owned
@@ -1001,6 +1004,7 @@ def execute_tool(
             data_dir=data_dir,
             mcp_root_authority=mcp_root_authority,
             require_data_dir_for_paths=require_data_dir_for_paths,
+            require_explicit_file_sink_policy=require_explicit_file_sink_policy,
             session_engine=session_engine,
             session_id=session_id,
             current_state_id=current_state_id,

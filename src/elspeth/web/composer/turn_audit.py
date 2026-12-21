@@ -19,6 +19,7 @@ from elspeth.web.composer._compose_loop_carriers import (
 )
 from elspeth.web.composer.bounded_json import bounded_json_loads
 from elspeth.web.composer.discovery_cache import serialize_tool_result
+from elspeth.web.composer.graph_recovery import qualify_editable_checkpoint
 from elspeth.web.composer.redaction_telemetry import RedactionTelemetry
 from elspeth.web.composer.tool_error_payloads import (
     INVALID_TOOL_ARGUMENTS_REDACTION_STATUS,
@@ -29,7 +30,7 @@ from elspeth.web.composer.turn_effects import TurnEvidence
 from elspeth.web.composer.visible_tool_event import VisibleToolEvent
 from elspeth.web.interpretation_state import pending_execution_interpretation_sites
 from elspeth.web.required_work import RequiredWorkBinding, RequiredWorkSource
-from elspeth.web.sessions._persist_payload import AuditOutcome, RedactedToolRow, RejectionRecord
+from elspeth.web.sessions._persist_payload import AuditOutcome, RedactedToolRow, RejectionRecord, StatePayload
 from elspeth.web.sessions.protocol import SessionServiceProtocol
 
 
@@ -92,11 +93,11 @@ def _serialize_response_via_walker(
 
 
 def _state_payload_for_compose_turn(
-    response: Any,
+    result: ToolResult,
     *,
     ingress: CompositionIngressRecord | None = None,
     chat_ingress_inputs: list[ChatIngressInput] | None = None,
-) -> Any:
+) -> StatePayload:
     """Build a StatePayload for the current interim Step 2 redacted row.
 
     The persisted ``is_valid`` here is the AUTHORING-ONLY lane: Stage-1
@@ -113,10 +114,8 @@ def _state_payload_for_compose_turn(
     persisted here.
     """
 
-    from elspeth.web.sessions._persist_payload import StatePayload
     from elspeth.web.sessions.protocol import CompositionStateData, CompositionValidationError
 
-    result = cast(ToolResult, response)
     state_d = result.updated_state.to_dict()
     pending_sites = pending_execution_interpretation_sites(result.updated_state)
     validation_errors = tuple(
@@ -414,6 +413,7 @@ async def persist_turn_audit(
         )
 
     redacted_rows: list[RedactedToolRow] = []
+    expected_state = None
     for index, tool_outcome in enumerate(tool_outcomes):
         crashed = crash_pending and index == len(tool_outcomes) - 1 and tool_outcome.error_class is not None
         if tool_outcome.error_class is None:
@@ -427,15 +427,21 @@ async def persist_turn_audit(
             telemetry=redaction_telemetry,
             failure_status=display_status,
         )
+        # Retain every tool event. An intermediate mutation can be completed
+        # by a later call, but only editable snapshots may become the head.
+        payload = None
+        if tool_outcome.post_version > tool_outcome.pre_version:
+            response = tool_outcome.response
+            if not isinstance(response, ToolResult):
+                raise AuditIntegrityError("Version-advancing tool invocation has no state result")
+            if qualify_editable_checkpoint(response.updated_state).eligible:
+                payload = _state_payload_for_compose_turn(response, ingress=ingress, chat_ingress_inputs=chat_ingress_inputs)
+                expected_state = response.updated_state
         redacted_rows.append(
             RedactedToolRow(
                 tool_call_id=tool_outcome.call.id,
                 content=display_result,
-                composition_state_payload=(
-                    _state_payload_for_compose_turn(tool_outcome.response, ingress=ingress, chat_ingress_inputs=chat_ingress_inputs)
-                    if tool_outcome.post_version > tool_outcome.pre_version
-                    else None
-                ),
+                composition_state_payload=payload,
                 visible_event=visible_event_for(tool_outcome, display_result),
             )
         )
@@ -617,16 +623,6 @@ async def persist_turn_audit(
                 witness = audit_outcome.checkpoint
                 if witness is None or audit_outcome.assistant_id is None:
                     raise AuditIntegrityError("New compose checkpoint is missing its committed row witness")
-                expected_state = next(
-                    (
-                        outcome.response.updated_state
-                        for outcome in reversed(tool_outcomes)
-                        if outcome.post_version > outcome.pre_version
-                        and isinstance(outcome.response, ToolResult)
-                        and outcome.response.updated_state is not None
-                    ),
-                    None,
-                )
                 if expected_state is None:
                     raise AuditIntegrityError("Committed compose checkpoint has no corresponding dispatched state")
                 turn_evidence.accept_checkpoint(

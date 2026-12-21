@@ -67,6 +67,16 @@ from elspeth.web.shareable_reviews.signer import InvalidToken
 _NO_STORE = "no-store"
 
 
+def _record_archive_failure(request: Request, error: BaseException) -> None:
+    archive_failure = error.__cause__
+    if isinstance(archive_failure, ImportArchiveFailed):
+        record_import_archive_failed(
+            request.app.state.sessions_telemetry,
+            route=http_route_template(request),
+            archive_error=archive_failure.archive_error,
+        )
+
+
 def create_shareable_reviews_router() -> APIRouter:
     """Create the shareable-reviews router.
 
@@ -330,26 +340,22 @@ def create_shareable_reviews_router() -> APIRouter:
         await rate_limiter.check(user.user_id)
         try:
             result = await import_shared_snapshot(token=token, request=request, user=user)
-        except BaseException as error:
-            archive_failure = error.__cause__
-            if isinstance(archive_failure, ImportArchiveFailed):
-                record_import_archive_failed(
-                    request.app.state.sessions_telemetry,
-                    route=http_route_template(request),
-                    archive_error=archive_failure.archive_error,
-                )
+        except BaseExceptionGroup as group:
+            _record_archive_failure(request, group)
+            import_group = group
+        except (InvalidToken, ImportNotAllowedError, PayloadNotFoundError) as error:
+            _record_archive_failure(request, error)
             if isinstance(error, InvalidToken):
                 raise HTTPException(status_code=401, detail="Invalid or expired share token") from None
             if isinstance(error, ImportNotAllowedError):
                 raise HTTPException(status_code=403, detail="This share link does not allow import") from None
-            if isinstance(error, PayloadNotFoundError):
-                raise HTTPException(
-                    status_code=404,
-                    detail="Shared snapshot is no longer available; ask the sender for a fresh link",
-                ) from None
-            if not isinstance(error, BaseExceptionGroup):
-                raise
-            import_group = error
+            raise HTTPException(
+                status_code=404,
+                detail="Shared snapshot is no longer available; ask the sender for a fresh link",
+            ) from None
+        except BaseException as error:
+            _record_archive_failure(request, error)
+            raise
         else:
             return JSONResponse(
                 status_code=201,

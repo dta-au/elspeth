@@ -60,6 +60,7 @@ from elspeth.plugins.infrastructure.clients.dataverse import (
     validate_additional_domain,
 )
 from elspeth.plugins.infrastructure.config_base import DataPluginConfig
+from elspeth.plugins.infrastructure.sample_connection_options import require_deployment_connection_value
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.sinks._diversion_attribution import build_diversion_attribution
 
@@ -155,6 +156,8 @@ def _validate_dataverse_entity_set_name(value: object, *, field_name: str) -> st
 # the bind reference; percent-encoding in an unquoted position would not be
 # (elspeth-e7d31117df).
 _SAFE_LOOKUP_BIND_VALUE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9-]+$")
+_EXAMPLE_ENVIRONMENT_URL = "https://tenant.crm.dynamics.com"
+SAMPLE_CONNECTION_VALUES = frozenset({_EXAMPLE_ENVIRONMENT_URL})
 
 
 class _MemberEffectMaterial(NamedTuple):
@@ -197,7 +200,7 @@ class DataverseSinkConfig(DataPluginConfig):
 
     environment_url: str = Field(
         ...,
-        description="Dataverse environment URL (e.g., https://myorg.crm.dynamics.com)",
+        description="Dataverse environment URL supplied by the user for this deployment.",
         repr=False,
     )
     auth: DataverseAuthConfig = Field(
@@ -250,6 +253,11 @@ class DataverseSinkConfig(DataPluginConfig):
     def validate_environment_url_https(cls, v: str) -> str:
         """HTTPS required — same validator as DataverseSourceConfig."""
         return validate_credential_safe_https_url(v, field_name="environment_url")
+
+    @field_validator("environment_url")
+    @classmethod
+    def require_deployment_environment_url(cls, value: str) -> str:
+        return require_deployment_connection_value(value, field_name="environment_url", samples=SAMPLE_CONNECTION_VALUES)
 
     @field_validator("additional_domains")
     @classmethod
@@ -365,7 +373,7 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
 
     name = "dataverse"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:4a6ea2386bd442bb"
+    source_file_hash: str | None = "sha256:6658a0366ed853b6"
     determinism = Determinism.EXTERNAL_CALL
     config_model = DataverseSinkConfig
     idempotent = True  # PATCH upsert is idempotent — safe for retries and crash recovery (engine does not yet read this flag)
@@ -383,11 +391,14 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
         "Do not use for create, update, delete, or bulk modes; duplicate alternate keys; arbitrary lookup URIs; or "
         "endpoints outside approved Microsoft Dataverse domains."
     )
-    example_use: str = """sinks:
+    example_use: str = (
+        """sinks:
   contacts:
     plugin: dataverse
     options:
-      environment_url: https://tenant.crm.dynamics.com
+      environment_url: """
+        + _EXAMPLE_ENVIRONMENT_URL
+        + """
       auth:
         method: managed_identity
       entity: contacts
@@ -402,6 +413,7 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
           - "email: str"
           - "full_name: str"
 """
+    )
     capability_tags: tuple[str, ...] = ("dataverse", "odata", "crm", "upsert")
 
     @classmethod

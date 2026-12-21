@@ -59,7 +59,7 @@ def test_live_universe_and_inventory() -> None:
     assert {evaluate_inventory(record).verdict for record in records} == {InventoryVerdict.INVENTORY_ONLY}
     audit = next(record for record in records if record.tool.value == "get_audit_info")
     assert len(audit.members) == 7
-    assert parse_shared(ENTRIES / "shared.yaml").claims == ()
+    assert [claim.id for claim in parse_shared(ENTRIES / "shared.yaml").claims] == ["framing.q1b_i"]
 
 
 @pytest.mark.parametrize("family", ("declared", "async_names", "mcp", "planner"))

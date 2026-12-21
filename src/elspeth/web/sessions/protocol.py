@@ -1215,6 +1215,18 @@ class CompositionStateRecord:
 
 @final
 @dataclass(frozen=True, slots=True)
+class UnavailableCompositionStateVersion:
+    """Historical identity retained when a graph cannot be opened."""
+
+    id: UUID
+    session_id: UUID
+    version: int
+    created_at: datetime
+    error_type: Literal["composition_state_unavailable", "session_conversation_earlier_release"]
+
+
+@final
+@dataclass(frozen=True, slots=True)
 class CompositionStateReviewProjection:
     """Explicit live review overlay; never another composition-state row."""
 
@@ -1751,21 +1763,15 @@ class InvalidForkTargetError(Exception):
         super().__init__(f"Can only fork from user messages, got role '{role}' for message {message_id}")
 
 
-class SessionNotFoundError(ValueError):
-    """Raised when a session id has no matching sessions row.
-
-    Subclasses ``ValueError`` so older callers that still catch
-    ``ValueError`` retain compatibility. New IDOR-sensitive route helpers
-    catch this narrower type so unrelated value-construction failures do
-    not collapse into not-found responses.
-    """
+class SessionNotFoundError(Exception):
+    """Raised when a session id has no matching sessions row."""
 
     def __init__(self, session_id: UUID) -> None:
         self.session_id = session_id
         super().__init__(f"Session not found: {session_id}")
 
 
-class CompositionStateNotFoundError(ValueError):
+class CompositionStateNotFoundError(Exception):
     """No checkpoint matched the requested ID and any supplied session scope."""
 
     def __init__(self, state_id: UUID) -> None:
@@ -1810,7 +1816,7 @@ class RecoverySettlementSupersededError(Exception):
         super().__init__(f"User cancellation superseded the recovery settlement of run {run_id}")
 
 
-class RunNotFoundError(ValueError):
+class RunNotFoundError(Exception):
     """The requested run ID has no durable run row."""
 
 
@@ -1841,6 +1847,14 @@ class ProposalEffectRequiresAcceptanceError(ValueError):
     The proposal is still pending and must complete acceptance, so this is
     never a lost race and must not be read as a terminal proposal.
     """
+
+
+class StoredGraphIntegrityError(AuditIntegrityError):
+    """A saved graph cannot safely be used for a Composer turn."""
+
+    public_detail = (
+        "This saved graph cannot be opened. Revert to a usable checkpoint or start an empty draft. Your session history will be kept."
+    )
 
 
 class StaleComposeStateError(RuntimeError):
@@ -2758,11 +2772,15 @@ class SessionServiceProtocol(Protocol):
         failure_diagnostics: tuple[str, ...] = (),
     ) -> OperationReceiptFailed: ...
 
+    async def has_revert_target(self, session_id: UUID) -> bool: ...
+
+    async def latest_revert_target(self, session_id: UUID, *, before_version: int) -> CompositionStateHead | None: ...
+
     async def revert_state_for_operation_receipt(
         self,
         fence: OperationReceiptFence,
         *,
-        state_id: UUID,
+        state_id: UUID | Literal["empty"],
         expected_current_state_id: UUID,
         expected_current_state_version: int,
         actor: str,
@@ -3513,6 +3531,10 @@ class SessionServiceProtocol(Protocol):
         offset: int = 0,
     ) -> list[CompositionStateRecord]: ...
 
+    async def get_state_history_page(
+        self, session_id: UUID, *, limit: int, offset: int
+    ) -> list[CompositionStateRecord | UnavailableCompositionStateVersion]: ...
+
     async def get_state_version_numbers(
         self,
         session_id: UUID,
@@ -3657,6 +3679,7 @@ class SessionServiceProtocol(Protocol):
     ) -> None:
         """Update a run's status and metadata.
 
+        Raise RunNotFoundError when the requested run is absent.
         Transitions MUST comply with LEGAL_RUN_TRANSITIONS.
 
         landscape_run_id is write-once: once set to a non-None value,

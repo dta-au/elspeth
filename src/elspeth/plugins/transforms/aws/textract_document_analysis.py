@@ -26,11 +26,13 @@ from elspeth.contracts.aws_textract import (
     TextractProfiledAuditIdentity,
     textract_profiled_binding_fingerprint,
 )
+from elspeth.contracts.batch_runtime import BatchCompletionSink
 from elspeth.contracts.contexts import LifecycleContext, TransformContext
 from elspeth.contracts.contract_propagation import narrow_contract_to_output
 from elspeth.contracts.enums import AuditCharacteristic
 from elspeth.contracts.errors import (
     AuditIntegrityError,
+    BatchDeliveryTimeout,
     BucketRegionRetryableError,
     BucketRegionVerificationEvidence,
     EarlierReleaseTransformVerdictError,
@@ -349,6 +351,7 @@ class _SourceRow:
 
     flight_id: str
     poll_timed_out: bool
+    delivery_timed_out: bool = False
 
 
 class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
@@ -360,7 +363,7 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
     name = "aws_textract_document_analysis"
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:914bb35316d72b37"
+    source_file_hash: str | None = "sha256:1a9e590122f3ebed"
     config_model = AWSTextractDocumentAnalysisConfig
     passes_through_input = True
     content_trust = ContentTrust.UNTRUSTED
@@ -490,6 +493,7 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
         self._run_shutdown: threading.Event | None = None
         self._run_mode: RunMode | None = None
         self._batch_initialized = False
+        self._completion_sink: BatchCompletionSink | None = None
 
     def _bind_profiled_audit_identity(
         self,
@@ -622,6 +626,8 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
             max_workers=max_pending,
             batch_wait_timeout=self._effective_batch_wait_timeout_seconds,
         )
+        if isinstance(output, BatchCompletionSink):
+            self._completion_sink = output
         self._batch_initialized = True
 
     def accept(self, row: PipelineRow, ctx: TransformContext) -> None:
@@ -858,6 +864,8 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
                 source_led = head_bucket.source_made_head_bucket_call(bucket, audit_identity=audit_identity)
                 if source_led and replay.flight_id != source_state.state_id:
                     raise AuditIntegrityError("Replay HeadBucket leader flight binding differs from its source state")
+                if replay.delivery_timed_out and not source_led and replay.flight_id == source_state.state_id:
+                    raise AuditIntegrityError("Replay delivery timeout names a leader without a HeadBucket call")
                 verification = self._bucket_region_coordinator.verify_replay(
                     bucket,
                     lambda: head_bucket.verify_bucket_region(bucket, audit_identity=audit_identity),
@@ -873,6 +881,8 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
                     flight_id=state_id,
                 )
         except BucketRegionUnverifiedError as error:
+            if replay is not None and replay.delivery_timed_out:
+                raise AuditIntegrityError("Replay delivery timeout requires a verified bucket") from error
             if error.retryable:
                 # A transient HeadBucket failure (throttle, 5xx, transport) is
                 # an engine row retry: the engine reads only a raised
@@ -902,8 +912,21 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
         except LimiterWaitExceeded as error:
             result = TransformResult.error(error.to_transform_error_reason(), retryable=False)
         except PluginRetryableError as error:
+            if replay is not None and replay.delivery_timed_out:
+                raise AuditIntegrityError("Replay worker failed after a recorded success") from error
             raise VerifiedDocumentRetryableError(str(error), flight_id=verification.flight_id, status_code=error.status_code) from error
-        return self._with_bucket_region_verification(result, verification)
+        result = self._with_bucket_region_verification(result, verification)
+        replay_timeout = replay is not None and replay.delivery_timed_out
+        if replay_timeout and (result.status != "success" or self._completion_sink is None):
+            raise AuditIntegrityError("Replay delivery timeout requires a successful worker and a matching waiter")
+        # The worker has finished recording every call, but its result can
+        # still wait behind another row in the ordered output buffer. Only
+        # the engine knows whether this attempt received it in time.
+        if result.status == "success" and self._completion_sink is not None:
+            self._completion_sink.record_completed_success(
+                token_id=token_id, state_id=state_id, flight_id=verification.flight_id, replay_timeout=replay_timeout
+            )
+        return result
 
     @staticmethod
     def _source_row(state: NodeState) -> _SourceRow:
@@ -928,10 +951,16 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
         # flight_id key is the pre-fix shape; a present flight_id must be a
         # non-empty str. A pre-fix container never sits beside a binding.
         nested: list[object] = []
+        # Delivery fields anywhere along a flight binding require the exact
+        # failed-attempt envelope, even if the binding itself looks ordinary.
+        delivery_fields = {"decision", "worker_status"}
+        has_delivery_fields = not delivery_fields.isdisjoint(reason)
         if "metadata" in reason:
             metadata = reason["metadata"]
             if type(metadata) is not dict:
                 raise AuditIntegrityError("Source Textract flight binding is malformed")
+            if not delivery_fields.isdisjoint(metadata):
+                has_delivery_fields = True
             if "bucket_region_verification" in metadata:
                 nested.append(metadata["bucket_region_verification"])
         if "bucket_region_verification" in reason:
@@ -943,6 +972,8 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
         for container in nested:
             if type(container) is not dict:
                 raise AuditIntegrityError("Source Textract flight binding is malformed")
+            if not delivery_fields.isdisjoint(container):
+                has_delivery_fields = True
             if "flight_id" in container:
                 flight_ids.append(container["flight_id"])
             else:
@@ -960,6 +991,17 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
             raise AuditIntegrityError("Source Textract flight binding is malformed")
         if any(binding != bindings[0] for binding in bindings[1:]):
             raise AuditIntegrityError("Source Textract flight bindings disagree")
+        if has_delivery_fields or ("type" in reason and reason["type"] == BatchDeliveryTimeout.__name__):
+            decision = BatchDeliveryTimeout(token_id=state.token_id, state_id=state.state_id, flight_id=bindings[0])
+            if type(state) is not NodeStateFailed or reason != {
+                "exception": BatchDeliveryTimeout.MESSAGE,
+                "type": BatchDeliveryTimeout.__name__,
+                "context": decision.to_audit_dict(),
+            }:
+                raise AuditIntegrityError("Source Textract delivery timeout evidence is inconsistent")
+            return _SourceRow(flight_id=bindings[0], poll_timed_out=False, delivery_timed_out=True)
+        if "type" in reason and reason["type"] == "TimeoutError":
+            raise AuditIntegrityError("Source Textract timeout lacks a verified delivery decision")
         poll_timed_out = "reason" in reason and reason["reason"] == "poll_timeout"
         if poll_timed_out and (type(state) is not NodeStateFailed or set(reason) != {"reason", "bucket_region_verification"}):
             raise AuditIntegrityError("Source Textract poll timeout evidence is inconsistent")

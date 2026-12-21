@@ -4,11 +4,9 @@ The static skill pack deliberately carries no deployment plugin inventory (the
 ``no_deployment_plugin_facts`` gate enforces this), so worked ``set_pipeline``
 exemplars — which must name real plugins — are rendered here at prompt-build
 from the policy-visible catalog and ride in the planner's reviewed-context
-user message. The exact flat canonical documents nested in the provider
-envelopes rendered into the prompt are validated through
-``build_set_pipeline_candidate`` in
-``tests/unit/web/composer/test_planner_authoring_aids.py``; an exemplar the
-current validator rejects fails CI rather than teaching planners a dead shape.
+user message. Tests pass the nested canonical documents through
+``build_set_pipeline_candidate``. For direct controls they check both the
+missing-field response and acceptance after supplying deployment values.
 
 Evidence base: the 2026-07-22 pack stress test (0/6 cold planners converged;
 5/6 fabricated a ``blob_id``, 1/6 missed the source options contract). See
@@ -973,15 +971,6 @@ def _selected_control_profile(catalog: PolicyCatalogView, capability: PluginCapa
     return plugin_id.name, alias
 
 
-# Deployment-owned service bindings a direct-config control still requires.
-# Placeholder values that pass option prevalidation, in the same spirit as
-# PLACEHOLDER_BLOB_ID, used only by the worked exemplar: the planner
-# substitutes the deployment's real binding supplied by the user. The
-# authoring aid never shows these values; it names the fields instead.
-_DIRECT_CONTROL_SERVICE_BINDING_PLACEHOLDERS: Final[dict[str, dict[str, str]]] = {
-    "azure_prompt_shield": {"endpoint": "https://your-resource.cognitiveservices.azure.com"},
-    "azure_content_safety": {"endpoint": "https://your-resource.cognitiveservices.azure.com"},
-}
 # Documented posture defaults a direct-config control may start from.
 _DIRECT_CONTROL_POSTURE_DEFAULTS: Final[dict[str, dict[str, dict[str, int]]]] = {
     # The plugin's documented example thresholds — an effective blocking
@@ -1033,39 +1022,6 @@ def direct_control_authoring(summaries: Mapping[str, list[PluginSummary]], plugi
         else:
             deployment_fields.append(field.name)
     return DirectControlAuthoring(options=options, deployment_fields=tuple(deployment_fields))
-
-
-def _direct_control_options(summaries: Mapping[str, list[PluginSummary]], plugin_name: str) -> dict[str, object]:
-    """Required direct-config options for an alias-less control node.
-
-    A required control selected without operator profile aliases is authored
-    directly, so the exemplar must carry the plugin's remaining required
-    options or ``set_pipeline`` prevalidation rejects it. Declared credential
-    fields are wired as ``{"secret_ref": NAME}`` markers using the plugin's
-    canonical inventory candidate — the supported inline new-node form; the
-    remaining required service bindings come from the placeholder table.
-    """
-    plugin = next(entry for entry in summaries["transform"] if entry.name == plugin_name)
-    declared_candidates = {requirement.field: requirement.candidates for requirement in plugin.secret_requirements}
-    # Membership in this map IS "a canonical secret_ref exists for this field".
-    # A requirement that declares no inventory candidate names no deployment
-    # binding, so it is dropped here rather than read back through a default.
-    candidates_by_field = {name: candidates for name, candidates in declared_candidates.items() if candidates}
-    placeholders = {
-        **(
-            _DIRECT_CONTROL_SERVICE_BINDING_PLACEHOLDERS[plugin_name] if plugin_name in _DIRECT_CONTROL_SERVICE_BINDING_PLACEHOLDERS else {}
-        ),
-        **(_DIRECT_CONTROL_POSTURE_DEFAULTS[plugin_name] if plugin_name in _DIRECT_CONTROL_POSTURE_DEFAULTS else {}),
-    }
-    options: dict[str, object] = {}
-    for field in plugin.config_fields:
-        if not field.required:
-            continue
-        if field.name in candidates_by_field:
-            options[field.name] = {"secret_ref": candidates_by_field[field.name][0]}
-        elif field.name in placeholders:
-            options[field.name] = placeholders[field.name]
-    return options
 
 
 def required_control_authoring_instruction(catalog: PolicyCatalogView, capability: PluginCapability) -> str | None:
@@ -2589,7 +2545,7 @@ def fork_coalesce_exemplar_args(
                 # The operator-owned control binding stays behind the alias.
                 shield_options["profile"] = shield_alias
             else:
-                shield_options.update(_direct_control_options(summaries, shield_plugin))
+                shield_options.update(deep_thaw(direct_control_authoring(summaries, shield_plugin).options))
             control_nodes_before.append(
                 {
                     "id": "shield_ticket_text",
@@ -2614,7 +2570,7 @@ def fork_coalesce_exemplar_args(
                 # The operator-owned control binding stays behind the alias.
                 safety_options["profile"] = safety_alias
             else:
-                safety_options.update(_direct_control_options(summaries, safety_plugin))
+                safety_options.update(deep_thaw(direct_control_authoring(summaries, safety_plugin).options))
             if _plugin_declares_field(summaries, safety_plugin, "source"):
                 safety_options["source"] = "OUTPUT"
             control_nodes_after.append(
@@ -2937,11 +2893,39 @@ def build_planner_authoring_aids(catalog: PolicyCatalogView) -> _PlannerAuthorin
 def _build_planner_authoring_aids(catalog: PolicyCatalogView) -> _PlannerAuthoringAids:
     summaries = _plugin_summaries(catalog)
     visible = _visible_plugin_names(catalog, summaries)
+    # Resolved before the llm aids because the on_error rule they carry is
+    # control-mode conditional. ``_selected_control_profile`` returns None for
+    # recommend mode or no selection, so this is the same gate the
+    # content_safety aid uses. Memo safety: control_modes feeds
+    # PluginAvailabilitySnapshot's canonical payload and therefore
+    # snapshot_hash, which keys _AIDS_MEMO — one deployment's posture can never
+    # be served to another.
+    required_safety = _selected_control_profile(catalog, PluginCapability.CONTENT_SAFETY)
+    required_output_control = required_safety[0] if required_safety is not None else None
+    required_shield = required_control_aid(
+        catalog,
+        PluginCapability.PROMPT_SHIELD,
+        summaries,
+        (f"Do not stage the {PROMPT_SHIELD_USER_TERM} advisory review for shielded nodes.",),
+    )
+    required_safety_aid = required_control_aid(
+        catalog,
+        PluginCapability.CONTENT_SAFETY,
+        summaries,
+        tuple(_llm_on_error_rules(output_control=required_output_control)),
+    )
+    completion = (
+        "For each deployment_fields option, use the value the user supplied for this deployment or ask for it before authoring. "
+        if any(
+            aid is not None and "deployment_fields" in aid and aid["deployment_fields"] for aid in (required_shield, required_safety_aid)
+        )
+        else "These shapes validate against the current deployment. "
+    )
     aids: _PlannerAuthoringAids = {
         "user_disclosure": {"rules": list(_USER_DISCLOSURE_RULES)},
         "purpose": (
             "Server-rendered worked exemplars and catalog digest from the live "
-            "policy-visible catalog. These shapes validate against the current deployment. "
+            f"policy-visible catalog. {completion}"
             "Each set_pipeline_exemplar* value is a provider tool-argument envelope: "
             "its pipeline field contains the flat canonical set-pipeline document "
             "used directly by internal and MCP consumers."
@@ -2973,15 +2957,6 @@ def _build_planner_authoring_aids(catalog: PolicyCatalogView) -> _PlannerAuthori
             "rules": list(_GATE_ROUTING_RULES),
             "set_pipeline_exemplar": {"pipeline": gate_routing},
         }
-    # Resolved before the llm aids because the on_error rule they carry is
-    # control-mode conditional. ``_selected_control_profile`` returns None for
-    # recommend mode or no selection, so this is the same gate the
-    # content_safety aid uses. Memo safety: control_modes feeds
-    # PluginAvailabilitySnapshot's canonical payload and therefore
-    # snapshot_hash, which keys _AIDS_MEMO — one deployment's posture can never
-    # be served to another.
-    required_safety = _selected_control_profile(catalog, PluginCapability.CONTENT_SAFETY)
-    required_output_control = required_safety[0] if required_safety is not None else None
     if "llm" in visible["transform"]:
         aids["model_custody"] = {
             "rules": _model_custody_rules(_usable_llm_profile_alias(catalog)),
@@ -2997,12 +2972,6 @@ def _build_planner_authoring_aids(catalog: PolicyCatalogView) -> _PlannerAuthori
     }
     visible_untrusted_producers = tuple(sorted(untrusted_content_transform_names() & visible["transform"]))
     visible_raw_html_producers = tuple(sorted(_RAW_HTML_CLEANUP_PRODUCER_PLUGINS & visible["transform"]))
-    required_shield = required_control_aid(
-        catalog,
-        PluginCapability.PROMPT_SHIELD,
-        summaries,
-        (f"Do not stage the {PROMPT_SHIELD_USER_TERM} advisory review for shielded nodes.",),
-    )
     if required_shield is not None:
         aids["prompt_shield"] = required_shield
     elif visible_untrusted_producers and "llm" in visible["transform"]:
@@ -3016,12 +2985,6 @@ def _build_planner_authoring_aids(catalog: PolicyCatalogView) -> _PlannerAuthori
                     untrusted_producers=visible_untrusted_producers,
                 ),
             }
-    required_safety_aid = required_control_aid(
-        catalog,
-        PluginCapability.CONTENT_SAFETY,
-        summaries,
-        tuple(_llm_on_error_rules(output_control=required_output_control)),
-    )
     if required_safety_aid is not None:
         aids["content_safety"] = required_safety_aid
     if visible_raw_html_producers and "field_mapper" in visible["transform"]:

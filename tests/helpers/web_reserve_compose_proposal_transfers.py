@@ -229,26 +229,24 @@ def _source3_local_transfers(units):
     if _nested_body_calls(turn, compose_predicate):
         return ["composer call in unreviewed nested executable body"], None
     compose_calls = _calls(turn, compose_predicate)
-    if len(compose_calls) != 2 or {call.func.attr for call in compose_calls} != {"compose", "compose_recovery"}:
+    if len(compose_calls) != 1 or compose_calls[0].func.attr != "compose":
         return ["composer turn compose call universe changed"], None
     if not isinstance(turn.body[36], ast.Try) or len(turn.body[36].body) < 22:
         return ["composer call executed path or preceding terminal changed"], None
     dispatch = composer_dispatch_calls(turn.body[36].body[21])
     if dispatch is None or set(dispatch) != set(compose_calls) or _direct_prefix_has_terminal(turn, 36):
-        return ["composer turn exact paired call arguments or closed branches changed"], None
-    compose_call, recovery_call = dispatch
+        return ["composer turn direct await, authority or result capture changed"], None
+    (compose_call,) = dispatch
     if _shape(_keyword(compose_call, "retained_operation_context")) != _shape(ast.Name(id="retained_operation_context", ctx=ast.Load())):
         return ["composer retained operation context argument changed"], None
-    for call, arm, index in ((compose_call, "orelse", 1), (recovery_call, "body", 0)):
-        if _executed_path(turn, call) != (
-            ("AsyncFunctionDef", "body", 36, "Try"),
-            ("Try", "body", 21, "Try"),
-            ("Try", "body", 2, "If"),
-            ("If", arm, index, "Assign"),
-            ("Assign", "value", None, "Await"),
-            ("Await", "value", None, "Call"),
-        ):
-            return ["composer call executed path or preceding terminal changed"], None
+    if _executed_path(turn, compose_call) != (
+        ("AsyncFunctionDef", "body", 36, "Try"),
+        ("Try", "body", 21, "Try"),
+        ("Try", "body", 1, "Assign"),
+        ("Assign", "value", None, "Await"),
+        ("Await", "value", None, "Call"),
+    ):
+        return ["composer call executed path or preceding terminal changed"], None
     if len(compose.body) < 6 or not _exact(
         compose.body[1],
         "if retained_operation_context is not None:\n"
@@ -369,7 +367,7 @@ def _source3_local_transfers(units):
     ):
         return ["proposal parent binding and child issuance changed"], None
     return [], {
-        "validated_transfer_nodes": frozenset({(TURN, id(compose_call)), (TURN, id(recovery_call)), (PROPOSALS, id(proposal_call))}),
+        "validated_transfer_nodes": frozenset({(TURN, id(compose_call)), (PROPOSALS, id(proposal_call))}),
         "common_unknown": (
             "composer.app.state receiver and normal method binding",
             "import and callable identity of proposal settlement",
@@ -385,12 +383,11 @@ def _source3_local_transfers(units):
 # hashes bind structural ASTs, not import identity or physical custody; those
 # remain explicit common-boundary obligations in the returned receipt.
 _REVIEWED_METHOD_SHAPES = {
-    TURN: "1e7d9c66a5d351bed9b066419902cb9e37717936118ad454c52dba3bdfbcbb16",
-    SERVICE: "c1acc67efe6299670d4b5eddba67a474857ae2bc46b28ee652efab15ea11d251",
-    PROPOSALS: "ff943918c8d0830b8c72a8e5786a74aa1e58fc9533e8a2f730ebaa4bbc6cbdb5",
+    TURN: "6ea36551ab848b669c71227179a102cb68953443457cccb24027094cc5181bc9",
+    SERVICE: "169a39bc1eb1b7061c75cb37bea9a2db22ed0f68f3243121c91a9b28750d43f1",
+    PROPOSALS: "d6937c6633d120d2cb5317a3b82778377436f485d1e23922b3510fb075db538f",
     SETTLEMENT: "7c7465be32aeab7821c08a1a511541f23bb394aa39cd756b2f2215cda3cde599",
 }
-_REVIEWED_RECOVERY_METHOD_SHAPE = "99d86ca6912434fa3de2078821cd36ebd59f4d97acb7260688f04b9451ef0a6b"
 _REVIEWED_ANNOTATIONS = {TURN: frozenset({"assistant_write", "parent_assistant_id"})}
 _METHOD_PATHS = {
     TURN: "_run_composer_turn",
@@ -521,9 +518,6 @@ def compose_proposal_local_transfers(units):
         selected[unit.path] = unit
     if set(selected) != set(_METHOD_PATHS):
         return ["composer transfer source missing"], None
-    recovery = _node(selected[SERVICE], "ComposerServiceImpl.compose_recovery")
-    if recovery is None or _method_shape(recovery) != _REVIEWED_RECOVERY_METHOD_SHAPE:
-        return ["composer recovery complete executed method grammar changed"], None
     normalized = {}
     for path, unit in selected.items():
         if not any(

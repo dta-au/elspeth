@@ -71,6 +71,7 @@ _EMITTED_VALIDATION_ERROR_CODES: Final[frozenset[str]] = frozenset(
         "batch_value_field_not_numeric",
         "blob_content_size_limit",
         "bound_region_aggregation_invalid",
+        "checkpoint_ineligible",
         "bound_region_sink_inside",
         "canonical_schema",
         "coalesce_best_effort_requires_timeout",
@@ -262,6 +263,7 @@ _EMITTED_VALIDATION_ERROR_CODES: Final[frozenset[str]] = frozenset(
         "proposal_blob_reference_malformed",
         "source_name_invalid",
         "source_not_found",
+        "source_still_referenced",
         "source_data_contract_required",
         "source_on_success_dangling",
         "source_path_policy_invalid",
@@ -389,6 +391,7 @@ REGISTERED_ERROR_CODES: Final[frozenset[str]] = frozenset(
         "hash_mismatch_inline_blob_content",
         "malformed_inline_blob_content",
         *TOOL_ARGUMENT_ERROR_CODES,
+        "unfilled_placeholder_option",
         # Plugin-policy rejections carry the unavailability reason as their code.
         *(reason.value for reason in PluginUnavailableReason),
         # The planner and audit readers also recognize the category vocabulary.
@@ -404,6 +407,7 @@ NON_EMITTING_REGISTERED_ERROR_CODES: Final[frozenset[str]] = frozenset(
         "deferred_intent_claim",  # Planner information classifier only.
         "node_options_invalid",  # Exact-edit fallback cannot win over the patch handler's coded refusals.
         "surface_projection_unavailable",  # Registry only.
+        "unfilled_placeholder_option",  # Plugin config validation reports this typed reason.
     }
 )
 
@@ -444,6 +448,8 @@ EXACT_VALIDATION_EXPLANATION_FACTS: Final = MappingProxyType(
         "gate_routes_empty": "The gate's routes mapping has no entries.",
         "node_id_collides_with_source_or_sink": "A node ID duplicates an output name, or a non-queue node ID duplicates a source name.",
         "node_id_invalid": "The node identifier does not meet the naming rules for its node type.",
+        "checkpoint_ineligible": "Rebuild the draft with distinct component names, unique identifiers and edges between existing components.",
+        "source_still_referenced": "Repoint or remove every edge from the named source before clearing it.",
         "node_timeout_unsupported": "This node type does not accept timeout_seconds.",
         "output_name_invalid": "The output name does not meet Composer's output naming rules.",
         "pipeline_collection_cap_exceeded": "A pipeline collection or a gate route or branch list exceeds its runtime size limit.",

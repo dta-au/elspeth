@@ -25,7 +25,7 @@ from elspeth.contracts.audit import Call
 from elspeth.contracts.call_data import HTTPCallError, RawCallPayload
 from elspeth.contracts.call_mode import CallModeSession, ReplayCallEvidence
 from elspeth.contracts.coordination import WorkerMembershipToken
-from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, TransformErrorReason
+from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, PluginRetryableError, TransformErrorReason
 from elspeth.contracts.events import ExternalCallCompleted
 from elspeth.contracts.freeze import deep_freeze, freeze_fields
 from elspeth.contracts.malformed_response import (
@@ -140,6 +140,24 @@ def _replay_attempts(evidence: ReplayCallEvidence, *, operation: str) -> tuple[R
     return retained, attempts
 
 
+def _transport_retry(code: str) -> PluginRetryableError:
+    return PluginRetryableError(f"Amazon Textract document transport failure: {code}", retryable=True)
+
+
+def _document_transport_failure(
+    operation: str, error: TimeoutError | ConnectionError
+) -> tuple[PluginRetryableError, RawCallPayload, RawCallPayload]:
+    """Native transport exceptions retry the whole row, even during polling.
+
+    Keep these distinct from botocore service errors, which the poll loop
+    retries in place. Only the verified document transform owns the flight.
+    """
+    code = "timeout" if isinstance(error, TimeoutError) else "connection"
+    response = RawCallPayload({"operation": operation, "status": "transport_error", "attempts": _observed_send_attempts()})
+    failure = RawCallPayload({"type": "transport_error", "code": code, "retryable": True})
+    return _transport_retry(code), response, failure
+
+
 def _replay_error(evidence: ReplayCallEvidence, *, operation: str, inline: bool = False) -> Exception:
     retained, attempts = _replay_attempts(evidence, operation=operation)
     payload = retained.data
@@ -155,6 +173,18 @@ def _replay_error(evidence: ReplayCallEvidence, *, operation: str, inline: bool 
         raise AuditIntegrityError(f"Textract replay call {evidence.source_call_id} lacks retained semantic evidence")
     if evidence.status is not CallStatus.ERROR or error["type"] != status:
         raise AuditIntegrityError(f"Textract replay call {evidence.source_call_id} has contradictory error evidence")
+    if status == "transport_error":
+        if (
+            inline
+            or operation not in ("start_document_analysis", "get_document_analysis")
+            or set(payload) != {"operation", "status", "attempts"}
+            or set(error) != {"type", "code", "retryable"}
+            or type(error["code"]) is not str
+            or error["code"] not in ("timeout", "connection")
+            or error["retryable"] is not True
+        ):
+            raise AuditIntegrityError(f"Textract replay call {evidence.source_call_id} has invalid document transport evidence")
+        return _transport_retry(error["code"])
     if status in ("malformed_response", "response_too_large") and error["retryable"] is False:
         message = (
             "Amazon Textract response exceeded the maximum response size"
@@ -1055,6 +1085,10 @@ class TextractClient(_TextractAuditedClient):
             response_payload = RawCallPayload({"operation": "start_document_analysis", "status": error_type, "attempts": attempts})
             call_status = CallStatus.ERROR
             error_payload = RawCallPayload({"type": error_type, "code": code, "retryable": retryable})
+        except (TimeoutError, ConnectionError) as error:
+            receipt = None
+            terminal_error, response_payload, error_payload = _document_transport_failure("start_document_analysis", error)
+            call_status = CallStatus.ERROR
 
         telemetry_response = RawCallPayload(
             {
@@ -1296,6 +1330,11 @@ class TextractClient(_TextractAuditedClient):
             response_payload = RawCallPayload({"operation": "get_document_analysis", "status": error_type, "attempts": attempts})
             call_status = CallStatus.ERROR
             error_payload = RawCallPayload({"type": error_type, "code": code, "retryable": retryable})
+        except (TimeoutError, ConnectionError) as error:
+            result_page = None
+            returned_next_token = None
+            terminal_error, response_payload, error_payload = _document_transport_failure("get_document_analysis", error)
+            call_status = CallStatus.ERROR
 
         else:
             classified = _classify(response_payload, lambda: poll.admit(page, job_id=job_id), poll=poll)

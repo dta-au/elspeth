@@ -12,6 +12,7 @@ from elspeth.contracts.field_spelling import NORMALIZATION_ALGORITHM_VERSION
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.sources.azure_blob_source import AzureBlobSource
+from tests.fixtures.deployment_options import AZURE_BLOB_OPTIONS
 from tests.fixtures.factories import make_operation_context
 
 # Dynamic schema config for tests - DataPluginConfig requires schema
@@ -26,7 +27,7 @@ TEST_CONTAINER = "test-container"
 TEST_BLOB_PATH = "data/input.csv"
 
 # Managed Identity test values
-TEST_ACCOUNT_URL = "https://mystorageaccount.blob.core.windows.net"
+TEST_ACCOUNT_URL = AZURE_BLOB_OPTIONS["account_url"]
 
 # Service Principal test values
 TEST_TENANT_ID = "00000000-0000-0000-0000-000000000001"

@@ -1374,16 +1374,18 @@ class TestForkEndpoint:
         assert len(await service.list_sessions("alice", "local")) == 1
 
     @pytest.mark.asyncio
-    async def test_fork_from_an_earlier_release_checkpoint_answers_and_repeats_the_earlier_release_409(self, tmp_path) -> None:
+    @pytest.mark.parametrize("damage", [None, "null_metadata", "malformed_edges"])
+    async def test_fork_refuses_earlier_release_checkpoint_before_reservation(self, tmp_path, damage: str | None) -> None:
         """The fork point's checkpoint holds a decision review an earlier release wrote, with a term this release does not register.
 
-        The fork is refused as an earlier release's session before an operation
-        is reserved, so the first request and a repeat of the same operation id
-        both answer the earlier-release 409; no child session and no operation
-        row exist.
+        The earlier-release 409 applies only to a readable checkpoint.
         """
         from elspeth.web.middleware.request_id import RequestIdMiddleware
-        from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_PUBLIC_DETAIL, earlier_release_state_dict
+        from tests.helpers.earlier_release_reviews import (
+            EARLIER_RELEASE_PUBLIC_DETAIL,
+            assert_checkpoint_integrity_body,
+            earlier_release_state_dict,
+        )
         from tests.unit.web.sessions.test_routes import _install_stored_review_handlers
 
         app, service, _blob_service = _make_fork_app(tmp_path)
@@ -1406,22 +1408,35 @@ class TestForkEndpoint:
         message = await service.add_message(
             session.id, "user", "Continue the draft", composition_state_id=saved.id, writer_principal="route_user_message"
         )
+        with service._engine.begin() as conn:
+            checkpoint = update(composition_states_table).where(composition_states_table.c.id == str(saved.id))
+            if damage == "null_metadata":
+                conn.execute(checkpoint.values(metadata_=null()))
+            elif damage == "malformed_edges":
+                conn.execute(checkpoint.values(edges=envelope_state_column({})))
+            history = conn.exec_driver_sql("SELECT * FROM composition_states ORDER BY version").all()
+            messages = conn.execute(select(chat_messages_table)).all()
+            ingress = conn.execute(select(message_ingress_receipts_table)).all()
         body = {"operation_id": str(uuid.uuid4()), "from_message_id": str(message.id), "new_message_content": "Continue differently"}
         client = TestClient(app)
         first = client.post(f"/api/sessions/{session.id}/fork", json=body)
         repeat = client.post(f"/api/sessions/{session.id}/fork", json=body)
 
-        assert first.status_code == 409, first.text
-        first_detail = first.json()["detail"]
-        assert type(first_detail.pop("request_id")) is str
-        assert first_detail == EARLIER_RELEASE_PUBLIC_DETAIL
-        assert repeat.status_code == 409, repeat.text
-        repeat_detail = repeat.json()["detail"]
-        assert type(repeat_detail.pop("request_id")) is str
-        assert repeat_detail == EARLIER_RELEASE_PUBLIC_DETAIL
+        for response in (first, repeat):
+            if damage is None:
+                assert response.status_code == 409, response.text
+                detail = response.json()["detail"]
+                assert type(detail.pop("request_id")) is str
+                assert detail == EARLIER_RELEASE_PUBLIC_DETAIL
+            else:
+                assert response.status_code == 500, response.text
+                assert_checkpoint_integrity_body(response.json())
         assert len(await service.list_sessions("alice", "local")) == 1
         with service._engine.connect() as conn:
             assert conn.execute(select(func.count()).select_from(session_operation_receipts_table)).scalar_one() == 0
+            assert conn.exec_driver_sql("SELECT * FROM composition_states ORDER BY version").all() == history
+            assert conn.execute(select(chat_messages_table)).all() == messages
+            assert conn.execute(select(message_ingress_receipts_table)).all() == ingress
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

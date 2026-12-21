@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 
-import { describe, it, expect, vi, beforeEach } from "vitest";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { HeaderVersionSelector } from "./HeaderVersionSelector";
 import { usePreferencesStore } from "@/stores/preferencesStore";
@@ -61,6 +61,53 @@ const defaultVersions = [
   }),
 ];
 
+describe("unavailable composition recovery", () => {
+  const head = {
+    sessionId: "sess-1", state_id: "44444444-4444-4444-8444-444444444444", version: 7,
+    revert_target: { state_id: "55555555-5555-4555-8555-555555555555", version: 4 },
+  };
+  beforeEach(() => {
+    resetStore(useSessionStore);
+    useSessionStore.setState({
+      activeSessionId: head.sessionId, compositionState: null, compositionStateLoaded: true,
+      unavailableCompositionHead: head, revertToVersion: vi.fn(), loadStateVersions: vi.fn(),
+    });
+  });
+  afterEach(() => resetStore(useSessionStore));
+
+  it.each([false, true])("requires confirmation and preserves history (empty=%s)", async (empty) => {
+    if (empty) useSessionStore.setState({ unavailableCompositionHead: { ...head, revert_target: "empty" } });
+    const user = userEvent.setup();
+    render(<HeaderVersionSelector />);
+    const trigger = screen.getByRole("button", { name: /recover draft/i });
+    await user.click(trigger);
+    const dialog = screen.getByRole("alertdialog");
+    expect(dialog).toHaveTextContent(/version 7/i);
+    expect(dialog).toHaveTextContent(empty ? /empty draft/i : /version 4/i);
+    expect(dialog).toHaveTextContent(/history/i);
+    await user.click(within(dialog).getByRole("button", { name: /cancel/i }));
+    const store = useSessionStore.getState();
+    expect(store.revertToVersion).not.toHaveBeenCalled();
+    await user.click(trigger);
+    await user.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: empty ? /start empty draft/i : /restore version 4/i }));
+    expect(store.revertToVersion).toHaveBeenCalledExactlyOnceWith(empty ? "empty" : head.revert_target.state_id, head.state_id);
+    expect(store.loadStateVersions).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { activeSessionId: "sess-2" }, { isComposing: true }, { earlierReleaseConversation: "Earlier release" },
+    { unavailableCompositionHead: { ...head, version: 8 } },
+    { unavailableCompositionHead: { ...head, revert_target: "empty" as const } },
+  ])("withdraws stale confirmation when authority changes %j", async (change) => {
+    render(<HeaderVersionSelector />);
+    fireEvent.click(screen.getByRole("button", { name: /recover draft/i }));
+    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
+    act(() => useSessionStore.setState(change));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(useSessionStore.getState().revertToVersion).not.toHaveBeenCalled();
+  });
+});
+
 describe("HeaderVersionSelector", () => {
   beforeEach(() => {
     useSessionStore.setState({
@@ -78,6 +125,57 @@ describe("HeaderVersionSelector", () => {
       loadStateVersions: vi.fn(),
       revertToVersion: vi.fn(),
     } as never);
+  });
+
+  const unavailable = {
+    id: "st-2", session_id: "sess-1", version: 2, created_at: "2026-05-15T10:00:00Z",
+    error_type: "composition_state_unavailable" as const,
+  };
+
+  it.each([true, false])("keeps unavailable versions visible but inert between edits (advanced %s)", async (showAdvanced) => {
+    usePreferencesStore.setState({ showAdvanced });
+    useSessionStore.setState({
+      compositionState: makeComposition(6),
+      stateVersions: [
+        defaultVersions[0], unavailable, defaultVersions[2],
+        { ...unavailable, version: 4, id: "st-4", error_type: "session_conversation_earlier_release" },
+        makeVersion({ version: 5, id: "st-5" }), makeVersion({ version: 6, id: "st-6" }),
+      ],
+    });
+    const user = userEvent.setup();
+    render(<HeaderVersionSelector />);
+    await user.click(screen.getByRole("button", { name: /composition history/i }));
+    const rows = screen.getAllByRole("treeitem");
+    expect(rows.map((row) => row.textContent?.slice(0, 2))).toEqual(["v6", "v5", "v4", "v3", "v2", "v1"]);
+    expect(rows[2]).toHaveTextContent(/earlier release/i);
+    expect(rows[4]).toHaveTextContent(/unavailable/i);
+    for (const row of [rows[2], rows[4]]) {
+      expect(row).toHaveAttribute("aria-disabled", "true");
+      expect(row).not.toHaveTextContent(/node/i);
+      await user.click(row);
+      expect(row).toHaveAttribute("aria-selected", "false");
+    }
+    const tree = screen.getByRole("tree");
+    fireEvent.mouseEnter(rows[2]);
+    fireEvent.keyDown(tree, { key: "Enter" });
+    fireEvent.mouseEnter(rows[4]);
+    fireEvent.keyDown(tree, { key: " " });
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(useSessionStore.getState().revertToVersion).not.toHaveBeenCalled();
+    await user.click(rows[3]);
+    expect(screen.getByRole("button", { name: "Revert to version 3" })).toBeEnabled();
+  });
+
+  it("withdraws a pending confirmation if the selected version becomes unavailable", async () => {
+    useSessionStore.setState({ stateVersions: defaultVersions });
+    const user = userEvent.setup();
+    render(<HeaderVersionSelector />);
+    await user.click(screen.getByRole("button", { name: /composition history/i }));
+    await user.keyboard("{ArrowDown}{Enter}");
+    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
+    act(() => useSessionStore.setState({ stateVersions: [defaultVersions[0], unavailable, defaultVersions[2]] }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(useSessionStore.getState().revertToVersion).not.toHaveBeenCalled();
   });
 
   it("renders nothing when no active session", () => {

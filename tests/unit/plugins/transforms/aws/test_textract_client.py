@@ -11,8 +11,9 @@ from botocore.exceptions import ClientError, EndpointConnectionError
 from tests.fixtures.mock_audit import mock_item_audit_authority
 
 from elspeth.contracts import CallStatus
+from elspeth.contracts.call_mode import ReplayCallEvidence
 from elspeth.contracts.coordination import WorkerMembershipToken
-from elspeth.contracts.errors import LimiterWaitExceeded
+from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, PluginRetryableError
 from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.plugins.transforms.aws.textract_client import (
@@ -23,6 +24,7 @@ from elspeth.plugins.transforms.aws.textract_client import (
     TextractServiceError,
     _mapping,
     _record_send_attempt,
+    _replay_error,
     build_textract_sdk_client,
 )
 
@@ -513,6 +515,48 @@ def test_transport_error_records_observed_attempts_not_configured_max() -> None:
     assert exc_info.value.code == "transport_error"
     assert recorder.calls[0]["response_data"].to_dict()["attempts"] == 2
     assert events[0].response_payload.to_dict()["attempts"] == 2
+
+
+def test_native_transport_error_records_sanitized_row_retry() -> None:
+    sdk = AttemptFiringSDK(get_responses=[ConnectionResetError("private socket detail")])
+    sdk.attempts_per_call = 2
+    client, recorder, events, _ = _client(sdk)
+    with pytest.raises(PluginRetryableError) as caught:
+        client.get_document_analysis(poll=make_poll(), job_id="job-1", next_token=None)
+    assert caught.value.retryable
+    (call,) = recorder.calls
+    assert call["status"] is CallStatus.ERROR
+    assert call["response_data"].to_dict() == {"operation": "get_document_analysis", "status": "transport_error", "attempts": 2}
+    assert call["error"].to_dict() == {"type": "transport_error", "code": "connection", "retryable": True}
+    assert "private socket detail" not in repr((caught.value, recorder.calls, events))
+
+
+@pytest.mark.parametrize(
+    "change", [{"type": "service_error"}, {"code": "unknown"}, {"code": 1}, {"retryable": 1}, {"retryable": False}, {"extra": "unexpected"}]
+)
+def test_native_transport_replay_requires_exact_error_evidence(change: dict[str, object]) -> None:
+    operation = "start_document_analysis"
+    evidence = ReplayCallEvidence(
+        "source-call",
+        CallStatus.ERROR,
+        {"operation": operation, "status": "transport_error", "attempts": 1},
+        {"type": "transport_error", "code": "timeout", "retryable": True, **change},
+        1.0,
+    )
+    with pytest.raises(AuditIntegrityError):
+        _replay_error(evidence, operation=operation)
+
+
+def test_inline_replay_refuses_document_transport_evidence() -> None:
+    evidence = ReplayCallEvidence(
+        "source-call",
+        CallStatus.ERROR,
+        {"operation": "analyze_document", "status": "transport_error", "attempts": 1},
+        {"type": "transport_error", "code": "connection", "retryable": True},
+        1.0,
+    )
+    with pytest.raises(AuditIntegrityError):
+        _replay_error(evidence, operation="analyze_document", inline=True)
 
 
 def test_transport_attempt_counter_resets_between_calls() -> None:

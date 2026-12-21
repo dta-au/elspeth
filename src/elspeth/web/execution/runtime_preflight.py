@@ -13,6 +13,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
+from elspeth.contracts.errors import carries_audit_integrity_failure
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.web.execution.schemas import ValidationResult
 
@@ -181,7 +182,7 @@ class RuntimePreflightCoordinator:
                     result = await asyncio.wait_for(_shield(task), timeout=timeout)
                 except TimeoutError as exc:
                     return RuntimePreflightFailure(exc)
-        except BaseException:
+        except BaseException as failure:
             # A caller's cancellation does not deliver the worker's outcome.
             # A cancellation raised by the worker itself does: shield creates
             # a replacement CancelledError, so recover the retained original.
@@ -189,6 +190,8 @@ class RuntimePreflightCoordinator:
                 self._observe(retained)
                 self._delivered(retained)
                 assert retained.failure is not None
+                if retained.failure is failure:
+                    raise
                 raise retained.failure from None
             raise
         else:
@@ -292,4 +295,6 @@ class RuntimePreflightCoordinator:
         try:
             return await worker()
         except Exception as exc:
+            if carries_audit_integrity_failure(exc):
+                raise
             return RuntimePreflightFailure(exc)

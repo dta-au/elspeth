@@ -37,7 +37,6 @@ CredentialScanSurface = Literal[
     "composer_provider_thinking",
     "composer_read_attachment",
     "composer_recovery_reply",
-    "composer_recovery_request",
     "composer_source_inspection",
     "composer_tool_arguments",
     "composer_tool_batch",

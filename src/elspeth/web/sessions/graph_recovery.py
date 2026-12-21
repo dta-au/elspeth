@@ -7,6 +7,7 @@ completion metadata never transfer execution permission to a restored draft.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -16,7 +17,7 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json
 from elspeth.web.composer.graph_recovery import GraphRecoveryContext, GraphRecoveryIntent, qualify_editable_checkpoint
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
-from elspeth.web.sessions.converters import composition_payload_from_record
+from elspeth.web.sessions.converters import composition_payload_from_record, require_readable_reviews, state_from_committed_record
 from elspeth.web.sessions.models import composition_states_table
 from elspeth.web.sessions.protocol import CompositionStateData, CompositionStateRecord
 from elspeth.web.sessions.state_envelope import unwrap_state_column
@@ -27,6 +28,29 @@ if TYPE_CHECKING:
 
 class GraphRecoveryTargetUnavailable(ValueError):
     """An explicit recovery target cannot be reconstructed safely."""
+
+
+def require_revert_completion_gates(record: CompositionStateRecord) -> CompletionGateFacts | None:
+    """A restored version must remain readable even when no newer review exists."""
+    from elspeth.web.execution.completion_gates import parse_completion_gates
+
+    if record.composer_meta is not None and type(record.composer_meta) not in (dict, MappingProxyType):
+        raise AuditIntegrityError("Saved checkpoint has invalid composer metadata")
+    try:
+        return parse_completion_gates(record.composer_meta)
+    except ValueError as exc:
+        raise AuditIntegrityError("Saved checkpoint has unreadable completion gates") from exc
+
+
+def require_editable_stored_graph(record: CompositionStateRecord) -> None:
+    """Admit a full saved draft, including the gates and review rows it carries."""
+    require_revert_completion_gates(record)
+    state = state_from_committed_record(record)
+    qualification = qualify_editable_checkpoint(state)
+    if not qualification.eligible:
+        reasons = ", ".join(qualification.reason_codes)
+        raise GraphRecoveryTargetUnavailable(f"This checkpoint cannot be edited ({reasons}).")
+    require_readable_reviews(state)
 
 
 def recovery_identity(value: object) -> UUID:
@@ -79,7 +103,6 @@ class GraphRecoverySettlement:
     empty_fallback: bool
     failure_reason: str | None = None
     receipt_id: UUID | None = None
-    malformed_head: bool = False
 
 
 def empty_recovery_state() -> CompositionState:

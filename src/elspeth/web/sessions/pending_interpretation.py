@@ -52,7 +52,7 @@ from elspeth.web.interpretation_state import (
     source_name_from_component_id,
     validate_pipeline_decision_node_semantics,
 )
-from elspeth.web.sessions.converters import state_from_record
+from elspeth.web.sessions.converters import state_from_committed_record, state_from_record
 from elspeth.web.sessions.inline_blob_preflight import InlinePreflightState, SessionInlineBlobSnapshot
 from elspeth.web.sessions.interpretation_validation import (
     SessionInterpretationValidationInputs,
@@ -603,7 +603,7 @@ def _source_data_contract_demand_from_state_record(
         raise InterpretationNodeMissingError(
             f"{context}: source_data_contract must target a source component ({SOURCE_COMPONENT_ID!r} or {SOURCE_COMPONENT_ID!r}:<name>)"
         )
-    state = state_from_record(state_record)
+    state = state_from_committed_record(state_record)
     if source_name not in state.sources:
         raise InterpretationNodeMissingError(f"{context}: source_data_contract requires persisted source {source_name!r}")
     if SOURCE_AUTHORING_KEY in state.sources[source_name].options:
@@ -1932,7 +1932,7 @@ class _SessionPendingInterpretationPlanner:
                 affected_node_id=affected_node_id,
                 context="create_pending_interpretation_event",
             )
-            boundary_state = state_from_record(state_record)
+            boundary_state = state_from_committed_record(state_record)
             expected_draft = build_source_data_contract_draft(
                 boundary_demand,
                 sample_header_for_source(boundary_state.sources[_boundary_source_name]),

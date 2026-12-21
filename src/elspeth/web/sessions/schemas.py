@@ -432,6 +432,16 @@ class CompositionStateVersionResponse(CompositionStateResponse):
     is_milestone: bool
 
 
+class UnavailableCompositionStateVersionResponse(_StrictResponse):
+    """A retained history entry without a graph, verdict or milestone."""
+
+    id: str
+    session_id: str
+    version: int = Field(gt=0)
+    created_at: datetime
+    error_type: Literal["composition_state_unavailable", "session_conversation_earlier_release"]
+
+
 class ForkSessionRequest(_SessionOperationRequest):
     """Request body for POST /api/sessions/{id}/fork."""
 
@@ -466,24 +476,30 @@ class ForkSessionResponse(_StrictResponse):
 
 
 class RevertStateRequest(_SessionOperationRequest):
-    """Request body for POST /api/sessions/{id}/state/revert."""
+    """Select a checkpoint, or explicitly request an empty draft when none is usable."""
 
-    state_id: UUID
+    state_id: UUID | Literal["empty"]
+    # A confirmation binds its observed head into the receipt. Ordinary reverts
+    # without a confirmation retain their existing request identity.
+    expected_current_state_id: UUID | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @field_validator("expected_current_state_id", mode="before")
+    @classmethod
+    def _parse_expected_head(cls, value: object) -> UUID:
+        head = _canonical_request_uuid(value)
+        if head is None:
+            raise ValueError("expected_current_state_id must be a canonical UUID")
+        return head
 
     @field_validator("state_id", mode="before")
     @classmethod
-    def _parse_state_id(cls, value: object) -> UUID:
-        if type(value) is str:
-            try:
-                parsed = UUID(value)
-            except ValueError as exc:
-                raise ValueError("state_id must be a canonical UUID") from exc
-            if str(parsed) != value:
-                raise ValueError("state_id must be a canonical UUID")
-            return parsed
-        if type(value) is UUID:
-            return value
-        raise ValueError("state_id must be a canonical UUID")
+    def _parse_state_id(cls, value: object) -> UUID | Literal["empty"]:
+        if type(value) is str and value == "empty":
+            return "empty"
+        target = _canonical_request_uuid(value)
+        if target is None:
+            raise ValueError("state_id must be a canonical UUID")
+        return target
 
 
 class RunResponse(_StrictResponse):

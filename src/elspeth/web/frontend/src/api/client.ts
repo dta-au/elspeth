@@ -23,7 +23,7 @@ import type {
   ComposerPreferences,
   CompositionProposal,
   CompositionState,
-  CompositionStateVersion,
+  CompositionHistoryEntry,
   ComposerProgressSnapshot,
   ExecutionFanoutAck,
   ExecutionFanoutGuard,
@@ -52,6 +52,7 @@ import type {
   MessageWithStateResponse,
 } from "@/types/index";
 import {
+  CANONICAL_SESSION_UUID,
   decodeCompositionState,
   decodeCompositionStateVersions,
   decodeCompositionHeadVersion,
@@ -277,7 +278,13 @@ export function isForkCommittedResponseError(error: unknown): error is ForkCommi
 }
 
 
-const CANONICAL_SESSION_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+function checkpointIdentity(value: unknown): { state_id: string; version: number } | undefined {
+  const stateId = ownField(value, "state_id");
+  const version = ownField(value, "version");
+  if (typeof stateId !== "string" || !CANONICAL_SESSION_UUID.test(stateId)
+    || typeof version !== "number" || !Number.isSafeInteger(version) || version <= 0) return undefined;
+  return { state_id: stateId, version };
+}
 
 function decodeForkSessionLocator(value: unknown): { session_id: string } {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
@@ -405,12 +412,13 @@ function buildApiError(status: number, errorBody: unknown, statusText: string, s
         }
       }
       currentState = firstStringField([body, nestedDetail], ["current_state"]);
-      if (status === 409 && errorType === "composition_state_unavailable") {
-        const stateId = firstStringField([body, nestedDetail], ["state_id"]);
-        const version = firstDefined(ownField(body, "version"), ownField(nestedDetail, "version"));
-        if (stateId !== undefined && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(stateId)
-          && typeof version === "number" && Number.isSafeInteger(version) && version > 0) {
-          unavailableStateHead = { state_id: stateId, version };
+      if (status === 409 && errorType === "composition_state_unavailable" &&
+        nestedDetail?.error_type === errorType && typeof nestedDetail.detail === "string") {
+        const head = checkpointIdentity(nestedDetail);
+        const rawTarget = ownField(nestedDetail, "revert_target");
+        const target = rawTarget === "empty" ? "empty" : checkpointIdentity(rawTarget);
+        if (head && target && (target === "empty" || (target.state_id !== head.state_id && target.version < head.version))) {
+          unavailableStateHead = { ...head, revert_target: target };
         }
       }
       if (status === 413 && errorType === "storage_quota_exceeded") {
@@ -1258,7 +1266,7 @@ export async function fetchCompositionState(
 export async function fetchStateVersions(
   sessionId: string,
   onMovingHead?: () => void,
-): Promise<CompositionStateVersion[]> {
+): Promise<CompositionHistoryEntry[]> {
   const limit = 50;
   const readHead = async () => {
     const response = await authFetch(`/api/sessions/${sessionId}/state/head`, { headers: authHeaders() });
@@ -1271,6 +1279,9 @@ export async function fetchStateVersions(
       headers: authHeaders(),
     });
     const versions = decodeCompositionStateVersions(await parseResponse<unknown>(response));
+    if (versions.some((entry) => "error_type" in entry && entry.session_id !== sessionId)) {
+      throw new Error("Unavailable version has a different session_id");
+    }
     const latestHead = await readHead();
     if (latestHead <= headVersion) return versions;
     if (attempt === 2) {
@@ -1290,13 +1301,14 @@ export async function revertToVersion(
   sessionId: string,
   stateId: string,
   operationId: string,
+  expectedCurrentStateId?: string,
 ): Promise<CompositionState> {
   const response = await authFetch(
     `/api/sessions/${sessionId}/state/revert`,
     {
       method: "POST",
       headers: authHeaders("application/json"),
-      body: JSON.stringify({ operation_id: operationId, state_id: stateId }),
+      body: JSON.stringify({ operation_id: operationId, state_id: stateId, expected_current_state_id: expectedCurrentStateId }),
     },
   );
   return decodeCompositionState(await parseResponse<unknown>(response));

@@ -63,6 +63,7 @@ from elspeth.web.execution._validation_materialization import (
     llm_prompt_surface_field,
 )
 from elspeth.web.interpretation_state import (
+    EarlierReleaseStoredDataError,
     InterpretationReviewCapacityError,
     InterpretationReviewIntegrityError,
     InterpretationReviewSite,
@@ -84,7 +85,7 @@ from elspeth.web.paths import (
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from elspeth.web.secrets.ref_policy import allowed_secret_ref_fields
-from elspeth.web.sessions.converters import require_readable_stored_state
+from elspeth.web.sessions.graph_recovery import GraphRecoveryTargetUnavailable, require_editable_stored_graph
 from elspeth.web.sessions.http_group_reduction import (
     http_route_template,
     preserve_http_exception_context,
@@ -107,6 +108,8 @@ from elspeth.web.sessions.protocol import (
     PromptFileTooLargeError,
     SessionRecord,
     StateRevertReceiptResult,
+    StoredGraphIntegrityError,
+    UnavailableCompositionStateVersion,
 )
 from elspeth.web.sessions.routes.operation_receipts import (
     OperationReceiptExpired,
@@ -115,7 +118,11 @@ from elspeth.web.sessions.routes.operation_receipts import (
     raise_operation_receipt_failure,
     reserve_or_replay_operation_receipt,
 )
-from elspeth.web.sessions.schemas import CompositionHeadResponse, CompositionStateVersionResponse
+from elspeth.web.sessions.schemas import (
+    CompositionHeadResponse,
+    CompositionStateVersionResponse,
+    UnavailableCompositionStateVersionResponse,
+)
 from elspeth.web.sessions.validation_milestone import is_validation_milestone
 from elspeth.web.validation import reject_credential_material
 
@@ -1104,6 +1111,9 @@ async def get_current_state(
     graph_read = await service.read_current_composition_graph(session.id)
     if graph_read.hydration_error is not None:
         head = graph_read.head
+        target = await service.latest_revert_target(session.id, before_version=head.version)
+        if target is not None and target.state_id is None:
+            raise AuditIntegrityError("Saved revert checkpoint is missing its id")
         slog.error(
             "composer.graph_hydration_unavailable",
             session_id=str(session.id),
@@ -1113,9 +1123,10 @@ async def get_current_state(
             status_code=409,
             detail={
                 "error_type": "composition_state_unavailable",
-                "detail": "The saved graph is unavailable. You can ask Composer to recover a saved draft.",
+                "detail": StoredGraphIntegrityError.public_detail,
                 "state_id": str(head.state_id) if head.state_id is not None else None,
                 "version": head.version,
+                "revert_target": "empty" if target is None else {"state_id": str(target.state_id), "version": target.version},
             },
         )
     state = graph_read.record
@@ -1147,16 +1158,24 @@ async def get_composition_head(
 
 
 def _state_version_response(
-    record: CompositionStateRecord, *, policy_catalog: PolicyCatalogView | None = None
-) -> CompositionStateVersionResponse:
+    record: CompositionStateRecord | UnavailableCompositionStateVersion, *, policy_catalog: PolicyCatalogView | None = None
+) -> CompositionStateVersionResponse | UnavailableCompositionStateVersionResponse:
     """Project a history row without widening single-state or receipt responses."""
+    if isinstance(record, UnavailableCompositionStateVersion):
+        return UnavailableCompositionStateVersionResponse(
+            id=str(record.id),
+            session_id=str(record.session_id),
+            version=record.version,
+            created_at=record.created_at,
+            error_type=record.error_type,
+        )
     response = _state_response(record, policy_catalog=policy_catalog, degrade_unbindable_custody=True)
     return CompositionStateVersionResponse(**response.model_dump(), is_milestone=is_validation_milestone(record))
 
 
 @router.get(
     "/{session_id}/state/versions",
-    response_model=list[CompositionStateVersionResponse],
+    response_model=list[CompositionStateVersionResponse | UnavailableCompositionStateVersionResponse],
 )
 async def get_state_versions(
     session_id: UUID,
@@ -1164,16 +1183,12 @@ async def get_state_versions(
     user: Annotated[UserIdentity, Depends(require_pipeline_user)],
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
-) -> list[CompositionStateVersionResponse]:
+) -> list[CompositionStateVersionResponse | UnavailableCompositionStateVersionResponse]:
     """Get composition state versions for a session."""
     session = await _verify_session_ownership(session_id, user, request)
-    service = request.app.state.session_service
+    service: SessionServiceProtocol = request.app.state.session_service
     catalog, _snapshot = _request_plugin_policy_context(request, user)
-    versions = await service.get_state_versions(session.id, limit=limit, offset=offset)
-    # Never 409 the whole history and never omit a row: a version whose custody
-    # cannot bind serves the degraded (masked, custody_unavailable-named)
-    # projection beside untouched siblings, so a bindable version stays
-    # reachable for restore. The single-tip GET /state keeps its named 409.
+    versions = await service.get_state_history_page(session.id, limit=limit, offset=offset)
     return [_state_version_response(v, policy_catalog=catalog) for v in versions]
 
 
@@ -1189,8 +1204,8 @@ async def revert_state(
 ) -> CompositionStateResponse:
     """Revert the pipeline to a prior composition state version (R1).
 
-    Creates a new version that is a copy of the specified prior state.
-    Injects a system message recording the revert.
+    Append a copy of the selected checkpoint, or an empty draft when no
+    checkpoint is usable. Record which version the user left behind.
     """
     session = await _verify_session_ownership(session_id, user, request)
     service = request.app.state.session_service
@@ -1267,40 +1282,70 @@ async def revert_state(
 
     compose_lock = await _get_session_compose_lock_registry(request).get_lock(str(session.id))
     # Resolve the user-supplied target only after entering the same compose
-    # exclusion domain as accept/compose. The state is immutable, so releasing
-    # this lock before joining an already-active operation cannot invalidate
-    # the target; the service repeats ownership validation in the write tx.
+    # exclusion domain as accept/compose. The writer rechecks eligibility
+    # under its own lock after the receipt reservation.
+    replay_only_reason: str | None = None
     async with compose_lock:
-        try:
-            revert_target = await service.get_state(body.state_id, visible_session_id=session.id)
-        except CompositionStateNotFoundError:
-            raise HTTPException(status_code=404, detail="State not found") from None
-        # Check both the checkpoint to copy and the pending events before
-        # reserving a receipt. The copy check and sweep still run in the write
-        # transaction.
-        require_readable_stored_state(revert_target)
-        await service.refuse_unregistered_pending_decision_events(session.id)
-        expected_current = await service.get_current_state(session.id)
-        if expected_current is None:
+        # Fence the version being left behind without requiring it to decode.
+        expected_current = await service.get_composition_head(session.id)
+        if body.expected_current_state_id is not None and body.expected_current_state_id != expected_current.state_id:
+            replay_only_reason = "The saved graph changed. Reload this session before reverting."
+        elif body.state_id == "empty":
+            if expected_current.state_id is None:
+                raise HTTPException(status_code=409, detail="This session already has no checkpoint.")
+            # An identical request may have just committed the first usable
+            # checkpoint. Join or replay it outside the lock, but never reserve
+            # a new reset (or take over an expired one) against that version.
+            if await service.has_revert_target(session.id):
+                replay_only_reason = "An editable checkpoint is available. Select it instead of an empty draft."
+        else:
+            try:
+                revert_target = await service.get_state(body.state_id, visible_session_id=session.id)
+                require_editable_stored_graph(revert_target)
+            except EarlierReleaseStoredDataError:
+                # Corrupt pending evidence must still stop the operation.
+                await service.refuse_unregistered_pending_decision_events(session.id)
+                raise
+            except CompositionStateNotFoundError:
+                raise HTTPException(status_code=404, detail="State not found") from None
+            except GraphRecoveryTargetUnavailable as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from None
+        if replay_only_reason is None:
+            await service.refuse_unregistered_pending_decision_events(session.id)
+        if expected_current.state_id is None:
             raise AuditIntegrityError("State revert session unexpectedly has no current checkpoint")
 
     reservation_error: BaseException | None = None
     try:
-        reserved = await reserve_or_replay_operation_receipt(
-            service=service,
-            session_id=session.id,
-            kind="state_revert",
-            request=body,
-            replay=_replay,
-            after_verified=_repair_reverted_surfacing_debt,
-        )
+        if replay_only_reason is not None:
+            reserved = await reserve_or_replay_operation_receipt(
+                service=service,
+                session_id=session.id,
+                kind="state_revert",
+                request=body,
+                replay=_replay,
+                after_verified=_repair_reverted_surfacing_debt,
+                reserve_if_absent=False,
+                takeover_expired=False,
+            )
+        else:
+            reserved = await reserve_or_replay_operation_receipt(
+                service=service,
+                session_id=session.id,
+                kind="state_revert",
+                request=body,
+                replay=_replay,
+                after_verified=_repair_reverted_surfacing_debt,
+            )
     except BaseException as error:
         reserved = None
         reservation_error = error
     if reservation_error is not None:
         with preserve_http_exception_context(reservation_error):
             raise reduce_for_http(reservation_error, method=method, route=route)
-    if reserved is None:  # pragma: no cover - reserve_if_absent defaults true
+    if reserved is None or isinstance(reserved, OperationReceiptExpired):
+        if replay_only_reason is not None:
+            raise HTTPException(status_code=409, detail=replay_only_reason)
         raise AuditIntegrityError("State revert operation was not reserved")
     if not isinstance(reserved, OperationReceiptLease):
         return reserved
@@ -1312,7 +1357,7 @@ async def revert_state(
                 new_state = await service.revert_state_for_operation_receipt(
                     reserved.fence,
                     state_id=body.state_id,
-                    expected_current_state_id=expected_current.id,
+                    expected_current_state_id=expected_current.state_id,
                     expected_current_state_version=expected_current.version,
                     actor="composer_route",
                     response_hash_factory=lambda record: operation_receipt_response_hash(_state_response(record)),
@@ -1320,6 +1365,8 @@ async def revert_state(
                 )
             except CompositionStateNotFoundError:
                 raise HTTPException(status_code=404, detail="State not found") from None
+            except GraphRecoveryTargetUnavailable as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from None
             except OperationReceiptSettlementConflictError:
                 failure = await service.fail_operation_receipt(
                     reserved.fence,

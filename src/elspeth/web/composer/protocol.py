@@ -49,7 +49,7 @@ from elspeth.contracts.composer_progress import (
     ComposerProgressSink,
     context_budget_provider_refusal_detail,
 )
-from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata, FrameworkBugError
+from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata, FrameworkBugError, carries_audit_integrity_failure
 from elspeth.web.composer.advisor_audit import AdvisorGraphReviewIdentity, AdvisorTerminalPublication
 from elspeth.web.composer.advisor_decision import AdvisorGateDecision
 from elspeth.web.composer.error_codes import ARGUMENT_CATEGORY_BY_CODE, TOOL_ARGUMENT_ERROR_CODES
@@ -543,15 +543,6 @@ class ComposerResult:
                 raise ValueError("ComposerResult same-turn invariant violated: message must start with persisted_assistant_content.")
 
 
-@dataclass(frozen=True, slots=True)
-class GraphRecoveryResponse:
-    """Provider-authored recovery request without a fabricated current graph."""
-
-    intent: GraphRecoveryIntent
-    llm_calls: tuple[ComposerLLMCall, ...] = ()
-    tool_invocations: tuple[ComposerToolInvocation, ...] = ()
-
-
 class ComposerServiceError(Exception):
     """Base exception for composer service errors."""
 
@@ -787,6 +778,23 @@ class ComposerPluginCrashError(ComposerServiceError):
                 f"{type(self).__name__}.{name} is frozen after construction; exception attributes flow into HTTP responses and Landscape."
             )
         super().__setattr__(name, value)
+
+    @property
+    def pending_tool_invocations(self) -> tuple[ComposerToolInvocation, ...]:
+        """A rolled-back turn carries only its unpublished suffix, even with failure metadata."""
+        if self.failed_turn is None or (self.failed_turn.assistant_message_id is None and self.failed_turn.tool_responses_persisted == 0):
+            return self.tool_invocations
+        return ()
+
+    @staticmethod
+    def for_recovery(failure: ComposerPluginCrashError | BaseExceptionGroup[BaseException]) -> ComposerPluginCrashError | None:
+        """Only the crash-first checkpoint collision carries a grouped recovery obligation."""
+        if isinstance(failure, ComposerPluginCrashError):
+            return failure
+        crash, *siblings = failure.exceptions
+        if isinstance(crash, ComposerPluginCrashError) and any(carries_audit_integrity_failure(sibling) for sibling in siblings):
+            return crash
+        return None
 
     @classmethod
     def capture(
@@ -1709,18 +1717,6 @@ class ComposerService(Protocol):
 
     @property
     def composer_prompt_guard_mount(self) -> PromptGuardMount | None: ...
-
-    async def compose_recovery(
-        self,
-        *,
-        message: str,
-        recovery_context: GraphRecoveryContext,
-        session_operation_context: SessionOperationContext,
-        required_work: RequiredWorkBinding,
-        provider_owner: ProviderInvocationOwner,
-        budget_seconds: float | None = None,
-    ) -> GraphRecoveryResponse:
-        """Request terminal recovery using scalar context before graph hydration."""
 
     async def compose(
         self,

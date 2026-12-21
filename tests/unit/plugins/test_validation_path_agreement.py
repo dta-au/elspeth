@@ -20,6 +20,7 @@ from elspeth.plugins.infrastructure.validation import (
     validate_source_config,
     validate_transform_config,
 )
+from tests.fixtures.deployment_options import DATAVERSE_OPTIONS
 
 
 def _make_observed_schema() -> dict[str, str]:
@@ -650,7 +651,7 @@ _SINK_REJECTION_CASES = [
         "dataverse",
         {
             "schema": _make_observed_schema(),
-            "environment_url": "https://myorg.crm.dynamics.com",
+            "environment_url": DATAVERSE_OPTIONS["environment_url"],
             "auth": {
                 "method": "managed_identity",
             },

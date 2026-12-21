@@ -11,8 +11,9 @@ from typing import Any, cast
 import pytest
 
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
+from tests.fixtures.deployment_options import DATAVERSE_OPTIONS
 
-_ENV_URL = "https://myorg.crm.dynamics.com"
+_ENV_URL = DATAVERSE_OPTIONS["environment_url"]
 _AUTH = {
     "method": "service_principal",
     "tenant_id": "tenant-123",

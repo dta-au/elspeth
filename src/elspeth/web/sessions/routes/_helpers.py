@@ -83,6 +83,7 @@ from elspeth.web.composer.audit_storage import (
 )
 from elspeth.web.composer.control_messages import replay_composer_control_message
 from elspeth.web.composer.error_codes import REGISTERED_ERROR_CODES
+from elspeth.web.composer.graph_recovery import qualify_editable_checkpoint
 from elspeth.web.composer.implicit_decisions import merge_implicit_decisions_meta
 from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.no_tool_policy import visible_message_segments
@@ -144,7 +145,7 @@ from elspeth.web.sessions._persist_payload import AuditMessageDraft
 from elspeth.web.sessions.audit_story_models import RunAuditStoryResponse
 from elspeth.web.sessions.audit_story_service import AuditStoryIntegrityError, AuditStoryService
 from elspeth.web.sessions.composer_operations import CONTEXT_BUDGET_FAILURE_CODE, ComposerRequiredRecoveryFailure
-from elspeth.web.sessions.converters import state_from_record as _state_from_record
+from elspeth.web.sessions.converters import state_from_committed_record as _state_from_record
 from elspeth.web.sessions.models import composer_completion_events_table
 from elspeth.web.sessions.proposal_projection import project_composition_proposal
 from elspeth.web.sessions.protocol import (
@@ -176,6 +177,7 @@ from elspeth.web.sessions.protocol import (
     RunDiagnosticsAuditDraft,
     RunDiagnosticsAuthorityLostError,
     RunRecord,
+    SessionNotFoundError,
     SessionRecord,
     SessionServiceProtocol,
     TransitionAssistantDraft,
@@ -2898,6 +2900,8 @@ async def _state_data_from_composer_state(
                 catalog=catalog,
             )
         except Exception as exc:
+            if contract_errors.carries_audit_integrity_failure(exc):
+                raise
             # Telemetry MUST fire on both policy branches. Emitting before
             # the policy split preserves originating-route attribution
             # (source=compose|recompose|...) on the raise path, which would
@@ -2982,7 +2986,7 @@ async def _verify_session_ownership(
     service: SessionServiceProtocol = request.app.state.session_service
     try:
         session = await service.get_session(session_id)
-    except ValueError:
+    except SessionNotFoundError:
         raise HTTPException(status_code=404, detail="Session not found") from None
 
     settings = request.app.state.settings
@@ -3344,7 +3348,7 @@ async def _handle_convergence_error(
         response_body["failed_turn"] = await _failed_turn_response_body(service, session_id, exc.failed_turn)
     required_state_failure: SQLAlchemyError | None = None
     persisted_state_id: UUID | None = None
-    if exc.partial_state is not None:
+    if exc.partial_state is not None and qualify_editable_checkpoint(exc.partial_state).eligible:
         # Persistence guard: DB write failure should not upgrade the
         # response from 422 (convergence error) to 500 (internal).
         #
@@ -3530,7 +3534,7 @@ async def _handle_plugin_crash(
 
     required_state_failure: SQLAlchemyError | None = None
     persisted_state_id_pc: UUID | None = None
-    if exc.partial_state is not None:
+    if exc.partial_state is not None and qualify_editable_checkpoint(exc.partial_state).eligible:
         # Persistence guard: DB write failure MUST NOT mask the original
         # plugin crash (response stays as the 500 below, the save failure
         # is recorded as a separate audit-system-failure slog event).
@@ -3626,15 +3630,15 @@ async def _handle_plugin_crash(
     # is the LAST entry in tool_invocations with status=PLUGIN_CRASH;
     # earlier entries are the calls that successfully ran before the
     # plugin bug fired.
-    # Compose-loop plugin-crash rows commit before the carrier is raised.
-    # Retain this drain only for older/non-loop carriers with no failed_turn.
+    # The carrier distinguishes committed rows from the unpublished
+    # suffix of a turn whose audit transaction rolled back.
     # Tool rows and LLM sidecars settle as ONE cohort in a single
     # transaction (elspeth-90231248dc) despite their differing state ids.
     try:
         await _persist_turn_audit_cohort(
             service,
             session_id,
-            exc.tool_invocations if exc.failed_turn is None else (),
+            exc.pending_tool_invocations,
             exc.llm_calls,
             tool_composition_state_id=persisted_state_id_pc,
             llm_composition_state_id=llm_composition_state_id,
@@ -3805,7 +3809,7 @@ async def _handle_runtime_preflight_failure(
 
     required_state_failure: SQLAlchemyError | None = None
     persisted_state_id_rpf: UUID | None = None
-    if exc.partial_state is not None:
+    if exc.partial_state is not None and qualify_editable_checkpoint(exc.partial_state).eligible:
         # Persistence guard: DB write failure MUST NOT mask the original
         # runtime-preflight failure (response stays as the 500 below; the
         # save failure is recorded as a separate audit-system-failure
@@ -3872,9 +3876,8 @@ async def _handle_runtime_preflight_failure(
             response_body["partial_state_save_failed"] = True
             response_body["partial_state_save_error"] = type(save_err).__name__
     else:
-        # Recovery acknowledgment (elspeth-0891e8da73). When no partial
-        # state is captured (the path-1 cached re-raise with no LLM
-        # mutation case), the persist_invalid re-call above is skipped,
+        # Recovery acknowledgment (elspeth-0891e8da73). When there is no
+        # editable partial state, the persist_invalid re-call above is skipped,
         # so its source=runtime_preflight emission inside
         # _state_data_from_composer_state never fires. The no-silent-failures
         # rule (the logging-telemetry-policy skill §Telemetry (Operational

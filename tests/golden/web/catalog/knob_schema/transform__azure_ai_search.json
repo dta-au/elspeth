@@ -130,7 +130,7 @@
         "tier": "common"
       },
       {
-        "description": "Azure AI Search service URL, https://<service>.search.windows.net.",
+        "description": "Azure AI Search service URL supplied by the user for this deployment.",
         "kind": "text",
         "label": "Endpoint",
         "name": "endpoint",

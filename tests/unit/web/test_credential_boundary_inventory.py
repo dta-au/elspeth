@@ -626,27 +626,26 @@ _STATE_GUARD_DISPOSITIONS = {
 _STATE_MATERIALIZATION_DISPOSITIONS = {
     # Diff publishes baseline component ids/names and resolved warning messages in a
     # tool result, which reaches the provider only through the provider request scan.
-    "src/elspeth/web/composer/tool_batch.py:run_tool_batch._do_dispatch.state_from_record": "provider_guard_downstream",
+    "src/elspeth/web/composer/tool_batch.py:run_tool_batch._do_dispatch.state_from_committed_record": "provider_guard_downstream",
     # The nominal committed witness is checked against this session/fence;
     # materialization compares authored hashes and effects, not a new input.
     "src/elspeth/web/composer/turn_effects.py:TurnEvidence.accept_checkpoint.state_from_record": "committed_checkpoint_comparison",
     # Graph-review qualification compares the committed checkpoint's identity,
     # fingerprint and field bounds; neither hydration dispatches or publishes it.
     "src/elspeth/web/sessions/service.py:SessionServiceImpl._graph_review_on_connection.read_state.state_from_committed_record": "committed_checkpoint_comparison",
-    "src/elspeth/web/sessions/service.py:SessionServiceImpl._validate_terminal_graph_review.state_from_record": "committed_checkpoint_comparison",
+    "src/elspeth/web/sessions/service.py:SessionServiceImpl._validate_terminal_graph_review.state_from_committed_record": "committed_checkpoint_comparison",
     "src/elspeth/web/sessions/graph_recovery.py:read_editable_checkpoint.composition_payload_from_record": "recovery_checkpoint_guard",
-    "src/elspeth/web/sessions/service.py:SessionServiceImpl.load_graph_recovery_context._sync.state_from_record": "recovery_checkpoint_guard",
-    "src/elspeth/web/sessions/service.py:SessionServiceImpl.read_current_composition_graph._sync.state_from_record": "recovery_checkpoint_guard",
-    "src/elspeth/web/audit_readiness/routes.py:create_audit_readiness_router.explain.state_from_record": "provider_guard_downstream",
+    "src/elspeth/web/sessions/graph_recovery.py:require_editable_stored_graph.state_from_committed_record": "recovery_checkpoint_guard",
+    "src/elspeth/web/audit_readiness/routes.py:create_audit_readiness_router.explain.state_from_committed_record": "provider_guard_downstream",
     "src/elspeth/web/audit_readiness/service.py:ReadinessService.compute_snapshot._state_from_record": "read_only_diagnostics",
-    "src/elspeth/web/composer/tutorial_service.py:_require_tutorial_launch_readiness.state_from_record": "validation_guard_downstream",
+    "src/elspeth/web/composer/tutorial_service.py:_require_tutorial_launch_readiness.state_from_committed_record": "validation_guard_downstream",
     "src/elspeth/web/execution/routes.py:create_execution_router.validate_session_pipeline.state_from_committed_record": "validation_guard_downstream",
     "src/elspeth/web/execution/service.py:ExecutionServiceImpl._execute_locked.state_from_committed_record": "own_state_not_rescanned",
     "src/elspeth/web/execution/service.py:ExecutionServiceImpl._run_pipeline.state_from_committed_record": "prompt_file_approval_guard",
     "src/elspeth/web/execution/service.py:ExecutionServiceImpl._approval_inputs_from_frozen.state_from_committed_record": "prompt_file_approval_guard",
     "src/elspeth/web/execution/service.py:ExecutionServiceImpl.compile_approval_binding.state_from_committed_record": "own_state_not_rescanned",
     "src/elspeth/web/execution/service.py:ExecutionServiceImpl.validate.state_from_committed_record": "own_state_not_rescanned",
-    "src/elspeth/web/sessions/converters.py:pipeline_dict_from_record.state_from_record": "serialization_helper",
+    "src/elspeth/web/sessions/converters.py:pipeline_dict_from_record.state_from_committed_record": "serialization_helper",
     # The row projection inside the restore adapter itself; every site that
     # restores through state_from_record carries its own disposition here.
     "src/elspeth/web/sessions/converters.py:state_from_record.composition_payload_from_record": "restore_adapter",
@@ -663,27 +662,29 @@ _STATE_MATERIALIZATION_DISPOSITIONS = {
     # written or published.
     "src/elspeth/web/sessions/converters.py:require_readable_stored_state.state_from_committed_record": "stored_state_admission_check",
     "src/elspeth/web/sessions/composer_turn.py:_run_composer_turn._state_from_record": "provider_guard_downstream",
-    "src/elspeth/web/sessions/service.py:SessionServiceImpl._read_pipeline_settlement_replay.state_from_record": "proposal_internal",
-    "src/elspeth/web/sessions/mutation_capabilities.py:_SessionComposerMutations.create_pipeline_composition_proposal.state_from_record": "proposal_internal",
-    "src/elspeth/web/sessions/pending_interpretation.py:_SessionPendingInterpretationPlanner.plan.state_from_record": "interpretation_internal",
+    "src/elspeth/web/sessions/service.py:SessionServiceImpl._read_pipeline_settlement_replay.state_from_committed_record": "proposal_internal",
+    "src/elspeth/web/sessions/mutation_capabilities.py:_SessionComposerMutations.create_pipeline_composition_proposal.state_from_committed_record": "proposal_internal",
+    "src/elspeth/web/sessions/pending_interpretation.py:_SessionPendingInterpretationPlanner.plan.state_from_committed_record": "interpretation_internal",
     "src/elspeth/web/sessions/pending_interpretation.py:_SessionPendingInterpretationValidator.__call__.state_from_record": "interpretation_internal",
-    "src/elspeth/web/sessions/pending_interpretation.py:_source_data_contract_demand_from_state_record.state_from_record": "interpretation_internal",
-    "src/elspeth/web/sessions/proposal_authority.py:_verify_committed_pipeline_authority.state_from_record": "proposal_internal",
+    "src/elspeth/web/sessions/pending_interpretation.py:_source_data_contract_demand_from_state_record.state_from_committed_record": "interpretation_internal",
+    "src/elspeth/web/sessions/proposal_authority.py:_verify_committed_pipeline_authority.state_from_committed_record": "proposal_internal",
     "src/elspeth/web/sessions/routes/composer/pipeline_settlement.py:_settle_pipeline_proposal_under_compose_lock._state_from_record": "proposal_internal",
     "src/elspeth/web/sessions/routes/composer/proposals.py:accept_composition_proposal._state_from_record": "proposal_internal",
     "src/elspeth/web/sessions/routes/composer/state.py:_surface_reverted_interpretation_reviews._state_from_record": "interpretation_internal",
     "src/elspeth/web/sessions/routes/composer/state.py:get_current_state._state_from_record": "authenticated_state_response",
     "src/elspeth/web/sessions/routes/composer/state.py:get_state_yaml._state_from_record": "authenticated_state_response",
     "src/elspeth/web/sessions/routes/composer/state.py:seed_state_from_runtime_yaml.composition_state_from_runtime_yaml": "direct_state_guard",
-    "src/elspeth/web/sessions/routes/workflow/inspect.py:create_workflow_inspect_router.inspect_workflow_state.state_from_record": "authenticated_state_response",
+    "src/elspeth/web/sessions/routes/workflow/inspect.py:create_workflow_inspect_router.inspect_workflow_state.state_from_committed_record": "authenticated_state_response",
     "src/elspeth/web/sessions/routes/workflow/library.py:create_library_router.fork_entry.composition_state_from_runtime_yaml": "direct_state_guard",
     # Another user's copy is scanned where it arrives: the fork (fork_entry) and its seed.
-    "src/elspeth/web/sessions/routes/workflow/library.py:create_library_router.publish_entry.state_from_record": "consumer_scanned_at_fork",
+    "src/elspeth/web/sessions/routes/workflow/library.py:create_library_router.publish_entry.state_from_committed_record": "consumer_scanned_at_fork",
+    "src/elspeth/web/sessions/service.py:SessionServiceImpl.resolve_interpretation_event._sync.state_from_committed_record": "interpretation_internal",
     "src/elspeth/web/sessions/service.py:SessionServiceImpl.resolve_interpretation_event._sync.state_from_record": "interpretation_internal",
+    "src/elspeth/web/sessions/service.py:SessionServiceImpl._settle_pipeline_composition_proposal._sync.state_from_committed_record": "proposal_internal",
     "src/elspeth/web/sessions/service.py:SessionServiceImpl._settle_pipeline_composition_proposal._sync.state_from_record": "proposal_internal",
-    "src/elspeth/web/shareable_reviews/service.py:ShareableReviewService.mark_ready_for_review.state_from_record": "validation_guard_downstream",
-    "src/elspeth/web/shareable_reviews/service.py:ShareableReviewService.preview_shareable_files.state_from_record": "read_only_diagnostics",
-    "src/elspeth/web/shareable_reviews/service.py:_build_snapshot.state_from_record": "validated_publication",
+    "src/elspeth/web/shareable_reviews/service.py:ShareableReviewService.mark_ready_for_review.state_from_committed_record": "validation_guard_downstream",
+    "src/elspeth/web/shareable_reviews/service.py:ShareableReviewService.preview_shareable_files.state_from_committed_record": "read_only_diagnostics",
+    "src/elspeth/web/shareable_reviews/service.py:_build_snapshot.state_from_committed_record": "validated_publication",
 }
 _STATE_MATERIALIZATION_NAMES = frozenset(
     {

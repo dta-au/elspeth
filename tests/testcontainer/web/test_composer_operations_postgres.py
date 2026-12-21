@@ -141,7 +141,7 @@ from tests.unit.web.coordination.test_graph_recovery_persistence import (
     test_foreign_intermediate_checkpoint_refuses_recovery as test_foreign_intermediate_checkpoint_refuses_recovery,
 )
 from tests.unit.web.coordination.test_graph_recovery_persistence import (
-    test_malformed_gate_metadata_is_quarantined as test_malformed_gate_metadata_is_quarantined,
+    test_malformed_gate_metadata_stops_admission_without_rewriting_the_checkpoint as test_malformed_gate_metadata_stops_admission_without_rewriting_the_checkpoint,
 )
 from tests.unit.web.coordination.test_graph_recovery_persistence import (
     test_park_preserves_current_unpersisted_candidate as test_park_preserves_current_unpersisted_candidate,

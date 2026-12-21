@@ -49,6 +49,7 @@ from elspeth.plugins.infrastructure.config_base import (
     declared_source_schema_field_names,
 )
 from elspeth.plugins.infrastructure.config_content import reject_nonfinite_constant
+from elspeth.plugins.infrastructure.sample_connection_options import require_deployment_connection_value
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.infrastructure.text_decoding import (
     BYTE_ESCAPE_ERRORS,
@@ -73,6 +74,8 @@ _DOWNLOAD_CHUNK_BYTES = 64 * 1024
 _SPOOL_MEMORY_BYTES = 8 * 1024 * 1024
 _MAX_ETAG_BYTES = 1024
 _MAX_BUCKET_CHARS = 2048
+_EXAMPLE_BUCKET = "audit-input"
+SAMPLE_CONNECTION_VALUES = frozenset({_EXAMPLE_BUCKET})
 _MAX_KEY_BYTES = 1024
 _MAX_ENDPOINT_CHARS = 2048
 _MAX_REGION_CHARS = 64
@@ -142,6 +145,11 @@ class AWSS3SourceConfig(DataPluginConfig):
         if not value.strip() or len(value) > _MAX_BUCKET_CHARS:
             raise ValueError("bucket must be nonblank and at most 2048 characters")
         return reject_operator_required_placeholder_value(value, field_name="bucket")
+
+    @field_validator("bucket")
+    @classmethod
+    def require_deployment_bucket(cls, value: str) -> str:
+        return require_deployment_connection_value(value, field_name="bucket", samples=SAMPLE_CONNECTION_VALUES)
 
     @field_validator("key")
     @classmethod
@@ -933,7 +941,7 @@ class AWSS3Source(BaseSource):
     name = "aws_s3"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:1aa0a89d460694a0"
+    source_file_hash: str | None = "sha256:f842003b3a0d9444"
     config_model = AWSS3SourceConfig
     web_config_authority = WebConfigAuthority.OPERATOR_PROFILED
 
@@ -945,18 +953,22 @@ class AWSS3Source(BaseSource):
         "Ordinary Web Composer cannot use this source. Do not use it for streams, prefixes or multi-object reads, "
         "or AWS credentials embedded in YAML."
     )
-    example_use: str = """sources:
+    example_use: str = (
+        """sources:
   s3_input:
     plugin: aws_s3
     on_success: output
     options:
-      bucket: audit-input
+      bucket: """
+        + _EXAMPLE_BUCKET
+        + """
       key: incoming/records.jsonl
       format: jsonl
       schema:
         mode: observed
       on_validation_failure: discard
 """
+    )
     capability_tags: tuple[str, ...] = ("aws", "s3", "object-storage", "batch")
 
     @classmethod
