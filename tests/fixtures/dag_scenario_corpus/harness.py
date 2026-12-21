@@ -492,6 +492,9 @@ def _semantic_run_settings(raw_settings: object) -> dict[str, object]:
     for post_pin_section, empty_default in _post_pin_empty_defaults.items():
         if settings.get(post_pin_section) == empty_default:
             settings.pop(post_pin_section, None)
+    payload_store = settings.get("payload_store")
+    if isinstance(payload_store, dict) and payload_store.get("shared") is False:
+        payload_store.pop("shared")
     landscape = settings.get("landscape")
     if isinstance(landscape, dict):
         export = landscape.get("export")

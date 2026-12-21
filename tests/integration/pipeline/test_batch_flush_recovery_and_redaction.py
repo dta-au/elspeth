@@ -30,6 +30,7 @@ from sqlalchemy import select
 from elspeth.contracts import Determinism, PipelineRow, RunStatus
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.plugin_context import PluginContext
 from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
 from elspeth.core.config import CheckpointSettings
 from elspeth.core.landscape import execution_repository
@@ -615,23 +616,63 @@ def test_a_recorded_verdict_whose_members_are_held_twice_in_the_journal_is_refus
     """
     transform = _FailOnceThenSumBatchTransform()
     env = _pipeline(tmp_path, transform, error_sink=CollectSink("quarantine"))
-    _crash_sequence([(AggregationExecutor, "execute_flush", AggregationExecutor.execute_flush, True)], 1, monkeypatch)
-    with pytest.raises(RuntimeError, match="injected crash"):
-        env["orchestrator"].run(env["config"], graph=env["graph"], payload_store=env["payload_store"])
-    run_id = _run_id(env["db"])
-    with env["db"].write_connection() as conn:
-        held = conn.execute(
-            select(token_work_items_table)
-            .where(token_work_items_table.c.run_id == run_id)
-            .where(token_work_items_table.c.status == "blocked")
-            .order_by(token_work_items_table.c.ingest_sequence)
-        ).all()
+    execute_flush = AggregationExecutor.execute_flush
+
+    def duplicate_after_verdict(self: AggregationExecutor, *, ctx: PluginContext, **kwargs: Any) -> None:
+        execute_flush(self, ctx=ctx, **kwargs)
+        leader = ctx.require_coordination_token()
+        scheduler = RecorderFactory(env["db"], payload_store=ctx.payload_store).scheduler
+        held = scheduler.list_blocked_barrier_items(run_id=leader.run_id)
         assert len(held) == 3, "precondition: the verdict's members are still BLOCKED behind it"
-        duplicate = dict(held[1]._mapping)
-        duplicate["work_item_id"] = f"{duplicate['work_item_id']}-dup"
-        # The schema admits it: work items are unique per (token, cursor node, attempt), not per hold.
-        duplicate["attempt"] = duplicate["attempt"] + 1
-        conn.execute(token_work_items_table.insert().values(**duplicate))
+        original = held[1]
+        assert original.barrier_key is not None and original.barrier_adopted_epoch == leader.leader_epoch
+        # Publish a second attempt under its own item identity while the run is live.
+        duplicate = scheduler.enqueue_ready_claimed(
+            member_token=leader.membership,
+            token_id=original.token_id,
+            row_id=original.row_id,
+            node_id=original.node_id,
+            step_index=original.step_index,
+            ingest_sequence=original.ingest_sequence,
+            row_payload_json=original.row_payload_json,
+            attempt=original.attempt + 1,
+            on_success_sink=original.on_success_sink,
+            lineage_path=original.lineage_path,
+            lease_owner=leader.worker_id,
+            lease_seconds=300,
+        )
+        scheduler.mark_blocked(
+            member_token=leader.membership,
+            work_item_id=duplicate.work_item_id,
+            queue_key=original.queue_key,
+            barrier_key=original.barrier_key,
+            row_payload_json=original.row_payload_json,
+            expected_lease_owner=leader.worker_id,
+        )
+        # Duplicate only the adopted journal hold. The batch has one membership
+        # and one BUFFERED witness for this token, exactly as the verdict recorded.
+        adoption = scheduler.adopt_blocked_barrier_item(
+            work_item_id=duplicate.work_item_id,
+            token_id=original.token_id,
+            barrier_key=original.barrier_key,
+            membership=None,
+            buffered_outcome=None,
+            coordination_token=leader,
+        )
+        assert adoption.adopted
+        holds = scheduler.list_blocked_barrier_items(run_id=leader.run_id)
+        assert len(holds) == 4
+        assert {item.work_item_id for item in holds if item.token_id == original.token_id} == {
+            original.work_item_id,
+            duplicate.work_item_id,
+        }
+        raise RuntimeError("injected crash")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(AggregationExecutor, "execute_flush", duplicate_after_verdict)
+        with pytest.raises(RuntimeError, match="injected crash"):
+            env["orchestrator"].run(env["config"], graph=env["graph"], payload_store=env["payload_store"])
+    run_id = _run_id(env["db"])
 
     with pytest.raises(AuditIntegrityError, match=r"Recorded FAILED verdict of batch '[^']+' does not match its exact BLOCKED membership"):
         _resume(env, run_id)

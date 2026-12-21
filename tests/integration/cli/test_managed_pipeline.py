@@ -122,6 +122,34 @@ def test_managed_run_refuses_before_creating_output(deployment, tmp_path: Path, 
     assert not missing.exists() and not (tmp_path / "output.jsonl").exists()
 
 
+def test_managed_run_requires_staging_an_unregistered_blob_ref(deployment, tmp_path: Path) -> None:
+    _, settings, env = deployment
+    digest = "abcdef01" * 8
+    sentinel = "PRIVATE_SOURCE_VALUE"
+    (tmp_path / "data.csv").write_text(f"name,blob_ref\n{sentinel},{digest}\n", encoding="utf-8")
+    config = yaml.safe_load(settings.read_text())
+    config["sources"]["primary"]["on_success"] = "rows"
+    config["transforms"] = [
+        {
+            "name": "expand",
+            "plugin": "blob_text_expand",
+            "input": "rows",
+            "on_success": "default",
+            "on_error": "discard",
+            "options": {"blob_ref_field": "blob_ref", "schema": {"mode": "observed"}},
+        }
+    ]
+    settings.write_text(yaml.safe_dump(config))
+
+    result = CliRunner().invoke(app, ["--managed", "run", "--settings", str(settings), "--execute"], env=env)
+    assert result.exit_code == 1, (result.output, result.exception)
+    assert "no registered payload" in result.stderr
+    assert "stage the original bytes in this store" in result.stderr
+    assert digest not in result.output
+    assert sentinel not in result.output
+    assert "Traceback" not in result.output
+
+
 @pytest.mark.parametrize("command", ["resume", "replay"])
 def test_managed_source_lookup_checks_raw_settings_before_opening_landscape(deployment, tmp_path: Path, command: str) -> None:
     _, settings, env = deployment

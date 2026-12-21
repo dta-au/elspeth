@@ -12,7 +12,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, get_args
 
-from sqlalchemy import ColumnElement, func, or_, select, true
+from sqlalchemy import ColumnElement, Select, func, or_, select, true
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -1202,6 +1202,19 @@ class RunLifecycleRepository:
             ),
         )
 
+    def forecast_abandoned_token_count(self, run_id: str) -> int | None:
+        """Count new ADR-038 records for INTERRUPTED finalization, or return None if no sweep applies.
+
+        A sweep can have zero candidates. Finalization rechecks eligibility and
+        selects candidates under lock inside the fenced transaction.
+        """
+        with self._db.read_only_connection() as conn:
+            non_resumable_arms, _ = self._non_resumability_in(conn, run_id=run_id)
+            if not non_resumable_arms:
+                return None
+            candidates = self._abandonment_candidates(run_id).subquery()
+            return conn.execute(select(func.count()).select_from(candidates)).scalar_one()
+
     @staticmethod
     def _non_resumability_in(conn: Connection, *, run_id: str) -> tuple[tuple[str, ...], dict[str, str]]:
         """Compute the structural resume refusal once for all finalization sweeps."""
@@ -1226,6 +1239,23 @@ class RunLifecycleRepository:
         if incomplete_sources:
             non_resumable_arms.append("incomplete_sources")
         return tuple(non_resumable_arms), incomplete_sources
+
+    @staticmethod
+    def _abandonment_candidates(run_id: str) -> Select[tuple[str]]:
+        """Select tokens in this run with neither a completed nor an abandoned outcome."""
+        decided_or_abandoned = (
+            select(token_outcomes_table.c.outcome_id)
+            .where(token_outcomes_table.c.run_id == run_id)
+            .where(token_outcomes_table.c.token_id == tokens_table.c.token_id)
+            .where(
+                or_(
+                    token_outcomes_table.c.completed == 1,
+                    token_outcomes_table.c.path == TerminalPath.ABANDONED.value,
+                )
+            )
+            .exists()
+        )
+        return select(tokens_table.c.token_id).where(tokens_table.c.run_id == run_id).where(~decided_or_abandoned)
 
     def _abandon_undecided_tokens_in(
         self,
@@ -1258,18 +1288,6 @@ class RunLifecycleRepository:
         On any other path the terminal UPDATE's already-terminal refusal is
         the single-winner gate, so the sweep cannot run twice.
         """
-        decided_or_abandoned = (
-            select(token_outcomes_table.c.outcome_id)
-            .where(token_outcomes_table.c.run_id == run_id)
-            .where(token_outcomes_table.c.token_id == tokens_table.c.token_id)
-            .where(
-                or_(
-                    token_outcomes_table.c.completed == 1,
-                    token_outcomes_table.c.path == TerminalPath.ABANDONED.value,
-                )
-            )
-            .exists()
-        )
         # PostgreSQL needs two statements under READ COMMITTED. First lock
         # every token for the dying run in stable order. A single
         # ``NOT EXISTS ... FOR UPDATE`` statement is insufficient: when it
@@ -1290,16 +1308,7 @@ class RunLifecycleRepository:
             .order_by(tokens_table.c.token_id)
             .with_for_update(of=tokens_table)
         ).fetchall()
-        undecided_token_ids = (
-            conn.execute(
-                select(tokens_table.c.token_id)
-                .where(tokens_table.c.run_id == run_id)
-                .where(~decided_or_abandoned)
-                .order_by(tokens_table.c.token_id)
-            )
-            .scalars()
-            .all()
-        )
+        undecided_token_ids = conn.execute(self._abandonment_candidates(run_id).order_by(tokens_table.c.token_id)).scalars().all()
         if not undecided_token_ids:
             return
 

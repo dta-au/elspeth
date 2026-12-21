@@ -17,6 +17,7 @@ from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.errors import AuditIntegrityError, RunLeadershipLostError, SchedulerLeaseLostError
 from elspeth.contracts.payload_dependencies import PayloadDependencyError
+from elspeth.contracts.payload_identity import PayloadAttemptError
 from elspeth.contracts.scheduler import SourceIngestSpec, TokenWorkItem
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
@@ -222,6 +223,18 @@ class SourcePublicationCases:
             factory.data_flow.insert_row_with_token_on(conn, coordination_token=leader, prepared=replace(prepared, publication=partial))
         with ledger_db.read_only_connection() as conn:
             assert conn.execute(select(rows_table)).all() == []
+
+    @pytest.mark.parametrize("scheduled", [False, True])
+    def test_unregistered_dependency_requires_staging_before_ingest(self, ledger_db: LandscapeDB, tmp_path: Path, scheduled: bool) -> None:
+        factory, active, leader = _factory(ledger_db, tmp_path)
+        with pytest.raises(PayloadAttemptError, match=r"no registered payload.*stage") as refusal:
+            _source(factory, leader, _REF, scheduled=scheduled)
+        assert _REF not in str(refusal.value)
+        with ledger_db.read_only_connection() as conn:
+            for table in (rows_table, tokens_table, token_work_items_table):
+                assert conn.execute(select(table)).all() == []
+        assert active.store(_BLOB) == _REF
+        assert _source(factory, leader, _REF, scheduled=scheduled) == _KEY
 
     @pytest.mark.parametrize("scheduled", [False, True])
     def test_invalid_dependency_refuses_runnable_ingest_without_exposing_row(

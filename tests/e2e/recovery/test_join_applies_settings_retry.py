@@ -64,6 +64,10 @@ def test_elspeth_join_retries_a_transient_under_the_runs_retry_settings(tmp_path
     from elspeth.contracts.config.runtime import RuntimeRateLimitConfig
     from elspeth.core.landscape import LandscapeDB
     from elspeth.core.landscape.factory import RecorderFactory
+    from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
+    from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+    from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
+    from elspeth.core.payload_ledger.runtime import RunPayloadStore
     from elspeth.core.payload_store import FilesystemPayloadStore
     from elspeth.core.rate_limit import RateLimitRegistry
     from elspeth.engine.orchestrator import Orchestrator
@@ -81,21 +85,23 @@ def test_elspeth_join_retries_a_transient_under_the_runs_retry_settings(tmp_path
     with closing(RateLimitRegistry(RuntimeRateLimitConfig.from_settings(settings.rate_limit))) as registry:
         leader = Orchestrator(db, rate_limit_registry=registry)
         run_id = leader.run(config, graph=graph, settings=settings, payload_store=payload_store).run_id
-    factory = RecorderFactory(db, payload_store=payload_store)
+    binding = require_ready_payload_root(db, payload_store.base_path)
     with db.engine.begin() as conn:
         conn.execute(update(runs_table).where(runs_table.c.run_id == run_id).values(status=RunStatus.RUNNING.value, completed_at=None))
-    factory.run_coordination.acquire_run_leadership(
+    leader_token = RunCoordinationRepository(db.engine).acquire_run_leadership(
         run_id=run_id,
         worker_id=f"worker:{run_id}:real-leader",
         window_seconds=_GUARD_LIVE_SEAT_WINDOW_SECONDS,
         entry_point="resume",
+        payload_binding=binding,
     )
+    leader_store = RunPayloadStore.resume(db, binding=binding, token=leader_token, dependencies=PayloadDependencyPlan.from_graph(graph))
     source_node_id = graph.get_sources()[0]
     target_node_id = graph.get_next_node(source_node_id)
     assert target_node_id is not None
     token_id = _seed_real_follower_ready_item(
         db=db,
-        factory=factory,
+        factory=RecorderFactory(db, payload_store=leader_store),
         run_id=run_id,
         row_data={"id": 2, "value": 20},
         target_node_id=str(target_node_id),

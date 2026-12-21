@@ -60,7 +60,7 @@ from elspeth.contracts.enums import (
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.identity import LineageFrame, path_branch_name, path_fork_group_id
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
-from elspeth.core.landscape.execution.node_states import NodeStateRepository
+from elspeth.core.landscape.execution import node_states
 from elspeth.core.landscape.model_loaders import (
     ArtifactLoader,
     BatchLoader,
@@ -899,14 +899,32 @@ class TestNodeStateLoader:
         assert hasattr(audit_contracts, "validate_node_state_completion_fields")
 
         load_source = inspect.getsource(NodeStateLoader.load)
-        complete_source = inspect.getsource(NodeStateRepository.complete_node_state)
-        completion_writer_source = inspect.getsource(NodeStateRepository.complete_node_state_on)
+        prepare_source = inspect.getsource(node_states._StateCompletion.prepare)
+        assert "validate_node_state_persisted_fields(" in load_source
+        assert "validate_node_state_completion_fields(" in prepare_source
 
-        assert "validate_node_state_persisted_fields" in load_source
-        assert "self.complete_node_state_on(" in complete_source
-        assert "validate_node_state_completion_fields" in completion_writer_source
-        assert "mirror" not in complete_source.lower()
-        assert "mirror" not in completion_writer_source.lower()
+        # The membership-fenced writer and the caller-owned transaction prepare
+        # the same validated image before passing it to the checked update.
+        writers = (node_states.NodeStateRepository.complete_node_state, node_states.NodeStateRepository.complete_node_state_on)
+        writer_sources = tuple(inspect.getsource(writer) for writer in writers)
+        for source in writer_sources:
+            assert "completion = _StateCompletion.prepare(" in source
+            assert "self._complete_on(state_id, completion," in source
+        for source in (load_source, prepare_source, *writer_sources, inspect.getsource(node_states.NodeStateRepository._complete_on)):
+            assert "mirror" not in source.lower()
+            assert "NODE_STATE_LIFECYCLE_FIELD_CONSTRAINTS" not in source
+
+    def test_shared_completion_preparation_refuses_completed_state_without_output(self) -> None:
+        with pytest.raises(ValueError, match="COMPLETED node state requires output_data"):
+            node_states._StateCompletion.prepare(
+                NodeStateStatus.COMPLETED,
+                output_hash=None,
+                duration_ms=1.0,
+                error=None,
+                success_reason=None,
+                context_after=None,
+                serialized_metadata=None,
+            )
 
     # === OPEN variant ===
 

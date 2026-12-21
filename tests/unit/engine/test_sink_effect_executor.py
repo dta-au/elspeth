@@ -791,6 +791,43 @@ def _is_precise_non_sink_write(
     return module_write or label_write
 
 
+def _activation_record_write(tree: ast.Module) -> ast.Call | None:
+    """Resolve the restore owner's one record write with a keyword-only successor."""
+    controls = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "_Control"]
+    owners = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "RestoreOperation"]
+    if len(controls) != 1 or len(owners) != 1:
+        return None
+    control, owner = controls[0], owners[0]
+    if any(
+        node.bases or node.keywords or [ast.unparse(d) for d in node.decorator_list] != ["dataclass(slots=True)"]
+        for node in (control, owner)
+    ):
+        return None
+    if any(
+        (isinstance(node, ast.Attribute) and node.attr in {"_control", "write"} and isinstance(node.ctx, ast.Store))
+        or (isinstance(node, ast.Name) and node.id == "setattr")
+        for node in ast.walk(tree)
+    ):
+        return None
+    writes = [node for node in control.body if isinstance(node, ast.FunctionDef) and node.name == "write"]
+    if len(writes) != 1 or writes[0].decorator_list:
+        return None
+    if ast.unparse(writes[0].args) != "self, record: _Record, *, successor: ActivationTarget | None=None":
+        return None
+    if not any(isinstance(node, ast.AnnAssign) and ast.unparse(node) == "_control: _Control" for node in owner.body):
+        return None
+    calls = [
+        statement.value
+        for method in owner.body
+        if isinstance(method, ast.FunctionDef) and method.name == "activate" and not method.decorator_list
+        for statement in method.body
+        if isinstance(statement, ast.Expr)
+        and isinstance(statement.value, ast.Call)
+        and ast.unparse(statement.value) == "self._control.write(active, successor=successor)"
+    ]
+    return calls[0] if len(calls) == 1 else None
+
+
 class _LegacySinkPublicationVisitor(ast.NodeVisitor):
     def __init__(
         self,
@@ -798,6 +835,7 @@ class _LegacySinkPublicationVisitor(ast.NodeVisitor):
         os_module_names: frozenset[str],
         class_sink_attributes: dict[str, frozenset[str]],
         label_writer_names: frozenset[str],
+        activation_write: ast.Call | None,
     ) -> None:
         self.violations: list[tuple[int, int, str]] = []
         self._sink_binding_scopes: list[frozenset[str]] = [frozenset()]
@@ -807,6 +845,7 @@ class _LegacySinkPublicationVisitor(ast.NodeVisitor):
         self._os_module_names = os_module_names
         self._class_sink_attributes = class_sink_attributes
         self._label_writer_names = label_writer_names
+        self._activation_write = activation_write
 
     def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         bindings = _ScopeSinkBindings(node, self._label_writer_names)
@@ -838,12 +877,13 @@ class _LegacySinkPublicationVisitor(ast.NodeVisitor):
             )
             # SinkProtocol.write has exactly the rows/context argument pair. Treat
             # that call shape as publication regardless of receiver spelling or
-            # expression shape; only exact module functions that cannot dispatch
-            # a sink are excluded. A typed sink receiver is also forbidden even
+            # expression shape except for resolved non-sink APIs.
+            # A typed sink receiver is also forbidden even
             # if a caller spells the arguments incorrectly or calls flush alone.
             legacy_write_shape = (
                 node.func.attr == "write"
                 and len(node.args) + len(node.keywords) == 2
+                and node is not self._activation_write
                 and not _is_precise_non_sink_write(
                     node,
                     os_module_names=self._os_module_names,
@@ -879,6 +919,7 @@ def _legacy_sink_publication_calls(source_path: Path) -> list[tuple[int, int, st
         os_module_names=os_module_names,
         class_sink_attributes=class_sink_attributes,
         label_writer_names=_label_writer_names(source_path, tree),
+        activation_write=_activation_record_write(tree),
     )
     visitor.visit(tree)
     return visitor.violations
@@ -1016,6 +1057,27 @@ def test_legacy_publication_guard_keeps_outer_os_shadow(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     assert _legacy_sink_publication_calls(source_path) == [(4, 8, "write")]
+
+
+@pytest.mark.parametrize(
+    ("original", "replacement"),
+    [
+        ("active, successor=successor", "rows, context"),
+        ("active, successor=successor", "rows=rows, ctx=context"),
+        ("self._control.write(active,", "destination.write(active,"),
+        ("_control: _Control\n", "_control: SinkProtocol\n"),
+        ("record: _Record, *, successor:", "rows: list, *, successor:"),
+        ("self._control.write(active,", "self._control = destination\n        self._control.write(active,"),
+    ],
+)
+def test_legacy_publication_guard_requires_the_restore_record_api(tmp_path: Path, original: str, replacement: str) -> None:
+    source = (_ROOT / "src/elspeth/core/payload_ledger/activation.py").read_text(encoding="utf-8")
+    assert source.count(original) == 1
+    path = tmp_path / "activation.py"
+    path.write_text(source, encoding="utf-8")
+    assert _legacy_sink_publication_calls(path) == []
+    path.write_text(source.replace(original, replacement), encoding="utf-8")
+    assert [operation for _, _, operation in _legacy_sink_publication_calls(path)] == ["write"]
 
 
 def test_production_tree_has_no_legacy_write_or_flush_publication_boundary() -> None:

@@ -25,10 +25,11 @@ from elspeth.contracts.errors import CommencementGateFailedError
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.preflight import DependencyRunResult
 from elspeth.contracts.sink_effects import SinkEffectExecutionPurpose, SinkEffectRuntimeBinding
-from elspeth.core.config import SourceSettings
+from elspeth.core.config import LandscapeSettings, PayloadStoreSettings, SourceSettings
 from elspeth.core.dependency_config import (
     CommencementGateConfig,
 )
+from elspeth.core.landscape import LandscapeDB
 from elspeth.plugins.infrastructure.runtime_factory import PluginBundle
 from tests.fixtures.plugins import CollectSink, ListSource
 
@@ -56,14 +57,22 @@ class _GraphStub:
 
 
 class _CloseableDouble:
-    def __init__(self, *, close_error: BaseException | None = None) -> None:
-        self.close_error = close_error
-        self.close_count = 0
-
     def close(self) -> None:
-        self.close_count += 1
-        if self.close_error is not None:
-            raise self.close_error
+        pass
+
+
+@pytest.fixture
+def failing_db_close() -> Iterator[None]:
+    """Inject the error only after releasing the real SQLite resources."""
+    close = LandscapeDB.close
+
+    def close_then_fail(db: LandscapeDB) -> None:
+        close(db)
+        raise RuntimeError("close failed")
+
+    with patch.object(LandscapeDB, "close", autospec=True, side_effect=close_then_fail) as patched_close:
+        yield
+        patched_close.assert_called_once()
 
 
 class _OrchestratorDouble:
@@ -128,7 +137,8 @@ def _make_context_plugin_bundle(sources: Mapping[str, SourceProtocol]) -> Plugin
     )
 
 
-def _make_bootstrap_config() -> SimpleNamespace:
+@pytest.fixture
+def mock_config(tmp_path: Path) -> SimpleNamespace:
     """Create the minimal config surface bootstrap_and_run reads in these tests."""
 
     def _model_dump(*, mode: str = "python") -> dict[str, Any]:
@@ -151,20 +161,8 @@ def _make_bootstrap_config() -> SimpleNamespace:
         rate_limit=SimpleNamespace(),
         concurrency=SimpleNamespace(),
         telemetry=SimpleNamespace(),
-        landscape=SimpleNamespace(
-            backend="sqlite",
-            export=SimpleNamespace(enabled=False),
-            dump_to_jsonl=False,
-            dump_to_jsonl_path=None,
-            dump_to_jsonl_fail_on_error=False,
-            dump_to_jsonl_include_payloads=False,
-            dump_to_jsonl_payload_base_path=None,
-            url="sqlite:///audit.db",
-        ),
-        payload_store=SimpleNamespace(
-            backend="filesystem",
-            base_path=Path(".elspeth/payloads"),
-        ),
+        landscape=LandscapeSettings(url=f"sqlite:///{tmp_path / 'audit.db'}"),
+        payload_store=PayloadStoreSettings(base_path=tmp_path / "payloads"),
         model_dump=_model_dump,
     )
 
@@ -172,16 +170,13 @@ def _make_bootstrap_config() -> SimpleNamespace:
 class TestBootstrapDependencyDispatch:
     """Test that bootstrap_and_run() calls dependency resolution when configured."""
 
-    def test_skips_dependencies_when_not_configured(self) -> None:
+    def test_skips_dependencies_when_not_configured(self, mock_config: SimpleNamespace) -> None:
         """When depends_on is empty, dependency resolver is never called."""
-        mock_config = _make_bootstrap_config()
 
         with (
             patch("elspeth.cli._load_settings_with_secrets", return_value=(mock_config, [])),
             patch("elspeth.plugins.infrastructure.runtime_factory.instantiate_plugins_from_config") as mock_plugins,
             patch("elspeth.cli.ExecutionGraph") as mock_graph_cls,
-            patch("elspeth.core.landscape.LandscapeDB"),
-            patch("elspeth.core.payload_store.FilesystemPayloadStore"),
             patch("elspeth.cli._orchestrator_context") as mock_orch_ctx,
             patch("elspeth.cli._ensure_output_directories", return_value=[]),
             patch("elspeth.engine.dependency_resolver.detect_cycles") as mock_detect,
@@ -204,10 +199,9 @@ class TestBootstrapDependencyDispatch:
 class TestBootstrapProgrammaticExecution:
     """Regression coverage for bootstrap_and_run() programmatic boundaries."""
 
-    def test_successful_run_propagates_db_close_failure(self) -> None:
+    @pytest.mark.usefixtures("failing_db_close")
+    def test_successful_run_propagates_db_close_failure(self, mock_config: SimpleNamespace) -> None:
         """close() failure after successful execution is not a false success."""
-        mock_config = _make_bootstrap_config()
-        mock_db = _CloseableDouble(close_error=RuntimeError("close failed"))
 
         with (
             patch("elspeth.cli._load_settings_with_secrets", return_value=(mock_config, [])),
@@ -216,14 +210,11 @@ class TestBootstrapProgrammaticExecution:
                 return_value=_make_plugin_bundle(),
             ),
             patch("elspeth.cli.ExecutionGraph") as mock_graph_cls,
-            patch("elspeth.core.landscape.LandscapeDB") as mock_db_cls,
-            patch("elspeth.core.payload_store.FilesystemPayloadStore"),
             patch("elspeth.cli._orchestrator_context") as mock_orch_ctx,
             patch("elspeth.cli._ensure_output_directories", return_value=[]),
             patch("elspeth.engine.bootstrap.resolve_preflight", return_value=[]),
         ):
             mock_graph_cls.from_plugin_instances.return_value = _GraphStub()
-            mock_db_cls.from_url.return_value = mock_db
             mock_orch_ctx.return_value = _OrchestratorContextManagerDouble()
 
             from elspeth.cli import bootstrap_and_run
@@ -231,10 +222,9 @@ class TestBootstrapProgrammaticExecution:
             with pytest.raises(RuntimeError, match="close failed"):
                 bootstrap_and_run(Path("/fake/pipeline.yaml"))
 
-    def test_pipeline_failure_is_not_masked_by_db_close_failure(self) -> None:
+    @pytest.mark.usefixtures("failing_db_close")
+    def test_pipeline_failure_is_not_masked_by_db_close_failure(self, mock_config: SimpleNamespace) -> None:
         """close() failure during exception cleanup preserves the pipeline error."""
-        mock_config = _make_bootstrap_config()
-        mock_db = _CloseableDouble(close_error=RuntimeError("close failed"))
 
         with (
             patch("elspeth.cli._load_settings_with_secrets", return_value=(mock_config, [])),
@@ -243,14 +233,11 @@ class TestBootstrapProgrammaticExecution:
                 return_value=_make_plugin_bundle(),
             ),
             patch("elspeth.cli.ExecutionGraph") as mock_graph_cls,
-            patch("elspeth.core.landscape.LandscapeDB") as mock_db_cls,
-            patch("elspeth.core.payload_store.FilesystemPayloadStore"),
             patch("elspeth.cli._orchestrator_context") as mock_orch_ctx,
             patch("elspeth.cli._ensure_output_directories", return_value=[]),
             patch("elspeth.engine.bootstrap.resolve_preflight", return_value=[]),
         ):
             mock_graph_cls.from_plugin_instances.return_value = _GraphStub()
-            mock_db_cls.from_url.return_value = mock_db
             mock_orch_ctx.return_value = _OrchestratorContextManagerDouble(run_error=ValueError("pipeline failed"))
 
             from elspeth.cli import bootstrap_and_run
@@ -258,10 +245,8 @@ class TestBootstrapProgrammaticExecution:
             with pytest.raises(ValueError, match="pipeline failed"):
                 bootstrap_and_run(Path("/fake/pipeline.yaml"))
 
-    def test_dependency_runner_requests_silent_orchestrator_output(self) -> None:
+    def test_dependency_runner_requests_silent_orchestrator_output(self, mock_config: SimpleNamespace) -> None:
         """bootstrap_and_run is programmatic and must not attach CLI formatters."""
-        mock_config = _make_bootstrap_config()
-        mock_db = _CloseableDouble()
 
         with (
             patch("elspeth.cli._load_settings_with_secrets", return_value=(mock_config, [])),
@@ -270,14 +255,11 @@ class TestBootstrapProgrammaticExecution:
                 return_value=_make_plugin_bundle(),
             ),
             patch("elspeth.cli.ExecutionGraph") as mock_graph_cls,
-            patch("elspeth.core.landscape.LandscapeDB") as mock_db_cls,
-            patch("elspeth.core.payload_store.FilesystemPayloadStore"),
             patch("elspeth.cli._orchestrator_context") as mock_orch_ctx,
             patch("elspeth.cli._ensure_output_directories", return_value=[]),
             patch("elspeth.engine.bootstrap.resolve_preflight", return_value=[]),
         ):
             mock_graph_cls.from_plugin_instances.return_value = _GraphStub()
-            mock_db_cls.from_url.return_value = mock_db
             mock_orch_ctx.return_value = _OrchestratorContextManagerDouble()
 
             from elspeth.cli import bootstrap_and_run
@@ -287,9 +269,8 @@ class TestBootstrapProgrammaticExecution:
         assert mock_orch_ctx.call_args is not None
         assert mock_orch_ctx.call_args.kwargs["output_format"] == "none"
 
-    def test_bootstrap_passes_declared_queues_to_graph_builder(self) -> None:
+    def test_bootstrap_passes_declared_queues_to_graph_builder(self, mock_config: SimpleNamespace) -> None:
         """Dependency/preflight graph construction must honor declared queue fan-in nodes."""
-        mock_config = _make_bootstrap_config()
         mock_config.queues = {"inbound": object()}
 
         with (
@@ -299,8 +280,6 @@ class TestBootstrapProgrammaticExecution:
                 return_value=_make_plugin_bundle(),
             ),
             patch("elspeth.cli.ExecutionGraph") as mock_graph_cls,
-            patch("elspeth.core.landscape.LandscapeDB"),
-            patch("elspeth.core.payload_store.FilesystemPayloadStore"),
             patch("elspeth.cli._orchestrator_context") as mock_orch_ctx,
             patch("elspeth.cli._ensure_output_directories", return_value=[]),
             patch("elspeth.engine.bootstrap.resolve_preflight", return_value=[]),
@@ -315,12 +294,11 @@ class TestBootstrapProgrammaticExecution:
         assert mock_graph_cls.from_plugin_instances.call_args is not None
         assert mock_graph_cls.from_plugin_instances.call_args.kwargs["queues"] == mock_config.queues
 
-    def test_orchestrator_context_none_output_uses_null_event_bus(self) -> None:
+    def test_orchestrator_context_none_output_uses_null_event_bus(self, mock_config: SimpleNamespace) -> None:
         """The silent output mode uses NullEventBus, not console/json formatters."""
         from elspeth.cli import _orchestrator_context
         from elspeth.core.events import NullEventBus
 
-        mock_config = _make_bootstrap_config()
         mock_config.checkpoint.enabled = False
         source = ListSource([], name="source", on_success="out")
         mock_graph = _GraphStub()
@@ -346,11 +324,10 @@ class TestBootstrapProgrammaticExecution:
         assert mock_orchestrator.call_args is not None
         assert isinstance(mock_orchestrator.call_args.kwargs["event_bus"], NullEventBus)
 
-    def test_orchestrator_context_preserves_named_sources(self) -> None:
+    def test_orchestrator_context_preserves_named_sources(self, mock_config: SimpleNamespace) -> None:
         """CLI PipelineConfig assembly carries plural source instances into runtime."""
         from elspeth.cli import _orchestrator_context
 
-        mock_config = _make_bootstrap_config()
         mock_config.checkpoint.enabled = False
         mock_graph = _GraphStub()
         first_source = ListSource([], name="orders", on_success="out")
@@ -379,11 +356,10 @@ class TestBootstrapProgrammaticExecution:
 class TestBootstrapDependencyResultsFlow:
     """Test that dependency results flow into gate context (regression for bug #1)."""
 
-    def test_dependency_results_passed_to_gate_context(self) -> None:
+    def test_dependency_results_passed_to_gate_context(self, mock_config: SimpleNamespace) -> None:
         """Dependency run results must be visible in commencement gate expressions."""
         from elspeth.core.dependency_config import DependencyConfig
 
-        mock_config = _make_bootstrap_config()
         mock_config.depends_on = [DependencyConfig(name="indexer", settings="./index.yaml")]
         mock_config.commencement_gates = [CommencementGateConfig(name="test_gate", condition="True")]
 
@@ -408,8 +384,6 @@ class TestBootstrapDependencyResultsFlow:
                 return_value=_make_plugin_bundle(),
             ),
             patch("elspeth.cli.ExecutionGraph") as mock_graph_cls,
-            patch("elspeth.core.landscape.LandscapeDB"),
-            patch("elspeth.core.payload_store.FilesystemPayloadStore"),
             patch("elspeth.cli._orchestrator_context") as mock_orch_ctx,
             patch("elspeth.cli._ensure_output_directories", return_value=[]),
             patch("elspeth.engine.dependency_resolver.detect_cycles"),
@@ -432,16 +406,13 @@ class TestBootstrapDependencyResultsFlow:
 class TestBootstrapCommencementGateDispatch:
     """Test that bootstrap_and_run() evaluates gates when configured."""
 
-    def test_skips_gates_when_not_configured(self) -> None:
+    def test_skips_gates_when_not_configured(self, mock_config: SimpleNamespace) -> None:
         """When commencement_gates is empty, gate evaluator is never called."""
-        mock_config = _make_bootstrap_config()
 
         with (
             patch("elspeth.cli._load_settings_with_secrets", return_value=(mock_config, [])),
             patch("elspeth.plugins.infrastructure.runtime_factory.instantiate_plugins_from_config") as mock_plugins,
             patch("elspeth.cli.ExecutionGraph") as mock_graph_cls,
-            patch("elspeth.core.landscape.LandscapeDB"),
-            patch("elspeth.core.payload_store.FilesystemPayloadStore"),
             patch("elspeth.cli._orchestrator_context") as mock_orch_ctx,
             patch("elspeth.cli._ensure_output_directories", return_value=[]),
             patch("elspeth.engine.commencement.evaluate_commencement_gates") as mock_eval_gates,
@@ -458,9 +429,8 @@ class TestBootstrapCommencementGateDispatch:
 
         mock_eval_gates.assert_not_called()
 
-    def test_gate_failure_propagates(self) -> None:
+    def test_gate_failure_propagates(self, mock_config: SimpleNamespace) -> None:
         """When a gate fails, CommencementGateFailedError propagates through bootstrap."""
-        mock_config = _make_bootstrap_config()
         mock_config.commencement_gates = [CommencementGateConfig(name="test_gate", condition="True")]  # Non-empty triggers gate eval
 
         with (

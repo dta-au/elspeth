@@ -396,6 +396,11 @@ def test_stop_at_the_last_end_of_input_intake_leaves_an_empty_group_for_the_resu
     original_pass = RowProcessor._run_barrier_intake_pass
     original_close = CollectorExecutor.notify_empty_group
     inside_intake: list[bool] = []
+    intakes: list[str] = []
+    closed_at: list[int] = []
+    # The EOF flush starts another drain round before the final sweep.
+    # Model the other worker's close becoming visible only at that sweep.
+    defer_first_close = True
 
     def flagged_pass(self: RowProcessor, ctx: PluginContext):
         inside_intake.append(True)
@@ -405,14 +410,18 @@ def test_stop_at_the_last_end_of_input_intake_leaves_an_empty_group_for_the_resu
             inside_intake.pop()
 
     def close_from_intake_only(self: CollectorExecutor, collector_name: str, group_id: str, ctx: PluginContext):
+        nonlocal defer_first_close
         if not inside_intake:
             return None
+        if defer_first_close:
+            defer_first_close = False
+            return None
+        closed_at.append(len(intakes))
         return original_close(self, collector_name, group_id, ctx)
 
     monkeypatch.setattr(RowProcessor, "_run_barrier_intake_pass", flagged_pass)
     monkeypatch.setattr(CollectorExecutor, "notify_empty_group", close_from_intake_only)
     original_intake = RowProcessor.run_barrier_intake
-    intakes: list[str] = []
 
     def counted(self: RowProcessor, ctx: PluginContext):
         intakes.append("control")
@@ -425,6 +434,8 @@ def test_stop_at_the_last_end_of_input_intake_leaves_an_empty_group_for_the_resu
     assert control.collector_groups_failed == 1
     last_intake = len(intakes)
     assert last_intake >= 2
+    assert closed_at == [last_intake]
+    defer_first_close = True
 
     env = build_pipeline(tmp_path / "cancelled", _COLLECTOR_ARM, docs)
     event = threading.Event()
@@ -433,6 +444,8 @@ def test_stop_at_the_last_end_of_input_intake_leaves_an_empty_group_for_the_resu
     def stop_at_the_last_intake(self: RowProcessor, ctx: PluginContext):
         seen.append("cancelled")
         if len(seen) == last_intake:
+            assert not defer_first_close
+            assert self.owed_barrier_work().pending_empty_groups == 1
             event.set()
         return original_intake(self, ctx)
 

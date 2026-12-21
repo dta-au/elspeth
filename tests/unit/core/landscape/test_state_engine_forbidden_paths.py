@@ -42,6 +42,7 @@ from elspeth.contracts.errors import (
     ExecutionError,
     RunLeadershipLostError,
     RunMembershipLostError,
+    SchedulerLeaseLostError,
 )
 from elspeth.contracts.node_state_context import AggregationFlushContext
 from elspeth.contracts.scheduler import BarrierEmission, TokenWorkStatus
@@ -55,7 +56,7 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_transaction_time
 from elspeth.core.landscape.execution.batches import add_batch_member_guarded
 from elspeth.core.landscape.factory import RecorderFactory
-from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
+from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository, fenced_leader_transaction
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import (
     group_records_table,
@@ -63,10 +64,21 @@ from elspeth.core.landscape.schema import (
     run_workers_table,
     token_work_items_table,
 )
+from elspeth.core.payload_ledger import executor
+from elspeth.core.payload_ledger.member import member_payload_store
+from elspeth.core.payload_ledger.retirement import retirement_page_on
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.testing import make_pipeline_row
 from tests.fixtures.landscape import expire_lease, leader_coordination_token, make_factory, make_landscape_db, register_test_node
 from tests.helpers.state_engine import StateEngineImage, capture_state_engine_image
 from tests.helpers.tree_gate import iter_gate_sources
+from tests.unit.core.payload_ledger import test_runtime as runtime_cases
+from tests.unit.core.payload_ledger.test_arbitration import purge
+from tests.unit.core.payload_ledger.test_executor import _approval, _policy
+from tests.unit.core.payload_ledger.test_member import _writers
+from tests.unit.core.payload_ledger.test_publication import _Writer
+from tests.unit.core.payload_ledger.test_retirement import _finish
+from tests.unit.core.payload_ledger.test_runtime import promoted, staged
 from tests.unit.web.execution.test_service import _execute_lease
 from tests.unit.web.execution.test_service import _live_execute_lease as _live_execute_lease
 from tests.unit.web.execution.test_service import broadcaster as broadcaster
@@ -76,6 +88,8 @@ from tests.unit.web.execution.test_service import mock_session_service as mock_s
 from tests.unit.web.execution.test_service import mock_settings as mock_settings
 from tests.unit.web.execution.test_service import real_loop as real_loop
 from tests.unit.web.execution.test_service import service as service
+
+ledger_db = runtime_cases.ledger_db
 
 NOW = datetime(2026, 8, 12, 12, 0, tzinfo=UTC)
 RUN_ID = "forbidden-path-run"
@@ -535,6 +549,10 @@ def _assert_only_fence_refusal(
     membership: bool = False,
 ) -> None:
     after = capture_state_engine_image(harness.db, run_id=RUN_ID)
+    _assert_refusal_delta(before, after, verb=verb, membership=membership)
+
+
+def _assert_refusal_delta(before: StateEngineImage, after: StateEngineImage, *, verb: str, membership: bool = False) -> None:
     delta = before.diff(after)
     assert delta.changed_tables == {"run_coordination_events"}
     added = tuple(row for row in after.tables["run_coordination_events"] if row not in before.tables["run_coordination_events"])
@@ -690,6 +708,81 @@ def test_stale_admission_refusal_leader_refuses_before_cleanup(request, tmp_path
             sessions.session_operation_authority.mutate.assert_called_once()
 
 
+def test_f10_departed_member_cannot_attach_payload_store(ledger_db: LandscapeDB, tmp_path: Path) -> None:
+    _, writer, member = _writers(ledger_db, tmp_path)
+    RunCoordinationRepository(ledger_db.engine).depart_worker(member_token=member)
+    before = capture_state_engine_image(ledger_db, run_id=member.run_id)
+    with pytest.raises(RunMembershipLostError) as raised:
+        member_payload_store(ledger_db, binding=writer.binding, member_token=member)
+    assert raised.value.verb == "payload_member"
+    _assert_refusal_delta(before, capture_state_engine_image(ledger_db, run_id=member.run_id), verb="payload_member", membership=True)
+
+
+def test_f10_released_leader_cannot_resume_payload_store(ledger_db: LandscapeDB, tmp_path: Path) -> None:
+    stage = staged(ledger_db, tmp_path)
+    token = promoted(stage)
+    binding = stage.activate(token=token).binding
+    RunPayloadStore.resume(ledger_db, binding=binding, token=token)
+    RunCoordinationRepository(ledger_db.engine).release_seat(token=token)
+    before = capture_state_engine_image(ledger_db, run_id=token.run_id)
+    with pytest.raises(RunLeadershipLostError) as raised:
+        RunPayloadStore.resume(ledger_db, binding=binding, token=token)
+    assert raised.value.verb == "payload_resume"
+    _assert_refusal_delta(before, capture_state_engine_image(ledger_db, run_id=token.run_id), verb="payload_resume")
+
+
+def test_f10_released_leader_cannot_retire_payload(ledger_db: LandscapeDB, tmp_path: Path) -> None:
+    stage = staged(ledger_db, tmp_path)
+    digest = stage.store.store(b"retirement candidate")
+    token = promoted(stage)
+    store = stage.activate(token=token)
+    binding = store.binding
+    cutoff = _finish(_Writer(ledger_db, binding, store.authority))  # Releases the original seat.
+    batch = executor._batch(ledger_db, binding, cutoff, "operator", _policy(), _approval(ledger_db, binding), None, None, None)
+    batch.seat = token
+    before = capture_state_engine_image(ledger_db, run_id=token.run_id)
+    with purge(ledger_db, binding) as scope:
+        batch.scope = scope
+        with scope.transaction() as conn:
+            (candidate,) = retirement_page_on(conn, binding, cutoff=cutoff)
+        assert candidate.sha256 == digest and candidate.holder.holder_id == token.run_id
+        # The outer purge loop defers on leadership loss. Exercise its fenced write directly.
+        with pytest.raises(RunLeadershipLostError) as raised:
+            batch._retire_member(candidate)
+        assert raised.value.verb == "retire_payload"
+    _assert_refusal_delta(before, capture_state_engine_image(ledger_db, run_id=token.run_id), verb="retire_payload")
+
+
+def test_f10_reclaimed_item_cannot_expand_token(harness: _Harness) -> None:
+    row_id, token_id, work_item_id = _enqueue(harness, "expand", 0)
+    member = harness.coordination_token.membership
+    item = harness.repo.claim_ready(member_token=member, lease_owner=member.worker_id, lease_seconds=60)
+    assert item is not None and item.work_item_id == work_item_id
+    # Keep membership live so only the stale claim can refuse the expansion.
+    with harness.db.engine.begin() as conn:
+        conn.execute(
+            update(token_work_items_table)
+            .where(token_work_items_table.c.work_item_id == item.work_item_id)
+            .values(attempt=item.attempt + 1)
+        )
+    before = capture_state_engine_image(harness.db, run_id=RUN_ID)
+    with pytest.raises(SchedulerLeaseLostError) as raised:
+        harness.factory.data_flow.expand_token(
+            TokenRef(token_id=token_id, run_id=RUN_ID),
+            row_id,
+            [{"value": 2}],
+            member_token=member,
+            work_item=item,
+            output_contract=SchemaContract(mode="OBSERVED", fields=(), locked=True),
+        )
+    assert raised.value.work_item_id == work_item_id
+    assert capture_state_engine_image(harness.db, run_id=RUN_ID) == before
+
+
+def _callable_name(target: ast.expr) -> str | None:
+    return target.id if isinstance(target, ast.Name) else target.attr if isinstance(target, ast.Attribute) else None
+
+
 def test_f10_fenced_verb_inventory_has_retained_stale_refusal_coverage() -> None:
     """No new fenced mutation surface may escape the F-10 cohort.
 
@@ -779,6 +872,9 @@ def test_f10_fenced_verb_inventory_has_retained_stale_refusal_coverage() -> None
         "mark_pending_sink_terminal",
         "mark_pending_sink_terminal_many",
         "mark_response_lost",
+        "payload_member",
+        "payload_resume",
+        "retire_payload",
         "reconcile_source_completions_from_scheduler",
         "record_attempt_result",
         "record_preflight_results",
@@ -807,6 +903,7 @@ def test_f10_fenced_verb_inventory_has_retained_stale_refusal_coverage() -> None
         "run-start-effects",
     }
     member_verbs = {
+        "payload_member",
         "update_node_output_contract",
         "expand_token",
         "record_empty_expansion",
@@ -824,6 +921,7 @@ def test_f10_fenced_verb_inventory_has_retained_stale_refusal_coverage() -> None
         "enqueue_ready_claimed",
     }
     item_verbs = {
+        "expand_token",
         "fork_token",
         "allocate_call_index",
         "record_call_payload_refs",
@@ -839,9 +937,10 @@ def test_f10_fenced_verb_inventory_has_retained_stale_refusal_coverage() -> None
         for node in ast.walk(parsed.tree):
             if not isinstance(node, ast.Call):
                 continue
-            function_name = (
-                node.func.id if isinstance(node.func, ast.Name) else node.func.attr if isinstance(node.func, ast.Attribute) else None
-            )
+            function_name = _callable_name(node.func)
+            # Durable transactions also receive fences as pre-bound transaction factories.
+            if function_name == "partial" and node.args:
+                function_name = _callable_name(node.args[0])
             if function_name not in {
                 "fenced_leader_transaction",
                 "fenced_member_transaction",
@@ -863,6 +962,18 @@ def test_f10_fenced_verb_inventory_has_retained_stale_refusal_coverage() -> None
     assert actual_items == item_verbs
 
     retained_tests = {
+        "payload_member": (
+            "tests/unit/core/landscape/test_state_engine_forbidden_paths.py",
+            "test_f10_departed_member_cannot_attach_payload_store",
+        ),
+        "payload_resume": (
+            "tests/unit/core/landscape/test_state_engine_forbidden_paths.py",
+            "test_f10_released_leader_cannot_resume_payload_store",
+        ),
+        "retire_payload": (
+            "tests/unit/core/landscape/test_state_engine_forbidden_paths.py",
+            "test_f10_released_leader_cannot_retire_payload",
+        ),
         "web_admission_refusal_reconciliation": (
             "tests/unit/core/landscape/test_state_engine_forbidden_paths.py",
             "test_stale_admission_refusal_leader_refuses_before_cleanup",
@@ -1188,7 +1299,19 @@ def test_f10_fenced_verb_inventory_has_retained_stale_refusal_coverage() -> None
     reified_refusal_verbs = {"depart_worker", "release_seat", "worker_heartbeat"}
     assert reified_refusal_verbs <= expected
     assert set(retained_tests) == expected
-    for verb, (relative_path, test_name) in retained_tests.items():
+    # A shared label must retain the member-only proof and independently
+    # exercise the item fence with an active member and a reclaimed attempt.
+    additional_item_tests = {
+        "expand_token": (
+            "tests/unit/core/landscape/test_state_engine_forbidden_paths.py",
+            "test_f10_reclaimed_item_cannot_expand_token",
+        ),
+    }
+    assert set(additional_item_tests) == member_verbs & item_verbs
+    item_only = item_verbs - member_verbs
+    cases = [(verb, binding, verb in item_only) for verb, binding in retained_tests.items()]
+    cases.extend((verb, binding, True) for verb, binding in additional_item_tests.items())
+    for verb, (relative_path, test_name), item_scope in cases:
         test_path = ROOT / relative_path
         test_tree = ast.parse(test_path.read_text(encoding="utf-8"), filename=str(test_path))
         matches = [
@@ -1218,15 +1341,16 @@ def test_f10_fenced_verb_inventory_has_retained_stale_refusal_coverage() -> None
                 if reference.id in named_matrices:
                     pending.append(named_matrices[reference.id])
             for call in (node for node in ast.walk(function) if isinstance(node, ast.Call)):
-                call_name = (
-                    call.func.id if isinstance(call.func, ast.Name) else call.func.attr if isinstance(call.func, ast.Attribute) else None
-                )
+                call_name = _callable_name(call.func)
                 if call_name is None:
                     continue
                 reachable_calls.add(call_name)
                 if call_name in local_functions:
                     pending.append(local_functions[call_name])
         source_entry_points = {
+            "payload_member": ("src/elspeth/core/payload_ledger/member.py", "member_payload_store"),
+            "payload_resume": ("src/elspeth/core/payload_ledger/runtime.py", "resume"),
+            "retire_payload": ("src/elspeth/core/payload_ledger/executor.py", "_retire_member"),
             "web_admission_refusal_reconciliation": (
                 "src/elspeth/web/execution/service.py",
                 "_settle_admission_refusal",
@@ -1284,7 +1408,7 @@ def test_f10_fenced_verb_inventory_has_retained_stale_refusal_coverage() -> None
                 "a verb that swallows its refusal has no other proof the fence fired"
             )
         else:
-            if verb in item_verbs:
+            if item_scope:
                 error = "SchedulerLeaseLostError"
             elif verb in member_verbs and verb != "heartbeat_lease":
                 error = "RunMembershipLostError"

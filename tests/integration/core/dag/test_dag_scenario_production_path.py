@@ -169,32 +169,18 @@ def _deterministic_token_id_factory() -> Any:
     return generate
 
 
-def _ordered_work_item_id(*, reverse: bool) -> Any:
-    def generate(run_id: str, token_id: str, node_id: str | None, attempt: int) -> str:
-        node_key = "<terminal>" if node_id is None else node_id
-        digest = hashlib.sha256(f"{run_id}:{token_id}:{node_key}:{attempt}".encode()).hexdigest()
-        if not reverse:
-            return digest
-        return "".join(format(15 - int(character, 16), "x") for character in digest)
-
-    return generate
-
-
 def _install_repeat_run_identity_order(monkeypatch: pytest.MonkeyPatch, *, reverse: bool) -> None:
     monkeypatch.setattr(orchestrator_run_lifecycle, "generate_id", lambda: "1" * 32)
     monkeypatch.setattr(engine_processor, "generate_id", _deterministic_source_id_factory())
     monkeypatch.setattr(data_flow_tokens, "generate_id", _deterministic_token_id_factory())
-    work_item_id = _ordered_work_item_id(reverse=reverse)
-    monkeypatch.setattr(scheduler_queue, "make_work_item_id", work_item_id)
-    monkeypatch.setattr(scheduler_work_items, "work_item_id", work_item_id)
+    arrival_order = count(step=-1 if reverse else 1)
 
     def ordered_ready_values(**kwargs: Any) -> dict[str, object]:
         values = scheduler_work_items.ready_work_item_values(**kwargs)
-        # Claims sort by created_at before work_item_id. SQLite stamps whole
-        # seconds, so a wall-clock tick between siblings would defeat the ID
-        # order above. Pin only the ordering key; availability and leases keep
-        # using database time. Barrier releases retain their emission ordering.
-        values["created_at"] = datetime(2020, 1, 1, tzinfo=UTC)
+        # Claims order siblings by created_at before work_item_id. Vary only
+        # that ordering key so each payload keeps its production work identity
+        # and availability and leases still use database time.
+        values["created_at"] = datetime(2020, 1, 1, tzinfo=UTC) + timedelta(microseconds=next(arrival_order))
         return values
 
     monkeypatch.setattr(scheduler_queue, "ready_work_item_values", ordered_ready_values)
@@ -2370,6 +2356,18 @@ def test_semantic_run_settings_normalize_default_authentication_policy_only(tmp_
     explicit_export_settings = explicit_landscape_settings["export"]
     assert isinstance(explicit_export_settings, dict)
     assert explicit_export_settings["authentication_policy"] == "required"
+
+
+def test_semantic_run_settings_normalize_only_local_payload_default(tmp_path: Path) -> None:
+    _scenario, case = _declared_case("linear", "happy-path")
+    settings = corpus_harness.render_settings(case, tmp_path).settings.model_dump(mode="json")
+    payload_store = settings["payload_store"]
+    assert payload_store["shared"] is False
+    legacy_shape = {key: value for key, value in payload_store.items() if key != "shared"}
+    assert corpus_harness._semantic_run_settings(settings)["payload_store"] == legacy_shape
+
+    payload_store["shared"] = True
+    assert corpus_harness._semantic_run_settings(settings)["payload_store"] == legacy_shape | {"shared": True}
 
 
 def test_exact_runtime_projection_linear_matches_declared_durable_and_export(

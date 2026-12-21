@@ -14,11 +14,14 @@ and the run never reaches a terminal state.
 The refusal is correct (unread source rows may exist; the lifecycle state
 cannot say). What was missing is the honest way out. This module is the
 engine behind ``elspeth abandon``: take the dead seat through the SAME
-takeover CAS resume uses, finalize INTERRUPTED under that token — the fenced
-arm on which ``complete_run`` runs the ADR-038 sweep, recording
-``(NULL, ABANDONED)`` for every undecided token exactly when a resume would be
-refused and departing the followers — then vacate the seat. It is the
-mechanism the web orphan reaper already applies to its own runs
+takeover CAS resume uses, finalize INTERRUPTED under that token, depart
+the followers and vacate the seat. During finalization, the ADR-038 sweep
+records ``(NULL, ABANDONED)`` for each undecided token without a prior
+abandonment when the run is structurally non-resumable. A non-live mode,
+no checkpoint, no source records or any incomplete source suffices.
+A canonical or engine version mismatch alone leaves undecided tokens pending.
+
+This is the mechanism the web orphan reaper already applies to its own runs
 (``web/app.py::_finalize_orphaned_landscape_runs``), exposed to the operator.
 
 Nothing here decides fate per token or bypasses a fence: the preflight is
@@ -29,7 +32,7 @@ durable write rides the existing leader-fenced verbs.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
 
@@ -45,7 +48,9 @@ from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.payload_identity import PayloadBinding
 from elspeth.core.checkpoint import CheckpointManager
 from elspeth.core.checkpoint.recovery import (
+    check_recorded_work_resumable,
     check_run_canonical_version_resumable,
+    check_run_engine_version_resumable,
     check_run_status_resumable,
     check_source_lifecycle_resumable,
 )
@@ -64,10 +69,11 @@ class LeaderlessRunPreflight:
     ``refusal`` is ``None`` exactly when abandon may proceed: the run exists,
     is RUNNING, and its leader seat is vacant or expired. ``resume_check`` is
     the verdict of the SAME shared gates ``elspeth resume`` consults (run
-    status, source lifecycle, resume baseline), so the operator learns whether
-    resume would have worked instead — a resumable run finalized here keeps
-    its tokens honestly pending under INTERRUPTED (ADR-038 sweeps only when
-    resume would refuse) and stays resumable.
+    status, canonical and engine versions, source lifecycle, resume baseline
+    and recorded work).
+    For an admissible run, ``forecast_abandoned_tokens`` counts new ADR-038
+    records for a non-live mode, a missing checkpoint, no source records
+    or any incomplete source. It is None when no sweep applies.
     """
 
     run_id: str
@@ -79,6 +85,7 @@ class LeaderlessRunPreflight:
     resume_check: ResumeCheck
     work_item_counts: Mapping[str, int]
     undecided_tokens: int
+    forecast_abandoned_tokens: int | None
     refusal: str | None
     refusal_cause: ResumeRefusalCause | None
 
@@ -103,11 +110,11 @@ class AbandonOutcome:
     abandoned_tokens: int | None
 
 
-def _resume_verdict(db: LandscapeDB, run_id: str, source_check: ResumeCheck) -> ResumeCheck:
+def _resume_verdict(db: LandscapeDB, run_id: str, source_check: ResumeCheck, recorded_sources: Collection[str]) -> ResumeCheck:
     """The graph-independent slice of ``RecoveryManager.can_resume``.
 
-    Status gate, then the shared source-lifecycle gate, then the resume
-    baseline. Graph-dependent checks (topology, contract integrity) stay with
+    Check status, versions, source lifecycle, resume baseline and recorded
+    work. Graph-dependent checks (topology, contract integrity) stay with
     the resume pre-flight — evaluating them here without the rebuilt graph
     could refuse falsely, and this verdict is advisory.
     """
@@ -117,13 +124,16 @@ def _resume_verdict(db: LandscapeDB, run_id: str, source_check: ResumeCheck) -> 
     version_check = check_run_canonical_version_resumable(db, run_id)
     if not version_check.can_resume:
         return version_check
+    engine_check = check_run_engine_version_resumable(db, run_id)
+    if not engine_check.can_resume:
+        return engine_check
     if not source_check.can_resume:
         return source_check
     if CheckpointManager(db).get_latest_checkpoint(run_id) is None:
         return ResumeCheck(
             can_resume=False, reason="no resume baseline exists (checkpointing was disabled)", cause=ResumeRefusalCause.CHECKPOINT_MISSING
         )
-    return ResumeCheck(can_resume=True)
+    return check_recorded_work_resumable(run_id, recorded_sources)
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,7 +151,7 @@ def _read_run_work(db: LandscapeDB, run_id: str) -> _RunWorkSnapshot:
     """Read-only facts about the run's work, taken on ONE connection.
 
     ``undecided_tokens`` counts tokens with no ``completed=1`` outcome row —
-    the ADR-038 sweep's candidates.
+    including those already abandoned by a previous finalization.
     """
     decided = (
         select(token_outcomes_table.c.outcome_id)
@@ -187,13 +197,14 @@ def inspect_leaderless_run(db: LandscapeDB, run_id: str) -> LeaderlessRunPreflig
             resume_check=ResumeCheck(can_resume=False, reason=f"Run {run_id} not found", cause=ResumeRefusalCause.RUN_NOT_FOUND),
             work_item_counts={},
             undecided_tokens=0,
+            forecast_abandoned_tokens=None,
             refusal=f"Run {run_id} not found",
             refusal_cause=ResumeRefusalCause.RUN_NOT_FOUND,
         )
 
     leader = RunCoordinationRepository(db.engine).seat_holder(run_id=run_id)
     source_gate = check_source_lifecycle_resumable(db, run_id)
-    resume_check = _resume_verdict(db, run_id, source_gate.check)
+    resume_check = _resume_verdict(db, run_id, source_gate.check, source_gate.lifecycle_by_source)
 
     refusal: str | None
     refusal_cause: ResumeRefusalCause | None
@@ -224,6 +235,7 @@ def inspect_leaderless_run(db: LandscapeDB, run_id: str) -> LeaderlessRunPreflig
         resume_check=resume_check,
         work_item_counts=work.work_item_counts,
         undecided_tokens=work.undecided_tokens,
+        forecast_abandoned_tokens=factory.run_lifecycle.forecast_abandoned_token_count(run_id) if refusal is None else None,
         refusal=refusal,
         refusal_cause=refusal_cause,
     )
@@ -264,8 +276,8 @@ def abandon_leaderless_run(
        identity-evicts the deposed leader and refuses a live seat with
        ``NonResumableRunError`` and zero mutation;
     2. ``complete_run(INTERRUPTED)`` under that token — the fenced finalize
-       arm: ADR-038 abandons every undecided token when the run is
-       non-resumable, fails open effect operations, departs the followers;
+       arm: ADR-038 abandons every undecided token and fails open effect
+       operations on structural refusal. Followers depart in either case;
     3. ``release_seat`` — seat hygiene (ADR-030 §D), after the stamp.
 
     Raises:

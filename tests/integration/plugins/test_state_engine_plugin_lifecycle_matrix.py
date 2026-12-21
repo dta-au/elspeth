@@ -13,6 +13,7 @@ import multiprocessing
 import socket
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
+from hashlib import sha256
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, cast
@@ -36,6 +37,7 @@ from elspeth.core.landscape.schema import (
     sink_effects_table,
     token_outcomes_table,
 )
+from elspeth.core.payload_ledger.runtime import RunPayloadContext
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.core.rate_limit.registry import RateLimitRegistry
 from elspeth.engine.executors.sink_effects import (
@@ -206,11 +208,29 @@ def _unused_port() -> int:
 def _materialize_pipeline(
     case: LocalLifecycleCase,
     tmp_path: Path,
+    *,
+    resuming: bool,
 ) -> tuple[str, FilesystemPayloadStore, multiprocessing.Process | None]:
     kind, plugin_name = case.plugin_key.split(":", maxsplit=1)
     plugin_type = _plugin_types()[case.plugin_key]
     options = _declared_options(plugin_type)
+    landscape_url = f"sqlite:///{tmp_path / 'audit.db'}"
     store = FilesystemPayloadStore(tmp_path / "payloads")
+
+    def input_ref(content: bytes) -> str:
+        if resuming:
+            # Rebuilding the graph must never repair a missing input.
+            digest = sha256(content).hexdigest()
+            assert store.retrieve(digest) == content
+            return digest
+        # Supply bytes and a ledger receipt without adding a second run to the audit.
+        with LandscapeDB.from_url(landscape_url) as db:
+            stage = RunPayloadContext.stage(db, root=store.base_path, run_id="matrix-input")
+            try:
+                return stage.store.store(content)
+            finally:
+                stage.retire_staging()
+
     rows = _rows_for(case.plugin_key)
     server: multiprocessing.Process | None = None
 
@@ -238,7 +258,7 @@ def _materialize_pipeline(
         options["path"] = str(source_path)
     elif case.plugin_key == "source:blob_rows":
         payload = b"matrix-image-placeholder"
-        payload_ref = store.store(payload)
+        payload_ref = input_ref(payload)
         options["blobs"] = [
             {
                 "blob_id": "11111111-1111-1111-1111-111111111111",
@@ -251,16 +271,16 @@ def _materialize_pipeline(
 
     if kind in {"transform", "sink"}:
         if case.plugin_key == "transform:blob_csv_expand":
-            rows[0]["blob_ref"] = store.store(b"ignored\n1,hello\n")
+            rows[0]["blob_ref"] = input_ref(b"ignored\n1,hello\n")
         if case.plugin_key == "transform:blob_json_expand":
             # Keys match the `data_key`/`fields` the example_use declares.
-            rows[0]["blob_ref"] = store.store(
+            rows[0]["blob_ref"] = input_ref(
                 json.dumps({"documents": [{"document_id": "d1", "title": "matrix", "sections": ["alpha"]}]}).encode("utf-8")
             )
         if case.plugin_key == "transform:blob_text_expand":
-            rows[0]["blob_ref"] = store.store(b"alpha\nbeta\n")
+            rows[0]["blob_ref"] = input_ref(b"alpha\nbeta\n")
         if case.plugin_key == "transform:pdf_rasterize":
-            rows[0]["blob_ref"] = store.store(minimal_pdf(1))
+            rows[0]["blob_ref"] = input_ref(minimal_pdf(1))
         if case.plugin_key in {"transform:blob_fetch", "transform:web_scrape"}:
             served = tmp_path / "served"
             served.mkdir(exist_ok=True)
@@ -372,7 +392,7 @@ def _materialize_pipeline(
                 },
             }
         }
-    pipeline["landscape"] = {"url": f"sqlite:///{tmp_path / 'audit.db'}"}
+    pipeline["landscape"] = {"url": landscape_url}
     pipeline["payload_store"] = {"backend": "filesystem", "base_path": str(store.base_path)}
     pipeline["checkpoint"] = {"enabled": True, "frequency": "every_row"}
     return yaml.safe_dump(pipeline, sort_keys=False), store, server
@@ -399,6 +419,8 @@ def _unbound_method(plugin_type: type[Any], method_name: str) -> Any:
 def _build_runtime(
     case: LocalLifecycleCase,
     tmp_path: Path,
+    *,
+    resuming: bool = False,
 ) -> tuple[
     Any,
     PluginBundle,
@@ -407,7 +429,7 @@ def _build_runtime(
     FilesystemPayloadStore,
     multiprocessing.Process | None,
 ]:
-    settings_text, store, server = _materialize_pipeline(case, tmp_path)
+    settings_text, store, server = _materialize_pipeline(case, tmp_path, resuming=resuming)
     settings = load_settings_from_yaml_string(settings_text)
     bundle = instantiate_plugins_from_config(settings)
     graph = ExecutionGraph.from_plugin_instances(
@@ -810,7 +832,9 @@ def test_public_resume_reconciles_the_subject_pipeline_after_a_finalized_effect_
         db.close()
 
     _stop_server(server)
-    resumed_settings, resumed_bundle, resumed_graph, resumed_config, resumed_store, resumed_server = _build_runtime(case, tmp_path)
+    resumed_settings, resumed_bundle, resumed_graph, resumed_config, resumed_store, resumed_server = _build_runtime(
+        case, tmp_path, resuming=True
+    )
     reopened = LandscapeDB.from_url(database_url)
     reopened_checkpoints = CheckpointManager(reopened)
     resumed_rate_limits = RateLimitRegistry(RuntimeRateLimitConfig.from_settings(resumed_settings.rate_limit))

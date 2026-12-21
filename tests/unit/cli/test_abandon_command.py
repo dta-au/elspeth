@@ -24,16 +24,20 @@ from typer.testing import CliRunner
 
 from elspeth.cli import _emit_leaderless_run_guidance, _emit_not_resumable_event, app
 from elspeth.contracts import NodeType, RunStatus
+from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.checkpoint import CheckpointDraft, ResumeCheck, ResumeRefusalCause
-from elspeth.contracts.enums import TerminalPath
-from elspeth.contracts.errors import IncompleteSourceResumeError
+from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, mint_worker_id
+from elspeth.contracts.enums import TerminalOutcome, TerminalPath
+from elspeth.contracts.errors import EmptyResumeStateError, IncompleteSourceResumeError
 from elspeth.contracts.hashing import CANONICAL_VERSION
 from elspeth.core.checkpoint import CheckpointManager
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.schema import RunSourceLifecycleState, runs_table, token_outcomes_table
+from elspeth.engine.orchestrator.abandon import inspect_leaderless_run
 from tests.fixtures.landscape import expire_leader_seat, leader_coordination_token, register_test_node, register_test_worker
+from tests.helpers.checkpoint import remove_recorded_engine_version
 
 runner = CliRunner()
 
@@ -69,13 +73,8 @@ landscape:
     return settings_file
 
 
-def _seed_leaderless_run(
-    db: LandscapeDB,
-    *,
-    lifecycle_state: RunSourceLifecycleState = RunSourceLifecycleState.LOADING,
-    expire_seat: bool = True,
-    token_count: int = 3,
-) -> list[str]:
+def _begin_checkpointed_run(db: LandscapeDB) -> RecorderFactory:
+    """Write the sequence-zero baseline before graph registration, as at run start."""
     factory = RecorderFactory(db)
     factory.run_lifecycle.begin_run(
         config={},
@@ -85,6 +84,21 @@ def _seed_leaderless_run(
         openrouter_catalog_sha256="0" * 64,
         openrouter_catalog_source="bundled",
     )
+    CheckpointManager(db).create_checkpoint(
+        draft=CheckpointDraft(run_id=RUN_ID, sequence_number=0, upstream_topology_hash=_TOPOLOGY_HASH),
+        coordination_token=leader_coordination_token(factory, RUN_ID),
+    )
+    return factory
+
+
+def _seed_leaderless_run(
+    db: LandscapeDB,
+    *,
+    lifecycle_state: RunSourceLifecycleState = RunSourceLifecycleState.LOADING,
+    expire_seat: bool = True,
+    token_count: int = 3,
+) -> list[str]:
+    factory = _begin_checkpointed_run(db)
     source_node_id = register_test_node(factory.data_flow, RUN_ID, "source-node", node_type=NodeType.SOURCE, plugin_name="source")
     factory.run_lifecycle.record_run_source(
         source_node_id=source_node_id,
@@ -92,10 +106,6 @@ def _seed_leaderless_run(
         plugin_name="source",
         config_hash="c" * 64,
         lifecycle_state=lifecycle_state,
-        coordination_token=leader_coordination_token(factory, RUN_ID),
-    )
-    CheckpointManager(db).create_checkpoint(
-        draft=CheckpointDraft(run_id=RUN_ID, sequence_number=0, upstream_topology_hash=_TOPOLOGY_HASH),
         coordination_token=leader_coordination_token(factory, RUN_ID),
     )
     token_ids: list[str] = []
@@ -140,6 +150,206 @@ def _abandoned_count(db_path: Path) -> int:
 
 
 class TestAbandonDryRun:
+    def test_help_distinguishes_version_mismatch_from_incomplete_work(self) -> None:
+        result = runner.invoke(app, ["abandon", "--help"])
+        assert result.exit_code == 0, result.output
+        help_text = " ".join(result.stdout.split())
+        assert "replay or verify run" in help_text
+        assert "no checkpoint" in help_text
+        assert "no source records" in help_text
+        assert "an incomplete source" in help_text
+        assert "version mismatch alone leaves pending tokens and open sink effects unchanged" in help_text
+
+    def test_baseline_without_recorded_sources_refuses_resume(self, tmp_path: Path) -> None:
+        db_path = tmp_path / "audit.db"
+        with LandscapeDB.from_url(f"sqlite:///{db_path}") as db:
+            _begin_checkpointed_run(db)
+            expire_leader_seat(db, RUN_ID)
+            preflight = inspect_leaderless_run(db, RUN_ID)
+
+        assert not preflight.resume_check.can_resume
+        assert preflight.resume_check.cause is not None and preflight.resume_check.cause.value == "no_recorded_work"
+        reason = str(EmptyResumeStateError(run_id=RUN_ID))
+        assert preflight.resume_check.reason == reason
+        assert preflight.admissible
+        assert preflight.source_lifecycle == {}
+
+        args = ["abandon", RUN_ID, "--settings", str(_write_settings(tmp_path, db_path))]
+        result = runner.invoke(app, args)
+        assert result.exit_code == 0, result.output
+        assert reason in result.output
+        assert f"elspeth resume {RUN_ID} --execute" not in result.output
+        assert "Resumable: yes" not in result.output
+
+        result = runner.invoke(app, [*args, "--format", "json"])
+        assert result.exit_code == 0, result.output
+        payload = json.loads(result.output.strip().splitlines()[-1])
+        assert payload["resumable"] is False
+        assert payload["resume_reason"] == reason
+
+    def test_earlier_release_with_incomplete_source_forecasts_abandonment(self, leaderless: tuple[Path, Path, list[str]]) -> None:
+        settings_file, db_path, token_ids = leaderless
+        with LandscapeDB.from_url(f"sqlite:///{db_path}", create_tables=False) as db:
+            remove_recorded_engine_version(db, RUN_ID)
+            preflight = inspect_leaderless_run(db, RUN_ID)
+        assert preflight.resume_check.cause is not None and preflight.resume_check.cause.value == "engine_version_changed"
+
+        result = runner.invoke(app, ["abandon", RUN_ID, "--settings", str(settings_file)])
+
+        assert result.exit_code == 0, result.output
+        assert "primary=loading" in result.output
+        assert preflight.resume_check.reason is not None and preflight.resume_check.reason in result.output
+        assert f"New abandonment records expected: {len(token_ids)}" in result.stdout
+        assert "Open sink effects would be marked as failed" in result.stdout
+
+        args = ["abandon", RUN_ID, "--settings", str(settings_file), "--format", "json"]
+        dry_run = runner.invoke(app, args)
+        assert dry_run.exit_code == 0, dry_run.output
+        assert json.loads(dry_run.stdout)["forecast_abandoned_tokens"] == len(token_ids)
+        assert _abandoned_count(db_path) == 0
+        executed = runner.invoke(app, [*args, "--execute"])
+        assert executed.exit_code == 0, executed.output
+        assert json.loads(executed.stdout)["abandoned_tokens"] == len(token_ids)
+        assert _abandoned_count(db_path) == len(token_ids)
+
+    def test_earlier_release_refuses_resume_but_still_allows_abandon(self, tmp_path: Path) -> None:
+        db_path = tmp_path / "audit.db"
+        with LandscapeDB.from_url(f"sqlite:///{db_path}") as db:
+            _seed_leaderless_run(db, lifecycle_state=RunSourceLifecycleState.EXHAUSTED)
+            remove_recorded_engine_version(db, RUN_ID)
+            preflight = inspect_leaderless_run(db, RUN_ID)
+        assert preflight.admissible
+        assert not preflight.resume_check.can_resume
+        assert preflight.resume_check.cause is ResumeRefusalCause.ENGINE_VERSION_CHANGED
+        assert preflight.resume_check.reason is not None and "Restart" in preflight.resume_check.reason
+
+        result = runner.invoke(app, ["abandon", RUN_ID, "--settings", str(_write_settings(tmp_path, db_path))])
+        assert result.exit_code == 0, result.output
+        assert preflight.resume_check.reason in result.output
+        assert f"elspeth resume {RUN_ID} --execute" not in result.output
+        assert "New abandonment records expected" not in result.stdout
+        assert "Pending tokens and open sink effects would remain unchanged" in result.stdout
+
+    def test_canonical_version_change_alone_does_not_forecast_abandonment(self, tmp_path: Path) -> None:
+        db_path = tmp_path / "audit.db"
+        with LandscapeDB.from_url(f"sqlite:///{db_path}") as db:
+            _seed_leaderless_run(db, lifecycle_state=RunSourceLifecycleState.EXHAUSTED)
+            with db.engine.begin() as conn:
+                changed = conn.execute(
+                    update(runs_table).where(runs_table.c.run_id == RUN_ID).values(canonical_version="sha256-rfc8785-previous")
+                )
+                assert changed.rowcount == 1
+            preflight = inspect_leaderless_run(db, RUN_ID)
+        assert preflight.resume_check.cause is ResumeRefusalCause.CANONICAL_VERSION_CHANGED
+
+        args = ["abandon", RUN_ID, "--settings", str(_write_settings(tmp_path, db_path))]
+        result = runner.invoke(app, args)
+
+        assert result.exit_code == 0, result.output
+        assert preflight.resume_check.reason is not None and preflight.resume_check.reason in result.output
+        assert "New abandonment records expected" not in result.stdout
+        assert "Pending tokens and open sink effects would remain unchanged" in result.stdout
+        assert preflight.forecast_abandoned_tokens is None
+
+        executed = runner.invoke(app, [*args, "--execute", "--format", "json"])
+        assert executed.exit_code == 0, executed.output
+        assert json.loads(executed.stdout)["abandoned_tokens"] == 0
+        assert _run_status(db_path) == "interrupted"
+        assert _abandoned_count(db_path) == 0
+
+    def test_json_forecast_is_null_for_release_only_refusal(self, tmp_path: Path) -> None:
+        db_path = tmp_path / "audit.db"
+        with LandscapeDB.from_url(f"sqlite:///{db_path}") as db:
+            token_ids = _seed_leaderless_run(db, lifecycle_state=RunSourceLifecycleState.EXHAUSTED)
+            remove_recorded_engine_version(db, RUN_ID)
+
+        settings_file = _write_settings(tmp_path, db_path)
+        args = ["abandon", RUN_ID, "--settings", str(settings_file), "--format", "json"]
+        result = runner.invoke(app, args)
+        assert result.exit_code == 0, result.output
+        payload = json.loads(result.stdout)
+        assert payload["forecast_abandoned_tokens"] is None
+        assert payload["event"] == "abandon_preflight"
+        assert payload["resumable"] is False
+        assert "an earlier release" in payload["resume_reason"]
+        assert payload["undecided_tokens"] == len(token_ids)
+
+        executed = runner.invoke(app, [*args, "--execute"])
+        assert executed.exit_code == 0, executed.output
+        assert json.loads(executed.stdout)["abandoned_tokens"] == 0
+        assert _run_status(db_path) == "interrupted"
+        assert _abandoned_count(db_path) == 0
+
+    def _reopen_with_previous_abandonment(self, tmp_path: Path, new_tokens: int) -> Path:
+        db_path = tmp_path / "audit.db"
+        with LandscapeDB.from_url(f"sqlite:///{db_path}") as db:
+            token_ids = _seed_leaderless_run(db, expire_seat=False, token_count=2)
+            factory = RecorderFactory(db)
+            leader = leader_coordination_token(factory, RUN_ID)
+            factory.data_flow.record_token_outcome_leader(
+                ref=TokenRef(token_id=token_ids[0], run_id=RUN_ID),
+                outcome=TerminalOutcome.FAILURE,
+                path=TerminalPath.UNROUTED,
+                error_hash="e" * 16,
+                coordination_token=leader,
+            )
+            # Finalization abandons only the second token. Reopening retains that outcome.
+            factory.run_lifecycle.finalize_run(RunStatus.FAILED, coordination_token=leader)
+            factory.run_coordination.release_seat(token=leader)
+            resumed = factory.run_coordination.acquire_run_leadership(
+                run_id=RUN_ID,
+                worker_id=mint_worker_id(RUN_ID),
+                window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
+                entry_point="resume",
+            )
+            assert resumed.leader_epoch == leader.leader_epoch + 1
+            for index in range(2, 2 + new_tokens):
+                factory.data_flow.create_row_with_token(
+                    "source-node", index, {"value": index}, source_row_index=index, ingest_sequence=index, coordination_token=resumed
+                )
+            expire_leader_seat(db, RUN_ID)
+        return db_path
+
+    @pytest.mark.parametrize("new_tokens", [0, 1])
+    def test_refinalization_forecasts_only_new_abandonments(self, tmp_path: Path, new_tokens: int) -> None:
+        db_path = self._reopen_with_previous_abandonment(tmp_path, new_tokens)
+        assert _abandoned_count(db_path) == 1
+        args = ["abandon", RUN_ID, "--settings", str(_write_settings(tmp_path, db_path))]
+        result = runner.invoke(app, args)
+
+        assert result.exit_code == 0, result.output
+        assert f"Undecided tokens: {1 + new_tokens}" in result.stdout
+        assert f"New abandonment records expected: {new_tokens}" in result.stdout
+        assert "Open sink effects would be marked as failed" in result.stdout
+        assert _abandoned_count(db_path) == 1
+
+        executed = runner.invoke(app, [*args, "--execute"])
+        assert executed.exit_code == 0, executed.output
+        assert f"Tokens abandoned (run total): {1 + new_tokens}" in executed.stdout
+        assert _abandoned_count(db_path) == 1 + new_tokens
+
+    @pytest.mark.parametrize("new_tokens", [0, 1])
+    def test_json_refinalization_forecasts_only_new_abandonments(self, tmp_path: Path, new_tokens: int) -> None:
+        db_path = self._reopen_with_previous_abandonment(tmp_path, new_tokens)
+        settings_file = _write_settings(tmp_path, db_path)
+        args = ["abandon", RUN_ID, "--settings", str(settings_file), "--format", "json"]
+        result = runner.invoke(app, args)
+        assert result.exit_code == 0, result.output
+        payload = json.loads(result.stdout)
+        assert payload["forecast_abandoned_tokens"] == new_tokens
+        assert type(payload["forecast_abandoned_tokens"]) is int
+        assert payload["event"] == "abandon_preflight"
+        assert payload["undecided_tokens"] == 1 + new_tokens
+        assert _abandoned_count(db_path) == 1
+
+        executed = runner.invoke(app, [*args, "--execute"])
+        assert executed.exit_code == 0, executed.output
+        outcome = json.loads(executed.stdout)
+        assert outcome["event"] == "abandoned"
+        assert outcome["leader_epoch"] == 3
+        assert outcome["abandoned_tokens"] == 1 + new_tokens
+        assert _abandoned_count(db_path) == 1 + new_tokens
+
     def test_reports_the_leaderless_state_and_mutates_nothing(self, leaderless: tuple[Path, Path, list[str]]) -> None:
         settings_file, db_path, token_ids = leaderless
 
@@ -151,6 +361,7 @@ class TestAbandonDryRun:
         assert "primary=loading" in result.output
         assert "cannot be resumed" in result.output
         assert f"Undecided tokens: {len(token_ids)}" in result.output
+        assert f"New abandonment records expected: {len(token_ids)}" in result.stdout
         assert "--execute" in result.output
         assert _run_status(db_path) == "running"
         assert _abandoned_count(db_path) == 0
@@ -170,6 +381,7 @@ class TestAbandonDryRun:
         assert payload["source_lifecycle"] == {"primary": "loading"}
         assert payload["resumable"] is False
         assert payload["undecided_tokens"] == len(token_ids)
+        assert payload.get("forecast_abandoned_tokens", "absent") == len(token_ids)
         assert payload["admissible"] is True
         assert _run_status(db_path) == "running"
 
@@ -212,7 +424,7 @@ class TestAbandonExecute:
 
         assert result.exit_code == 0, result.output
         assert "interrupted" in result.output
-        assert f"Tokens abandoned: {len(token_ids)}" in result.output
+        assert f"Tokens abandoned (run total): {len(token_ids)}" in result.stdout
         assert _run_status(db_path) == "interrupted"
         assert _abandoned_count(db_path) == len(token_ids)
 
@@ -288,6 +500,17 @@ class TestAbandonRefusals:
 
 class TestLeaderlessRunGuidance:
     """The follower's seat-dead exit must direct the operator at a verb that can succeed."""
+
+    def test_baseline_without_recorded_sources_directs_to_abandon(self, capsys: pytest.CaptureFixture[str]) -> None:
+        with LandscapeDB.in_memory() as db:
+            _begin_checkpointed_run(db)
+            expire_leader_seat(db, RUN_ID)
+            _emit_leaderless_run_guidance(db, RUN_ID)
+
+        out = capsys.readouterr().out
+        assert f"elspeth resume {RUN_ID} --execute" not in out
+        assert str(EmptyResumeStateError(run_id=RUN_ID)) in out
+        assert f"elspeth abandon {RUN_ID} --execute" in out
 
     def test_loading_source_directs_to_abandon(self, capsys: pytest.CaptureFixture[str]) -> None:
         db = LandscapeDB.in_memory()
