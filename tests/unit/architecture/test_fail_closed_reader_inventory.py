@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from elspeth.web.sessions.protocol import CompositionStateNotFoundError, RunNotFoundError, SessionNotFoundError
+from tests.helpers.tree_gate import iter_gate_files
 
 _ROOT = Path(__file__).resolve().parents[3]
 _ERRORS = frozenset(
@@ -890,9 +891,11 @@ def _test_functions(path: Path, fixtures: dict[Path, dict[str, str]]) -> Iterabl
     return _functions(tree, module, inherited).values()
 
 
-def _inventory(paths: tuple[Path, ...] | None = None, *, last_name_fallback: bool = False) -> tuple[list[_Site], list[str]]:
+def _inventory(
+    paths: tuple[Path, ...] | None = None, *, last_name_fallback: bool = False, root: Path = _ROOT
+) -> tuple[list[_Site], list[str]]:
     if paths is None:
-        paths = (*(_ROOT / "src" / "elspeth").rglob("*.py"), *(_ROOT / "tests").rglob("*.py"))
+        paths = (*iter_gate_files(root / "src" / "elspeth"), *iter_gate_files(root / "tests"))
     # A test harness can inherit a reader defined in another module. Collect
     # bases globally before resolution, but keep only production functions.
     source: dict[Path, dict[str, _Function]] = {}
@@ -1321,6 +1324,14 @@ def test_inventory_releases_test_trees_and_resolves_inherited_fixtures(tmp_path:
         sites, unresolved = _inventory((probe, shadow, parent, child, reader))
     assert previous is not None and previous() is None
     assert _gate_findings(sites, unresolved, {}).unsafe == [(str(probe), "tests.nested.test_read.test_read", 3, "pytest.raises")]
+
+    # Default discovery must resolve the same reader through both roots,
+    # without parsing unrelated Python files in excluded directories.
+    for directory in (reader.parent / ".venv", tests / ".worktrees"):
+        directory.mkdir()
+        (directory / "excluded.py").write_text("not valid python!")
+    discovered, unknown = _inventory(root=tmp_path)
+    assert (discovered, unknown) == (sites, unresolved)
 
 
 @pytest.mark.parametrize("error_type", (SessionNotFoundError, CompositionStateNotFoundError, RunNotFoundError))

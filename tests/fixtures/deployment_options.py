@@ -11,6 +11,7 @@ POWER_AUTOMATE_OPTIONS = {
     "allowed_origin": "https://deployment-flow.example.org",
 }
 AWS_S3_OPTIONS = {"bucket": "deployment-records"}
+DATABASE_OPTIONS = {"table": "deployment_records"}
 
 _BY_PLUGIN = {
     ("source", "azure_blob"): AZURE_BLOB_OPTIONS,
@@ -21,6 +22,7 @@ _BY_PLUGIN = {
     ("sink", "power_automate"): POWER_AUTOMATE_OPTIONS,
     ("source", "aws_s3"): AWS_S3_OPTIONS,
     ("sink", "aws_s3"): AWS_S3_OPTIONS,
+    ("sink", "database"): DATABASE_OPTIONS,
     ("transform", "azure_ai_search"): AZURE_SEARCH_OPTIONS,
     ("transform", "azure_content_safety"): AZURE_SAFETY_OPTIONS,
     ("transform", "azure_content_understanding"): AZURE_UNDERSTANDING_OPTIONS,

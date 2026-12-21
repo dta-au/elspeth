@@ -32,8 +32,8 @@ _CONSTRUCTORS = frozenset({"ToolResultMessage", "DetachedPromptGuardEvidence", "
 _EXPECTED: dict[_Site, int] = {
     (_COMPOSER + "session_tool", "SessionToolOwner._dispatch_session_aware_tool", "ToolResultMessage"): 3,
     (_COMPOSER + "tool_batch", "run_tool_batch", "ToolResultMessage"): 17,
-    (_COMPOSER + "pipeline_planner", "_plan_pipeline_inner", "ToolResultMessage"): 5,
-    (_COMPOSER + "pipeline_planner", "_plan_pipeline_inner._retain_terminal_rejection", "ToolResultMessage"): 1,
+    (_COMPOSER + "pipeline_planner", "_plan_pipeline_inner", "ToolResultMessage"): 3,
+    (_COMPOSER + "pipeline_planner", "_plan_pipeline_inner._retain_terminal_rejection", "ToolResultMessage"): 2,
     (_COMPOSER + "context_budget_apply", "stubbed_tool_message", "ToolResultMessage"): 1,
     (_COMPOSER + "hint_projection", "project_request_messages", "ToolResultMessage"): 1,
     (_CONTRACT, "lower_for_provider", "DetachedPromptGuardEvidence"): 1,

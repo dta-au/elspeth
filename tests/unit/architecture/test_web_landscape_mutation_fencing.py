@@ -19992,7 +19992,7 @@ def _failed_web_stage_is_proven(unit: SourceUnit) -> bool:
     # confirmation, unknown-commit refusal, handoff split and callback argument.
     branches = [node for node in _ancestors(call) if isinstance(node, ast.If)]
     if len(branches) != 2 or hashlib.sha256(stable_ast_dump(branches[-1]).encode()).hexdigest() != (
-        "f949bea97e1d727c5c2cc63372d979dc10881961f4d17949b09b0f0b6512d6bf"
+        "4a99e8a05eee5f47ec587066e193e831beda9e2605d0f10ed9e6d2ab16a95c27"
     ):
         return False
     dependencies = {
@@ -21138,6 +21138,8 @@ def test_failed_web_stage_requires_exact_disposition_and_confirmed_pre_handoff_f
         ("pre_effect_guard=session_operation_lease.guard_external_effect", "pre_effect_guard=other"),
         ("pre_effect_guard=pre_effect_guard", "pre_effect_guard=other"),
         ("not prepared_start and not handed_to_engine", "not prepared_start"),
+        ('_preserve_original_on_drain(exc, run_id=run_id, step="failure_event")', "nullcontext()"),
+        ("diagnosed_failure = exc", "diagnosed_failure = None"),
         ("if not failure_confirmed or isinstance(exc, PayloadCommitUnknown):", "if not failure_confirmed:"),
         (
             "disposed = _dispose_failed_web_stage(\n                            payload_context,",

@@ -58,8 +58,12 @@ from elspeth.core.secrets import is_deferred_secret_value
 from elspeth.core.sqlite import install_sqlite_full_sync
 from elspeth.plugins.infrastructure.base import BaseSink
 from elspeth.plugins.infrastructure.config_base import DataPluginConfig, PluginConfigError
+from elspeth.plugins.infrastructure.sample_connection_options import require_deployment_connection_value
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.sinks._diversion_attribution import DiversionAttribution, build_diversion_attribution
+
+_EXAMPLE_TABLE = "REPLACE_WITH_DEPLOYMENT_TABLE"
+SAMPLE_CONNECTION_VALUES = frozenset({_EXAMPLE_TABLE})
 
 # The stable failure kind a row's diversion reason names, keyed by the
 # driver's value-free condition name: PostgreSQL's per-SQLSTATE error class
@@ -241,6 +245,7 @@ class DatabaseSinkConfig(DataPluginConfig):
     def _reject_empty_table(cls, v: str) -> str:
         if not v.strip():
             raise ValueError("table name must not be empty")
+        require_deployment_connection_value(v, field_name="table", samples=SAMPLE_CONNECTION_VALUES)
         return reject_operator_required_placeholder_value(v, field_name="table")
 
 
@@ -280,7 +285,7 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
     name = "database"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:ab10501f5c0f1c65"
+    source_file_hash: str | None = "sha256:10698bfb5af5b281"
     config_model = DatabaseSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.SQL
@@ -299,13 +304,13 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
         "Do not use when ELSPETH would need to perform DDL, replace or drop a table, use an unsupported dialect, embed "
         "credentials in YAML, or publish without the provisioned effect ledger."
     )
-    example_use: str = """sinks:
+    example_use: str = f"""sinks:
   results:
     plugin: database
     options:
       url:
         secret_ref: PROVISIONED_SQLITE_URL
-      table: processed_records
+      table: {_EXAMPLE_TABLE}
       if_exists: append
       effect_ledger:
         table: _elspeth_sink_effects

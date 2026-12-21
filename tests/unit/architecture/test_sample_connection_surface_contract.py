@@ -19,6 +19,7 @@ from elspeth.plugins.infrastructure.azure_auth import AzureAuthConfig
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 from elspeth.plugins.infrastructure.validation import get_sink_config_model, get_source_config_model, get_transform_config_model
+from elspeth.plugins.sinks.database_sink import DatabaseSink, DatabaseSinkConfig
 from elspeth.web.catalog.service import CatalogServiceImpl
 from tests.fixtures.deployment_options import (
     AWS_S3_OPTIONS,
@@ -27,6 +28,7 @@ from tests.fixtures.deployment_options import (
     AZURE_SAFETY_OPTIONS,
     AZURE_SEARCH_OPTIONS,
     AZURE_UNDERSTANDING_OPTIONS,
+    DATABASE_OPTIONS,
     DATAVERSE_OPTIONS,
     POWER_AUTOMATE_OPTIONS,
 )
@@ -45,6 +47,7 @@ _TARGET_FIELDS = {
     ("sink", "power_automate"): ("trigger_url",),
     ("source", "aws_s3"): ("bucket",),
     ("sink", "aws_s3"): ("bucket",),
+    ("sink", "database"): ("table",),
 }
 _DEPLOYMENT_VALUES = {
     ("source", "azure_blob"): AZURE_BLOB_OPTIONS,
@@ -60,6 +63,7 @@ _DEPLOYMENT_VALUES = {
     ("sink", "power_automate"): POWER_AUTOMATE_OPTIONS,
     ("source", "aws_s3"): AWS_S3_OPTIONS,
     ("sink", "aws_s3"): AWS_S3_OPTIONS,
+    ("sink", "database"): DATABASE_OPTIONS,
 }
 _MISSING_TARGET_ERROR_PLUGINS = frozenset({"azure_blob", "dataverse", "power_automate", "aws_s3"})
 # Only the bucket guidance is pinned. Plain bucket names have no URL syntax.
@@ -203,6 +207,28 @@ def test_storage_auth_requests_deployment_url_without_an_example(options: dict[s
 
 def test_shipped_connection_samples_belong_to_plugin_sets() -> None:
     _assert_sample_surfaces()
+
+
+def test_database_example_requires_a_destination_and_keeps_the_provisioned_ledger() -> None:
+    options = _example_options("sink", DatabaseSink.example_use)
+    assert options["table"] == "REPLACE_WITH_DEPLOYMENT_TABLE"
+    options["url"] = "sqlite:///deployment.db"
+    with pytest.raises(PluginConfigError, match="table requires a deployment value"):
+        DatabaseSinkConfig.from_dict(options, plugin_name=DatabaseSink.name)
+
+    config = DatabaseSinkConfig.from_dict({**options, "table": "processed_records"}, plugin_name=DatabaseSink.name)
+    assert config.table == "processed_records"
+    assert config.effect_ledger is not None
+    assert config.effect_ledger.table == "_elspeth_sink_effects"
+
+
+def test_database_destination_marker_is_rejected_before_opening_a_connection() -> None:
+    options = {"table": "REPLACE_WITH_DEPLOYMENT_TABLE", "url": "sqlite:///deployment.db", "schema": {"mode": "observed"}}
+    with pytest.raises(ValidationError) as raised:
+        DatabaseSinkConfig.model_validate(options)
+    (error,) = raised.value.errors()
+    assert error["loc"] == ("table",)
+    assert error["type"] == "unfilled_placeholder_option"
 
 
 def test_unrelated_catalogue_entry_has_no_target_options() -> None:

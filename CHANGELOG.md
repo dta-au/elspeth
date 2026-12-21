@@ -28,8 +28,9 @@ or an image.
 ### Upgrade notes
 
 - **Supply deployment values for connection options.** Saved pipelines with
-  unfilled example values fail validation. Replace them before starting a
-  run. Finish interrupted runs with their original plugin versions.
+  unfilled example values fail validation, including the marked table name
+  in the database sink example. Replace them before starting a run. Finish
+  interrupted runs with their original plugin versions.
 - **Register external payloads before running a managed pipeline.**
   A digest alone cannot establish that the configured store holds the
   bytes. A reference without a current registration stops the run before
