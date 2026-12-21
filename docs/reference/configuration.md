@@ -805,6 +805,23 @@ directing the operator to rewrite it as `sources: { <name>: { ... } }`.
 | `dataverse` | Load from Microsoft Dataverse via OData v4 REST API |
 | `null` | Empty source (for testing) |
 
+### CSV field and record limits
+
+The `csv`, `azure_blob` and `aws_s3` sources accept up to 1,000,000
+decoded characters in one CSV field. A doubled quote counts as one field
+character. The local and Azure record limit is 10,000,000 decoded
+characters including delimiters, quotes and embedded line breaks. The
+final record terminator is excluded. S3 uses its own `max_record_chars`
+and stops reading the object if a record exceeds that setting.
+
+For an oversized field, the source drains the complete data record,
+applies `on_validation_failure` and continues at the next record.
+Local and Azure sources also do this for oversized records. Split
+oversized fields or records before retrying.
+An oversize header or a quotation error that makes the next boundary
+uncertain stops the reader. Local `skip_rows` counts a complete preamble
+record as one skip even if it exceeds the size limits.
+
 ### Multi-Source Pipelines
 
 A run may declare multiple named sources. Cross-source ingest is sequential

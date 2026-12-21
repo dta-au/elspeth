@@ -159,9 +159,18 @@ def test_snapshot_resume_with_substituted_row(tmp_path: Path, monkeypatch: pytes
     }
 
 
-def test_resume_ingests_rejected_row_from_unread_snapshot_suffix(tmp_path: Path):
+@pytest.mark.parametrize(
+    "line,stored,path_in_row,kind,description",
+    [
+        pytest.param(json.dumps({"id": "\ud800", "line": "x"}), {"id": None, "line": "x"}, "/id", "str", _SURROGATE, id="surrogate"),
+        pytest.param('{"id":1e999,"line":"x"}', {"id": None, "line": "x"}, "/id", "float", "inf", id="overflow"),
+        pytest.param("-1e999", {"_raw": None}, "", "float", "-inf", id="scalar"),
+        pytest.param("[1e999]", {"_raw": [None]}, "/0", "float", "inf", id="array"),
+    ],
+)
+def test_resume_ingests_rejected_row_from_unread_snapshot_suffix(tmp_path: Path, line, stored, path_in_row, kind, description):
     path = tmp_path / "input.jsonl"
-    path.write_text(_lines([_GOOD[0], {"id": "\ud800", "line": "x"}, _GOOD[1]]))
+    path.write_text(_lines(_GOOD[:1]) + line + "\n" + _lines(_GOOD[1:]))
     options = {"path": str(path), "schema": _FIXED, "format": "jsonl", "on_validation_failure": "bad", "snapshot_for_resume": True}
     good, bad = CollectSink("good"), CollectSink("bad")
     stopped = threading.Event()
@@ -195,7 +204,11 @@ def test_resume_ingests_rejected_row_from_unread_snapshot_suffix(tmp_path: Path)
         result = orchestrator.resume(resume_point=point, config=config, graph=graph, payload_store=store, shutdown_event=stopped)
         assert result.status is RunStatus.COMPLETED_WITH_FAILURES
         assert good.results == _GOOD
-        assert bad.results == [{"id": None, "line": "x"}]
+        assert bad.results == [stored]
+        with db.connection() as conn:
+            (decision,) = _quarantine_reasons(conn, store)
+        assert decision[0] == 1
+        assert decision[1]["substitutions"] == [{"path": path_in_row, "type": "builtins." + kind, "repr": description}]
 
 
 @pytest.mark.parametrize("substituted_first", [False, True], ids=["ordinary-first", "substituted-first"])

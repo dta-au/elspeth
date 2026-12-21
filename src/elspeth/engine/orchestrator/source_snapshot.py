@@ -1,24 +1,26 @@
 """Bounded, content-addressed snapshots of finite source emissions.
 
 The source plugin parses and validates the entire input before any downstream
-effect. The snapshot stores exactly the emitted SourceRows, including their
-source-authored indexes and row-specific contracts. A resumed worker never
+effect. The snapshot stores valid emissions and the same storable quarantine
+values and substitution evidence used in streaming intake. A resumed worker never
 reopens the mutable input path or reruns source validation.
 """
 
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import replace
+from dataclasses import asdict, replace
 from typing import TYPE_CHECKING
 
-from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError
+from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError, QuarantineSubstitution
 from elspeth.contracts.results import SourceRow
 from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.core.checkpoint.serialization import checkpoint_dumps, checkpoint_loads
 from elspeth.core.landscape.execution.operation_payloads import SOURCE_SNAPSHOT_VERSION, source_snapshot_ref
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
+from elspeth.core.quarantine_storable import QUARANTINE_SUBSTITUTION_REPR_MAX_CHARS, storable_quarantine_row
 from elspeth.engine.admission import WorkAdmissionRefused, admit_work, advance_source
 
 SOURCE_SNAPSHOT_MAX_BYTES = 64 * 1024 * 1024
@@ -93,6 +95,8 @@ def capture_source_snapshot_rows(
         if type(source_row) is not SourceRow:
             raise TypeError("source snapshot requires SourceRow values")
         if source_row.is_quarantined:
+            if source_row.quarantine_substitutions:
+                raise OrchestrationInvariantError("Source plugins cannot supply snapshot substitutions")
             error_id = ctx.pop_pending_quarantine_validation_error_id(source_row.row)
             if error_id is None:
                 raise OrchestrationInvariantError("quarantined source snapshot emission has no recorded validation error")
@@ -122,13 +126,22 @@ def encode_source_snapshot(rows: Iterable[SourceRow], *, source_name: str, max_b
                 raise ValueError("source snapshot contains duplicate validation error identities")
             seen_error_ids.add(source_row.validation_error_id)
         contract = source_row.quarantine_header_contract if source_row.is_quarantined else source_row.contract
+        row = source_row.row
+        substitutions = source_row.quarantine_substitutions
+        if source_row.is_quarantined:
+            prepared = storable_quarantine_row(row)
+            row = prepared.value
+            if substitutions and prepared.substitutions:
+                raise ValueError("Sealed quarantine data requires further substitutions")
+            substitutions = substitutions or prepared.substitutions
         record = {
             "source_row_index": source_row.source_row_index,
-            "row": source_row.row,
+            "row": row,
             "is_quarantined": source_row.is_quarantined,
             "quarantine_error": source_row.quarantine_error,
             "quarantine_destination": source_row.quarantine_destination,
             "validation_error_id": source_row.validation_error_id,
+            "quarantine_substitutions": [asdict(item) for item in substitutions],
             "contract": contract.to_checkpoint_format() if contract is not None else None,
         }
         encoded = (checkpoint_dumps(record) + "\n").encode("utf-8")
@@ -136,6 +149,45 @@ def encode_source_snapshot(rows: Iterable[SourceRow], *, source_name: str, max_b
             raise ValueError("source snapshot exceeds the configured byte cap")
         content.extend(encoded)
     return bytes(content)
+
+
+def _points_to_null(row: object, path: str) -> bool:
+    """Resolve an exact JSON Pointer against the rejected value, before sink wrapping."""
+    if path == "":
+        return row is None
+    if not path.startswith("/") or re.search(r"~(?![01])", path):
+        return False
+    for part in path[1:].split("/"):
+        key = part.replace("~1", "/").replace("~0", "~")
+        if type(row) is dict and key in row:
+            row = row[key]
+        elif type(row) is list and re.fullmatch(r"0|[1-9][0-9]*", key) and int(key) < len(row):
+            row = row[int(key)]
+        else:
+            return False
+    return row is None
+
+
+def _snapshot_substitutions(row: object, raw: object) -> tuple[QuarantineSubstitution, ...]:
+    """Admit only the ordered, bounded evidence the quarantine storage encoder writes."""
+    if type(raw) is not list or storable_quarantine_row(row).substitutions:
+        raise AuditIntegrityError("Invalid stored quarantine value or substitutions")
+    items: list[QuarantineSubstitution] = []
+    for record in raw:
+        if type(record) is not dict or set(record) != {"path", "type", "repr"} or any(type(value) is not str for value in record.values()):
+            raise AuditIntegrityError("Invalid quarantine substitution record")
+        item = QuarantineSubstitution(record["path"], record["type"], record["repr"])
+        if (
+            not 0 < len(item.type) <= QUARANTINE_SUBSTITUTION_REPR_MAX_CHARS
+            or not 0 < len(item.repr) <= QUARANTINE_SUBSTITUTION_REPR_MAX_CHARS
+            or (items and items[-1].path >= item.path)
+            or not _points_to_null(row, item.path)
+        ):
+            raise AuditIntegrityError("Invalid quarantine substitution evidence")
+        item.type.encode("utf-8")
+        item.repr.encode("utf-8")
+        items.append(item)
+    return tuple(items)
 
 
 def decode_source_snapshot(content: bytes, *, source_name: str) -> tuple[SourceRow, ...]:
@@ -166,6 +218,7 @@ def decode_source_snapshot(content: bytes, *, source_name: str) -> tuple[SourceR
                 "quarantine_error",
                 "quarantine_destination",
                 "validation_error_id",
+                "quarantine_substitutions",
                 "contract",
             }:
                 raise AuditIntegrityError("source snapshot row has an invalid shape")
@@ -190,8 +243,15 @@ def decode_source_snapshot(content: bytes, *, source_name: str) -> tuple[SourceR
                     validation_error_id=record["validation_error_id"],
                     header_contract=SchemaContract.from_checkpoint(header_data) if header_data is not None else None,
                 )
+                substitutions = _snapshot_substitutions(source_row.row, record["quarantine_substitutions"])
+                if substitutions:
+                    source_row = replace(source_row, quarantine_substitutions=substitutions)
             elif record["is_quarantined"] is False:
-                if record["quarantine_error"] is not None or record["quarantine_destination"] is not None:
+                if (
+                    record["quarantine_error"] is not None
+                    or record["quarantine_destination"] is not None
+                    or record["quarantine_substitutions"] != []
+                ):
                     raise AuditIntegrityError("valid source snapshot row has quarantine metadata")
                 if record["validation_error_id"] is not None:
                     raise AuditIntegrityError("valid source snapshot row has validation error identity")

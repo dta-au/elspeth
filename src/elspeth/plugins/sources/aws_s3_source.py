@@ -57,6 +57,7 @@ from elspeth.plugins.infrastructure.text_decoding import (
     escaped_line_to_bytes,
     line_byte_codec_from_head,
 )
+from elspeth.plugins.sources._csv_records import CSVRecordReader, CSVSizeError
 from elspeth.plugins.sources._schema_admission import admit_source_row
 from elspeth.plugins.sources.field_normalization import (
     ExternalHeaderError,
@@ -932,7 +933,7 @@ class AWSS3Source(BaseSource):
     name = "aws_s3"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:85af021e9d83a4c4"
+    source_file_hash: str | None = "sha256:1aa0a89d460694a0"
     config_model = AWSS3SourceConfig
     web_config_authority = WebConfigAuthority.OPERATOR_PROFILED
 
@@ -1209,11 +1210,11 @@ class AWSS3Source(BaseSource):
     def _load_csv(self, handle: BinaryIO, ctx: SourceContext) -> Generator[SourceRow, None, None]:
         stream = io.TextIOWrapper(handle, encoding=decoding_codec(self._csv_options.encoding), errors="strict", newline="")
         lines = _BoundedDecodedLineIterator(stream, self._max_record_chars)
-        reader = csv.reader(lines, delimiter=self._csv_options.delimiter, strict=True)
+        reader = CSVRecordReader(lines, delimiter=self._csv_options.delimiter)
         try:
             if self._csv_options.has_header:
                 try:
-                    # csv.reader yields [] for a blank physical line. Skip those
+                    # CSVRecordReader yields [] for a blank physical line. Skip those
                     # before header discovery (as the data loop below and
                     # csv_source do) so a leading blank line cannot become a
                     # zero-column header; a blank-only object reaches EOF and
@@ -1272,6 +1273,13 @@ class AWSS3Source(BaseSource):
                 try:
                     values = next(reader, _ROW_EXHAUSTED)
                     lines.finish_record()
+                except CSVSizeError as exc:
+                    # The reader reached a verified boundary within the S3
+                    # record budget. Only the decoded cell was too large.
+                    lines.finish_record()
+                    row_count += 1
+                    yield from self._quarantine_parse_row(ctx, {"__row_number__": str(row_count)}, str(exc), row_count - 1)
+                    continue
                 # A CSV record may span physical lines and a csv.Error or
                 # decode failure leaves the reader state untrustworthy, so the
                 # loader cannot resync: it stops and says so in the record.

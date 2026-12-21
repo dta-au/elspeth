@@ -1,6 +1,6 @@
 """CSV source plugin for ELSPETH.
 
-Loads rows from CSV files using csv.reader for proper multiline quoted field support.
+Loads bounded logical CSV records, including multiline quoted fields.
 
 IMPORTANT: Sources may use allow_coercion=True to normalize external data.
 For CSV, only fixed and flexible schemas declare types to coerce into;
@@ -9,7 +9,6 @@ observed schemas preserve parsed cells as strings.
 
 import codecs
 import csv
-import re
 from collections.abc import Iterator, Mapping
 from typing import Any, BinaryIO
 
@@ -31,11 +30,11 @@ from elspeth.plugins.infrastructure.base import BaseSource
 from elspeth.plugins.infrastructure.config_base import CSVDelimiter, TabularSourceDataConfig, TextEncoding
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.infrastructure.text_decoding import decoding_codec
+from elspeth.plugins.sources._csv_records import CSVRecordReader, CSVSizeError
 from elspeth.plugins.sources._schema_admission import admit_source_row
 from elspeth.plugins.sources.field_normalization import ExternalHeaderError, FieldResolution, UnencodableHeaderError, resolve_field_names
 
 _DECODE_CHUNK_BYTES = 64 * 1024
-_LINE_TERMINATOR = re.compile(r"\r\n|\r|\n")
 
 
 def _iter_decoded_text(raw: BinaryIO, encoding: str) -> Iterator[str]:
@@ -63,46 +62,6 @@ def _iter_decoded_text(raw: BinaryIO, encoding: str) -> Iterator[str]:
         yield text
         if final:
             return
-
-
-def _iter_physical_lines(pieces: Iterator[str]) -> Iterator[str]:
-    """Split decoded text into physical lines, keeping terminators.
-
-    Matches a text-mode ``open(..., newline="")``: lines end at ``\\r\\n``,
-    ``\\r`` or ``\\n`` and the terminator is kept for csv.reader. A line is
-    yielded as soon as its terminator is seen, so when decoding fails,
-    ``csv.reader.line_num`` counts exactly the lines that decoded cleanly.
-    """
-    partial: list[str] = []
-    held_cr = False  # partial ends in "\r" that may still become "\r\n"
-    try:
-        for text in pieces:
-            start = 0
-            if held_cr and text:
-                held_cr = False
-                if text[0] == "\n":
-                    partial.append("\n")
-                    start = 1
-                yield "".join(partial)
-                partial = []
-            for match in _LINE_TERMINATOR.finditer(text, start):
-                end = match.end()
-                partial.append(text[start:end])
-                start = end
-                if match.group() == "\r" and end == len(text):
-                    held_cr = True
-                    break
-                yield "".join(partial)
-                partial = []
-            if start < len(text):
-                partial.append(text[start:])
-    except UnicodeDecodeError:
-        if held_cr:
-            # The bad byte follows a bare "\r", so that line is complete.
-            yield "".join(partial)
-        raise
-    if partial:
-        yield "".join(partial)
 
 
 class CSVSourceConfig(TabularSourceDataConfig):
@@ -163,8 +122,8 @@ class CSVSource(BaseSource):
     name = "csv"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:7c43ac6ef2176cac"
-    # Structural observed-cell fact (elspeth-e6e552ce34): csv.reader yields
+    source_file_hash: str | None = "sha256:63e0f64df8589ff9"
+    # Structural observed-cell fact (elspeth-e6e552ce34): CSVRecordReader yields
     # strings, and observed schemas preserve parsed cells untouched (module
     # docstring), so under mode: observed EVERY emitted cell is str by
     # construction. Fixed/flexible schemas coerce declared columns and are
@@ -253,7 +212,7 @@ class CSVSource(BaseSource):
     def load(self, ctx: SourceContext) -> Iterator[SourceRow]:
         """Load rows from CSV file with mandatory field normalization.
 
-        Uses csv.reader over the decoded physical lines to properly support
+        Uses CSVRecordReader over decoded chunks to properly support
         multiline quoted fields (e.g., "field with\nembedded newline").
 
         Field resolution modes:
@@ -278,11 +237,10 @@ class CSVSource(BaseSource):
         # The file is opened in binary and decoded by _iter_decoded_text so a
         # decode failure is attributed to the physical line holding the bad
         # byte (a text-mode open() decodes ~8 KB chunks and raises early).
-        # _iter_physical_lines keeps line terminators, as newline='' would, which
-        # csv.reader needs for embedded newlines in quoted fields.
+        # Keep the decoder's bounded pieces, even for a single very long line.
         with open(self._path, "rb") as f:
             try:
-                yield from self._load_from_file(_iter_physical_lines(_iter_decoded_text(f, decoding_codec(self._encoding))), ctx)
+                yield from self._load_from_file(_iter_decoded_text(f, decoding_codec(self._encoding)), ctx)
             except UnicodeDecodeError as e:
                 # A decode failure that escapes _load_from_file happened before
                 # any data row was read (skip_rows or the header line itself);
@@ -308,7 +266,7 @@ class CSVSource(BaseSource):
                     )
 
     def _load_from_file(self, f: Iterator[str], ctx: SourceContext) -> Iterator[SourceRow]:
-        """Load rows from an iterator of physical CSV lines.
+        """Load rows from an iterator of decoded CSV chunks.
 
         Extracted from load() to allow UnicodeDecodeError handling at the
         file-reading boundary (Tier 3 external data). All csv.Error and
@@ -317,16 +275,13 @@ class CSVSource(BaseSource):
         The caller (load()) is responsible for closing the underlying file.
 
         Args:
-            f: Physical lines of the CSV file, terminators included
+            f: Decoded chunks of the CSV file, terminators included
             ctx: Plugin context for recording errors
 
         Yields:
             SourceRow for each row (valid or quarantined)
         """
-        # Create csv.reader on the line iterator for multiline field support.
-        # strict=True is required so malformed quoted input fails at the
-        # source boundary instead of being silently merged into later rows.
-        reader = csv.reader(f, delimiter=self._delimiter, strict=True)
+        reader = CSVRecordReader(f, delimiter=self._delimiter)
 
         # Skip CSV records as configured (not raw lines), preserving multiline alignment.
         # skip_rows targets non-CSV metadata preamble (comments, version headers, etc.)
@@ -337,7 +292,7 @@ class CSVSource(BaseSource):
         # error and stop processing to avoid silent data loss from corrupted parser state.
         for skip_idx in range(self._skip_rows):
             try:
-                if next(reader, None) is None:
+                if not reader.skip_record():
                     # Fewer rows than skip_rows — file exhausted during skip.
                     # Record that we ran out of data so the audit trail shows
                     # skip_rows consumed everything (no silent empty result).
@@ -389,7 +344,7 @@ class CSVSource(BaseSource):
         def next_nonblank_record() -> list[str] | None:
             """Return the next nonblank CSV record, or None at end of file.
 
-            csv.reader yields [] for blank physical lines. We apply the same
+            CSVRecordReader yields [] for blank physical lines. We apply the same
             skip rule before header discovery and during data iteration so a
             leading blank line cannot become a zero-column header.
 
@@ -557,11 +512,8 @@ class CSVSource(BaseSource):
                     )
                 return
             except csv.Error as e:
-                # CSV parsing error (bad quoting, unmatched quotes, etc.)
-                # CRITICAL: csv.Error can leave the parser in a corrupted state where
-                # subsequent next() calls skip, merge, or misattribute rows.  The
-                # skip_rows path already stops on csv.Error for this reason (see above).
-                # We must do the same here — record the failure and stop processing.
+                # Only a size refusal certifies a complete logical record.
+                drained = isinstance(e, CSVSizeError)
                 row_num += 1
                 physical_line = reader.line_num
                 raw_row = {
@@ -569,11 +521,9 @@ class CSVSource(BaseSource):
                     "__line_number__": physical_line,
                     "__row_number__": row_num,
                 }
-                error_msg = (
-                    f"CSV parse error at line {physical_line}: {e}. "
-                    f"Stopping file processing — csv.Error can corrupt parser state, "
-                    f"making subsequent rows untrustworthy."
-                )
+                error_msg = f"CSV parse error at line {physical_line}: {e}."
+                if not drained:
+                    error_msg += " Stopping file processing — csv.Error can corrupt parser state, making subsequent rows untrustworthy."
 
                 ctx.record_validation_error(
                     row=raw_row,
@@ -589,7 +539,9 @@ class CSVSource(BaseSource):
                         destination=self._on_validation_failure,
                         source_row_index=row_num - 1,
                     )
-                return  # Don't continue with corrupted parser state
+                if drained:
+                    continue
+                return
 
             if values is None:
                 break  # End of file

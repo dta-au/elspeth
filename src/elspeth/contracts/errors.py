@@ -2549,12 +2549,19 @@ class PassThroughContractViolation(DeclarationContractViolation):
         self.runtime_observed = runtime_observed
         self.divergence_set = divergence_set
 
+    def _audit_details(self) -> dict[str, list[str]]:
+        # This projection writes all three field lists in full, including
+        # names beyond the generic payload scrubber's width limit.
+        return {key: list(names) for key, names in self.payload.items()}
+
     def to_audit_dict(self) -> dict[str, Any]:
-        """Return 9-key structured payload for ExecutionError.context.
+        """Return the pass-through details or the shared unavailable projection.
 
         frozenset fields are sorted into lists for canonical JSON
         determinism — the Landscape serializer requires stable ordering.
         """
+        if self._payload_unavailable:
+            return dict(super().to_audit_dict())
         return {
             "exception_type": "PassThroughContractViolation",
             "message": scrub_text_for_audit(str(self)),
@@ -2563,9 +2570,7 @@ class PassThroughContractViolation(DeclarationContractViolation):
             "run_id": self.run_id,
             "row_id": self.row_id,
             "token_id": self.token_id,
-            "static_contract": sorted(self.static_contract),
-            "runtime_observed": sorted(self.runtime_observed),
-            "divergence_set": sorted(self.divergence_set),
+            **self._audit_details(),
         }
 
 

@@ -124,7 +124,7 @@ class OperationCases:
 
     def test_snapshot_roles_and_repeated_provenance(self, active: _Run) -> None:
         child = active.store.store(b"finite source bytes")
-        metadata = {"source_snapshot_ref": child, "source_snapshot_version": 1}
+        metadata = {"source_snapshot_ref": child, "source_snapshot_version": 2}
         ids = [active.begin({"snapshot_for_resume": True}) for _ in range(2)]
         for op in ids:
             active.complete(op, metadata)
@@ -218,10 +218,11 @@ class OperationCases:
         "bad",
         [
             {"source_snapshot_ref": "a" * 64, "source_snapshot_version": True},
-            {"source_snapshot_ref": "a" * 64, "source_snapshot_version": 1.0},
-            {"source_snapshot_ref": "A" * 64, "source_snapshot_version": 1},
-            {"source_snapshot_ref": "a" * 64, "source_snapshot_version": 1, "extra": 1},
-            {"source_snapshot_version": 1},
+            {"source_snapshot_ref": "a" * 64, "source_snapshot_version": 1},
+            {"source_snapshot_ref": "a" * 64, "source_snapshot_version": 2.0},
+            {"source_snapshot_ref": "A" * 64, "source_snapshot_version": 2},
+            {"source_snapshot_ref": "a" * 64, "source_snapshot_version": 2, "extra": 1},
+            {"source_snapshot_version": 2},
             {"count": 4},
         ],
     )

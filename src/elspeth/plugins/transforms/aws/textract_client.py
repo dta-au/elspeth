@@ -517,7 +517,10 @@ def _provider_error(error: Exception, *, observed_attempts: int) -> tuple[str, b
     if isinstance(error_data, Mapping):
         raw_code = error_data.get("Code")
         if type(raw_code) is str and raw_code:
-            code = raw_code[:_MAX_ERROR_CODE_LENGTH]
+            candidate = raw_code[:_MAX_ERROR_CODE_LENGTH]
+            # Only a Unicode scalar sequence can identify a service error in the audit record.
+            if not any("\ud800" <= char <= "\udfff" for char in candidate):
+                code = candidate
     attempts = 1
     response_metadata = error.response.get("ResponseMetadata")
     if isinstance(response_metadata, Mapping):

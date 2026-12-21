@@ -389,7 +389,7 @@ class AzureBlobSink(BaseSink, RestagingSinkEffectCapability):
     name = "azure_blob"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:3e9f38b964e69671"
+    source_file_hash: str | None = "sha256:7fdf7854b7240bdc"
     config_model = AzureBlobSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.HTTP
@@ -582,7 +582,8 @@ class AzureBlobSink(BaseSink, RestagingSinkEffectCapability):
             raw_content_md5: object = properties.content_settings.content_md5
         except AttributeError:
             raise RemoteObjectPreconditionError("Azure blob properties do not carry the declared SDK shape") from None
-        if type(size) is not int or size < 0:
+        # The exact size becomes an integer in canonical inspection evidence.
+        if type(size) is not int or not 0 <= size < 2**53:
             raise RemoteObjectPreconditionError("Azure blob properties contain an invalid size")
         if type(etag) is not str or not etag:
             raise RemoteObjectPreconditionError("Azure blob properties contain an invalid etag")

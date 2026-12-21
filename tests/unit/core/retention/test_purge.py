@@ -116,7 +116,7 @@ class TestSourceAdmission:
 
     @pytest.mark.parametrize(
         "content",
-        [b'{"source_snapshot_ref":', b"\xff", b"[]", b'{"source_snapshot_version":1}', None],
+        [b'{"source_snapshot_ref":', b"\xff", b"[]", b'{"source_snapshot_version":2}', None],
         ids=["malformed-json", "invalid-utf8", "nonmapping", "missing-marker", "padded-metadata"],
     )
     def test_corrupt_metadata_cannot_be_published(self, deployment: RetentionLandscape, content: bytes | None) -> None:
@@ -126,7 +126,7 @@ class TestSourceAdmission:
             "source", "source_load", coordination_token=run.leader, input_data={"snapshot_for_resume": True}
         )
         if content is None:
-            content = canonical_json({"source_snapshot_ref": child, "source_snapshot_version": 1}).encode() + b" " * 2048
+            content = canonical_json({"source_snapshot_ref": child, "source_snapshot_version": 2}).encode() + b" " * 2048
         with pytest.raises(AuditIntegrityError, match="snapshot metadata"):
             prepare_operation_payload(
                 deployment.db,
@@ -143,12 +143,14 @@ class TestSourceAdmission:
             assert conn.execute(select(operations_table.c.status, operations_table.c.output_data_ref)).one() == ("open", None)
             assert conn.scalar(select(payload_edges_table.c.publication_id)) is None
 
-    @pytest.mark.parametrize("version", [True, 1.0, "1", 2, 1], ids=["bool", "float", "string", "unsupported", "large-snapshot"])
+    @pytest.mark.parametrize(
+        "version", [True, 2.0, "2", 1, 3, 2], ids=["bool", "float", "string", "legacy", "unsupported", "large-snapshot"]
+    )
     def test_invalid_snapshot_shape_or_version_cannot_publish(self, deployment: RetentionLandscape, version: object) -> None:
         run = deployment.start("invalid-version")
         child = run.store.store(b"sealed source rows")
         output = {"source_snapshot_ref": child, "source_snapshot_version": version}
-        if type(version) is int and version == 1:
+        if type(version) is int and version == 2:
             output["padding"] = "x" * 2048
         with pytest.raises(AuditIntegrityError, match="snapshot metadata"):
             _source(run, {"snapshot_for_resume": True}, output)
@@ -553,7 +555,7 @@ class TestSourceRetention:
         data = {"source": "finite"}
         run = deployment.start("snapshot")
         child = run.store.store(canonical_json(data).encode())
-        output = {"source_snapshot_ref": child, "source_snapshot_version": 1}
+        output = {"source_snapshot_ref": child, "source_snapshot_version": 2}
         metadata = stable_hash(output)
         _source(run, None, output)
         # Mutating the caller's dictionary cannot redirect the durable child edge.
@@ -575,7 +577,7 @@ class TestSourceRetention:
     def test_missing_metadata_still_has_an_independent_snapshot_child_receipt(self, deployment: RetentionLandscape) -> None:
         run = deployment.start("missing-metadata")
         child = run.store.store(b"sealed source rows")
-        output = {"source_snapshot_ref": child, "source_snapshot_version": 1}
+        output = {"source_snapshot_ref": child, "source_snapshot_version": 2}
         metadata = stable_hash(output)
         _source(run, None, output)
         _finish(deployment, run)
@@ -597,7 +599,7 @@ class TestSourceRetention:
         if case == "snapshot-child":
             data["snapshot_for_resume"] = True
             failed = run.store.store(b"sealed source rows")
-            output = {"source_snapshot_ref": failed, "source_snapshot_version": 1}
+            output = {"source_snapshot_ref": failed, "source_snapshot_version": 2}
         else:
             output = {"other_output": "x" * (1 if case == "ordinary-small" else 2048)}
             failed = stable_hash(output)

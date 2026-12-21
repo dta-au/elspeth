@@ -251,13 +251,53 @@ class DataversePageResponse:
     # Seconds waited on throttled (429/503) responses before this response.
     throttle_waits: tuple[float, ...] = ()
     limiter_wait_ms: float | None = None
+    # A non-Unicode cookie on an explicitly final page cannot be reproduced.
+    # Keep that distinct from a response that never included a cookie.
+    omitted_terminal_cookie: bool = False
 
     def __post_init__(self) -> None:
+        if self.omitted_terminal_cookie and (
+            self.more_records is not False or self.paging_cookie is not None or self.next_link is not None
+        ):
+            raise ValueError("Only a final page without a continuation may omit a received cookie")
         if self.next_link is not None and self.paging_cookie is not None:
             raise ValueError(
                 "next_link and paging_cookie are mutually exclusive — OData queries use next_link, FetchXML queries use paging_cookie"
             )
-        freeze_fields(self, "rows", "headers", "request_headers")
+        # A decoded JSON array can be deeper than the immutable page can
+        # represent. Preserve the physical request for the error recorder.
+        try:
+            freeze_fields(self, "rows", "headers", "request_headers")
+        except RecursionError:
+            raise self._protocol_error("Dataverse page nesting is too deep. Reduce nested fields in the query.") from None
+
+    def _protocol_error(self, message: str) -> DataverseClientError:
+        return DataverseClientError(
+            message,
+            retryable=False,
+            error_category="protocol_violation",
+            status_code=self.status_code,
+            latency_ms=self.latency_ms,
+            limiter_wait_ms=self.limiter_wait_ms,
+            request_url=self.request_url,
+            request_headers=self.request_headers,
+        )
+
+    def for_source_read(self) -> Self:
+        """Admit pagination metadata before the source records or advances this page."""
+        try:
+            if self.next_link is not None:
+                self.next_link.encode("utf-8")
+                urllib.parse.urlsplit(self.next_link)
+            elif self.paging_cookie is not None:
+                self.paging_cookie.encode("utf-8")
+        except ValueError:
+            # A JSON escape may decode to a lone surrogate. Only an explicitly
+            # final page can proceed without the cookie received on the wire.
+            if self.paging_cookie is not None and self.more_records is False:
+                return replace(self, paging_cookie=None, omitted_terminal_cookie=True)
+            raise self._protocol_error("Dataverse returned invalid pagination metadata") from None
+        return self
 
 
 def _fetchxml_page_one_may_be_truncated(root: ET.Element, row_count: int) -> bool:
@@ -1031,8 +1071,7 @@ class DataverseClient:
                     more_records = False
                 else:
                     raise DataverseClientError(
-                        f"'@Microsoft.Dynamics.CRM.morerecords' has unexpected string value "
-                        f"{more_records_raw!r} — expected 'true' or 'false'",
+                        "'@Microsoft.Dynamics.CRM.morerecords' has unexpected string value — expected 'true' or 'false'",
                         retryable=False,
                         status_code=response.status_code,
                         latency_ms=latency_ms,

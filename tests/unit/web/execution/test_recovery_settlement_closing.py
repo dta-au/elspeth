@@ -17,6 +17,7 @@ from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.blobs import BlobFinalizationResult
 from elspeth.contracts.checkpoint import ResumeRefusalCause
+from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
@@ -1755,34 +1756,25 @@ async def _run_refused_resume(execution: ExecutionServiceImpl, world: _World, re
     return result
 
 
-@pytest.mark.asyncio
-async def test_resume_worker_settles_unversioned_checkpoint_as_implementation_drift(
-    world_factory, execution_fixture: ExecutionTestCustody, tmp_path: Path
-) -> None:
-    """A leaderless run with a complete source reaches engine admission and settles through the worker."""
-    import threading
+def _leaderless_checkpoint(world: _World, execution: ExecutionServiceImpl, tmp_path: Path) -> tuple[str, CoordinationToken]:
+    """Leave an admissible checkpoint and return its former owner's identity."""
     from contextlib import nullcontext
-    from types import SimpleNamespace
-    from unittest.mock import patch
 
     from elspeth.config_loading import load_settings_from_yaml_string
     from elspeth.contracts import NodeType
     from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
     from elspeth.core.landscape.database import LandscapeDB
     from elspeth.core.landscape.schema import RunSourceLifecycleState
-    from elspeth.web.coordination.contracts import RecoveryRequiredReason
     from elspeth.web.execution.preflight import build_validated_runtime_graph
     from tests.fixtures.base_classes import create_observed_contract
     from tests.fixtures.landscape import leader_token_for, make_factory, register_test_node
     from tests.fixtures.run_payload_admission import active_run_payload
-    from tests.helpers.checkpoint import create_checkpoint, remove_recorded_engine_version
+    from tests.helpers.checkpoint import create_checkpoint
     from tests.unit.web.execution.test_preflight_side_effects import _minimal_csv_pipeline_yaml
 
-    world = await _admitted_world(world_factory)
     run_id = str(world.run_id)
     world.set_row(landscape_run_id=run_id)
     world.blobs.run_output_write_admission.return_value = nullcontext()
-    execution = _resume_worker(world, execution_fixture, tmp_path)
     pipeline_yaml = _minimal_csv_pipeline_yaml(tmp_path)
     graph = build_validated_runtime_graph(
         load_settings_from_yaml_string(pipeline_yaml, expand_env_vars=False),
@@ -1807,9 +1799,171 @@ async def test_resume_worker_settles_unversioned_checkpoint_as_implementation_dr
         manager = CheckpointManager(db)
         checkpoint = create_checkpoint(manager, run_id=run_id, sequence_number=1, graph=graph, coordination_token=owner)
         factory.run_coordination.release_seat(token=owner)
-        # Establish that this checkpoint passes advisory admission before changing just the release evidence.
         point = RecoveryManager(db, manager).get_resume_point(run_id, graph)
         assert point.checkpoint.checkpoint_id == checkpoint.checkpoint_id
+    return pipeline_yaml, owner
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["running", "cancel_pending", "terminal"])
+async def test_resume_worker_losing_membership_leaves_the_owner_to_settle(
+    world_factory, execution_fixture: ExecutionTestCustody, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    """A departed worker cannot close outputs or replace a peer's decision."""
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from elspeth.contracts.errors import RunWorkerEvictedError
+    from elspeth.core.landscape.database import LandscapeDB
+    from elspeth.core.landscape.run_coordination_repository import fenced_member_transaction
+    from elspeth.engine.orchestrator import Orchestrator
+
+    world = await _admitted_world(world_factory)
+    execution = _resume_worker(world, execution_fixture, tmp_path)
+    pipeline_yaml, owner = _leaderless_checkpoint(world, execution, tmp_path)
+    snapshots = []
+
+    def lose_membership(*_args: object, **_kwargs: object) -> None:
+        if state == "cancel_pending":
+            world.set_row(saga_state=state, cancel_requested_at=datetime.now(UTC), cancellation_source="user")
+        elif state == "terminal":
+            world.set_row(saga_state=state, status="completed", finished_at=datetime.now(UTC))
+        snapshots.append(world.row())
+        if state == "terminal":
+            raise RunWorkerEvictedError(worker_id=owner.worker_id, run_id=owner.run_id)
+        with (
+            LandscapeDB.from_url(world.landscape_url, create_tables=False) as db,
+            fenced_member_transaction(db.engine, member_token=owner.membership, verb="claim_ready"),
+        ):
+            pytest.fail("The departed worker entered a fenced transaction")
+
+    with patch.object(Orchestrator, "resume", autospec=True, side_effect=lose_membership) as resume:
+        async with asyncio.timeout(_WORKER_TEST_DEADLINE_SECONDS):
+            result = await asyncio.to_thread(
+                execution._run_pipeline,
+                str(world.run_id),
+                pipeline_yaml,
+                threading.Event(),
+                session_operation_lease=world.lease,
+                durable_admission=True,
+                resume_existing=True,
+                restored_envelope=SimpleNamespace(settings=None, openrouter_catalog_sha256="0" * 64, openrouter_catalog_source="bundled"),
+            )
+    resume.assert_called_once()
+    assert result is None
+    assert snapshots == [world.row()]
+    assert world.selected_by_discovery() is (state != "terminal")
+    assert world.event_count() == 0
+    world.blobs.finalize_run_output_blobs.assert_not_awaited()
+    if state != "terminal":
+        # Recovery leaves a live successor alone, then projects its success even after a late cancel.
+        with monkeypatch.context() as live_pass:
+            await _recover_once(world, live_pass, RecoveryObservation(RunStatus.RUNNING, True, None))
+        assert snapshots == [world.row()]
+        await _recover_once(world, monkeypatch, RecoveryObservation(RunStatus.COMPLETED, False, _fanout_accounting()))
+        assert (world.row().status, world.row().saga_state) == ("completed", "terminal")
+        assert world.event_count() == 1
+        assert not world.selected_by_discovery()
+        world.blobs.finalize_run_output_blobs.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["own", "foreign", "chained"])
+async def test_fresh_web_run_defers_only_its_own_membership_loss(
+    world_factory, execution_fixture: ExecutionTestCustody, tmp_path: Path, case: str
+) -> None:
+    """Run through the orchestrator, losing the current seat at the first source."""
+    import threading
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from elspeth.contracts.errors import RunMembershipLostError
+    from elspeth.core.landscape.factory import RecorderFactory
+    from elspeth.core.landscape.run_coordination_repository import fenced_member_transaction
+    from elspeth.engine.orchestrator.source_iteration import SourceIterationDriver
+    from tests.unit.web.execution.test_preflight_side_effects import _minimal_csv_pipeline_yaml
+
+    world = await _admitted_world(world_factory)
+    run_id = str(world.run_id)
+    world.set_row(landscape_run_id=run_id)
+    world.blobs.run_output_write_admission.return_value = nullcontext()
+    execution = _resume_worker(world, execution_fixture, tmp_path)
+    damage = AuditIntegrityError("inconsistent audit row")
+
+    def lose_seat(
+        _driver: SourceIterationDriver,
+        _loop: object,
+        factory: RecorderFactory,
+        *_args: object,
+        coordination_token: CoordinationToken,
+        **_kwargs: object,
+    ) -> None:
+        assert coordination_token.run_id == run_id
+        if case == "foreign":
+            raise RunMembershipLostError(run_id="another-run", worker_id="peer", verb="claim_ready")
+        factory.run_coordination.release_seat(token=coordination_token)
+        if case == "chained":
+            raise RunMembershipLostError(run_id=run_id, worker_id=coordination_token.worker_id, verb="claim_ready") from damage
+        with fenced_member_transaction(factory._db.engine, member_token=coordination_token.membership, verb="claim_ready"):
+            pytest.fail("The former owner entered a fenced transaction")
+
+    with patch.object(SourceIterationDriver, "run_main_processing_loop", autospec=True, side_effect=lose_seat) as source:
+        async with asyncio.timeout(_WORKER_TEST_DEADLINE_SECONDS):
+            worker = asyncio.to_thread(
+                execution._run_pipeline,
+                run_id,
+                _minimal_csv_pipeline_yaml(tmp_path),
+                threading.Event(),
+                session_operation_lease=world.lease,
+                durable_admission=True,
+                restored_envelope=SimpleNamespace(
+                    settings=None,
+                    openrouter_catalog_sha256="0" * 64,
+                    openrouter_catalog_source="bundled",
+                    web_plugin_policy_evidence=None,
+                ),
+            )
+            if case == "foreign":
+                with pytest.raises(RunMembershipLostError, match="another-run"):
+                    await worker
+            elif case == "chained":
+                with pytest.raises(AuditIntegrityError) as raised:
+                    await worker
+                assert raised.value is damage
+                assert damage.__context__ is None
+            else:
+                assert await worker is None
+    source.assert_called_once()
+    if case == "foreign":
+        assert world.row().status == "failed"
+        world.blobs.finalize_run_output_blobs.assert_awaited_once()
+    else:
+        assert (world.row().status, world.row().saga_state) == ("running", "running")
+        assert world.selected_by_discovery()
+        world.blobs.finalize_run_output_blobs.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_resume_worker_settles_unversioned_checkpoint_as_implementation_drift(
+    world_factory, execution_fixture: ExecutionTestCustody, tmp_path: Path
+) -> None:
+    """A leaderless run with a complete source reaches engine admission and settles through the worker."""
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from elspeth.core.checkpoint import RecoveryManager
+    from elspeth.core.landscape.database import LandscapeDB
+    from elspeth.web.coordination.contracts import RecoveryRequiredReason
+    from tests.helpers.checkpoint import remove_recorded_engine_version
+
+    world = await _admitted_world(world_factory)
+    execution = _resume_worker(world, execution_fixture, tmp_path)
+    pipeline_yaml, _owner = _leaderless_checkpoint(world, execution, tmp_path)
+    run_id = str(world.run_id)
+    with LandscapeDB.from_url(world.landscape_url, create_tables=False) as db:
         remove_recorded_engine_version(db, run_id)
 
     with patch.object(RecoveryManager, "get_resume_point", autospec=True, side_effect=RecoveryManager.get_resume_point) as get_point:

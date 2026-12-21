@@ -23,7 +23,7 @@ from elspeth.core.landscape.transaction_ownership import require_no_active_trans
 from elspeth.core.payload_ledger.publication import SourceLoadDeclaration
 from elspeth.core.payload_ledger.runtime import RunPayloadPublication, RunPayloadStore
 
-SOURCE_SNAPSHOT_VERSION = 1
+SOURCE_SNAPSHOT_VERSION = 2
 
 
 def _source_output_child(content: bytes, expected_hash: str | None) -> str | None:

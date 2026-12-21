@@ -12,7 +12,6 @@ import csv
 import enum
 import hashlib
 import io
-import itertools
 import json
 import time
 from collections.abc import Iterator, Mapping
@@ -53,6 +52,7 @@ from elspeth.plugins.infrastructure.text_decoding import (
     escaped_line_to_bytes,
     line_byte_codec_from_head,
 )
+from elspeth.plugins.sources._csv_records import CSVRecordReader, CSVSizeError
 from elspeth.plugins.sources._schema_admission import admit_source_row
 from elspeth.plugins.sources.field_normalization import (
     ExternalHeaderError,
@@ -407,7 +407,7 @@ class AzureBlobSource(BaseSource):
     name = "azure_blob"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:0b88dc487678b44c"
+    source_file_hash: str | None = "sha256:848ec25cbb95a5f9"
     config_model = AzureBlobSourceConfig
 
     usage_when_to_use: str = (
@@ -754,26 +754,11 @@ class AzureBlobSource(BaseSource):
         # Header-level quarantine previews must never carry lone surrogates.
         blob_preview = "".join("\ufffd" if contains_escaped_bytes(char) else char for char in text_data[:200])
 
-        # Physical lines consumed by the record csv.reader is assembling; the
-        # reader pulls lines on demand, so after each next() this holds
-        # exactly that record's text.
-        record_lines: list[str] = []
-
-        def _tracked_lines() -> Iterator[str]:
-            for line in io.StringIO(text_data):
-                record_lines.append(line)
-                yield line
-
-        # Parse CSV row-by-row using csv.reader for per-row error handling.
-        # This allows quarantining individual bad rows instead of the entire file.
-        # strict=True is required (matching CSVSource) so malformed quoting fails at
-        # the source boundary with a csv.Error — without it, data after a closing
-        # quote is silently merged into adjacent fields and a field-count-preserving
-        # corrupt row passes through with no quarantine and no audit record.
-        reader = csv.reader(_tracked_lines(), delimiter=delimiter, strict=True)
-
-        # Track a peeked first data row (used for headerless CSV with no schema)
-        first_data_row: list[str] | None = None
+        # Preserve StringIO's LF framing and raw text for undecodable-byte
+        # evidence without retaining an unbounded list of physical lines.
+        piece_size = 64 * 1024
+        pieces = (text_data[start : start + piece_size] for start in range(0, len(text_data), piece_size))
+        reader = CSVRecordReader(pieces, delimiter=delimiter, lf_only=True)
 
         # Determine headers
         if has_header:
@@ -825,7 +810,7 @@ class AzureBlobSource(BaseSource):
                     )
                 return
 
-            if contains_escaped_bytes("".join(record_lines)):
+            if contains_escaped_bytes(reader.raw_record):
                 yield from _quarantine_undecodable_file(
                     f"Failed to decode CSV blob header as {encoding}: undecodable bytes in the header record"
                 )
@@ -905,20 +890,15 @@ class AzureBlobSource(BaseSource):
             else:
                 self._contract_builder = ContractBuilder(initial_contract)
 
-        # Process data rows with per-row error handling.
-        # csv.Error can corrupt parser state, so we stop on csv.Error (matching CSVSource).
-        # Column count mismatches quarantine the individual row and continue.
-        # If first_data_row was peeked (headerless, no schema), process it first.
-        row_source: Iterator[list[str]] = itertools.chain([first_data_row], reader) if first_data_row is not None else reader
         row_count = 0
         while True:
-            record_lines.clear()
             try:
                 # next(..., sentinel) makes end-of-file ordinary control flow;
                 # the csv.Error boundary handler below still fires on bad CSV.
-                values = next(row_source, _ROW_EXHAUSTED)
+                values = next(reader, _ROW_EXHAUSTED)
             except csv.Error as e:
-                # csv.Error can leave parser in corrupted state — stop processing
+                # Only a size refusal certifies a complete logical record.
+                drained = isinstance(e, CSVSizeError)
                 row_count += 1
                 physical_line = reader.line_num
                 raw_row = {
@@ -926,11 +906,9 @@ class AzureBlobSource(BaseSource):
                     "__line_number__": str(physical_line),
                     "__row_number__": str(row_count),
                 }
-                error_msg = (
-                    f"CSV parse error at line {physical_line}: {e}. "
-                    f"Stopping blob processing — csv.Error can corrupt parser state, "
-                    f"making subsequent rows untrustworthy."
-                )
+                error_msg = f"CSV parse error at line {physical_line}: {e}."
+                if not drained:
+                    error_msg += " Stopping blob processing — csv.Error can corrupt parser state, making subsequent rows untrustworthy."
                 ctx.record_validation_error(
                     row=raw_row,
                     error=error_msg,
@@ -944,6 +922,8 @@ class AzureBlobSource(BaseSource):
                         destination=self._on_validation_failure,
                         source_row_index=row_count - 1,
                     )
+                if drained:
+                    continue
                 break
 
             if values is _ROW_EXHAUSTED:
@@ -958,10 +938,9 @@ class AzureBlobSource(BaseSource):
 
             # Undecodable bytes — quarantine this record only, with its exact
             # raw bytes (mirrors _load_jsonl), and keep reading.
-            raw_record = "".join(record_lines)
+            raw_record = reader.raw_record
             if contains_escaped_bytes(raw_record):
-                record_start_line = physical_line - len(record_lines) + 1
-                raw_bytes = escaped_line_to_bytes(raw_record.rstrip("\r\n"), line_codec, line_number=record_start_line)
+                raw_bytes = escaped_line_to_bytes(raw_record, line_codec, line_number=reader.start_line)
                 raw_row = {
                     "__raw_bytes_hex__": raw_bytes.hex(),
                     "__line_number__": str(physical_line),
@@ -1006,7 +985,7 @@ class AzureBlobSource(BaseSource):
                     )
                 continue
 
-            # Build row dict — csv.reader returns strings, matching dtype=str behavior
+            # Build row dict from the decoded string cells.
             row = dict(zip(headers, values, strict=True))
             yield from self._validate_and_yield(row, ctx, source_row_index=row_count - 1)
 
