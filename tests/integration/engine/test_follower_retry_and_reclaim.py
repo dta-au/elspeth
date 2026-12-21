@@ -45,7 +45,7 @@ from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.errors import FrameworkBugError, OrchestrationInvariantError
 from elspeth.contracts.identity import TokenInfo
 from elspeth.contracts.plugin_context import PluginContext
-from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkStatus
+from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkItem, TokenWorkStatus
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.core.canonical import stable_hash
 from elspeth.core.config import ElspethSettings
@@ -138,7 +138,7 @@ class _ScriptedTransform(BaseTransform):
     name = "scripted_retry_transform"
     determinism = Determinism.DETERMINISTIC
     input_schema: ClassVar[type[PluginSchema]] = _TestSchema
-    output_schema: ClassVar[type[PluginSchema]] = _TestSchema
+    output_schema: type[PluginSchema] = _TestSchema
 
     def __init__(
         self,
@@ -176,7 +176,7 @@ class _RenderTransform(BaseTransform):
     name = "follower_render_transform"
     determinism = Determinism.DETERMINISTIC
     input_schema: ClassVar[type[PluginSchema]] = _TestSchema
-    output_schema: ClassVar[type[PluginSchema]] = _TestSchema
+    output_schema: type[PluginSchema] = _TestSchema
 
     def __init__(self, *, input_connection: str, on_success: str) -> None:
         super().__init__({"schema": {"mode": "observed"}})
@@ -205,6 +205,7 @@ class _Run:
     graph: Any
     transforms: list[BaseTransform]
     token_id: str
+    initial_work: TokenWorkItem
 
     @property
     def run_id(self) -> str:
@@ -347,7 +348,13 @@ def _begin_run(
     db = LandscapeDB(db_url if db_url is not None else f"sqlite:///{tmp_path / 'audit.db'}")
     payload_store = FilesystemPayloadStore(tmp_path / "payloads")
     factory = make_factory(db, payload_store=payload_store)
-    run = factory.run_lifecycle.begin_run(config={}, canonical_version="v1", leader_worker_id=f"retry-leader:{uuid4().hex}")
+    run = factory.run_lifecycle.begin_run(
+        config={},
+        canonical_version="v1",
+        leader_worker_id=f"retry-leader:{uuid4().hex}",
+        openrouter_catalog_sha256="0" * 64,
+        openrouter_catalog_source="bundled",
+    )
     leader = leader_coordination_token(factory, run.run_id)
 
     def rotate_the_in_flight_lease(run_id: str) -> None:
@@ -390,7 +397,7 @@ def _begin_run(
         source_ids["orders"], 0, data, source_row_index=0, ingest_sequence=0, coordination_token=leader
     )
     factory.execution.record_completed_node_state(token.token_id, source_ids["orders"], 0, data, data, 0.0, coordination_token=leader)
-    factory.scheduler.enqueue_ready(
+    initial_work = factory.scheduler.enqueue_ready(
         token_id=token.token_id,
         row_id=row.row_id,
         node_id=first_node,
@@ -409,6 +416,18 @@ def _begin_run(
         graph=graph,
         transforms=transforms,
         token_id=token.token_id,
+        initial_work=initial_work,
+    )
+
+
+def _assert_retry_handoff(run: _Run) -> None:
+    """The old worker can observe its loss before the producer checks the retry."""
+    assert any(event["event_type"] == SchedulerEventType.LEASE_LOST.value for event in _scheduler_events(run.db, run.run_id))
+    work = run.initial_work
+    assert run.factory.scheduler.reads.can_relinquish_pending(
+        run_id=run.run_id,
+        caller_owner=run.leader.worker_id,
+        pending={work.work_item_id: (work.token_id, work.row_id, work.node_id)},
     )
 
 
@@ -468,6 +487,7 @@ def scenario_follower_reclaim_after_an_in_claim_retry(tmp_path: Path, reclaimer:
     assert run.work_items() == [(TokenWorkStatus.PENDING_SINK.value, 2, "output", "success")]
     assert run.transform_errors() == []
     assert transform.calls == 3
+    _assert_retry_handoff(run)
 
 
 def test_the_leader_reclaiming_a_rotated_follower_item_completes_it(tmp_path: Path) -> None:
@@ -484,6 +504,7 @@ def scenario_leader_reclaims_a_rotated_follower_item(tmp_path: Path, *, db_url: 
     assert [result.token.token_id for result in results] == [run.token_id]
     assert run.node_states(transform) == [(0, "failed"), (1, "open"), (2, "completed")]
     assert run.work_items() == [(TokenWorkStatus.PENDING_SINK.value, 2, "output", "success")]
+    _assert_retry_handoff(run)
 
 
 # ---------------------------------------------------------------------------

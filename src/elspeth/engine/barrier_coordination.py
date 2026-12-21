@@ -693,8 +693,13 @@ class BarrierIntakeCoordinator:
             # this leader's own pass). MUST NOT re-feed memory (§C.4 row 6a).
             return None
         self._aggregation_executor.accept_adopted_row(node_id, token, accept_time=arrived_monotonic)
+        # This is the single acceptance shared by leader and follower
+        # arrivals. A BLOCKED claim alone is not yet a batch member.
+        buffered = RowResult(token=token, final_data=token.row_data, outcome=None, path=TerminalPath.BUFFERED)
         disposition = self._fire_ready_aggregation(node_id, ctx)
-        return disposition if disposition is not None else BarrierIntakeDisposition(kind=BarrierIntakeDispositionKind.HELD)
+        if disposition is None:
+            return BarrierIntakeDisposition(kind=BarrierIntakeDispositionKind.HELD, results=(buffered,))
+        return replace(disposition, results=(buffered, *disposition.results))
 
     def _fire_ready_aggregation(self, node_id: NodeID, ctx: PluginContext) -> BarrierIntakeDisposition | None:
         """Run one admitted trigger; a fire stopped by shutdown stays owed."""

@@ -555,6 +555,24 @@ def test_recovery_drain_recovers_parked_pending_sinks_before_claiming_ready() ->
     assert status == TokenWorkStatus.TERMINAL.value
 
 
+def test_eof_claims_all_ready_continuations_without_recovering_pending_sinks() -> None:
+    processor, spy, setup, clock = _build(lease_owner=LEADER_OWNER, bind_leader_token=True)
+    _register_worker(setup, CRASHED_OWNER)
+    parked, _ = _park_pending_sink(setup, spy, clock, sequence=0)
+    ready = [_enqueue_ready(setup, spy, clock, sequence=i) for i in (1, 2)]
+
+    def fake_process(**kwargs: Any) -> tuple[RowResult, list[Any]]:
+        return _dropped_result(kwargs["token"]), []
+
+    spy.calls.clear()
+    with patch.object(processor, "_process_single_token", new=fake_process):
+        results = processor.drain_ready_continuations(_ctx(setup))
+
+    assert [result.token.token_id for result in results] == [token.token_id for _, token in ready]
+    assert "claim_pending_sink" not in spy.verbs()
+    assert _row_status(setup, parked)[0] == TokenWorkStatus.PENDING_SINK.value
+
+
 def test_recovery_drain_requires_token_before_lease_recovery() -> None:
     """A tokenless leader cannot construct a processor or reach recovery."""
     with pytest.raises(OrchestrationInvariantError, match="requires leadership authority"):

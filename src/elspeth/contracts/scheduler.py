@@ -42,6 +42,36 @@ class SchedulerEventType(StrEnum):
     RESUME_REQUEUE_FAILED = "resume_requeue_failed"
 
 
+FOLLOWER_RESULT_PAIRS = frozenset(
+    {
+        (TerminalOutcome.SUCCESS, TerminalPath.GATE_DISCARDED),
+        (TerminalOutcome.SUCCESS, TerminalPath.FILTER_DROPPED),
+        (TerminalOutcome.FAILURE, TerminalPath.GATE_ERROR_DISCARDED),
+        (TerminalOutcome.FAILURE, TerminalPath.QUARANTINED_AT_SOURCE),
+        (TerminalOutcome.FAILURE, TerminalPath.UNROUTED),
+        (TerminalOutcome.TRANSIENT, TerminalPath.FORK_PARENT),
+        (TerminalOutcome.TRANSIENT, TerminalPath.EXPAND_PARENT),
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class FollowerResultFact:
+    """One follower's sinkless live result, bound to its disposition event."""
+
+    outcome: TerminalOutcome
+    path: TerminalPath
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.outcome, TerminalOutcome) or not isinstance(self.path, TerminalPath):
+            raise TypeError("Follower result requires a TerminalOutcome and TerminalPath")
+        if (self.outcome, self.path) not in FOLLOWER_RESULT_PAIRS:
+            raise ValueError(f"Unsupported follower result ({self.outcome!r}, {self.path!r})")
+
+    def event_context(self) -> dict[str, str]:
+        return {"follower_outcome": self.outcome.value, "follower_path": self.path.value}
+
+
 @dataclass(frozen=True, slots=True)
 class SourceIngestSpec:
     """Source identity and detached data for one atomic scheduler ingest."""
@@ -206,6 +236,9 @@ class TokenWorkItem:
     barrier_adopted_epoch: int | None = None
 
 
+BARRIER_EMISSION_ATTEMPT = 1
+
+
 @dataclass(frozen=True, slots=True)
 class BarrierEmission:
     """One output emitted by an atomic barrier completion (``complete_barrier``).
@@ -249,7 +282,7 @@ class BarrierEmission:
     coalesce_name: str | None = None
     row_union_name: str | None = None
     collector_name: str | None = None
-    attempt: int = 1
+    attempt: int = BARRIER_EMISSION_ATTEMPT
 
     def __post_init__(self) -> None:
         require_int(self.attempt, "attempt", min_value=1)

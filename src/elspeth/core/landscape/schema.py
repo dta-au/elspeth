@@ -1299,6 +1299,16 @@ Index(
     scheduler_events_table.c.work_item_id,
     scheduler_events_table.c.seq,
 )
+# A failed claim is linked to its successor by attempt, since requeue
+# changes the work ID. Only retries need an entry in this index.
+Index(
+    "ix_scheduler_events_requeue",
+    scheduler_events_table.c.run_id,
+    scheduler_events_table.c.token_id,
+    scheduler_events_table.c.from_attempt,
+    sqlite_where=scheduler_events_table.c.event_type == SchedulerEventType.RESUME_REQUEUE_FAILED.value,
+    postgresql_where=scheduler_events_table.c.event_type == SchedulerEventType.RESUME_REQUEUE_FAILED.value,
+)
 
 # === Multi-worker run coordination (epoch 21, ADR-030) ===
 

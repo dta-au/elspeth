@@ -26,6 +26,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
@@ -92,7 +93,7 @@ from elspeth.engine.orchestrator.cleanup import cleanup_plugins
 from elspeth.engine.orchestrator.graph_wiring import build_source_id_map, load_edge_map
 from elspeth.engine.orchestrator.heartbeat import RunHeartbeatThread
 from elspeth.engine.orchestrator.implementation_compatibility import check_implementation_compatibility
-from elspeth.engine.orchestrator.leader_drain import run_end_of_input_barrier_flush
+from elspeth.engine.orchestrator.leader_drain import drain_late_work_to_sinks, make_peer_drain, run_end_of_input_barrier_flush
 from elspeth.engine.orchestrator.outcomes import (
     accumulate_row_outcomes,
     handle_coalesce_timeouts,
@@ -125,7 +126,7 @@ from elspeth.engine.retry import RetryManager
 
 if TYPE_CHECKING:
     from elspeth.contracts.payload_store import PayloadStore
-    from elspeth.contracts.scheduler import CollectorGroupAwaitingVerdict
+    from elspeth.contracts.scheduler import CollectorGroupAwaitingVerdict, FollowerResultFact
     from elspeth.core.checkpoint import CheckpointManager
     from elspeth.core.checkpoint.recovery import RecoveryManager
     from elspeth.core.config import ElspethSettings
@@ -321,6 +322,7 @@ def run_resume_processing_loop(
         # intake -> trigger evaluation -> flush loop until no BLOCKED barrier
         # holds or owed escalations remain (same helper as _post_source_iteration_work).
         run_end_of_input_barrier_flush(
+            peer_drain=loop_ctx.peer_drain,
             config=config,
             processor=processor,
             ctx=ctx,
@@ -1025,6 +1027,7 @@ class ResumeCoordinator:
         finalization = RunFinalization()
         _heartbeat: RunHeartbeatThread | None = None
         resume_failure_counter_baseline: ExecutionCounters | None = None
+        prior_follower_results: Counter[FollowerResultFact] = Counter()
         trace_stack = ExitStack()
         caller_authority = CallerAuthorityGuard(check_coordination_latch)
 
@@ -1040,6 +1043,9 @@ class ResumeCoordinator:
                 caller_authority.check()
 
             check_combined_coordination_latch()
+            # Interrupted counts are attempt-local. Take a bounded histogram
+            # under the acquired seat before this leader starts processing.
+            prior_follower_results.update(factory.scheduler.reads.follower_results(run_id=run_id))
             # The token reaches each fenced collaborator by value (ADR-048 §3).
             resume_checkpoint_id = resume_point.checkpoint.checkpoint_id
             shutdown_ctx = nullcontext(shutdown_event) if shutdown_event is not None else shutdown_handler_context()
@@ -1233,7 +1239,13 @@ class ResumeCoordinator:
                 if isinstance(exc, GracefulShutdownError):
                     with best_effort("Interrupted ceremony on resume", run_id=run_id):
                         self._ceremony.emit_interrupted_ceremony(
-                            run_id, factory, exc, resume_start_time, finalization=finalization, coordination_token=coordination_token
+                            run_id,
+                            factory,
+                            exc,
+                            resume_start_time,
+                            finalization=finalization,
+                            coordination_token=coordination_token,
+                            prior_follower_results=prior_follower_results,
                         )
                 else:
                     failed_result = None
@@ -1338,6 +1350,7 @@ class ResumeCoordinator:
                 coalesce_executor=run_ctx.coalesce_executor,
                 coalesce_node_map=run_ctx.coalesce_node_map,
             )
+            loop_ctx.peer_drain = make_peer_drain(loop_ctx, shutdown_event, check_coordination_latch)
             preflight_retry_manager = RetryManager(
                 RuntimeRetryConfig.from_settings(settings.retry if settings is not None else RetrySettings())
             )
@@ -1463,20 +1476,37 @@ class ResumeCoordinator:
                 )
 
                 # 4. Flush + write sinks with checkpoint advancement
-                self._sink_flush.flush_and_write_sinks(
-                    factory,
-                    run_id,
-                    loop_ctx,
-                    artifacts.sink_id_map,
-                    artifacts.edge_map,
-                    interrupted,
-                    on_token_written_factory=self._checkpoints.make_checkpoint_after_sink_factory(
-                        run_ctx.processor, coordination_token=coordination_token
-                    ),
-                    scheduler_terminalizer=run_ctx.processor,
-                    check_coordination_latch=check_coordination_latch,
-                    coordination_token=coordination_token,
+                checkpoint_after_sink = self._checkpoints.make_checkpoint_after_sink_factory(
+                    run_ctx.processor, coordination_token=coordination_token
                 )
+
+                def flush_sinks(interrupted_by_shutdown: bool) -> None:
+                    self._sink_flush.flush_and_write_sinks(
+                        factory,
+                        run_id,
+                        loop_ctx,
+                        artifacts.sink_id_map,
+                        artifacts.edge_map,
+                        interrupted_by_shutdown,
+                        on_token_written_factory=checkpoint_after_sink,
+                        scheduler_terminalizer=run_ctx.processor,
+                        check_coordination_latch=check_coordination_latch,
+                        coordination_token=coordination_token,
+                    )
+
+                flush_sinks(interrupted)
+                # A follower may park a sink after the initial recovery pass.
+                # Drain only after the first write consumed the leader's groups.
+                if not interrupted:
+                    loop_ctx.peer_drain.drain_pending_sink_work(
+                        lambda: drain_late_work_to_sinks(
+                            processor=loop_ctx.processor,
+                            ctx=loop_ctx.ctx,
+                            counters=loop_ctx.counters,
+                            pending_tokens=loop_ctx.pending_tokens,
+                            flush_sinks=flush_sinks,
+                        )
+                    )
 
                 if not interrupted and loop_ctx.ctx.run_mode is not RunMode.LIVE:
                     source_run_id = loop_ctx.ctx.replay_from

@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from elspeth.contracts.types import CoalesceName, GateName, NodeID, SinkName
     from elspeth.core.landscape.factory import RecorderFactory
     from elspeth.engine.coalesce_executor import CoalesceExecutor
+    from elspeth.engine.orchestrator.leader_follower_drain import LeaderFollowerDrain
     from elspeth.engine.orchestrator.ports import RowProcessorHandle
     from elspeth.engine.orchestrator.types import ExecutionCounters, PipelineConfig
 
@@ -132,6 +133,7 @@ class LoopContext:
     agg_transform_lookup: Mapping[str, AggNodeEntry]
     coalesce_executor: CoalesceExecutor | None
     coalesce_node_map: Mapping[CoalesceName, NodeID]
+    peer_drain: LeaderFollowerDrain | None = None
 
     def __post_init__(self) -> None:
         freeze_fields(self, "agg_transform_lookup", "coalesce_node_map")

@@ -41,6 +41,7 @@ from elspeth.engine.admission import record_work_prevented, shutdown_requested, 
 from elspeth.engine.executors.replay_sink_effect import verify_virtual_sink_members
 from elspeth.engine.orchestrator.aggregation import flush_remaining_aggregation_buffers
 from elspeth.engine.orchestrator.cleanup import cleanup_plugins
+from elspeth.engine.orchestrator.counter_classification import TERMINAL_PAIR_COUNTER_EFFECTS, apply_counter_increments
 from elspeth.engine.orchestrator.leader_follower_drain import LeaderFollowerDrain
 from elspeth.engine.orchestrator.outcomes import accumulate_row_outcomes, flush_coalesce_pending, flush_row_union_pending
 from elspeth.engine.orchestrator.run_state import LoopContext, LoopResult, _RunFailedWithPartialResultError
@@ -82,6 +83,45 @@ if TYPE_CHECKING:
         [RecorderFactory, str, PipelineConfig, ExecutionGraph, CoordinationToken],
         GraphArtifacts,
     ]
+
+
+def make_peer_drain(
+    loop_ctx: LoopContext,
+    shutdown_event: threading.Event | None,
+    check_coordination_latch: Callable[[], None] | None,
+) -> LeaderFollowerDrain:
+    """Share one peer wait budget across EOF and finalization, including on resume."""
+    run_id = loop_ctx.processor.run_id
+
+    def _shutdown_during_wait() -> GracefulShutdownError:
+        """Build the canonical INTERRUPTED signal from the live counters.
+
+        A SIGINT observed while waiting on / draining peer work must surface
+        the same resumable GracefulShutdownError the source loop and sink
+        flush raise (counter-bearing, run_id-scoped), not a bare message.
+        """
+        # Peers still hold claims, or decided rows still await a
+        # sink: the stop keeps this leader from finishing them.
+        record_work_prevented(loop_ctx.processor.work_prevented)
+        _c = loop_ctx.counters
+        return GracefulShutdownError(
+            rows_processed=_c.rows_processed,
+            run_id=run_id,
+            rows_succeeded=_c.rows_succeeded,
+            rows_failed=_c.rows_failed,
+            rows_quarantined=_c.rows_quarantined,
+            rows_routed_success=_c.rows_routed_success,
+            rows_routed_failure=_c.rows_routed_failure,
+            routed_destinations=dict(_c.routed_destinations),
+        )
+
+    return LeaderFollowerDrain(
+        processor=loop_ctx.processor,
+        run_id=run_id,
+        shutdown_event=shutdown_event,
+        check_coordination_latch=check_coordination_latch,
+        make_shutdown_error=_shutdown_during_wait,
+    )
 
 
 class LeaderDrainCoordinator:
@@ -196,6 +236,8 @@ class LeaderDrainCoordinator:
 
         cleanup_pending_exc: BaseException | None = None
         try:
+            _leader_follower_drain = make_peer_drain(loop_ctx, shutdown_event, check_coordination_latch)
+            loop_ctx.peer_drain = _leader_follower_drain
             # 3. Source + Process phase. This is sequential multi-source ingest:
             # each declared source is iterated in turn with the active
             # ``SourceProtocol`` passed explicitly into the loop.
@@ -228,59 +270,7 @@ class LeaderDrainCoordinator:
             if loop_result is None:
                 raise OrchestrationInvariantError("Pipeline has no sources to process")
 
-            # 4b-pre. ADR-030 multi-worker: BEFORE checking for unresolved scheduler
-            # work, wait for peer followers to finish any in-flight LEASED items.
-            # A follower that claimed an item just before the leader's source loop
-            # exited will still hold a LEASED row (pending_sink_name IS NULL) that
-            # has_unresolved_scheduler_work() counts as unresolved.  Waiting here
-            # ensures followers complete their claims (LEASED → PENDING_SINK) before
-            # the invariant check fires.  In the single-worker case,
-            # has_peer_active_leases() returns False immediately and the loop is
-            # skipped.
-            #
-            # The wait is BOUNDED by the active item lease plus the stall budget:
-            # a live peer gets the full lease window to finish legitimate work,
-            # while a wedged-but-alive peer that keeps its lease refreshed must
-            # not hang a deposed/interrupted leader forever.
-            # Each iteration also (a) honours the in-scope shutdown_event (SIGINT)
-            # and check_coordination_latch (epoch deposition) so the leader can break
-            # out, and (b) drives lease maintenance so a peer that DIED mid-lease is
-            # actively reaped to READY within the liveness window rather than waiting
-            # out the full item TTL.  On timeout we fall through to the existing
-            # has_unresolved_scheduler_work raise, which names the still-leased peers.
-            def _shutdown_during_wait() -> GracefulShutdownError:
-                """Build the canonical INTERRUPTED signal from the live counters.
-
-                A SIGINT observed while waiting on / draining peer work must surface
-                the same resumable GracefulShutdownError the source loop and sink
-                flush raise (counter-bearing, run_id-scoped), not a bare message.
-                """
-                # Peers still hold claims, or decided rows still await a
-                # sink: the stop keeps this leader from finishing them.
-                record_work_prevented(loop_ctx.processor.work_prevented)
-                _c = loop_ctx.counters
-                return GracefulShutdownError(
-                    rows_processed=_c.rows_processed,
-                    run_id=run_id,
-                    rows_succeeded=_c.rows_succeeded,
-                    rows_failed=_c.rows_failed,
-                    rows_quarantined=_c.rows_quarantined,
-                    rows_routed_success=_c.rows_routed_success,
-                    rows_routed_failure=_c.rows_routed_failure,
-                    routed_destinations=dict(_c.routed_destinations),
-                )
-
-            _leader_follower_drain = LeaderFollowerDrain(
-                processor=loop_ctx.processor,
-                run_id=run_id,
-                shutdown_event=shutdown_event,
-                check_coordination_latch=check_coordination_latch,
-                make_shutdown_error=_shutdown_during_wait,
-            )
-
-            if not loop_result.interrupted:
-                _leader_follower_drain.wait_for_peer_leases()
-
+            # EOF has waited for peer producers and drained their READY children.
             if not loop_result.interrupted and loop_ctx.processor.has_unresolved_scheduler_work():
                 active_work = "; ".join(loop_ctx.processor.summarize_unresolved_scheduler_work()) or "<unknown>"
                 raise OrchestrationInvariantError(
@@ -384,6 +374,11 @@ class LeaderDrainCoordinator:
             #    raises before this post-sink call site.
             factory.data_flow.sweep_deferred_invariants_or_crash(run_id)
 
+            # Only the fresh leader builds live counters from scratch. A
+            # resumed run already derives cumulative counters from the audit.
+            for fact in factory.scheduler.reads.follower_results(run_id=run_id):
+                apply_counter_increments(loop_ctx.counters, TERMINAL_PAIR_COUNTER_EFFECTS[(fact.outcome, fact.path)])
+
             # 5. Final progress + PROCESS phase completion — AFTER sink writes
             # so these events reflect concrete, durable results. On shutdown,
             # flush_and_write_sinks raises GracefulShutdownError before we
@@ -481,6 +476,7 @@ def _record_cut_end_of_input_pass(processor: EndOfInputBarrierProcessorPort) -> 
 
 def run_end_of_input_barrier_flush(
     *,
+    peer_drain: LeaderFollowerDrain | None = None,
     config: PipelineConfig,
     processor: EndOfInputBarrierProcessorPort,
     ctx: PluginContext,
@@ -496,10 +492,9 @@ def run_end_of_input_barrier_flush(
     resume-recovered pending sinks, which legitimately stay LEASED until the
     later sink write) — otherwise a still-in-flight work item could deposit a
     barrier arrival AFTER the "final" batch flushed, silently splitting it.
-    At N=1 the predicate is trivially satisfied when the drain returns, so a
-    non-quiescent journal here is a scheduler bug and is refused loudly; the
-    multi-worker "leader waits, claiming what it can" loop lands with the
-    worker-pool slices (4/5).
+    A peer may still own an earlier claim or take a continuation emitted by
+    this flush. Wait within the shared lease budget and repeat intake before
+    forcing any subsequent barrier.
 
     Step 3 — loop ``{ journal-first intake -> trigger evaluation
     (END_OF_SOURCE) -> flush }`` until no BLOCKED barrier holds remain and
@@ -516,15 +511,19 @@ def run_end_of_input_barrier_flush(
     """
     row_union_executor = processor.row_union_executor
     collector_executor = processor.collector_executor
-    if not config.aggregation_settings and coalesce_executor is None and row_union_executor is None and collector_executor is None:
+    has_barriers = bool(config.aggregation_settings) or any(
+        executor is not None for executor in (coalesce_executor, row_union_executor, collector_executor)
+    )
+    if not has_barriers and peer_drain is None:
         return
     if shutdown_requested(ctx.shutdown_event):
         _record_cut_end_of_input_pass(processor)
         return
 
-    unquiesced = processor.count_unquiesced_scheduler_work()
-    if unquiesced:
+    def refuse_flush(unquiesced: int) -> None:
         summary = "; ".join(processor.summarize_unquiesced_scheduler_work()) or "<unknown>"
+        if not has_barriers:
+            raise OrchestrationInvariantError(f"Run '{processor.run_id}' left non-terminal scheduler work after peer wait: {summary}.")
         raise OrchestrationInvariantError(
             f"End-of-input barrier flush refused for run '{processor.run_id}': {unquiesced} journal work "
             "item(s) could still deposit new barrier arrivals (ADR-030 §D step 2 requires zero READY and "
@@ -532,11 +531,37 @@ def run_end_of_input_barrier_flush(
             f"unquiesced work: {summary}."
         )
 
+    unquiesced = processor.count_unquiesced_scheduler_work()
+    if unquiesced and peer_drain is None:
+        refuse_flush(unquiesced)
+
+    # A quiescent journal stays quiescent until a drain can publish more
+    # claims. Snapshot only after the initial, unconditional journal check
+    # so inherited work and claims outside the local pending map count too.
+    generation = processor.scheduler_drain_generation if peer_drain is not None else None
+
+    def drain_ran() -> bool:
+        return generation is not None and generation != processor.scheduler_drain_generation
+
     flush_iteration_bound = config.escalation_fixpoint_bound
     coalesce_nodes = dict(coalesce_node_map)
     for _ in range(flush_iteration_bound):
         if shutdown_requested(ctx.shutdown_event):
             _record_cut_end_of_input_pass(processor)
+            return
+        if drain_ran():
+            generation = processor.scheduler_drain_generation
+            unquiesced = processor.count_unquiesced_scheduler_work()
+        if unquiesced:
+            if peer_drain is None or not peer_drain.wait_for_peer_leases():
+                refuse_flush(unquiesced)
+            unquiesced = processor.count_unquiesced_scheduler_work()
+            if unquiesced:
+                # A peer can leave READY children or be reaped to READY.
+                # Recheck the journal before forcing any barrier.
+                accumulate_row_outcomes(processor.drain_ready_continuations(ctx), counters, pending_tokens)
+                continue
+        if not has_barriers:
             return
         # §E.2 intake: adopt anything deposited by the final drains (and, on
         # the takeover path, inherited intake-pending rows), release late
@@ -548,6 +573,8 @@ def run_end_of_input_barrier_flush(
             _record_cut_end_of_input_pass(processor)
             return
 
+        if drain_ran():
+            continue
         if config.aggregation_settings:
             flush_result = flush_remaining_aggregation_buffers(
                 config=config,
@@ -559,6 +586,10 @@ def run_end_of_input_barrier_flush(
             if shutdown_requested(ctx.shutdown_event):
                 _record_cut_end_of_input_pass(processor)
                 return
+            if drain_ran():
+                # A release can suspend a multi-node sweep pending intake.
+                # Enforce empty buffers on the next uninterrupted sweep.
+                continue
 
             # TERMINAL GUARANTEE: After end-of-source flush, all aggregation
             # buffers must be empty. Any remaining tokens would be silently
@@ -592,6 +623,8 @@ def run_end_of_input_barrier_flush(
                 _record_cut_end_of_input_pass(processor)
                 return
 
+        if drain_ran():
+            continue
         if row_union_executor is not None:
             flush_row_union_pending(
                 row_union_executor=row_union_executor,
@@ -603,6 +636,8 @@ def run_end_of_input_barrier_flush(
                 _record_cut_end_of_input_pass(processor)
                 return
 
+        if drain_ran():
+            continue
         # No collector flush arm, by design (spec §5): a collector closes on
         # end_of_group only — it has no timeout and nothing to force at EOF.
         # Every buffered member holds a BLOCKED row, so an unsettled group
@@ -620,7 +655,7 @@ def run_end_of_input_barrier_flush(
                 accumulate_row_outcomes(intake_results, counters, pending_tokens)
             # The flush above can itself fail a group whose verdict still has
             # to reach an enclosing closer; the next round's intake carries it.
-            if not processor.has_blocked_barrier_work() and not processor.owes_escalation():
+            if not drain_ran() and not processor.has_blocked_barrier_work() and not processor.owes_escalation():
                 return
 
     collector_detail = ""

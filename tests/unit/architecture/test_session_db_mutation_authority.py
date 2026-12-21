@@ -6319,6 +6319,35 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         1,
         None,
     ),
+    # The three peer queries read the scheduler journal under the same
+    # shared-connection lock as the status checks. None exposes a connection.
+    WriterIdentity(
+        "src/elspeth/core/landscape/scheduler/read_model.py",
+        "SchedulerReadModel.follower_results",
+        "<non-session-write-connection>",
+        "write_connection",
+        "1426b200b055384e",
+        1,
+        None,
+    ),
+    WriterIdentity(
+        "src/elspeth/core/landscape/scheduler/read_model.py",
+        "SchedulerReadModel.peer_producer_owners",
+        "<non-session-write-connection>",
+        "write_connection",
+        "8911216a3fbd8681",
+        1,
+        None,
+    ),
+    WriterIdentity(
+        "src/elspeth/core/landscape/scheduler/read_model.py",
+        "SchedulerReadModel.can_relinquish_pending",
+        "<non-session-write-connection>",
+        "write_connection",
+        "049fa5999b390923",
+        1,
+        None,
+    ),
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/read_model.py",
         "SchedulerReadModel.count_ready_in_set",
@@ -6333,7 +6362,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "SchedulerReadModel.count_failed_in_set",
         "<non-session-write-connection>",
         "write_connection",
-        "51f823e60b2dae34",
+        "ef70fbfb919654ee",
         1,
         None,
     ),
@@ -6342,7 +6371,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "SchedulerReadModel.has_peer_owned_work",
         "<non-session-write-connection>",
         "write_connection",
-        "37b90253dbe117d3",
+        "d9bd3a9455dd3f62",
         1,
         None,
     ),
@@ -20726,7 +20755,7 @@ def test_live_connection_domain_classification_is_exact() -> None:
         None,
         connection_escape=True,
     )
-    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 54
+    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 57
     assert export_read_transaction in _REVIEWED_NON_SESSION_CONNECTIONS
     expected_session_reachable: tuple[WriterIdentity, ...] = (
         WriterIdentity(

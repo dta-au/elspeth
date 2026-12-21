@@ -235,7 +235,8 @@ _UNREPORTED_STOP_SITES: dict[tuple[str, str, str], tuple[int, str]] = {
     ("executors/collector.py", "_close_group", "permit refused"): (1, _INSIDE_INTAKE),
     ("executors/aggregation.py", "execute_flush", "permit refused"): (1, _CALLER_CHECKED),
     ("orchestrator/aggregation.py", "check_aggregation_timeouts", "stop check"): (1, _CALLER_CHECKED),
-    ("orchestrator/aggregation.py", "flush_remaining_aggregation_buffers", "stop check"): (1, _CALLER_CHECKED),
+    # Before each node and after adopting continuations from a prior node.
+    ("orchestrator/aggregation.py", "flush_remaining_aggregation_buffers", "stop check"): (2, _CALLER_CHECKED),
     ("processor.py", "handle_timeout_flush", "refusal handler"): (1, _CALLER_CHECKED),
     ("orchestrator/source_iteration.py", "_advance_for_context", "permit refused"): (1, _RAISES_REFUSAL),
     ("orchestrator/source_iteration.py", "admit_source_advance", "permit refused"): (1, _RAISES_REFUSAL),

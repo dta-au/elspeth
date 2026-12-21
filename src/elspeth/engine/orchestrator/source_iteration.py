@@ -447,6 +447,7 @@ class SourceIterationDriver:
             # would resolve shared barriers before later source roots have had
             # a chance to contribute.
             run_end_of_input_barrier_flush(
+                peer_drain=loop_ctx.peer_drain,
                 config=config,
                 processor=processor,
                 ctx=ctx,

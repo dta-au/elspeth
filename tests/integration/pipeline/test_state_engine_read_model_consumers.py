@@ -54,10 +54,14 @@ class _ProcessorSchedulerSpy:
         self.calls.append(("count_active_work", {"run_id": run_id}))
         return self.active
 
-    def peer_active_leases(self, *, run_id: str, caller_owner: str) -> tuple[str, ...]:
+    @property
+    def reads(self) -> _ProcessorSchedulerSpy:
+        return self
+
+    def peer_producer_owners(self, *, run_id: str, caller_owner: str) -> tuple[str, ...]:
         self.calls.append(
             (
-                "peer_active_leases",
+                "peer_producer_owners",
                 {"run_id": run_id, "caller_owner": caller_owner},
             )
         )
@@ -122,7 +126,7 @@ def test_rm06_processor_preserves_peer_owner_order_and_selector_arguments() -> N
     assert _processor(spy).peer_active_lease_owners() == ("worker-z", "worker-a")
     assert spy.calls == [
         (
-            "peer_active_leases",
+            "peer_producer_owners",
             {"run_id": RUN_ID, "caller_owner": "leader-owner"},
         )
     ]
@@ -307,11 +311,9 @@ def _function_node(contract: _ArchitectureContract) -> ast.FunctionDef:
                 "SchedulerDrainCoordinator",
                 "drain_claims",
                 (
-                    "pending_ids = list(pending_items.keys())",
-                    "self._scheduler.count_ready_in_set(run_id=self._run_id, work_item_ids=pending_ids)",
-                    "self._scheduler.count_failed_in_set(run_id=self._run_id, work_item_ids=pending_ids)",
-                    "self._scheduler.has_peer_owned_work(run_id=self._run_id, caller_owner=self._scheduler_lease_owner, work_item_ids=pending_ids)",
-                    "ready_count == 0 and failed_count == 0",
+                    "pending = {work_item_id: (item.token.token_id, item.token.row_id, item.current_node_id) "
+                    "for work_item_id, item in pending_items.items()}",
+                    "if self._scheduler.reads.can_relinquish_pending(run_id=self._run_id, caller_owner=self._scheduler_lease_owner, pending=pending):",
                     "pending_items.clear()",
                 ),
             ),
