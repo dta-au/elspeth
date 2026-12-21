@@ -30,7 +30,9 @@ from elspeth.core.dag.group_bindings import GroupBinding, GroupBindingRegistry
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.group_settlement import FailedGroup
 from elspeth.core.landscape.scheduler import BarrierRestoreReadModel
+from elspeth.core.landscape.scheduler.group_losses import GroupLossRepository
 from elspeth.core.landscape.scheduler.work_items import collector_barrier_key
+from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.engine._error_hash import compute_error_hash
 from elspeth.engine.barrier_coordination import BarrierIntakeCoordinator, BarrierIntakeDispositionKind
 from elspeth.engine.clock import MockClock
@@ -714,7 +716,8 @@ class TestCollectorEnclosingLoss:
     def test_unadopted_all_lost_waits_for_scheduled_sibling(self) -> None:
         coordinator = self._nested_coordinator()
         loss = SimpleNamespace(closer_name="merge_outer", reason="all_members_lost", loss_id="outer-loss")
-        scheduler = Mock()
+        scheduler = Mock(spec=TokenSchedulerRepository)
+        scheduler.group_losses = Mock(spec_set=GroupLossRepository)
         scheduler.adopt_group_losses.side_effect = AssertionError("adopted before scheduled sibling")
         scheduler.list_unadopted_group_losses.return_value = [loss]
         scheduler.group_losses.has_pending_coalesce_sibling.return_value = True

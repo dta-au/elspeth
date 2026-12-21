@@ -455,6 +455,7 @@ def test_raw_reader_gate_controls(expression: str) -> None:
 # belongs to an owned document field or a third-party document model.
 _NON_HTTP_TEXT = {
     "elspeth/contracts/chat_parts.py": {"self": 2, "part": 3},
+    "elspeth/contracts/composer_messages.py": {"self": 3, "block": 1},
     "elspeth/contracts/plugin_assistance.py": {"self": 4},
     "elspeth/contracts/prompt_guard.py": {"self": 1, "part": 3},
     "elspeth/contracts/sink_effects.py": {"self": 12},
@@ -478,9 +479,10 @@ _NON_HTTP_TEXT = {
     },
     "elspeth/web/composer/advisor_prompt_files.py": {"self": 3},
     "elspeth/web/composer/context_budget.py": {"part": 1},
-    "elspeth/web/composer/hint_projection.py": {"hint": 1},
+    "elspeth/web/composer/hint_projection.py": {"hint": 2},
     "elspeth/web/composer/prompt_guard.py": {"part": 6},
     "elspeth/web/composer/prompt_guard_rendering.py": {"part": 1, "unit": 3},
+    "elspeth/web/composer/tools/blobs.py": {"hint": 1},
     "elspeth/web/coordination/identity_authority.py": {"self": 4, "query": 2},
     "elspeth/web/execution/_rendered_pipeline_yaml.py": {"self._source": 1, "self": 2},
     "elspeth/web/sessions/prompt_file_review.py": {"self": 1, "binding": 1},
@@ -508,15 +510,22 @@ def test_text_gate_controls() -> None:
     assert _text_receiver(ast.parse('getattr(response, "content")', mode="eval").body) is None
 
 
+def _text_receivers(tree: ast.Module) -> Counter[str]:
+    return Counter(ast.unparse(receiver) for node in ast.walk(tree) if (receiver := _text_receiver(node)) is not None)
+
+
+def test_text_inventory_rejects_extra_and_substituted_receivers() -> None:
+    reviewed = _NON_HTTP_TEXT["elspeth/web/composer/hint_projection.py"]
+    assert _text_receivers(ast.parse("hint.text, hint.text")) == reviewed
+    assert _text_receivers(ast.parse("hint.text, response.text")) != reviewed
+    assert _text_receivers(ast.parse("hint.text, hint.text, hint.text")) != reviewed
+
+
 def test_http_response_text_inventory() -> None:
     other: dict[str, Counter[str]] = {}
     for path in iter_gate_files(_SRC):
-        relative = path.relative_to(_SRC).as_posix()
-        tree = ast.parse(path.read_bytes())
-        for node in ast.walk(tree):
-            expression = _text_receiver(node)
-            if expression is not None:
-                other.setdefault(relative, Counter())[ast.unparse(expression)] += 1
+        if receivers := _text_receivers(ast.parse(path.read_bytes())):
+            other[path.relative_to(_SRC).as_posix()] = receivers
     assert other == _NON_HTTP_TEXT
 
 
@@ -585,9 +594,58 @@ def _link_reparses(path: Path, tree: ast.Module) -> list[int]:
     return hits
 
 
+# These matches format a DOM anchor or validate a configured CSS selector.
+# Keep both visible to the scanner and require exactly one hit at each site.
+_NON_HTTP_LINK_CALLS = {
+    _SRC / "elspeth/plugins/transforms/web_scrape_markdown.py": ("MarkdownConverter", "convert_a", "_ABSOLUTE_LINK.fullmatch(href)"),
+    _SRC / "elspeth/plugins/transforms/web_scrape_pagination.py": (
+        "PaginationConfig",
+        "_validate_mode",
+        "soupsieve.compile(self.next_link_selector)",
+    ),
+}
+
+
+def _check_link_consumers(path: Path, tree: ast.Module) -> None:
+    hits = _link_reparses(path, tree)
+    if path not in _NON_HTTP_LINK_CALLS:
+        assert not hits, (path, hits)
+        return
+    owner, method, expression = _NON_HTTP_LINK_CALLS[path]
+    reviewed = [
+        call.lineno
+        for cls in tree.body
+        if isinstance(cls, ast.ClassDef) and cls.name == owner
+        for function in cls.body
+        if isinstance(function, ast.FunctionDef) and function.name == method
+        for call in ast.walk(function)
+        if isinstance(call, ast.Call) and ast.unparse(call) == expression
+    ]
+    assert len(reviewed) == 1 and hits == reviewed, (path, hits, reviewed)
+
+
 def test_link_consumers_use_owned_parse() -> None:
+    remaining = set(_NON_HTTP_LINK_CALLS)
     for path in iter_gate_files(_SRC):
-        assert not (hits := _link_reparses(path, ast.parse(path.read_bytes()))), (path, hits)
+        _check_link_consumers(path, ast.parse(path.read_bytes()))
+        remaining.discard(path)
+    assert not remaining, f"Stale non-HTTP sites: {remaining}"
+
+
+@pytest.mark.parametrize("path", tuple(_NON_HTTP_LINK_CALLS))
+def test_reviewed_link_calls_are_exact_and_unique(path: Path) -> None:
+    owner, method, expression = _NON_HTTP_LINK_CALLS[path]
+    source = f"class {owner}:\n    def {method}(self):\n        {expression}\n"
+    _check_link_consumers(path, ast.parse(source))
+    for changed in (
+        source.replace(method, "other"),
+        source.replace(expression, "pass"),
+        source.replace(expression, "re.compile(href)"),
+        source + f"        {expression}\n",
+        source + "        urlsplit(href)\n",
+    ):
+        with pytest.raises(AssertionError):
+            _check_link_consumers(path, ast.parse(changed))
 
 
 @pytest.mark.parametrize(

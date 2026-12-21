@@ -22,6 +22,7 @@ from elspeth.contracts.composer_messages import OMITTED, AssistantMessage, Compo
 from elspeth.contracts.composer_result_origin import ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import is_lower_sha256_hex, stable_hash
+from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.prompt_guard import PromptGuardContentPart
 from elspeth.web.composer.context_budget import CONTEXT_BUDGET_FALLBACK_BYTES_PER_TOKEN, escaped_bytes
 from elspeth.web.composer.control_messages import replay_composer_control_message
@@ -80,6 +81,7 @@ class _ConfirmedDelivery(TypedDict):
 
 
 type _CurrentRole = Literal["assistant", "user", "system", "tool"]
+_CURRENT_ROLES: Final = literal_values(_CurrentRole)
 
 
 class _CurrentEvent(TypedDict):
@@ -140,7 +142,7 @@ def _visible_calls(calls: object, *, received: bool) -> list[_VisibleCall]:
 
 
 def _event(event_id: str, role: _CurrentRole, content: object) -> _CurrentEvent:
-    if role not in {"assistant", "user", "system", "tool"} or (content is not None and type(content) is not str):
+    if role not in _CURRENT_ROLES or (content is not None and type(content) is not str):
         raise AuditIntegrityError("Visible current message has unsupported role or content")
     event: _CurrentEvent = {
         "event_id": event_id,

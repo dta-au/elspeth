@@ -33,10 +33,19 @@ _Y = "b" * 64
 _PART = {"name": "picture", "blob_ref": _X, "filename": "photo.png", "content_type": "image/png"}
 
 
-def _single(plugin: str, **options: object) -> PayloadDependencyPlan:
+def _single(
+    plugin: str, *, declared: frozenset[str] = frozenset(), strings: frozenset[str] = frozenset(), **options: object
+) -> PayloadDependencyPlan:
     graph = ExecutionGraph()
     graph.add_node("input", node_type=NodeType.SOURCE, plugin_name="csv")
-    graph.add_node("read", node_type=NodeType.TRANSFORM, plugin_name=plugin, config=options)
+    graph.add_node(
+        "read",
+        node_type=NodeType.TRANSFORM,
+        plugin_name=plugin,
+        config=options,
+        declared_input_fields=declared,
+        declared_string_input_fields=strings,
+    )
     graph.add_edge("input", "read", label="continue")
     return PayloadDependencyPlan.from_graph(graph)
 
@@ -60,6 +69,114 @@ def _fork() -> PayloadDependencyPlan:
     graph.add_edge("choose", "scalar", label="text")
     graph.add_edge("choose", "upload", label="parts", mode=RoutingMode.COPY)
     return PayloadDependencyPlan.from_graph(graph)
+
+
+@pytest.mark.parametrize(
+    ("plugin", "options", "valid"),
+    [
+        ("blob_csv_expand", {"blob_ref_field": "item"}, _X),
+        ("blob_json_expand", {"blob_ref_field": "item", "format": "json"}, _X),
+        ("blob_text_expand", {"blob_ref_field": "item"}, _X),
+        ("pdf_rasterize", {"blob_ref_field": "item"}, _X),
+        ("aws_textract_inline_analysis", {"blob_ref_field": "item"}, _X),
+        ("web_scrape", {"request_multipart_field": "item"}, [_PART]),
+        ("llm", {"image_inputs": [{"field": "item", "format": "png"}]}, _X),
+    ],
+)
+def test_absent_declared_input_reaches_transform_preflight(plugin: str, options: dict[str, object], valid: object) -> None:
+    plan = _single(plugin, declared=frozenset({"item"}), **options)
+    for node_id in ("input", "read"):
+        assert plan.classify({"unrelated": _Y}, node_id=node_id) == DependencyManifest()
+        assert plan.classify(make_pipeline_row({"unrelated": _Y}), node_id=node_id) == DependencyManifest()
+        assert plan.classify({"item": valid}, node_id=node_id).require_runnable().digests == {_X}
+        for invalid in (None, "invalid"):
+            with pytest.raises(PayloadDependencyError):
+                plan.classify({"item": invalid}, node_id=node_id).require_runnable()
+
+
+@pytest.mark.parametrize(
+    ("plugin", "options"),
+    [
+        ("blob_json_expand", {"blob_ref_field": "item", "content_type_field": "mime"}),
+        ("llm", {"image_inputs": [{"field": "item", "format_field": "mime"}]}),
+    ],
+)
+def test_absent_declared_mime_defers_to_preflight_and_keeps_the_reference(plugin: str, options: dict[str, object]) -> None:
+    plan = _single(plugin, declared=frozenset({"item", "mime"}), **options)
+    assert plan.classify({"item": _X}, node_id="input").require_runnable().digests == {_X}
+    for invalid in (None, "invalid"):
+        with pytest.raises(PayloadDependencyError):
+            plan.classify({"item": invalid}, node_id="input").require_runnable()
+        with pytest.raises(PayloadDependencyError):
+            plan.classify({"item": _X, "mime": invalid}, node_id="input").require_runnable()
+    undeclared = _single(plugin, declared=frozenset({"item"}), **options)
+    with pytest.raises(PayloadDependencyError):
+        undeclared.classify({"item": _X}, node_id="input").require_runnable()
+
+
+@pytest.mark.parametrize(
+    "plugin",
+    ["blob_text_expand", "blob_csv_expand", "blob_json_expand", "pdf_rasterize", "aws_textract_inline_analysis"],
+)
+def test_declared_string_consumer_can_route_type_errors_without_a_reference(plugin: str) -> None:
+    names = frozenset({"blob_ref"})
+    plan = _single(plugin, declared=names, strings=names)
+    for node_id in ("input", "read"):
+        for value in (12, False, None, [_X]):
+            assert plan.classify({"blob_ref": value}, node_id=node_id) == DependencyManifest()
+        assert plan.classify({"blob_ref": _X, "blob_content_type": "application/json"}, node_id=node_id).require_runnable().digests == {_X}
+        with pytest.raises(PayloadDependencyError):
+            plan.classify({"blob_ref": "invalid"}, node_id=node_id).require_runnable()
+    producer = _single("blob_fetch", declared=names, strings=names)
+    with pytest.raises(PayloadDependencyError):
+        producer.classify({"blob_ref": 12}, node_id="read", after_node=True).require_runnable()
+
+
+def test_declared_string_mime_type_error_retains_the_valid_payload_for_row_handling() -> None:
+    names = frozenset({"blob_ref", "blob_content_type"})
+    plan = _single("blob_json_expand", declared=names, strings=names)
+    for node_id in ("input", "read"):
+        for value in (12, False, None, ["application/json"]):
+            row = {"blob_ref": _X, "blob_content_type": value}
+            assert plan.classify(row, node_id=node_id).require_runnable().digests == {_X}
+        with pytest.raises(PayloadDependencyError):
+            plan.classify({"blob_ref": _X, "blob_content_type": "unknown"}, node_id=node_id).require_runnable()
+
+
+def test_absent_declared_image_does_not_drop_another_input_or_excuse_missing_output() -> None:
+    plan = _single(
+        "llm",
+        declared=frozenset({"missing", "picture"}),
+        image_inputs=[{"field": "missing", "format": "png"}, {"field": "picture", "format": "png"}],
+    )
+    assert plan.classify({"picture": _X}, node_id="input").require_runnable().digests == {_X}
+    with pytest.raises(PayloadDependencyError):
+        plan.classify({"picture": "invalid"}, node_id="input").require_runnable()
+    producer = _single("blob_fetch", declared=frozenset({"item"}), blob_ref_field="item")
+    with pytest.raises(PayloadDependencyError):
+        producer.classify({}, node_id="read", after_node=True).require_runnable()
+
+
+def test_absent_input_preflight_follows_the_declared_consumer_through_a_rename() -> None:
+    graph = ExecutionGraph()
+    graph.add_node("input", node_type=NodeType.SOURCE, plugin_name="csv")
+    graph.add_node("rename", node_type=NodeType.TRANSFORM, plugin_name="field_mapper", renamed_input_fields={"old": "doc"})
+    graph.add_node(
+        "read",
+        node_type=NodeType.TRANSFORM,
+        plugin_name="pdf_rasterize",
+        config={"blob_ref_field": "doc"},
+        declared_input_fields=frozenset({"doc"}),
+    )
+    graph.add_edge("input", "rename", label="continue")
+    graph.add_edge("rename", "read", label="continue")
+    plan = PayloadDependencyPlan.from_graph(graph)
+    assert plan.classify({"doc": _Y}, node_id="input") == DependencyManifest()
+    assert plan.classify({"old": _X}, node_id="input").require_runnable().entries == (
+        PayloadDependency(_X, "read", "old", DependencyKind.SCALAR),
+    )
+    with pytest.raises(PayloadDependencyError):
+        plan.classify({"old": None}, node_id="input").require_runnable()
 
 
 @pytest.mark.parametrize("value", [_X, "ordinary", [_PART]])
@@ -384,6 +501,53 @@ def test_contract_lookups_follow_the_consumers_literal_or_original_header_policy
     literal = _single("blob_csv_expand", blob_ref_field="Blob Ref").classify(row, node_id="read")
     assert not literal.entries
     assert literal.rejections[0].field == "Blob Ref"
+
+
+@pytest.mark.parametrize(
+    ("plugin", "options"),
+    [
+        ("blob_text_expand", {"blob_ref_field": "Photo"}),
+        ("llm", {"image_inputs": [{"field": "Photo", "format": "png"}]}),
+    ],
+)
+def test_declared_header_spelling_reaches_preflight_after_scheduler_restore(plugin: str, options: dict[str, object]) -> None:
+    field = FieldContract.inferred("photo", "Photo", _X)
+    plan = _single(plugin, declared=frozenset({"Photo"}), **options)
+    for value in (_X, "invalid"):
+        row = PipelineRow({"photo": value}, SchemaContract(mode="OBSERVED", fields=(field,), locked=True))
+        assert plan.classify(row, node_id="read") == DependencyManifest()
+
+
+def test_declared_image_format_is_literal_and_all_slots_keep_their_references() -> None:
+    fields = (FieldContract.inferred("photo", "photo", [_X]), FieldContract.inferred("mime", "Mime", "invalid"))
+    row = PipelineRow({"photo": [_X, _Y], "mime": "invalid"}, SchemaContract(mode="OBSERVED", fields=fields, locked=True))
+    specs = [{"field": "photo", "format_field": "Mime"}]
+    plan = _single("llm", declared=frozenset({"photo", "Mime"}), image_inputs=specs)
+    assert plan.classify(row, node_id="read").require_runnable().entries == (
+        PayloadDependency(_X, "read", "photo", DependencyKind.IMAGE, 0),
+        PayloadDependency(_Y, "read", "photo", DependencyKind.IMAGE, 1),
+    )
+    undeclared = _single("llm", image_inputs=specs)
+    assert undeclared.classify(row, node_id="read").rejections[0].failure == DependencyFailure.UNMAPPED_IMAGE_MIME
+
+
+def test_projected_input_uses_the_mapping_sources_header_policy() -> None:
+    graph = ExecutionGraph()
+    graph.add_node("input", node_type=NodeType.SOURCE, plugin_name="csv")
+    graph.add_node("rename", node_type=NodeType.TRANSFORM, plugin_name="field_mapper", renamed_input_fields={"Blob Ref": "doc"})
+    graph.add_node(
+        "read",
+        node_type=NodeType.TRANSFORM,
+        plugin_name="blob_json_expand",
+        config={"blob_ref_field": "doc", "format": "json"},
+        declared_input_fields=frozenset({"doc"}),
+    )
+    graph.add_edge("input", "rename", label="continue")
+    graph.add_edge("rename", "read", label="continue")
+    plan = PayloadDependencyPlan.from_graph(graph)
+    field = FieldContract.inferred("blob_ref", "Blob Ref", _X)
+    row = PipelineRow({"blob_ref": _X}, SchemaContract(mode="OBSERVED", fields=(field,), locked=True))
+    assert plan.classify(row, node_id="rename").require_runnable().digests == {_X}
 
 
 def test_rejected_image_preserves_the_slot_and_exact_prefix_the_consumer_can_read() -> None:

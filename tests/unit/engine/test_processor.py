@@ -1114,10 +1114,6 @@ class TestProcessRowMultiRowOutput:
         beyond this note.
         """
         _db, factory = _make_factory()
-        ctx = make_context(
-            landscape=factory.plugin_audit_writer(),
-            coordination_token=leader_coordination_token(factory, "test-run"),
-        )
 
         contract = _make_contract()
         output_rows = [
@@ -1152,11 +1148,11 @@ class TestProcessRowMultiRowOutput:
             row_data=make_row({"value": 10}, contract=contract),
             lineage_path=(LineageFrame(kind=FrameKind.FORK, group_id="fg-treatment_branch", member_key="treatment_branch"),),
         )
-        # expand_token() re-checks Tier-1 token ownership against the audit
-        # DB (data_flow/ownership.py) before minting children — a fabricated
-        # token needs the same durable row+token rows a real fork would have
-        # written, same helper the coalesce-side fixtures in this file use.
-        _persist_token_for_scheduler(factory, token, ingest_sequence=0)
+        ctx = make_context(
+            landscape=factory.plugin_audit_writer(),
+            coordination_token=leader_coordination_token(factory, "test-run"),
+            work_item=_claim_processor_token(factory, token, node_id=transform_node),
+        )
 
         def executor_side_effect(*, transform, token, ctx, attempt=0):
             return (multi_result, token, None)

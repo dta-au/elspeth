@@ -182,7 +182,7 @@ _OWNERS: dict[str, tuple[str, tuple[str, ...]]] = {
 # row-count checks together. An extra loop elsewhere is still refused.
 _PAGED = {
     "arbitration._reserve_on": "1104a905cb4ee0d65cdc89d3",
-    "attempts._acquire_page": "e00b6c5afafe01754d49e76c",
+    "attempts._acquire_page": "7933897643e9a8b5d0e66b72",
     "attempts._link_quarantines": "b5778bafa35b738092731f6a",
     "attempts.abort_on": "3ce277821e9dfc9d4d744656",
     "attempts.claim_on": "f256e891f6c7ca90ea0244b5",

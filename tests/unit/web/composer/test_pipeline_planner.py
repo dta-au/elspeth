@@ -33,7 +33,7 @@ from litellm import ModelResponse, Usage
 from litellm.exceptions import APIError as LiteLLMAPIError
 from litellm.exceptions import BadGatewayError, RateLimitError, RateLimitType, ServiceUnavailableError
 from litellm.exceptions import Timeout as LiteLLMTimeout
-from sqlalchemy import func, insert, select
+from sqlalchemy import Connection, func, insert, select
 from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.composer_audit import ComposerToolInvocation
@@ -141,6 +141,7 @@ from elspeth.web.required_work import (
     RequiredWorkCoordinator,
     RequiredWorkRole,
 )
+from elspeth.web.sessions._persist_payload import AuditMessageDraft
 from elspeth.web.sessions.composer_operations import ComposerOperationFenceLost
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import (
@@ -8461,6 +8462,59 @@ async def test_escape_hatch_model_call_propagates_group_with_integrity_error(
 
     assert caught.value is failure
     assert completion.requests[1]["model"] == "openrouter/advisor-under-test"
+
+
+@pytest.mark.asyncio
+async def test_escape_hatch_propagates_provider_outage_and_quota_audit_write_failure(
+    tmp_path: Path,
+    tool_context: ToolContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    advisor = "openrouter/advisor-under-test"
+    outage = ServiceUnavailableError(message="controlled outage", llm_provider="test-provider", model=advisor)
+    completion = _ScriptedCompletion(
+        _response(("emit_pipeline_proposal", {"pipeline": _invalid_pipeline(tmp_path)})),
+        outage,
+    )
+    recorder = BufferingRecorder()
+    audit_failure = AuditIntegrityError("advisor audit write failed")
+    write = SessionServiceImpl._write_audit_cohort_on_connection
+    attempted_writes: list[str] = []
+
+    def fail_advisor_write(service: SessionServiceImpl, conn: Connection, **kwargs: Any) -> tuple[AuditMessageDraft, ...]:
+        # Exercise the real SQL writer, then fail inside the still-open transaction
+        # only for the admitted advisor call. Provider custody must join both errors.
+        drafts = write(service, conn, **kwargs)
+        for draft in drafts:
+            if not draft.tool_calls or draft.tool_calls[0]["_kind"] != "llm_call_audit":
+                continue
+            call = draft.tool_calls[0]["call"]
+            attempted_writes.append(call["call_id"])
+            if call["model_requested"] == advisor:
+                raise audit_failure
+        return drafts
+
+    monkeypatch.setattr(SessionServiceImpl, "_write_audit_cohort_on_connection", fail_advisor_write)
+    with pytest.raises(ExceptionGroup) as caught:
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            recorder=recorder,
+            repair_budget=0,
+            model_overrides={"escape_hatch_model": advisor, "escape_hatch_provider": "openrouter"},
+        )
+
+    assert len(completion.requests) == 2
+    assert completion.requests[1]["model"] == advisor
+    primary, hatch = recorder.llm_calls
+    assert attempted_writes == [primary.call_id, hatch.call_id]
+    assert primary.status is ComposerLLMCallStatus.SUCCESS
+    assert hatch.status is ComposerLLMCallStatus.API_ERROR
+    provider_error, settlement_error = caught.value.exceptions
+    assert isinstance(provider_error, PipelinePlannerError)
+    assert provider_error.code == "PROVIDER_ERROR"
+    assert settlement_error is audit_failure
 
 
 @pytest.mark.asyncio

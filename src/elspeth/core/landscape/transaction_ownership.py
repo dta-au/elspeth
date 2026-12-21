@@ -69,7 +69,14 @@ def require_no_active_transaction(engine: Engine) -> None:
     SQLAlchemy commit and rollback events run before physical completion.
     Check the live handles at admission, including during journal precommit.
     """
-    for connection in _transactions.connections:
+    # A caller may retain a closed handle indefinitely. Weak references alone
+    # would rescan the whole run on every admission. Closed handles cannot be
+    # reused, unlike idle ones. Snapshot before pruning the thread's weak set.
+    connections = _transactions.connections
+    for connection in tuple(connections):
+        if connection.closed:
+            connections.discard(connection)
+            continue
         # Engine.execution_options() makes a distinct view over the same
         # dialect and pool. Separately constructed engines do not alias.
         if connection.engine.pool is engine.pool and connection.engine.dialect is engine.dialect and _active(connection):

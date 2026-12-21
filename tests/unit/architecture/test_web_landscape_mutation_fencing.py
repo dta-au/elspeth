@@ -29049,7 +29049,7 @@ def _retirement_writer_is_proven(units: tuple[SourceUnit, ...]) -> bool:
         return False
     executor = next(u for u in selected if u.path == _PAYLOAD_EXECUTOR_PATH)
     if hashlib.sha256(_registry_executable_ast(executor.source).encode()).hexdigest() != (
-        "04283c5d8f3e758131f9b35d58ff9065d096f0a7dec52c9bc7b7a498d340c352"
+        "693019b1e410a4604cda8519a9a313a68e0703967d334250698b2f8aa13436d3"
     ):
         return False
     if any(stable_ast_dump(u.tree) != stable_ast_dump(ast.parse(u.source)) for u in selected):
@@ -29195,7 +29195,10 @@ def test_purge_executor_acquires_and_releases_its_terminal_seat_and_rechecks_the
         ("r.disposition_id == close_id", "True"),
         ("interrupted = self.request_id", "interrupted = other"),
         ("effects._require_exclusive(scope)", "pass"),
-        ("except contract_errors.TIER_1_ERRORS as integrity:", "except LookupError as integrity:"),
+        ("isinstance(cleanup_error, contract_errors.TIER_1_ERRORS)", "isinstance(cleanup_error, LookupError)"),
+        ("and isinstance(primary, Exception)", "and True"),
+        ("and not isinstance(primary, contract_errors.TIER_1_ERRORS)", "and True"),
+        ('primary.add_note(f"Purge disposition needs verification after {type(cleanup_error).__name__}")', "pass"),
         ("isinstance(primary.__cause__, PayloadDeadlineError)", "True"),
         ("and self.close is CloseState.CLOSED", "and True"),
         ("self.settled[-1].issuance.issuance_id == interrupted", "True"),

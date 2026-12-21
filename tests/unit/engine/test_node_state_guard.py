@@ -60,7 +60,7 @@ class TestNodeStateGuard:
             input_data={"value": 1},
             auto_fail_phase="transform_execution",
         )
-        refused: list[Exception] = []
+        refused: Exception | None = None
         expected = RunLeadershipLostError if authority == "leader" else RunMembershipLostError
         with pytest.raises(expected) as propagated, guard:
             setup.factory.run_coordination.release_seat(token=setup.coordination_token)
@@ -72,12 +72,13 @@ class TestNodeStateGuard:
                         operation_type="source_load",
                     )
                 else:
-                    guard.complete(NodeStateStatus.COMPLETED, output_data={"value": 1})
+                    # Completion fields are validated before the membership fence.
+                    guard.complete(NodeStateStatus.COMPLETED, output_data={"value": 1}, duration_ms=1.0)
             except expected as exc:
-                refused.append(exc)
+                refused = exc
                 raise
 
-        assert propagated.value is refused[0]
+        assert propagated.value is refused
         assert setup.execution.get_node_state(guard.state_id).status is NodeStateStatus.OPEN
 
     def test_auto_fail_phase_is_required_at_construction(self) -> None:

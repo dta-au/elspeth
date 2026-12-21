@@ -1105,9 +1105,10 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # records. The production harness measured the new reopen-resume history
 # (c3b61d32... -> ff0747a9...). Restoring those source hashes reproduces
 # the previous history and every exact run projection.
-# The recorded transform reason changes four terminal error hashes.
-# Restoring those hashes reproduces the prior registry (e1d13289...).
-EXPECTED_CASE_REGISTRY_SHA256 = "09f226eb2873546cceaea8234e5200f561bc49c8cfd5bd8d9edda2221e077a5a"
+# The CSV source digest appears in 15 node records and in the full history
+# of checkpoint-deterministic-resume. The recorded transform reason changes
+# four terminal error hashes. Restoring those four yields the prior registry.
+EXPECTED_CASE_REGISTRY_SHA256 = "4934bbc4cf5e4eacf2bf32114886bda68126ac55cd6f8929da9c66866eb6f954"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",

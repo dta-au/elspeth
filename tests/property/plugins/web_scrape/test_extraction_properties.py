@@ -14,7 +14,7 @@ Uses Hypothesis to verify invariants:
 import re
 from typing import Any
 
-from hypothesis import assume, given
+from hypothesis import assume, example, given
 from hypothesis.strategies import (
     booleans,
     characters,
@@ -262,6 +262,8 @@ def test_extract_content_produces_string(html: str, format: str):
 
 
 @given(text(alphabet=characters(blacklist_characters="<>&"), min_size=10, max_size=100))
+@example(content="000000000\x00")
+@example(content="alpha\x00\x00beta")
 def test_extract_content_text_no_html_tags(content: str):
     """Text format should remove all HTML tags."""
     # Generate content without <, >, or & to avoid HTML entity ambiguity
@@ -275,18 +277,13 @@ def test_extract_content_text_no_html_tags(content: str):
     assert "<p>" not in result
     assert "<div>" not in result
 
-    # Original content should be present, modulo whitespace normalisation — which
-    # this docstring always intended but the old assertion could not express: it
-    # tolerated only EDGE stripping, via an `or content.strip()` escape hatch.
-    # In COMPACT mode (a text_separator carrying no CR/LF) extraction now collapses
-    # record separators INSIDE a DOM text node into the separator, because that is
-    # what makes the declared TextFraming.COMPACT true rather than merely intended
-    # (elspeth-afdf55a17c). Compare on collapsed whitespace so the property pins
-    # what extraction actually guarantees: every content CHARACTER survives.
+    # The lxml HTML parser replaces each NUL in a text node with U+FFFD.
+    # COMPACT extraction also normalizes record separators within text nodes.
+    # Preserve the generated NUL cases and check every replacement in order.
     def _collapse(value: str) -> str:
         return " ".join(value.split())
 
-    assert _collapse(content) in _collapse(result)
+    assert _collapse(content.replace("\x00", "\ufffd")) in _collapse(result)
 
 
 # ============================================================================
