@@ -17,6 +17,7 @@ from typing import Any, cast
 import elspeth.contracts.errors as contract_errors
 from elspeth.contracts import NonCanonicalMetadata
 from elspeth.contracts.errors import AuditIntegrityError, RecordedReason, TransformErrorCategory, TransformErrorReason
+from elspeth.contracts.evidence_fields_complete import CompleteFields
 from elspeth.contracts.hashing import repr_hash
 from elspeth.contracts.recorded_error import (
     EVIDENCE_DIAGNOSTICS,
@@ -31,7 +32,7 @@ from elspeth.contracts.recorded_error import (
     read_transform_verdict,
 )
 from elspeth.core.canonical import canonical_json, stable_hash
-from elspeth.core.landscape.data_flow.transform_evidence import has_base, scrub_transform_evidence
+from elspeth.core.landscape.data_flow.transform_evidence import complete_error_json, has_base, scrub_transform_evidence
 
 __all__ = [
     "InvalidRecordedSyntaxError",
@@ -137,8 +138,10 @@ def _require_category(value: object) -> None:
         raise AuditIntegrityError(f"Invalid TransformErrorCategory '{value}' at Tier 1 write boundary")
 
 
-def record_transform_reason(reason: TransformErrorReason) -> RecordedReason:
+def record_transform_reason(reason: TransformErrorReason, *, complete_fields: CompleteFields | None = None) -> RecordedReason:
     """Validate, scrub and render once, before any part of the verdict is stored."""
+    if complete_fields is not None:
+        return RecordedReason(complete_error_json(reason, complete_fields))
     return RecordedReason(canonical_or_recorded_error_details_json(reason))
 
 

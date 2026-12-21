@@ -1,0 +1,12 @@
+[
+  {
+    "column": 11,
+    "file_path": "plugins/bad.py",
+    "fingerprint": "36ca0260880afde6",
+    "line": 5,
+    "message": "error evidence: unproved Call value",
+    "rule_id": "audit_evidence.bounded_transform",
+    "severity": "error",
+    "suggestion": "Assemble fixed or validated bounded evidence before handoff."
+  }
+]

@@ -829,6 +829,7 @@ class TransformErrorReason(TypedDict):
 
     # Field collision context
     collisions: NotRequired[list[str]]  # Field names that would be overwritten
+    collisions_omitted: NotRequired[int]  # Additional colliding fields beyond the diagnostic sample
     fields: NotRequired[list[str]]
     canonical_fields: NotRequired[list[str]]  # Canonical names of header-spelled declarations, aligned with `fields`
 
@@ -847,7 +848,9 @@ class TransformErrorReason(TypedDict):
     total_count: NotRequired[int]  # Total number of queries attempted
 
     # LLM response context
-    available_fields: NotRequired[list[str]]  # Fields present in LLM JSON response (for missing_output_field)
+    available_fields: NotRequired[list[str]]  # Diagnostic labels for fields present in the JSON record or response
+    available_fields_count: NotRequired[int]  # Total available fields before diagnostic sampling
+    available_fields_omitted: NotRequired[int]  # Available field labels beyond the retained sample
     content_length: NotRequired[int]  # Length of LLM response content
     max_tokens: NotRequired[int]
     completion_tokens: NotRequired[int | None]
@@ -943,7 +946,8 @@ class TransformErrorReason(TypedDict):
     malformed_count: NotRequired[int]  # Count of malformed batch lines
     errors: NotRequired[list[str | ErrorDetail]]  # Error messages or structured errors
     skipped_non_finite: NotRequired[int]  # Count of NaN/Inf values skipped
-    skipped_non_finite_indices: NotRequired[list[int]]  # Row indices with non-finite values
+    skipped_non_finite_indices: NotRequired[list[int]]  # Retained row indices with non-finite values
+    skipped_non_finite_indices_omitted: NotRequired[int]  # Additional indices beyond the diagnostic sample
 
 
 @dataclass(frozen=True, slots=True)

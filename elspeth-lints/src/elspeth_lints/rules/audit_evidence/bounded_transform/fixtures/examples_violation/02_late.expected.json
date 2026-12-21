@@ -1,0 +1,12 @@
+[
+  {
+    "column": 4,
+    "file_path": "plugins/bad.py",
+    "fingerprint": "568dde7f51b0354d",
+    "line": 6,
+    "message": "mutation evidence: mutable evidence method",
+    "rule_id": "audit_evidence.bounded_transform",
+    "severity": "error",
+    "suggestion": "Assemble fixed or validated bounded evidence before handoff."
+  }
+]

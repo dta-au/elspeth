@@ -11,10 +11,14 @@ from uuid import UUID
 
 import numpy as np
 import pandas as pd
+from pydantic import JsonValue
 
 from elspeth.contracts.credential_material import DEFAULT_CREDENTIAL_TRAVERSAL_POLICY
-from elspeth.contracts.errors import TransformEvidenceViolation
-from elspeth.contracts.recorded_error import EvidenceBudgetExceeded, EvidenceKeyCollision, EvidenceMarker
+from elspeth.contracts.errors import TransformErrorReason, TransformEvidenceViolation
+from elspeth.contracts.evidence_budget import checked_evidence_json
+from elspeth.contracts.evidence_fields_complete import CompleteFields, require_complete_error_fields
+from elspeth.contracts.hashing import canonical_json_loads
+from elspeth.contracts.recorded_error import RESERVED_ENVELOPE_KEYS, EvidenceBudgetExceeded, EvidenceKeyCollision, EvidenceMarker
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.contracts.secret_scrub import ScrubbedTransformDetail, scrub_payload_for_audit, scrub_transform_detail
 from elspeth.core.canonical import canonical_json
@@ -31,6 +35,30 @@ type _Path = tuple[str | int | None, ...]
 
 class _SetItems(list[_Value]):
     """Mark an array for ordering after redaction, while bytes are still typed."""
+
+
+def _ordinary_object(pairs: list[tuple[str, JsonValue]]) -> dict[str, JsonValue]:
+    result = dict(pairs)
+    if "__evidence_redacted__" in result:
+        raise TransformEvidenceViolation("Reserved transform evidence marker")
+    return result
+
+
+def complete_error_json(reason: TransformErrorReason, proof: CompleteFields) -> str:
+    """Budget the ordinary object first, then add exactly one proven array."""
+    bound = require_complete_error_fields(reason, proof)
+    ordinary = {key: value for key, value in reason.items() if key != "fields"}
+    if not RESERVED_ENVELOPE_KEYS.isdisjoint(ordinary):
+        raise TransformEvidenceViolation("Reserved transform envelope field")
+    text = checked_evidence_json(ordinary)
+    clean = canonical_json_loads(text, object_pairs_hook=_ordinary_object)
+    if bound.key in clean:
+        raise TransformEvidenceViolation("Duplicate transform evidence key")
+    clean[bound.key] = bound.names
+    rendered = canonical_json(clean)
+    if len(rendered.encode()) != len(text.encode()) + bound.additional_bytes:
+        raise TransformEvidenceViolation("Invalid complete field evidence size")
+    return rendered
 
 
 def _finish(original: Any, scrubbed: Any) -> Any:

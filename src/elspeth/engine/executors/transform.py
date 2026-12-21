@@ -71,6 +71,7 @@ from elspeth.engine.spans import SpanFactory
 
 if TYPE_CHECKING:
     from elspeth.contracts import TransformErrorReason
+    from elspeth.contracts.evidence_fields_complete import CompleteFields
     from elspeth.contracts.schema_contract import PipelineRow
     from elspeth.engine.batch_adapter import SharedBatchAdapter
 
@@ -106,6 +107,7 @@ def record_transform_error_with_routing(
     row: "dict[str, Any] | PipelineRow",
     error_details: "TransformErrorReason",
     on_error: str,
+    complete_fields: "CompleteFields | None" = None,
 ) -> tuple[RecordedReason, PendingDecisionRef | None]:
     """Record a transform error + its DIVERT routing_event (audit trail).
 
@@ -150,7 +152,7 @@ def record_transform_error_with_routing(
             ) from exc
         divert = (state_id, error_edge_id)
 
-    recorded_reason = record_transform_reason(error_details)
+    recorded_reason = record_transform_reason(error_details, complete_fields=complete_fields)
     receipt = ctx.record_transform_error(
         token_id=token.token_id,
         transform_id=node_id,
@@ -1086,6 +1088,7 @@ class TransformExecutor:
                         row=input_dict,  # Use extracted dict for Landscape recording
                         error_details=result.reason,
                         on_error=on_error,
+                        complete_fields=result.complete_fields,
                     )
                     result.reason = result.recorded_reason.reason
 
