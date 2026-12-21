@@ -1417,6 +1417,14 @@ class BarrierIntakeCoordinator:
                 and self._scheduler.group_losses.has_pending_coalesce_sibling(loss, node_id=self._coalesce_node_ids[coalesce_name])
             ):
                 continue
+            collector = None
+            if loss.closer_name in collector_names:
+                collector = self._collector_executor
+                if collector is None:
+                    raise OrchestrationInvariantError(
+                        f"Durable group loss {loss.loss_id!r} targets collector {loss.closer_name!r}, but no collector executor is configured."
+                    )
+                collector.require_group_owner(loss.closer_name, loss.group_id)
             # Mark only the loss this iteration will notify. Once the mark
             # commits, finish that notification even if shutdown arrived in
             # the transaction; collector close defers its fresh plugin arm.
@@ -1426,20 +1434,16 @@ class BarrierIntakeCoordinator:
                 coordination_token=coordination_token,
             )
             row_id = self._row_id_for_loss(loss)
-            if loss.closer_name in collector_names:
-                if self._collector_executor is None:
-                    raise OrchestrationInvariantError(
-                        f"Durable group loss {loss.loss_id!r} targets collector {loss.closer_name!r}, but no collector executor is configured."
-                    )
+            if collector is not None:
                 if ctx is None:
                     raise OrchestrationInvariantError(
                         f"Durable group loss {loss.loss_id!r} targets collector {loss.closer_name!r} on a replay path "
                         "with no PluginContext (the empty-aggregation flush); ruling 25 makes an aggregation member "
                         "inside a bound region unbuildable, so this loss should not exist. Engine/builder bug."
                     )
-                if self._collector_executor.has_replayed_member_loss(loss.closer_name, loss.group_id, loss.member_key):
+                if collector.has_replayed_member_loss(loss.closer_name, loss.group_id, loss.member_key):
                     continue
-                collector_outcome = self._collector_executor.notify_member_lost(
+                collector_outcome = collector.notify_member_lost(
                     loss.closer_name,
                     loss.group_id,
                     loss.member_key,

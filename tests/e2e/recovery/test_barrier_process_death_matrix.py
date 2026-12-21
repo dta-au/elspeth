@@ -649,6 +649,7 @@ def _real_collector_executor(
         ScopeSettings(name="document_pages", opener="explode", closer=str(_COLLECTOR), policy=policy),
         _COLLECTOR_NODE,
         _RecordingSumBatch(),
+        opener_node_id=_OPENER_NODE,
     )
     return executor
 

@@ -2267,6 +2267,18 @@ sites:
     The twin itself is untouched, per the plan''s "the row_union twin already exists and stays." Scope/collector
     regions: not yet composer-authorable at all (Task 12), so uncovered by construction, not a gap — this
     disposition covers coalesce and row_union only.'
+- key: 028f9e17546ba3a7
+  path: src/elspeth/core/dag/bound_regions.py
+  qualname: validate_openers_bound_in_region
+  exception: GraphValidationError
+  message: <dynamic:error>
+  ordinal: 0
+  disposition: abstains
+  counterpart:
+  - collector_nested_output_invalid
+  note: Stage 1 uses nested_collector_output_error for configured collectors on proved coalesce, row_union
+    and scope paths. Unresolved lineage or a deferred plugin probe leaves the decision to the runtime
+    graph build.
 - key: a3dfef620d2b1f55
   path: src/elspeth/core/dag/bound_regions.py
   qualname: validate_openers_bound_in_region

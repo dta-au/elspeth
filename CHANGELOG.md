@@ -27,6 +27,16 @@ or an image.
 
 ### Upgrade notes
 
+- **Check nested collectors.** A successful collector inside another scope
+  or a branch ending at a coalesce or row union must return exactly one row
+  per enclosing member. Use a single summary such as `batch_stats` without
+  `group_by` and move replication after the merge. Configurations that
+  declare multiple outputs are rejected during validation. The runtime
+  checks the actual row count before releasing the result. Top-level
+  collectors can still return multiple rows.
+  Custom transforms that do not inherit from `BaseTransform` must declare
+  `flush_may_emit_multiple_rows` on the configured plugin. Set it to
+  `True` if a batch flush can produce more than one row and `False` otherwise.
 - **Recheck `web_scrape` selectors and Markdown output.** Extraction and
   pagination now parse HTML with lxml. Omitted end tags can change which
   sibling a selector matches, and a fragment can now match `body > p`.

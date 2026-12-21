@@ -219,6 +219,9 @@ class _LossReplayExecutor:
     def has_pending_group_closes(self) -> bool:
         return False
 
+    def require_group_owner(self, collector_name: str, group_id: str) -> None:
+        assert (collector_name, group_id) == ("stitch", "eg-1")
+
     def has_replayed_member_loss(self, collector_name: str, group_id: str, member_key: str) -> bool:
         return (collector_name, group_id, member_key) in self.replayed
 

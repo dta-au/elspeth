@@ -699,8 +699,8 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
         r"bound_region_aggregation_invalid",
         "An aggregation sits inside a bound group (fork→coalesce, fork→row_union, or scope). A batch flush "
         "consumes members the group's roster must account for, so losses inside the batch would be invisible.",
-        "Move the aggregation before the group's opener or after its closer; batch work inside a bound "
-        "region belongs to a scoped multi-row transform closed by a collector.",
+        "Move the aggregation before the group's opener or after its closer. Inside the region, "
+        "use a scoped expansion with a collector that emits one summary per group.",
     ),
     (
         r"on_error_closer_out_of_region|names closer .* but .* is not inside that closer's bound region",
@@ -1568,6 +1568,11 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "contract_probe_failed",
         "Preview could not construct a pass-through transform to verify which input fields reach its output.",
         "Inspect the named transform and check its plugin options. Run execution validation to verify the downstream field requirements.",
+    ),
+    DirectValidationGuidance(
+        "collector_nested_output_invalid",
+        "A nested collector must emit exactly one row per enclosing member.",
+        "Configure the collector to emit one summary per group. Move replication after the merge.",
     ),
     DirectValidationGuidance(
         "inline_prompt_too_long",

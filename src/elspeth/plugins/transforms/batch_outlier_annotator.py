@@ -176,12 +176,13 @@ class BatchOutlierAnnotator(BaseTransform):
     name = "batch_outlier_annotator"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:d399987b55a5358a"
+    source_file_hash: str | None = "sha256:d14217e816c48d91"
     config_model = BatchOutlierAnnotatorConfig
     is_batch_aware = True
     max_batch_rows: int = MAX_BATCH_ROWS
     # Not passthrough-capable: a row whose value is null or non-finite is not emitted, and a one-row emission is TransformResult.success.
     flush_emits_one_row_per_buffered_row = False
+    flush_may_emit_multiple_rows = True
     preserves_input_values = True
     usage_when_to_use: str = (
         "Use for window-local z-score and robust-z annotations on finite numeric rows, preserving each valid "

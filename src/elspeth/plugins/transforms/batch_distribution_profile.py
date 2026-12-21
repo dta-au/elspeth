@@ -124,7 +124,7 @@ class BatchDistributionProfile(BaseTransform):
     name = "batch_distribution_profile"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:7eda1973294bc95a"
+    source_file_hash: str | None = "sha256:d350245533e72151"
     config_model = BatchDistributionProfileConfig
     is_batch_aware = True
     # Not passthrough-capable: a flush reduces the batch to summary rows, not one row per buffered row.
@@ -168,6 +168,7 @@ class BatchDistributionProfile(BaseTransform):
         self._initialize_declared_input_fields(cfg)
         self._value_field = cfg.value_field
         self._group_by = cfg.group_by
+        self.flush_may_emit_multiple_rows = cfg.group_by is not None
 
         declared_output_fields = set(_GUARANTEED_PROFILE_FIELDS)
         if cfg.group_by is not None:

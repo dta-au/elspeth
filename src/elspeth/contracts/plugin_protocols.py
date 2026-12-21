@@ -421,6 +421,10 @@ class TransformProtocol(_PluginReferenceContent, _PluginAssistanceHooks, Protoco
     # a passthrough aggregation of a plugin that does not declare it.
     flush_emits_one_row_per_buffered_row: bool
 
+    # Positive declaration for the configured batch, independent of the
+    # per-row creates_tokens flag. Absence of fan-out still needs a runtime check.
+    flush_may_emit_multiple_rows: bool
+
     # Token creation flag for deaggregation
     # When True, process() may return TransformResult.success_multi(rows)
     # and new tokens will be created for each output row.
@@ -723,6 +727,7 @@ class BatchTransformProtocol(_PluginReferenceContent, _PluginAssistanceHooks, Pr
     # output_mode: passthrough carries. runtime_factory and the composer refuse
     # a passthrough aggregation of a plugin that does not declare it.
     flush_emits_one_row_per_buffered_row: bool
+    flush_may_emit_multiple_rows: bool
 
     # Token creation flag for deaggregation
     # When True, process() may return TransformResult.success_multi(rows)

@@ -577,6 +577,12 @@ incomplete group; `best_effort` permits results from surviving members with
 the loss still audited. Collector plugin failure is settled as a whole-group
 verdict through scope policy and nesting.
 
+If a collector runs inside another scope or a fork that ends at a coalesce
+or row union, each successful flush must produce exactly one row for the
+enclosing member. Use a single summary, such as `batch_stats` without
+`group_by`. Move replication after the merge. A top-level collector can
+still emit multiple rows.
+
 Only a transform that creates child tokens can be a scope opener. Forks can
 nest inside expansion groups, but bound regions must have structurally valid
 closers. The default supported nesting depth is five. See the
