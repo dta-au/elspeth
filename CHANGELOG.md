@@ -27,6 +27,12 @@ or an image.
 
 ### Upgrade notes
 
+- **Register external payloads before running a managed pipeline.**
+  A digest alone cannot establish that the configured store holds the
+  bytes. A reference without a current registration stops the run before
+  the row is scheduled, even with an `on_error` route. Check the reference
+  and stage the original bytes in that store before retrying. Missing or
+  mistyped declared input fields still follow the normal row error rules.
 - **Check provider text blocks used by the Composer planner.** Each text
   block must contain `type: text` and a string `text`. The optional
   `cache_control` may be null or use `type: ephemeral` with an optional

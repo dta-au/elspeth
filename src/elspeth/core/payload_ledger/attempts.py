@@ -176,6 +176,11 @@ def _acquire_page(
             raise PayloadAttemptError("Cannot acquire a deleting payload")
         receipt = row.byte_receipt if row is not None else None
         if not member.supplied and receipt is None:
+            if prior is None or prior.state is PayloadDigestState.DELETED:
+                raise PayloadAttemptError(
+                    "This managed store has no registered payload with a current receipt for a referenced digest. "
+                    "Check the reference and stage the original bytes in this store before retrying."
+                )
             raise PayloadAttemptError("Payload adoption requires a current receipt")
         if row is None or prior is None or prior.state is PayloadDigestState.DELETED or row.protection_hint == 0:
             prior = transition_digest(
