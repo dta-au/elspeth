@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from elspeth.contracts import (
     AggregationResultMember,
@@ -101,10 +101,10 @@ class _Writer:
         fresh = RunPayloadStore.resume(self.db, binding=self.store.binding, token=self.leader, dependencies=self.store.dependencies)
         return make_factory(self.db, payload_store=fresh)
 
-    def sink_members(self) -> tuple[SinkEffectMember, ...]:
+    def sink_members(self, *, same_payload: bool = False) -> tuple[SinkEffectMember, ...]:
         candidates = []
         for i in range(2):
-            data = {"ordinal": i}
+            data = {"ordinal": 0 if same_payload else i}
             self.factory.execution.begin_node_state(
                 f"tok-{i}",
                 "sink",
@@ -261,6 +261,37 @@ class ResultPayloadCases:
         _omit(writer.db, "sink_effect_members", canonical_json((durable[-1].effect_id, 0)))
         with pytest.raises(PayloadPublicationDiscrepancy):
             writer.resume().execution.sink_effects.reserve(request, coordination_token=writer.leader)
+
+    @pytest.mark.parametrize("split", [False, True], ids=["one-page", "repeated-payload-across-pages"])
+    def test_sink_group_checks_all_receipts_in_a_bounded_number_of_reads(
+        self, writer: _Writer, monkeypatch: pytest.MonkeyPatch, split: bool
+    ) -> None:
+        if split:
+            monkeypatch.setattr(result_payloads, "PUBLICATION_RECEIPT_PAGE_SIZE", 1)
+        run_id = writer.leader.run_id
+        members = writer.sink_members(same_payload=split)
+        assert (members[0].payload_hash == members[1].payload_hash) is split
+        request = _pipeline_request(run_id, "sink", members, replacing_target=True)
+        effect = writer.factory.execution.sink_effects.reserve(request, coordination_token=writer.leader).new_effect
+        assert effect is not None
+        assert len(writer.factory.execution.sink_effects.get_members(effect.effect_id)) == 2
+        with writer.db.connection() as conn:
+            statements: list[str] = []
+
+            @event.listens_for(conn, "before_cursor_execute")
+            def record(_conn: object, _cursor: object, statement: str, *_args: object) -> None:
+                statements.append(statement)
+
+            result_payloads.require_sink_members_on(conn, run_id=run_id, effect_id=effect.effect_id)
+            # Run, membership and group plus at most seven reads per receipt page.
+            pages = 2 if split else 1
+            assert 0 < len(statements) <= 3 + 7 * pages
+
+        _omit(writer.db, "sink_effect_members", canonical_json((effect.effect_id, 1)))
+        with writer.db.connection() as conn:
+            result_payloads.require_sink_members_on(conn, run_id=run_id, effect_id=effect.effect_id, ordinal=0)
+            with pytest.raises(PayloadPublicationDiscrepancy):
+                result_payloads.require_sink_members_on(conn, run_id=run_id, effect_id=effect.effect_id)
 
     def test_cold_sink_recovery_rechecks_member_before_retrieval(self, writer: _Writer) -> None:
         request = _pipeline_request(writer.leader.run_id, "sink", writer.sink_members(), replacing_target=True)

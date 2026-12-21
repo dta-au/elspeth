@@ -31,10 +31,11 @@ from elspeth.core.landscape.schema import (
 from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
 from elspeth.core.payload_ledger.provisioning import PARENT_NAMESPACE
 from elspeth.core.payload_ledger.publication import (
+    PUBLICATION_RECEIPT_PAGE_SIZE,
     PayloadObligation,
     PayloadPublicationDiscrepancy,
     PublicationReceipt,
-    matches_publication_on,
+    matches_publication_page_on,
 )
 from elspeth.core.payload_ledger.runtime import RunPayloadPublication, RunPayloadStore
 
@@ -179,31 +180,51 @@ class SinkPayloads:
 def _confirmed_members(
     conn: Connection, holder: HolderKey, table: str, key: str, fields: tuple[PayloadAssociation, ...]
 ) -> tuple[PayloadObligation, ...]:
-    """Confirm the exact original seal, association, criticality and zero-edge declaration for each member."""
-    identity = stable_hash((holder.holder_id, table, key))
-    expected = {field.sha256 for field in fields}
-    critical = {field.sha256 for field in fields if field.critical}
+    return _confirm_result_page(conn, holder, table, ((key, fields),))[0].obligations
+
+
+def _confirm_result_page(
+    conn: Connection, holder: HolderKey, table: str, page: tuple[tuple[str, tuple[PayloadAssociation, ...]], ...]
+) -> tuple[PublicationReceipt, ...]:
+    """Recover the original seals by publication, then verify every field against the durable owner."""
+    identities = tuple(stable_hash((holder.holder_id, table, key)) for key, _ in page)
+    critical = {
+        identity: {field.sha256 for field in fields if field.critical} for identity, (_, fields) in zip(identities, page, strict=True)
+    }
+    originals: dict[str, list[PayloadObligation]] = {identity: [] for identity in identities}
     o = payload_obligations_table.c
     rows = conn.execute(
-        select(o.sha256, o.incarnation, o.attempt_id).where(o.publication_id == identity).order_by(o.sha256).limit(len(expected) + 1)
+        select(o.publication_id, o.sha256, o.incarnation, o.attempt_id)
+        .where(o.publication_id.in_(identities))
+        .order_by(o.publication_id, o.sha256)
+        .limit(sum(len(fields) for _, fields in page) + 1)
     )
-    members = tuple(PayloadObligation(row.sha256, row.incarnation, row.attempt_id, row.sha256 in critical) for row in rows)
-    if {member.sha256 for member in members} != expected:
-        raise PayloadPublicationDiscrepancy("Missing or unexpected result payload obligation")
-    receipt = PublicationReceipt(
-        identity,
-        PARENT_NAMESPACE,
-        holder,
-        f"{table}:{identity}",
-        table,
-        key,
-        members,
-        tuple(sorted(fields, key=lambda field: (field.field_name, field.sha256))),
-        None,
-    )
-    if not matches_publication_on(conn, receipt):
+    for row in rows:
+        originals[row.publication_id].append(
+            PayloadObligation(row.sha256, row.incarnation, row.attempt_id, row.sha256 in critical[row.publication_id])
+        )
+    receipts = []
+    for identity, (key, fields) in zip(identities, page, strict=True):
+        members = tuple(originals[identity])
+        if {member.sha256 for member in members} != {field.sha256 for field in fields}:
+            raise PayloadPublicationDiscrepancy("Missing or unexpected result payload obligation")
+        receipts.append(
+            PublicationReceipt(
+                identity,
+                PARENT_NAMESPACE,
+                holder,
+                f"{table}:{identity}",
+                table,
+                key,
+                members,
+                tuple(sorted(fields, key=lambda field: (field.field_name, field.sha256))),
+                None,
+            )
+        )
+    confirmed = tuple(receipts)
+    if not matches_publication_page_on(conn, confirmed):
         raise PayloadPublicationDiscrepancy("Result does not match its prior payload publication")
-    return members
+    return confirmed
 
 
 def _require_sink_role(conn: Connection, holder: HolderKey, *, effect_id: str, ordinal: int, member_id: str | None, digest: str) -> int:
@@ -225,14 +246,16 @@ def require_sink_members_on(conn: Connection, *, run_id: str, effect_id: str, or
     if ordinal is not None:
         query = query.where(m.ordinal == ordinal)
     digests: list[str] = []
-    with conn.execute(query.order_by(m.ordinal).execution_options(yield_per=100)) as rows:
-        for member in rows:
-            if ordinal is None and member.ordinal != len(digests):
-                raise PayloadPublicationDiscrepancy("Non-contiguous sink payload membership")
-            _require_sink_role(
-                conn, holder, effect_id=effect_id, ordinal=member.ordinal, member_id=member.member_effect_id, digest=member.payload_hash
-            )
-            digests.append(member.payload_hash)
+    with conn.execute(query.order_by(m.ordinal).execution_options(yield_per=PUBLICATION_RECEIPT_PAGE_SIZE)) as rows:
+        for members in rows.partitions(PUBLICATION_RECEIPT_PAGE_SIZE):
+            page = []
+            for member in members:
+                if ordinal is None and member.ordinal != len(digests):
+                    raise PayloadPublicationDiscrepancy("Non-contiguous sink payload membership")
+                key = _sink_key(effect_id, member.ordinal, member.member_effect_id)
+                page.append((key, (PayloadAssociation("payload_hash", member.payload_hash, False),)))
+                digests.append(member.payload_hash)
+            _confirm_result_page(conn, holder, "sink_effect_members", tuple(page))
     if not digests:
         raise PayloadPublicationDiscrepancy("Missing sink payload membership")
     if ordinal is None:
