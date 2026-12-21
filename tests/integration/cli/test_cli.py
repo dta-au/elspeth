@@ -115,6 +115,38 @@ class TestCLIIntegration:
         assert len(data) == 3
         assert data[0]["name"] == "alice"
 
+    @pytest.mark.parametrize(
+        ("mode", "options"),
+        [
+            ("json", {"format": "pretty"}),
+            ("json", {"format": "json", "output": "stdout"}),
+            ("console", {"format": "pretty"}),
+        ],
+    )
+    def test_verbose_run_keeps_console_telemetry_out_of_machine_events(
+        self, pipeline_config: Path, mode: str, options: dict[str, str]
+    ) -> None:
+        from elspeth.cli import app
+
+        config = yaml.safe_load(pipeline_config.read_text())
+        config["telemetry"] = {"enabled": True, "exporters": [{"name": "console", "options": options}]}
+        pipeline_config.write_text(yaml.safe_dump(config))
+        result = runner.invoke(app, ["run", "-s", str(pipeline_config), "--execute", "--verbose", "--format", mode])
+        assert result.exit_code == 0, result.output
+        diagnostics = result.stdout if mode == "console" else result.stderr
+        assert "Starting pipeline execution..." in diagnostics
+        assert "RunStarted" in diagnostics
+        if mode == "json":
+            events = [json.loads(line) for line in result.stdout.splitlines()]
+            assert all("event" in event and "event_type" not in event for event in events)
+            (started,) = [event for event in events if event["event"] == "run_started"]
+            (completed,) = [event for event in events if event["event"] == "run_completed"]
+            assert started["run_id"] == completed["run_id"] == events[-1]["run_id"]
+            assert events.index(started) < events.index(completed) < len(events) - 1
+            assert completed["exit_code"] == 0
+            assert events[-1]["event"] == "execution_result"
+            assert events[-1]["status"] == "completed"
+
     def test_json_run_start_matches_recorded_rate_limits(self, pipeline_config: Path, tmp_path: Path) -> None:
         from elspeth.cli import app
         from elspeth.core.landscape import LandscapeDB
@@ -126,7 +158,7 @@ class TestCLIIntegration:
         result = runner.invoke(app, ["run", "-s", str(pipeline_config), "--execute", "--format", "json"])
         assert result.exit_code == 0, result.output
         assert "Rate limits:" not in result.stdout
-        events = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+        events = [json.loads(line) for line in result.stdout.splitlines()]
         (started,) = [event for event in events if event["event"] == "run_started"]
         with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}", create_tables=False) as db:
             run = RecorderFactory.read_only(db).run_lifecycle.get_run(started["run_id"])

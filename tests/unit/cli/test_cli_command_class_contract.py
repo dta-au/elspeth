@@ -1,6 +1,10 @@
 """Pin the Click/Typer invocation contract used by ElspethCommand."""
 
+import json
+import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Annotated
 
 import click
@@ -9,6 +13,45 @@ import typer
 from typer.testing import CliRunner
 
 import elspeth.cli as cli
+
+
+def test_machine_leaf_owns_stdout_before_dotenv_and_through_worker_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    from elspeth.cli_formatters import create_json_formatters
+    from elspeth.cli_output import machine_document
+    from elspeth.contracts.events import RunStarted
+    from elspeth.core.logging import get_logger
+    from elspeth.telemetry.exporters.console import ConsoleExporter
+
+    root = typer.Typer(callback=cli.main)
+
+    def noisy_load(*, env_file: object) -> bool:
+        print("dotenv diagnostic")
+        return False
+
+    @root.command(cls=cli.ElspethCommand)
+    def leaf(json_output: bool = typer.Option(False, "--json")) -> None:
+        print("printed diagnostic")
+        typer.echo("echoed diagnostic")
+        get_logger("machine-test").warning("logged diagnostic")
+        event = RunStarted(datetime.now(UTC), "test-run", "hash", "csv")
+        exporter = ConsoleExporter()
+        exporter.configure({"output": "stdout", "format": "pretty"})
+        formatter = create_json_formatters()[RunStarted]
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            worker.submit(exporter.export, event).result()
+            worker.submit(formatter, event).result()
+        raise typer.Exit(3)
+
+    monkeypatch.setattr(cli, "_load_dotenv", noisy_load)
+    monkeypatch.setitem(cli._MACHINE_OUTPUTS, leaf, cli._JSON_FLAG)
+    original = sys.stdout
+    result = CliRunner().invoke(root, ["leaf", "--json"], catch_exceptions=False)
+    assert sys.stdout is original
+    assert machine_document().stream is original
+    assert result.exit_code == 3
+    assert json.loads(result.stdout)["event"] == "run_started"
+    for diagnostic in ("dotenv diagnostic", "printed diagnostic", "echoed diagnostic", "logged diagnostic", "RunStarted: test-run"):
+        assert diagnostic in result.stderr
 
 
 def test_nested_command_invokes_with_parsed_leaf_options_and_root_object(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -16,6 +16,7 @@ from collections.abc import Callable
 
 import typer
 
+from elspeth.cli_output import machine_document
 from elspeth.contracts.cli import ProgressEvent
 from elspeth.contracts.events import (
     PhaseCompleted,
@@ -119,12 +120,16 @@ def create_console_formatters(prefix: str = "Run") -> dict[type, Callable[..., N
 
 def create_json_formatters() -> dict[type, Callable[..., None]]:
     """Create JSON formatters for structured CLI output."""
+    # Event handlers can run on workers outside the command's context.
+    document = machine_document()
 
     def _format_run_started_json(event: RunStarted) -> None:
-        typer.echo(json.dumps({"event": "run_started", "run_id": event.run_id, "rate_limit_policy": event.to_dict()["rate_limit_policy"]}))
+        document.write(
+            json.dumps({"event": "run_started", "run_id": event.run_id, "rate_limit_policy": event.to_dict()["rate_limit_policy"]})
+        )
 
     def _format_phase_started_json(event: PhaseStarted) -> None:
-        typer.echo(
+        document.write(
             json.dumps(
                 {
                     "event": "phase_started",
@@ -136,7 +141,7 @@ def create_json_formatters() -> dict[type, Callable[..., None]]:
         )
 
     def _format_phase_completed_json(event: PhaseCompleted) -> None:
-        typer.echo(
+        document.write(
             json.dumps(
                 {
                     "event": "phase_completed",
@@ -163,7 +168,7 @@ def create_json_formatters() -> dict[type, Callable[..., None]]:
     def _format_run_summary_json(event: RunSummary) -> None:
         known = event.outcome_counts_known
         # Unknown counts serialize as null, never as a confirmed zero.
-        typer.echo(
+        document.write(
             json.dumps(
                 {
                     "event": "run_completed",
@@ -190,7 +195,7 @@ def create_json_formatters() -> dict[type, Callable[..., None]]:
         # both rows_routed_success (MOVE) and rows_routed_failure (DIVERT)
         # are emitted on every streaming progress event so a tail-following
         # JSON consumer sees the same taxonomy in-flight as it does at end.
-        typer.echo(
+        document.write(
             json.dumps(
                 {
                     "event": "progress",
