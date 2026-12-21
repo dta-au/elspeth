@@ -9,8 +9,9 @@ The actual resume logic (Orchestrator.resume()) is implemented separately.
 
 from __future__ import annotations
 
+import sys
 from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
@@ -18,6 +19,8 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy import or_, select
 from sqlalchemy.engine import Connection, Row
 
+from elspeth import UNINSTALLED_VERSION
+from elspeth import __version__ as ENGINE_VERSION
 from elspeth.contracts import (
     Checkpoint,
     ResumeCheck,
@@ -33,12 +36,14 @@ from elspeth.contracts.errors import AuditIntegrityError, EmptyResumeStateError
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.group_binding_view import GroupBindingView
 from elspeth.contracts.identity import LineageFrame
+from elspeth.contracts.json_parser import check_json_depth
 from elspeth.contracts.rate_limit import RateLimitPolicy
 from elspeth.core.checkpoint.compatibility import CheckpointCompatibilityValidator
 from elspeth.core.checkpoint.manager import CheckpointCorruptionError, CheckpointManager
-from elspeth.core.checkpoint.serialization import checkpoint_loads
+from elspeth.core.checkpoint.serialization import _reject_duplicate_object_pairs, checkpoint_loads
 from elspeth.core.dag.group_bindings import CloserKind
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.group_settlement import GroupSettlementReads, assert_expand_member_count
 from elspeth.core.landscape.model_loaders import RunLoader
@@ -88,7 +93,9 @@ __all__ = [
     "UnsatisfiableGroupMember",
     "check_group_satisfiability_resumable",
     "check_http_effects_resumable",
+    "check_recorded_work_resumable",
     "check_run_canonical_version_resumable",
+    "check_run_engine_version_resumable",
     "check_run_status_resumable",
     "check_source_lifecycle_resumable",
     "group_binding_view_from_bindings",
@@ -244,6 +251,64 @@ def check_run_canonical_version_resumable(db: LandscapeDB, run_id: str) -> Resum
     return ResumeCheck(can_resume=True)
 
 
+def check_run_engine_version_resumable(db: LandscapeDB, run_id: str) -> ResumeCheck:
+    """Check the recorded release without requiring frozen registries during CLI preflight."""
+    lifecycle = RecorderFactory.read_only(db).run_lifecycle
+    try:
+        recorded = lifecycle.get_runtime_val_manifest(run_id)
+    except LandscapeRecordError:
+        raise
+    except AuditIntegrityError as exc:
+        raise CheckpointCorruptionError(f"Run {run_id} has an unreadable runtime VAL manifest") from exc
+
+    # As in parse_json_strict, bound nesting even on decoders that can
+    # consume deeper documents than Python can traverse.
+    max_depth = sys.getrecursionlimit()
+    check_depth = recorded.count("[") + recorded.count("{") > max_depth
+    try:
+        if check_depth:
+            check_json_depth(recorded, max_depth=max_depth)
+        manifest = hashing.canonical_json_loads(recorded, object_pairs_hook=_reject_duplicate_object_pairs)
+    except (AuditIntegrityError, ValueError, RecursionError) as exc:
+        raise CheckpointCorruptionError(f"Run {run_id} has an unreadable runtime VAL manifest") from exc
+    if type(manifest) is not dict:
+        raise CheckpointCorruptionError(f"Run {run_id} runtime VAL manifest must be a JSON object")
+    # Only an intact registry envelope can establish release drift. The
+    # orchestrator compares the full registry contents before taking over.
+    if (
+        manifest.keys() - {"engine_version"} != {"declaration_contracts", "expected_contract_sites", "tier_1_errors"}
+        or type(manifest["declaration_contracts"]) is not list
+        or type(manifest["expected_contract_sites"]) is not dict
+        or type(manifest["tier_1_errors"]) is not list
+    ):
+        raise CheckpointCorruptionError(f"Run {run_id} runtime VAL manifest has invalid registry fields")
+
+    if "engine_version" not in manifest:
+        recorded_release = "an earlier release"
+    else:
+        version = manifest["engine_version"]
+        if type(version) is not str or not version or not version.isprintable() or any(char.isspace() for char in version):
+            raise CheckpointCorruptionError(f"Run {run_id} runtime VAL manifest has an invalid engine_version")
+        if UNINSTALLED_VERSION in (version, ENGINE_VERSION):
+            return ResumeCheck(
+                can_resume=False,
+                cause=ResumeRefusalCause.ENGINE_VERSION_CHANGED,
+                reason="The ELSPETH release is unknown for this run or installation. Restart the pipeline with an installed release.",
+            )
+        if version == ENGINE_VERSION:
+            return ResumeCheck(can_resume=True)
+        recorded_release = f"ELSPETH {version}"
+
+    return ResumeCheck(
+        can_resume=False,
+        cause=ResumeRefusalCause.ENGINE_VERSION_CHANGED,
+        reason=(
+            f"Checkpoints cannot be resumed across releases. This run was recorded by {recorded_release}. "
+            f"This is ELSPETH {ENGINE_VERSION}. Restart the pipeline from the beginning."
+        ),
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class SourceLifecycleResumeGate:
     """Facts + verdict from the shared source-lifecycle resume gate.
@@ -310,6 +375,29 @@ def check_source_lifecycle_resumable(db: LandscapeDB, run_id: str) -> SourceLife
         incomplete_sources=incomplete_sources,
         check=ResumeCheck(can_resume=True),
     )
+
+
+def _require_recorded_work(run_id: str, recorded_sources: Collection[str]) -> None:
+    """Refuse a run with no ``run_sources`` rows: it has no recorded work to resume.
+
+    ADR-025 §3: this is the "nothing to resume, start fresh" outcome (an
+    ``on_start`` failure, a source-level abort before the first ingest, or a
+    crash between the run-start checkpoint and source registration). The audit
+    trail truthfully records that the run did no work, so it is not Tier-1
+    corruption. ``EmptyResumeStateError`` lets the CLI present a clean refusal.
+    Recovery and the advisory verdicts share this one decision.
+    """
+    if not recorded_sources:
+        raise EmptyResumeStateError(run_id=run_id)
+
+
+def check_recorded_work_resumable(run_id: str, recorded_sources: Collection[str]) -> ResumeCheck:
+    """Report recovery's empty-state refusal using the sources already read for guidance."""
+    try:
+        _require_recorded_work(run_id, recorded_sources)
+    except EmptyResumeStateError as exc:
+        return ResumeCheck(can_resume=False, reason=str(exc), cause=ResumeRefusalCause.NO_RECORDED_WORK)
+    return ResumeCheck(can_resume=True)
 
 
 class GroupSatisfiabilityMode(StrEnum):
@@ -730,6 +818,7 @@ class RecoveryManager:
         A run can be resumed if:
         - It exists in the database
         - Its mode is live and its status admits recovery
+        - Its canonical version and engine release match
         - At least one checkpoint exists for recovery
         - The checkpoint's upstream topology is compatible with current graph
         - Every declared source reached a complete lifecycle state
@@ -749,7 +838,7 @@ class RecoveryManager:
             or can_resume=False with reason explaining why not.
 
         Raises:
-            CheckpointCorruptionError: If schema contract integrity check fails.
+            CheckpointCorruptionError: If the manifest or schema contract fails integrity checks.
                 This is a Tier 1 failure - corruption cannot be silently ignored.
         """
         # Existence + status checks live in check_run_status_resumable so
@@ -762,6 +851,10 @@ class RecoveryManager:
         version_check = check_run_canonical_version_resumable(self._db, run_id)
         if not version_check.can_resume:
             return version_check
+
+        engine_check = check_run_engine_version_resumable(self._db, run_id)
+        if not engine_check.can_resume:
+            return engine_check
 
         checkpoint = self._checkpoint_manager.get_latest_checkpoint(run_id)
         if checkpoint is None:
@@ -914,9 +1007,8 @@ class RecoveryManager:
         single authoritative writer/reader for per-source schema contracts;
         ``runs.schema_contract_json`` is no longer consulted. Every declared
         source in a run must have a recorded contract before any row from
-        that source enters the pipeline (Fix 2 in the multi-source-token-
-        scheduler change set), so missing rows here mean the audit trail
-        was never populated — Tier-1 corruption.
+        that source enters the pipeline. A run interrupted before source
+        registration has no recorded work to resume.
 
         Verifies hash integrity on every source's contract. Returns the
         contract of the lowest-ordered ``source_node_id`` (deterministic)
@@ -931,9 +1023,9 @@ class RecoveryManager:
             SchemaContract - the first source's contract, ordered by ``source_node_id``.
 
         Raises:
-            CheckpointCorruptionError: If no ``run_sources`` rows exist, if any
-                stored contract is missing, malformed, or has mismatched hash,
-                or if the run itself doesn't exist.
+            EmptyResumeStateError: If no ``run_sources`` rows exist.
+            CheckpointCorruptionError: If the run is missing or a recorded
+                source has a missing or malformed contract or a mismatched hash.
                 Per the Tier-1 trust model
                 (docs/guides/data-trust-and-error-handling.md §The Three-Tier Trust Model),
                 bad data in the audit trail crashes immediately.
@@ -964,29 +1056,7 @@ class RecoveryManager:
                 f"Resume aborted - stored per-source contract JSON is malformed (database corruption)."
             ) from e
 
-        if not source_records:
-            # ADR-025 §3: a run with no ``run_sources`` rows reflects the
-            # "nothing to resume, start fresh" outcome — typically an
-            # ``on_start`` failure, a source-level abort before the first
-            # ingest, or an infrastructure crash before any row was
-            # persisted. The audit DB is intact and truthfully records
-            # that the run did no work; it is NOT Tier-1 corruption.
-            #
-            # Raising ``EmptyResumeStateError`` here lets the CLI present
-            # a clean "this run is not resumable; start a fresh run"
-            # message rather than the audit-corruption traceback the
-            # legacy ``CheckpointCorruptionError`` produced — that was
-            # the reachability gap reported by elspeth-241608388f, where
-            # the CLI's outer ``try`` lacked any handler for the
-            # corruption-typed bubble and the operator saw a misleading
-            # invariant traceback for a benign outcome.
-            #
-            # ``EmptyResumeStateError`` is a subclass of
-            # ``OrchestrationInvariantError`` so any existing
-            # ``except OrchestrationInvariantError`` catch still
-            # matches it by type; the CLI catches the typed exception
-            # explicitly before the broader Tier-1 handler.
-            raise EmptyResumeStateError(run_id=run_id)
+        _require_recorded_work(run_id, source_records)
 
         # Deterministic single-source return for the legacy caller surface.
         # Multi-source callers should reach into ``get_run_source_resume_records``

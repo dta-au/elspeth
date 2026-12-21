@@ -423,7 +423,7 @@ These are the forms in use. None of them changes.
 | Form | Meaning |
 | ---- | ------- |
 | runtime val, runtime-VAL | The check itself — 73 of the 83 occurrences. |
-| runtime-VAL manifest | The record, written into the Landscape run header, of which vals and which dispatch sites were in force for a given run. Its drift check is a resume precondition (`orchestrator/resume.py`). |
+| runtime-VAL manifest | The record, written into the Landscape run header, of the ELSPETH release (`engine_version`) and of which vals and which dispatch sites were in force for a given run. Resume refuses a run recorded by another release, or by one that predates the `engine_version` field, before any topology, implementation or checkpoint-currency check (`core/checkpoint/recovery.py`, `check_run_engine_version_resumable`). Its exact drift check stays a resume precondition (`orchestrator/resume.py`). |
 | declaration val | A val on a transform (Phase 2B). |
 | boundary val | A val sited at a trust boundary rather than on a transform (Phase 2C). |
 

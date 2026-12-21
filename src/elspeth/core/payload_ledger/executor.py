@@ -1001,13 +1001,16 @@ class _Batch:
             interrupted = self.request_id
             try:
                 self._finish_after_yield()
-            except contract_errors.TIER_1_ERRORS as integrity:
-                # Surface corruption ahead of an ordinary failure. Preserve
-                # process control and the first integrity failure otherwise.
-                if isinstance(primary, Exception) and not isinstance(primary, contract_errors.TIER_1_ERRORS):
-                    raise integrity from primary if integrity.__cause__ is None else integrity.__cause__
-                raise primary from integrity if primary.__cause__ is None else primary.__cause__
             except Exception as cleanup_error:
+                # Arbitrate the two failures together. A process interruption
+                # takes precedence, then the first integrity error, then the
+                # original operation. Keep existing causes on the chosen error.
+                if (
+                    isinstance(cleanup_error, contract_errors.TIER_1_ERRORS)
+                    and isinstance(primary, Exception)
+                    and not isinstance(primary, contract_errors.TIER_1_ERRORS)
+                ):
+                    raise cleanup_error from primary if cleanup_error.__cause__ is None else cleanup_error.__cause__
                 primary.add_note(f"Purge disposition needs verification after {type(cleanup_error).__name__}")
                 # Retain the cleanup exception as context without replacing
                 # the original cause of the failed operation.

@@ -39,9 +39,20 @@ _PDF_RECEIPT_FIELDS = frozenset(get_type_hints(PDFRenderReceiptData))
 
 
 @dataclass(frozen=True, slots=True)
-class _Field:
+class _Column:
     name: str
-    mime: str | None = None
+    literal: bool
+    declared: bool = False
+    declared_string: bool = False
+
+    def lookup(self, row: EnvelopeRow) -> object:
+        return _lookup(row, self.name, literal=self.literal)
+
+
+@dataclass(frozen=True, slots=True)
+class _Field:
+    ref: _Column
+    mime: _Column | None = None
     required: bool = True
 
 
@@ -50,7 +61,6 @@ class _Read:
     node_id: str
     kind: DependencyKind
     fields: tuple[_Field, ...]
-    literal: bool = False
     limit: int | None = None
     missing: DependencyFailure = DependencyFailure.MISSING_FIELD
     invalid: DependencyFailure = DependencyFailure.INVALID_BLOB_REF
@@ -105,6 +115,19 @@ def _option(info: NodeInfo, key: str, default: str) -> str:
 def _consumer(info: NodeInfo) -> tuple[_Read, ...]:
     if info.node_type is not NodeType.TRANSFORM:
         return ()
+
+    def column(name: str, *, literal: bool = False) -> _Column:
+        # Only the executor at this consumer can distinguish a routable absence
+        # from a broken input guarantee. Carry that distinction through renames.
+        # Present references still need protection, even if another input is absent.
+        declared = name in info.declared_input_fields
+        return _Column(
+            name,
+            literal=literal or declared or name in info.declared_read_fields,
+            declared=declared,
+            declared_string=declared and name in info.declared_string_input_fields,
+        )
+
     name, cfg, node = info.plugin_name, info.config, info.node_id
     if name in {"blob_csv_expand", "blob_json_expand", "blob_text_expand", "pdf_rasterize", "aws_textract_inline_analysis"}:
         literal = name in ("blob_csv_expand", "blob_json_expand")
@@ -113,16 +136,18 @@ def _consumer(info: NodeInfo) -> tuple[_Read, ...]:
         mime = None
         if name == "blob_json_expand" and ("format" not in cfg or cfg["format"] is None):
             mime = _option(info, "content_type_field", "blob_content_type")
-        field = _Field(_option(info, "blob_ref_field", "blob_ref"), mime)
+        field = _Field(
+            column(_option(info, "blob_ref_field", "blob_ref"), literal=literal), column(mime, literal=True) if mime is not None else None
+        )
         missing = DependencyFailure.MISSING_BLOB_REF_FIELD if name == "blob_csv_expand" else DependencyFailure.MISSING_FIELD
         invalid = DependencyFailure.INVALID_PAYLOAD_REF if name == "aws_textract_inline_analysis" else DependencyFailure.INVALID_BLOB_REF
-        return (_Read(node, DependencyKind.SCALAR, (field,), literal=literal, missing=missing, invalid=invalid),)
+        return (_Read(node, DependencyKind.SCALAR, (field,), missing=missing, invalid=invalid),)
     if name == "web_scrape" and "request_multipart_field" in cfg and cfg["request_multipart_field"] is not None:
         http = cfg["http"] if "http" in cfg else {}
         if type(http) not in (dict, MappingProxyType):
             raise AuditIntegrityError("Invalid HTTP body options in the execution graph")
         limit = _limit(http["max_request_body_bytes"]) if "max_request_body_bytes" in http else 1024 * 1024
-        return (_Read(node, DependencyKind.MULTIPART, (_Field(_name(cfg["request_multipart_field"])),), literal=True, limit=limit),)
+        return (_Read(node, DependencyKind.MULTIPART, (_Field(column(_name(cfg["request_multipart_field"]), literal=True)),), limit=limit),)
     if name == "llm" and "image_inputs" in cfg and cfg["image_inputs"] is not None:
         specs = cfg["image_inputs"]
         if type(specs) not in (list, tuple) or not 1 <= len(specs) <= 20:
@@ -138,9 +163,9 @@ def _consumer(info: NodeInfo) -> tuple[_Read, ...]:
                 raise AuditIntegrityError("Invalid image dependency in the execution graph")
             if image_format is not None and (type(image_format) is not str or image_format not in IMAGE_FORMATS):
                 raise AuditIntegrityError("Invalid image format in the execution graph")
-            fields.append(_Field(_name(spec["field"]), _name(format_field) if format_field is not None else None, required))
+            fields.append(_Field(column(_name(spec["field"])), column(_name(format_field)) if format_field is not None else None, required))
         maximum = _limit(cfg["max_images_per_call"]) if "max_images_per_call" in cfg else 20
-        if maximum > 20 or len({f.name for f in fields}) != len(fields):
+        if maximum > 20 or len({f.ref.name for f in fields}) != len(fields):
             raise AuditIntegrityError("Invalid image input fields or count in the execution graph")
         return (_Read(node, DependencyKind.IMAGE, tuple(fields), limit=maximum),)
     return ()
@@ -150,10 +175,10 @@ def _produced(info: NodeInfo) -> tuple[_Read, ...]:
     if info.node_type is NodeType.TRANSFORM:
         if info.plugin_name == "blob_fetch":
             field = _option(info, "blob_ref_field", "blob_ref")
-            return (_Read(info.node_id, DependencyKind.FETCH, (_Field(field),), literal=True),)
+            return (_Read(info.node_id, DependencyKind.FETCH, (_Field(_Column(field, literal=True)),)),)
         if info.plugin_name == "pdf_rasterize":
             field = _option(info, "page_blob_ref_field", "page_blob_ref")
-            return (_Read(info.node_id, DependencyKind.PDF, (_Field(field),), literal=True),)
+            return (_Read(info.node_id, DependencyKind.PDF, (_Field(_Column(field, literal=True)),)),)
     return ()
 
 
@@ -195,22 +220,28 @@ def _before(info: NodeInfo, reads: tuple[_Read, ...], produced: tuple[_Read, ...
     reverse.update(info.carried_output_sources)
     blocked = set(info.declared_created_fields | info.declared_output_fields | info.removed_input_fields)
     blocked.update(info.renamed_input_fields)
-    blocked.update(field.name for read in produced for field in read.fields)
+    blocked.update(field.ref.name for read in produced for field in read.fields)
     closed = info.output_schema_config.closed_field_names() if info.output_schema_config is not None else None
 
-    def origin(name: str) -> str | None:
+    def origin(column: _Column) -> _Column | None:
+        name = column.name
         if name in reverse:
-            return reverse[name]
+            source = reverse[name]
+            # A field mapper may read an original header to create a canonical
+            # output. Apply its lookup policy on the input side of the rename.
+            if info.plugin_name == "field_mapper":
+                return replace(column, name=source, literal=source in info.declared_read_fields or source in info.declared_input_fields)
+            return replace(column, name=source)
         if name in blocked or (closed is not None and name not in closed):
             return None
-        return name
+        return column
 
     previous = []
     for read in reads:
         fields = tuple(
-            replace(f, name=name, mime=origin(f.mime) if f.mime is not None else None)
+            replace(f, ref=ref, mime=origin(f.mime) if f.mime is not None else None)
             for f in read.fields
-            if (name := origin(f.name)) is not None
+            if (ref := origin(f.ref)) is not None
         )
         if fields:
             previous.append(replace(read, fields=fields))
@@ -437,33 +468,44 @@ def _lookup(row: EnvelopeRow, field: str, *, literal: bool = False) -> object:
 
 def _scalar(row: EnvelopeRow, read: _Read, entries: list[PayloadDependency], failures: list[DependencyRejection]) -> None:
     field = read.fields[0]
-    ref = _lookup(row, field.name, literal=read.literal)
+    ref = field.ref.lookup(row)
     if ref is _MISSING:
-        failures.append(read.reject(field.name, read.missing))
+        if not field.ref.declared:
+            failures.append(read.reject(field.ref.name, read.missing))
     elif type(ref) is not str:
-        failures.append(read.reject(field.name, DependencyFailure.NON_STRING_REF))
+        # A string-consuming plugin returns a typed row error before attempting
+        # any payload read. Output and undeclared fields have no such contract.
+        if not field.ref.declared_string:
+            failures.append(read.reject(field.ref.name, DependencyFailure.NON_STRING_REF))
     elif not is_lower_sha256_hex(ref):
-        failures.append(read.reject(field.name, read.invalid))
+        failures.append(read.reject(field.ref.name, read.invalid))
     else:
         if field.mime is not None:
             # blob_json_expand resolves the format before it retrieves the payload.
-            mime = _lookup(row, field.mime, literal=True)
-            if type(mime) is not str or mime.split(";", 1)[0].strip().lower() not in (
-                "application/json",
-                "application/jsonl",
-                "application/x-ndjson",
-                "text/jsonl",
+            mime = field.mime.lookup(row)
+            defer_to_preflight = (mime is _MISSING and field.mime.declared) or (type(mime) is not str and field.mime.declared_string)
+            if not defer_to_preflight and (
+                type(mime) is not str
+                or mime.split(";", 1)[0].strip().lower()
+                not in (
+                    "application/json",
+                    "application/jsonl",
+                    "application/x-ndjson",
+                    "text/jsonl",
+                )
             ):
-                failures.append(read.reject(field.mime, DependencyFailure.UNSUPPORTED_CONTENT_TYPE))
+                failures.append(read.reject(field.mime.name, DependencyFailure.UNSUPPORTED_CONTENT_TYPE))
                 return
-        entries.append(PayloadDependency(ref, read.node_id, field.name, read.kind))
+        entries.append(PayloadDependency(ref, read.node_id, field.ref.name, read.kind))
 
 
 def _multipart(row: EnvelopeRow, read: _Read, entries: list[PayloadDependency], failures: list[DependencyRejection]) -> None:
-    field = read.fields[0].name
-    raw = _lookup(row, field, literal=True)
+    column = read.fields[0].ref
+    field = column.name
+    raw = column.lookup(row)
     if raw is _MISSING:
-        failures.append(read.reject(field, DependencyFailure.MISSING_FIELD))
+        if not column.declared:
+            failures.append(read.reject(field, DependencyFailure.MISSING_FIELD))
         return
     if (type(raw) is not list and type(raw) is not tuple) or not 1 <= len(raw) <= 256:
         failures.append(read.reject(field, DependencyFailure.INVALID_MULTIPART))
@@ -495,35 +537,35 @@ def _images(row: EnvelopeRow, read: _Read, entries: list[PayloadDependency], fai
     assert read.limit is not None
     pending: list[tuple[str, int | None, object]] = []
     for field in read.fields:
-        raw = _lookup(row, field.name)
+        raw = field.ref.lookup(row)
         if raw is _MISSING or raw is None:
-            if not field.required:
+            if not field.required or (raw is _MISSING and field.ref.declared):
                 continue
-            failures.append(read.reject(field.name, DependencyFailure.MISSING_FIELD))
+            failures.append(read.reject(field.ref.name, DependencyFailure.MISSING_FIELD))
             return
         if type(raw) in (list, tuple) and not raw:
             if not field.required:
                 continue
-            failures.append(read.reject(field.name, DependencyFailure.EMPTY_IMAGE_LIST))
+            failures.append(read.reject(field.ref.name, DependencyFailure.EMPTY_IMAGE_LIST))
             return
         if field.mime is not None:
-            mime = _lookup(row, field.mime)
-            if mime is _MISSING or mime is None:
-                failures.append(read.reject(field.mime, DependencyFailure.MISSING_FIELD))
+            mime = field.mime.lookup(row)
+            if (mime is _MISSING and not field.mime.declared) or mime is None:
+                failures.append(read.reject(field.mime.name, DependencyFailure.MISSING_FIELD))
                 return
-            if (
+            if mime is not _MISSING and (
                 type(mime) is not str
                 or mime not in BINARY_DOCUMENT_FORMAT_BY_MIME
                 or BINARY_DOCUMENT_FORMAT_BY_MIME[mime] not in IMAGE_FORMATS
             ):
-                failures.append(read.reject(field.mime, DependencyFailure.UNMAPPED_IMAGE_MIME))
+                failures.append(read.reject(field.mime.name, DependencyFailure.UNMAPPED_IMAGE_MIME))
                 return
         refs = enumerate(raw) if type(raw) is list or type(raw) is tuple else ((None, raw),)
         for index, value in refs:
             if len(pending) == read.limit:
-                failures.append(read.reject(field.name, DependencyFailure.TOO_MANY_IMAGES, index, limit=read.limit))
+                failures.append(read.reject(field.ref.name, DependencyFailure.TOO_MANY_IMAGES, index, limit=read.limit))
                 return
-            pending.append((field.name, index, value))
+            pending.append((field.ref.name, index, value))
     # Resolution starts only after the full call's presence, MIME and count checks.
     for name, index, ref in pending:
         if type(ref) is not str:

@@ -36,6 +36,7 @@ from asyncio.threads import to_thread
 from collections.abc import Callable, Coroutine, Iterator
 from concurrent.futures import Future
 from contextlib import contextmanager
+from copy import copy
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
@@ -3949,20 +3950,59 @@ def test_provider_quota_callback_edges_require_exact_governance_and_transferred_
         assert "_admit_run_llm_call" in findings.escaped_class_helpers
 
 
-def _settlement_coordinator_execution_uses(roots: frozenset[str]) -> tuple[str, ...]:
-    """Every way the recovery coordinator, entered at ``roots``, can reach the execution service.
+def _settlement_binding_receivers(owner: ast.ClassDef, methods: dict[str, _FunctionNode]) -> set[ast.Attribute]:
+    """Admit only the read-only payload lookup passed directly to each Landscape seat operation."""
+    expected = ast.parse(
+        "def recovery_payload_binding(self, db: LandscapeDB, run_id: str) -> PayloadBinding | None:\n"
+        "    if not run_requires_payload_binding(db, run_id):\n"
+        "        return None\n"
+        "    return require_ready_payload_root(db, self._settings.get_payload_store_path())"
+    ).body[0]
+    helpers = [
+        node for node in owner.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "recovery_payload_binding"
+    ]
+    if len(helpers) != 1:
+        return set()
+    helper = copy(helpers[0])
+    if ast.get_docstring(helper) is not None:
+        helper.body = helper.body[1:]
+    if ast.dump(helper) != ast.dump(expected):
+        return set()
+    consumers = {
+        "_settle_recovery": (
+            "abandon_leaderless_run(db, str(run.id), payload_binding=self._execution.recovery_payload_binding(db, str(run.id)))"
+        ),
+        "_reconcile_resumable_terminal": (
+            "repositories.run_coordination.acquire_reconciliation_leadership("
+            "run_id=str(run.id), worker_id=mint_worker_id(str(run.id)), window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, "
+            "expected_status=expected_status, payload_binding=self._execution.recovery_payload_binding(db, str(run.id)))"
+        ),
+    }
+    receivers: set[ast.Attribute] = set()
+    for name, expression in consumers.items():
+        if name not in methods:
+            return set()
+        shape = ast.dump(ast.parse(expression, mode="eval").body)
+        calls = [node for node in ast.walk(methods[name]) if isinstance(node, ast.Call) and ast.dump(node) == shape]
+        if len(calls) != 1:
+            return set()
+        binding = calls[0].keywords[-1].value
+        assert isinstance(binding, ast.Call) and isinstance(binding.func, ast.Attribute) and isinstance(binding.func.value, ast.Attribute)
+        receivers.add(binding.func.value)
+    return receivers
+
+
+def _settlement_coordinator_execution_uses(roots: frozenset[str], owner: ast.ClassDef, coordinator: ast.ClassDef) -> tuple[str, ...]:
+    """Unreviewed ways the recovery coordinator, entered at ``roots``, can reach the execution service.
 
     The closure is computed transitively over the coordinator's own methods,
     so a new helper is covered as soon as a reachable method refers to it.
     ``__init__`` is always a root, since constructing the coordinator runs it.
     A use is any ``self._execution`` access (outside ``__init__``'s one
-    store), any ``self`` that is not an attribute receiver (passed onward,
+    store and the two payload checks), any ``self`` that is not an attribute receiver (passed onward,
     aliased, or handed to ``getattr``/``type``), any dunder attribute of
     ``self``, and any use of ``__init__``'s execution parameter besides that store.
     """
-    from elspeth.web.execution.recovery import RunRecoveryCoordinator
-
-    coordinator = _class_node(RunRecoveryCoordinator)
     methods = {member.name: member for member in coordinator.body if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))}
     reached: set[str] = set()
     pending = [name for name in sorted(roots | {"__init__"}) if name in methods]
@@ -3982,6 +4022,9 @@ def _settlement_coordinator_execution_uses(roots: frozenset[str]) -> tuple[str, 
             ):
                 pending.append(node.attr)
     uses = [f"{name}: not a coordinator method" for name in missing]
+    binding_receivers = _settlement_binding_receivers(owner, methods)
+    if "_settle_recovery" in reached and (not binding_receivers or "_reconcile_resumable_terminal" not in reached):
+        uses.append("settlement payload binding changed")
     init = methods["__init__"]
     init_parameters = [parameter.arg for parameter in init.args.args]
     execution_parameter = init_parameters[2] if len(init_parameters) > 2 else None
@@ -4009,7 +4052,7 @@ def _settlement_coordinator_execution_uses(roots: frozenset[str]) -> tuple[str, 
                         and isinstance(statement.value, ast.Name)
                         and statement.value.id == execution_parameter
                     )
-                    if not is_init_store:
+                    if not is_init_store and parent not in binding_receivers:
                         uses.append(f"{name}:{node.lineno}: {ast.unparse(parents.get(parent, parent))}")
             elif name == "__init__" and node.id == execution_parameter and isinstance(node.ctx, ast.Load):
                 statement = parent
@@ -4023,15 +4066,18 @@ def _settlement_coordinator_execution_uses(roots: frozenset[str]) -> tuple[str, 
     return tuple(uses)
 
 
-def _proven_settlement_coordinator_self_edges(owner: ast.ClassDef) -> frozenset[int]:
+def _proven_settlement_coordinator_self_edges(owner: ast.ClassDef, coordinator: ast.ClassDef | None = None) -> frozenset[int]:
     """The one reviewed bare ``self``: the refusal hook's recovery coordinator.
 
     ``_settle_worker_recovery_refusal`` constructs ``RunRecoveryCoordinator``
-    with the execution service and calls only its settlement methods. That
-    single constructor argument is admitted while the coordinator code those
-    calls reach provably never touches the execution service; any other bare
-    ``self`` stays a finding.
+    with the execution service and calls only its settlement method. Admit
+    this constructor argument only while all reachable uses of the service
+    are the two reviewed payload lookups. Any other bare ``self`` stays a finding.
     """
+    from elspeth.web.execution.recovery import RunRecoveryCoordinator
+
+    if coordinator is None:
+        coordinator = _class_node(RunRecoveryCoordinator)
     hooks = [
         member for member in owner.body if isinstance(member, ast.AsyncFunctionDef) and member.name == "_settle_worker_recovery_refusal"
     ]
@@ -4083,7 +4129,7 @@ def _proven_settlement_coordinator_self_edges(owner: ast.ClassDef) -> frozenset[
         if not (isinstance(attribute, ast.Attribute) and attribute.value is node and isinstance(call, ast.Call) and call.func is attribute):
             return frozenset()
         roots.add(attribute.attr)
-    if not roots or _settlement_coordinator_execution_uses(frozenset(roots)):
+    if roots != {"_settle_recovery"} or _settlement_coordinator_execution_uses(frozenset(roots), owner, coordinator):
         return frozenset()
     return frozenset({id(constructor.args[1])})
 
@@ -4091,14 +4137,57 @@ def _proven_settlement_coordinator_self_edges(owner: ast.ClassDef) -> frozenset[
 def test_engine_refusal_settlement_coordinator_never_reaches_execution() -> None:
     """The proof behind the one admitted bare ``self`` in the execution service.
 
-    Controls: the coordinator's own recovery entry points do read the
-    execution service, and the instrument must report them.
+    Settlement needs the managed payload root. The coordinator's recovery
+    entry points also reach execution and the instrument must report them.
     """
+    from elspeth.web.execution.recovery import RunRecoveryCoordinator
+
     owner = _class_node(ExecutionServiceImpl)
-    assert _settlement_coordinator_execution_uses(frozenset({"_settle_recovery"})) == ()
+    coordinator = _class_node(RunRecoveryCoordinator)
+    assert _settlement_coordinator_execution_uses(frozenset({"_settle_recovery"}), owner, coordinator) == ()
     assert len(_proven_settlement_coordinator_self_edges(owner)) == 1
     for control in ("recover", "_reconcile_or_transfer"):
-        assert any("self._execution" in use for use in _settlement_coordinator_execution_uses(frozenset({control}))), control
+        uses = _settlement_coordinator_execution_uses(frozenset({control}), owner, coordinator)
+        assert any("self._execution" in use for use in uses), control
+
+
+@pytest.mark.parametrize("method", ["_settle_recovery", "_reconcile_resumable_terminal"])
+@pytest.mark.parametrize("fault", ["missing", "other_run", "other_db", "other_consumer", "extra_use", "alias", "other_method"])
+def test_settlement_payload_lookup_must_reach_only_its_own_seat(method: str, fault: str) -> None:
+    from elspeth.web.execution.recovery import RunRecoveryCoordinator
+
+    owner = _class_node(ExecutionServiceImpl)
+    coordinator = _class_node(RunRecoveryCoordinator)
+    assert len(_proven_settlement_coordinator_self_edges(owner, coordinator)) == 1
+    target = next(node for node in coordinator.body if isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef)) and node.name == method)
+    (consumer,) = [
+        node for node in ast.walk(target) if isinstance(node, ast.Call) and any(k.arg == "payload_binding" for k in node.keywords)
+    ]
+    binding = consumer.keywords[-1]
+    assert binding.arg == "payload_binding" and isinstance(binding.value, ast.Call)
+    if fault == "missing":
+        consumer.keywords.pop()
+    elif fault == "other_run":
+        binding.value.args[1] = ast.parse("str(other.id)", mode="eval").body
+    elif fault == "other_db":
+        binding.value.args[0] = ast.Name(id="other_db", ctx=ast.Load())
+    elif fault == "other_consumer":
+        consumer.func = ast.Name(id="foreign", ctx=ast.Load())
+    elif fault == "extra_use":
+        target.body.insert(0, ast.parse("self._execution.recovery_payload_binding(db, str(run.id))").body[0])
+    elif fault == "alias":
+        target.body.insert(0, ast.parse("lookup = self._execution.recovery_payload_binding").body[0])
+    else:
+        binding.value.func = ast.parse("self._execution.recover_run", mode="eval").body
+    assert not _proven_settlement_coordinator_self_edges(owner, coordinator)
+
+
+def test_settlement_payload_helper_cannot_dispatch_execution() -> None:
+    owner = _class_node(ExecutionServiceImpl)
+    assert len(_proven_settlement_coordinator_self_edges(owner)) == 1
+    helper = next(node for node in owner.body if isinstance(node, ast.FunctionDef) and node.name == "recovery_payload_binding")
+    helper.body.insert(1, ast.parse("self.recover_run(run_id)").body[0])
+    assert not _proven_settlement_coordinator_self_edges(owner)
 
 
 def test_every_worker_run_blob_progress_output_and_terminal_effect_uses_same_context() -> None:

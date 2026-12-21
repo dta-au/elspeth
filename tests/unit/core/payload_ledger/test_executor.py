@@ -21,6 +21,7 @@ from elspeth.contracts import ReproducibilityGrade as Grade
 from elspeth.contracts import RunStatus
 from elspeth.contracts.coordination import mint_worker_id
 from elspeth.contracts.enums import NodeType
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.payload_identity import PayloadBinding, PayloadLedgerError
 from elspeth.core.canonical import stable_hash
 from elspeth.core.landscape.database import LandscapeDB
@@ -242,6 +243,28 @@ def _connected(db: LandscapeDB, tmp_path: Path, *, outputs: int = 2) -> tuple[Pa
         refs.append(stable_hash(output))
     cutoff = _finish(_Writer(db, store.binding, store.authority))
     return store.binding, tuple(sorted(refs)), cutoff
+
+
+@pytest.mark.parametrize("primary_kind", [OSError, AuditIntegrityError, KeyboardInterrupt])
+@pytest.mark.parametrize("cleanup_kind", [RuntimeError, AuditIntegrityError])
+def test_purge_preserves_failure_identity_and_reports_failed_cleanup(
+    ledger_db: LandscapeDB, tmp_path: Path, primary_kind: type[BaseException], cleanup_kind: type[Exception]
+) -> None:
+    binding, _ = _retired(ledger_db, tmp_path, b"content")
+    primary = primary_kind("operation")
+    cleanup = cleanup_kind("cleanup")
+    integrity_first = primary_kind is OSError and cleanup_kind is AuditIntegrityError
+    expected, linked = (cleanup, primary) if integrity_first else (primary, cleanup)
+    with (
+        patch.object(executor._Batch, "run", autospec=True, side_effect=primary),
+        patch.object(executor._Batch, "_finish_after_yield", autospec=True, side_effect=cleanup),
+        pytest.raises(type(expected)) as raised,
+    ):
+        _execute(ledger_db, binding)
+    assert raised.value is expected
+    assert raised.value.__cause__ is linked
+    if expected is primary:
+        assert f"Purge disposition needs verification after {cleanup_kind.__name__}" in primary.__notes__
 
 
 class ExecutorCases:

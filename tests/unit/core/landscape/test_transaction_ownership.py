@@ -17,7 +17,7 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.journal import JournalRecord, LandscapeJournal
 from elspeth.core.landscape.schema import calls_table
-from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
+from elspeth.core.landscape.transaction_ownership import _transactions, require_no_active_transaction
 from elspeth.core.payload_ledger.liveness import NestedAcquisitionError
 
 
@@ -28,6 +28,18 @@ def _refused(engine: Engine) -> None:
 
 class TransactionOwnershipCases:
     """These transaction lifecycle cases also run on a real PostgreSQL connection."""
+
+    def test_admission_retires_closed_handles_even_when_the_caller_retains_them(self, db: LandscapeDB) -> None:
+        retained = []
+        with db.engine.connect() as reusable:
+            for _ in range(16):
+                with db.engine.begin() as connection:
+                    retained.append(connection)
+                require_no_active_transaction(db.engine)
+            assert all(connection.closed for connection in retained)
+            assert _transactions.connections.isdisjoint(retained)
+            with reusable.begin():
+                _refused(db.engine)
 
     def test_execution_options_share_ownership_with_parent(self, db: LandscapeDB) -> None:
         alias = db.engine.execution_options(logging_token="child").execution_options(logging_token="grandchild")
