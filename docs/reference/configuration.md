@@ -2865,14 +2865,10 @@ landscape:
   dump_to_jsonl_include_payloads: false
 ```
 
-For SQLite, ELSPETH resolves a relative journal path against the directory
-containing `landscape.url`. Here, both files live under `./runs/`.
-
-Committed journal batches are bound to the canonical sidecar path that
-created them. Startup recovery only drains that path's backlog; changing a
-worker's journal path does not move or acknowledge batches owned by the old
-path. Reopen the database with the original path to recover that backlog.
-Concurrent drains for one path are serialized across processes.
+For file-backed SQLite, ELSPETH resolves a relative journal path against the
+database directory and requires the resolved path to stay inside it. Here,
+both files live under `./runs/`. See [JSONL Change Journal](#jsonl-change-journal)
+for worker paths and startup recovery.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -2882,8 +2878,8 @@ Concurrent drains for one path are serialized across processes.
 | `url` | string | `sqlite:///./data/audit.db` | [Database URL](#database-urls) matching the selected backend |
 | `export` | object | (disabled) | Post-run audit export configuration |
 | `dump_to_jsonl` | bool | `false` | Write append-only JSONL change journal |
-| `dump_to_jsonl_path` | string | (derived from url) | Path for JSONL journal file; SQLite resolves relative paths against the database directory |
-| `dump_to_jsonl_fail_on_error` | bool | `false` | Fail database startup if a committed outbox batch cannot be published during recovery |
+| `dump_to_jsonl_path` | string | Derived for SQLite | JSONL destination required for PostgreSQL when journaling is enabled |
+| `dump_to_jsonl_fail_on_error` | bool | `false` | Propagate publication and acknowledgement I/O errors during startup recovery |
 | `dump_to_jsonl_include_payloads` | bool | `false` | Include request/response bodies in journal |
 | `dump_to_jsonl_payload_base_path` | string | (from payload_store) | Payload store path for inlining |
 
@@ -3252,7 +3248,10 @@ stage path and a moved spool fails closed until the location is restored.
 
 ### JSONL Change Journal
 
-Enable a redundant JSONL change journal for emergency backup. This is **not** the canonical audit record—use when you need a text-based, append-only backup stream.
+The CLI can append a plaintext stream of changes alongside Landscape, even
+when SQLCipher encrypts the database. Landscape remains the canonical audit
+record. Protect the stream and its backups, especially if you include request
+and response bodies.
 
 ```yaml
 landscape:
@@ -3266,34 +3265,43 @@ landscape:
   # Include LLM/HTTP request and response bodies
   dump_to_jsonl_include_payloads: true
 
-  # Fail startup if committed journal backlog cannot be published (strict mode)
-  dump_to_jsonl_fail_on_error: false
+  # Use strict startup recovery
+  dump_to_jsonl_fail_on_error: true
 ```
 
-**Use cases:**
+Without an explicit path, SQLite uses `audit.journal.jsonl` for the example
+database and `audit.journal.<worker_hex>.jsonl` for followers. An explicit
+path overrides the worker suffix. For PostgreSQL supply a path, preferably
+absolute, as a relative path resolves from the writer's working directory.
+Each destination's `journal_owner` is the SHA-256 hex digest of the UTF-8
+encoding of `os.path.normcase(str(Path(path).resolve()))`. Record the actual
+paths. Changing destinations leaves the original backlog with its owner.
+Reopen with the original path to drain it. Landscape serializes concurrent
+drains for the same owner across processes.
 
-| Scenario | Recommended Settings |
-|----------|---------------------|
-| Debugging LLM calls | `dump_to_jsonl: true`, `include_payloads: true` |
-| Compliance backup | `dump_to_jsonl: true`, `fail_on_error: true` |
-| Production (minimal I/O) | `dump_to_jsonl: false` (default) |
+Each journalled transaction commits a batch to `sidecar_journal_outbox`
+before publication. Each JSON line carries `journal_batch_id`,
+`journal_batch_ordinal` and `journal_batch_size`. The publisher syncs and
+reads back the bytes before recording byte offsets and a digest in
+`sidecar_journal_receipts` and removing the pending row in one transaction.
 
-**Notes:**
-- Complete published records are append-only. Recovery may truncate only a
-  recognized torn batch at EOF before replaying that batch from the outbox;
-  unrelated or mid-file corruption fails closed
-- Each line is a self-contained JSON record with durable `journal_batch_id`,
-  `journal_batch_ordinal`, and `journal_batch_size` fields
-- A transaction first stores its batch in `sidecar_journal_outbox`; only a
-  successful database commit makes it publishable
-- Publication fsyncs the sidecar before acknowledging the outbox row; startup
-  drains committed backlog and batch IDs prevent duplicate publication after
-  an append/ack crash window
-- Failed database commits publish no records. A live sidecar I/O failure does
-  not reverse an already successful database commit: the committed outbox row
-  remains recoverable. With `fail_on_error: true`, an unrecoverable backlog
-  fails the next database open instead of being silently skipped
-- With `include_payloads: true`, LLM prompts and responses are embedded
+On a journal-enabled writer open, recovery checks the latest receipt for
+that destination, even with an empty outbox. It verifies that byte range
+only. A missing receipted file, changed checkpoint bytes or unexpected
+trailing data raises an integrity error in either mode. Pending work is
+processed in pages. If the file ends with an exact prefix of the pending
+page, recovery appends just the missing bytes. A complete page still gets
+synced and checked before acknowledgement. With no receipt, the file may
+be absent. For a first pending page, recovery allows up to 4096 leading
+CR/LF bytes.
+
+With `dump_to_jsonl_fail_on_error: true`, a publication or acknowledgement
+`OSError` during startup stops the open. The default logs deferred publication
+or uncertain acknowledgement and can allow startup to continue. A live
+delivery failure after commit cannot undo that commit, even in strict mode.
+Check the owner's pending rows and receipts before retrying work. Follow
+[CLI change journal backup and restore](../runbooks/backup-and-recovery.md#cli-change-journal-backup-and-restore)
+for full-file verification and recovery.
 
 ### PostgreSQL Example
 
@@ -3859,6 +3867,8 @@ payload_store:
 | `shared` | boolean | `false` | Set to `true` for a shared mount or if local visibility is uncertain. The CLI retries missing payload reads for a bounded interval and reports unresolved visibility as temporary. This setting grants no deletion authority. |
 | `retention_days` | int | `90` | Positive whole days for explicit managed purge. Override with `--retention-days` for new work. |
 
+Set `payload_store.retention_days` to a positive YAML integer such as `90`.
+Quoted numbers, floats and booleans are rejected.
 ELSPETH schedules no automatic cleanup. The Web setting
 `payload_store_retention_days` also requires a positive value but does not
 set the purge cutoff. For manual cleanup, [enroll before first use](../runbooks/database-maintenance.md#payload-retention)

@@ -204,6 +204,20 @@ def test_managed_purge_sqlite(tmp_path: Path) -> None:
     assert_managed_purge(tmp_path, f"sqlite:///{tmp_path / 'landscape.db'}")
 
 
+@pytest.mark.parametrize("invalid", [True, 1.0, "1"])
+def test_managed_purge_requires_integer_retention_in_settings(tmp_path: Path, invalid: object) -> None:
+    with enrolled_deployment(f"sqlite:///{tmp_path / 'landscape.db'}", tmp_path) as case:
+        case.published_run("expired", b"old", grade=ReproducibilityGrade.REPLAY_REPRODUCIBLE, critical=True)
+        config = yaml.safe_load(case.settings.read_text())
+        config["payload_store"]["retention_days"] = invalid
+        case.settings.write_text(yaml.safe_dump(config))
+        before = _database_rows(case.db)
+        result = runner.invoke(app, ["--managed", "purge", "--settings", str(case.settings), "--yes"], env=case.env)
+        assert result.exit_code in {1, 2} and isinstance(result.exception, SystemExit), (result.output, result.exception)
+        assert _database_rows(case.db) == before
+        assert case.store.retrieve(hashlib.sha256(b"old").hexdigest()) == b"old"
+
+
 def assert_purge_journal(tmp_path: Path, url: str) -> None:
     """Preview never drains. Confirmed purge must honor the configured recovery policy and journal owner."""
     journal = tmp_path / "operations.jsonl"

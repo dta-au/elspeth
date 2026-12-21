@@ -25,6 +25,7 @@ recovery points in the controlled deployment copy of the
 | Component | Runtime location | Restore relationship |
 |-----------|------------------|----------------------|
 | Landscape | CLI `landscape.url`; Web `landscape_url` or `<data_dir>/runs/audit.db` | Payload references and run evidence must agree with the payload store |
+| CLI JSONL change journals | Each explicit `landscape.dump_to_jsonl_path` or derived destination | Match the files to Landscape's receipts and pending batches at the same offline recovery point |
 | Payload store | CLI `payload_store.base_path`; Web `payload_store_path` or `<data_dir>/payloads`, including its `shares/` and `library/` subtrees | Content-addressed run bytes referenced by Landscape, share snapshots/files and published library YAML referenced by Sessions; restore `library/` to keep published entries forkable |
 | Sessions | Web `session_db_url` or `<data_dir>/sessions.db` | Blob metadata, identities, sessions and Composer state |
 | Managed blobs | `<data_dir>/blobs` | Files whose paths, sizes and hashes are held in Sessions |
@@ -80,8 +81,42 @@ export BLOB_ROOT=/var/lib/elspeth/blobs
 These shell variables are operator inputs. Set `PROFILE` in the backup
 and recovery shells to `cli`, `web-local` (local credentials) or
 `web-external` (external identity provider). For a CLI-only deployment
-omit the Web variables and back up and stage only Landscape and payloads.
+omit the Web variables and stage Landscape, payloads and any change journals.
 Keep the same profile throughout recovery.
+
+## CLI Change Journal Backup And Restore
+
+If any CLI writer has used the [JSONL change journal](../reference/configuration.md#jsonl-change-journal),
+include it even if the current settings disable it. SQLite's `-journal` file
+is a different file. Neither a database backup nor a logical dump copies JSONL.
+
+1. Stop all writers and journal publishers for the entire backup. Inventory
+   each canonical destination, including earlier paths and worker files.
+   Match them against the distinct `journal_owner` values in both
+   `sidecar_journal_receipts` and `sidecar_journal_outbox`. Record the path
+   mapping, latest receipt and pending batch IDs per owner with the backup.
+2. Copy each file byte for byte and record its size and SHA-256. Protect
+   these plaintext copies as sensitive data. Record an absent file explicitly
+   if publication has never completed. A receipt requires its file even
+   when the outbox is empty. Stop on missing evidence or an unknown owner.
+3. On restore, stage the matching copies offline. Preserve all outgoing
+   files, including newer or extra worker journals, in separate protected
+   quarantine before replacement. Restore each original path or recorded
+   absence. Never merge, truncate or reuse a newer file with older Landscape.
+   Restore owner-only access for the writer and sync files and directories.
+4. Before opening a writer, verify each installed file against the full
+   backup digest and size, and compare the restored receipts and pending
+   IDs with the inventory. Check each receipt's SHA-256 over its byte range
+   (`start_offset` inclusive, `end_offset` exclusive) against `payload_sha256`.
+   Account for any trailing bytes against the pending batches. Keep the
+   deployment offline on a mismatch. Preserve the originals for investigation.
+
+After [recovery validation](#recovery-validation) and any required activation,
+allow controlled writer recovery at each original destination with pending
+work before accepting new CLI jobs. Verify delivery
+by matching those batch IDs to receipts for the same owner and checking
+their file ranges before admitting new work. A new worker path cannot drain
+an old one. Never edit the outbox or receipts to force recovery.
 
 ## SQLite Backup
 
@@ -204,7 +239,8 @@ requires recovery and consult the deployment's recovery authority.
    moving installed files. Keep a separate, unchanged copy of the selected
    files and extracted trees for verification and retries. The example uses
    an unencrypted Web deployment with local authentication. Omit `auth` for
-   other providers. For CLI only, keep just `landscape` and `payloads`.
+   other providers. For CLI only, keep just `landscape` and `payloads` in
+   the `BackupSet` members below. Stage any JSONL files separately.
 3. Use the release interpreter with the independently retained outgoing
    activation environment. The offline operator needs control-directory
    write access and access to the stores. For managed Web keep the control
@@ -250,8 +286,12 @@ component in quarantine, install the selected copy at its enrolled path,
 restore ownership and modes, and sync files and parent directories. Use
 the [SQLite](#restore-sqlite-safely) and [tree](#restore-file-trees-safely)
 instructions below one component at a time. Type the role only after durable
-installation. The API checks the destination on each completion and checks
-the entire set again before activation.
+installation. At the Landscape prompt, also
+[restore and verify the CLI change journals](#cli-change-journal-backup-and-restore)
+before confirming Landscape. The API checks each listed component on
+completion and again before activation. JSONL has no separate activation
+role. Repeat the journal checks on retries and after a lost reply before
+opening any writer.
 
 ```python
 with outgoing.restore(backup, passphrase=passphrase) as operation:

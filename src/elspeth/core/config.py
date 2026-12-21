@@ -2009,6 +2009,7 @@ class PayloadStoreSettings(BaseModel):
     retention_days: int = Field(
         default=90,
         gt=0,
+        strict=True,
         description="Default age in days for explicit managed payload purge. No automatic cleanup is scheduled.",
     )
 

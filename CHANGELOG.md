@@ -185,7 +185,9 @@ or an image.
   before its first run if you need purge. Shared storage is excluded. Use
   `elspeth --managed purge --settings settings.yaml --dry-run` to preview.
   Both retention settings require positive days. Only the pipeline's
-  `payload_store.retention_days` sets the default cutoff. Cleanup is manual.
+  `payload_store.retention_days` sets the default cutoff. Use a positive YAML
+  integer such as `90`. Replace quoted numbers, floats and booleans before
+  running with these settings. Cleanup is manual.
   Library callers must use the deployment-bound API in `elspeth.core.retention.purge`.
 - **Finish exports before retiring payloads.** Once purge marks an expired
   run, ELSPETH refuses resume, copying payloads for replay or verification,
