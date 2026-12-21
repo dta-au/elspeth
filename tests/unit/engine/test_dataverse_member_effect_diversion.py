@@ -49,6 +49,7 @@ from elspeth.engine.executors.sink_effects import (
 from elspeth.plugins.infrastructure.clients.dataverse import DataverseClientError, DataversePageResponse
 from elspeth.plugins.sinks.dataverse import DataverseSink
 from tests.fixtures.base_classes import inject_write_failure
+from tests.fixtures.deployment_options import DATAVERSE_OPTIONS
 from tests.fixtures.landscape import leader_coordination_token, leader_token_for, make_factory, make_landscape_db, register_test_node
 from tests.unit.core.landscape.test_sink_effect_reservation import _pipeline_request
 from tests.unit.plugins.infrastructure.clients.test_dataverse_client import MockTransport, _make_ssrf_safe
@@ -56,7 +57,7 @@ from tests.unit.plugins.sinks.test_dataverse_sink import _make_lifecycle_context
 from tests.unit.plugins.sources.test_dataverse_source import _client_secret_credential_factory
 
 _CONFIG: dict[str, Any] = {
-    "environment_url": "https://myorg.crm.dynamics.com",
+    "environment_url": DATAVERSE_OPTIONS["environment_url"],
     "auth": {
         "method": "service_principal",
         "tenant_id": "tenant-1",

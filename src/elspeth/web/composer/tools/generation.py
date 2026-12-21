@@ -1066,11 +1066,12 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"plugin_options_invalid",
-        "One of the component's options failed its plugin schema. This code alone does not identify WHICH option: the rejection's 'detail' field carries the validator's own message naming the exact option and requirement — read it before hypothesising a cause.",
+        "A component option failed its plugin schema. Read the validator's message in 'detail' or the validation error's 'message' field to identify the option and requirement.",
         "Preserve the user's explicit names, values, types and interface requirements when applying the validator's repair. "
         "A schema-valid spelling does not authorize changing those requirements. If the plugin cannot express them, report "
-        "the concrete capability gap and supported alternatives instead of silently changing the request. Use 'detail' "
-        "to identify the offending options. Only if detail is absent: call get_plugin_schema(<plugin_type>, <plugin_name>) "
+        "the concrete capability gap and supported alternatives instead of silently changing the request. "
+        "If 'detail' or validation.errors[].message requires a deployment value, use the value the user supplied for this deployment or ask for it. "
+        "If neither field identifies the option, call get_plugin_schema(<plugin_type>, <plugin_name>) "
         "for exact option shapes and allowed values, fix only the offending options, and re-emit. Common traps: an llm node "
         "must declare the row fields its template reads; [] is for intentional whole-row or computed-key reads and a "
         "field-scoped shield cannot credit it. Observed source schemas report lexical types; created fields use output "

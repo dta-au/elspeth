@@ -16,7 +16,7 @@ from collections.abc import Mapping
 from typing import Any, TypedDict
 
 import httpx
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import TransformContext
@@ -30,11 +30,15 @@ from elspeth.contracts.plugin_capabilities import (
 )
 from elspeth.plugins.infrastructure.clients.http import ResponseClassifier, ResponseParse
 from elspeth.plugins.infrastructure.results import TransformResult
+from elspeth.plugins.infrastructure.sample_connection_options import require_deployment_connection_value
 from elspeth.plugins.transforms.azure.base import (
     BaseAzureSafetyConfig,
     BaseAzureSafetyTransform,
 )
 from elspeth.plugins.transforms.azure.errors import MalformedResponseError
+
+_EXAMPLE_ENDPOINT = "https://catalogue-safety.cognitiveservices.azure.com"
+SAMPLE_CONNECTION_VALUES = frozenset({_EXAMPLE_ENDPOINT})
 
 
 class ContentSafetyThresholds(BaseModel):
@@ -69,22 +73,13 @@ class AzureContentSafetyConfig(BaseAzureSafetyConfig):
         max_capacity_retry_seconds: Timeout for capacity error retries (default 3600)
         batch_wait_timeout_seconds: Timeout for receiving a completed row result (default 3600)
 
-    Example YAML:
-        transforms:
-          - plugin: azure_content_safety
-            options:
-              endpoint: https://my-resource.cognitiveservices.azure.com
-              api_key: ${AZURE_CONTENT_SAFETY_KEY}
-              fields: [content, title]
-              thresholds:
-                hate: 2
-                violence: 2
-                sexual: 2
-                self_harm: 0
-              on_error: quarantine_sink
-              schema:
-                mode: observed
+    Use the endpoint the user supplied for this deployment or ask for it.
     """
+
+    @field_validator("endpoint")
+    @classmethod
+    def require_deployment_endpoint(cls, value: str) -> str:
+        return require_deployment_connection_value(value, field_name="endpoint", samples=SAMPLE_CONNECTION_VALUES)
 
     thresholds: ContentSafetyThresholds = Field(
         ...,
@@ -170,7 +165,7 @@ class AzureContentSafety(BaseAzureSafetyTransform):
 
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:c5c35c79afb8def9"
+    source_file_hash: str | None = "sha256:1ee1ba28cbb8697c"
     config_model = AzureContentSafetyConfig
     passes_through_input = True
     capability_tags: tuple[str, ...] = ("azure", "content-safety", "moderation")
@@ -187,7 +182,7 @@ class AzureContentSafety(BaseAzureSafetyTransform):
         "transform:\n"
         "  plugin: azure_content_safety\n"
         "  options:\n"
-        "    endpoint: https://catalogue-safety.cognitiveservices.azure.com\n"
+        f"    endpoint: {_EXAMPLE_ENDPOINT}\n"
         "    api_key: {secret_ref: AZURE_CONTENT_SAFETY_KEY}\n"
         "    fields: [generated_text]\n"
         "    thresholds:\n"

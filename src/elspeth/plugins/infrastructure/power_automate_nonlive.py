@@ -24,12 +24,14 @@ from elspeth.contracts.security import secret_fingerprint
 from elspeth.core.canonical import stable_hash
 from elspeth.core.landscape.factory import LandscapeReadRepositories
 from elspeth.plugins.infrastructure.power_automate import (
+    SAMPLE_CONNECTION_VALUES,
     PowerAutomateManagedIdentityAuth,
     PowerAutomateSinkOptions,
     PowerAutomateSourceOptions,
     _bounded_identifier,
     validate_trigger_url,
 )
+from elspeth.plugins.infrastructure.sample_connection_options import require_deployment_connection_value
 
 _HASH = re.compile(r"[0-9a-f]{64}\Z")
 _LOCATOR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}\Z")
@@ -79,6 +81,10 @@ class ArchivedPowerAutomateSourceConfig(PowerAutomateSourceOptions[ArchivedPower
     def _endpoint_auth(self) -> Self:
         _admit_archived_endpoint(self.auth, self.trigger_url, self.allowed_origin)
         return self
+
+    def require_deployment_options(self) -> None:
+        if self.trigger_url is not None:
+            require_deployment_connection_value(self.trigger_url, field_name="trigger_url", samples=SAMPLE_CONNECTION_VALUES)
 
 
 class ArchivedPowerAutomateSinkConfig(PowerAutomateSinkOptions[ArchivedPowerAutomateAuth]):
@@ -158,6 +164,8 @@ class PowerAutomateNonliveConstruction:
                     raise TypeError("archived component must be nominal and kind-bound")
                 if options.component_name != name or options.source_run_id != self.source_run_id:
                     raise ValueError("archived component identity differs")
+                if self.mode is RunMode.VERIFY and isinstance(options.runtime_spec, ArchivedPowerAutomateSourceConfig):
+                    options.runtime_spec.require_deployment_options()
         if self.mode is RunMode.REPLAY and self.source_credentials:
             raise ValueError("replay cannot own credentials")
         if not set(self.source_credentials) <= set(self.sources):

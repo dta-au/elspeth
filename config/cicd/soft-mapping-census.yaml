@@ -810,7 +810,7 @@ files:
   src/elspeth/web/composer/planner_authoring_aids.py:
     Mapping[str, object]: 5
     dict[str, Any]: 8
-    dict[str, object]: 16
+    dict[str, object]: 14
   src/elspeth/web/composer/prompt_guard.py:
     Mapping[str, Any]: 4
   src/elspeth/web/composer/prompts.py:
@@ -1069,5 +1069,5 @@ totals:
   MutableMapping[str, Any]: 9
   boundary: 67
   dict[str, Any]: 889
-  dict[str, object]: 391
-  soft: 2337
+  dict[str, object]: 389
+  soft: 2335

@@ -1083,7 +1083,7 @@ sinks:
     plugin: aws_s3
     on_write_failure: discard
     options:
-      bucket: my-results-bucket
+      bucket: "${AWS_S3_RESULTS_BUCKET}"
       key: "exports/{{ run_id }}/results.csv"
       format: csv
       overwrite: false

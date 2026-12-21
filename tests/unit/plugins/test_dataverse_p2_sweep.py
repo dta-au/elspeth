@@ -18,8 +18,10 @@ import pytest
 
 from elspeth.core.security.web import SSRFSafeRequest
 from elspeth.plugins.infrastructure.clients.dataverse import DataverseClient
+from tests.fixtures.deployment_options import DATAVERSE_OPTIONS
 
-ENV_URL = "https://myorg.crm.dynamics.com"
+ENV_URL = DATAVERSE_OPTIONS["environment_url"]
+_ENV_HOST = str(urllib.parse.urlsplit(ENV_URL).hostname)
 FORMATTED_VALUE = "OData.Community.Display.V1.FormattedValue"
 AUTH = {
     "method": "service_principal",
@@ -268,10 +270,10 @@ def _follow_next_link(next_link: str) -> tuple[_FakeDataverse, Exception | None]
 @pytest.mark.parametrize(
     "next_link",
     [
-        pytest.param("http://myorg.crm.dynamics.com/api/data/v9.2/accounts?$skiptoken=2", id="plaintext-same-host"),
+        pytest.param(f"http://{_ENV_HOST}/api/data/v9.2/accounts?$skiptoken=2", id="plaintext-same-host"),
         pytest.param("https://attacker.crm.dynamics.com/api/data/v9.2/accounts?$skiptoken=2", id="other-tenant-same-family"),
-        pytest.param("https://myorg.crm4.dynamics.com/api/data/v9.2/accounts?$skiptoken=2", id="other-region-host"),
-        pytest.param("https://myorg.crm.dynamics.com:8443/api/data/v9.2/accounts?$skiptoken=2", id="other-port"),
+        pytest.param(f"https://{_ENV_HOST.replace('.crm.', '.crm4.', 1)}/api/data/v9.2/accounts?$skiptoken=2", id="other-region-host"),
+        pytest.param(f"https://{_ENV_HOST}:8443/api/data/v9.2/accounts?$skiptoken=2", id="other-port"),
     ],
 )
 def test_next_link_off_the_environment_origin_is_rejected_before_sending_the_token(next_link: str) -> None:
@@ -288,8 +290,8 @@ def test_next_link_off_the_environment_origin_is_rejected_before_sending_the_tok
 @pytest.mark.parametrize(
     "next_link",
     [
-        pytest.param("https://myorg.crm.dynamics.com/api/data/v9.2/accounts?$skiptoken=2", id="same-origin"),
-        pytest.param("https://MyOrg.crm.dynamics.com:443/api/data/v9.2/accounts?$skiptoken=2", id="same-origin-explicit-port"),
+        pytest.param(f"{ENV_URL}/api/data/v9.2/accounts?$skiptoken=2", id="same-origin"),
+        pytest.param(f"https://{_ENV_HOST.capitalize()}:443/api/data/v9.2/accounts?$skiptoken=2", id="same-origin-explicit-port"),
     ],
 )
 def test_next_link_on_the_environment_origin_is_followed(next_link: str) -> None:

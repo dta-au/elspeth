@@ -3838,6 +3838,7 @@ def test_allowlisted_candidate_feedback_carries_plugin_options_detail() -> None:
     assert "required_input_fields is not declared" in options_entry["detail"]
     # The static enrichment still rides along and now defers to detail.
     assert "detail" in options_entry["explanation"]
+    assert "value the user supplied for this deployment or ask for it" in options_entry["suggested_fix"]
     # Every other code keeps its raw message withheld.
     other_entry = next(e for e in entries if e["error_code"] == "unknown_node_type")
     assert "detail" not in other_entry
