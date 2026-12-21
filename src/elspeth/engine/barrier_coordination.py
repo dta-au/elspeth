@@ -43,7 +43,7 @@ from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariant
 from elspeth.contracts.freeze import deep_freeze
 from elspeth.contracts.identity import LineageFrame, innermost_own_frame, path_fork_group_id
 from elspeth.contracts.results import FailureInfo, failed_barrier_group_results
-from elspeth.contracts.scheduler import BatchMembershipSpec, BufferedOutcomeSpec, GroupLossSpec, TokenWorkItem
+from elspeth.contracts.scheduler import GROUP_FAILED_REASON, BatchMembershipSpec, BufferedOutcomeSpec, GroupLossSpec, TokenWorkItem
 from elspeth.contracts.types import CoalesceName, CollectorName, NodeID, RowUnionName
 from elspeth.core.checkpoint.recovery import group_binding_view_from_bindings
 from elspeth.core.config import GateSettings
@@ -79,19 +79,22 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# spec §6.3 item 5: the bare category token for an ESCALATED loss — an
-# inner group's failure consumed the outer member. Never conflated with
-# "row_union_group_failed" (a row-union group's OWN direct closure,
-# RowUnionExecutor's `_CLOSED_BY_PRIOR_FAILURE`). Shared by
-# `_stage_pending_escalations` (intake-only path) and
-# `RowProcessor._settle_member_losses`'s in-claim escalation walk (WS3
-# Task 9) — both write the SAME natural key in `group_losses` and must
-# agree on the reason, or whichever commits first wins with the wrong one.
-GROUP_FAILED_REASON = "group_failed"
+# Both kinds of enclosing loss wait for scheduled siblings before adoption.
+_ENCLOSING_LOSS_REASONS = frozenset({GROUP_FAILED_REASON, GroupSettlementReason.ALL_MEMBERS_LOST.value})
 
-# The in-memory reason of a FAIL verdict parked again after a restore. Only the
-# park's key reaches the ledger; staging never reads the reason.
+# The in-memory reason of a FAIL verdict parked again after a restore.
 _RESTORED_GROUP_FAILURE_REASON = "failed_before_restore"
+
+
+@dataclass(frozen=True, slots=True)
+class _EnclosingLoss:
+    """A failed group or a best-effort collector that lost every member."""
+
+    failure_reason: str | None
+
+    @property
+    def ledger_reason(self) -> str:
+        return GROUP_FAILED_REASON if self.failure_reason is not None else GroupSettlementReason.ALL_MEMBERS_LOST.value
 
 
 @dataclass(frozen=True, slots=True)
@@ -362,13 +365,9 @@ class BarrierIntakeCoordinator:
             {NodeID(node_id) for node_id in aggregation_settings} if resume_checkpoint_id is not None else set()
         )
         self._undisposed_sweep_outcomes: list[CollectorOutcome] = []
-        # spec §6.3 (Task 8): parked closer FAIL verdicts awaiting settlement,
-        # keyed on (closer_name, group_id). In-memory only; a verdict no
-        # intake pass staged is lost with the process, and the first intake
-        # pass after a restore parks it again from the audit record
-        # (_repark_restored_group_failures). Escalation staging is idempotent
-        # on the ledger's natural key, so a verdict parked twice stages once.
-        self._failed_group_notes: dict[tuple[str, str], str] = {}
+        # Pending enclosing losses keyed by (closer_name, group_id). Restore
+        # recovers both failure verdicts and all-lost best-effort closures.
+        self._failed_group_notes: dict[tuple[str, str], _EnclosingLoss] = {}
         self._settlement = GroupSettlementReads(execution=execution, data_flow=data_flow, scheduler=scheduler)
         self._group_failure_repark_owed: bool = resume_checkpoint_id is not None
 
@@ -590,9 +589,9 @@ class BarrierIntakeCoordinator:
         return unsettled, pending_empty
 
     def owes_escalation(self) -> bool:
-        """Whether a group failure has not yet reached the enclosing closer.
+        """Whether an enclosing member loss has not yet reached its closer.
 
-        Two states: a parked FAIL verdict whose roster has durably closed (the
+        Two states: a parked note whose roster has durably closed (the
         next intake pass stages its loss against the enclosing member), and a
         durable group loss no intake pass has replayed (the next pass tells
         the enclosing closer). Each nesting level passes through both, one
@@ -610,7 +609,7 @@ class BarrierIntakeCoordinator:
         return False
 
     def count_parked_group_failures(self) -> int:
-        """Parked FAIL verdicts that still owe their enclosing member a loss.
+        """Parked closures that still owe their enclosing member a loss.
 
         Open rosters are counted too: the stop-time question is whether
         anything is still owed, not whether the next pass can stage it (that
@@ -1142,6 +1141,22 @@ class BarrierIntakeCoordinator:
         A plugin-free close with nothing consumed (all members lost under
         best_effort, or an empty expansion) has no rows to move.
         """
+        if outcome.closed_without_plugin == GroupSettlementReason.ALL_MEMBERS_LOST.value:
+            if (
+                outcome.held
+                or outcome.collector_name is None
+                or outcome.group_id is None
+                or outcome.failure_reason is not None
+                or outcome.consumed_tokens
+                or outcome.released_tokens
+            ):
+                raise OrchestrationInvariantError(
+                    f"Invalid all_members_lost outcome for collector {outcome.collector_name!r} group {outcome.group_id!r}."
+                )
+            # No collector failure and no survivor to walk the enclosing
+            # lineage. Intake still owes the contribution the opener consumed.
+            self._park_enclosing_loss(outcome.collector_name, outcome.group_id, _EnclosingLoss(failure_reason=None))
+            return None
         if outcome.held:
             return BarrierIntakeDisposition(kind=BarrierIntakeDispositionKind.HELD)
         if outcome.collector_name is None or outcome.group_id is None:
@@ -1262,7 +1277,8 @@ class BarrierIntakeCoordinator:
                 child_items=tuple(failure_child_items),
             )
 
-        if outcome.closed_without_plugin is not None and not outcome.consumed_tokens:
+        if outcome.closed_without_plugin == GroupSettlementReason.EMPTY_EXPANSION.value and not outcome.consumed_tokens:
+            # The opener's filter disposition already owns this loss.
             return None
 
         raise OrchestrationInvariantError(
@@ -1412,7 +1428,7 @@ class BarrierIntakeCoordinator:
             # sibling already at this closer. Let that claim reach intake first.
             coalesce_name = CoalesceName(loss.closer_name)
             if (
-                loss.reason == GROUP_FAILED_REASON
+                loss.reason in _ENCLOSING_LOSS_REASONS
                 and coalesce_name in self._coalesce_node_ids
                 and self._scheduler.group_losses.has_pending_coalesce_sibling(loss, node_id=self._coalesce_node_ids[coalesce_name])
             ):
@@ -1553,17 +1569,26 @@ class BarrierIntakeCoordinator:
         is lost with the process; the first intake pass after a restore parks
         it again from the audit record (``_repark_restored_group_failures``).
         Escalation staging is idempotent on the ledger's natural key."""
-        self._failed_group_notes[(closer_name, group_id)] = reason
+        self._park_enclosing_loss(closer_name, group_id, _EnclosingLoss(failure_reason=reason))
+
+    def _park_enclosing_loss(self, closer_name: str, group_id: str, note: _EnclosingLoss) -> None:
+        # Restored evidence and live loss replay may describe the same close.
+        # Preserve the original note and reject a contradictory disposition.
+        previous = self._failed_group_notes.setdefault((closer_name, group_id), note)
+        if previous.ledger_reason != note.ledger_reason:
+            raise AuditIntegrityError(
+                f"Group {group_id!r} at {closer_name!r} has conflicting enclosing losses "
+                f"{previous.ledger_reason!r} and {note.ledger_reason!r}."
+            )
 
     def _repark_restored_group_failures(self) -> None:
-        """Park again every failed group whose enclosing member a restore finds without its loss.
+        """Recover enclosing losses owed by failed groups and all-lost best-effort collectors.
 
         Runs once, at first intake or at the owed-work count if shutdown
         comes first. The candidates are read from the audit record.
         ``_finish_intake_pass`` then stages each one through the usual roster,
         opener and natural-key checks. A verdict the
-        coalesce restore sweep parks as well lands on the same key. The
-        reason is not used by staging.
+        coalesce restore sweep parks as well lands on the same key.
         """
         self._group_failure_repark_owed = False
         bindings = self._group_settlement_bindings()
@@ -1577,7 +1602,10 @@ class BarrierIntakeCoordinator:
             restore=self._barrier_restore_reads,
         )
         for group in failed:
-            self.note_group_failed(closer_name=group.closer_name, group_id=group.group_id, reason=_RESTORED_GROUP_FAILURE_REASON)
+            if group.all_members_lost:
+                self._park_enclosing_loss(group.closer_name, group.group_id, _EnclosingLoss(failure_reason=None))
+            else:
+                self.note_group_failed(closer_name=group.closer_name, group_id=group.group_id, reason=_RESTORED_GROUP_FAILURE_REASON)
 
     def _group_settlement_bindings(self) -> GroupBindingView:
         if self._settlement_bindings is None:
@@ -1716,20 +1744,21 @@ class BarrierIntakeCoordinator:
 
     def _stage_pending_escalations(self) -> None:
         """Leader-only escalation pass, run once per intake iteration AFTER
-        durable-loss replay: for each parked FAIL verdict whose roster has
+        durable-loss replay: for each parked closure whose roster has
         durably closed, stage ONE loss against the enclosing bound frame in
         the adoption transaction, authenticated against the roster
         authority, then notify the enclosing closer via the normal replay
         machinery on the next pass.
 
-        Reason is the bare category token "group_failed" (spec §6.3 item 5)
+        A best-effort close uses "all_members_lost". A failure uses
+        the bare category token "group_failed" (spec §6.3 item 5)
         — NEVER conflated with "row_union_group_failed" (a direct row-union
         closure): "group_failed" names an ESCALATED loss, where an inner
         group's failure consumed the outer member; "row_union_group_failed"
         names a row-union group's OWN direct closure. Consumers key routing
         decisions on this distinction.
         """
-        for (closer_name, group_id), _reason in list(self._failed_group_notes.items()):
+        for (closer_name, group_id), note in list(self._failed_group_notes.items()):
             failed_binding = self._binding_for_closer_name(closer_name)
             if failed_binding is None:
                 # No roster authority for this closer at all (see
@@ -1761,7 +1790,7 @@ class BarrierIntakeCoordinator:
                 group_id=frame.group_id,
                 member_key=frame.member_key,
                 token_id=self._escalated_member_token_id(failed_group_id=group_id, enclosing=frame),
-                reason=GROUP_FAILED_REASON,
+                reason=note.ledger_reason,
             )
             self._stage_escalation_loss(spec, frame_kind=frame.kind, binding=binding)
             del self._failed_group_notes[(closer_name, group_id)]
@@ -2611,7 +2640,7 @@ class BarrierRecoveryCoordinator:
             for loss in durable_group_losses:
                 # Seeding an undelivered escalation could close the group in
                 # the restore sweep before intake adopts a scheduled sibling.
-                if loss.reason == GROUP_FAILED_REASON and loss.adopted_epoch is None:
+                if loss.reason in _ENCLOSING_LOSS_REASONS and loss.adopted_epoch is None:
                     continue
                 # WS4 Task 9 (C-2): keyed directly on loss.group_id — the
                 # durable group_losses ledger already carries the group id

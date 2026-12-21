@@ -9,7 +9,7 @@ The test values (1,2,3,4,5,6,7,8,9) are deliberately distinct to catch any
 field ordering mistakes during construction or addition.
 """
 
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, fields
 from types import MappingProxyType, SimpleNamespace
 
 import pytest
@@ -26,6 +26,22 @@ from elspeth.engine.orchestrator.value_source_validation import ValueSourceFindi
 
 class TestAggregationFlushResult:
     """Tests for the AggregationFlushResult dataclass."""
+
+    def test_failed_groups_survive_combined_flushes(self) -> None:
+        first = ExecutionCounters(rows_failed=5, rows_coalesce_failed=2).to_flush_result()
+        second = ExecutionCounters(rows_failed=4, rows_coalesce_failed=3).to_flush_result()
+        combined = first + second
+        totals = ExecutionCounters(rows_failed=1, rows_coalesce_failed=1)
+        totals.accumulate_flush_result(combined)
+
+        assert totals.rows_coalesce_failed == 6
+        assert totals.rows_failed == 10
+        assert combined.to_dict()["rows_coalesce_failed"] == 5
+
+    def test_flush_carries_all_live_downstream_counters(self) -> None:
+        # Source iteration counts input rows. Collector verdicts are audit-only.
+        downstream = {field.name for field in fields(ExecutionCounters)} - {"rows_processed", "collector_groups_failed"}
+        assert AggregationFlushResult().to_dict().keys() == downstream
 
     def test_all_fields_accessible_by_name(self) -> None:
         """Verify each field is accessible by name (catches field omission)."""

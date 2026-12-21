@@ -17,7 +17,8 @@ bound coalesce or collector; every roster member is lost or carried by a
 completed token; no member was released at the closer; and the failure is on
 record: a coalesce group has at least one lost member, a collector group has
 its recorded group failure for a nonempty expansion. A ``best_effort``
-collector that loses every member closes without a failure record.
+collector that loses every member closes without a failure record. Its
+complete loss roster proves a distinct obligation to the enclosing fork.
 Row unions are not covered.
 
 Only a failed group whose enclosing bound frame is a fork frame is reported.
@@ -33,10 +34,11 @@ from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING
 
-from elspeth.contracts.enums import CollectorGroupFailureReason, FrameKind
+from elspeth.contracts.enums import CollectorGroupFailureReason, FrameKind, GroupSettlementReason
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.group_binding_view import GroupBindingView
 from elspeth.contracts.identity import LineageFrame
+from elspeth.contracts.scheduler import GROUP_FAILED_REASON
 
 if TYPE_CHECKING:
     from elspeth.core.landscape.data_flow_repository import DataFlowRepository
@@ -60,12 +62,16 @@ def assert_expand_member_count(*, run_id: str, group_id: str, declared: int, min
 
 @dataclass(frozen=True, slots=True)
 class FailedGroup:
-    """A bound group whose failure is on record and whose enclosing member has no loss yet."""
+    """A closed group that still owes its enclosing member a loss.
+
+    An entirely lost best_effort roster owes a loss without a collector failure.
+    """
 
     closer_name: str
     group_id: str
     enclosing: LineageFrame
     enclosing_closer_name: str
+    all_members_lost: bool = False
 
 
 class GroupSettlementReads:
@@ -172,8 +178,8 @@ class GroupSettlementReads:
     def _iter_failed_groups(self, *, run_id: str, bindings: GroupBindingView, restore: BarrierRestoreReadModel) -> Iterator[FailedGroup]:
         """Every failed bound group whose enclosing bound member has no loss yet.
 
-        Candidates come from the failure evidence itself: the losses recorded
-        at coalesce closers and the recorded collector group failures. A
+        Candidates come from coalesce losses, recorded collector failures
+        and complete loss rosters at best_effort collectors. A
         group with no enclosing bound frame owes nothing, and neither does
         one whose enclosing member is already lost.
 
@@ -189,6 +195,11 @@ class GroupSettlementReads:
             run_id=run_id,
             coalesce_closer_nodes={name: node for name, node in bindings.coalesce_closer_nodes.items() if name in candidate_closers},
             collector_by_node={node: name for name, node in bindings.collector_closer_nodes.items() if name in candidate_closers},
+            best_effort_by_opener={
+                opener: name
+                for opener, name in bindings.scope_opener_closers.items()
+                if name in candidate_closers and name not in bindings.require_all_collectors
+            },
             empty_collector_by_opener={
                 opener: bindings.collector_closer_nodes[name]
                 for opener, name in bindings.scope_opener_closers.items()
@@ -201,24 +212,26 @@ class GroupSettlementReads:
         )
         closer_for_frame = partial(self._frame_closer, run_id=run_id, bindings=bindings, restore=restore)
         for closer_name, group_id in candidates:
-            record = self._execution.get_group_record(run_id=run_id, group_id=group_id)
+            record = restore.get_group_record(run_id=run_id, group_id=group_id)
             if record is None:
                 self._check_group_lineage(run_id=run_id, group_id=group_id)
                 raise AuditIntegrityError(
                     f"Failure evidence for group {group_id!r} (run {run_id!r}) names a group with no group_records row."
                 )
-            own_closer = self._group_closer(run_id=run_id, group_id=group_id, kind=record.kind, bindings=bindings, restore=restore)
+            kind = FrameKind(record.kind)
+            own_closer = self._group_closer(run_id=run_id, group_id=group_id, kind=kind, bindings=bindings, restore=restore)
             if own_closer != closer_name:
                 raise AuditIntegrityError(
                     f"Failure evidence for group {group_id!r} (run {run_id!r}) is recorded at closer {closer_name!r}, "
                     f"but the group's bound closer is {own_closer!r}."
                 )
             closed_without_release = self._closed_without_release(
-                run_id=run_id, closer_name=closer_name, group_id=group_id, kind=record.kind, bindings=bindings, restore=restore
+                run_id=run_id, closer_name=closer_name, group_id=group_id, kind=kind, bindings=bindings, restore=restore
             )
             if not closed_without_release and closer_name not in bindings.collector_closer_nodes:
                 continue
-            if not self._failure_on_record(
+            all_lost = self._best_effort_all_lost(closer_name=closer_name, record=record, bindings=bindings, restore=restore)
+            if not all_lost and not self._failure_on_record(
                 run_id=run_id,
                 closer_name=closer_name,
                 group_id=group_id,
@@ -235,11 +248,32 @@ class GroupSettlementReads:
             if enclosing is None or enclosing[0].kind is not FrameKind.FORK:
                 continue
             frame, enclosing_closer = enclosing
-            self.escalated_member_token(run_id=run_id, failed_group_id=group_id, enclosing=frame)
-            if frame.member_key not in self.lost_members(
-                run_id=run_id, closer_name=enclosing_closer, group_id=frame.group_id, kind=frame.kind
-            ):
-                yield FailedGroup(closer_name=closer_name, group_id=group_id, enclosing=frame, enclosing_closer_name=enclosing_closer)
+            token_id = self.escalated_member_token(run_id=run_id, failed_group_id=group_id, enclosing=frame)
+            losses = self._scheduler.list_group_losses(
+                run_id=run_id,
+                closer_names=frozenset({enclosing_closer}),
+                group_id=frame.group_id,
+                verify_lineage=True,
+                frame_kind=frame.kind,
+            )
+            delivery = next((loss for loss in losses if loss.member_key == frame.member_key), None)
+            if delivery is None:
+                yield FailedGroup(
+                    closer_name=closer_name,
+                    group_id=group_id,
+                    enclosing=frame,
+                    enclosing_closer_name=enclosing_closer,
+                    all_members_lost=all_lost,
+                )
+                continue
+            if delivery.token_id != token_id:
+                raise AuditIntegrityError(f"Enclosing loss for group {group_id!r} names {delivery.token_id!r}, not opener {token_id!r}.")
+            if closer_name in bindings.collector_closer_nodes and closer_name not in bindings.require_all_collectors:
+                expected = GroupSettlementReason.ALL_MEMBERS_LOST.value if all_lost else GROUP_FAILED_REASON
+                if delivery.reason != expected:
+                    raise AuditIntegrityError(
+                        f"Enclosing loss for collector group {group_id!r} has reason {delivery.reason!r}, expected {expected!r}."
+                    )
 
     def member_recoverable(
         self, *, run_id: str, bindings: GroupBindingView, restore: BarrierRestoreReadModel, member: LineageFrame
@@ -286,6 +320,7 @@ class GroupSettlementReads:
                 run_id=run_id, closer_name=closer_name, group_id=record.group_id, kind=kind, bindings=bindings, restore=restore
             ):
                 continue
+            all_lost = self._best_effort_all_lost(closer_name=closer_name, record=record, bindings=bindings, restore=restore)
             recorded_failure = self._failure_on_record(
                 run_id=run_id,
                 closer_name=closer_name,
@@ -306,7 +341,7 @@ class GroupSettlementReads:
             if enclosing is None or enclosing[0] != member:
                 continue
             self.escalated_member_token(run_id=run_id, failed_group_id=record.group_id, enclosing=member)
-            if recorded_failure:
+            if recorded_failure or all_lost:
                 return True
             if self.all_lost_collector_owes_verdict(closer_name=closer_name, record=record, bindings=bindings, restore=restore):
                 return True
@@ -318,6 +353,33 @@ class GroupSettlementReads:
                     return True
         return False
 
+    def _entire_roster_lost(self, *, closer_name: str, record: GroupRecordRow) -> bool:
+        """Both policies need exact nonempty membership, even after the last adoption."""
+        if record.kind != FrameKind.EXPAND.value or record.member_count <= 0:
+            return False
+        roster = frozenset(self._execution.member_keys_for_group(run_id=record.run_id, group_id=record.group_id))
+        assert_expand_member_count(run_id=record.run_id, group_id=record.group_id, declared=record.member_count, minted=len(roster))
+        return self.lost_members(run_id=record.run_id, closer_name=closer_name, group_id=record.group_id, kind=FrameKind.EXPAND) == roster
+
+    def _best_effort_all_lost(
+        self, *, closer_name: str, record: GroupRecordRow, bindings: GroupBindingView, restore: BarrierRestoreReadModel
+    ) -> bool:
+        """Only a nonempty best_effort roster can close this way without a verdict."""
+        if closer_name not in bindings.collector_closer_nodes or closer_name in bindings.require_all_collectors:
+            return False
+        if not self._entire_roster_lost(closer_name=closer_name, record=record):
+            return False
+        if restore.collector_group_failure_node(
+            run_id=record.run_id, group_id=record.group_id
+        ) is not None or restore.has_collector_activity(
+            run_id=record.run_id,
+            group_id=record.group_id,
+            node_id=bindings.collector_closer_nodes[closer_name],
+            opener_token_id=record.opener_token_id,
+        ):
+            raise AuditIntegrityError(f"Conflicting collector activity for all-lost group {record.group_id!r} in run {record.run_id!r}.")
+        return True
+
     def all_lost_collector_owes_verdict(
         self, *, closer_name: str, record: GroupRecordRow, bindings: GroupBindingView, restore: BarrierRestoreReadModel
     ) -> bool:
@@ -327,11 +389,9 @@ class GroupSettlementReads:
         frames. Restore flushes an all-lost roster if any loss was adopted.
         Otherwise intake replay closes it. Both write the verdict.
         """
-        if record.kind != FrameKind.EXPAND.value or closer_name not in bindings.require_all_collectors or record.member_count <= 0:
-            return False
-        roster = frozenset(self._execution.member_keys_for_group(run_id=record.run_id, group_id=record.group_id))
         return (
-            self.lost_members(run_id=record.run_id, closer_name=closer_name, group_id=record.group_id, kind=FrameKind.EXPAND) == roster
+            closer_name in bindings.require_all_collectors
+            and self._entire_roster_lost(closer_name=closer_name, record=record)
             and restore.collector_group_failure_node(run_id=record.run_id, group_id=record.group_id) is None
             and not restore.has_completed_group_for_node(
                 run_id=record.run_id, node_id=bindings.collector_closer_nodes[closer_name], group_id=record.group_id

@@ -150,6 +150,7 @@ class AggregationFlushResult:
     rows_routed_failure: int = 0
     rows_quarantined: int = 0
     rows_coalesced: int = 0
+    rows_coalesce_failed: int = 0
     rows_forked: int = 0
     rows_expanded: int = 0
     rows_buffered: int = 0
@@ -172,6 +173,7 @@ class AggregationFlushResult:
             "rows_routed_failure": self.rows_routed_failure,
             "rows_quarantined": self.rows_quarantined,
             "rows_coalesced": self.rows_coalesced,
+            "rows_coalesce_failed": self.rows_coalesce_failed,
             "rows_forked": self.rows_forked,
             "rows_expanded": self.rows_expanded,
             "rows_buffered": self.rows_buffered,
@@ -190,6 +192,7 @@ class AggregationFlushResult:
             rows_routed_failure=self.rows_routed_failure + other.rows_routed_failure,
             rows_quarantined=self.rows_quarantined + other.rows_quarantined,
             rows_coalesced=self.rows_coalesced + other.rows_coalesced,
+            rows_coalesce_failed=self.rows_coalesce_failed + other.rows_coalesce_failed,
             rows_forked=self.rows_forked + other.rows_forked,
             rows_expanded=self.rows_expanded + other.rows_expanded,
             rows_buffered=self.rows_buffered + other.rows_buffered,
@@ -242,6 +245,7 @@ class ExecutionCounters:
         self.rows_routed_failure += result.rows_routed_failure
         self.rows_quarantined += result.rows_quarantined
         self.rows_coalesced += result.rows_coalesced
+        self.rows_coalesce_failed += result.rows_coalesce_failed
         self.rows_forked += result.rows_forked
         self.rows_expanded += result.rows_expanded
         self.rows_buffered += result.rows_buffered
@@ -261,6 +265,7 @@ class ExecutionCounters:
             rows_routed_failure=self.rows_routed_failure,
             rows_quarantined=self.rows_quarantined,
             rows_coalesced=self.rows_coalesced,
+            rows_coalesce_failed=self.rows_coalesce_failed,
             rows_forked=self.rows_forked,
             rows_expanded=self.rows_expanded,
             rows_buffered=self.rows_buffered,

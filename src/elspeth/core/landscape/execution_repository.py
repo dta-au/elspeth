@@ -23,7 +23,7 @@ from enum import Enum
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Literal, overload
 
-from sqlalchemy import exists, select
+from sqlalchemy import select
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -99,7 +99,7 @@ from elspeth.core.landscape.model_loaders import (
 )
 from elspeth.core.landscape.row_data import CallDataResult
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
-from elspeth.core.landscape.scheduler.group_losses import group_member_witness_query
+from elspeth.core.landscape.scheduler.group_losses import group_member_candidates, group_member_witness_query
 from elspeth.core.landscape.schema import (
     aggregation_result_members_table,
     aggregation_result_outputs_table,
@@ -429,10 +429,10 @@ class ExecutionRepository:
 
         The honest identity for an ESCALATED group loss is the token that
         WAS the lost outer member — not whichever inner sibling's failure
-        happened to notice the loss first. Candidates are the tokens whose
-        OWN lineage path terminates at this frame: a descendant that forked
-        again carries this SAME frame too, but at a depth strictly less than
-        its own deepest frame, and the ``NOT EXISTS`` below excludes it.
+        happened to notice the loss first. A candidate's last non-release
+        frame must be this member. A collector's successor carries the
+        release group as provenance, while a descendant of an open fork
+        or expansion still belongs to that inner group.
 
         More than one token can legitimately terminate at a frame: every
         successful inner closer MINTS a successor whose lineage is the
@@ -456,21 +456,7 @@ class ExecutionRepository:
         `_first_bound_frame` resolved against the group-binding registry,
         which requires the frame to have actually been minted.
         """
-        deeper = token_lineage_frames_table.alias("deeper")
-        outer = token_lineage_frames_table.alias("outer")
-        query = select(outer.c.token_id).where(
-            outer.c.run_id == run_id,
-            outer.c.kind == kind.value,
-            outer.c.group_id == group_id,
-            outer.c.member_key == member_key,
-            ~exists(
-                select(1).where(
-                    deeper.c.token_id == outer.c.token_id,
-                    deeper.c.run_id == outer.c.run_id,
-                    deeper.c.depth > outer.c.depth,
-                )
-            ),
-        )
+        query = group_member_candidates(run_id=run_id, kind=kind, group_id=group_id, member_key=member_key)
         terminating = sorted(str(row.token_id) for row in self._ops.execute_fetchall(query))
         superseded = self._ancestors_among(run_id=run_id, token_ids=terminating) if len(terminating) > 1 else set()
         live = [token_id for token_id in terminating if token_id not in superseded]

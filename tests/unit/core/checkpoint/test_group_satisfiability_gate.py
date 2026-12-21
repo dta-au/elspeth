@@ -41,6 +41,7 @@ from elspeth.core.landscape.schema import (
     collector_group_failures_table,
     group_losses_table,
     group_records_table,
+    node_states_table,
     nodes_table,
     rows_table,
     token_lineage_frames_table,
@@ -661,15 +662,116 @@ class TestNestedCollectorRecovery:
         assert gate.check.reason is not None
         assert f"group {EXPAND_GROUP!r} member {members[1]!r}" in gate.check.reason
 
-    def test_best_effort_without_a_verdict_refuses(self, nested_collector: tuple[LandscapeDB, list[str]]) -> None:
+    @_both_modes
+    def test_best_effort_losing_every_member_owes_only_the_enclosing_loss(
+        self, nested_collector: tuple[LandscapeDB, list[str]], mode: GroupSatisfiabilityMode
+    ) -> None:
         db, members = nested_collector
         _lose_collector_members(db, members)
         bindings = replace(_NESTED_COLLECTOR, require_all_collectors=frozenset())
 
-        gate = check_group_satisfiability_resumable(db, RUN_ID, bindings, mode=GroupSatisfiabilityMode.ENTRY)
+        gate = check_group_satisfiability_resumable(db, RUN_ID, bindings, mode=mode)
 
+        assert gate.check.can_resume is (mode is GroupSatisfiabilityMode.ENTRY)
+        expected = [] if mode is GroupSatisfiabilityMode.ENTRY else [(FORK_GROUP, "path_a")]
+        assert [(member.group_id, member.member_key) for member in gate.unsatisfiable_members] == expected
+        factory = make_factory(db)
+        reads = GroupSettlementReads(execution=factory.execution, data_flow=factory.data_flow, scheduler=factory.scheduler)
+        record = factory.barrier_restore.get_group_record(run_id=RUN_ID, group_id=EXPAND_GROUP)
+        assert record is not None
+        assert not reads.all_lost_collector_owes_verdict(
+            closer_name=_COLLECTOR_NAME, record=record, bindings=bindings, restore=factory.barrier_restore
+        )
+        assert reads.has_owed_group_failure(run_id=RUN_ID, bindings=bindings, restore=factory.barrier_restore)
+        (owed,) = reads.failed_groups(run_id=RUN_ID, bindings=bindings, restore=factory.barrier_restore)
+        assert owed.all_members_lost and owed.enclosing == _ENCLOSING_MEMBER
+
+    @pytest.mark.parametrize("count", [0, 1])
+    def test_best_effort_terminal_members_without_losses_are_not_a_complete_loss(
+        self, nested_collector: tuple[LandscapeDB, list[str]], count: int
+    ) -> None:
+        db, members = nested_collector
+        _lose_collector_members(db, members[:count])
+        bindings = replace(_NESTED_COLLECTOR, require_all_collectors=frozenset())
+        factory = make_factory(db)
+        reads = GroupSettlementReads(execution=factory.execution, data_flow=factory.data_flow, scheduler=factory.scheduler)
+        gate = check_group_satisfiability_resumable(db, RUN_ID, bindings, mode=GroupSatisfiabilityMode.ENTRY)
         assert gate.check.cause is ResumeRefusalCause.GROUP_UNSATISFIABLE
-        assert [(member.group_id, member.member_key) for member in gate.unsatisfiable_members] == [(FORK_GROUP, "path_a")]
+        assert (FORK_GROUP, "path_a") in [(member.group_id, member.member_key) for member in gate.unsatisfiable_members]
+        assert reads.failed_groups(run_id=RUN_ID, bindings=bindings, restore=factory.barrier_restore) == ()
+
+    @pytest.mark.parametrize("conflict", ["failure", "opener", "arrival", "reason", "token", "none"])
+    def test_best_effort_all_lost_delivery_requires_consistent_evidence(
+        self, nested_collector: tuple[LandscapeDB, list[str]], conflict: str
+    ) -> None:
+        db, members = nested_collector
+        _lose_collector_members(db, members)
+        bindings = replace(_NESTED_COLLECTOR, require_all_collectors=frozenset(), enclosing_fork_closers={_COLLECTOR_NAME: "merger"})
+        seed_loss(
+            db,
+            member_key="path_a",
+            token_id=members[0] if conflict == "token" else "tok-opener",
+            reason="group_failed" if conflict == "reason" else "all_members_lost",
+            adopted_epoch=1,
+        )
+        if conflict == "failure":
+            _record_collector_failure(db, CollectorGroupFailureReason.COLLECTOR_MISSING_MEMBERS)
+        if conflict in ("opener", "arrival"):
+            with db.engine.begin() as conn:
+                conn.execute(
+                    insert(node_states_table).values(
+                        state_id="collector-state",
+                        token_id="tok-opener" if conflict == "opener" else members[0],
+                        run_id=RUN_ID,
+                        node_id=_COLLECTOR_NODE,
+                        step_index=3,
+                        attempt=0,
+                        status="open",
+                        input_hash="0" * 64,
+                        started_at=NOW,
+                    )
+                )
+        factory = make_factory(db)
+        reads = GroupSettlementReads(execution=factory.execution, data_flow=factory.data_flow, scheduler=factory.scheduler)
+        if conflict == "none":
+            assert reads.failed_groups(run_id=RUN_ID, bindings=bindings, restore=factory.barrier_restore) == ()
+        else:
+            diagnostic = {"reason": "reason", "token": "opener"}.get(conflict, "all-lost")
+            with pytest.raises(AuditIntegrityError, match=diagnostic):
+                reads.failed_groups(run_id=RUN_ID, bindings=bindings, restore=factory.barrier_restore)
+
+    @pytest.mark.parametrize("prune", [False, True])
+    @pytest.mark.parametrize("reason", ["all_members_lost", "group_failed"])
+    def test_best_effort_plugin_failure_requires_a_failure_delivery(
+        self, nested_collector: tuple[LandscapeDB, list[str]], prune: bool, reason: str
+    ) -> None:
+        db, members = nested_collector
+        _lose_collector_members(db, members[:1])
+        _record_collector_failure(db, CollectorGroupFailureReason.COLLECTOR_TRANSFORM_ERROR)
+        seed_loss(db, member_key="path_a", token_id="tok-opener", reason=reason, adopted_epoch=1)
+        bindings = replace(
+            _NESTED_COLLECTOR,
+            require_all_collectors=frozenset(),
+            enclosing_fork_closers={_COLLECTOR_NAME: "merger"} if prune else None,
+        )
+        factory = make_factory(db)
+        reads = GroupSettlementReads(execution=factory.execution, data_flow=factory.data_flow, scheduler=factory.scheduler)
+        if reason == "group_failed":
+            assert reads.failed_groups(run_id=RUN_ID, bindings=bindings, restore=factory.barrier_restore) == ()
+        else:
+            with pytest.raises(AuditIntegrityError, match="reason"):
+                reads.failed_groups(run_id=RUN_ID, bindings=bindings, restore=factory.barrier_restore)
+
+    def test_best_effort_delivered_loss_must_still_have_a_unique_opener(self, nested_collector: tuple[LandscapeDB, list[str]]) -> None:
+        db, members = nested_collector
+        _lose_collector_members(db, members)
+        seed_loss(db, member_key="path_a", token_id="tok-opener", reason="all_members_lost", adopted_epoch=1)
+        seed_fork_member(db, token_id="second-carrier", member_key="path_a")
+        bindings = replace(_NESTED_COLLECTOR, require_all_collectors=frozenset(), enclosing_fork_closers={_COLLECTOR_NAME: "merger"})
+        factory = make_factory(db)
+        reads = GroupSettlementReads(execution=factory.execution, data_flow=factory.data_flow, scheduler=factory.scheduler)
+        with pytest.raises(AuditIntegrityError, match="exactly one live token"):
+            reads.failed_groups(run_id=RUN_ID, bindings=bindings, restore=factory.barrier_restore)
 
     def test_recorded_collector_failure_admits_entry(self, nested_collector: tuple[LandscapeDB, list[str]]) -> None:
         """``_failure_on_record`` admits the member before the unwritten-verdict check."""

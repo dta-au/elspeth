@@ -105,6 +105,12 @@ class CollectorGroupAwaitingVerdict:
     has_adopted_loss: bool
 
 
+# Both in-claim and intake escalation use the same natural key. This reason
+# denotes a failed inner group, distinct from a row union's direct closure
+# and from a best-effort collector losing its entire roster.
+GROUP_FAILED_REASON = "group_failed"
+
+
 @dataclass(frozen=True)
 class GroupLossSpec:
     """Durable group-loss record riding a lossy disposition (spec §6.2, rev 3.2).

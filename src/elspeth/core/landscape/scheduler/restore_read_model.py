@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from typing import Any, Protocol
 
-from sqlalchemy import String, and_, case, column, func, or_, select, tuple_, values
+from sqlalchemy import String, and_, case, column, func, literal, or_, select, tuple_, values
 from sqlalchemy.sql import ColumnElement, FromClause, Select, Subquery
 from sqlalchemy.sql.selectable import Exists
 
@@ -57,7 +57,7 @@ from elspeth.contracts.enums import (
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.identity import LineageFrame, innermost_own_frame
-from elspeth.contracts.scheduler import CollectorGroupAwaitingVerdict, TokenWorkItem
+from elspeth.contracts.scheduler import GROUP_FAILED_REASON, CollectorGroupAwaitingVerdict, TokenWorkItem
 from elspeth.core.canonical import stable_hash
 from elspeth.core.landscape._database_ops import DatabaseOps
 from elspeth.core.landscape.batch_lineage import batch_retry_lineage_ids, recorded_failure_verdict_condition
@@ -68,6 +68,7 @@ from elspeth.core.landscape.model_loaders import TokenOutcomeLoader
 from elspeth.core.landscape.scheduler.group_losses import (
     assert_group_loss_has_frame,
     group_loss_has_frame,
+    group_member_candidates,
     group_member_loss_query,
     group_member_witness_query,
     validated_member_loss_reasons,
@@ -1041,6 +1042,41 @@ class BarrierRestoreReadModel:
             )
         )
 
+    @staticmethod
+    def _collector_activity(
+        *, run_id: str, group_id: ColumnElement[str], node_id: str | ColumnElement[str], opener_token_id: str | ColumnElement[str]
+    ) -> ColumnElement[bool]:
+        """A collector that lost its entire roster cannot have held, flushed or released it."""
+        states = node_states_table.c
+        frames = token_lineage_frames_table.c
+        groups = group_records_table.c
+        opener = (
+            select(1)
+            .where(states.run_id == run_id, states.node_id == node_id, states.token_id == opener_token_id)
+            .correlate_except(node_states_table)
+        )
+        held = (
+            select(1)
+            .join_from(
+                token_lineage_frames_table,
+                node_states_table,
+                and_(states.run_id == frames.run_id, states.token_id == frames.token_id),
+            )
+            .where(
+                frames.run_id == run_id,
+                frames.group_id == group_id,
+                states.node_id == node_id,
+            )
+            .correlate_except(token_lineage_frames_table, node_states_table)
+        )
+        # The release column is not indexed. Read it once per page, not once per group.
+        released = select(groups.closes_group_id).where(groups.run_id == run_id, groups.closes_group_id.is_not(None)).correlate(None)
+        return or_(opener.exists(), held.exists(), group_id.in_(released))
+
+    def has_collector_activity(self, *, run_id: str, group_id: str, node_id: str, opener_token_id: str) -> bool:
+        activity = self._collector_activity(run_id=run_id, group_id=literal(group_id), node_id=node_id, opener_token_id=opener_token_id)
+        return self._ops.execute_fetchone(select(1).where(activity)) is not None
+
     def group_failure_candidates(
         self,
         *,
@@ -1052,23 +1088,37 @@ class BarrierRestoreReadModel:
         fork_branch_closers: Mapping[str, str],
         enclosing_fork_closers: Mapping[str, str] | None,
         check_group_lineage: Callable[[str], None],
+        best_effort_by_opener: Mapping[str, str] | None = None,
     ) -> Iterator[tuple[str, str]]:
-        """Yield failure keys in bounded pages, pruning only delivered groups with consistent lineage."""
+        """Yield potential enclosing losses in bounded pages. Point reads prove the exact roster."""
         failures = collector_group_failures_table
         coalesce_candidates = (
             select(group_losses_table.c.closer_name, group_losses_table.c.group_id)
             .where(group_losses_table.c.run_id == run_id, group_losses_table.c.closer_name.in_(coalesce_closer_nodes))
             .distinct()
         )
-        candidates = (
-            coalesce_candidates.union_all(
-                select(case(dict(collector_by_node), value=failures.c.collector_node_id), failures.c.group_id).where(
-                    failures.c.run_id == run_id, failures.c.collector_node_id.in_(collector_by_node)
+        if collector_by_node:
+            recorded = select(case(dict(collector_by_node), value=failures.c.collector_node_id), failures.c.group_id).where(
+                failures.c.run_id == run_id, failures.c.collector_node_id.in_(collector_by_node)
+            )
+            if best_effort_by_opener:
+                # No verdict is written when a best_effort collector loses every member.
+                # Losses are unique by member. Include inconsistent counts and let the
+                # point read refuse conflicting evidence, even if a verdict also exists.
+                losses = group_losses_table.c
+                groups = group_records_table.c
+                all_lost = (
+                    select(losses.closer_name, losses.group_id)
+                    .outerjoin(group_records_table, and_(groups.run_id == losses.run_id, groups.group_id == losses.group_id))
+                    .where(losses.run_id == run_id, losses.closer_name.in_(tuple(best_effort_by_opener.values())))
+                    .group_by(losses.closer_name, losses.group_id, groups.member_count)
+                    .having(or_(groups.member_count.is_(None), func.count() >= groups.member_count))
                 )
-            ).subquery()
-            if collector_by_node
-            else coalesce_candidates.subquery()
-        )
+                candidates = coalesce_candidates.union(recorded, all_lost).subquery()
+            else:
+                candidates = coalesce_candidates.union_all(recorded).subquery()
+        else:
+            candidates = coalesce_candidates.subquery()
         key = tuple_(candidates.c.closer_name, candidates.c.group_id)
         query = (
             select(candidates.c.closer_name, candidates.c.group_id)
@@ -1082,6 +1132,9 @@ class BarrierRestoreReadModel:
                 candidates=candidates,
                 fork_branch_closers=fork_branch_closers,
                 enclosing_fork_closers=enclosing_fork_closers,
+                best_effort_by_opener=best_effort_by_opener,
+                collector_by_node=collector_by_node,
+                scope_opener_nodes=scope_opener_nodes,
             )
             if collector_by_node:
                 # Empty verdicts have their own proof. A stray frame must not make one look delivered.
@@ -1295,8 +1348,85 @@ class BarrierRestoreReadModel:
         )
 
     @staticmethod
+    def _verified_collector_delivery(
+        *,
+        run_id: str,
+        closer: ColumnElement[str],
+        delivery: FromClause,
+        best_effort_by_opener: Mapping[str, str],
+        collector_by_node: Mapping[str, str],
+        scope_opener_nodes: Sequence[str],
+    ) -> ColumnElement[bool]:
+        """Only prune deliveries whose evidence agrees with the best_effort point read."""
+        records = group_records_table.c
+        losses = group_losses_table.c
+        frames = token_lineage_frames_table.c
+        failures = collector_group_failures_table.c
+        states = node_states_table.c
+        node = case({name: node_id for node_id, name in collector_by_node.items()}, value=closer)
+        opener = (
+            select(func.min(states.node_id))
+            .where(states.run_id == run_id, states.token_id == records.opener_token_id, states.node_id.in_(scope_opener_nodes))
+            .having(func.count(states.node_id.distinct()) == 1)
+            .correlate(group_records_table)
+            .scalar_subquery()
+        )
+        # Each loss names a distinct member and must have that exact EXPAND
+        # frame. Equality with the minted and declared counts proves coverage.
+        loss_count = (
+            select(func.count())
+            .where(losses.run_id == run_id, losses.closer_name == closer, losses.group_id == records.group_id)
+            .correlate_except(group_losses_table)
+        )
+        minted = (
+            select(func.count(frames.member_key.distinct()))
+            .where(frames.run_id == run_id, frames.group_id == records.group_id)
+            .correlate(group_records_table)
+            .scalar_subquery()
+        )
+        verdict = select(1).where(failures.run_id == run_id, failures.group_id == records.group_id).correlate(group_records_table).exists()
+        carriers = group_member_candidates(
+            run_id=run_id, kind=FrameKind.FORK, group_id=delivery.c.group_id, member_key=delivery.c.member_key
+        )
+        # Multiple candidates need the point read's ancestry walk. A delivery
+        # attached to a consumed predecessor is not proof of settlement.
+        unique_opener = (
+            carriers.with_only_columns(func.count())
+            .having(func.count() == 1, func.min(carriers.selected_columns.token_id) == records.opener_token_id)
+            .exists()
+        )
+        return and_(
+            unique_opener,
+            records.kind == FrameKind.EXPAND.value,
+            records.closes_group_id.is_(None),
+            records.member_count > 0,
+            case(dict(best_effort_by_opener), value=opener) == closer,
+            or_(
+                # A partial roster can owe an ordinary recorded plugin failure.
+                and_(verdict, delivery.c.reason == GROUP_FAILED_REASON, loss_count.scalar_subquery() < records.member_count),
+                and_(
+                    ~verdict,
+                    delivery.c.reason == GroupSettlementReason.ALL_MEMBERS_LOST.value,
+                    minted == records.member_count,
+                    loss_count.where(group_loss_has_frame(kind=FrameKind.EXPAND)).scalar_subquery() == records.member_count,
+                    loss_count.scalar_subquery() == records.member_count,
+                    ~BarrierRestoreReadModel._collector_activity(
+                        run_id=run_id, group_id=records.group_id, node_id=node, opener_token_id=records.opener_token_id
+                    ),
+                ),
+            ),
+        )
+
+    @staticmethod
     def _has_delivered_enclosing_loss(
-        *, run_id: str, candidates: Subquery, fork_branch_closers: Mapping[str, str], enclosing_fork_closers: Mapping[str, str]
+        *,
+        run_id: str,
+        candidates: Subquery,
+        fork_branch_closers: Mapping[str, str],
+        enclosing_fork_closers: Mapping[str, str],
+        best_effort_by_opener: Mapping[str, str] | None,
+        collector_by_node: Mapping[str, str],
+        scope_opener_nodes: Sequence[str],
     ) -> Exists:
         """Find delivery evidence for a candidate whose member lineage still needs checking."""
         records = group_records_table
@@ -1307,7 +1437,7 @@ class BarrierRestoreReadModel:
         witness_token = group_member_witness_query(run_id=run_id, group_id=candidates.c.group_id).correlate(candidates).scalar_subquery()
         parent_closer = case(dict(enclosing_fork_closers), value=candidates.c.closer_name)
         ancestor_closer = case(dict(fork_branch_closers), value=ancestor.c.member_key)
-        return (
+        query = (
             select(1)
             .where(
                 records.c.run_id == run_id,
@@ -1330,11 +1460,26 @@ class BarrierRestoreReadModel:
                 enclosing_loss.c.closer_name == parent_closer,
                 enclosing_loss.c.group_id == ancestor.c.group_id,
                 enclosing_loss.c.member_key == ancestor.c.member_key,
+                enclosing_loss.c.token_id == records.c.opener_token_id,
                 group_loss_has_frame(enclosing_loss, kind=FrameKind.FORK),
             )
             .correlate(candidates)
-            .exists()
         )
+        if best_effort_by_opener:
+            query = query.where(
+                or_(
+                    candidates.c.closer_name.not_in(tuple(best_effort_by_opener.values())),
+                    BarrierRestoreReadModel._verified_collector_delivery(
+                        run_id=run_id,
+                        closer=candidates.c.closer_name,
+                        delivery=enclosing_loss,
+                        best_effort_by_opener=best_effort_by_opener,
+                        collector_by_node=collector_by_node,
+                        scope_opener_nodes=scope_opener_nodes,
+                    ),
+                )
+            )
+        return query.exists()
 
     def get_completed_group_ids_for_nodes(
         self,

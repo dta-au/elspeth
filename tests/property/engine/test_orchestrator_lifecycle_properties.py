@@ -17,7 +17,7 @@ Key invariants:
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import fields
+from dataclasses import fields, replace
 from types import MappingProxyType
 
 import pytest
@@ -75,6 +75,7 @@ def aggregation_flush_results(draw: st.DrawFn) -> AggregationFlushResult:
         rows_routed_failure=draw(counter_values),
         rows_quarantined=draw(counter_values),
         rows_coalesced=draw(counter_values),
+        rows_coalesce_failed=draw(counter_values),
         rows_forked=draw(counter_values),
         rows_expanded=draw(counter_values),
         rows_buffered=draw(counter_values),
@@ -203,6 +204,7 @@ class TestFlushResultMonoidProperties:
         assert ab.rows_routed_failure == ba.rows_routed_failure
         assert ab.rows_quarantined == ba.rows_quarantined
         assert ab.rows_coalesced == ba.rows_coalesced
+        assert ab.rows_coalesce_failed == ba.rows_coalesce_failed
         assert ab.rows_forked == ba.rows_forked
         assert ab.rows_expanded == ba.rows_expanded
         assert ab.rows_buffered == ba.rows_buffered
@@ -231,6 +233,7 @@ class TestFlushResultMonoidProperties:
         assert left.rows_routed_failure == right.rows_routed_failure
         assert left.rows_quarantined == right.rows_quarantined
         assert left.rows_coalesced == right.rows_coalesced
+        assert left.rows_coalesce_failed == right.rows_coalesce_failed
         assert left.rows_forked == right.rows_forked
         assert left.rows_expanded == right.rows_expanded
         assert left.rows_buffered == right.rows_buffered
@@ -250,6 +253,7 @@ class TestFlushResultMonoidProperties:
         assert result.rows_routed_failure == a.rows_routed_failure
         assert result.rows_quarantined == a.rows_quarantined
         assert result.rows_coalesced == a.rows_coalesced
+        assert result.rows_coalesce_failed == a.rows_coalesce_failed
         assert result.rows_forked == a.rows_forked
         assert result.rows_expanded == a.rows_expanded
         assert result.rows_buffered == a.rows_buffered
@@ -269,6 +273,7 @@ class TestFlushResultMonoidProperties:
         assert result.rows_routed_failure == a.rows_routed_failure
         assert result.rows_quarantined == a.rows_quarantined
         assert result.rows_coalesced == a.rows_coalesced
+        assert result.rows_coalesce_failed == a.rows_coalesce_failed
         assert result.rows_forked == a.rows_forked
         assert result.rows_expanded == a.rows_expanded
         assert result.rows_buffered == a.rows_buffered
@@ -287,6 +292,7 @@ class TestFlushResultMonoidProperties:
         assert result.rows_routed_failure == a.rows_routed_failure + b.rows_routed_failure
         assert result.rows_quarantined == a.rows_quarantined + b.rows_quarantined
         assert result.rows_coalesced == a.rows_coalesced + b.rows_coalesced
+        assert result.rows_coalesce_failed == a.rows_coalesce_failed + b.rows_coalesce_failed
         assert result.rows_forked == a.rows_forked + b.rows_forked
         assert result.rows_expanded == a.rows_expanded + b.rows_expanded
         assert result.rows_buffered == a.rows_buffered + b.rows_buffered
@@ -323,6 +329,7 @@ class TestFlushResultMonoidProperties:
         assert zero.rows_routed_failure == 0
         assert zero.rows_quarantined == 0
         assert zero.rows_coalesced == 0
+        assert zero.rows_coalesce_failed == 0
         assert zero.rows_forked == 0
         assert zero.rows_expanded == 0
         assert zero.rows_buffered == 0
@@ -349,6 +356,7 @@ class TestAccumulateFlushResultProperties:
         before_routed_failure = counters.rows_routed_failure
         before_quarantined = counters.rows_quarantined
         before_coalesced = counters.rows_coalesced
+        before_coalesce_failed = counters.rows_coalesce_failed
         before_forked = counters.rows_forked
         before_expanded = counters.rows_expanded
         before_buffered = counters.rows_buffered
@@ -363,6 +371,7 @@ class TestAccumulateFlushResultProperties:
         assert counters.rows_routed_failure == before_routed_failure + flush.rows_routed_failure
         assert counters.rows_quarantined == before_quarantined + flush.rows_quarantined
         assert counters.rows_coalesced == before_coalesced + flush.rows_coalesced
+        assert counters.rows_coalesce_failed == before_coalesce_failed + flush.rows_coalesce_failed
         assert counters.rows_forked == before_forked + flush.rows_forked
         assert counters.rows_expanded == before_expanded + flush.rows_expanded
         assert counters.rows_buffered == before_buffered + flush.rows_buffered
@@ -416,16 +425,12 @@ class TestAccumulateFlushResultProperties:
 
     @given(counters=execution_counters())
     @settings(max_examples=100)
-    def test_accumulate_does_not_touch_coalesce_failed(self, counters: ExecutionCounters) -> None:
-        """Property: accumulate_flush_result never modifies rows_coalesce_failed.
-
-        AggregationFlushResult has no coalesce_failed field — that counter
-        is only managed by coalesce timeout/flush code, not aggregation flushes.
-        """
-        before = counters.rows_coalesce_failed
-        flush = AggregationFlushResult(rows_succeeded=5, rows_coalesced=2)
-        counters.accumulate_flush_result(flush)
-        assert counters.rows_coalesce_failed == before
+    def test_flush_round_trip_preserves_downstream_counts(self, counters: ExecutionCounters) -> None:
+        """Released continuations can fail coalesce groups during the aggregation flush."""
+        restored = ExecutionCounters()
+        restored.accumulate_flush_result(counters.to_flush_result())
+        # Source iteration owns processed rows and the audit owns collector verdicts.
+        assert restored == replace(counters, rows_processed=0, collector_groups_failed=0)
 
     @given(
         counters=execution_counters(),
@@ -487,6 +492,7 @@ class TestAccumulateFlushResultProperties:
         assert seq_counters.rows_routed_failure == sum_counters.rows_routed_failure
         assert seq_counters.rows_quarantined == sum_counters.rows_quarantined
         assert seq_counters.rows_coalesced == sum_counters.rows_coalesced
+        assert seq_counters.rows_coalesce_failed == sum_counters.rows_coalesce_failed
         assert seq_counters.rows_forked == sum_counters.rows_forked
         assert seq_counters.rows_expanded == sum_counters.rows_expanded
         assert seq_counters.rows_buffered == sum_counters.rows_buffered

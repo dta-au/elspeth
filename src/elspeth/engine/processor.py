@@ -50,7 +50,6 @@ from elspeth.engine.aggregation_result import (
     validated_quarantined_indices as _validated_quarantined_indices,
 )
 from elspeth.engine.barrier_coordination import (
-    GROUP_FAILED_REASON,
     BarrierIntakeCoordinator,
     BarrierJournalRestoreContext,
     BarrierRecoveryCoordinator,
@@ -151,6 +150,7 @@ from elspeth.contracts.generation import MalformedGenerationError
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.results import FailureInfo, failed_barrier_group_results
 from elspeth.contracts.scheduler import (
+    GROUP_FAILED_REASON,
     BarrierEmission,
     BarrierTerminalOutcomeSpec,
     GroupLossSpec,
