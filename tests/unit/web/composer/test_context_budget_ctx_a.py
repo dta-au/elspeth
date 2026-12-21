@@ -722,9 +722,19 @@ def test_freeform_authored_allowance_excludes_sheddable_labels(reply_stage):
     def allowance(labelled: tuple[int, ...]) -> int:
         candidate = deepcopy(messages)
         for index in labelled:
-            candidate[index] = replace(
-                candidate[index], content_parts=(PromptGuardContentPart(candidate[index].content, PromptGuardTrust.REFERENCE),)
-            )
+            message = candidate[index]
+            parts = (PromptGuardContentPart(message.content, PromptGuardTrust.REFERENCE),)
+            if isinstance(message, ToolResultMessage):
+                candidate[index] = ToolResultMessage(
+                    tool_call_id=message.tool_call_id,
+                    content=message.content,
+                    content_parts=parts,
+                    origin=message.origin,
+                    cache_control=message.cache_control,
+                )
+            else:
+                candidate[index] = replace(message, content_parts=parts)
+        assert lower_for_provider(candidate).messages == lower_for_provider(messages).messages
         recorder = BufferingRecorder()
         _, record, _ = service._shed_to_context_budget(
             messages=candidate,

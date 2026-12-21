@@ -779,7 +779,15 @@ def _six_schema_lookup() -> _Response:
 
 def _without_producer_labels(messages: list[ComposerMessage]) -> list[ComposerMessage]:
     unlabelled = [
-        replace(message, content_parts=(PromptGuardContentPart(message.content),)) if isinstance(message, ToolResultMessage) else message
+        ToolResultMessage(
+            tool_call_id=message.tool_call_id,
+            content=message.content,
+            content_parts=(PromptGuardContentPart(message.content),),
+            origin=message.origin,
+            cache_control=message.cache_control,
+        )
+        if isinstance(message, ToolResultMessage)
+        else message
         for message in messages
     ]
     assert unlabelled != messages
