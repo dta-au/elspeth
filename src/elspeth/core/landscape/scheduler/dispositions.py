@@ -8,7 +8,7 @@ Extracted from ``TokenSchedulerRepository`` (archived issue elspeth-ef9c36d767).
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar
@@ -19,6 +19,7 @@ from sqlalchemy.engine import Connection, RowMapping
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import TerminalOutcome
 from elspeth.contracts.errors import AuditIntegrityError, SchedulerLeaseLostError
+from elspeth.contracts.pending_decision import PendingDecisionRef, PendingParkContext, pending_decision_columns, pending_decision_context
 from elspeth.contracts.scheduler import (
     BarrierEmission,
     FollowerResultFact,
@@ -38,6 +39,7 @@ from elspeth.core.landscape.scheduler.fencing import fenced_write
 from elspeth.core.landscape.scheduler.group_losses import record_group_losses
 from elspeth.core.landscape.scheduler.payload_codec import scrubbed_row_payload_json
 from elspeth.core.landscape.scheduler.payloads import SchedulerPayloads
+from elspeth.core.landscape.scheduler.pending_decisions import validate_pending_decisions
 from elspeth.core.landscape.scheduler.work_items import (
     insert_work_items_idempotent,
     item_from_mapping,
@@ -115,6 +117,7 @@ class PendingSinkImage:
     error_hash: str | None
     error_message: str | None
     lease_owner: str
+    pending_decision: PendingDecisionRef | None = None
 
 
 DispositionImage = BlockedImage | TerminalImage | FailedImage | PendingSinkImage
@@ -285,6 +288,7 @@ class SchedulerDispositionRepository:
         error_hash: str | None,
         error_message: str | None,
         expected_lease_owner: str,
+        pending_decision: PendingDecisionRef | None = None,
         group_losses: tuple[GroupLossSpec, ...] = (),
     ) -> TokenWorkItem:
         """Move a claimed item to a durable sink handoff state.
@@ -318,6 +322,7 @@ class SchedulerDispositionRepository:
                 path=path,
                 error_hash=error_hash,
                 error_message=error_message,
+                pending_decision=pending_decision,
                 lease_owner=expected_lease_owner,
             ),
         )
@@ -335,6 +340,7 @@ class SchedulerDispositionRepository:
         error_hash: str | None,
         error_message: str | None,
         expected_lease_owner: str,
+        pending_decision: PendingDecisionRef | None = None,
         group_losses: tuple[GroupLossSpec, ...] = (),
     ) -> tuple[TokenWorkItem, tuple[TokenWorkItem, ...]]:
         """Atomically enqueue children and durably park their parent for a sink."""
@@ -353,6 +359,7 @@ class SchedulerDispositionRepository:
                 path=path,
                 error_hash=error_hash,
                 error_message=error_message,
+                pending_decision=pending_decision,
                 lease_owner=expected_lease_owner,
             ),
         )
@@ -625,6 +632,8 @@ class SchedulerDispositionRepository:
         *,
         caller_owner: str,
         coordination_token: CoordinationToken,
+        sink_ids: Mapping[str, str] | None = None,
+        edge_ids: Mapping[tuple[str, str], str] | None = None,
     ) -> int:
         """Repair PENDING_SINK work whose terminal token outcome is already durable.
 
@@ -669,6 +678,7 @@ class SchedulerDispositionRepository:
             )
             terminalized = 0
             if rows:
+                validate_pending_decisions(conn, [item_from_mapping(row) for row in rows], sink_ids=sink_ids, edge_ids=edge_ids)
                 # A crash between sink durability and the handoff mark can leave
                 # a whole sink write's rows here, so the repair is one
                 # executemany of a fixed-size statement (core/landscape/bind_budget.py)
@@ -988,11 +998,8 @@ class SchedulerDispositionRepository:
                 .where(workers.run_id == member_token.run_id, workers.worker_id == member_token.worker_id, workers.role == "follower")
                 .exists()
             )
-        before = (
-            conn.execute(select(token_work_items_table).where(token_work_items_table.c.work_item_id == work_item_id))
-            .mappings()
-            .one_or_none()
-        )
+        before = conn.execute(select(token_work_items_table).where(*predicates)).mappings().one_or_none()
+        context: PendingParkContext | dict[str, str] | None = fact.event_context() if fact is not None else None
         next_lease_owner: str | None
         if isinstance(image, BlockedImage):
             # F1: barrier holds are restored from the journal using this
@@ -1044,6 +1051,20 @@ class SchedulerDispositionRepository:
             )
             next_lease_owner = None
         elif isinstance(image, PendingSinkImage):
+            # Validate before the database shape constraint fires. If this
+            # caller no longer owns the row, the CAS below must diagnose the
+            # lost lease first, regardless of the attempted disposition.
+            if before is not None:
+                context = pending_decision_context(
+                    None,
+                    pending_decision=image.pending_decision,
+                    sink_name=image.sink_name,
+                    outcome=image.outcome,
+                    path=image.path,
+                    error_hash=image.error_hash,
+                    error_message=image.error_message,
+                )
+            decision = pending_decision_columns(image.pending_decision)
             result = conn.execute(
                 update(token_work_items_table)
                 .where(and_(*predicates))
@@ -1056,6 +1077,9 @@ class SchedulerDispositionRepository:
                     pending_path=image.path,
                     pending_error_hash=image.error_hash,
                     pending_error_message=image.error_message,
+                    pending_decision_kind=decision["pending_decision_kind"],
+                    pending_decision_ref=decision["pending_decision_ref"],
+                    pending_decision_state_id=decision["pending_decision_state_id"],
                     lease_owner=image.lease_owner,
                     lease_expires_at=None,
                 )
@@ -1133,7 +1157,7 @@ class SchedulerDispositionRepository:
             from_lease_expires_at=before["lease_expires_at"],
             to_lease_expires_at=None,
             caller_owner=expected_lease_owner,
-            context=fact.event_context() if fact is not None else None,
+            context=context,
         )
         record_group_losses(conn, run_id=member_token.run_id, specs=group_losses, recorded_by=member_token.worker_id, now=database_now)
 

@@ -853,7 +853,9 @@ _EXPECTED_DML_COUNT = 256
 # Payload provisioning and digest transitions add six identities. Digest and
 # decision inserts return the written rows for verification.
 # Include each ledger writer and its callers' receipt-bound mutations.
-_EXPECTED_DML_INVENTORY_SHA256 = "9fe0e8e5029394ee91e83a596a647e5b9fd392e4f89a02ed10e33ebd266f5b30"
+# Pending sink transitions in the journal and disposition writers persist
+# decision provenance together with the outcome. The write set is unchanged.
+_EXPECTED_DML_INVENTORY_SHA256 = "c8e3c17585addb4e1b97d930246a83beca78d0358069c9c4b49fc4c7a2f9e082"
 _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
     {
         ("aggregation_result_members", "insert"),
@@ -1258,7 +1260,9 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 244
 # complete_aggregation_failure passes the recorded reason and its own view to
 # insert_batch_transform_errors_on and complete_node_state_on on that same
 # verdict transaction.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "42ee5918919f8ba40a6a4808e58cd65652c9e2a6c17f03e4ff562e2c1f2e3dc8"
+# Preserve the recorded reason at both aggregation writers, journal the
+# decision at both parking paths and bind the original quarantine reason.
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "060d012d862996619cace0233f8ef789046eaf46e8dbfd009aae6218e886b963"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -10569,7 +10573,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/core/landscape/execution_repository.py",
             "ExecutionRepository",
-            "04e25ad4391a507cfe943bc18bc57a17a74ba8abee2d047b1b8d5e913068be92",
+            "ca953240578d45d216aae2cff4bd623078334db56704dd1146b220d275db9a68",
         ),
         (
             "src/elspeth/core/landscape/execution/sink_effects.py",
@@ -15529,7 +15533,8 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     # Staging permit checks leave the EMPTY-only stamp unchanged.
     # Locked inspection changes read-only SQLite URIs only. Schema stamping still needs the empty-store proof.
     # Journal override validation compares file destinations before recovery and does not open the store.
-    "src/elspeth/core/landscape/database.py": "701d347551f9758658dc764e0c615095bcccce226b4a43c12bbe659aff6c472c",
+    # Required pending decision columns and their CHECK leave locked empty-store stamping unchanged.
+    "src/elspeth/core/landscape/database.py": "097bb911672a40edcd250109941adf84eeb68b3da6988747ce34668589aaa47d",
     "src/elspeth/core/schema_shape.py": "5b32f7faf09a03a7c482b48a092eb0f7cf5811eb927302ad72820fde81ceccb0",
 }
 
@@ -17618,7 +17623,8 @@ _REVIEWED_REGISTRY_MODULES = {
     # payload guard. Bind the latter as well, including its exact outer
     # transaction, final durability check and PostgreSQL commit exemption.
     # Journal override validation leaves the engine constructors and deadline guard order unchanged.
-    "src/elspeth/core/landscape/database.py": "f47ac07570ea785bd54bfd55f276c373cf752967c639505b1a5426e51b4ead7e",
+    # Pending decision schema admission leaves deadline guard installation and clock issuance unchanged.
+    "src/elspeth/core/landscape/database.py": "ff5fa8ffb569dc23947f41929b6811ddc46f5659876c487db7ed91cefaf41100",
     _PAYLOAD_DURABILITY_PATH: "ed3327b4eec3af3ccbcf85d5712ed55ab72ffb483e6135c27bd4b4fe3de30fd7",
     # Arbitration and purge preflight now share the same entry checks before checkout.
     _PAYLOAD_ARBITRATION_PATH: "ca7eeb79237ea0ab282a4d96a236c5b113d4dbc8662fd53f088a551e280eaa0b",
@@ -18599,11 +18605,72 @@ def _deadline_lock_scope_preserves_transaction(scope, resolver, proof, parameter
     return True
 
 
+# The pending validator passes the connection through batched loops and joined
+# reads. Pin those reviewed SELECT-only helpers (including their imports) here
+# rather than assuming loops or an arbitrary callback preserve a transaction.
+_PENDING_CLAIM_READS = {
+    f"{_LANDSCAPE_PREFIX}scheduler/pending_decisions.py": "58c54fd56d55ac8c1e28942d56f325efa24bf82a29f6f849920327258796aa79",
+    f"{_LANDSCAPE_PREFIX}scheduler/pending_transform.py": "fbb633789a03bc79814905940f73f8a639706f8c8cb33db83147eff5d47e8a14",
+    f"{_LANDSCAPE_PREFIX}scheduler/pending_routing.py": "8abdbe7bef63564fc21b2e9c51f47983bf12c9b83ddc36f01171700a4fb1b00c",
+}
+
+
+def _pending_claim_read_proven(predecessors, function, resolver, proof):
+    expected = ast.parse("""
+if locked_row is None:
+    raise AuditIntegrityError(
+        f"Scheduler claim_pending_sink: candidate disappeared before locking run_id={run_id!r} work_item_id={candidate_id!r}."
+    )
+row = locked_row
+parked = None
+if row["status"] == TokenWorkStatus.PENDING_SINK.value:
+    if not row["_pending_sink_bundle_complete"]:
+        raise _incomplete_pending_sink_bundle_error(run_id=run_id, work_item_id=candidate_id)
+    parked = item_from_mapping(row)
+    validate_pending_decisions(conn, (parked,), sink_ids=sink_ids, edge_ids=edge_ids)
+""")
+    if len(predecessors) < 5 or stable_ast_dump(ast.Module(body=list(predecessors[-4:]), type_ignores=[])) != stable_ast_dump(expected):
+        return False
+    lock = predecessors[-5]
+    if not isinstance(lock, ast.Assign) or len(lock.targets) != 1 or ast.unparse(lock.targets[0]) != "locked_row":
+        return False
+    imports = {
+        "TokenWorkStatus": "elspeth.contracts.scheduler.TokenWorkStatus",
+        "item_from_mapping": "elspeth.core.landscape.scheduler.work_items.item_from_mapping",
+        "validate_pending_decisions": "elspeth.core.landscape.scheduler.pending_decisions.validate_pending_decisions",
+    }
+    for node in ast.walk(predecessors[-1]):
+        if isinstance(node, ast.Name) and node.id in imports and resolver.qualified_name(node, use=node) != imports[node.id]:
+            return False
+    if any(resolver.parameter(name, predecessors[-1]) is None or _parameter_rebound(function, name) for name in ("sink_ids", "edge_ids")):
+        return False
+    for path, digest in _PENDING_CLAIM_READS.items():
+        matches = [unit for unit in proof.units if unit.path == path]
+        if len(matches) != 1 or stable_ast_dump(matches[0].tree) != stable_ast_dump(ast.parse(matches[0].source)):
+            return False
+        if hashlib.sha256(_registry_executable_ast(matches[0].source).encode()).hexdigest() != digest:
+            return False
+    return True
+
+
 def _deadline_target_lock_before(use, function, resolver, proof, parameters, *, expected_connection, table, expected_keys, seen):
     if id(function) in seen:
         return False
     seen = seen | {id(function)}
-    for statement in reversed(_deadline_lock_predecessors(use, function)):
+    predecessors = _deadline_lock_predecessors(use, function)
+    if (
+        resolver.unit.path == f"{_LANDSCAPE_PREFIX}scheduler/leases.py"
+        and _symbol(function) == "SchedulerLeaseRepository.claim_pending_sink"
+    ):
+        if not _pending_claim_read_proven(predecessors, function, resolver, proof):
+            return False
+        validation = predecessors[-1].body[-1].value
+        if _deadline_lock_term(validation.args[0], resolver, validation, parameters) != expected_connection:
+            return False
+        # Only the last, fully reviewed validation branch has been discharged.
+        # Prove the completed lock and every other intervening statement below.
+        predecessors = predecessors[-5:-1]
+    for statement in reversed(predecessors):
         # Inspect transitive helper effects and fail closed on unknown calls
         # receiving this connection, even when the call is nested in a branch.
         if not _deadline_lock_scope_preserves_transaction(statement, resolver, proof, parameters, expected_connection, frozenset()):
@@ -18690,8 +18757,9 @@ def _target_lock_precedes_fresh_sample(sample, *, function, resolver, proof, con
 def test_pending_sink_uses_one_captured_candidate_for_lock_and_issuance() -> None:
     path = f"{_LANDSCAPE_PREFIX}scheduler/leases.py"
     source = (_repo_root() / path).read_text()
+    reads = {p: (_repo_root() / p).read_text() for p in _PENDING_CLAIM_READS}
 
-    def proven(text: str) -> bool:
+    def proven(text: str, helpers: dict[str, str]) -> bool:
         unit = _parse_source(path, text)
         resolver = _resolver_for_unit(unit)
         owner = _function_index((unit,))[path, "SchedulerLeaseRepository.claim_pending_sink"]
@@ -18705,13 +18773,14 @@ def test_pending_sink_uses_one_captured_candidate_for_lock_and_issuance() -> Non
             sample,
             function=owner,
             resolver=resolver,
-            proof=_AuthorityProof((unit,)),
+            proof=_AuthorityProof((unit, *(_parse_source(p, src) for p, src in helpers.items()))),
             connection=sample.args[0],
             table=("elspeth.core.landscape.schema", "token_work_items"),
             key_values={"work_item_id": deadline.args[1].elts[0], "run_id": token},
         )
 
-    assert proven(source)
+    assert proven(source, reads)
+    assert not proven(source, {})
     for before, after in (
         ('candidate_id = row["work_item_id"]', 'candidate_id = row["run_id"]'),
         ('candidate_id = row["work_item_id"]', 'if flag:\n                candidate_id = row["work_item_id"]'),
@@ -18720,9 +18789,17 @@ def test_pending_sink_uses_one_captured_candidate_for_lock_and_issuance() -> Non
         ("            row = locked_row", "            row = locked_row\n            candidate_id = other"),
         (".with_for_update(of=token_work_items_table)", ".with_for_update(read=True)"),
         (".one_or_none()", ".mappings()"),
+        ("parked = None", "parked = None\n            conn.rollback()"),
+        ("parked = item_from_mapping(row)", "parked = item_from_mapping(other)"),
+        ("validate_pending_decisions(conn, (parked,)", "validate_pending_decisions(other, (parked,)"),
+        ("sink_ids=sink_ids, edge_ids=edge_ids", "sink_ids=edge_ids, edge_ids=sink_ids"),
+        ("scheduler.pending_decisions import validate_pending_decisions", "scheduler.other import validate_pending_decisions"),
     ):
         assert before in source, before
-        assert not proven(source.replace(before, after)), before
+        assert not proven(source.replace(before, after), reads), before
+    for helper, text in reads.items():
+        assert "conn.execute(query)" in text
+        assert not proven(source, {**reads, helper: text.replace("conn.execute(query)", "conn.commit()", 1)}), helper
 
 
 def _deadline_executed_writes(function, resolver):
@@ -21199,12 +21276,12 @@ def _insert_or_compare_effect(self, conn: Connection, request: SinkEffectReserva
 
 _NULL_DEADLINE_RECIPES[("src/elspeth/core/landscape/scheduler/work_items.py", "ready_work_item_values")] = r"""
 def ready_work_item_values(*, run_id: str, token_id: str, row_id: str, node_id: str | None, step_index: int, ingest_sequence: int, row_payload_json: str, available_at: datetime, attempt: int, queue_key: str | None, barrier_key: str | None, on_success_sink: str | None, join_group_id: str | None, lineage_path: tuple[LineageFrame, ...], coalesce_node_id: str | None, coalesce_name: str | None, row_union_name: str | None=None, collector_name: str | None=None) -> dict[str, object]:
-    return {'work_item_id': work_item_id(run_id, token_id, node_id, attempt), 'run_id': run_id, 'token_id': token_id, 'row_id': row_id, 'node_id': node_id, 'step_index': step_index, 'ingest_sequence': ingest_sequence, 'row_payload_json': row_payload_json, 'status': TokenWorkStatus.READY.value, 'queue_key': queue_key, 'barrier_key': barrier_key, 'on_success_sink': on_success_sink, 'pending_sink_name': None, 'pending_outcome': None, 'pending_path': None, 'pending_error_hash': None, 'pending_error_message': None, 'join_group_id': join_group_id, 'lineage_path_json': lineage_path_to_json(lineage_path), 'coalesce_node_id': coalesce_node_id, 'coalesce_name': coalesce_name, 'row_union_name': row_union_name, 'collector_name': collector_name, 'attempt': attempt, 'lease_owner': None, 'lease_expires_at': None, 'available_at': available_at, 'created_at': available_at, 'updated_at': available_at}
+    return {'work_item_id': work_item_id(run_id, token_id, node_id, attempt), 'run_id': run_id, 'token_id': token_id, 'row_id': row_id, 'node_id': node_id, 'step_index': step_index, 'ingest_sequence': ingest_sequence, 'row_payload_json': row_payload_json, 'status': TokenWorkStatus.READY.value, 'queue_key': queue_key, 'barrier_key': barrier_key, 'on_success_sink': on_success_sink, 'pending_sink_name': None, 'pending_outcome': None, 'pending_path': None, 'pending_error_hash': None, 'pending_error_message': None, 'pending_decision_kind': None, 'pending_decision_ref': None, 'pending_decision_state_id': None, 'join_group_id': join_group_id, 'lineage_path_json': lineage_path_to_json(lineage_path), 'coalesce_node_id': coalesce_node_id, 'coalesce_name': coalesce_name, 'row_union_name': row_union_name, 'collector_name': collector_name, 'attempt': attempt, 'lease_owner': None, 'lease_expires_at': None, 'available_at': available_at, 'created_at': available_at, 'updated_at': available_at}
 """
 
 _NULL_DEADLINE_RECIPES[("src/elspeth/core/landscape/scheduler/work_items.py", "_validate_replay")] = r"""
 def _validate_replay(values: dict[str, object], existing: Mapping[str, object], *, operation: str) -> None:
-    comparable_fields = ('work_item_id', 'run_id', 'token_id', 'row_id', 'node_id', 'step_index', 'ingest_sequence', 'row_payload_json', 'queue_key', 'barrier_key', 'on_success_sink', 'pending_sink_name', 'pending_outcome', 'pending_path', 'pending_error_hash', 'pending_error_message', 'join_group_id', 'lineage_path_json', 'coalesce_node_id', 'coalesce_name', 'row_union_name', 'collector_name', 'attempt')
+    comparable_fields = ('work_item_id', 'run_id', 'token_id', 'row_id', 'node_id', 'step_index', 'ingest_sequence', 'row_payload_json', 'queue_key', 'barrier_key', 'on_success_sink', 'pending_sink_name', 'pending_outcome', 'pending_path', 'pending_error_hash', 'pending_error_message', 'pending_decision_kind', 'pending_decision_ref', 'pending_decision_state_id', 'join_group_id', 'lineage_path_json', 'coalesce_node_id', 'coalesce_name', 'row_union_name', 'collector_name', 'attempt')
     mismatches = {field_name: {'expected': mismatch_diagnostic_value(field_name, values[field_name]), 'actual': mismatch_diagnostic_value(field_name, existing[field_name])} for field_name in comparable_fields if existing[field_name] != values[field_name]}
     if mismatches:
         raise LandscapeRecordError(f'Scheduler {operation} found incompatible existing work item for {work_item_identity(values)}: {mismatches!r}')
@@ -21381,7 +21458,7 @@ def complete_barrier(self, *, barrier_key: str, consumed_token_ids: Sequence[str
         for emission in (*emitted_pending_sink, *emitted_ready):
             if emission.row_id is not None and emission.row_id != scope_row_id:
                 raise AuditIntegrityError(f"Scheduler barrier completion for run_id={run_id!r} barrier_key={barrier_key!r} received emission token_id={emission.token_id!r} with row_id={emission.row_id!r} outside the scoped pending group scope_row_id={scope_row_id!r}; a scoped completion must not emit into another row's group.")
-    emission_context: dict[str, object] = {'barrier_key': barrier_key}
+    emission_context: PendingParkContext = {'barrier_key': barrier_key}
     if require_exhaustive_release:
         emission_context['consumed_count'] = len(consumed_set)
     blocked_predicates = [token_work_items_table.c.run_id == coordination_token.run_id, token_work_items_table.c.barrier_key == barrier_key, token_work_items_table.c.status == TokenWorkStatus.BLOCKED.value]
@@ -21458,21 +21535,22 @@ def complete_barrier(self, *, barrier_key: str, consumed_token_ids: Sequence[str
 """
 
 _NULL_DEADLINE_RECIPES[("src/elspeth/core/landscape/scheduler/work_items.py", "prepare_fresh_pending_sink_item")] = r"""
-def prepare_fresh_pending_sink_item(conn: Connection, *, run_id: str, emission: BarrierEmission, context: Mapping[str, object], database_now: datetime, parked_lease_owner: str | None, refusal_prefix: str) -> tuple[dict[str, object], SchedulerEventRecord]:
+def prepare_fresh_pending_sink_item(conn: Connection, *, run_id: str, emission: BarrierEmission, context: PendingParkContext, database_now: datetime, parked_lease_owner: str | None, refusal_prefix: str) -> tuple[dict[str, object], SchedulerEventRecord]:
     if emission.node_id is not None:
         raise AuditIntegrityError(f'{refusal_prefix} received fresh pending-sink emission token_id={emission.token_id!r} with node_id={emission.node_id!r}; fresh sink-bound emissions live on the node_id-NULL terminal lane.')
     if emission.row_id is None or emission.step_index is None or emission.ingest_sequence is None:
         raise AuditIntegrityError(f'{refusal_prefix} fresh pending-sink emission token_id={emission.token_id!r} requires row_id, step_index and ingest_sequence; the inserted journal row must be a complete resume cursor.')
     validate_work_item_references(conn, run_id=run_id, token_id=emission.token_id, row_id=emission.row_id, ingest_sequence=emission.ingest_sequence, node_id=None, coalesce_node_id=emission.coalesce_node_id)
     item_id = work_item_id(run_id, emission.token_id, None, emission.attempt)
-    values: dict[str, object] = {'work_item_id': item_id, 'run_id': run_id, 'token_id': emission.token_id, 'row_id': emission.row_id, 'node_id': None, 'step_index': emission.step_index, 'ingest_sequence': emission.ingest_sequence, 'row_payload_json': emission.row_payload_json, 'status': TokenWorkStatus.PENDING_SINK.value, 'queue_key': emission.queue_key, 'barrier_key': emission.barrier_key, 'on_success_sink': emission.on_success_sink, 'pending_sink_name': emission.sink_name, 'pending_outcome': emission.outcome, 'pending_path': emission.path, 'pending_error_hash': emission.error_hash, 'pending_error_message': emission.error_message, 'join_group_id': emission.join_group_id, 'lineage_path_json': lineage_path_to_json(emission.lineage_path), 'coalesce_node_id': emission.coalesce_node_id, 'coalesce_name': emission.coalesce_name, 'row_union_name': emission.row_union_name, 'collector_name': emission.collector_name, 'attempt': emission.attempt, 'lease_owner': parked_lease_owner, 'lease_expires_at': None, 'available_at': database_now, 'created_at': database_now, 'updated_at': database_now}
-    event = SchedulerEventRecord(event_type=SchedulerEventType.MARK_PENDING_SINK, run_id=run_id, token_id=emission.token_id, work_item_id=item_id, node_id=None, from_status=None, to_status=TokenWorkStatus.PENDING_SINK, from_lease_owner=None, to_lease_owner=parked_lease_owner, from_attempt=None, to_attempt=emission.attempt, recorded_at=database_now, context=context)
+    decision = pending_decision_columns(emission.pending_decision)
+    values: dict[str, object] = {'work_item_id': item_id, 'run_id': run_id, 'token_id': emission.token_id, 'row_id': emission.row_id, 'node_id': None, 'step_index': emission.step_index, 'ingest_sequence': emission.ingest_sequence, 'row_payload_json': emission.row_payload_json, 'status': TokenWorkStatus.PENDING_SINK.value, 'queue_key': emission.queue_key, 'barrier_key': emission.barrier_key, 'on_success_sink': emission.on_success_sink, 'pending_sink_name': emission.sink_name, 'pending_outcome': emission.outcome, 'pending_path': emission.path, 'pending_error_hash': emission.error_hash, 'pending_error_message': emission.error_message, 'pending_decision_kind': decision['pending_decision_kind'], 'pending_decision_ref': decision['pending_decision_ref'], 'pending_decision_state_id': decision['pending_decision_state_id'], 'join_group_id': emission.join_group_id, 'lineage_path_json': lineage_path_to_json(emission.lineage_path), 'coalesce_node_id': emission.coalesce_node_id, 'coalesce_name': emission.coalesce_name, 'row_union_name': emission.row_union_name, 'collector_name': emission.collector_name, 'attempt': emission.attempt, 'lease_owner': parked_lease_owner, 'lease_expires_at': None, 'available_at': database_now, 'created_at': database_now, 'updated_at': database_now}
+    event = SchedulerEventRecord(event_type=SchedulerEventType.MARK_PENDING_SINK, run_id=run_id, token_id=emission.token_id, work_item_id=item_id, node_id=None, from_status=None, to_status=TokenWorkStatus.PENDING_SINK, from_lease_owner=None, to_lease_owner=parked_lease_owner, from_attempt=None, to_attempt=emission.attempt, recorded_at=database_now, context=emission.pending_event_context(context))
     return (values, event)
 """
 
 _NULL_DEADLINE_RECIPES[("src/elspeth/core/landscape/scheduler/queue.py", "SchedulerQueueRepository._park_source_quarantine_on")] = r"""
-def _park_source_quarantine_on(self, conn: Connection, *, run_id: str, emission: BarrierEmission, parked_lease_owner: str) -> RowMapping:
-    values, event = prepare_fresh_pending_sink_item(conn, run_id=run_id, emission=emission, context={'reason': 'source_quarantine_ingest'}, database_now=read_landscape_transaction_time(conn), parked_lease_owner=parked_lease_owner, refusal_prefix=f'Source-quarantine ingest for run_id={run_id!r}')
+def _park_source_quarantine_on(self, conn: Connection, *, run_id: str, emission: BarrierEmission, source_reason_hash: str, parked_lease_owner: str) -> RowMapping:
+    values, event = prepare_fresh_pending_sink_item(conn, run_id=run_id, emission=emission, context={'reason': 'source_quarantine_ingest', 'source_reason_hash': source_reason_hash}, database_now=read_landscape_transaction_time(conn), parked_lease_owner=parked_lease_owner, refusal_prefix=f'Source-quarantine ingest for run_id={run_id!r}')
     insert_work_items(conn, values=[values], operation='source-quarantine pending-sink handoff')
     self._events.record_many(conn, records=[event])
     work_item_id = values['work_item_id']
@@ -21483,7 +21561,7 @@ def _park_source_quarantine_on(self, conn: Connection, *, run_id: str, emission:
 """
 
 _NULL_DEADLINE_RECIPES[("src/elspeth/core/landscape/scheduler/barrier.py", "BarrierJournalRepository._prepare_ready_emission")] = r"""
-def _prepare_ready_emission(self, conn: Connection, *, run_id: str, barrier_key: str, emission: BarrierEmission, emission_context: Mapping[str, object], database_now: datetime, claim_order_at: datetime) -> tuple[dict[str, object], SchedulerEventRecord]:
+def _prepare_ready_emission(self, conn: Connection, *, run_id: str, barrier_key: str, emission: BarrierEmission, emission_context: PendingParkContext, database_now: datetime, claim_order_at: datetime) -> tuple[dict[str, object], SchedulerEventRecord]:
     if emission.row_id is None or emission.step_index is None or emission.ingest_sequence is None:
         raise AuditIntegrityError(f'Scheduler barrier completion for run_id={run_id!r} barrier_key={barrier_key!r} ready emission token_id={emission.token_id!r} requires row_id, step_index and ingest_sequence; the inserted journal row must be a complete resume cursor.')
     validate_work_item_references(conn, run_id=run_id, token_id=emission.token_id, row_id=emission.row_id, ingest_sequence=emission.ingest_sequence, node_id=emission.node_id, coalesce_node_id=emission.coalesce_node_id)
@@ -21534,6 +21612,7 @@ _NULL_DEADLINE_IMPORT_RECIPES = {
         "ImportFrom(module='sqlalchemy.exc', names=[alias(name='SQLAlchemyError')], level=0)",
         "ImportFrom(module='elspeth.contracts.errors', names=[alias(name='AuditIntegrityError')], level=0)",
         "ImportFrom(module='elspeth.contracts.identity', names=[alias(name='LineageFrame'), alias(name='lineage_path_from_json'), alias(name='lineage_path_to_json')], level=0)",
+        "ImportFrom(module='elspeth.contracts.pending_decision', names=[alias(name='PendingParkContext'), alias(name='pending_decision_columns'), alias(name='read_pending_decision')], level=0)",
         "ImportFrom(module='elspeth.contracts.scheduler', names=[alias(name='BarrierEmission'), alias(name='SchedulerEventType'), alias(name='TokenWorkItem'), alias(name='TokenWorkStatus')], level=0)",
         "ImportFrom(module='elspeth.contracts.types', names=[alias(name='CollectorName')], level=0)",
         "ImportFrom(module='elspeth.core.config', names=[alias(name='validate_runtime_node_name')], level=0)",
@@ -21548,9 +21627,11 @@ _NULL_DEADLINE_IMPORT_RECIPES = {
         "ImportFrom(module='sqlalchemy', names=[alias(name='select')], level=0)",
         "ImportFrom(module='sqlalchemy.engine', names=[alias(name='Connection'), alias(name='RowMapping')], level=0)",
         "ImportFrom(module='elspeth.contracts.coordination', names=[alias(name='DEFAULT_RUN_LIVENESS_WINDOW_SECONDS'), alias(name='CoordinationToken'), alias(name='WorkerMembershipToken')], level=0)",
-        "ImportFrom(module='elspeth.contracts.enums', names=[alias(name='TerminalOutcome'), alias(name='TerminalPath')], level=0)",
+        "ImportFrom(module='elspeth.contracts.enums', names=[alias(name='RoutingMode'), alias(name='TerminalOutcome'), alias(name='TerminalPath')], level=0)",
         "ImportFrom(module='elspeth.contracts.errors', names=[alias(name='AuditIntegrityError'), alias(name='RunWorkerEvictedError')], level=0)",
+        "ImportFrom(module='elspeth.contracts.hashing', names=[alias(name='is_lower_sha256_hex')], level=0)",
         "ImportFrom(module='elspeth.contracts.identity', names=[alias(name='LineageFrame')], level=0)",
+        "ImportFrom(module='elspeth.contracts.pending_decision', names=[alias(name='PendingDecisionKind'), alias(name='PendingDecisionRef')], level=0)",
         "ImportFrom(module='elspeth.contracts.scheduler', names=[alias(name='BarrierEmission'), alias(name='SchedulerEventType'), alias(name='SourceIngestSpec'), alias(name='TokenWorkItem'), alias(name='TokenWorkStatus')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.database', names=[alias(name='Tier1Engine')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.database_clock', names=[alias(name='read_landscape_transaction_time')], level=0)",
@@ -21565,7 +21646,7 @@ _NULL_DEADLINE_IMPORT_RECIPES = {
     ),
     "src/elspeth/core/landscape/scheduler/dispositions.py": (
         "ImportFrom(module='__future__', names=[alias(name='annotations')], level=0)",
-        "ImportFrom(module='collections.abc', names=[alias(name='Iterator'), alias(name='Sequence')], level=0)",
+        "ImportFrom(module='collections.abc', names=[alias(name='Iterator'), alias(name='Mapping'), alias(name='Sequence')], level=0)",
         "ImportFrom(module='contextlib', names=[alias(name='contextmanager')], level=0)",
         "ImportFrom(module='dataclasses', names=[alias(name='dataclass')], level=0)",
         "ImportFrom(module='typing', names=[alias(name='TYPE_CHECKING'), alias(name='ClassVar')], level=0)",
@@ -21574,6 +21655,7 @@ _NULL_DEADLINE_IMPORT_RECIPES = {
         "ImportFrom(module='elspeth.contracts.coordination', names=[alias(name='DEFAULT_RUN_LIVENESS_WINDOW_SECONDS'), alias(name='CoordinationToken'), alias(name='WorkerMembershipToken')], level=0)",
         "ImportFrom(module='elspeth.contracts.enums', names=[alias(name='TerminalOutcome')], level=0)",
         "ImportFrom(module='elspeth.contracts.errors', names=[alias(name='AuditIntegrityError'), alias(name='SchedulerLeaseLostError')], level=0)",
+        "ImportFrom(module='elspeth.contracts.pending_decision', names=[alias(name='PendingDecisionRef'), alias(name='PendingParkContext'), alias(name='pending_decision_columns'), alias(name='pending_decision_context')], level=0)",
         "ImportFrom(module='elspeth.contracts.scheduler', names=[alias(name='BarrierEmission'), alias(name='FollowerResultFact'), alias(name='GroupLossSpec'), alias(name='SchedulerEventType'), alias(name='TokenWorkItem'), alias(name='TokenWorkStatus')], level=0)",
         "ImportFrom(module='elspeth.core.canonical', names=[alias(name='canonical_json')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.bind_budget', names=[alias(name='bind_budget_chunks')], level=0)",
@@ -21586,6 +21668,7 @@ _NULL_DEADLINE_IMPORT_RECIPES = {
         "ImportFrom(module='elspeth.core.landscape.scheduler.group_losses', names=[alias(name='record_group_losses')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.scheduler.payload_codec', names=[alias(name='scrubbed_row_payload_json')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.scheduler.payloads', names=[alias(name='SchedulerPayloads')], level=0)",
+        "ImportFrom(module='elspeth.core.landscape.scheduler.pending_decisions', names=[alias(name='validate_pending_decisions')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.scheduler.work_items', names=[alias(name='insert_work_items_idempotent'), alias(name='item_from_mapping'), alias(name='ready_work_item_values'), alias(name='validate_work_item_references')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.schema', names=[alias(name='pending_sink_bundle_clause'), alias(name='run_workers_table'), alias(name='token_outcomes_table'), alias(name='token_work_items_table'), alias(name='work_item_token_decided_clause')], level=0)",
     ),
@@ -21599,6 +21682,7 @@ _NULL_DEADLINE_IMPORT_RECIPES = {
         "ImportFrom(module='sqlalchemy.exc', names=[alias(name='SQLAlchemyError')], level=0)",
         "ImportFrom(module='elspeth.contracts.coordination', names=[alias(name='DEFAULT_RUN_LIVENESS_WINDOW_SECONDS'), alias(name='CoordinationToken')], level=0)",
         "ImportFrom(module='elspeth.contracts.errors', names=[alias(name='AuditIntegrityError')], level=0)",
+        "ImportFrom(module='elspeth.contracts.pending_decision', names=[alias(name='PendingParkContext'), alias(name='pending_decision_columns')], level=0)",
         "ImportFrom(module='elspeth.contracts.scheduler', names=[alias(name='BarrierEmission'), alias(name='BarrierTerminalOutcomeSpec'), alias(name='BatchMembershipSpec'), alias(name='BlockedPendingSinkHandoff'), alias(name='BufferedOutcomeSpec'), alias(name='GroupLossSpec'), alias(name='SchedulerEventType'), alias(name='TokenWorkItem'), alias(name='TokenWorkStatus')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.bind_budget', names=[alias(name='bind_budget_chunks')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.data_flow.outcomes', names=[alias(name='record_buffered_outcome_guarded'), alias(name='record_terminal_outcomes_guarded')], level=0)",
@@ -30213,6 +30297,18 @@ except ValueError as exc:
             if not isinstance(keyword.value, ast.Name) or keyword.value.id != "lineage_path":
                 return False
             continue
+        elif keyword.arg == "pending_decision":
+            value = keyword.value
+            if not isinstance(value, ast.Call) or value.keywords or len(value.args) != 3:
+                return False
+            if resolver.qualified_name(value.func, use=value) != "elspeth.contracts.pending_decision.read_pending_decision":
+                return False
+            columns = ("pending_decision_kind", "pending_decision_ref", "pending_decision_state_id")
+            for argument, column in zip(value.args, columns, strict=True):
+                expected = ast.Subscript(value=ast.Name(id="data", ctx=ast.Load()), slice=ast.Constant(column), ctx=ast.Load())
+                if stable_ast_dump(argument) != stable_ast_dump(expected):
+                    return False
+            continue
         else:
             value = keyword.value
         expected = ast.Subscript(value=ast.Name(id="data", ctx=ast.Load()), slice=ast.Constant(keyword.arg), ctx=ast.Load())
@@ -30473,6 +30569,8 @@ def _claimed_control_source_change(sources, path, function_name, before, after):
         ("codec_run_forged", False),
         ("codec_copy_forged", False),
         ("codec_mutation", False),
+        ("codec_decision_swapped", False),
+        ("codec_decision_reader_forged", False),
         ("claim_return_forged", False),
         ("connection_rebind", False),
         ("unknown_decorator", False),
@@ -30535,6 +30633,16 @@ def test_claimed_work_item_source_return_controls(fault, admitted):
         _claimed_control_source_change(sources, codec, "item_from_mapping", 'run_id=data["run_id"]', 'run_id="forged"')
     elif fault == "codec_copy_forged":
         _claimed_control_source_change(sources, codec, "item_from_mapping", "data = dict(row)", 'data = {"run_id": "forged"}')
+    elif fault == "codec_decision_swapped":
+        _claimed_control_source_change(
+            sources,
+            codec,
+            "item_from_mapping",
+            'data["pending_decision_ref"], data["pending_decision_state_id"]',
+            'data["pending_decision_state_id"], data["pending_decision_ref"]',
+        )
+    elif fault == "codec_decision_reader_forged":
+        _claimed_control_source_change(sources, codec, "item_from_mapping", "read_pending_decision(", "unknown(")
     elif fault == "codec_mutation":
         _claimed_control_source_change(
             sources, codec, "item_from_mapping", "data = dict(row)", 'data = dict(row)\n    data["token_id"] = "forged"'

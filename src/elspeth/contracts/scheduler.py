@@ -10,6 +10,7 @@ from enum import StrEnum
 from elspeth.contracts.enums import TerminalOutcome, TerminalPath
 from elspeth.contracts.freeze import freeze_fields, require_int
 from elspeth.contracts.identity import LineageFrame
+from elspeth.contracts.pending_decision import PendingDecisionRef, PendingParkContext, pending_decision_context
 
 
 class TokenWorkStatus(StrEnum):
@@ -240,6 +241,7 @@ class TokenWorkItem:
     # NULL = intake-pending (deposited but not yet adopted); the per-iteration
     # journal-first intake filters on IS NULL.
     barrier_adopted_epoch: int | None = None
+    pending_decision: PendingDecisionRef | None = None
 
 
 BARRIER_EMISSION_ATTEMPT = 1
@@ -255,7 +257,7 @@ class BarrierEmission:
       BLOCKED row under the completing barrier (a buffered passthrough token),
       that row transitions BLOCKED -> PENDING_SINK in place and only the
       handoff bundle (``row_payload_json``, ``sink_name``, ``outcome``,
-      ``path``, ``error_hash``, ``error_message``) is read. Otherwise a fresh
+      ``path``, ``error_hash``, ``error_message``, ``pending_decision``) is read. Otherwise a fresh
       PENDING_SINK row is inserted on the node_id-NULL terminal lane, which
       additionally requires ``row_id``, ``step_index`` and ``ingest_sequence``
       (and ``node_id`` must stay ``None``).
@@ -289,11 +291,24 @@ class BarrierEmission:
     row_union_name: str | None = None
     collector_name: str | None = None
     attempt: int = BARRIER_EMISSION_ATTEMPT
+    pending_decision: PendingDecisionRef | None = None
 
     def __post_init__(self) -> None:
         require_int(self.attempt, "attempt", min_value=1)
         require_int(self.step_index, "step_index", optional=True, min_value=0)
         require_int(self.ingest_sequence, "ingest_sequence", optional=True, min_value=0)
+
+    def pending_event_context(self, context: PendingParkContext) -> PendingParkContext | None:
+        """Bind this emission's failure decision to its own parking event."""
+        return pending_decision_context(
+            context,
+            pending_decision=self.pending_decision,
+            sink_name=self.sink_name,
+            outcome=self.outcome,
+            path=self.path,
+            error_hash=self.error_hash,
+            error_message=self.error_message,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -306,6 +321,7 @@ class BlockedPendingSinkHandoff:
     path: str
     error_hash: str | None
     error_message: str | None
+    pending_decision: PendingDecisionRef | None = None
 
 
 @dataclass(frozen=True, slots=True)

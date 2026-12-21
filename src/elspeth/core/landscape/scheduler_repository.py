@@ -32,6 +32,7 @@ from elspeth.contracts.coordination import (
 )
 from elspeth.contracts.enums import FrameKind
 from elspeth.contracts.identity import LineageFrame
+from elspeth.contracts.pending_decision import PendingDecisionRef
 from elspeth.contracts.scheduler import (
     BarrierEmission,
     BarrierTerminalOutcomeSpec,
@@ -357,9 +358,17 @@ class TokenSchedulerRepository:
         coordination_token: CoordinationToken,
         lease_owner: str,
         lease_seconds: int,
+        sink_ids: Mapping[str, str] | None = None,
+        edge_ids: Mapping[tuple[str, str], str] | None = None,
     ) -> TokenWorkItem | None:
         """Claim a sink-bound token whose transform work is already durable."""
-        return self.leases.claim_pending_sink(coordination_token=coordination_token, lease_owner=lease_owner, lease_seconds=lease_seconds)
+        return self.leases.claim_pending_sink(
+            coordination_token=coordination_token,
+            lease_owner=lease_owner,
+            lease_seconds=lease_seconds,
+            sink_ids=sink_ids,
+            edge_ids=edge_ids,
+        )
 
     def recover_expired_leases(
         self,
@@ -512,6 +521,7 @@ class TokenSchedulerRepository:
         error_hash: str | None,
         error_message: str | None,
         expected_lease_owner: str,
+        pending_decision: PendingDecisionRef | None = None,
         group_losses: tuple[GroupLossSpec, ...] = (),
     ) -> TokenWorkItem:
         """Move a claimed item to a durable sink handoff state."""
@@ -524,6 +534,7 @@ class TokenSchedulerRepository:
             path=path,
             error_hash=error_hash,
             error_message=error_message,
+            pending_decision=pending_decision,
             expected_lease_owner=expected_lease_owner,
             group_losses=group_losses,
         )
@@ -541,6 +552,7 @@ class TokenSchedulerRepository:
         error_hash: str | None,
         error_message: str | None,
         expected_lease_owner: str,
+        pending_decision: PendingDecisionRef | None = None,
         group_losses: tuple[GroupLossSpec, ...] = (),
     ) -> tuple[TokenWorkItem, tuple[TokenWorkItem, ...]]:
         """Atomically enqueue children and durably park their parent for a sink."""
@@ -554,6 +566,7 @@ class TokenSchedulerRepository:
             path=path,
             error_hash=error_hash,
             error_message=error_message,
+            pending_decision=pending_decision,
             expected_lease_owner=expected_lease_owner,
             group_losses=group_losses,
         )
@@ -591,11 +604,15 @@ class TokenSchedulerRepository:
         *,
         caller_owner: str,
         coordination_token: CoordinationToken,
+        sink_ids: Mapping[str, str] | None = None,
+        edge_ids: Mapping[tuple[str, str], str] | None = None,
     ) -> int:
         """Repair PENDING_SINK work whose terminal token outcome is already durable."""
         return self.dispositions.terminalize_pending_sinks_with_terminal_outcomes(
             caller_owner=caller_owner,
             coordination_token=coordination_token,
+            sink_ids=sink_ids,
+            edge_ids=edge_ids,
         )
 
     # ------------------------------------------------------------------

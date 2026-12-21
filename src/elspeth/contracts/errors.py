@@ -7,7 +7,7 @@ recording.
 
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import InitVar, dataclass, field
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, Required, TypedDict, cast
 
@@ -174,8 +174,9 @@ class ExecutionError:
     traceback: str | None = None  # Optional full traceback
     phase: str | None = None  # Optional phase indicator (e.g., "flush" for sink flush errors)
     context: Mapping[str, Any] | None = None  # Structured per-exception audit payload (ADR-008)
+    recorded_reason: InitVar["RecordedReason | None"] = field(default=None, kw_only=True)
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, recorded_reason: "RecordedReason | None") -> None:
         """Validate that required error fields are non-empty.
 
         These fields are recorded in the audit trail. Empty strings would
@@ -190,7 +191,13 @@ class ExecutionError:
             raise ValueError("ExecutionError.exception_type must not be empty")
         # Deep-freeze the structured context payload (ADR-008) so the Tier-1
         # audit-recording path cannot be mutated after construction.
-        if self.context is not None:
+        if recorded_reason is not None:
+            from elspeth.contracts.recorded_error import checked_verdict
+
+            if self.context is not None or self.exception_type != "TransformError":
+                raise AuditIntegrityError("A recorded context requires a transform error without a separate context")
+            object.__setattr__(self, "context", deep_freeze(checked_verdict(recorded_reason)))
+        elif self.context is not None:
             try:
                 context_keys = self.context.keys()
             except AttributeError as exc:
@@ -207,12 +214,9 @@ class ExecutionError:
         The exception label is ordinary text. Only the context is taken from
         validated record bytes, never from an independent plugin mapping.
         """
-        from elspeth.contracts.recorded_error import checked_verdict
-
-        context = checked_verdict(carrier)
-        error = cls(exception=exception, exception_type="TransformError", phase=phase)
-        object.__setattr__(error, "context", deep_freeze(context))
-        return error
+        if carrier is None:
+            raise AuditIntegrityError("A recorded transform error requires its original verdict")
+        return cls(exception=exception, exception_type="TransformError", phase=phase, recorded_reason=carrier)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to audit-trail dict.

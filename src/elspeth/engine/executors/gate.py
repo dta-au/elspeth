@@ -26,6 +26,7 @@ from elspeth.contracts.enums import (
 )
 from elspeth.contracts.errors import OrchestrationInvariantError
 from elspeth.contracts.node_state_context import GateEvaluationContext
+from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecisionRef
 from elspeth.contracts.plugin_context import PluginContext, plugin_context_scope
 from elspeth.contracts.types import NodeID, StepResolver
 from elspeth.core.config import GateSettings
@@ -332,6 +333,7 @@ class GateExecutor:
                     reason=error_reason,
                 )
 
+                pending_decision = None
                 if on_error != "discard":
                     try:
                         edge_id = self._error_edge_ids[NodeID(node_id)]
@@ -340,13 +342,14 @@ class GateExecutor:
                             f"Gate '{node_id}' has on_error={on_error!r} but no DIVERT edge registered. "
                             "DAG construction should have created an __error_{name}__ edge."
                         ) from missing_edge
-                    self._execution.record_routing_event(
+                    event = self._execution.record_routing_event(
                         member_token=ctx.require_member_token(),
                         state_id=guard.state_id,
                         edge_id=edge_id,
                         mode=RoutingMode.DIVERT,
                         reason=error_reason,
                     )
+                    pending_decision = PendingDecisionRef(PendingDecisionKind.GATE_DIVERT, event.event_id)
 
                 guard.complete(
                     NodeStateStatus.FAILED,
@@ -373,6 +376,7 @@ class GateExecutor:
                     sink_name=on_error if on_error != "discard" else None,
                     discarded=on_error == "discard",
                     error=failure,
+                    pending_decision=pending_decision,
                 )
 
             # Convert evaluation result to route label

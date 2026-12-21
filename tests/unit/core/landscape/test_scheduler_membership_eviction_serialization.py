@@ -35,6 +35,7 @@ from elspeth.contracts.coordination import (
     CoordinationToken,
     WorkerMembershipToken,
 )
+from elspeth.contracts.enums import TerminalOutcome, TerminalPath
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.core.landscape.database import LandscapeDB, Tier1Engine
@@ -48,7 +49,6 @@ from elspeth.core.landscape.schema import (
     run_coordination_table,
     run_workers_table,
     runs_table,
-    token_work_items_table,
     tokens_table,
 )
 from tests.fixtures.audit_hashing import fake_sha256
@@ -247,21 +247,17 @@ class TestMembershipFenceLockOrder:
             member_token=WorkerMembershipToken(run_id=RUN_ID, worker_id=WORKER_ID), lease_owner=WORKER_ID, lease_seconds=300
         )
         assert item is not None
-        # Promote the leased row to a complete durable PENDING_SINK bundle
-        # (same promotion shape as the elspeth-28aaa36a62 ABA regression).
-        with engine.begin() as conn:
-            conn.execute(
-                token_work_items_table.update()
-                .where(token_work_items_table.c.work_item_id == item.work_item_id)
-                .values(
-                    status="pending_sink",
-                    pending_sink_name="sink-a",
-                    pending_outcome="success",
-                    pending_path="default_flow",
-                    lease_owner=None,
-                    lease_expires_at=None,
-                )
-            )
+        repo.mark_pending_sink(
+            member_token=WorkerMembershipToken(run_id=RUN_ID, worker_id=WORKER_ID),
+            work_item_id=item.work_item_id,
+            expected_lease_owner=WORKER_ID,
+            row_payload_json=item.row_payload_json,
+            sink_name="sink-a",
+            outcome=TerminalOutcome.SUCCESS.value,
+            path=TerminalPath.DEFAULT_FLOW.value,
+            error_hash=None,
+            error_message=None,
+        )
 
         with _recorded_statements(engine) as statements:
             claimed = repo.claim_pending_sink(
@@ -270,6 +266,8 @@ class TestMembershipFenceLockOrder:
                 lease_seconds=300,
             )
         assert claimed is not None
+        assert claimed.work_item_id == item.work_item_id
+        assert claimed.lease_owner == LEADER_ID
         _assert_membership_lock_before_cas(statements, verb="claim_pending_sink")
 
 

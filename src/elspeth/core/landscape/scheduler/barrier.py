@@ -19,6 +19,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.pending_decision import PendingParkContext, pending_decision_columns
 from elspeth.contracts.scheduler import (
     BarrierEmission,
     BarrierTerminalOutcomeSpec,
@@ -189,11 +190,10 @@ class BarrierJournalRepository:
 
         ``require_exhaustive_release=False`` is the legacy wrapper arm used by
         ``mark_blocked_barrier_terminal`` / ``mark_blocked_barrier_pending_sink_many``
-        (their partial-release semantics and ``{"barrier_key"}``-only emission
-        context are pinned by existing tests and the lifecycle state machine):
-        BLOCKED rows not named stay BLOCKED, every pending-sink emission must be
-        a passthrough (fresh inserts are refused), and emission events keep the
-        legacy context. New callers must not pass it; the processor's flush
+        for partial release. Unnamed BLOCKED rows stay BLOCKED. Every
+        pending-sink emission must be a passthrough (fresh inserts are refused).
+        Emission events omit the consumed count. Both arms record a digest
+        for each failed handoff. New callers must not pass it; the processor's flush
         sites were migrated onto the strict default (Task 3.4, landed).
 
         Returns the number of consumed rows terminalized.
@@ -276,7 +276,7 @@ class BarrierJournalRepository:
                         "another row's group."
                     )
 
-        emission_context: dict[str, object] = {"barrier_key": barrier_key}
+        emission_context: PendingParkContext = {"barrier_key": barrier_key}
         if require_exhaustive_release:
             emission_context["consumed_count"] = len(consumed_set)
 
@@ -611,7 +611,7 @@ class BarrierJournalRepository:
         barrier_key: str,
         blocked_rows: Sequence[RowMapping],
         passthrough_emissions: Sequence[BarrierEmission],
-        emission_context: Mapping[str, object],
+        emission_context: PendingParkContext,
         database_now: datetime,
         parked_lease_owner: str | None = None,
     ) -> None:
@@ -625,7 +625,11 @@ class BarrierJournalRepository:
         emission_by_token = {emission.token_id: emission for emission in passthrough_emissions}
         if not emission_by_token:
             return
-        candidates = [row for row in blocked_rows if row["token_id"] in emission_by_token]
+        candidates = []
+        for row in blocked_rows:
+            if row["token_id"] in emission_by_token:
+                emission = emission_by_token[row["token_id"]]
+                candidates.append((row, emission, pending_decision_columns(emission.pending_decision)))
         # One statement per row, executed as one executemany: its bind count
         # does not grow with the batch (see core/landscape/bind_budget.py), and
         # both dialects report the summed rowcount (supports_sane_multi_rowcount).
@@ -644,6 +648,9 @@ class BarrierJournalRepository:
                 pending_path=bindparam("b_path"),
                 pending_error_hash=bindparam("b_error_hash"),
                 pending_error_message=bindparam("b_error_message"),
+                pending_decision_kind=bindparam("b_pending_decision_kind"),
+                pending_decision_ref=bindparam("b_pending_decision_ref"),
+                pending_decision_state_id=bindparam("b_pending_decision_state_id"),
                 lease_owner=parked_lease_owner,
                 lease_expires_at=None,
                 updated_at=database_now,
@@ -656,14 +663,17 @@ class BarrierJournalRepository:
                     {
                         "b_work_item_id": row["work_item_id"],
                         "b_token_id": row["token_id"],
-                        "b_row_payload_json": emission_by_token[row["token_id"]].row_payload_json,
-                        "b_sink_name": emission_by_token[row["token_id"]].sink_name,
-                        "b_outcome": emission_by_token[row["token_id"]].outcome,
-                        "b_path": emission_by_token[row["token_id"]].path,
-                        "b_error_hash": emission_by_token[row["token_id"]].error_hash,
-                        "b_error_message": emission_by_token[row["token_id"]].error_message,
+                        "b_row_payload_json": emission.row_payload_json,
+                        "b_sink_name": emission.sink_name,
+                        "b_outcome": emission.outcome,
+                        "b_path": emission.path,
+                        "b_error_hash": emission.error_hash,
+                        "b_error_message": emission.error_message,
+                        "b_pending_decision_kind": decision["pending_decision_kind"],
+                        "b_pending_decision_ref": decision["pending_decision_ref"],
+                        "b_pending_decision_state_id": decision["pending_decision_state_id"],
                     }
-                    for row in candidates
+                    for row, emission, decision in candidates
                 ],
             ).rowcount
         except SQLAlchemyError as exc:
@@ -699,9 +709,9 @@ class BarrierJournalRepository:
                     recorded_at=database_now,
                     from_lease_expires_at=row["lease_expires_at"],
                     to_lease_expires_at=None,
-                    context=emission_context,
+                    context=emission.pending_event_context(emission_context),
                 )
-                for row in candidates
+                for row, emission, _decision in candidates
             ],
         )
 
@@ -712,7 +722,7 @@ class BarrierJournalRepository:
         run_id: str,
         barrier_key: str,
         emission: BarrierEmission,
-        emission_context: Mapping[str, object],
+        emission_context: PendingParkContext,
         database_now: datetime,
         claim_order_at: datetime,
     ) -> tuple[dict[str, object], SchedulerEventRecord]:
@@ -786,7 +796,7 @@ class BarrierJournalRepository:
         legacy arm (``require_exhaustive_release=False``) preserves the pinned
         semantics: BLOCKED rows not named in ``handoffs`` stay BLOCKED, a
         handoff token without a BLOCKED row is refused (no fresh inserts), and
-        handoff events keep the ``{"barrier_key"}``-only context.
+        handoff events carry the barrier key and a decision digest on failure.
         """
         require_coordination_token(
             coordination_token,
@@ -804,6 +814,7 @@ class BarrierJournalRepository:
                 path=handoff.path,
                 error_hash=handoff.error_hash,
                 error_message=handoff.error_message,
+                pending_decision=handoff.pending_decision,
             )
             for token_id, handoff in handoffs.items()
         )

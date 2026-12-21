@@ -20,6 +20,7 @@ from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipTo
 from elspeth.contracts.enums import FrameKind, RoutingMode, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import ExecutionError, OrchestrationInvariantError, source_quarantine_reason
 from elspeth.contracts.identity import LineageFrame, innermost_own_frame, truncate_at_closer_frame
+from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecisionRef
 from elspeth.contracts.results import RowResult
 from elspeth.contracts.scheduler import BarrierEmission, SourceIngestSpec, TokenWorkItem
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
@@ -101,6 +102,7 @@ def ingest_source_quarantine(
         coordination_token=coordination_token,
         owner="ingest_source_quarantine",
     )
+    decision = PendingDecisionRef(PendingDecisionKind.SOURCE_QUARANTINE, divert_event.event.event_id)
     scheduler.ingest_quarantine_row_with_pending_sink(
         coordination_token=coordination_token,
         source=SourceIngestSpec(
@@ -127,6 +129,7 @@ def ingest_source_quarantine(
             path=TerminalPath.QUARANTINED_AT_SOURCE.value,
             error_hash=error_hash,
             error_message=quarantine_error,
+            pending_decision=decision,
             row_id=token.row_id,
             node_id=None,
             step_index=terminal_step_index,
@@ -141,6 +144,7 @@ def ingest_source_quarantine(
         sink_name=quarantine_sink,
         scheduler_pending_sink=True,
         authoritative_error_hash=error_hash,
+        pending_decision=decision,
     )
 
 

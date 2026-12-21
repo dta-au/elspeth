@@ -102,7 +102,7 @@
     "Expr(value=Constant(value='Error and reason schema contracts.\\n\\nFrozen dataclasses and TypedDict schemas for structured error payloads\\nin the audit trail.  These provide consistent shapes for executor error\\nrecording.\\n'))",
     "Import(names=[alias(name='math')])",
     "ImportFrom(module='collections.abc', names=[alias(name='Mapping')], level=0)",
-    "ImportFrom(module='dataclasses', names=[alias(name='dataclass')], level=0)",
+    "ImportFrom(module='dataclasses', names=[alias(name='InitVar'), alias(name='dataclass'), alias(name='field')], level=0)",
     "ImportFrom(module='hashlib', names=[alias(name='sha256')], level=0)",
     "ImportFrom(module='typing', names=[alias(name='TYPE_CHECKING'), alias(name='Any'), alias(name='ClassVar'), alias(name='Literal'), alias(name='NotRequired'), alias(name='Required'), alias(name='TypedDict'), alias(name='cast')], level=0)",
     "ImportFrom(module='elspeth.contracts.audit_evidence', names=[alias(name='AuditEvidenceBase')], level=0)",
@@ -129,7 +129,7 @@
   "src/elspeth/contracts/errors.py:imports": [
     "Import(names=[alias(name='math')])",
     "ImportFrom(module='collections.abc', names=[alias(name='Mapping')], level=0)",
-    "ImportFrom(module='dataclasses', names=[alias(name='dataclass')], level=0)",
+    "ImportFrom(module='dataclasses', names=[alias(name='InitVar'), alias(name='dataclass'), alias(name='field')], level=0)",
     "ImportFrom(module='hashlib', names=[alias(name='sha256')], level=0)",
     "ImportFrom(module='typing', names=[alias(name='TYPE_CHECKING'), alias(name='Any'), alias(name='ClassVar'), alias(name='Literal'), alias(name='NotRequired'), alias(name='Required'), alias(name='TypedDict'), alias(name='cast')], level=0)",
     "ImportFrom(module='elspeth.contracts.audit_evidence', names=[alias(name='AuditEvidenceBase')], level=0)",
@@ -142,7 +142,9 @@
     "ImportFrom(module='elspeth.contracts.checkpoint', names=[alias(name='ResumeRefusalCause')], level=0)",
     "ImportFrom(module='elspeth.contracts.coalesce_metadata', names=[alias(name='CoalesceMetadata')], level=0)",
     "ImportFrom(module='elspeth.contracts.coordination', names=[alias(name='RegisteredWorker')], level=0)",
-    "ImportFrom(module='elspeth.contracts.tier_registry', names=[alias(name='_TIER_1_ERRORS_VIEW')], level=0)"
+    "ImportFrom(module='elspeth.contracts.recorded_error', names=[alias(name='ReasonView')], level=0)",
+    "ImportFrom(module='elspeth.contracts.tier_registry', names=[alias(name='_TIER_1_ERRORS_VIEW')], level=0)",
+    "ImportFrom(module='elspeth.contracts.recorded_error', names=[alias(name='checked_verdict')], level=0)"
   ],
   "src/elspeth/contracts/errors.py:AuditIntegrityError": "ClassDef(name='AuditIntegrityError', bases=[Name(id='Exception', ctx=Load())], body=[Expr(value=Constant(value='Raised when audit database operations fail unexpectedly.\\n\\n    This indicates catastrophic failure: database corruption, transaction\\n    failure, or bug in Landscape recording code. Per Tier 1 trust model,\\n    ELSPETH cannot continue with compromised audit integrity.\\n\\n    Examples of conditions that trigger this:\\n    - Run record not found after INSERT/UPDATE\\n    - NodeState not found after completion update\\n    - Batch record not found after update\\n    - State marked terminal but still shows OPEN status\\n\\n    Recovery: These errors are NOT recoverable. The pipeline must stop\\n    and the database must be investigated for corruption or tampering.\\n    ')), FunctionDef(name='__init__', args=arguments(args=[arg(arg='self')], vararg=arg(arg='args', annotation=Name(id='object', ctx=Load())), kwonlyargs=[arg(arg='failed_turn', annotation=BinOp(left=Name(id='FailedTurnMetadata', ctx=Load()), op=BitOr(), right=Constant(value=None)))], kw_defaults=[Constant(value=None)]), body=[Expr(value=Call(func=Attribute(value=Call(func=Name(id='super', ctx=Load())), attr='__init__', ctx=Load()), args=[Starred(value=Name(id='args', ctx=Load()), ctx=Load())])), Assign(targets=[Attribute(value=Name(id='self', ctx=Load()), attr='failed_turn', ctx=Store())], value=Name(id='failed_turn', ctx=Load()))], returns=Constant(value=None))], decorator_list=[Call(func=Name(id='tier_1_error', ctx=Load()), keywords=[keyword(arg='reason', value=Constant(value='ADR-008: audit trail corruption \u2014 permanent OPEN state')), keyword(arg='caller_module', value=Name(id='__name__', ctx=Load()))])])",
   "src/elspeth/web/operator_telemetry_installation.py:module-bindings": [

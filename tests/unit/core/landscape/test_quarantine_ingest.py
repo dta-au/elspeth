@@ -22,7 +22,9 @@ from sqlalchemy import select, update
 from elspeth.contracts import NodeType, RoutingMode
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import NodeStateStatus, TerminalOutcome, TerminalPath
-from elspeth.contracts.errors import ExecutionError, RunLeadershipLostError, SourceQuarantineReason
+from elspeth.contracts.errors import AuditIntegrityError, ExecutionError, RunLeadershipLostError, SourceQuarantineReason
+from elspeth.contracts.hashing import is_lower_sha256_hex
+from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecisionRef
 from elspeth.contracts.scheduler import BarrierEmission, SchedulerEventType, SourceIngestSpec, TokenWorkStatus
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.types import NodeID
@@ -116,6 +118,16 @@ def test_one_transaction_records_row_token_failed_state_divert_and_parked_handof
     assert (state["node_id"], state["step_index"], state["status"]) == ("source", 0, NodeStateStatus.FAILED.value)
     assert json.loads(state["error_json"]) == {"exception": _ERROR, "type": "ValidationError"}
     assert (route["edge_id"], route["mode"]) == (harness.edge_id, RoutingMode.DIVERT.value)
+    assert (item["pending_decision_kind"], item["pending_decision_ref"], item["pending_decision_state_id"]) == (
+        PendingDecisionKind.SOURCE_QUARANTINE.value,
+        route["event_id"],
+        None,
+    )
+    context = json.loads(event["context_json"])
+    assert context["reason"] == "source_quarantine_ingest"
+    assert is_lower_sha256_hex(context["pending_decision_sha256"])
+    assert is_lower_sha256_hex(route["reason_hash"])
+    assert context["source_reason_hash"] == route["reason_hash"]
     # Born parked on the node_id-NULL terminal lane, owner-attributed to the leader.
     assert item["status"] == TokenWorkStatus.PENDING_SINK.value
     assert item["node_id"] is None
@@ -178,7 +190,7 @@ def test_stale_leader_epoch_refuses_the_whole_ingest_with_no_mutation(harness: _
     assert _snapshot(harness) == before
 
 
-def _ingest_through_the_repository_verb(h: _Harness, raw_row: object, *, leader: CoordinationToken) -> None:
+def _ingest_through_the_repository_verb(h: _Harness, raw_row: object, *, leader: CoordinationToken, fault: str | None = None) -> None:
     """Call the fenced repository verb itself with the arguments the composition builds."""
     row = quarantine_pipeline_row(raw_row)
     state_id = "state-direct"
@@ -190,6 +202,15 @@ def _ingest_through_the_repository_verb(h: _Harness, raw_row: object, *, leader:
         coordination_token=leader,
         owner="test_quarantine_ingest",
     )
+    reference_id = divert_event.event.event_id
+    if fault == "other_event":
+        reference_id = "another-divert"
+    elif fault == "wrong_mode":
+        divert_event = replace(divert_event, event=replace(divert_event.event, mode=RoutingMode.MOVE))
+    elif fault == "missing_hash":
+        divert_event = replace(divert_event, event=replace(divert_event.event, reason_hash=None))
+    elif fault == "invalid_hash":
+        divert_event = replace(divert_event, event=replace(divert_event.event, reason_hash="X" * 64))
     h.factory.scheduler.ingest_quarantine_row_with_pending_sink(
         coordination_token=leader,
         source=SourceIngestSpec(
@@ -215,12 +236,21 @@ def _ingest_through_the_repository_verb(h: _Harness, raw_row: object, *, leader:
             path=TerminalPath.QUARANTINED_AT_SOURCE.value,
             error_hash=compute_error_hash(_ERROR),
             error_message=_ERROR,
+            pending_decision=PendingDecisionRef(PendingDecisionKind.SOURCE_QUARANTINE, reference_id),
             row_id="row-direct",
             node_id=None,
             step_index=2,
             ingest_sequence=0,
         ),
     )
+
+
+@pytest.mark.parametrize("fault", ["other_event", "wrong_mode", "missing_hash", "invalid_hash"])
+def test_quarantine_ingest_requires_the_original_divert_and_reason(harness: _Harness, fault: str) -> None:
+    before = _snapshot(harness)
+    with pytest.raises(AuditIntegrityError, match=r"source DIVERT event|DIVERT event requires a valid reason hash"):
+        _ingest_through_the_repository_verb(harness, {"id": "abc"}, leader=harness.leader, fault=fault)
+    assert _snapshot(harness) == before
 
 
 def test_stale_leader_epoch_refuses_the_repository_verb_with_no_mutation(harness: _Harness) -> None:
@@ -263,7 +293,11 @@ def test_a_resuming_leader_claims_the_parked_quarantine_handoff(harness: _Harnes
     result = _ingest(harness, {"id": "abc"})
 
     claimed = harness.factory.scheduler.claim_pending_sink(
-        coordination_token=harness.leader, lease_owner=harness.leader.worker_id, lease_seconds=60
+        coordination_token=harness.leader,
+        lease_owner=harness.leader.worker_id,
+        lease_seconds=60,
+        sink_ids={"bad": "sink_bad"},
+        edge_ids={("source", "__quarantine__"): harness.edge_id},
     )
 
     assert claimed is not None

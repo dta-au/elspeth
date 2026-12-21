@@ -8,6 +8,8 @@ peer-lease probe. Extracted from ``TokenSchedulerRepository``
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 from sqlalchemy import ColumnElement, and_, bindparam, func, or_, select, update
@@ -46,6 +48,7 @@ from elspeth.core.landscape.scheduler.fencing import (
 )
 from elspeth.core.landscape.scheduler.payload_codec import scrubbed_row_payload_json
 from elspeth.core.landscape.scheduler.payloads import PreparedRotation, SchedulerPayloads
+from elspeth.core.landscape.scheduler.pending_decisions import validate_pending_decisions
 from elspeth.core.landscape.scheduler.work_items import item_from_mapping, work_item_id
 from elspeth.core.landscape.schema import (
     active_worker_fence_clause,
@@ -365,6 +368,8 @@ class SchedulerLeaseRepository:
         coordination_token: CoordinationToken,
         lease_owner: str,
         lease_seconds: int,
+        sink_ids: Mapping[str, str] | None = None,
+        edge_ids: Mapping[tuple[str, str], str] | None = None,
     ) -> TokenWorkItem | None:
         """Claim a sink-bound token whose transform work is already durable.
 
@@ -404,6 +409,12 @@ class SchedulerLeaseRepository:
                     f"Scheduler claim_pending_sink: candidate disappeared before locking run_id={run_id!r} work_item_id={candidate_id!r}."
                 )
             row = locked_row
+            parked = None
+            if row["status"] == TokenWorkStatus.PENDING_SINK.value:
+                if not row["_pending_sink_bundle_complete"]:
+                    raise _incomplete_pending_sink_bundle_error(run_id=run_id, work_item_id=candidate_id)
+                parked = item_from_mapping(row)
+                validate_pending_decisions(conn, (parked,), sink_ids=sink_ids, edge_ids=edge_ids)
             database_now = read_landscape_decision_time(conn)
             lease_expires_at = database_now + timedelta(seconds=lease_seconds)
             result = conn.execute(
@@ -504,8 +515,19 @@ class SchedulerLeaseRepository:
                     f"Scheduler pending-sink claim invariant violated for work_item_id={row['work_item_id']!r}: "
                     "leased row was not owned by the claimant"
                 )
+            item = item_from_mapping(claimed)
+            # A structurally complete replacement must not inherit validation
+            # of a different decision. A claim changes only lease metadata.
+            if parked is None or item != replace(
+                parked,
+                status=TokenWorkStatus.LEASED,
+                lease_owner=lease_owner,
+                lease_expires_at=lease_expires_at,
+                updated_at=database_now,
+            ):
+                raise AuditIntegrityError("Validated pending sink decision changed during claim")
             self._payloads.publish_on(conn, prepared, work_item=claimed, replay=True)
-        return item_from_mapping(claimed)
+        return item
 
     def recover_expired_leases(
         self,
@@ -691,11 +713,14 @@ class SchedulerLeaseRepository:
         # step_index, work_item_id); work_item_id is the stable last-resort
         # tiebreaker for cross-source same-tick collisions (archived issue
         # elspeth-6cb89db535, G3 M1). Every chunk is materialised before the
-        # UPDATEs below run on the same connection.
+        # UPDATEs below run on the same connection. Unlike the lock read,
+        # this query also binds the owner set, the full decision predicate
+        # and both uses of owner_registry_dead. Reserve half of the shared
+        # budget for these terms when sizing the work-item list.
         expired = sorted(
             (
                 row
-                for chunk in bind_budget_chunks(candidate_ids)
+                for chunk in bind_budget_chunks(candidate_ids, binds_per_item=2)
                 for row in conn.execute(
                     select(
                         token_work_items_table,

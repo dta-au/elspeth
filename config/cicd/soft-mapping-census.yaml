@@ -222,14 +222,14 @@ files:
     Mapping[str, Any]: 2
     dict[str, Any]: 2
   src/elspeth/core/landscape/scheduler/barrier.py:
-    Mapping[str, object]: 5
-    dict[str, object]: 3
+    Mapping[str, object]: 3
+    dict[str, object]: 2
   src/elspeth/core/landscape/scheduler/dispositions.py:
     dict[str, object]: 1
   src/elspeth/core/landscape/scheduler/events.py:
     Mapping[str, object]: 2
   src/elspeth/core/landscape/scheduler/work_items.py:
-    Mapping[str, object]: 2
+    Mapping[str, object]: 1
     dict[str, object]: 9
   src/elspeth/core/landscape/scheduler_repository.py:
     Mapping[str, object]: 2
@@ -1068,9 +1068,9 @@ files:
     dict[str, object]: 1
 totals:
   Mapping[str, Any]: 732
-  Mapping[str, object]: 321
+  Mapping[str, object]: 318
   MutableMapping[str, Any]: 9
   boundary: 67
   dict[str, Any]: 891
-  dict[str, object]: 392
-  soft: 2345
+  dict[str, object]: 391
+  soft: 2341

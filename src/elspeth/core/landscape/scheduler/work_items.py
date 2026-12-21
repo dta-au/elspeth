@@ -21,6 +21,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.identity import LineageFrame, lineage_path_from_json, lineage_path_to_json
+from elspeth.contracts.pending_decision import PendingParkContext, pending_decision_columns, read_pending_decision
 from elspeth.contracts.scheduler import BarrierEmission, SchedulerEventType, TokenWorkItem, TokenWorkStatus
 from elspeth.contracts.types import CollectorName
 from elspeth.core.config import validate_runtime_node_name
@@ -117,6 +118,9 @@ def item_from_mapping(row: RowMapping) -> TokenWorkItem:
         pending_path=data["pending_path"],
         pending_error_hash=data["pending_error_hash"],
         pending_error_message=data["pending_error_message"],
+        pending_decision=read_pending_decision(
+            data["pending_decision_kind"], data["pending_decision_ref"], data["pending_decision_state_id"]
+        ),
         join_group_id=data["join_group_id"],
         lineage_path=lineage_path,
         coalesce_node_id=data["coalesce_node_id"],
@@ -173,6 +177,9 @@ def ready_work_item_values(
         "pending_path": None,
         "pending_error_hash": None,
         "pending_error_message": None,
+        "pending_decision_kind": None,
+        "pending_decision_ref": None,
+        "pending_decision_state_id": None,
         "join_group_id": join_group_id,
         "lineage_path_json": lineage_path_to_json(lineage_path),
         "coalesce_node_id": coalesce_node_id,
@@ -263,6 +270,9 @@ def _validate_replay(values: dict[str, object], existing: Mapping[str, object], 
         "pending_path",
         "pending_error_hash",
         "pending_error_message",
+        "pending_decision_kind",
+        "pending_decision_ref",
+        "pending_decision_state_id",
         "join_group_id",
         "lineage_path_json",
         "coalesce_node_id",
@@ -363,7 +373,7 @@ def prepare_fresh_pending_sink_item(
     *,
     run_id: str,
     emission: BarrierEmission,
-    context: Mapping[str, object],
+    context: PendingParkContext,
     database_now: datetime,
     parked_lease_owner: str | None,
     refusal_prefix: str,
@@ -399,6 +409,7 @@ def prepare_fresh_pending_sink_item(
         coalesce_node_id=emission.coalesce_node_id,
     )
     item_id = work_item_id(run_id, emission.token_id, None, emission.attempt)
+    decision = pending_decision_columns(emission.pending_decision)
     values: dict[str, object] = {
         "work_item_id": item_id,
         "run_id": run_id,
@@ -417,6 +428,9 @@ def prepare_fresh_pending_sink_item(
         "pending_path": emission.path,
         "pending_error_hash": emission.error_hash,
         "pending_error_message": emission.error_message,
+        "pending_decision_kind": decision["pending_decision_kind"],
+        "pending_decision_ref": decision["pending_decision_ref"],
+        "pending_decision_state_id": decision["pending_decision_state_id"],
         "join_group_id": emission.join_group_id,
         "lineage_path_json": lineage_path_to_json(emission.lineage_path),
         "coalesce_node_id": emission.coalesce_node_id,
@@ -443,6 +457,6 @@ def prepare_fresh_pending_sink_item(
         from_attempt=None,
         to_attempt=emission.attempt,
         recorded_at=database_now,
-        context=context,
+        context=emission.pending_event_context(context),
     )
     return values, event

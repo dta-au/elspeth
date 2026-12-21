@@ -18,7 +18,7 @@ cannot show their transcript or continue in this release; the pipeline, its
 YAML export and its runs stay readable. Composer reads saved graphs only in the
 current snapshot format, and this release does not migrate stored graphs.
 Payload purge requires explicit enrollment. The session epoch moves to 83
-and the Landscape epoch moves to 53. Preserve both old stores with the
+and the Landscape epoch moves to 54. Preserve both old stores with the
 application that recorded them and provision new stores. Earlier releases
 refuse stores created by 0.8.21. Resuming a run
 across a release is not supported; finish or abandon interrupted runs before
@@ -77,7 +77,7 @@ or an image.
   formatting. It keeps destinations even for links inside code.
   Pages exceeding the tree or conversion limits produce a row error. Request
   a smaller page, or choose text output for a Markdown conversion limit.
-- **Sessions epoch 83 and Landscape epoch 53.** Sessions epoch 83 records
+- **Sessions epoch 83 and Landscape epoch 54.** Sessions epoch 83 records
   the tools required by each post-call hint and omits hints from stored
   source and sink inventories. Epoch 82 records shared pipeline imports,
   their files and publication attempts in `shared_imports`,
@@ -112,14 +112,29 @@ or an image.
   messages API, capture a fresh response with tool rows included. A listed
   result may contain rendered hints. Its stored hash identifies the original
   result in Sessions.
-- **Preserve the old Landscape store and provision a new epoch-53 Landscape store.**
+- **Preserve the old Landscape store and provision a new epoch-54 Landscape store.**
+  Epoch 54 links pending sink work to the decision that routed the row.
+  Recovery checks the original decision and the recorded error before
+  releasing the row. Epoch 53 added the payload ledger. Preserve that
+  ledger and its payload directory with the database that owns them.
   ELSPETH refuses epoch-51 Landscape stores, including those from 0.8.20,
-  and epoch-52 stores from earlier 0.8.21 builds. Adding indexes cannot
-  supply the run policy, call timing, payload records or journal offsets.
+  and epoch-52 and epoch-53 stores from earlier 0.8.21 builds. Adding
+  indexes cannot supply the run policy, call timing, payload records,
+  journal offsets or original routing evidence.
   Preserve and replace earlier development stores missing either the group
   release index (`ix_group_records_closed`) or the retry index
   (`ix_scheduler_events_requeue`), even if the epoch number matches.
   This authorizes no migration, reset, restamping or downgrade.
+- **Review transform failure records with the release that wrote them.**
+  Batch members and the failed transform now share the recorded error
+  details. When the audit limits omit a subtree, its marker identifies
+  the limit and gives the path when available. Check for
+  `__evidence_redacted__` before relying on nested fields. A
+  `__non_canonical__` record carries the serialization diagnostic.
+  This release refuses earlier error records containing a Python
+  representation. Finish interrupted runs before upgrading. The
+  `aws_textract_document_analysis` plugin hash changed. Runs admitted before
+  the plugin hash change refuse to resume.
 - **Provision a matching payload store.** Stop all users of the old store.
   Preserve it alongside its original databases and application. Move it
   aside before provisioning a new store, including when you use the default

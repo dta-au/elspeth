@@ -48,9 +48,11 @@ from elspeth.contracts.errors import (
     RunWorkerEvictedError,
     SchedulerLeaseLostError,
 )
+from elspeth.contracts.pending_decision import PendingDecisionKind
 from elspeth.contracts.plugin_context import plugin_context_scope
 from elspeth.contracts.results import FailureInfo
 from elspeth.contracts.scheduler import BARRIER_EMISSION_ATTEMPT, FollowerResultFact, GroupLossSpec, TokenWorkItem, TokenWorkStatus
+from elspeth.core.landscape.data_flow.serialization import restore_recorded_reason
 from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
 from elspeth.core.landscape.scheduler.work_items import work_item_id
 from elspeth.engine._error_hash import compute_error_hash
@@ -58,7 +60,7 @@ from elspeth.engine._tier_1_chain import raise_keeping_own_links, tier_1_error_i
 from elspeth.engine.admission import AdmissionPermit, WorkPrevented, admit_work, shutdown_requested
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
     from datetime import datetime
     from typing import TypeIs
 
@@ -351,8 +353,12 @@ class SchedulerDrainCoordinator:
         live_barrier_holds: dict[str, _LiveBarrierHold],
         pending_group_losses: list[GroupLossSpec],
         work_prevented: WorkPrevented,
+        sink_ids: Mapping[str, str],
+        edge_ids: Mapping[tuple[str, str], str],
     ) -> None:
         self._processor = processor
+        self._sink_ids = sink_ids
+        self._edge_ids = edge_ids
         self._work_prevented = work_prevented
         # Explicit role decided at construction (elspeth-577179bba1): the
         # maintenance skip below keys on THIS, never on re-deriving
@@ -852,6 +858,7 @@ class SchedulerDrainCoordinator:
                                 path=path,
                                 error_hash=error_hash,
                                 error_message=error_message,
+                                pending_decision=sink_bound_result.pending_decision,
                                 expected_lease_owner=claimed_lease_owner,
                                 group_losses=group_losses,
                                 member_token=self._member_token,
@@ -866,6 +873,7 @@ class SchedulerDrainCoordinator:
                                 path=path,
                                 error_hash=error_hash,
                                 error_message=error_message,
+                                pending_decision=sink_bound_result.pending_decision,
                                 expected_lease_owner=claimed_lease_owner,
                                 group_losses=group_losses,
                                 member_token=self._member_token,
@@ -1013,6 +1021,8 @@ class SchedulerDrainCoordinator:
             repaired = self._scheduler.terminalize_pending_sinks_with_terminal_outcomes(
                 caller_owner=self._scheduler_lease_owner,
                 coordination_token=coordination_token,
+                sink_ids=self._sink_ids,
+                edge_ids=self._edge_ids,
             )
             if repaired:
                 continue
@@ -1020,6 +1030,8 @@ class SchedulerDrainCoordinator:
                 coordination_token=coordination_token,
                 lease_owner=self._scheduler_lease_owner,
                 lease_seconds=self._scheduler_lease_seconds,
+                sink_ids=self._sink_ids,
+                edge_ids=self._edge_ids,
             )
             if pending_sink is None:
                 return
@@ -1127,15 +1139,23 @@ class SchedulerDrainCoordinator:
                 f"Scheduler pending sink work_item_id={scheduled.work_item_id!r} is {scheduled.pending_path} but carries no "
                 "pending_error_hash; the replayed outcome cannot preserve the originally-audited error hash."
             )
+        decision = scheduled.pending_decision
+        failure = None
+        if is_on_error_routed:
+            if scheduled.pending_error_message is None or decision is None:
+                raise AuditIntegrityError("Missing error decision on pending sink re-drive")
+            if decision.kind in (PendingDecisionKind.TRANSFORM_ERROR, PendingDecisionKind.TRANSFORM_EXCEPTION, PendingDecisionKind.BATCH):
+                failure = FailureInfo.from_resumed_recorded(restore_recorded_reason(scheduled.pending_error_message))
+            else:
+                failure = FailureInfo(exception_type="ResumedPendingSink", message=scheduled.pending_error_message)
         return RowResult(
             token=token,
             final_data=token.row_data,
             outcome=TerminalOutcome(scheduled.pending_outcome),
             path=path,
             sink_name=scheduled.pending_sink_name,
-            error=FailureInfo(exception_type="ResumedPendingSink", message=scheduled.pending_error_message or "")
-            if is_on_error_routed
-            else None,
+            error=failure,
+            pending_decision=decision,
             scheduler_pending_sink=True,
             authoritative_error_hash=scheduled.pending_error_hash if carries_error else None,
             # A merged token keeps its merge identity even if a later node chose the sink.

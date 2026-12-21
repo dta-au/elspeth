@@ -27,6 +27,7 @@ from elspeth.contracts import RowResult, TokenInfo, TransformProtocol, Transform
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.enums import RoutingKind, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import MaxRetriesExceeded, OrchestrationInvariantError
+from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecisionRef
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.results import FailureInfo
 from elspeth.contracts.types import BranchName, CoalesceName, CollectorName, NodeID, RowUnionName
@@ -308,6 +309,10 @@ class TokenTraversalEngine:
                     },
                     retryable=False,
                 )
+                if transform.on_error != "discard":
+                    if transform_result.opener_state_id is None:
+                        raise OrchestrationInvariantError("Expansion refusal requires the successful opener state")
+                    refusal.pending_decision = PendingDecisionRef(PendingDecisionKind.EXPANSION_REFUSAL, transform_result.opener_state_id)
                 # error_sink from the execute call above is None here (the
                 # transform SUCCEEDED; the engine refuses the expansion), so
                 # route by the transform's own on_error — always non-None at
@@ -513,6 +518,7 @@ class TokenTraversalEngine:
             path=TerminalPath.ON_ERROR_ROUTED,
             sink_name=error_sink,
             error=failure,
+            pending_decision=transform_result.pending_decision,
         )
         if sibling_results:
             return _TransformTerminal(result=(current_result, *sibling_results))
@@ -880,6 +886,7 @@ class TokenTraversalEngine:
             path=TerminalPath.ON_ERROR_ROUTED,
             sink_name=error_sink,
             error=failure,
+            pending_decision=outcome.pending_decision,
         )
         if sibling_results:
             return _GateTerminal(result=(current_result, *sibling_results))

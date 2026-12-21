@@ -30,7 +30,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.hashing import canonical_json_loads
-from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkStatus
+from elspeth.contracts.scheduler import SchedulerEvent, SchedulerEventType, TokenWorkStatus
 from elspeth.core.canonical import canonical_json
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.schema import scheduler_events_table
@@ -81,8 +81,8 @@ class SchedulerEventValues(TypedDict):
     event_id: str
 
 
-def _event_values(event: SchedulerEventRecord) -> SchedulerEventValues:
-    context_json = canonical_json({} if event.context is None else dict(event.context))
+def scheduler_event_id(event: SchedulerEventRecord | SchedulerEvent, context_json: str) -> str:
+    """Use the same transition identity for publication and reinspection."""
     # Content identity only: event.recorded_at is deliberately absent (epoch 38).
     event_identity = canonical_json(
         {
@@ -103,9 +103,13 @@ def _event_values(event: SchedulerEventRecord) -> SchedulerEventValues:
             "work_item_id": event.work_item_id,
         }
     )
-    event_id = hashlib.sha256(event_identity.encode()).hexdigest()
+    return hashlib.sha256(event_identity.encode()).hexdigest()
+
+
+def _event_values(event: SchedulerEventRecord) -> SchedulerEventValues:
+    context_json = canonical_json({} if event.context is None else dict(event.context))
     values: SchedulerEventValues = {
-        "event_id": event_id,
+        "event_id": scheduler_event_id(event, context_json),
         "run_id": event.run_id,
         "token_id": event.token_id,
         "work_item_id": event.work_item_id,

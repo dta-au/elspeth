@@ -51,7 +51,6 @@ from elspeth.contracts.enums import (
 )
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.identity import LineageFrame, innermost_own_frame
-from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.contracts.scheduler import GROUP_FAILED_REASON, CollectorGroupAwaitingVerdict, TokenWorkItem
 from elspeth.core.canonical import stable_hash
 from elspeth.core.landscape._database_ops import DatabaseOps
@@ -71,6 +70,7 @@ from elspeth.core.landscape.scheduler.group_losses import (
     is_own_group_frame,
     validated_member_loss_reasons,
 )
+from elspeth.core.landscape.scheduler.pending_transform import check_divert_reason
 from elspeth.core.landscape.schema import (
     aggregation_result_members_table,
     aggregation_result_outputs_table,
@@ -2455,14 +2455,13 @@ class BarrierRestoreReadModel:
                 )
             if routes:
                 (route,) = routes
-                # Hash the committed text itself. Only an audit-only writer may
-                # have recorded the digest without storing a reason payload.
-                digest = sha256(reason_json.encode("utf-8")).hexdigest()
-                if header.payload_mode not in (PayloadRunMode.AUDIT_ONLY, PayloadRunMode.RUNNABLE):
-                    raise AuditIntegrityError(f"Recorded FAILED verdict of batch {batch_id!r} has invalid DIVERT payload mode")
-                hash_only = header.payload_mode == PayloadRunMode.AUDIT_ONLY and route.reason_ref is None
-                if route.reason_hash != digest or (not hash_only and route.reason_ref != digest):
-                    raise AuditIntegrityError(f"Recorded FAILED verdict of batch {batch_id!r} has inconsistent DIVERT reason evidence")
+                check_divert_reason(
+                    text=reason_json,
+                    payload_mode=header.payload_mode,
+                    reason_hash=route.reason_hash,
+                    reason_ref=route.reason_ref,
+                    owner=f"Recorded FAILED verdict of batch {batch_id!r}",
+                )
             verdicts.append(
                 RecordedAggregationFailure(
                     batch_id=batch_id,

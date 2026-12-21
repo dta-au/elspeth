@@ -4,7 +4,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import ValidationError
 
@@ -47,6 +47,7 @@ from elspeth.contracts.errors import (
 from elspeth.contracts.field_collision import can_overwrite_input_fields, detect_field_collisions
 from elspeth.contracts.field_spelling import DeclaredSpellings
 from elspeth.contracts.limiter_wait import exclude_limiter_waits
+from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecisionRef
 from elspeth.contracts.plugin_context import PluginContext, plugin_context_scope
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
 from elspeth.contracts.types import NodeID, StepResolver
@@ -98,27 +99,28 @@ def record_transform_error_with_routing(
     ctx: PluginContext,
     execution: ExecutionRepository,
     error_edge_ids: dict[NodeID, str],
+    decision_kind: Literal[PendingDecisionKind.TRANSFORM_ERROR, PendingDecisionKind.TRANSFORM_EXCEPTION],
     state_id: str | None,
     token: TokenInfo,
     transform: TransformProtocol,
     row: "dict[str, Any] | PipelineRow",
     error_details: "TransformErrorReason",
     on_error: str,
-) -> RecordedReason:
+) -> tuple[RecordedReason, PendingDecisionRef | None]:
     """Record a transform error + its DIVERT routing_event (audit trail).
 
     Shared, sequencing-agnostic error-audit routine (elspeth-aeb0a8f756):
     used by TransformExecutor's error-result branch (which records BEFORE
-    terminal completion) and by RowProcessor's retryable-exception
-    conversion (which records AFTER the guard already auto-failed the
-    state). It therefore must NOT complete node states — each caller owns
-    its own completion sequencing.
+    terminal completion) and by RowProcessor's exception conversions
+    (which record AFTER the failed attempt has closed its state).
+    Each caller owns completion sequencing and identifies its decision
+    explicitly so replay can check the corresponding state evidence.
 
     ``row`` accepts a plain dict or a PipelineRow: canonicalization
     normalizes PipelineRow via ``.to_dict()``, so the persisted row_hash /
     row_data_json are identical either way.
 
-    Return the recorded reason so routing and node completion use the same bytes.
+    Return the recorded reason and the exact error/attempt pair for a DIVERT.
     """
     node_id = transform.node_id
     if node_id is None:
@@ -149,7 +151,7 @@ def record_transform_error_with_routing(
         divert = (state_id, error_edge_id)
 
     recorded_reason = record_transform_reason(error_details)
-    ctx.record_transform_error(
+    receipt = ctx.record_transform_error(
         token_id=token.token_id,
         transform_id=node_id,
         row=row,
@@ -162,6 +164,9 @@ def record_transform_error_with_routing(
     # the transform_error record. 'discard' has no destination edge.
     if divert is not None:
         divert_state_id, error_edge_id = divert
+        if receipt.error_id is None:
+            raise OrchestrationInvariantError(f"Transform '{node_id}' DIVERT requires a recorded transform error")
+        decision = PendingDecisionRef(decision_kind, receipt.error_id, divert_state_id)
         execution.record_routing_event(
             member_token=ctx.require_member_token(),
             state_id=divert_state_id,
@@ -170,7 +175,8 @@ def record_transform_error_with_routing(
             reason=recorded_reason.reason,
             recorded_reason=recorded_reason,
         )
-    return recorded_reason
+        return recorded_reason, decision
+    return recorded_reason, None
 
 
 class TransformExecutor:
@@ -1035,6 +1041,7 @@ class TransformExecutor:
                         updated_token = token.with_updated_data(result.row)
                     else:
                         # Multi-row result: keep original row_data (engine will expand tokens later)
+                        result.opener_state_id = guard.state_id
                         updated_token = token
                 else:
                     # Transform returned error status (not exception)
@@ -1068,7 +1075,8 @@ class TransformExecutor:
                     # (phase='transform_execution', carrying the audit-write
                     # error rather than result.reason) and the error propagates —
                     # fail-closed, never completed-then-crashed.
-                    result.recorded_reason = record_transform_error_with_routing(
+                    result.recorded_reason, result.pending_decision = record_transform_error_with_routing(
+                        decision_kind=PendingDecisionKind.TRANSFORM_ERROR,
                         ctx=ctx,
                         execution=self._execution,
                         error_edge_ids=self._error_edge_ids,

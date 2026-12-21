@@ -28,8 +28,10 @@ from sqlalchemy.exc import SQLAlchemyError
 from elspeth.contracts import NodeType
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import FrameKind, TerminalOutcome, TerminalPath
+from elspeth.contracts.error_hash import compute_error_hash
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.identity import LineageFrame
+from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecisionRef
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.scheduler import BarrierEmission, BarrierTerminalOutcomeSpec, SchedulerEventType, TokenWorkStatus
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
@@ -334,7 +336,7 @@ def test_complete_barrier_consumes_and_emits_atomically() -> None:
                 row_payload_json=payload,
                 sink_name="out",
                 outcome="success",
-                path="aggregated",
+                path=TerminalPath.DEFAULT_FLOW.value,
                 step_index=4,
                 ingest_sequence=3,
             )
@@ -357,7 +359,7 @@ def test_complete_barrier_consumes_and_emits_atomically() -> None:
     assert out["attempt"] == 1
     assert out["pending_sink_name"] == "out"
     assert out["pending_outcome"] == "success"
-    assert out["pending_path"] == "aggregated"
+    assert out["pending_path"] == TerminalPath.DEFAULT_FLOW.value
     assert out["row_payload_json"] == payload
     assert out["lease_owner"] is None
 
@@ -441,7 +443,7 @@ def test_complete_barrier_crash_atomicity() -> None:
                     row_payload_json=payload,
                     sink_name="out",
                     outcome="success",
-                    path="aggregated",
+                    path=TerminalPath.DEFAULT_FLOW.value,
                     step_index=4,
                     ingest_sequence=3,
                 )
@@ -1071,7 +1073,7 @@ def test_complete_barrier_combined_lanes_one_call() -> None:
                 row_payload_json=payload,
                 sink_name="out",
                 outcome="success",
-                path="aggregated",
+                path=TerminalPath.DEFAULT_FLOW.value,
                 step_index=4,
                 ingest_sequence=3,
             ),
@@ -1387,8 +1389,9 @@ def _handoff(token_id: str, index: int, payload: str) -> BarrierEmission:
             sink_name=f"failed-{index}",
             outcome=TerminalOutcome.FAILURE.value,
             path=TerminalPath.ON_ERROR_ROUTED.value,
-            error_hash=f"{index:016x}",
+            error_hash=compute_error_hash(f"error {index}"),
             error_message=f"error {index}",
+            pending_decision=PendingDecisionRef(PendingDecisionKind.TRANSFORM_ERROR, f"error-{index}", f"state-{index}"),
         )
     return BarrierEmission(
         token_id=token_id,
@@ -1428,6 +1431,9 @@ def test_complete_barrier_passthrough_handoff_fits_the_historical_sqlite_variabl
             row["pending_path"],
             row["pending_error_hash"],
             row["pending_error_message"],
+            row["pending_decision_kind"],
+            row["pending_decision_ref"],
+            row["pending_decision_state_id"],
         ) == (
             emission.row_payload_json,
             emission.sink_name,
@@ -1435,6 +1441,9 @@ def test_complete_barrier_passthrough_handoff_fits_the_historical_sqlite_variabl
             emission.path,
             emission.error_hash,
             emission.error_message,
+            emission.pending_decision.kind.value if emission.pending_decision else None,
+            emission.pending_decision.reference_id if emission.pending_decision else None,
+            emission.pending_decision.state_id if emission.pending_decision else None,
         )
     handoff_events = [e for e in _events(engine) if e["event_type"] == SchedulerEventType.MARK_PENDING_SINK.value]
     assert [e["token_id"] for e in handoff_events] == token_ids

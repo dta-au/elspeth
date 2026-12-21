@@ -84,7 +84,7 @@ available in this release.
 
 Since 0.8.1, shareable-review state is part of the broader web session
 database contract. The 0.8.21 candidate expects `SESSION_SCHEMA_EPOCH=83`
-and `SQLITE_SCHEMA_EPOCH=53`. Confirm both against the deployed service's
+and `SQLITE_SCHEMA_EPOCH=54`. Confirm both against the deployed service's
 live schema constants before a fresh installation.
 
 Sessions epoch 83 records the tools required by each post-call hint and
@@ -94,9 +94,9 @@ effect receipts from epoch 80 and the private replay indexes from epoch 81.
 ELSPETH refuses Sessions stores from earlier releases and epoch-80,
 epoch-81 and epoch-82 stores from earlier 0.8.21 builds. Preserve those stores
 and their compatible applications. Provision a new epoch-83 Sessions store.
-There is no migration. Preserve epoch-51 and epoch-52 Landscape stores with
+There is no migration. Preserve epoch-51, epoch-52 and epoch-53 Landscape stores with
 their original payload stores and compatible applications. Use a separate
-epoch-53 Landscape target and a new, empty payload directory for the candidate.
+epoch-54 Landscape target and a new, empty payload directory for the candidate.
 Old share links stop working at upgrade and library entries do not carry
 over. Export pipelines you need before upgrading and issue new links from
 the new deployment.

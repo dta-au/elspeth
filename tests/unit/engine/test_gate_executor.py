@@ -22,6 +22,7 @@ from elspeth.contracts.errors import (
     SchedulerLeaseLostError,
 )
 from elspeth.contracts.events import EngineSpanCompleted, EngineSpanName, EngineSpanStatus
+from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecisionRef
 from elspeth.contracts.results import GateResult
 from elspeth.contracts.routing import RouteDestination, RoutingAction
 from elspeth.contracts.schema_contract import PipelineRow
@@ -782,6 +783,7 @@ class TestGateExecutor:
 
         assert outcome.sink_name == "gate_errors"
         assert outcome.discarded is False
+        assert outcome.pending_decision == PendingDecisionRef(PendingDecisionKind.GATE_DIVERT, "event_001")
         assert outcome.error is not None
         assert outcome.error.exception_type == "ExpressionEvaluationError"
         assert outcome.result.action.mode == RoutingMode.DIVERT

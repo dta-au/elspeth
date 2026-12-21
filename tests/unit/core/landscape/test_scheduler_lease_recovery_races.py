@@ -77,18 +77,22 @@ from sqlalchemy import create_engine, delete, event, insert, select, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import OperationalError
 
-from elspeth.contracts import NodeType, TerminalOutcome, TerminalPath
+from elspeth.contracts import NodeStateStatus, NodeType, RoutingMode, TerminalOutcome, TerminalPath
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
+from elspeth.contracts.enums import error_edge_label
+from elspeth.contracts.error_hash import compute_error_hash
 from elspeth.contracts.errors import (
     AuditIntegrityError,
     RunLeadershipLostError,
     RunMembershipLostError,
     SchedulerLeaseLostError,
 )
+from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecisionRef
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkItem, TokenWorkStatus
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.core.landscape.database import LandscapeDB, Tier1Engine
+from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.scheduler.work_items import work_item_id
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import (
@@ -108,7 +112,9 @@ from tests.fixtures.landscape import (
     assert_stamped_between,
     expire_lease,
     landscape_database_now,
+    leader_token_for,
     lowered_sqlite_variable_limit,
+    register_test_node,
 )
 
 RUN_ID = "run-rc6-lease-races"
@@ -361,6 +367,9 @@ _SINK_BUNDLE_COLUMNS = (
     "pending_path",
     "pending_error_hash",
     "pending_error_message",
+    "pending_decision_kind",
+    "pending_decision_ref",
+    "pending_decision_state_id",
     "join_group_id",
 )
 
@@ -557,37 +566,57 @@ def test_ts03_and_aux01_claim_and_heartbeat_have_exact_durable_images(
     assert _scheduler_events(engine, "token-0") == events_before_heartbeat
 
 
-def test_ts04_and_ts06_sink_redrive_claim_and_recovery_preserve_complete_bundle(
-    engines: tuple[Tier1Engine, Tier1Engine],
-) -> None:
-    engine, _ = engines
-    repo = TokenSchedulerRepository(engine)
+@pytest.fixture
+def redrive_db(tmp_path: Path) -> Iterator[LandscapeDB]:
+    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'redrive.db'}") as db:
+        yield db
+
+
+def test_ts04_and_ts06_sink_redrive_claim_and_recovery_preserve_complete_bundle(redrive_db: LandscapeDB) -> None:
+    engine = redrive_db.engine
+    factory = RecorderFactory(redrive_db)
+    repo = factory.scheduler
     _seed_run_rows_tokens(engine, ("token-0",), leader_worker_id="redriver")
+    leader = leader_token_for(redrive_db, RUN_ID)
+    producer = WorkerMembershipToken(run_id=RUN_ID, worker_id="producer")
+    sink_id = register_test_node(factory.data_flow, RUN_ID, "sink-a", node_type=NodeType.SINK, plugin_name="csv")
+    label = error_edge_label("normalize")
+    edge = factory.data_flow.register_edge("normalize", sink_id, label, RoutingMode.DIVERT, coordination_token=leader)
     original = _enqueue_tokens(repo, ("token-0",))["token-0"]
-    assert (
-        repo.claim_ready(member_token=WorkerMembershipToken(run_id=RUN_ID, worker_id="producer"), lease_owner="producer", lease_seconds=30)
-        is not None
+    assert repo.claim_ready(member_token=producer, lease_owner="producer", lease_seconds=30) is not None
+    # The transform completed before the engine refused its expansion.
+    opener = factory.execution.begin_node_state("token-0", "normalize", 1, {"id": 1}, member_token=producer)
+    factory.execution.complete_node_state(
+        opener.state_id, NodeStateStatus.COMPLETED, member_token=producer, output_data=[{"id": 1}, {"id": 2}], duration_ms=1.0
     )
+    decision = PendingDecisionRef(PendingDecisionKind.EXPANSION_REFUSAL, opener.state_id)
+    message = "Expansion width exceeded"
     repo.mark_pending_sink(
-        member_token=WorkerMembershipToken(run_id=RUN_ID, worker_id="producer"),
+        member_token=producer,
         work_item_id=original.work_item_id,
         row_payload_json=_row_payload_json(),
         sink_name="sink-a",
         outcome=TerminalOutcome.FAILURE.value,
         path=TerminalPath.ON_ERROR_ROUTED.value,
-        error_hash="a" * 16,
-        error_message="sink retry evidence",
+        error_hash=compute_error_hash(message),
+        error_message=message,
+        pending_decision=decision,
         expected_lease_owner="producer",
     )
     pending_row = _work_item_row(engine, "token-0")
     expected_bundle = {name: pending_row[name] for name in _SINK_BUNDLE_COLUMNS}
 
     claimed = repo.claim_pending_sink(
-        coordination_token=CoordinationToken(run_id=RUN_ID, worker_id="redriver", leader_epoch=1), lease_owner="redriver", lease_seconds=30
+        coordination_token=leader,
+        lease_owner="redriver",
+        lease_seconds=30,
+        sink_ids={"sink-a": sink_id},
+        edge_ids={("normalize", label): edge.edge_id},
     )
     _handoff_to_recovery_leader(engine)
 
     assert claimed is not None
+    assert claimed.pending_decision == decision
     assert claimed.status is TokenWorkStatus.LEASED
     assert claimed.work_item_id == original.work_item_id
     assert claimed.attempt == original.attempt

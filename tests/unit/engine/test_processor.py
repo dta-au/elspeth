@@ -39,9 +39,11 @@ from elspeth.contracts.data import PluginSchema as _PermissiveSchema
 from elspeth.contracts.enums import (
     FrameKind,
     NodeStateStatus,
+    RoutingMode,
     TerminalOutcome,
     TerminalPath,
     TriggerType,
+    error_edge_label,
 )
 from elspeth.contracts.errors import (
     AuditIntegrityError,
@@ -54,6 +56,7 @@ from elspeth.contracts.identity import (
     path_expand_group_id,
     path_fork_group_id,
 )
+from elspeth.contracts.pending_decision import PendingDecisionKind
 from elspeth.contracts.results import FailureInfo
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.schema import SchemaConfig
@@ -81,7 +84,6 @@ from elspeth.engine.spans import SpanFactory
 from elspeth.engine.work_items import WorkItem
 from elspeth.plugins.transforms.batch_replicate import BatchReplicateConfig
 from elspeth.testing import make_contract, make_pipeline_row, make_row, make_source_row, make_token_info
-from tests.fixtures.audit_hashing import fake_error_hash
 from tests.fixtures.factories import make_context
 from tests.fixtures.group_lineage import ensure_expand_group_record, ensure_fork_group_record
 from tests.fixtures.landscape import (
@@ -486,6 +488,8 @@ def _make_processor(
     barrier_restore: BarrierJournalRestoreContext | None = None,
     telemetry_manager: Any = None,
     sink_names: frozenset[str] | None = None,
+    sink_ids: dict[str, str] | None = None,
+    max_expand_group_width: int | None = None,
     scheduler: Any = _DEFAULT_SCHEDULER,
     scheduler_lease_owner: str | None = None,
     clock: Any = None,
@@ -644,6 +648,8 @@ def _make_processor(
         payload_store=factory.payload_store,
         telemetry_manager=telemetry_manager,
         sink_names=sink_names,
+        sink_ids=sink_ids,
+        max_expand_group_width=max_expand_group_width,
         scheduler=factory.scheduler if scheduler is _DEFAULT_SCHEDULER else scheduler,
         scheduler_lease_owner=scheduler_lease_owner,
         clock=clock,
@@ -1451,15 +1457,12 @@ class TestDurableSchedulerResumeDrain:
             )
         assert statuses == ["pending_sink"]
 
-    def _seed_parked_on_error_pending_sink(self, *, error_hash: str | None) -> tuple[Any, Any, Any]:
-        """Seed a durable ON_ERROR_ROUTED PENDING_SINK row via production verbs.
-
-        Returns (db, factory, processor) where processor is a fresh leader
-        processor that has not yet drained. The crashed worker remains a
-        distinct registered member; strict recovery identity is the leader
-        identity carried by the coordination token.
-        """
+    def _seed_parked_on_error_pending_sink(
+        self, *, message: str, sink_name: str, mode: ProcessorMode
+    ) -> tuple[LandscapeDB, RecorderFactory, RowProcessor, list[RowResult]]:
+        """Run a real width refusal. Control only its prose before the scheduler parks it."""
         db, factory = _make_factory()
+        leader = leader_coordination_token(factory, "test-run")
         transform_node = NodeID("transform-1")
         factory.data_flow.register_node(
             plugin_name="resume-transform",
@@ -1468,9 +1471,21 @@ class TestDurableSchedulerResumeDrain:
             config={},
             node_id=str(transform_node),
             schema_config=_DYNAMIC_SCHEMA,
-            coordination_token=leader_coordination_token(factory, "test-run"),
+            coordination_token=leader,
         )
-        source_payload = make_row({"value": 42})
+        sink = factory.data_flow.register_node(
+            plugin_name="collect-sink",
+            node_type=NodeType.SINK,
+            plugin_version="1.0",
+            config={},
+            node_id="sink-1",
+            schema_config=_DYNAMIC_SCHEMA,
+            coordination_token=leader,
+        )
+        label = error_edge_label("resume-transform")
+        edge = factory.data_flow.register_edge(transform_node, sink.node_id, label, RoutingMode.DIVERT, coordination_token=leader)
+        contract = _make_contract()
+        source_payload = make_row({"value": 42}, contract=contract)
         row, token = factory.data_flow.create_row_with_token(
             source_node_id="source-0",
             row_index=0,
@@ -1478,7 +1493,7 @@ class TestDurableSchedulerResumeDrain:
             ingest_sequence=0,
             data=source_payload.to_dict(),
             token_id="token-parked",
-            coordination_token=leader_coordination_token(factory, "test-run"),
+            coordination_token=leader,
         )
         factory.scheduler.enqueue_ready(
             token_id=token.token_id,
@@ -1487,48 +1502,51 @@ class TestDurableSchedulerResumeDrain:
             step_index=1,
             ingest_sequence=0,
             row_payload_json=factory.scheduler.serialize_row_payload(source_payload),
-            member_token=leader_coordination_token(factory, "test-run").membership,
+            member_token=leader.membership,
         )
-        _register_test_worker(factory, "crashed-worker")
-        claimed = factory.scheduler.claim_ready(
-            lease_owner="crashed-worker",
-            lease_seconds=300,
-            member_token=member_token_for(factory._db.engine, run_id="test-run", worker_id="crashed-worker"),
+        transform = _make_mock_transform(
+            node_id=transform_node,
+            name="resume-transform",
+            on_success="default",
+            on_error=sink_name,
+            creates_tokens=True,
+            result=TransformResult.success_multi(
+                [make_row({"value": value}, contract=contract) for value in (1, 2)],
+                success_reason={"action": "expand"},
+            ),
         )
-        assert claimed is not None
-        persisted_error_hash = error_hash if error_hash is not None else fake_error_hash("valid-before-corruption")
-        factory.scheduler.mark_pending_sink(
-            work_item_id=claimed.work_item_id,
-            row_payload_json=factory.scheduler.serialize_row_payload(source_payload),
-            sink_name="error_sink",
-            outcome=TerminalOutcome.FAILURE.value,
-            path=TerminalPath.ON_ERROR_ROUTED.value,
-            error_hash=persisted_error_hash,
-            # EMPTY original message: the class where a recomputed replay
-            # hash diverges from the originally-audited one.
-            error_message="",
-            expected_lease_owner="crashed-worker",
-            member_token=member_token_for(factory._db.engine, run_id="test-run", worker_id="crashed-worker"),
-        )
-        if error_hash is None:
-            from sqlalchemy import update
+        transform._on_start_called = True
 
-            from elspeth.core.landscape.schema import token_work_items_table
+        def processor_for(role: ProcessorMode) -> RowProcessor:
+            return _make_processor(
+                factory,
+                node_step_map={NodeID("source-0"): 0, transform_node: 1},
+                node_to_next={NodeID("source-0"): transform_node, transform_node: None},
+                node_to_plugin={transform_node: transform},
+                max_expand_group_width=1,
+                edge_map={(transform_node, label): edge.edge_id},
+                sink_ids={sink_name: sink.node_id},
+                scheduler_lease_owner="crashed-worker" if role is ProcessorMode.FOLLOWER else _TEST_LEADER_WORKER_ID,
+                mode=role,
+            )
 
-            with db.engine.begin() as conn:
-                conn.execute(
-                    update(token_work_items_table)
-                    .where(token_work_items_table.c.work_item_id == claimed.work_item_id)
-                    .values(pending_error_hash=None)
-                )
-        processor = _make_processor(
-            factory,
-            node_step_map={NodeID("source-0"): 0, transform_node: 1},
-            node_to_next={NodeID("source-0"): transform_node, transform_node: None},
-            scheduler=factory.scheduler,
-            scheduler_lease_owner=_TEST_LEADER_WORKER_ID,
+        producer = processor_for(mode)
+        ctx = make_context(
+            landscape=factory.plugin_audit_writer(),
+            member_token=producer._require_member_token() if mode is ProcessorMode.FOLLOWER else None,
+            coordination_token=leader if mode is ProcessorMode.LEADER else None,
         )
-        return db, factory, processor
+        failure = FailureInfo(exception_type="TransformError", message=message)
+        with patch("elspeth.engine.token_traversal.FailureInfo", return_value=failure) as make_failure:
+            results = producer.drain_follower_ready_work(ctx) if mode is ProcessorMode.FOLLOWER else producer.drain_scheduled_work(ctx)
+        make_failure.assert_called_once()
+        assert make_failure.call_args.kwargs["exception_type"] == failure.exception_type
+        assert "expand_width_exceeded" in make_failure.call_args.kwargs["message"]
+        (result,) = results
+        assert result.pending_decision is not None
+        assert result.pending_decision.kind is PendingDecisionKind.EXPANSION_REFUSAL
+        recovery = processor_for(ProcessorMode.LEADER) if mode is ProcessorMode.FOLLOWER else producer
+        return db, factory, recovery, results
 
     def test_pending_sink_replay_preserves_persisted_error_hash(self) -> None:
         """ON_ERROR_ROUTED replay carries the PERSISTED pending_error_hash
@@ -1537,8 +1555,11 @@ class TestDurableSchedulerResumeDrain:
         from elspeth.engine.orchestrator.outcomes import accumulate_row_outcomes
         from elspeth.engine.orchestrator.types import ExecutionCounters
 
-        stored_hash = "deadbeefdeadbeef"
-        _db, _factory, processor = self._seed_parked_on_error_pending_sink(error_hash=stored_hash)
+        stored_hash = compute_error_hash("", exception_type="TransformError")
+        assert stored_hash != compute_error_hash("", exception_type="ResumedPendingSink")
+        _db, _factory, processor, parked = self._seed_parked_on_error_pending_sink(
+            message="", sink_name="error_sink", mode=ProcessorMode.FOLLOWER
+        )
         ctx = make_context(
             landscape=_factory.plugin_audit_writer(),
             coordination_token=leader_coordination_token(_factory, "test-run"),
@@ -1547,6 +1568,8 @@ class TestDurableSchedulerResumeDrain:
         results = processor.drain_scheduled_work(ctx)
 
         assert len(results) == 1
+        assert results[0].pending_decision == parked[0].pending_decision
+        assert results[0].error == FailureInfo(exception_type="ResumedPendingSink", message="")
         assert results[0].authoritative_error_hash == stored_hash
         # And the accumulator prefers it end-to-end: the audit PendingOutcome
         # carries the stored hash, not a recompute of 'ResumedPendingSink'/''.
@@ -1560,7 +1583,20 @@ class TestDurableSchedulerResumeDrain:
     def test_pending_sink_replay_fails_closed_on_missing_error_hash(self) -> None:
         """An ON_ERROR_ROUTED pending sink with no persisted error hash is
         audit corruption — replay must refuse rather than fabricate a hash."""
-        _db, _factory, processor = self._seed_parked_on_error_pending_sink(error_hash=None)
+        from sqlalchemy import update
+
+        from elspeth.core.landscape.schema import token_work_items_table
+
+        db, _factory, processor, parked = self._seed_parked_on_error_pending_sink(
+            message="", sink_name="error_sink", mode=ProcessorMode.FOLLOWER
+        )
+        with db.engine.begin() as conn:
+            changed = conn.execute(
+                update(token_work_items_table)
+                .where(token_work_items_table.c.token_id == parked[0].token.token_id)
+                .values(pending_error_hash=None)
+            )
+            assert changed.rowcount == 1
         ctx = make_context(
             landscape=_factory.plugin_audit_writer(),
             coordination_token=leader_coordination_token(_factory, "test-run"),
@@ -2568,60 +2604,10 @@ class TestDurableSchedulerResumeDrain:
 
     def test_durable_scheduler_on_error_routed_result_marks_pending_sink(self) -> None:
         """ON_ERROR_ROUTED failures are sink-bound until error-sink durability."""
-        db, factory = _make_factory()
-        transform_node = NodeID("transform-1")
-        factory.data_flow.register_node(
-            plugin_name="resume-transform",
-            node_type=NodeType.TRANSFORM,
-            plugin_version="1.0",
-            config={},
-            node_id=str(transform_node),
-            schema_config=_DYNAMIC_SCHEMA,
-            coordination_token=leader_coordination_token(factory, "test-run"),
-        )
-        source_payload = make_row({"value": 45})
-        row, token = factory.data_flow.create_row_with_token(
-            source_node_id="source-0",
-            row_index=0,
-            source_row_index=0,
-            ingest_sequence=0,
-            data=source_payload.to_dict(),
-            token_id="token-on-error-routed",
-            coordination_token=leader_coordination_token(factory, "test-run"),
-        )
-        factory.scheduler.enqueue_ready(
-            token_id=token.token_id,
-            row_id=row.row_id,
-            node_id=str(transform_node),
-            step_index=1,
-            ingest_sequence=0,
-            row_payload_json=factory.scheduler.serialize_row_payload(source_payload),
-            member_token=leader_coordination_token(factory, "test-run").membership,
-        )
-        transform = _make_mock_transform(node_id=str(transform_node), on_success="default", on_error="errors")
-        processor = _make_processor(
-            factory,
-            node_step_map={NodeID("source-0"): 0, transform_node: 1},
-            node_to_next={NodeID("source-0"): transform_node, transform_node: None},
-            node_to_plugin={transform_node: transform},
-            scheduler=factory.scheduler,
-        )
         raw_secret = "https://blob.example/path?sig=ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
-        routed_result = RowResult(
-            token=TokenInfo(row_id=row.row_id, token_id=token.token_id, row_data=source_payload),
-            final_data=source_payload,
-            outcome=TerminalOutcome.FAILURE,
-            path=TerminalPath.ON_ERROR_ROUTED,
-            sink_name="errors",
-            error=FailureInfo(exception_type="TransformError", message=f"provider failed: {raw_secret}"),
+        db, factory, _processor, results = self._seed_parked_on_error_pending_sink(
+            message=f"provider failed: {raw_secret}", sink_name="errors", mode=ProcessorMode.LEADER
         )
-        ctx = make_context(
-            landscape=factory.plugin_audit_writer(),
-            coordination_token=leader_coordination_token(factory, "test-run"),
-        )
-
-        with patch.object(processor, "_process_single_token", return_value=(routed_result, [])):
-            results = processor.drain_scheduled_work(ctx)
 
         assert len(results) == 1
         assert results[0].outcome == TerminalOutcome.FAILURE
@@ -2641,7 +2627,7 @@ class TestDurableSchedulerResumeDrain:
                     token_work_items_table.c.pending_path,
                     token_work_items_table.c.pending_error_message,
                     token_work_items_table.c.row_payload_json,
-                ).where(token_work_items_table.c.token_id == "token-on-error-routed")
+                ).where(token_work_items_table.c.token_id == results[0].token.token_id)
             ).one()
         assert row_state.status == "pending_sink"
         assert row_state.pending_sink_name == "errors"
@@ -2649,7 +2635,7 @@ class TestDurableSchedulerResumeDrain:
         assert row_state.pending_path == TerminalPath.ON_ERROR_ROUTED.value
         assert row_state.pending_error_message == "<redacted-secret>"
         assert raw_secret not in row_state.pending_error_message
-        assert factory.scheduler.deserialize_row_payload(row_state.row_payload_json).to_dict() == source_payload.to_dict()
+        assert factory.scheduler.deserialize_row_payload(row_state.row_payload_json).to_dict() == {"value": 42}
 
     def test_durable_scheduler_tuple_failure_for_claimed_token_marks_work_failed(self) -> None:
         """Tuple results must classify the claimed token, not fall through to terminal."""
@@ -4011,7 +3997,13 @@ class TestReadyEmissionEnqueueParity:
         # revisited rather than silently desync the reconciliation contract.
         # Epoch 35 flip: tri-column lineage retirement (31 -> 28).
         # WS4 Task 6: collector_name cursor column (28 -> 29).
-        assert len(values_from_emission) == 29
+        # A READY item has no pending sink decision (29 -> 32).
+        assert len(values_from_emission) == 32
+        for values in (values_from_emission, values_from_enqueue):
+            assert values["pending_decision_kind"] is None
+            assert values["pending_decision_ref"] is None
+            assert values["pending_decision_state_id"] is None
+        assert scheduled.pending_decision is None
 
         # Spot-check the per-flavor derived keys so a failure localizes.
         if flavor == "coalesce_cursor":

@@ -118,9 +118,10 @@ Preserve the old store and provision a new epoch-83 Sessions store.
 There is no migration.
 
 ELSPETH refuses epoch-51 Landscape stores, including those from 0.8.20.
-It also refuses epoch-52 stores from earlier 0.8.21 builds.
-Preserve the old Landscape store and provision a new epoch-53 Landscape store.
-Epoch 53 adds the payload ledger. Keep the old payload store with its
+It also refuses epoch-52 and epoch-53 stores from earlier 0.8.21 builds.
+Preserve the old Landscape store and provision a new epoch-54 Landscape store.
+Epoch 54 records which decision routed a failed row to a sink.
+Epoch 53 introduced the payload ledger. Keep the old payload store with its
 original database and use a fresh, empty payload directory for the new one.
 Old share links stop working and library entries do not carry over.
 Finish pending audit exports with the earlier application and retain it to

@@ -149,6 +149,7 @@ from elspeth.contracts.errors import (
     TransformSuccessReason,
 )
 from elspeth.contracts.generation import MalformedGenerationError
+from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecisionRef
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.results import FailureInfo, failed_barrier_group_results
 from elspeth.contracts.scheduler import (
@@ -446,6 +447,7 @@ class RowProcessor:
         branch_to_sink: dict[BranchName, SinkName] | None = None,
         unbound_branch_first_node: dict[BranchName, NodeID] | None = None,
         sink_names: frozenset[str] | None = None,
+        sink_ids: Mapping[str, str] | None = None,
         coalesce_on_success_map: dict[CoalesceName, str] | None = None,
         barrier_restore: BarrierJournalRestoreContext | None = None,
         barrier_restore_reads: BarrierRestoreReadModel | None = None,
@@ -503,6 +505,7 @@ class RowProcessor:
                 exactly one ordinary downstream transform/gate, pure fan-out.
             sink_names: Set of valid sink names for route resolution validation.
                 If None, sink validation on jump-target resolution is skipped.
+            sink_ids: Registered sink node identities for pending delivery checks.
             coalesce_on_success_map: Map of coalesce_name -> terminal sink_name
                 for COALESCED outcomes produced at terminal coalesce points
             barrier_restore: Resume-only inputs for the journal-based barrier
@@ -926,6 +929,8 @@ class RowProcessor:
             live_barrier_holds=self._live_barrier_holds,
             pending_group_losses=self._pending_group_losses,
             work_prevented=self._work_prevented,
+            sink_ids={} if sink_ids is None else dict(sink_ids),
+            edge_ids={(str(node), label): edge for (node, label), edge in _edge_map.items()},
         )
         # Component 4 (c49): the DAG token-traversal state machine. Holds only a
         # back-reference and resolves processor seams at call time, so tests that
@@ -1313,6 +1318,7 @@ class RowProcessor:
                 quarantine_error_hash=disposition.recorded_reason.digest[:16],
             )
             return discarded_results
+        decision = PendingDecisionRef(PendingDecisionKind.BATCH, disposition.batch_id)
         results = tuple(
             RowResult(
                 token=token,
@@ -1321,6 +1327,7 @@ class RowProcessor:
                 path=TerminalPath.ON_ERROR_ROUTED,
                 sink_name=disposition.on_error,
                 error=failure,
+                pending_decision=decision,
             )
             for token in disposition.buffered_tokens
         )
@@ -2290,7 +2297,8 @@ class RowProcessor:
         # error-result branch. Here the guard already auto-failed the state on
         # exception exit, so recording happens after completion by design —
         # the helper is sequencing-agnostic.
-        recorded = record_transform_error_with_routing(
+        recorded, decision = record_transform_error_with_routing(
+            decision_kind=PendingDecisionKind.TRANSFORM_EXCEPTION,
             ctx=ctx,
             execution=self._execution,
             error_edge_ids=self._error_edge_ids,
@@ -2304,6 +2312,7 @@ class RowProcessor:
 
         result = TransformResult.error(recorded.reason, retryable=retryable)
         result.recorded_reason = recorded
+        result.pending_decision = decision
         return result, token, on_error
 
     def _convert_contract_violation_to_error_result(
@@ -2349,7 +2358,8 @@ class RowProcessor:
         error_details = exc.to_transform_error_reason()
         if ctx.rejected_attempts:
             error_details["rejected_attempts"] = list(ctx.rejected_attempts)
-        recorded = record_transform_error_with_routing(
+        recorded, decision = record_transform_error_with_routing(
+            decision_kind=PendingDecisionKind.TRANSFORM_EXCEPTION,
             ctx=ctx,
             execution=self._execution,
             error_edge_ids=self._error_edge_ids,
@@ -2363,6 +2373,7 @@ class RowProcessor:
 
         result = TransformResult.error(recorded.reason, retryable=False)
         result.recorded_reason = recorded
+        result.pending_decision = decision
         return result, token, on_error
 
     def _record_pre_attempt_shutdown_state(
@@ -4252,6 +4263,7 @@ class RowProcessor:
             path=result.path.value,
             error_hash=scheduler_error_hash(result),
             error_message=scheduler_error_message(result),
+            pending_decision=result.pending_decision,
             row_id=token.row_id,
             node_id=None,
             step_index=self._scheduler_step_index(None),

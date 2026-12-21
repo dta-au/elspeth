@@ -19,6 +19,7 @@ from tests.helpers.tree_gate import iter_gate_sources
 _ROOT = Path(__file__).resolve().parents[3] / "src" / "elspeth"
 _LANDSCAPE = "elspeth.core.landscape"
 _SERIALIZATION = f"{_LANDSCAPE}.data_flow.serialization"
+_RECORDED = "elspeth.contracts.recorded_error"
 _FIELDS = {"error_json", "error_details_json"}
 _READERS = {"read_node_error", "read_transform_verdict", "decode_recorded_json", "restore_recorded_reason"}
 _NODE = "node_states_table.c.error_json"
@@ -26,6 +27,8 @@ _TRANSFORM = "transform_errors_table.c.error_details_json"
 _STATES = "select(node_states_table)"
 _ERRORS = "select(transform_errors_table)"
 _RESTORE = "core/landscape/scheduler/restore_read_model.py:BarrierRestoreReadModel."
+_PENDING_ROUTING = "core/landscape/scheduler/pending_routing.py:"
+_PENDING_TRANSFORM = "core/landscape/scheduler/pending_transform.py:"
 _STATE_REPO = "core/landscape/execution/node_states.py:NodeStateRepository."
 _QUERY = "core/landscape/query_repository.py:QueryRepository."
 _EXPORT = "core/landscape/export_read_model.py:ConnectionBoundExportReadModel."
@@ -79,6 +82,36 @@ _REVIEWED = {
         "row.error_details_json",
     ),
     "engine/processor.py:RowProcessor._prepare_recorded_aggregation_failure": ("restore_recorded_reason(verdict.reason_json)",),
+    # Pending sink claims check the original producer before restoring the parked verdict.
+    # Gate and quarantine errors are ExecutionErrors. A refused expansion has no failed state.
+    _PENDING_ROUTING + "pending_producer_states": ("s.error_json",),
+    _PENDING_ROUTING + "_gate_digest": (f"{_RECORDED}.decode_recorded_json(row.config_json)",),
+    _PENDING_ROUTING + "_check_decision": (
+        "row.error_json",
+        "row.error_json",
+        "row.error_json",
+        f"{_RECORDED}.read_node_error(row.error_json)",
+    ),
+    _PENDING_TRANSFORM + "_row_producers": ("errors.error_details_json", "row.error_details_json"),
+    _PENDING_TRANSFORM + "_batch_producers": (
+        "e.error_details_json",
+        "row.error_details_json",
+        "row.error_details_json",
+        "row.error_details_json",
+    ),
+    _PENDING_TRANSFORM + "_check_converted_exception": ("read_node_error(text)",),
+    _PENDING_TRANSFORM + "validate_pending_transforms": (
+        "read_transform_verdict(producer.text)",
+        "row.error_json",
+        "row.error_json",
+        "row.error_json",
+    ),
+    "engine/scheduler_drain.py:SchedulerDrainCoordinator.row_result_from_pending_sink": (
+        "restore_recorded_reason(scheduled.pending_error_message)",
+    ),
+    # The Landscape facade itself calls the same contract decoder for restored and newly recorded text.
+    "core/landscape/data_flow/serialization.py:restore_recorded_reason": (f"{_RECORDED}.read_transform_verdict(text)",),
+    "core/landscape/data_flow/serialization.py:recorded_text": (f"{_RECORDED}.read_transform_verdict(text)",),
     "engine/orchestrator/source_replay.py:_quarantine_details": (
         "source_failure.error_json",
         "source_failure.error_json",
@@ -220,8 +253,11 @@ class _Reads(ast.NodeVisitor):
     def visit_Call(self, node: ast.Call) -> None:
         name = self.resolve(node.func)
         owner, _, method = name.rpartition(".")
-        if owner == _SERIALIZATION and method in _READERS and len(node.args) == 1:
-            self.record(f"{method}({ast.unparse(node.args[0])})")
+        if owner in {_SERIALIZATION, _RECORDED} and method in _READERS:
+            # Keep direct contract imports distinguishable from the reviewed Landscape re-exports.
+            reader = name if owner == _RECORDED else method
+            arguments = ", ".join(ast.unparse(arg) for arg in (*node.args, *node.keywords))
+            self.record(f"{reader}({arguments})")
         elif method == "select":
             for arg in node.args:
                 table = self.resolve(arg).split(".")[-1]
@@ -260,12 +296,16 @@ def test_added_error_reader_requires_review(expression: str) -> None:
     assert sum(_scan("other.py", tree).values()) == 1
 
 
-def test_unchanged_projection_cannot_lose_its_decoder() -> None:
-    source = f"from {_SERIALIZATION} import read_node_error as decode\ndef read(row): return decode(row.error_json)"
+@pytest.mark.parametrize("owner,reader", [(_SERIALIZATION, "read_node_error"), (_RECORDED, f"{_RECORDED}.read_node_error")])
+def test_unchanged_projection_cannot_lose_its_decoder(owner: str, reader: str) -> None:
+    source = f"from {owner} import read_node_error as decode\ndef read(row): return decode(row.error_json)"
     original = _scan("other.py", ast.parse(source))
-    assert original == Counter({("other.py:read", "row.error_json"): 1, ("other.py:read", "read_node_error(row.error_json)"): 1})
+    assert original == Counter({("other.py:read", "row.error_json"): 1, ("other.py:read", f"{reader}(row.error_json)"): 1})
     assert _scan("other.py", ast.parse(source.replace("decode(row.error_json)", "row.error_json"))) != original
-    assert _scan("other.py", ast.parse(source.replace(_SERIALIZATION, "unrelated"))) != original
+    assert _scan("other.py", ast.parse(source.replace(owner, "unrelated"))) != original
+    other_owner = _SERIALIZATION if owner == _RECORDED else _RECORDED
+    assert _scan("other.py", ast.parse(source.replace(owner, other_owner))) != original
+    assert _scan("other.py", ast.parse(source.replace("decode(row.error_json)", "decode(row.error_json, extra=True)"))) != original
     assert _scan("other.py", ast.parse(source.replace("read(row)", "read(row, decode)"))) != original
     assert _scan("other.py", ast.parse(source.replace("return decode", "raw = row.error_json; return decode"))) != original
 

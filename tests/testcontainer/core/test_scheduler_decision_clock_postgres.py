@@ -15,6 +15,7 @@ from tests.helpers.postgres_target import postgres_test_target
 from tests.testcontainer.core.test_scheduler_lease_eviction_postgres import _enqueue_ready_item, _seed
 
 from elspeth.contracts.coordination import WorkerMembershipToken
+from elspeth.contracts.enums import TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import SchedulerLeaseLostError
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.core.landscape.database import LandscapeDB
@@ -119,17 +120,19 @@ def test_issuance_uses_fresh_time_after_actual_item_lock(postgres_url: str, verb
         repo = TokenSchedulerRepository(db.engine)
         member = WorkerMembershipToken(run_id=run_id, worker_id="worker")
         if verb == "pending_sink":
-            with db.engine.begin() as conn:
-                conn.execute(
-                    update(token_work_items_table)
-                    .where(token_work_items_table.c.work_item_id == item.work_item_id)
-                    .values(
-                        status="pending_sink",
-                        pending_sink_name="output",
-                        pending_outcome="success",
-                        pending_path="default_flow",
-                    )
-                )
+            producer = repo.claim_ready(member_token=member, lease_owner="worker", lease_seconds=60)
+            assert producer is not None and producer.work_item_id == item.work_item_id
+            repo.mark_pending_sink(
+                member_token=member,
+                work_item_id=producer.work_item_id,
+                expected_lease_owner=member.worker_id,
+                row_payload_json=producer.row_payload_json,
+                sink_name="output",
+                outcome=TerminalOutcome.SUCCESS.value,
+                path=TerminalPath.DEFAULT_FLOW.value,
+                error_hash=None,
+                error_message=None,
+            )
             operation = partial(
                 repo.claim_pending_sink, coordination_token=authority, lease_owner="leader", lease_seconds=_ISSUED_LEASE_SECONDS
             )
@@ -154,6 +157,9 @@ def test_issuance_uses_fresh_time_after_actual_item_lock(postgres_url: str, verb
                 .one()
             )
             expiry = persisted["lease_expires_at"]
+            assert persisted["pending_decision_kind"] is None
+            assert persisted["pending_decision_ref"] is None
+            assert persisted["pending_decision_state_id"] is None
             assert expiry >= released_at + timedelta(seconds=_ISSUED_LEASE_SECONDS - 0.1), "item wait consumed the newly issued lease"
             assert expiry == persisted["updated_at"] + timedelta(seconds=_ISSUED_LEASE_SECONDS)
             if verb == "heartbeat":

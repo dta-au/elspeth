@@ -84,6 +84,7 @@ from elspeth.contracts.errors import (
 )
 from elspeth.contracts.events import EngineSpanCompleted, EngineSpanName, EngineSpanStatus
 from elspeth.contracts.limiter_wait import LimiterWaitClock
+from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecisionRef
 from elspeth.contracts.results import ArtifactDescriptor
 from elspeth.contracts.schema_contract import OutputFieldDeclaration, PipelineRow, SchemaContract
 from elspeth.contracts.types import NodeID
@@ -840,6 +841,7 @@ class TestTransformExecutor:
 
         assert result.status == "error"
         assert error_sink == "quarantine_sink"
+        assert result.pending_decision == PendingDecisionRef(PendingDecisionKind.TRANSFORM_ERROR, "error_001", "state_001")
         # Token is unchanged on error
         assert updated_token is token
 
@@ -954,7 +956,12 @@ class TestTransformExecutor:
         ctx.landscape = factory.execution
 
         order: list[str] = []
-        ctx.record_transform_error = lambda **kwargs: order.append("transform_error")  # type: ignore[method-assign]
+
+        def record_error(**kwargs: object) -> str:
+            order.append("transform_error")
+            return "error_001"
+
+        factory.execution.record_transform_error.side_effect = record_error
         factory.execution.record_routing_event.side_effect = lambda **kwargs: order.append("routing_event")
         factory.execution.complete_node_state.side_effect = lambda **kwargs: order.append("complete_node_state")
 
@@ -1102,13 +1109,13 @@ class TestTransformExecutor:
             reason={"reason": "api_error"},
         )
         token = _make_token()
-        ctx = make_context()
-        ctx.record_transform_error = _CallRecorder()  # type: ignore[method-assign]
+        ctx = make_context(token=token)
+        ctx.landscape = factory.execution
 
         executor.execute_transform(transform, token, ctx, attempt=0)
 
         # Both must be recorded
-        ctx.record_transform_error.assert_called_once()
+        factory.execution.record_transform_error.assert_called_once()
         factory.execution.record_routing_event.assert_called_once()
         assert factory.execution.record_routing_event.call_args[1]["mode"] == RoutingMode.DIVERT
 
@@ -1946,11 +1953,11 @@ class TestRecordTransformErrorWithRouting:
         factory = _make_factory()
         transform = _make_transform(on_error=on_error)
         token = _make_token()
-        ctx = make_context()
-        recorded: list[dict[str, object]] = []
-        ctx.record_transform_error = lambda **kwargs: recorded.append(kwargs)  # type: ignore[method-assign]
+        ctx = make_context(token=token)
+        ctx.landscape = factory.execution
 
         record_transform_error_with_routing(
+            decision_kind=PendingDecisionKind.TRANSFORM_ERROR,
             ctx=ctx,
             execution=factory.execution,
             error_edge_ids={NodeID("node_1"): "edge-err-1"},
@@ -1961,7 +1968,7 @@ class TestRecordTransformErrorWithRouting:
             error_details={"reason": "network_error", "error": "boom"},
             on_error=on_error,
         )
-        return recorded, factory.execution
+        return [call.kwargs for call in factory.execution.record_transform_error.call_args_list], factory.execution
 
     def test_dict_and_pipeline_row_rows_canonicalize_identically(self) -> None:
         """The executor passes a dict, the processor a PipelineRow — the
@@ -1998,13 +2005,13 @@ class TestRecordTransformErrorWithRouting:
         factory = _make_factory()
         transform = _make_transform(on_error="error_sink")
         token = _make_token()
-        ctx = make_context()
-        recorded: list[dict[str, object]] = []
-        ctx.record_transform_error = lambda **kwargs: recorded.append(kwargs)  # type: ignore[method-assign]
+        ctx = make_context(token=token)
+        ctx.landscape = factory.execution
         raw_secret = "https://blob.example/path?sig=ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
         api_key = "FAKE_TOKEN_PLACEHOLDER"
 
         record_transform_error_with_routing(
+            decision_kind=PendingDecisionKind.TRANSFORM_ERROR,
             ctx=ctx,
             execution=factory.execution,
             error_edge_ids={NodeID("node_1"): "edge-err-1"},
@@ -2025,8 +2032,8 @@ class TestRecordTransformErrorWithRouting:
             on_error="error_sink",
         )
 
-        assert len(recorded) == 1
-        transform_error_details = recorded[0]["error_details"]
+        factory.execution.record_transform_error.assert_called_once()
+        transform_error_details = factory.execution.record_transform_error.call_args.kwargs["error_details"]
         routing_reason = factory.execution.record_routing_event.call_args.kwargs["reason"]
         assert transform_error_details == {
             "reason": "api_error",
@@ -2055,6 +2062,7 @@ class TestRecordTransformErrorWithRouting:
 
         with pytest.raises(OrchestrationInvariantError, match="state_id is required"):
             record_transform_error_with_routing(
+                decision_kind=PendingDecisionKind.TRANSFORM_ERROR,
                 ctx=ctx,
                 execution=factory.execution,
                 error_edge_ids={NodeID("node_1"): "edge-err-1"},

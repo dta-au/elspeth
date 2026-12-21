@@ -14,9 +14,11 @@ from sqlalchemy import select
 from sqlalchemy.engine import Connection, RowMapping
 
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, WorkerMembershipToken
-from elspeth.contracts.enums import TerminalOutcome, TerminalPath
+from elspeth.contracts.enums import RoutingMode, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError, RunWorkerEvictedError
+from elspeth.contracts.hashing import is_lower_sha256_hex
 from elspeth.contracts.identity import LineageFrame
+from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecisionRef
 from elspeth.contracts.scheduler import BarrierEmission, SchedulerEventType, SourceIngestSpec, TokenWorkItem, TokenWorkStatus
 from elspeth.core.landscape.database import Tier1Engine
 from elspeth.core.landscape.database_clock import read_landscape_transaction_time
@@ -559,6 +561,13 @@ class SchedulerQueueRepository:
             )
         if divert_event.event.state_id != source_state_id:
             raise AuditIntegrityError("Quarantine ingest DIVERT event does not belong to the source state it records")
+        if divert_event.event.mode is not RoutingMode.DIVERT or pending_sink.pending_decision != PendingDecisionRef(
+            PendingDecisionKind.SOURCE_QUARANTINE, divert_event.event.event_id
+        ):
+            raise AuditIntegrityError("Quarantine ingest pending decision does not identify the source DIVERT event")
+        source_reason_hash = divert_event.event.reason_hash
+        if not is_lower_sha256_hex(source_reason_hash):
+            raise AuditIntegrityError("Quarantine ingest DIVERT event requires a valid reason hash")
         run_id = coordination_token.run_id
         # Rejected external data may need repr serialization and has no runnable consumers.
         with leader_payload_preparation(
@@ -603,6 +612,7 @@ class SchedulerQueueRepository:
                 conn,
                 run_id=run_id,
                 emission=pending_sink,
+                source_reason_hash=source_reason_hash,
                 parked_lease_owner=coordination_token.worker_id,
             )
             self._payloads.publish_on(conn, prepared_scheduler, work_item=parked)
@@ -614,6 +624,7 @@ class SchedulerQueueRepository:
         *,
         run_id: str,
         emission: BarrierEmission,
+        source_reason_hash: str,
         parked_lease_owner: str,
     ) -> RowMapping:
         """Insert the born-parked PENDING_SINK handoff of a source-quarantined row, and its event, on ``conn``.
@@ -628,7 +639,7 @@ class SchedulerQueueRepository:
             conn,
             run_id=run_id,
             emission=emission,
-            context={"reason": "source_quarantine_ingest"},
+            context={"reason": "source_quarantine_ingest", "source_reason_hash": source_reason_hash},
             database_now=read_landscape_transaction_time(conn),
             parked_lease_owner=parked_lease_owner,
             refusal_prefix=f"Source-quarantine ingest for run_id={run_id!r}",

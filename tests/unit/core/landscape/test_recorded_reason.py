@@ -430,6 +430,19 @@ def test_audit_consumers_require_the_owned_valid_verdict(consumer: str, corrupti
             FailureInfo.from_recorded(altered)
 
 
+def test_recorded_context_requires_a_single_transform_error_source() -> None:
+    carrier = audit.record_transform_reason({"reason": "batch_failed"})
+    with pytest.raises(AuditIntegrityError, match="recorded context"):
+        contract_errors.ExecutionError(
+            exception="Failed", exception_type="TransformError", phase="collector_flush", context={}, recorded_reason=carrier
+        )
+    with pytest.raises(AuditIntegrityError, match="recorded context"):
+        contract_errors.ExecutionError(exception="Failed", exception_type="RoutingError", recorded_reason=carrier)
+    absent: Any = None
+    with pytest.raises(AuditIntegrityError):
+        contract_errors.ExecutionError.from_recorded(absent, exception="Failed", phase="collector_flush")
+
+
 def test_execution_context_is_the_frozen_recorded_verdict() -> None:
     carrier = audit.record_transform_reason({"reason": "batch_failed", "response": {"password": "synthetic", "nested": [1, 2]}})
     error = contract_errors.ExecutionError.from_recorded(carrier, exception="Access token=synthetic", phase="collector_flush")

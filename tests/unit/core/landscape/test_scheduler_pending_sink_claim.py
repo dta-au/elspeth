@@ -7,13 +7,13 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
-from sqlalchemy import event, insert, select, update
+from sqlalchemy import delete, event, insert, select, update
 
 from elspeth.contracts import NodeType, TerminalOutcome, TerminalPath
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
-from elspeth.contracts.scheduler import TokenWorkItem, TokenWorkStatus
+from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkItem, TokenWorkStatus
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.core.landscape.database import LandscapeDB, Tier1Engine
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
@@ -82,6 +82,8 @@ def pending_sink() -> Iterator[tuple[Tier1Engine, TokenSchedulerRepository, str,
                 "pending_path": TerminalPath.ON_ERROR_ROUTED.value,
                 "pending_error_hash": None,
                 "pending_error_message": "boom",
+                "pending_decision_kind": "batch",
+                "pending_decision_ref": "batch-1",
             },
             id="on-error-missing-error-hash",
         ),
@@ -91,6 +93,8 @@ def pending_sink() -> Iterator[tuple[Tier1Engine, TokenSchedulerRepository, str,
                 "pending_path": TerminalPath.ON_ERROR_ROUTED.value,
                 "pending_error_hash": "a" * 16,
                 "pending_error_message": None,
+                "pending_decision_kind": "batch",
+                "pending_decision_ref": "batch-1",
             },
             id="on-error-missing-error-message",
         ),
@@ -152,15 +156,6 @@ def test_claim_pending_sink_rejects_incomplete_bundle_without_mutation(
         ),
         pytest.param(
             {
-                "pending_outcome": TerminalOutcome.FAILURE.value,
-                "pending_path": TerminalPath.ON_ERROR_ROUTED.value,
-                "pending_error_hash": "a" * 16,
-                "pending_error_message": "boom",
-            },
-            id="on-error-routed",
-        ),
-        pytest.param(
-            {
                 "pending_outcome": TerminalOutcome.SUCCESS.value,
                 "pending_path": TerminalPath.COALESCED.value,
                 "pending_error_hash": None,
@@ -199,8 +194,38 @@ def test_claim_pending_sink_accepts_complete_legal_bundle(
         assert _BUNDLE_FIELD_READERS[field_name](claimed) == expected, field_name
 
 
+@pytest.mark.parametrize("corruption", ["missing", "duplicate", "context", "identity"])
+def test_claim_requires_one_intact_original_park(
+    pending_sink: tuple[Tier1Engine, TokenSchedulerRepository, str, str], corruption: str
+) -> None:
+    engine, repo, work_item_id, _ = pending_sink
+    events = scheduler_events_table
+    original = (events.c.work_item_id == work_item_id) & (events.c.event_type == SchedulerEventType.MARK_PENDING_SINK.value)
+    with engine.begin() as conn:
+        row = dict(conn.execute(select(events).where(original)).mappings().one())
+        if corruption == "missing":
+            conn.execute(delete(events).where(original))
+        elif corruption == "duplicate":
+            del row["seq"]
+            conn.execute(insert(events).values(**row))
+        elif corruption == "context":
+            conn.execute(update(events).where(original).values(context_json='{"pending_decision_sha256":"changed"}'))
+        else:
+            conn.execute(update(events).where(original).values(event_id="b" * 64))
+    before = _durable_image(engine, work_item_id)
+    with pytest.raises(AuditIntegrityError):
+        repo.claim_pending_sink(
+            coordination_token=CoordinationToken(run_id=RUN_ID, worker_id="redrive-worker", leader_epoch=1),
+            lease_owner="redrive-worker",
+            lease_seconds=30,
+        )
+    assert _durable_image(engine, work_item_id) == before
+
+
+@pytest.mark.parametrize("damage", ["incomplete", "failure-substitution"])
 def test_claim_pending_sink_update_rechecks_bundle_atomically(
     pending_sink: tuple[Tier1Engine, TokenSchedulerRepository, str, str],
+    damage: str,
 ) -> None:
     engine, repo, work_item_id, _payload = pending_sink
     before = _durable_image(engine, work_item_id)
@@ -211,13 +236,22 @@ def test_claim_pending_sink_update_rechecks_bundle_atomically(
         if injected or not statement.lstrip().upper().startswith("UPDATE TOKEN_WORK_ITEMS"):
             return
         injected.append(True)
+        if damage == "failure-substitution":
+            cursor.execute(
+                "UPDATE token_work_items SET pending_outcome='failure', pending_path='on_error_routed', "
+                "pending_error_hash='aaaaaaaaaaaaaaaa', pending_error_message='boom', "
+                "pending_decision_kind='batch', pending_decision_ref='batch-1' WHERE work_item_id = ?",
+                (work_item_id,),
+            )
+            return
         cursor.execute(
             "UPDATE token_work_items SET pending_sink_name = NULL WHERE work_item_id = ?",
             (work_item_id,),
         )
 
     try:
-        with pytest.raises(AuditIntegrityError, match="complete durable sink bundle"):
+        expected = "complete durable sink bundle" if damage == "incomplete" else "pending sink decision"
+        with pytest.raises(AuditIntegrityError, match=expected):
             repo.claim_pending_sink(
                 coordination_token=CoordinationToken(run_id=RUN_ID, worker_id="redrive-worker", leader_epoch=1),
                 lease_owner="redrive-worker",

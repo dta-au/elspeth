@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 from elspeth.contracts import FailureInfo, GateResult, TokenInfo
 from elspeth.contracts.enums import RoutingKind, RoutingMode
+from elspeth.contracts.pending_decision import PendingDecisionRef
 from elspeth.contracts.types import NodeID
 
 
@@ -46,6 +47,7 @@ class GateOutcome:
     next_node_id: NodeID | None = None
     discarded: bool = False
     error: FailureInfo | None = None
+    pending_decision: PendingDecisionRef | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "child_tokens", tuple(self.child_tokens))

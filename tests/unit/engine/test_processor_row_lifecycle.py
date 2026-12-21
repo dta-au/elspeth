@@ -26,9 +26,11 @@ from elspeth.contracts.engine import CommittedAggregationOutputReceipt
 from elspeth.contracts.enums import (
     BatchStatus,
     NodeStateStatus,
+    RoutingMode,
     TerminalOutcome,
     TerminalPath,
     TriggerType,
+    error_edge_label,
 )
 from elspeth.contracts.errors import (
     AuditIntegrityError,
@@ -39,6 +41,7 @@ from elspeth.contracts.errors import (
     SourceGuaranteedFieldsViolation,
     TransformErrorReason,
 )
+from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecisionRef
 from elspeth.contracts.scheduler import BarrierTerminalOutcomeSpec, SourceIngestSpec
 from elspeth.contracts.types import CoalesceName, CollectorName, NodeID
 from elspeth.core.canonical import canonical_json
@@ -65,6 +68,7 @@ from tests.fixtures.landscape import (
     age_barrier_hold,
     landscape_database_now,
     leader_coordination_token,
+    register_test_node,
 )
 from tests.unit.engine.test_processor import (
     _DYNAMIC_SCHEMA,
@@ -2144,39 +2148,46 @@ class TestProcessRowSingleTransform:
         ROUTED_ON_ERROR outcome (rows_routed_failure), distinct from the
         gate route_to_sink MOVE which uses ROUTED (rows_routed_success).
         """
-        transform = _make_mock_transform(on_error="errors")
-        _db, factory, processor = self._setup(transform)
-        source_row = _make_source_row()
-        ctx = make_context(
-            landscape=factory.plugin_audit_writer(),
-            coordination_token=leader_coordination_token(factory, "test-run"),
+        _db, factory = _make_factory()
+        leader = leader_coordination_token(factory, "test-run")
+        transform = _make_mock_transform(
+            on_error="errors",
+            result=TransformResult.error({"reason": "validation_failed"}, retryable=False),
+        )
+        transform._on_start_called = True
+        source = NodeID("source-0")
+        node = NodeID(transform.node_id)
+        register_test_node(factory.data_flow, "test-run", node, plugin_name=transform.name)
+        sink = register_test_node(factory.data_flow, "test-run", "error-sink", node_type=NodeType.SINK, plugin_name="csv")
+        label = error_edge_label(transform.name)
+        edge = factory.data_flow.register_edge(node, sink, label, RoutingMode.DIVERT, coordination_token=leader)
+        processor = _make_processor(
+            factory,
+            node_step_map={source: 0, node: 1},
+            node_to_next={source: node, node: None},
+            node_to_plugin={node: transform},
+            edge_map={(node, label): edge.edge_id},
+            sink_ids={"errors": sink},
+            sink_names=frozenset({"errors"}),
         )
 
-        error_result = TransformResult.error(
-            {"reason": "test_error"},
-            retryable=False,
+        results = processor.process_row(
+            row_index=0,
+            source_row=_make_source_row(),
+            transforms=[transform],
+            ctx=make_context(landscape=factory.plugin_audit_writer(), coordination_token=leader),
+            source_row_index=0,
+            ingest_sequence=0,
         )
-
-        def executor_side_effect(*, transform, token, ctx, attempt=0):
-            return (error_result, token, "errors")
-
-        with patch.object(
-            processor._transform_executor,
-            "execute_transform",
-            side_effect=executor_side_effect,
-        ):
-            results = processor.process_row(
-                row_index=0,
-                source_row=source_row,
-                transforms=[transform],
-                ctx=ctx,
-                source_row_index=0,
-                ingest_sequence=0,
-            )
 
         assert len(results) == 1
         _assert_outcome_pair(results[0], TerminalOutcome.FAILURE, TerminalPath.ON_ERROR_ROUTED)
         assert results[0].sink_name == "errors"
+        (error,) = factory.data_flow.get_transform_errors_for_run("test-run")
+        (route,) = factory.query.get_all_routing_events_for_run("test-run")
+        assert route.mode is RoutingMode.DIVERT
+        assert route.edge_id == edge.edge_id
+        assert results[0].pending_decision == PendingDecisionRef(PendingDecisionKind.TRANSFORM_ERROR, error.error_id, route.state_id)
 
     def test_max_retries_exceeded_returns_failed(self) -> None:
         """MaxRetriesExceeded → FAILED outcome."""

@@ -30,6 +30,8 @@ from sqlalchemy import (
     and_,
     event,
     false,
+    func,
+    literal,
     or_,
     select,
     text,
@@ -39,6 +41,7 @@ from sqlalchemy.sql.compiler import SQLCompiler
 
 from elspeth.contracts.enums import CollectorGroupFailureReason, FrameKind, TerminalOutcome, TerminalPath
 from elspeth.contracts.payload_identity import PayloadHolderKind, PayloadRunMode
+from elspeth.contracts.pending_decision import PendingDecisionKind
 from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkStatus
 from elspeth.contracts.types import NODE_ID_MAX_LENGTH
 from elspeth.core.schema_identity import create_schema_identity_table
@@ -507,7 +510,9 @@ def _optional_enum_in_check(column_name: str, enum_type: type[StrEnum]) -> str:
 #        Requeue events are indexed by run, token and previous attempt.
 #   53 → the payload ledger and durable journal offsets require a new
 #        Landscape and matching payload store.
-SQLITE_SCHEMA_EPOCH = 53
+#   54 → pending sink failures retain the producing decision through
+#        terminalization. Earlier stores cannot identify it unambiguously.
+SQLITE_SCHEMA_EPOCH = 54
 
 schema_identity_table = create_schema_identity_table(metadata)
 
@@ -2728,6 +2733,11 @@ token_work_items_table = Table(
     Column("pending_path", String(64)),
     Column("pending_error_hash", String(64)),
     Column("pending_error_message", Text),
+    # The reference names an error, batch, routing event or expansion state.
+    # Only a transform error also needs the state of the producing attempt.
+    Column("pending_decision_kind", String(32)),
+    Column("pending_decision_ref", String(64)),
+    Column("pending_decision_state_id", String(64)),
     Column("join_group_id", String(128)),
     # Epoch 35: the token's typed lineage path (outermost first), serialized by
     # contracts.identity.lineage_path_to_json. The journal is authoritative for
@@ -2818,6 +2828,66 @@ Index(
 )
 
 
+def _pending_decision_clause(*, postgres: bool = False) -> ColumnElement[bool]:
+    """Bind a decision to its error path independently of the item's lease or terminal status.
+
+    CHECK accepts UNKNOWN, so every nullable discriminator needs an explicit
+    presence test. PostgreSQL reflects trim as btrim on varchar columns.
+    """
+    c = token_work_items_table.c
+    kind, ref, state = c.pending_decision_kind, c.pending_decision_ref, c.pending_decision_state_id
+    path = c.pending_path
+    routed = TerminalPath.ON_ERROR_ROUTED.value
+    quarantine = TerminalPath.QUARANTINED_AT_SOURCE.value
+    # Batch terminalization uses executemany, which requires fixed binds
+    # instead of the expanding parameter produced by IN over plain strings.
+    routed_without_state = (
+        literal(PendingDecisionKind.BATCH.value),
+        literal(PendingDecisionKind.GATE_DIVERT.value),
+        literal(PendingDecisionKind.EXPANSION_REFUSAL.value),
+    )
+    trim = func.btrim if postgres else func.trim
+    # Keep simple terms at both ends. PostgreSQL reflection strips a
+    # leading '(' and trailing ')' even when they belong to separate groups.
+    return or_(
+        and_(
+            kind.is_(None),
+            ref.is_(None),
+            state.is_(None),
+            or_(path.is_(None), and_(path != routed, path != quarantine)),
+        ),
+        and_(
+            path.is_not(None),
+            c.pending_outcome.is_not(None),
+            c.pending_outcome == TerminalOutcome.FAILURE.value,
+            kind.is_not(None),
+            ref.is_not(None),
+            func.length(trim(ref)) > 0,
+            or_(
+                and_(
+                    path == routed,
+                    kind.in_((literal(PendingDecisionKind.TRANSFORM_ERROR.value), literal(PendingDecisionKind.TRANSFORM_EXCEPTION.value))),
+                    func.length(ref) <= 32,
+                    state.is_not(None),
+                    func.length(trim(state)) > 0,
+                    func.length(state) <= 64,
+                ),
+                and_(path == routed, kind.in_(routed_without_state), state.is_(None)),
+                and_(path == quarantine, kind == PendingDecisionKind.SOURCE_QUARANTINE.value, state.is_(None)),
+            ),
+            func.length(ref) <= 64,
+        ),
+    )
+
+
+for _dialect in ("sqlite", "postgresql"):
+    token_work_items_table.append_constraint(
+        CheckConstraint(_pending_decision_clause(postgres=_dialect == "postgresql"), name="ck_token_work_items_pending_decision").ddl_if(
+            dialect=_dialect
+        )
+    )
+
+
 def pending_sink_bundle_clause() -> ColumnElement[bool]:
     """Return the complete durable sink-redrive subtype predicate.
 
@@ -2843,6 +2913,7 @@ def pending_sink_bundle_clause() -> ColumnElement[bool]:
         token_work_items_table.c.pending_error_message.is_(None),
     )
     return and_(
+        _pending_decision_clause(),
         token_work_items_table.c.row_payload_json != "",
         token_work_items_table.c.pending_sink_name.is_not(None),
         token_work_items_table.c.pending_sink_name != "",

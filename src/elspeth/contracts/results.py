@@ -37,6 +37,7 @@ from elspeth.contracts.errors import (
     TransformSuccessReason,
 )
 from elspeth.contracts.identity import TokenInfo
+from elspeth.contracts.pending_decision import PendingDecisionRef
 from elspeth.contracts.recorded_error import checked_verdict
 from elspeth.contracts.routing import RoutingAction
 from elspeth.contracts.schema_contract import SchemaContract
@@ -277,7 +278,11 @@ class FailureInfo:
             object.__setattr__(self, "message", scrub_text_for_audit(self.message))
         else:
             checked_verdict(_recorded)
-            if self.exception_type != "TransformError" or type(self.message) is not str or self.message != _recorded.text:
+            if (
+                self.exception_type not in ("TransformError", "ResumedPendingSink")
+                or type(self.message) is not str
+                or self.message != _recorded.text
+            ):
                 raise AuditIntegrityError("Failure message does not match the recorded verdict")
         if self.last_error is not None:
             object.__setattr__(self, "last_error", scrub_text_for_audit(self.last_error))
@@ -288,6 +293,13 @@ class FailureInfo:
         if type(carrier) is not RecordedReason:
             raise AuditIntegrityError("Expected an owned recorded transform reason")
         return cls(exception_type="TransformError", message=carrier.text, _recorded=carrier)
+
+    @classmethod
+    def from_resumed_recorded(cls, carrier: RecordedReason) -> FailureInfo:
+        """Keep the original verdict byte-for-byte while indicating a re-drive."""
+        if type(carrier) is not RecordedReason:
+            raise AuditIntegrityError("Expected an owned recorded transform reason")
+        return cls(exception_type="ResumedPendingSink", message=carrier.text, _recorded=carrier)
 
     @classmethod
     def from_max_retries_exceeded(cls, e: MaxRetriesExceeded) -> FailureInfo:
@@ -336,6 +348,8 @@ class TransformResult:
 
     # Audit fields - set by executor, not by plugin
     recorded_reason: RecordedReason | None = field(default=None, init=False, repr=False)
+    pending_decision: PendingDecisionRef | None = field(default=None, init=False, repr=False)
+    opener_state_id: str | None = field(default=None, init=False, repr=False)
     input_hash: str | None = field(default=None, repr=False)
     output_hash: str | None = field(default=None, repr=False)
     duration_ms: float | None = field(default=None, repr=False)
@@ -644,6 +658,7 @@ class RowResult:
     error: FailureInfo | None = None
     scheduler_pending_sink: bool = False
     authoritative_error_hash: str | None = None
+    pending_decision: PendingDecisionRef | None = None
     join_group_id: str | None = None
     counts_failed_barrier: bool = False
 
