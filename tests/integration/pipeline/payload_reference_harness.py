@@ -111,6 +111,17 @@ class PayloadPipeline:
         with closing(self.database()) as db:
             return RunPayloadContext.stage(db, root=self.root / "payloads", run_id=f"seed-{uuid4().hex}").store.store(content)
 
+    def lose_refusals(self) -> int:
+        """Damage the audit record: remove the recorded decisions, and leave the schema as it was."""
+        name = "trg_payload_audit_events_delete"
+        with closing(self.database()) as db, db.write_connection() as conn:
+            trigger = conn.exec_driver_sql("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?", (name,)).scalar_one()
+            conn.exec_driver_sql(f"DROP TRIGGER {name}")
+            events = payload_audit_events_table
+            lost = conn.execute(events.delete().where(events.c.operation_id.startswith("refuse:"))).rowcount
+            conn.exec_driver_sql(trigger)
+        return lost
+
     def run(self) -> Result:
         return CliRunner().invoke(app, ["--no-dotenv", "run", "-s", str(self.settings), "--execute"])
 

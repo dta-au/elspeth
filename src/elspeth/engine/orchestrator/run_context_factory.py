@@ -32,7 +32,7 @@ from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.types import NodeID
 from elspeth.core.payload_ledger.plugin_access import PluginPayloadStore
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
-from elspeth.core.replay_payload_store import SourceBoundPayloadStore, collect_source_payload_refs
+from elspeth.core.replay_payload_store import SourceBoundPayloadStore, SourceRefusals, collect_source_payload_refs
 from elspeth.engine.orchestrator.call_mode_session import AuditedCallModeSession
 from elspeth.engine.orchestrator.cleanup import cleanup_plugins, plugin_node_scope
 from elspeth.engine.orchestrator.graph_wiring import assign_plugin_node_ids
@@ -197,7 +197,7 @@ class RunContextFactory:
                 source_refs=refs.input_refs,
                 output_refs=refs.output_refs,
                 existence_refs=refs.existence_refs,
-                refused_refs=refs.refused_refs,
+                refusals=SourceRefusals(payload_store, source_run_id) if isinstance(payload_store, RunPayloadStore) else None,
             )
             if self._call_mode_session_factory is None:
                 if coordination_token is None:

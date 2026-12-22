@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -27,9 +28,11 @@ from elspeth.contracts.pdf_render import PDF_RENDER_FORMAT, PDF_RENDER_RETIRED_F
 from elspeth.contracts.row_data import CallDataState, RowDataState
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.core.checkpoint.serialization import checkpoint_loads
+from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.schema import payload_associations_table as associations
 from elspeth.core.landscape.schema import payload_obligations_table as obligations
 from elspeth.core.landscape.schema import payload_publications_table as publications
+from elspeth.core.landscape.schema import rows_table
 from elspeth.core.landscape.schema import runs_table as runs
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_ledger.rejections import refused_references_on
@@ -50,7 +53,6 @@ class SourcePayloadRefs:
     input_refs: frozenset[str]
     output_refs: frozenset[str]
     existence_refs: frozenset[str]
-    refused_refs: frozenset[str]
 
 
 def _audited_ref(value: object, *, location: str) -> str:
@@ -160,7 +162,7 @@ def _require_declaration(
         consistent = not manifest.rejections and not refused
     else:
         manifest.require_row_reads()
-        consistent = not refused or _source_refusals(store, source_run_id, row_id, refused) == refused
+        consistent = not refused or _source_refusals(store, source_run_id, (row_id,), refused) == refused
     if not consistent or not recorded <= expected:
         raise AuditIntegrityError(f"Source payload dependencies disagree with {table} publication {key}")
     for entry in manifest.entries:
@@ -169,8 +171,8 @@ def _require_declaration(
     return refused
 
 
-def _source_refusals(store: RunPayloadStore, source_run_id: str, row_id: str, refs: frozenset[str]) -> frozenset[str]:
-    """Read the source RUN's own recorded decisions for this row."""
+def _source_refusals(store: RunPayloadStore, source_run_id: str, row_ids: Collection[str], refs: Collection[str]) -> frozenset[str]:
+    """Return the digests that the source RUN refused for any of its own rows."""
     with store.db.read_only_connection() as conn:
         generation = conn.scalar(select(runs.c.payload_generation).where(runs.c.run_id == source_run_id))
         if generation is None:
@@ -179,9 +181,44 @@ def _source_refusals(store: RunPayloadStore, source_run_id: str, row_id: str, re
             conn,
             namespace=store.binding.namespace,
             holder=HolderKey(PayloadHolderKind.RUN, source_run_id, generation),
-            references=[(row_id, ref) for ref in sorted(refs)],
+            references=[(row_id, ref) for row_id in row_ids for ref in sorted(refs)],
         )
     return frozenset(ref for _, ref in found)
+
+
+class SourceRefusals:
+    """Look up the source run's decision for the row that a replayed row repeats.
+
+    The two runs give one source row different IDs. Its source node and its
+    position in that source are the same in both.
+    """
+
+    def __init__(self, store: RunPayloadStore, source_run_id: str) -> None:
+        self._store = store
+        self._source_run_id = source_run_id
+
+    def refused(self, row_ids: tuple[str, ...], content_hash: str) -> bool:
+        if not row_ids:
+            return False
+        current, source = rows_table.alias("current_rows"), rows_table.alias("source_rows")
+        same_row = and_(
+            source.c.run_id == self._source_run_id,
+            source.c.source_node_id == current.c.source_node_id,
+            source.c.source_row_index == current.c.source_row_index,
+        )
+        with self._store.db.read_only_connection() as conn:
+            source_rows = [
+                row_id
+                for chunk in bind_budget_chunks(row_ids)
+                for row_id in conn.scalars(
+                    select(source.c.row_id)
+                    .join_from(current, source, same_row)
+                    .where(current.c.run_id == self._store.run_id, current.c.row_id.in_(chunk))
+                )
+            ]
+        if len(source_rows) != len(row_ids):
+            raise AuditIntegrityError("A replayed row has no matching row in the source run")
+        return bool(_source_refusals(self._store, self._source_run_id, source_rows, (content_hash,)))
 
 
 def _pdf_outputs(
@@ -270,11 +307,9 @@ def collect_source_payload_refs(
     inputs: set[str] = set()
     multipart: set[str] = set()
     outputs: set[str] = set()
-    refused: set[str] = set()
 
     def record_inputs(table: str, key: str, direct: str, row_id: str, manifest: DependencyManifest) -> None:
         absent = _require_declaration(source_store, source_run_id, table, key, manifest, direct=frozenset({direct}), row_id=row_id)
-        refused.update(absent)
         for entry in manifest.entries:
             if entry.sha256 in absent:
                 continue
@@ -369,7 +404,6 @@ def collect_source_payload_refs(
         input_refs=frozenset(inputs | multipart),
         output_refs=frozenset(outputs),
         existence_refs=existence_refs,
-        refused_refs=frozenset(refused),
     )
 
 
@@ -385,11 +419,11 @@ class SourceBoundPayloadStore:
         source_refs: Collection[str],
         output_refs: Collection[str] = (),
         existence_refs: Collection[str] = (),
-        refused_refs: Collection[str] = (),
+        refusals: SourceRefusals | None = None,
     ) -> None:
         if mode not in (RunMode.REPLAY, RunMode.VERIFY):
             raise ValueError("SourceBoundPayloadStore requires replay or verify mode")
-        for ref in (*source_refs, *output_refs, *existence_refs, *refused_refs):
+        for ref in (*source_refs, *output_refs, *existence_refs):
             if type(ref) is not str or _HASH.fullmatch(ref) is None:
                 raise ValueError("Source-run payload reference is not a SHA-256 hash")
         self._mode = mode
@@ -398,15 +432,29 @@ class SourceBoundPayloadStore:
         self._source_refs = frozenset(source_refs)
         self._output_refs = frozenset(output_refs)
         self._existence_refs = frozenset(existence_refs)
-        self._refused_refs = frozenset(refused_refs)
+        self._refusals = refusals
+        self._row_ids: tuple[str, ...] = ()
+
+    @contextmanager
+    def reading_rows(self, row_ids: tuple[str, ...]) -> Iterator[None]:
+        """Scope reads to the rows of one plugin call. A plugin's own threads share the scope."""
+        previous, self._row_ids = self._row_ids, row_ids
+        try:
+            yield
+        finally:
+            self._row_ids = previous
+
+    def _refused(self, content_hash: str) -> bool:
+        return self._refusals is not None and self._refusals.refused(self._row_ids, content_hash)
 
     def _require_source_ref(self, content_hash: str) -> None:
-        """A reference that the source run could not read is the same miss again, not foreign evidence."""
-        if content_hash in self._source_refs:
-            return
-        if content_hash in self._refused_refs or _HASH.fullmatch(content_hash) is None:
+        """A reference that the source run refused for this row is the same miss again, not foreign evidence."""
+        if _HASH.fullmatch(content_hash) is None:
             raise PayloadNotFoundError(content_hash or "(empty reference)")
-        raise IntegrityError("Payload reference is absent from source-run audit evidence")
+        if self._refused(content_hash):
+            raise PayloadNotFoundError(content_hash)
+        if content_hash not in self._source_refs:
+            raise IntegrityError("Payload reference is absent from source-run audit evidence")
 
     def retrieve(self, content_hash: str) -> bytes:
         self._require_source_ref(content_hash)
@@ -468,7 +516,8 @@ class SourceBoundPayloadStore:
         return self._current_store.store(content)
 
     def exists(self, content_hash: str) -> bool:
-        return (content_hash in self._source_refs or content_hash in self._existence_refs) and self._source_store.exists(content_hash)
+        known = content_hash in self._source_refs or content_hash in self._existence_refs
+        return known and not self._refused(content_hash) and self._source_store.exists(content_hash)
 
     def delete(self, content_hash: str) -> bool:
         raise IntegrityError("A replay/verify run cannot delete payload evidence")

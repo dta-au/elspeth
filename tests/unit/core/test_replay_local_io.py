@@ -16,13 +16,13 @@ from elspeth.contracts.audit import NodeStateCompleted, NodeStateFailed
 from elspeth.contracts.enums import CallStatus, CallType, NodeStateStatus, NodeType, RunMode
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json
-from elspeth.contracts.payload_store import IntegrityError
+from elspeth.contracts.payload_store import IntegrityError, PayloadNotFoundError
 from elspeth.contracts.row_data import CallDataResult, CallDataState, RowDataResult, RowDataState
 from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.core.checkpoint.serialization import checkpoint_dumps
 from elspeth.core.config import resolve_config
 from elspeth.core.dag import ExecutionGraph
-from elspeth.core.replay_payload_store import SourceBoundPayloadStore, collect_source_payload_refs
+from elspeth.core.replay_payload_store import SourceBoundPayloadStore, SourceRefusals, collect_source_payload_refs
 from elspeth.core.template_materialization import TemplateFileError, TemplateOptionMaterializer
 from elspeth.plugins.transforms.blob_csv_expand import BlobCSVExpand
 from elspeth.plugins.transforms.blob_json_expand import BlobJSONExpand
@@ -167,6 +167,38 @@ def test_payload_corruption_and_verify_drift_fail_closed() -> None:
         store.retrieve(content_hash)
 
 
+class _RefusedForOneRow(SourceRefusals):
+    def __init__(self, row_id: str, ref: str) -> None:
+        self._refusal = (row_id, ref)
+
+    def refused(self, row_ids: tuple[str, ...], content_hash: str) -> bool:
+        return any((row_id, content_hash) == self._refusal for row_id in row_ids)
+
+
+def test_refused_reference_is_missing_only_while_its_own_row_is_read() -> None:
+    content = b"registered between two rows"
+    ref = hashlib.sha256(content).hexdigest()
+    source = _MemoryStore({ref: content})
+    store = SourceBoundPayloadStore(
+        mode=RunMode.REPLAY, source_store=source, current_store=_MemoryStore(), source_refs=(ref,), refusals=_RefusedForOneRow("early", ref)
+    )
+    for rows in (("early",), ("late", "early")):
+        with store.reading_rows(rows):
+            assert not store.exists(ref)
+            with pytest.raises(PayloadNotFoundError):
+                store.retrieve(ref)
+            with pytest.raises(PayloadNotFoundError):
+                store.retrieve_bounded(ref, max_bytes=100)
+    assert source.reads == []
+    with store.reading_rows(("late",)):
+        assert store.exists(ref)
+        assert store.retrieve(ref) == store.retrieve_bounded(ref, max_bytes=100) == content
+    for malformed in ("", "not-a-digest"):
+        assert not store.exists(malformed)
+        with pytest.raises(PayloadNotFoundError):
+            store.retrieve(malformed)
+
+
 def test_replay_output_store_requires_exact_retained_source_bytes() -> None:
     content = b"archived processed response"
     content_hash = hashlib.sha256(content).hexdigest()
@@ -265,7 +297,9 @@ def test_payload_collector_binds_row_token_and_pdf_receipt_refs() -> None:
         iter_rows_for_run=lambda run_id: [[SimpleNamespace(row_id="source-row", source_node_id="input", source_row_index=0)]],
         get_row_data=lambda row_id: RowDataResult(state=RowDataState.AVAILABLE, data={"blob_ref": source_ref, "unrelated_hash": "f" * 64}),
         get_all_tokens_for_run=lambda run_id: [
-            SimpleNamespace(token_id="token", token_data_ref=token_ref, step_in_pipeline=graph.get_node_step_map()["expand"])
+            SimpleNamespace(
+                token_id="token", row_id="source-row", token_data_ref=token_ref, step_in_pipeline=graph.get_node_step_map()["expand"]
+            )
         ],
         get_all_node_states_for_run=lambda run_id: [state],
         get_all_calls_for_run=lambda run_id: [
@@ -321,7 +355,9 @@ def test_payload_collector_reads_blob_ref_from_token_envelope() -> None:
         query=SimpleNamespace(
             iter_rows_for_run=lambda _run_id: [],
             get_all_tokens_for_run=lambda _run_id: [
-                SimpleNamespace(token_id="child", token_data_ref=token_ref, step_in_pipeline=graph.get_node_step_map()["expand"])
+                SimpleNamespace(
+                    token_id="child", row_id="row", token_data_ref=token_ref, step_in_pipeline=graph.get_node_step_map()["expand"]
+                )
             ],
             get_all_node_states_for_run=lambda _run_id: [],
             get_all_calls_for_run=lambda _run_id: [],
@@ -333,7 +369,9 @@ def test_payload_collector_reads_blob_ref_from_token_envelope() -> None:
 
     assert refs.input_refs == {ref}
 
-    factory.query.get_all_tokens_for_run = lambda _: [SimpleNamespace(token_id="child", token_data_ref=token_ref, step_in_pipeline=900)]
+    factory.query.get_all_tokens_for_run = lambda _: [
+        SimpleNamespace(token_id="child", row_id="row", token_data_ref=token_ref, step_in_pipeline=900)
+    ]
     with pytest.raises(AuditIntegrityError, match="step"):
         collect_source_payload_refs(factory, "source-run", source_store=store, graph=graph)
 

@@ -1203,6 +1203,7 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("SourceBoundPayloadStore.store", "store", "self._current_store.store(content)"),
         ("SourceBoundPayloadStore.exists", "exists", "self._source_store.exists(content_hash)"),
         ("_source_refusals", "construct value", "store: RunPayloadStore"),
+        ("SourceRefusals.__init__", "construct value", "store: RunPayloadStore"),
     ),
     "core/retention/purge.py": (
         ("", "import", "elspeth.core.payload_ledger.executor.PurgeQualification"),
@@ -1233,7 +1234,11 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("_load_depends_on", "filesystem", "settings_path.open(encoding='utf-8')"),
         ("_hash_settings_file", "filesystem", "path.open(encoding='utf-8')"),
     ),
-    "engine/executors/payload_scope.py": (("payload_row_scope", "alias", "store = ctx.payload_store"),),
+    "engine/executors/payload_scope.py": (
+        ("payload_row_scope", "alias", "store = ctx.payload_store"),
+        ("", "import", "elspeth.core.replay_payload_store.SourceBoundPayloadStore"),
+        ("payload_row_scope", "construct value", "(PluginPayloadStore, SourceBoundPayloadStore)"),
+    ),
     "engine/executors/sink_disposition_reason.py": (
         ("resolve_sink_disposition_reason", "store", "factory.payload_store.retrieve(event.reason_ref)"),
         ("", "import", "elspeth.core.payload_ledger.runtime.RunPayloadStore"),
@@ -1374,16 +1379,19 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("RunContextFactory.initialize_run_context", "argument", "isinstance[0] = payload_store"),
         ("RunContextFactory.initialize_run_context", "construct value", "isinstance(payload_store, RunPayloadStore)"),
         ("RunContextFactory.initialize_run_context", "argument", "PluginPayloadStore[0] = payload_store"),
+        ("RunContextFactory.initialize_run_context", "argument", "isinstance[0] = payload_store"),
+        ("RunContextFactory.initialize_run_context", "construct value", "isinstance(payload_store, RunPayloadStore)"),
         (
             "RunContextFactory.initialize_run_context",
             "bind",
-            "plugin_payload_store = SourceBoundPayloadStore(mode=runtime_mode.mode, source_store=payload_store, current_store=payload_store, source_refs=refs.input_refs, output_refs=refs.output_refs, existence_refs=refs.existence_refs, refused_refs=refs.refused_refs)",
+            "plugin_payload_store = SourceBoundPayloadStore(mode=runtime_mode.mode, source_store=payload_store, current_store=payload_store, source_refs=refs.input_refs, output_refs=refs.output_refs, existence_refs=refs.existence_refs, refusals=SourceRefusals(payload_store, source_run_id) if isinstance(payload_store, RunPayloadStore) else None)",
         ),
         (
             "RunContextFactory.initialize_run_context",
             "construct",
-            "SourceBoundPayloadStore(mode=runtime_mode.mode, source_store=payload_store, current_store=payload_store, source_refs=refs.input_refs, output_refs=refs.output_refs, existence_refs=refs.existence_refs, refused_refs=refs.refused_refs)",
+            "SourceBoundPayloadStore(mode=runtime_mode.mode, source_store=payload_store, current_store=payload_store, source_refs=refs.input_refs, output_refs=refs.output_refs, existence_refs=refs.existence_refs, refusals=SourceRefusals(payload_store, source_run_id) if isinstance(payload_store, RunPayloadStore) else None)",
         ),
+        ("RunContextFactory.initialize_run_context", "argument", "SourceRefusals[0] = payload_store"),
     ),
     "engine/orchestrator/run_lifecycle.py": (
         ("", "import", "elspeth.core.payload_ledger.runtime.RunPayloadContext"),
