@@ -281,6 +281,7 @@ class TestConstructorErrorEdgeMap:
             node_id=str(agg_node),
             schema_config=_DYNAMIC_SCHEMA,
             coordination_token=leader_coordination_token(factory, "test-run"),
+            sequence=1,
         )
         batch = factory.execution.create_batch(
             aggregation_node_id=str(agg_node),
@@ -515,7 +516,7 @@ class TestConstructorErrorEdgeMap:
         )
 
     @staticmethod
-    def _register_aggregation_node(factory: RecorderFactory, agg_node: NodeID) -> None:
+    def _register_aggregation_node(factory: RecorderFactory, agg_node: NodeID, *, sequence: int = 1) -> None:
         factory.data_flow.register_node(
             plugin_name="agg-transform",
             node_type=NodeType.AGGREGATION,
@@ -524,6 +525,7 @@ class TestConstructorErrorEdgeMap:
             node_id=str(agg_node),
             schema_config=_DYNAMIC_SCHEMA,
             coordination_token=leader_coordination_token(factory, "test-run"),
+            sequence=sequence,
         )
 
     @staticmethod
@@ -743,7 +745,7 @@ class TestConstructorErrorEdgeMap:
         agg_node = NodeID("agg-1")
         other_node = NodeID("agg-2")
         self._register_aggregation_node(factory, agg_node)
-        self._register_aggregation_node(factory, other_node)
+        self._register_aggregation_node(factory, other_node, sequence=2)
         own_batch = factory.execution.create_batch(
             aggregation_node_id=str(agg_node),
             coordination_token=leader_coordination_token(factory, "test-run"),

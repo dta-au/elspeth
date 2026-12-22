@@ -12,7 +12,8 @@ the message.
 
 from __future__ import annotations
 
-from typing import Any, Protocol
+from collections.abc import Callable
+from typing import Any, TypedDict
 
 from sqlalchemy import Engine, event
 from sqlalchemy.exc import DBAPIError
@@ -22,10 +23,10 @@ class SessionNotOpened(Exception):
     """Set as the cause of a psycopg2 connect error that came before a credential was judged."""
 
 
-class _ConnectOptions(Protocol):
-    """The one use made of the connect arguments that SQLAlchemy hands to a ``do_connect`` listener."""
+class _ConnectOptions(TypedDict, total=False):
+    """The one option of a psycopg2 connect that is set here; the others pass through unread."""
 
-    def setdefault(self, key: str, default: Any, /) -> Any: ...
+    connection_factory: Callable[..., Any]
 
 
 def _unjudged(link: Any) -> bool:

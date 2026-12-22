@@ -18301,7 +18301,7 @@ _REVIEWED_REGISTRY_MODULES = {
     # here. Reviewed: a connect error with no statement counts only when the failed connection reports
     # no backend, no password used and none asked for; psycopg2 reads that at connect, psycopg from
     # the error. A change to the rule needs a new review of what the heartbeat and a ledger step repeat.
-    "src/elspeth/core/landscape/refused_sessions.py": "843b9fac0321a1f4e18c4ce49f99442daf299bf34ebfc8d901a457e71187a9ad",
+    "src/elspeth/core/landscape/refused_sessions.py": "5edc90c980c377f318534c7184bc579ea10ef3c2cfc67dee678644c8f9dfc35b",
 }
 
 
