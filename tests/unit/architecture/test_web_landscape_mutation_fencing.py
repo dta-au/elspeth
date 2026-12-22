@@ -23134,7 +23134,7 @@ def _durable_phase_owner(body: ast.AST, resolver: _Resolver) -> ast.FunctionDef 
     """
     if not isinstance(body, ast.FunctionDef) or body.decorator_list:
         return None
-    owner = getattr(body, "_landscape_parent", None)
+    owner = next(_ancestors(body), None)
     if not isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)) or body not in owner.body:
         return None
     arguments = body.args
@@ -23170,8 +23170,9 @@ def _durable_phase_owner(body: ast.AST, resolver: _Resolver) -> ast.FunctionDef 
     ]
     if len(named) != 1 or rebound or not isinstance(named[0].ctx, ast.Load):
         return None
-    keyword = getattr(named[0], "_landscape_parent", None)
-    phase = getattr(keyword, "_landscape_parent", None)
+    parents = _ancestors(named[0])
+    keyword = next(parents, None)
+    phase = next(parents, None)
     if (
         not isinstance(keyword, ast.keyword)
         or keyword.arg != "body"
