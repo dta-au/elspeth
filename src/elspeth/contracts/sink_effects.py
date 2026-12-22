@@ -771,6 +771,7 @@ class SinkEffectAttemptRefusal:
             raise TypeError("Member refusal requires exact transport measurements")
         evidence = self.member_timing.admission_failure(refusal)
         object.__setattr__(self, "evidence", _freeze_bounded_evidence(evidence, "member refusal"))
+        freeze_fields(self, "evidence")
         object.__setattr__(self, "latency_ms", self.member_timing.latency_ms)
 
 

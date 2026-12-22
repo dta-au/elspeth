@@ -51,6 +51,7 @@ from elspeth.engine.executors.batch_contract_validation import (
 )
 from elspeth.engine.executors.evidence_limit import bounded_success_reason_json
 from elspeth.engine.executors.non_canonical_output import non_canonical_output_violation
+from elspeth.engine.executors.payload_scope import payload_row_scope
 from elspeth.engine.executors.state_guard import NodeStateGuard, render_exception_message
 from elspeth.engine.journal_restore import AggregationJournalRestorer
 from elspeth.engine.spans import SpanFactory
@@ -832,6 +833,7 @@ class AggregationExecutor:
                 batch_token_ids=batch_token_ids,
                 aggregation_batch=window.batch_context(batch_id=batch_id, trigger_type=trigger_type),
             ),
+            payload_row_scope(ctx, snapshot.buffered_tokens),
         ):
             # Track whether the batch was finalized (COMPLETED or FAILED).
             # Used by the outer except to decide whether to fail the batch.

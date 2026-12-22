@@ -67,6 +67,7 @@ from elspeth.engine.executors.declared_input_miss import classify_declared_input
 from elspeth.engine.executors.declared_output_types import verify_produced_output_types
 from elspeth.engine.executors.evidence_limit import require_bounded_evidence
 from elspeth.engine.executors.non_canonical_output import non_canonical_output_violation, output_validation_violation
+from elspeth.engine.executors.payload_scope import payload_row_scope
 from elspeth.engine.executors.state_guard import NodeStateGuard
 from elspeth.engine.spans import SpanFactory
 
@@ -926,13 +927,16 @@ class TransformExecutor:
             # shared context is reused across plugin calls, so these fields
             # must restore even when transform execution or post-processing
             # raises.
-            with plugin_context_scope(
-                ctx,
-                state_id=guard.state_id,
-                operation_id=None,
-                node_id=node_id,
-                contract=token.row_data.contract,
-                token=token,
+            with (
+                plugin_context_scope(
+                    ctx,
+                    state_id=guard.state_id,
+                    operation_id=None,
+                    node_id=node_id,
+                    contract=token.row_data.contract,
+                    token=token,
+                ),
+                payload_row_scope(ctx, (token,)),
             ):
                 start = time.perf_counter()
                 try:

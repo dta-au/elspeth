@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
@@ -26,7 +27,6 @@ from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import AggregationMemberAction
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.node_state_context import AggregationFlushContext
-from elspeth.contracts.payload_dependencies import PayloadDependencyError
 from elspeth.contracts.payload_identity import PayloadAuthorityError
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
@@ -60,6 +60,7 @@ from elspeth.core.landscape.schema import (
     coalesce_effects_table,
     payload_acquisitions_table,
     payload_associations_table,
+    payload_audit_events_table,
     payload_declarations_table,
     payload_publications_table,
     sink_effect_attempts_table,
@@ -388,14 +389,37 @@ class ResultPayloadCases:
         with pytest.raises(PayloadPublicationDiscrepancy):
             result_payloads.hold_barrier_output(store, node_id=path.value, digest=ref, token_id=child, coalesce_effect_id=effect_id)
 
-    def test_aggregation_dependency_refusal_precedes_completion(self, writer: _Writer) -> None:
+    @pytest.mark.parametrize("registered_later", [False, True])
+    def test_aggregation_completes_with_a_refused_reference(self, writer: _Writer, registered_later: bool) -> None:
+        late = b"registered after the batch"
+        absent = sha256(late).hexdigest()
         writer.start_batch()
-        with pytest.raises(PayloadDependencyError):
-            writer.complete(writer.factory, "malformed")
-        assert writer.factory.execution.get_node_state("flush").status is NodeStateStatus.OPEN
-        assert writer.factory.execution.get_batch(_BATCH).status is BatchStatus.EXECUTING
+        writer.complete(writer.factory, absent)
+        if registered_later:
+            assert writer.store.store(late) == absent
+        # A retry recovers the same receipt. It neither adopts the bytes nor refuses them again.
+        writer.complete(writer.factory, absent)
         with writer.db.connection() as conn:
-            assert conn.execute(select(aggregation_result_outputs_table)).all() == []
+            outputs = conn.execute(select(aggregation_result_outputs_table)).all()
+            fields = conn.scalars(
+                select(payload_associations_table.c.field_name)
+                .join(
+                    payload_publications_table, payload_publications_table.c.publication_id == payload_associations_table.c.publication_id
+                )
+                .where(payload_publications_table.c.owner_table == "aggregation_result_outputs")
+            ).all()
+            decision = conn.execute(
+                select(payload_audit_events_table).where(payload_audit_events_table.c.operation_id.startswith("refuse:"))
+            ).one()
+        assert len(outputs) == 2 and fields == ["token_data_ref"] * 2
+        assert decision.sha256 == absent
+        cold = RunPayloadStore.resume(writer.db, binding=writer.store.binding, token=writer.leader, dependencies=writer.store.dependencies)
+        proof = result_payloads.hold_barrier_output(
+            cold, node_id="aggregate", digest=outputs[1].token_data_ref, aggregation_slot=(_BATCH, outputs[1].ordinal)
+        )
+        proof.require_dependencies(PipelineRow({"blob_ref": absent}, _CONTRACT))
+        with pytest.raises(PayloadPublicationDiscrepancy):
+            proof.require_dependencies(PipelineRow({"blob_ref": sha256(b"never refused").hexdigest()}, _CONTRACT))
 
     @pytest.mark.parametrize("sink", [False, True], ids=["aggregation", "sink"])
     def test_agreement_with_stored_role_is_required_before_owner_commit(self, writer: _Writer, sink: bool) -> None:

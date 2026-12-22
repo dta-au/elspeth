@@ -1,11 +1,13 @@
 """Finite sink reserve facts and adversarial read-dependency controls."""
 
 import ast
+import hashlib
 from collections import Counter
 from pathlib import Path
 
 import pytest
 
+from elspeth_lints.core.ast_dump import stable_ast_dump
 from tests.unit.architecture import test_web_landscape_mutation_fencing as fencing
 
 ROOT = Path(__file__).parents[3]
@@ -193,6 +195,70 @@ def test_sink_receipt_refuses_changed_authority_or_membership(sink_units: tuple[
     changed = _changed_unit(sink_units, COORDINATOR, before, after)
     failures, _ = fencing._reserve_sink_effect_disjoint_receipts(changed)
     assert failures == ["sink-effect owner source shape changed SinkEffectCoordinator"]
+
+
+FRESH_CALL = "                result = sink.reconcile_fresh_member_effect(plan, member, effect_input, attempt_ctx)\n"
+
+
+def _failures_with_accepted_digest(changed: tuple[fencing.SourceUnit, ...], monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    owner = fencing._reserve_node_at(next(unit for unit in changed if unit.path == COORDINATOR), "SinkEffectCoordinator")
+    digest = hashlib.sha256(stable_ast_dump(owner).encode()).hexdigest()
+    monkeypatch.setitem(fencing._reserve_SINK_OWNER_DIGESTS, "SinkEffectCoordinator", digest)
+    failures, _ = fencing._reserve_sink_effect_disjoint_receipts(changed)
+    return failures
+
+
+@pytest.mark.parametrize(
+    ("planted", "expected"),
+    (
+        ("", None),
+        ("                call = sink.reconcile_fresh_member_effect\n", "repository or sink use changed _reconcile_member"),
+        ("                self._effects.reserve(None)\n", "repository or sink use changed _reconcile_member"),
+        ("                lost = self._effects.mark_response_lost\n", "repository or sink use changed _reconcile_member"),
+        ('                lost = getattr(self._effects, "mark_response_lost")\n', "repository or sink use changed _reconcile_member"),
+        ("                self._factory.execution.complete_operation(None)\n", "repository or sink use changed _reconcile_member"),
+        ("                sink.reconcile_member_effect = sink.reconcile_fresh_member_effect\n", "member is replaced _reconcile_member"),
+        ("                self._effects = foreign\n", "member is replaced _reconcile_member"),
+        ("                sink = foreign\n", "receiver is aliased or replaced _reconcile_member"),
+        ("                owner = self\n", "receiver is aliased or replaced _reconcile_member"),
+        ("                self.__dict__['_effects'].finalize(None)\n", "namespace is read _reconcile_member"),
+        ("                self.__getattribute__('_effects').finalize(None)\n", "namespace is read _reconcile_member"),
+        ("                helper(sink)\n", "repository or sink use changed _reconcile_member"),
+        ("                helper(target=sink)\n", "repository or sink use changed _reconcile_member"),
+    ),
+    ids=(
+        "unchanged",
+        "sink-callable-alias",
+        "repository-write",
+        "repository-callable-alias",
+        "reflected-callable-alias",
+        "factory-write",
+        "sink-member-replacement",
+        "repository-replacement",
+        "sink-rebinding",
+        "owner-alias",
+        "namespace-lookup",
+        "attribute-lookup",
+        "sink-argument",
+        "sink-keyword-argument",
+    ),
+)
+def test_sink_receipt_checks_coordinator_uses_after_its_digest_is_accepted(
+    sink_units: tuple[fencing.SourceUnit, ...], planted: str, expected: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    changed = _changed_unit(sink_units, COORDINATOR, FRESH_CALL, planted + FRESH_CALL)
+    failures = _failures_with_accepted_digest(changed, monkeypatch)
+    assert failures == ([] if expected is None else [f"sink-effect coordinator {expected}"])
+
+
+@pytest.mark.parametrize("member", ("factory.execution", "factory.execution.sink_effects"))
+def test_sink_receipt_refuses_a_second_repository_member(
+    sink_units: tuple[fencing.SourceUnit, ...], member: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kept = "        self._effects = factory.execution.sink_effects\n"
+    changed = _changed_unit(sink_units, COORDINATOR, kept, f"{kept}        self._second = {member}\n")
+    changed = _changed_unit(changed, COORDINATOR, FRESH_CALL, "                self._second.finalize(None)\n" + FRESH_CALL)
+    assert _failures_with_accepted_digest(changed, monkeypatch) == ["sink-effect coordinator members changed"]
 
 
 @pytest.mark.parametrize(

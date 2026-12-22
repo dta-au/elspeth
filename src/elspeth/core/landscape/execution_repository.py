@@ -1034,6 +1034,8 @@ class ExecutionRepository:
             coordination_token,
             batch_id=batch_id,
             node_id=aggregation_node_id,
+            token_ids=member_token_ids if output_mode is OutputMode.PASSTHROUGH else (expansion_parent_token_id,) * len(rows),
+            batch_token_ids=() if output_mode is OutputMode.PASSTHROUGH else member_token_ids,
             rows=rows,
             payloads=payload_bytes,
             refs=expected_refs,

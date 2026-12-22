@@ -122,7 +122,7 @@ def test_managed_run_refuses_before_creating_output(deployment, tmp_path: Path, 
     assert not missing.exists() and not (tmp_path / "output.jsonl").exists()
 
 
-def test_managed_run_requires_staging_an_unregistered_blob_ref(deployment, tmp_path: Path) -> None:
+def test_managed_run_fails_only_the_row_with_an_unregistered_blob_ref(deployment, tmp_path: Path) -> None:
     _, settings, env = deployment
     digest = "abcdef01" * 8
     sentinel = "PRIVATE_SOURCE_VALUE"
@@ -142,9 +142,10 @@ def test_managed_run_requires_staging_an_unregistered_blob_ref(deployment, tmp_p
     settings.write_text(yaml.safe_dump(config))
 
     result = CliRunner().invoke(app, ["--managed", "run", "--settings", str(settings), "--execute"], env=env)
-    assert result.exit_code == 1, (result.output, result.exception)
-    assert "no registered payload" in result.stderr
-    assert "stage the original bytes in this store" in result.stderr
+    # The run finishes. Its only row failed in the step that reads the reference.
+    assert result.exit_code == 1 and isinstance(result.exception, SystemExit), (result.output, result.exception)
+    assert "Run PARTIAL: 1 rows processed" in result.output
+    assert "no registered payload" not in result.output
     assert digest not in result.output
     assert sentinel not in result.output
     assert "Traceback" not in result.output
