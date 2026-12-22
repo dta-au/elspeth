@@ -2,7 +2,7 @@ import * as api from "./client";
 import { currentAuthGeneration, isCurrentAuthGeneration } from "./authSession";
 import { ComposerSseDecoder, validateComposerRecoveryBody, decodeComposerOperationFrame } from "./composerOperationDecoder";
 import { COMPOSER_CUSTODY_LIFETIME_MS, acquireComposerOperationCustody, composerStopRequested, requestComposerStop, attachComposerObserver, clearComposerSessionCustody, composerCustodyScope, findComposerOperationCustody, samePrincipal, settleComposerCustody } from "@/stores/composerOperationCustody";
-import { COMPOSE_CLIENT_GRACE_MS, COMPOSE_USER_CANCEL_ABORT_REASON } from "@/config/composer";
+import { COMPOSE_CLIENT_GRACE_MS, COMPOSE_USER_CANCEL_ABORT_REASON, COMPOSER_OPERATION_DAMAGED } from "@/config/composer";
 import type { ApiError, ComposerProgressSnapshot, MessageWithStateResponse } from "@/types/index";
 import type { OperationCustody, SubmittedCustody } from "@/types/composerOperations";
 
@@ -180,6 +180,9 @@ export async function observeComposerOperation(initial: OperationCustody, option
         await sleep(Math.max(100, Math.min(snapshot.poll_after_ms, 60000)), owner.controller.signal);
       } catch (error) {
         check();
+        // A damaged operation never reaches a terminal, so its refusal ends the
+        // wait here; kept custody would show a request in progress for ever.
+        if (!durableTerminal && typeof error === "object" && error !== null && "error_type" in error && error.error_type === COMPOSER_OPERATION_DAMAGED) settleComposerCustody(owner.descriptor);
         if (durableTerminal || error instanceof ComposerSessionMissing || error instanceof ComposerActiveAttachment || api.isDefinitiveComposerRefusal(error)) throw error;
         // Decode/transport/GET outages preserve pending custody and retry under
         // the same generation. They do not fail or replay an observed action.

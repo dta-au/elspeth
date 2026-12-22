@@ -518,10 +518,18 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   `load_session` refuses the file and gives the reason.
 - A damaged stored Composer operation no longer counts toward
   `composer_async_max_queued_operations`, so it blocks only its own session.
-  This holds after a restart, across processes and for any number of damaged
-  rows. The worker passes over such rows to reach the sound ones, logs each
-  one once per process and reads it again every minute in case it was
-  repaired.
+  This holds after a restart and across processes. The worker passes over
+  such rows to reach the sound ones, logs each one once per process and reads
+  it again every minute in case it was repaired. Each scan still reads past
+  them, so remove or repair damaged rows if there are thousands.
+- One stored Composer operation whose text is not valid UTF-8 no longer stops
+  the worker and admission for every other session on SQLite. A lost or
+  locked database is still reported as before.
+- A session whose stored Composer operation is damaged now says so. Sending,
+  reading, stopping and streaming return HTTP 409 with the error type
+  `composer_operation_damaged`. Before, sending claimed that a request was in
+  progress, and reading or stopping returned a server error. The web page
+  stops waiting and offers no retry. You can archive the session.
 - When a full replacement gives one name to two components, or repeats a node,
   output or edge ID, the refusal now names the component and the kinds that
   share the name. It reports every clash and unknown edge endpoint at once.

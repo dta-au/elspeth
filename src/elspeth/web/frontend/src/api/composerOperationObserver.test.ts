@@ -34,6 +34,33 @@ describe("one durable operation observer", () => {
     expect(api.fetchComposerOperationStream).not.toHaveBeenCalled();
   });
 
+  const damaged = { status: 409, error_type: "composer_operation_damaged", detail: "A stored request in this session is damaged and cannot continue." };
+  it.each(["submitted", "observer"] as const)("ends the wait of %s custody when its stored request is damaged", async (mode) => {
+    const held = { ...descriptor(), ...(mode === "observer" ? { mode, body: undefined } : {}) } as Parameters<typeof observeComposerOperation>[0];
+    acquireComposerOperationCustody(descriptor());
+    vi.mocked(api.fetchComposerOperation).mockRejectedValue(damaged);
+    await expect(observeComposerOperation(held)).rejects.toEqual(damaged);
+    expect(findComposerOperationCustody(scope, sid).foreground).toBeNull();
+    expect(api.submitComposerOperation).not.toHaveBeenCalled();
+  });
+
+  it("Stop on a damaged stored request ends the wait instead of retrying the cancel", async () => {
+    acquireComposerOperationCustody(descriptor());
+    cancelObservedComposerOperation(sid);
+    vi.mocked(api.cancelComposerOperation).mockRejectedValue(damaged);
+    vi.mocked(api.fetchComposerOperation).mockRejectedValue(damaged);
+    await expect(observeComposerOperation(descriptor())).rejects.toEqual(damaged);
+    expect(findComposerOperationCustody(scope, sid).foreground).toBeNull();
+  });
+
+  it("keeps custody when another refusal says nothing about the stored request", async () => {
+    acquireComposerOperationCustody(descriptor());
+    const refusal = { status: 403, detail: "Forbidden" };
+    vi.mocked(api.fetchComposerOperation).mockRejectedValue(refusal);
+    await expect(observeComposerOperation(descriptor())).rejects.toEqual(refusal);
+    expect(findComposerOperationCustody(scope, sid).foreground).not.toBeNull();
+  });
+
   it("reconciles a generic gateway 429 under the same immutable submission", async () => {
     vi.useFakeTimers();
     const client = await vi.importActual<typeof import("./client")>("./client");
