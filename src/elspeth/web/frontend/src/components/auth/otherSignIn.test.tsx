@@ -20,8 +20,8 @@ const BOB = tokenOf("bob");
 
 let provider: "local" | "oidc";
 let logoutAnswer: () => Response;
+let meAnswer: Promise<void>;
 let sent: Array<{ request: string; token: string | null }> = [];
-const refused = new Set<string>();
 
 function json(status: number, body: unknown) {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -32,7 +32,9 @@ async function serve(input: RequestInfo | URL, init?: RequestInit): Promise<Resp
   sent.push({ request: `${init?.method ?? "GET"} ${path}`, token });
   if (path === "/api/auth/config") return json(200, { provider, registration_mode: "closed", sso_start_url: provider === "local" ? null : "/api/auth/sso/start" });
   if (path === "/api/auth/logout") return logoutAnswer();
-  if (token === null || refused.has(token)) return json(401, { detail: "Unauthorized" });
+  if (path === "/api/auth/login") return json(200, { access_token: ALICE });
+  if (token === null) return json(401, { detail: "Unauthorized" });
+  if (path === "/api/auth/me") await meAnswer;
   if (path === "/api/auth/me") return json(200, { user_id: "id-1", username: "alice", display_name: null, email: null, groups: [], dev_admin: false });
   return json(200, {});
 }
@@ -43,17 +45,17 @@ async function signOutBeside(other: string | null) {
   const page = render(<AuthGuard><p>app</p></AuthGuard>);
   await screen.findByText("app");
   if (other !== null) localStorage.setItem("auth_token", other);
+  sent = [];
   await act(() => useAuthStore.getState().logout());
   await screen.findByRole("button", { name: provider === "local" ? "Sign in" : /single sign-on/ });
-  sent = [];
   return page;
 }
 
 beforeEach(() => {
   provider = "local";
   logoutAnswer = () => new Response(null, { status: 204 });
+  meAnswer = Promise.resolve();
   sent = [];
-  refused.clear();
   localStorage.clear();
   sessionStorage.clear();
   resetStore(useAuthStore);
@@ -70,7 +72,8 @@ describe("a browser that still holds a sign-in after a sign-out", () => {
     expect(screen.getByRole("status")).toHaveTextContent("This browser is still signed in as bob.");
     expect(await axe(container)).toHaveNoViolations();
     // Showing the line asks the server nothing as that account.
-    expect(sent.filter((entry) => entry.token !== null)).toEqual([]);
+    expect(sent.filter((entry) => entry.token !== null)).toEqual([{ request: "POST /api/auth/logout", token: ALICE }]);
+    sent = [];
 
     await userEvent.setup().click(screen.getByRole("button", { name: "Sign out bob" }));
     await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(/^Signed out\.$/));
@@ -78,7 +81,7 @@ describe("a browser that still holds a sign-in after a sign-out", () => {
     expect(localStorage.getItem("auth_token")).toBeNull();
     expect(screen.queryByRole("button", { name: /Sign out/ })).toBeNull();
     // The focus stays beside the answer, not at the top of the document.
-    expect(document.activeElement).toContainElement(screen.getByRole("status"));
+    expect(screen.getByRole("status").parentElement).toHaveFocus();
     expect(await axe(container)).toHaveNoViolations();
   });
 
@@ -122,6 +125,22 @@ describe("a browser that still holds a sign-in after a sign-out", () => {
     expect(screen.getByRole("status")).toHaveTextContent("still signed in as bob");
     await elsewhere(null);
     expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("shows no line for the sign-in this page is making", async () => {
+    let confirm!: () => void;
+    meAnswer = new Promise((resolve) => { confirm = resolve; });
+    render(<AuthGuard><p>app</p></AuthGuard>);
+    const user = userEvent.setup();
+    await user.type(await screen.findByLabelText("Username"), "alice");
+    await user.type(screen.getByLabelText("Password"), "pw");
+    await user.click(screen.getByRole("button", { name: "Sign in" }));
+    await waitFor(() => expect(localStorage.getItem("auth_token")).toBe(ALICE));
+    await act(async () => { window.dispatchEvent(new StorageEvent("storage", { key: "auth_token" })); });
+    expect(screen.getByLabelText("Username")).toBeInTheDocument();
+    expect(screen.queryByText(/still signed in/)).toBeNull();
+    confirm();
+    await screen.findByText("app");
   });
 
   it("also says so when this page's own sign-in has expired", async () => {
