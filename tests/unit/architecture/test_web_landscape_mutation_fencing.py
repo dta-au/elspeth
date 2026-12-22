@@ -1265,7 +1265,11 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 245
 # verdict transaction.
 # Preserve the recorded reason at both aggregation writers, journal the
 # decision at both parking paths and bind the original quarantine reason.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "0e746ab8a3da8d59aa99488fbd70bb7c2d5810332e4296540b38c411ab7466bf"
+# The three store phases call claim_on, seal_on and abort_on from their phase bodies:
+# the caller symbols gain the body's name (LedgerStore._claim -> LedgerStore._claim.claim,
+# and so for seal and abort). Same helpers, same call fingerprints, 245 edges; measured
+# against an archive of the merged base, whose digest matched the old value.
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "62da93bdb0574565f99d9d44b872add1a1d8e23c05dc63a3cd64b6fd93d11d78"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -29705,7 +29709,8 @@ def test_payload_arbitration_opener_and_settings_require_the_guarded_transaction
         ("if actual !=", "if actual =="),
         ("from elspeth.contracts.payload_policy import ArbitrationLimits", "from foreign import ArbitrationLimits"),
         ("statement - gap", "statement + gap"),
-        ('diag.sqlstate == "57014"', "True"),
+        (' diag.sqlstate == "57014"', " True"),
+        ('"57014" and ran_out', '"57014"'),
         ("SET LOCAL lock_timeout", "SET lock_timeout"),
         ("current_setting('lock_timeout')", "current_setting('statement_timeout')"),
         ("(lock, statement, idle)", "(statement, lock, idle)"),
@@ -29714,7 +29719,7 @@ def test_payload_arbitration_opener_and_settings_require_the_guarded_transaction
         ("_owner.active is not self", "False"),
         ("engine is not self.db.engine or self.lock_report.mode is not LockMode.EXCLUSIVE", "False"),
         ("self.limits, self.deadline, read_only=read_only", "self.limits, self.deadline, read_only=True"),
-        ("self.recheck_on(conn)", "self.recheck_on(other)"),
+        ("self._recheck(conn, deadline)", "self._recheck(other, deadline)"),
         ("if conn.engine is not self.db.engine:", "if False:"),
         ("recheck_payload_binding(conn, self.binding)", "recheck_payload_binding(other, self.binding)"),
         ("yield conn\n            if read_only:", "yield other\n            if read_only:"),

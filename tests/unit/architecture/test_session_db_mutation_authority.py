@@ -10814,9 +10814,10 @@ class _ProductionWriterCollector(ast.NodeVisitor):
                 return (
                     peer.path == "src/elspeth/core/payload_ledger/durability.py"
                     # Rebound when the confirmation read gained its repeat
-                    # loop in _confirm. _require_local itself is unchanged.
+                    # loop in _confirm, and again when durable_phase was added
+                    # beside it. _require_local itself is unchanged.
                     and hashlib.sha256(stable_ast_dump(peer.tree).encode()).hexdigest()
-                    == "50869a00565471a6814c8be7dccb94f60a11a79917b0eae3dbdc4e29898ed277"
+                    == "c105eaf648e76c33edc5ca75010e19e7299527fdc0d76f31a50ae14e0c29b482"
                 )
             return (
                 peer.path == "src/elspeth/core/schema_shape.py"
