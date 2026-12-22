@@ -179,6 +179,9 @@ def test_a_phase_body_belongs_to_the_function_that_runs_the_phase() -> None:
         ("        return write_on(conn)", "        with db.write_connection() as other:\n            return write_on(other)"),
         ("        return write_on(conn)", "        return (lambda: write_on(conn))()"),
         ("    return durable_phase(", "    db.later = body\n    return durable_phase("),
+        ("    return durable_phase(", "    prepare(db)\n    return durable_phase("),
+        ("    return durable_phase(", "    if db:\n        return durable_phase("),
+        ("transaction=opener, body=body, confirm=check)", "transaction=opener, body=body, confirm=check).value"),
         ("    return durable_phase(", "    return body\n    durable_phase("),
         ("    return durable_phase(", "    body = other\n    return durable_phase("),
         (

@@ -23129,8 +23129,12 @@ def _durable_phase_owner(body: ast.AST, resolver: _Resolver) -> ast.FunctionDef 
     A repeated phase opens its transaction itself and hands the connection to
     a body. The body is a plain function defined directly in the owner. It
     takes only that connection, opens nothing, and is named once: as the
-    ``body`` of one unconditional ``durable_phase`` call of the owner, outside
-    any loop. No other form is used, so no other form is accepted.
+    ``body`` of the ``durable_phase`` call that is the owner's last statement,
+    after local functions only. No other form is used, so no other form is
+    accepted. A body with an effect outside its transaction (a second
+    connection, a stored or returned reference to itself) is refused here or
+    by the owner's fingerprint, so a repeat can only repeat what the
+    transaction rolls back.
     """
     if not isinstance(body, ast.FunctionDef) or body.decorator_list:
         return None
@@ -23173,14 +23177,17 @@ def _durable_phase_owner(body: ast.AST, resolver: _Resolver) -> ast.FunctionDef 
     parents = _ancestors(named[0])
     keyword = next(parents, None)
     phase = next(parents, None)
+    statement = next(parents, None)
     if (
         not isinstance(keyword, ast.keyword)
         or keyword.arg != "body"
         or not isinstance(phase, ast.Call)
         or resolver.qualified_name(phase.func, use=phase) != _DURABLE_PHASE
-        or _lexical_scope(phase) is not owner
-        or _has_repeating_ancestor(phase, stop=owner)
-        or _is_statically_dead(phase, stop=owner)
+        # The phase is the owner's last act: only local functions come before it.
+        or not isinstance(statement, (ast.Return, ast.Expr))
+        or statement.value is not phase
+        or statement is not owner.body[-1]
+        or not all(isinstance(earlier, ast.FunctionDef) for earlier in owner.body[:-1])
         or any(item.arg is None for item in phase.keywords)
         or any(isinstance(item, ast.Starred) for item in phase.args)
     ):
