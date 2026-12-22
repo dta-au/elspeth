@@ -181,14 +181,6 @@ async def proposal(tmp_path: Path) -> AsyncIterator[_Proposal]:
         engine.dispose()
 
 
-def _proposed_from(proposal: _Proposal, state: CompositionState) -> _Proposal:
-    """Restage the proposal as one the model made against ``state``."""
-    admission = staged_admission(
-        "set_pipeline", proposal.authority.proposal.pipeline, session_id=proposal.authority.row.session_id, state=state
-    )
-    return replace(proposal, authority=replace(proposal.authority, admission=admission))
-
-
 async def _prepare(
     proposal: _Proposal,
     context: SessionOperationContext,
@@ -275,15 +267,14 @@ async def test_equal_candidate_only_rejects_after_recovery_integrity(proposal: _
         prepared = await _prepare(proposal, context)
         current = replace(prepared.result.updated_state, version=19)
         recorder = BufferingRecorder()
-        restaged = _proposed_from(proposal, current)
         recorded = None
         if recovery != "fresh":
             assert prepared.dispatch is not None
             executor_hash = prepared.executor_content_hash if recovery == "matching" else "0" * 64
-            recorded = PipelineDispatchRecovery(prepared.dispatch, executor_hash, restaged.authority.admission)
+            recorded = PipelineDispatchRecovery(prepared.dispatch, executor_hash, current.version)
         with pytest.raises(PipelineCommitError) as caught:
             await _prepare(
-                restaged,
+                proposal,
                 context,
                 recorder=recorder,
                 current_state=current,
@@ -304,15 +295,13 @@ async def test_a_present_base_must_keep_its_content(proposal: _Proposal, content
     base = CompositionState(source=None, nodes=(), edges=(), outputs=(), metadata=PipelineMetadata(name="Reviewed"), version=1)
     current = base if content == "same" else replace(base, metadata=PipelineMetadata(name="Changed"))
     state_id = uuid4()
-    # The proposal names the current state everywhere except in its base, so only the base check can refuse it.
-    staged = _proposed_from(proposal, current)
     reviewed = PipelineProposal.create(
         pipeline=deep_thaw(proposal.authority.proposal.pipeline),
         base=PresentBase(state_id=state_id, composition_content_hash=composition_content_hash(base)),
         repair_count=0,
         skill_hash=proposal.authority.proposal.skill_hash,
     )
-    staged = replace(staged, authority=replace(staged.authority, proposal=reviewed))
+    staged = replace(proposal, authority=replace(proposal.authority, proposal=reviewed))
     operations = proposal.service.session_operation_authority
     context = operations.acquire(
         session_id=proposal.authority.row.session_id,
@@ -626,10 +615,9 @@ async def test_equal_content_with_failed_authored_validation_remains_validation_
         accepted = await _prepare(proposal, context)
         refusing_policy = _RejectCompletePolicy.for_trained_operator(create_catalog_service(), proposal.snapshot)
         recorder = BufferingRecorder()
-        restaged = _proposed_from(proposal, accepted.result.updated_state)
         with pytest.raises(PipelineCommitError) as caught:
             await _prepare(
-                replace(restaged, policy=refusing_policy), context, current_state=accepted.result.updated_state, recorder=recorder
+                replace(proposal, policy=refusing_policy), context, current_state=accepted.result.updated_state, recorder=recorder
             )
         assert caught.value.code == "VALIDATION_FAILED"
         assert recorder.invocations == ()
