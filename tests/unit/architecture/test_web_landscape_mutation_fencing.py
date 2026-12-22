@@ -1239,7 +1239,9 @@ _EXPECTED_PRODUCTION_CALLER_SHA256 = "6921fa64a4f6f8441e0947b73f5ccfb2f891956411
 # registration move 19 edges out and 101 in, counted with multiplicity.
 # Staging expiry and invalidated-attempt cleanup add two more.
 # The release uses its locked connection for holds, flush and quarantines. The scheduler event carries the follower result.
-_EXPECTED_SUBORDINATE_EDGE_COUNT = 244
+# A refused payload reference records its decision under the caller's worker fence:
+# record_refused_references -> _insert_event_on. One arrival.
+_EXPECTED_SUBORDINATE_EDGE_COUNT = 245
 # Export retry repair: 154 edges remain; _reserve_export -> _lock_stream moves
 # 30cdda6842ae896d -> 79fef0a1995bd81d because create excludes existing winners.
 # Measured by the gate's scanner against 49c184508: one moved, no arrivals/departures.
@@ -1263,7 +1265,7 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 244
 # verdict transaction.
 # Preserve the recorded reason at both aggregation writers, journal the
 # decision at both parking paths and bind the original quarantine reason.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "060d012d862996619cace0233f8ef789046eaf46e8dbfd009aae6218e886b963"
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "fd4a309e3443e7a131aaaa2beb1756984d9f3cc0a0098ea8645da813895898ec"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -10964,7 +10966,7 @@ def _reserve_local_owner_call_receipts(units):
 
 _reserve_SINK_OWNER_DIGESTS = {
     "RecorderFactory": "d352f6b584213b95e54b12b9648fad48d4d78ce3e1c11854a33691a1b6afabd9",
-    "ExecutionRepository": "ca953240578d45d216aae2cff4bd623078334db56704dd1146b220d275db9a68",
+    "ExecutionRepository": "153b5d4f708ac5a903b2857239d60dfc084d891d820bdc692da33b1b2abbc37e",
     "SinkEffectRepository": "40d004f6f34f0ee76106cdb65f93a84920eeb27a44c7b18a089c99ac2f0d4c7b",
     "SinkEffectReservation": "23147e906e2d92b873262a1ed72e7fe34b4cda750865f4b028e19a633f4279f9",
     "SinkEffectCoordinator": "e2fc36308cfdaff18cef0f7e40d36819ab54da0706a5e134303558fa9de2e396",
@@ -11230,7 +11232,8 @@ def _reserve_sink_effect_disjoint_receipts(units):
         owners[name] = (path, owner)
     if coordinator_failures := _reserve_sink_coordinator_failures(owners["SinkEffectCoordinator"][1]):
         return coordinator_failures, frozenset()
-    # Disposition restoration reaches an additional read-only evidence resolver.
+    # Disposition restoration reaches an additional evidence resolver. It takes a
+    # payload hold on the recorded reason, and writes nothing else.
     # Bind its imports and complete body; the common origin proof below must
     # still refuse replacement callables and outside receiver effects.
     read_dependency_path = "src/elspeth/engine/executors/sink_disposition_reason.py"
@@ -11239,7 +11242,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         return ["sink-effect read dependency source missing " + read_dependency_path], frozenset()
     if (
         hashlib.sha256(stable_ast_dump(read_dependency.tree).encode("utf-8")).hexdigest()
-        != "461d4fb6bc397800a0725830ed987a6b1ce80af5bfda37421534ddd4dcc0fa08"
+        != "1a120e3b64d90d6b1959ec8470d15dc76f98f64c9e06e6bd3dccddfc6f6a3972"
     ):
         return ["sink-effect read dependency source changed " + read_dependency_path], frozenset()
     protected_sink_fields = {
@@ -11682,7 +11685,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/core/payload_ledger/runtime.py",
             "RunPayloadStore",
-            "dfb0d694e6588a7bab842bea971d1c4e9e74d5cf6a49c4cd79b02598b066ed20",
+            "09eec3c1476a4f399965f6468d7e28c49cc0a329961002603b077ad9114c70a9",
         ),
         (
             "src/elspeth/core/payload_ledger/runtime.py",
@@ -19484,7 +19487,7 @@ _DEADLINE_REGISTRY_NAMESPACES = frozenset(
 
 
 _PAYLOAD_CONTRACTS = {
-    "src/elspeth/contracts/payload_identity.py": "6b1ae3751fdb02783992e37d2541ef859271b85411616a8aa78518eb1dee9bee",
+    "src/elspeth/contracts/payload_identity.py": "89b40a5308fc25376f70e0baa08cd384e3bb44dc05d88a261fe8a1f9078367d1",
     "src/elspeth/contracts/payload_admission.py": "8550b50cae7381369fecd312479f7a513bc07c299ce9f8191cbba90c4a161fff",
     "src/elspeth/contracts/payload_policy.py": "506712bb14002c3aa011ae5e5c81a8de1082b91cb03c3cf92ea871addb82f042",
     "src/elspeth/contracts/row_data.py": "d961f98aaea1a8c8cb8fd932addf0dafc3b35aa845e83d518537bf55ef5b3ea3",
@@ -23016,7 +23019,7 @@ _PREPARATION_TRANSACTIONS = {
     # the rest of each function, including callbacks and returns after exit.
     (f"{_LANDSCAPE_PREFIX}scheduler/leases.py", "SchedulerLeaseRepository._prepare_candidate"): (
         "read_only_connection",
-        "06b9725a99c3f4d3262b1a90712b086bd0a6c676895a5e70fb331d7f59de8b3a",
+        "d1e870bf8c01c4979266df893d98249ca3ed3695aa1ccf5553d367a69e5f0f97",
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore._check_hold"): (
         "read_only_connection",
@@ -23049,6 +23052,10 @@ _PREPARATION_TRANSACTIONS = {
     (f"{_PAYLOAD_LEDGER_PREFIX}rejections.py", "record_rejection"): (
         "durable_transaction",
         "ab474e7ea03f50bbf8c2144cb0a8ea3a84991e70d2a549f8cb75933e0abae748",
+    ),
+    (f"{_PAYLOAD_LEDGER_PREFIX}rejections.py", "record_refused_references"): (
+        "durable_transaction",
+        "7bbab401146b352411fd31450edf494f9b9f76eae49e78553dfa17a317426111",
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}runtime.py", "RunPayloadContext.stage"): (
         "durable_transaction",
@@ -23159,7 +23166,13 @@ def test_arbitration_transaction_callback_requires_exact_local_partial_and_consu
                 name,
                 before,
             )
-    assert measured == {"record_rejection", "LedgerStore._record_miss", "RunPayloadContext.stage", "RunPayloadContext.retire_staging"}
+    assert measured == {
+        "record_rejection",
+        "record_refused_references",
+        "LedgerStore._record_miss",
+        "RunPayloadContext.stage",
+        "RunPayloadContext.retire_staging",
+    }
 
 
 def _pre_admission_helper_effect_violations(units: tuple[SourceUnit, ...]) -> tuple[str, ...]:

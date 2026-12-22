@@ -1,16 +1,23 @@
-"""Record refused dependency declarations without admitting any payloads."""
+"""Record refused dependency declarations without admitting any payloads.
+
+A refused row reference does not refuse the row. The decision belongs to the
+row and the reference, so every later envelope of that row, a retry and a
+resumed run all find the same one.
+"""
 
 from __future__ import annotations
 
+from collections.abc import Collection, Iterable, Mapping
 from functools import partial
 from time import monotonic
 
 from sqlalchemy import Connection, select
 
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.payload_dependencies import DependencyManifest
-from elspeth.contracts.payload_identity import _check_digest, _validate_id
+from elspeth.contracts.payload_dependencies import DependencyFailure, DependencyManifest, DependencyRejection
+from elspeth.contracts.payload_identity import HolderKey, _check_digest, _validate_id
 from elspeth.core.canonical import canonical_json, stable_hash
+from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.journal import defer_journal_delivery
 from elspeth.core.landscape.schema import PayloadAuditEventKind
 from elspeth.core.landscape.schema import payload_audit_events_table as events
@@ -92,3 +99,109 @@ def record_rejection(
         ledger._authorize(conn)
         if not confirm(conn):
             _insert_event_on(conn, ledger.binding, event_id, event)
+
+
+_REFUSED = "payload_reference_refused"
+
+
+def _refused_digest_event(namespace: str, holder: HolderKey, row_id: str, digest: str) -> str:
+    return stable_hash((_REFUSED, namespace, holder.holder_id, str(holder.generation), row_id, digest))
+
+
+def refused_references_on(
+    conn: Connection, *, namespace: str, holder: HolderKey, references: Collection[tuple[str, str]]
+) -> frozenset[tuple[str, str]]:
+    """Return each (row ID, digest) pair that this RUN has already refused."""
+    expected = {_refused_digest_event(namespace, holder, row_id, digest): (row_id, digest) for row_id, digest in references}
+    found: set[tuple[str, str]] = set()
+    for chunk in bind_budget_chunks(tuple(expected)):
+        rows = conn.execute(
+            select(events.c.event_id, events.c.namespace, events.c.sha256, events.c.event_kind).where(events.c.event_id.in_(chunk))
+        )
+        for row in rows:
+            reference = expected[row.event_id]
+            if row.namespace != namespace or row.sha256 != reference[1] or row.event_kind != PayloadAuditEventKind.DECISION:
+                raise AuditIntegrityError("Payload reference refusal differs from its row and digest")
+            found.add(reference)
+    return frozenset(found)
+
+
+def _present_on(conn: Connection, event_ids: Iterable[str]) -> frozenset[str]:
+    return frozenset(
+        event_id
+        for chunk in bind_budget_chunks(tuple(event_ids))
+        for event_id in conn.scalars(select(events.c.event_id).where(events.c.event_id.in_(chunk)))
+    )
+
+
+def _all_present_on(conn: Connection, *, event_ids: frozenset[str]) -> bool:
+    return _present_on(conn, event_ids) == event_ids
+
+
+def record_refused_references(
+    ledger: LedgerStore,
+    *,
+    row_id: str,
+    malformed: tuple[DependencyRejection, ...] = (),
+    unregistered: Mapping[str, tuple[DependencyRejection, ...]],
+    owner_table: str,
+    owner_key: str,
+    envelope_sha256: str,
+) -> None:
+    """Commit each refusal once for the row, under the caller's current worker fence.
+
+    The first envelope that carries the reference is retained as evidence. A
+    later one, or another worker, finds that decision and does not replace it.
+    """
+    if not ledger.authority.active_run or not (malformed or unregistered):
+        raise AuditIntegrityError("Expected refused payload references for an active run")
+    _check_digest(envelope_sha256)
+    _validate_id(owner_table, 64)
+    _validate_id(owner_key, 128)
+    _validate_id(row_id, 64)
+    holder = ledger.authority.holder
+    namespace = ledger.binding.namespace
+    actor = ledger.authority.worker_id
+
+    def event(event_id: str, sha256: str, failure: DependencyFailure, refused: tuple[DependencyRejection, ...]) -> _Event:
+        evidence = {
+            "action": _REFUSED,
+            "run_id": holder.holder_id,
+            "generation": str(holder.generation),
+            "row_id": row_id,
+            "owner_table": owner_table,
+            "owner_key": owner_key,
+            "envelope_sha256": envelope_sha256,
+            "failure": failure.value,
+            "references": [
+                {"node_id": r.node_id, "field": r.field, "kind": r.kind.value, "index": r.index, "limit": r.limit} for r in refused
+            ],
+        }
+        return _Event(sha256, PayloadAuditEventKind.DECISION, f"refuse:{event_id}", actor, canonical_json(evidence))
+
+    planned: dict[str, _Event] = {}
+    for digest, refused in unregistered.items():
+        _check_digest(digest)
+        event_id = _refused_digest_event(namespace, holder, row_id, digest)
+        planned[event_id] = event(event_id, digest, DependencyFailure.UNREGISTERED_PAYLOAD, refused)
+    for r in malformed:
+        identity = (_REFUSED, namespace, holder.holder_id, str(holder.generation), row_id, r.node_id, r.kind, r.field, r.index, r.failure)
+        event_id = stable_hash(identity)
+        planned[event_id] = event(event_id, envelope_sha256, r.failure, (r,))
+    with ledger.db.read_only_connection() as conn:
+        # A row carries the same malformed value through each of its envelopes.
+        if _all_present_on(conn, event_ids=frozenset(planned)):
+            return
+    deadline = monotonic() + ledger.limits.statement_timeout_ms / 1000
+    opener = partial(_transaction, ledger.db, ledger.limits, deadline)
+    confirm = partial(_all_present_on, event_ids=frozenset(planned))
+    with (
+        defer_journal_delivery(ledger.db.engine),
+        durable_transaction(ledger.db, transaction=opener, confirm=confirm) as conn,
+    ):
+        # This locks the RUN's holder, so two workers cannot both insert one decision.
+        ledger._authorize(conn)
+        present = _present_on(conn, planned)
+        for event_id, decision in planned.items():
+            if event_id not in present:
+                _insert_event_on(conn, ledger.binding, event_id, decision)

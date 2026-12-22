@@ -21,6 +21,7 @@ from elspeth.core.landscape.reproducibility import _REPLAY_ONLY_DETERMINISM, _va
 from elspeth.core.landscape.schema import nodes_table, operations_table, runs_table
 from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
 from elspeth.core.payload_ledger.publication import SourceLoadDeclaration
+from elspeth.core.payload_ledger.published import hold_published
 from elspeth.core.payload_ledger.runtime import RunPayloadPublication, RunPayloadStore
 
 SOURCE_SNAPSHOT_VERSION = 2
@@ -108,6 +109,22 @@ class OperationPayload:
         return self._record_on(conn, operation) is not None and (self.publication is None or self.publication.matches_on(conn))
 
 
+def _begin_identity(operation_id: str) -> tuple[str, str]:
+    return stable_hash(("operations", operation_id, "begin")), f"begin:{operation_id}"
+
+
+def hold_operation_input(store: RunPayloadStore, *, operation_id: str, ref: str) -> None:
+    """Hold this RUN's own recorded operation input before a read."""
+    hold_published(
+        store,
+        owner_table="operations",
+        owner_key=operation_id,
+        field_name="input_data_ref",
+        ref=ref,
+        identities=(_begin_identity(operation_id),),
+    )
+
+
 def _require_non_snapshot(store: RunPayloadStore, input_ref: str) -> None:
     """An ordinary source output needs its authenticated classification input."""
     content = store.retrieve_bounded(input_ref, max_bytes=1024)
@@ -188,10 +205,13 @@ def prepare_operation_payload(
                 fields.append(PayloadAssociation("input_data_ref", classification_input, critical))
         declaration = SourceLoadDeclaration(ref, snapshot_child_sha256=child, classification_input_sha256=classification_input)
 
+    publication_id, publication_operation = (
+        _begin_identity(operation_id) if opened is None else (stable_hash(("operations", operation_id, "complete")), operation_id)
+    )
     publication = store.prepare(
         tuple(fields),
-        operation_id=f"begin:{operation_id}" if opened is None else operation_id,
-        publication_id=stable_hash(("operations", operation_id, "begin" if opened is None else "complete")),
+        operation_id=publication_operation,
+        publication_id=publication_id,
         owner_table="operations",
         owner_key=operation_id,
         source_load=declaration,

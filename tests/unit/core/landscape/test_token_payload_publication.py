@@ -17,7 +17,7 @@ from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.errors import AuditIntegrityError, RunLeadershipLostError, SchedulerLeaseLostError
 from elspeth.contracts.payload_dependencies import PayloadDependencyError
-from elspeth.contracts.payload_identity import PayloadAttemptError
+from elspeth.contracts.payload_identity import PayloadUnregisteredError
 from elspeth.contracts.scheduler import SourceIngestSpec, TokenWorkItem
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
@@ -28,11 +28,9 @@ from elspeth.core.landscape.payload_fencing import leader_payload_preparation
 from elspeth.core.landscape.run_coordination_repository import SeatReleaseOutcome
 from elspeth.core.landscape.schema import (
     PayloadAuditEventKind,
-    payload_acquisitions_table,
     payload_associations_table,
     payload_attempts_table,
     payload_audit_events_table,
-    payload_claims_table,
     payload_declarations_table,
     payload_publications_table,
     rows_table,
@@ -51,6 +49,7 @@ _BLOB = b"child"
 _REF = sha256(_BLOB).hexdigest()
 _SOURCE = b'{"blob_ref":"' + _REF.encode() + b'"}'
 _KEY = sha256(_SOURCE).hexdigest()
+_REFUSALS = select(payload_audit_events_table).where(payload_audit_events_table.c.operation_id.startswith("refuse:"))
 
 
 @pytest.fixture
@@ -60,12 +59,12 @@ def ledger_db(tmp_path: Path) -> Iterator[LandscapeDB]:
 
 
 def _factory(
-    db: LandscapeDB, tmp_path: Path, *, determinism: Determinism = Determinism.IO_READ
+    db: LandscapeDB, tmp_path: Path, *, determinism: Determinism = Determinism.IO_READ, expand_plugin: str = "split"
 ) -> tuple[RecorderFactory, RunPayloadStore, CoordinationToken]:
     graph = ExecutionGraph()
     graph.add_node("source", node_type=NodeType.SOURCE, plugin_name="csv")
     graph.add_node("gate", node_type=NodeType.GATE, plugin_name="route")
-    graph.add_node("expand", node_type=NodeType.TRANSFORM, plugin_name="split")
+    graph.add_node("expand", node_type=NodeType.TRANSFORM, plugin_name=expand_plugin)
     graph.add_node("collect", node_type=NodeType.COLLECTOR, plugin_name="collect")
     graph.add_node("coalesce", node_type=NodeType.COALESCE, plugin_name="coalesce")
     graph.add_node("read", node_type=NodeType.TRANSFORM, plugin_name="blob_text_expand", config={"blob_ref_field": "blob_ref"})
@@ -225,75 +224,113 @@ class SourcePublicationCases:
             assert conn.execute(select(rows_table)).all() == []
 
     @pytest.mark.parametrize("scheduled", [False, True])
-    def test_unregistered_dependency_requires_staging_before_ingest(self, ledger_db: LandscapeDB, tmp_path: Path, scheduled: bool) -> None:
-        factory, active, leader = _factory(ledger_db, tmp_path)
-        with pytest.raises(PayloadAttemptError, match=r"no registered payload.*stage") as refusal:
-            _source(factory, leader, _REF, scheduled=scheduled)
-        assert _REF not in str(refusal.value)
-        with ledger_db.read_only_connection() as conn:
-            for table in (rows_table, tokens_table, token_work_items_table):
-                assert conn.execute(select(table)).all() == []
-        assert active.store(_BLOB) == _REF
-        assert _source(factory, leader, _REF, scheduled=scheduled) == _KEY
-
-    @pytest.mark.parametrize("scheduled", [False, True])
-    def test_invalid_dependency_refuses_runnable_ingest_without_exposing_row(
-        self, ledger_db: LandscapeDB, tmp_path: Path, scheduled: bool
+    @pytest.mark.parametrize(
+        "ref,failure", [(_REF, "unregistered_payload"), ("noncanonical-ref-test", "invalid_blob_ref")], ids=["unregistered", "malformed"]
+    )
+    def test_unusable_reference_is_refused_and_its_row_is_published(
+        self, ledger_db: LandscapeDB, tmp_path: Path, scheduled: bool, ref: str, failure: str
     ) -> None:
-        factory, _, leader = _factory(ledger_db, tmp_path)
-        for _ in range(2):
-            with pytest.raises(PayloadDependencyError) as rejected:
-                _source(factory, leader, "noncanonical-ref-test", scheduled=scheduled)
-            assert rejected.value.manifest.rejections[0].field == "blob_ref"
+        factory, active, leader = _factory(ledger_db, tmp_path)
+        source = b'{"blob_ref":"' + ref.encode() + b'"}'
+        digest = sha256(source).hexdigest()
+        assert _source(factory, leader, ref, scheduled=scheduled) == digest
+        # The row keeps its original value. Only the association is absent.
+        assert active.retrieve(digest) == source
+        assert _roles(ledger_db) == {("row", "source_data_ref", digest, True, 0)}
         with ledger_db.read_only_connection() as conn:
-            for table in (
-                rows_table,
-                tokens_table,
-                token_work_items_table,
-                payload_attempts_table,
-                payload_acquisitions_table,
-                payload_claims_table,
-            ):
-                assert conn.execute(select(table)).all() == []
-            assert conn.execute(select(payload_publications_table).where(payload_publications_table.c.owner_table != "runs")).all() == []
-            event = conn.execute(select(payload_audit_events_table)).one()
+            event = conn.execute(_REFUSALS).one()
         assert event.event_kind == PayloadAuditEventKind.DECISION
-        assert event.sha256 == sha256(b'{"blob_ref":"noncanonical-ref-test"}').hexdigest()
+        assert event.sha256 == (_REF if ref == _REF else digest)
         assert event.actor_id == leader.worker_id
         assert "noncanonical-ref-test" not in event.evidence_json
         evidence = json.loads(event.evidence_json)
-        assert evidence["action"] == "payload_dependency_rejected"
-        assert evidence["owner_table"] == "rows"
-        assert evidence["run_id"] == leader.run_id
-        assert evidence["rejections"] == [
-            {"kind": "scalar", "node_id": "read", "field": "blob_ref", "failure": "invalid_blob_ref", "index": None, "limit": None}
-        ]
+        assert evidence["action"] == "payload_reference_refused"
+        assert (evidence["run_id"], evidence["row_id"], evidence["owner_table"]) == (leader.run_id, "row", "rows")
+        assert evidence["failure"] == failure
+        assert evidence["references"] == [{"kind": "scalar", "node_id": "read", "field": "blob_ref", "index": None, "limit": None}]
 
-    def test_member_rejects_entire_expansion_before_storing_any_output(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+    def test_refusal_is_fixed_for_the_row_but_not_for_another(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        factory, active, leader = _factory(ledger_db, tmp_path)
+        _source(factory, leader, _REF, scheduled=False)
+        assert active.store(_BLOB) == _REF
+        contract = SchemaContract(mode="OBSERVED", fields=(), locked=True)
+        children, _ = factory.data_flow.expand_token(
+            TokenRef(token_id="first", run_id=leader.run_id),
+            "row",
+            [{"blob_ref": _REF}],
+            member_token=leader.membership,
+            node_id="expand",
+            output_contract=contract,
+            step_in_pipeline=2,
+        )
+        assert [role[1] for role in _roles(ledger_db, owner_table="tokens")] == ["token_data_ref"]
+        assert len(children) == 1
+        factory.data_flow.create_row_with_token(
+            "source",
+            1,
+            {"blob_ref": _REF},
+            row_id="next",
+            token_id="next",
+            source_row_index=1,
+            ingest_sequence=1,
+            coordination_token=leader,
+        )
+        assert ("next", '["scalar","read","blob_ref",null]', _REF, True, 0) in _roles(ledger_db)
+        with ledger_db.read_only_connection() as conn:
+            assert len(conn.execute(_REFUSALS).all()) == 1
+
+    def test_expansion_publishes_each_output_with_only_its_usable_references(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         factory, active, leader = _factory(ledger_db, tmp_path)
         active.store(_BLOB)
         _source(factory, leader, _REF, scheduled=False)
-        protected = (tokens_table, payload_attempts_table, payload_acquisitions_table, payload_claims_table, payload_publications_table)
+        absent = sha256(b"never registered").hexdigest()
+        children, _ = factory.data_flow.expand_token(
+            TokenRef(token_id="first", run_id=leader.run_id),
+            "row",
+            [{"blob_ref": _REF}, {"blob_ref": "wrong-format"}, {"blob_ref": absent}],
+            member_token=leader.membership,
+            node_id="expand",
+            output_contract=SchemaContract(mode="OBSERVED", fields=(), locked=True),
+            step_in_pipeline=2,
+        )
+        roles = _roles(ledger_db, owner_table="tokens")
+        assert {role[0] for role in roles if role[1] == "token_data_ref"} == {child.token_id for child in children}
+        assert [role[0] for role in roles if role[1] != "token_data_ref"] == [children[0].token_id]
         with ledger_db.read_only_connection() as conn:
-            before = [conn.execute(select(table).order_by(*table.primary_key.columns)).all() for table in protected]
-        for _ in range(2):
-            with pytest.raises(PayloadDependencyError):
-                factory.data_flow.expand_token(
-                    TokenRef(token_id="first", run_id=leader.run_id),
-                    "row",
-                    [{"blob_ref": _REF}, {"blob_ref": "wrong-format"}],
-                    member_token=leader.membership,
-                    node_id="expand",
-                    output_contract=SchemaContract(mode="OBSERVED", fields=(), locked=True),
-                    step_in_pipeline=2,
-                )
+            evidence = [json.loads(item.evidence_json) for item in conn.execute(_REFUSALS)]
+        assert sorted(item["failure"] for item in evidence) == ["invalid_blob_ref", "unregistered_payload"]
+        assert "wrong-format" not in str(evidence)
+
+    @pytest.mark.parametrize(
+        "ref,error",
+        [("wrong-format", PayloadDependencyError), (_REF, PayloadUnregisteredError)],
+        ids=["malformed", "unregistered"],
+    )
+    def test_reference_that_a_producer_wrote_is_never_a_row_refusal(
+        self, ledger_db: LandscapeDB, tmp_path: Path, ref: str, error: type[Exception]
+    ) -> None:
+        """A fetch step stored these bytes itself, so a bad reference in its output is damaged evidence."""
+        factory, _, leader = _factory(ledger_db, tmp_path, expand_plugin="blob_fetch")
+        _source(factory, leader, "n/a", scheduled=False)
         with ledger_db.read_only_connection() as conn:
-            assert [conn.execute(select(table).order_by(*table.primary_key.columns)).all() for table in protected] == before
-            event = conn.execute(
+            before = conn.execute(_REFUSALS).all()
+        with pytest.raises(error):
+            factory.data_flow.expand_token(
+                TokenRef(token_id="first", run_id=leader.run_id),
+                "row",
+                [{"blob_ref": ref}],
+                member_token=leader.membership,
+                node_id="expand",
+                output_contract=SchemaContract(mode="OBSERVED", fields=(), locked=True),
+                step_in_pipeline=2,
+            )
+        with ledger_db.read_only_connection() as conn:
+            assert conn.execute(_REFUSALS).all() == before
+            assert conn.execute(select(tokens_table.c.token_id)).scalar_one() == "first"
+            rejected = conn.execute(
                 select(payload_audit_events_table).where(payload_audit_events_table.c.operation_id.startswith("reject:"))
-            ).one()
-        assert "wrong-format" not in event.evidence_json
-        assert json.loads(event.evidence_json)["owner_table"] == "tokens"
+            ).all()
+        assert len(rejected) == (error is PayloadDependencyError)
 
     def test_runnable_source_cannot_be_recorded_using_a_payload_free_repository(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         _, _, leader = _factory(ledger_db, tmp_path)
@@ -338,14 +375,14 @@ class SourcePublicationCases:
             ).all()
         assert sorted(declared) == sorted((child.token_id, 0) for child in children)
 
-    def test_fork_refusal_requires_the_current_item_and_records_no_children(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+    def test_fork_refusal_requires_the_current_item_and_keeps_both_children(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         factory, active, leader = _factory(ledger_db, tmp_path)
         active.store(_BLOB)
         row, token, item = _claim(factory, leader, _REF)
         refused = PipelineRow({"blob_ref": "not-a-reference"}, SchemaContract(mode="OBSERVED", fields=(), locked=True))
 
-        def reject(work_item: TokenWorkItem) -> None:
-            factory.data_flow.fork_token(
+        def fork(work_item: TokenWorkItem) -> list[Token]:
+            children, _ = factory.data_flow.fork_token(
                 TokenRef(token_id=token.token_id, run_id=leader.run_id),
                 row.row_id,
                 ["right", "left"],
@@ -355,18 +392,18 @@ class SourcePublicationCases:
                 row_data=refused,
                 step_in_pipeline=1,
             )
+            return children
 
-        decisions = select(payload_audit_events_table).where(payload_audit_events_table.c.operation_id.startswith("reject:"))
         with pytest.raises(SchedulerLeaseLostError):
-            reject(replace(item, attempt=item.attempt + 1))
+            fork(replace(item, attempt=item.attempt + 1))
         with ledger_db.read_only_connection() as conn:
-            assert conn.execute(decisions).all() == []
-        for _ in range(2):
-            with pytest.raises(PayloadDependencyError):
-                reject(item)
+            assert conn.execute(_REFUSALS).all() == []
+        first = fork(item)
+        assert len(first) == 2
+        assert [child.token_id for child in fork(item)] == [child.token_id for child in first]
+        assert _roles(ledger_db, owner_table="tokens") == set()
         with ledger_db.read_only_connection() as conn:
-            decision = conn.execute(decisions).one()
-            assert conn.execute(select(tokens_table.c.token_id)).scalar_one() == token.token_id
+            decision = conn.execute(_REFUSALS).one()
         assert "not-a-reference" not in decision.evidence_json
         assert json.loads(decision.evidence_json)["owner_table"] == "tokens"
 
@@ -410,6 +447,33 @@ class SourcePublicationCases:
 
 class TestSQLiteSourcePublications(SourcePublicationCases):
     """Use a disposable local database backed by a real payload directory."""
+
+    def test_repeated_expansion_never_replaces_a_lost_decision(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        """The first commit decided this reference. Its missing record is damage, even if the same decision fits."""
+        factory, _, leader = _factory(ledger_db, tmp_path)
+        _source(factory, leader, "n/a", scheduled=False)
+
+        def expand() -> list[str]:
+            children, _ = factory.data_flow.expand_token(
+                TokenRef(token_id="first", run_id=leader.run_id),
+                "row",
+                [{"blob_ref": _REF}],
+                member_token=leader.membership,
+                node_id="expand",
+                output_contract=SchemaContract(mode="OBSERVED", fields=(), locked=True),
+                step_in_pipeline=2,
+            )
+            return [child.token_id for child in children]
+
+        assert expand() == expand()
+        events = payload_audit_events_table
+        with ledger_db.write_connection() as conn:
+            conn.exec_driver_sql("DROP TRIGGER trg_payload_audit_events_delete")
+            assert conn.execute(events.delete().where(events.c.operation_id.startswith("refuse:"), events.c.sha256 == _REF)).rowcount == 1
+        with pytest.raises(PayloadUnregisteredError):
+            expand()
+        with ledger_db.read_only_connection() as conn:
+            assert conn.execute(_REFUSALS.where(events.c.sha256 == _REF)).all() == []
 
     def test_unrelated_leadership_loss_is_never_reattributed(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         _, _, leader = _factory(ledger_db, tmp_path)

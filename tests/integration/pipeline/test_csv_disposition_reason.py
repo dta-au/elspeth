@@ -17,6 +17,7 @@ from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.core.config import GateSettings
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.query_repository import QueryRepository
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.engine.executors.sink_disposition_reason import resolve_sink_disposition_reason
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
@@ -304,7 +305,7 @@ def test_gate_disposition_requires_the_actual_reason_payload(tmp_path: Path, pay
     target = tmp_path / "retained.csv"
     config, _ordinary = _configuration(target)
     events_query = QueryRepository.get_routing_events
-    retrieve = type(payload_store).retrieve
+    retrieve = RunPayloadStore.retrieve
     selected_refs = set()
     controlled = []
 
@@ -325,7 +326,7 @@ def test_gate_disposition_requires_the_actual_reason_payload(tmp_path: Path, pay
         return actual
 
     monkeypatch.setattr(QueryRepository, "get_routing_events", events)
-    monkeypatch.setattr(type(payload_store), "retrieve", payload)
+    monkeypatch.setattr(RunPayloadStore, "retrieve", payload)
     db = make_landscape_db()
     try:
         with pytest.raises((LandscapeRecordError, PayloadNotFoundError)):

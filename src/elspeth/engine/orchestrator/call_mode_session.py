@@ -27,6 +27,7 @@ from elspeth.contracts.json_parser import parse_json_strict
 from elspeth.contracts.row_data import CallDataResult, CallDataState
 from elspeth.contracts.token_usage import UNKNOWN_TOKEN_USAGE, TokenUsage
 from elspeth.core.canonical import canonical_json, stable_hash
+from elspeth.core.landscape.execution.operation_payloads import hold_operation_input
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.replay_payload_store import require_call_payload, require_published_ref
 from elspeth.core.security.web import SSRFBlockedError, parse_http_target
@@ -214,18 +215,23 @@ class AuditedCallModeSession:
             raise AuditIntegrityError("Canonical source read policy requires a reviewed source node")
         if operation.input_data_ref is None or operation.input_data_hash is None or self._factory.payload_store is None:
             raise AuditIntegrityError("Canonical source read policy operation evidence is unavailable")
-        if run_id == self._source_run_id and isinstance(self._factory.payload_store, RunPayloadStore):
+        store = self._factory.payload_store
+        if isinstance(store, RunPayloadStore):
             if operation.input_data_ref != operation.input_data_hash:
                 raise AuditIntegrityError("Canonical source read policy operation reference differs")
-            require_published_ref(
-                self._factory.payload_store,
-                source_run_id=run_id,
-                owner_table="operations",
-                owner_key=operation_id,
-                field_name="input_data_ref",
-                ref=operation.input_data_ref,
-            )
-        content = self._factory.payload_store.retrieve_bounded(operation.input_data_ref, max_bytes=4096)
+            if run_id == self._source_run_id:
+                require_published_ref(
+                    store,
+                    source_run_id=run_id,
+                    owner_table="operations",
+                    owner_key=operation_id,
+                    field_name="input_data_ref",
+                    ref=operation.input_data_ref,
+                )
+            elif store.authority.active_run:
+                # A resumed leader did not store the current operation's input.
+                hold_operation_input(store, operation_id=operation_id, ref=operation.input_data_ref)
+        content = store.retrieve_bounded(operation.input_data_ref, max_bytes=4096)
         if content is None:
             raise AuditIntegrityError("Canonical source read policy operation evidence is unavailable")
         try:

@@ -12,6 +12,7 @@ from elspeth.contracts.payload_identity import PayloadAssociation, PayloadRunMod
 from elspeth.contracts.payload_store import EphemeralPayloadStore
 from elspeth.core.canonical import stable_hash
 from elspeth.core.payload_ledger.member import for_claim, for_member
+from elspeth.core.payload_ledger.published import hold_published
 from elspeth.core.payload_ledger.runtime import RunPayloadPublication, RunPayloadStore
 
 if TYPE_CHECKING:
@@ -51,6 +52,25 @@ def node_writer(
     return for_member(store, member_token=member_token)
 
 
+def _routing_identity(run_id: str, event_id: str) -> tuple[str, str]:
+    key = stable_hash((run_id, "routing_events", event_id))
+    return key, f"routing_events:{key}"
+
+
+def hold_routing_reason(store: RunPayloadStore, event: RoutingEvent) -> None:
+    """Hold a recorded decision's reason before a later step or a resumed leader reads it."""
+    if event.reason_ref is None or event.reason_ref != event.reason_hash:
+        raise AuditIntegrityError("Routing event has no exact durable reason")
+    hold_published(
+        store,
+        owner_table="routing_events",
+        owner_key=event.event_id,
+        field_name="reason_ref",
+        ref=event.reason_ref,
+        identities=(_routing_identity(store.run_id, event.event_id),),
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class RoutingPayload:
     """One verified reason is shared across a whole decision, including a fork."""
@@ -71,11 +91,11 @@ class RoutingPayload:
         """Bind the exact durable event ID, which may differ from a retry's default."""
         if event.reason_ref is None or event.reason_ref != event.reason_hash:
             raise AuditIntegrityError("Routing event differs from its prepared reason")
-        key = stable_hash((self.store.run_id, "routing_events", event.event_id))
+        publication_id, operation_id = _routing_identity(self.store.run_id, event.event_id)
         prepared = self.store.prepare(
             (PayloadAssociation("reason_ref", event.reason_ref, critical),),
-            operation_id=f"routing_events:{key}",
-            publication_id=key,
+            operation_id=operation_id,
+            publication_id=publication_id,
             owner_table="routing_events",
             owner_key=event.event_id,
             hold=self.hold,
