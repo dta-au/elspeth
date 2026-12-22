@@ -648,6 +648,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - Loading the page or signing in while the server is briefly away no longer signs you out. The page says that the server
   could not be reached and offers "Try again" and "Sign out". Only a sign-in that the server rejects is removed.
 - When you sign out and the server cannot confirm it, the sign-in page now says so until you next sign in.
+- A page acts with the account it shows. A page takes the browser's latest sign-in when it loads and keeps it, also when
+  you sign in to another account in a second tab. Signing out ends the sign-in of that page, and of the other tabs that
+  opened with it. A tab whose sign-in has ended returns to the sign-in page at its next request.
 - When the audit database, sessions database, rate-limit store or local account store fails to start, ELSPETH now closes the database connections and files it had opened before reporting the original error.
 - Switching chat sessions opens the new transcript at the right place: an empty one at the top and a loaded one at its latest message, reached without an animated scroll. The jump-to-latest button no longer stays visible or flashes after a switch or when the transcript is cleared.
 - Composer: validation repair guidance now describes each fix as an edit to the pipeline proposal, names only tools the planner can use, and states the conditions a repair must meet, so following it no longer leads to a further refusal in the covered cases. A connection named like a pipeline output is now repaired by renaming both its producer and its readers, and a pipeline cycle has its own repair naming the routes that can close it. A step's suggested destinations no longer include its own input. The shared fork-branch message names two barriers and counts the rest.

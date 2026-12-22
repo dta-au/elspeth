@@ -164,7 +164,7 @@ token (`src/elspeth/web/auth/session_token.py`) [EV-102].
 | Lifetime | 24 hours. A fixed constant, not a setting |
 | Refresh | `POST /api/auth/token`, local accounts only. A refreshed token keeps the original `iat`, and refresh is refused once that is more than 168 hours old. SSO users sign in again when the token expires |
 | Checked on every request | Signature, required claims, issuer and audience; `provider` must equal the deployment's provider, so a token survives neither a change of IdP nor use against another deployment; the identity must still be `active`. For local accounts, a verified credential row must also still exist |
-| Transport | `Authorization: Bearer` header. No session cookie, so the API has no cross-site request forgery surface. The single-page application keeps the token in browser local storage |
+| Transport | `Authorization: Bearer` header. No session cookie, so the API has no cross-site request forgery surface. The single-page application keeps the token in browser local storage. A page takes it from there when it loads and then sends the token of the account it shows; a sign-in or sign-out in another tab does not change which account a page acts with |
 | Sign-out | `POST /api/auth/logout` records a `logout` event; the client discards the token |
 
 Because the `active` check runs on every request against the identity
