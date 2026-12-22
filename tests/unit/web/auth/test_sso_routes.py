@@ -922,7 +922,9 @@ class TestACookieCountsOnlyUnderItsExactName:
                 return _fragment_params(response.headers["location"])
 
             assert await callback(self._header(COOKIE_NAME, started.cookie_value, padding=padding)) == {"error": ["sso_cookie_missing"]}
-            assert list(await callback(self._header(COOKIE_NAME, started.cookie_value))) == ["code"]
+            # A browser returns the value as it was set, in quotes when it holds "=".
+            for value in (started.cookie_value, f'"{started.cookie_value}"'):
+                assert list(await callback(self._header(COOKIE_NAME, value))) == ["code"]
 
     @pytest.mark.asyncio
     async def test_a_name_sent_twice_does_not_count_and_split_headers_do(self, idp: FakeIdP) -> None:

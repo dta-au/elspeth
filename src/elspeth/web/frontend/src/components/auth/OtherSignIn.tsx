@@ -45,12 +45,12 @@ export function OtherSignIn() {
   }
 
   return (
-    <div ref={line} tabIndex={-1} style={{ marginBottom: "var(--space-md)" }}>
+    <div ref={line} tabIndex={-1} style={{ marginBottom: "var(--space-md)", overflowWrap: "anywhere" }}>
       <AlertBanner
         tone="info"
         action={held !== null && (
-          <Button variant="bare" className="alert-banner-action" onClick={() => void end()}>
-            Sign out {name ?? "that account"}
+          <Button variant="bare" className="alert-banner-action" aria-label={`Sign out ${name ?? "that account"}`} onClick={() => void end()}>
+            Sign out
           </Button>
         )}
       >
