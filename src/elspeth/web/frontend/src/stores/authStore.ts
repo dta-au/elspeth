@@ -47,6 +47,14 @@ interface AuthState {
   /** Take over the browser's latest sign-in: at page load, and when the user
    *  tries again. A page that shows an account does not read the storage. */
   loadFromStorage: () => Promise<void>;
+  /** End the sign-in the browser holds, when it is not this page's. Resolves
+   *  to false when the server did not confirm it. */
+  endStoredSignIn: () => Promise<boolean>;
+}
+
+/** The sign-in the browser holds for the next page that loads. */
+export function readStoredToken(): string | null {
+  return localStorage.getItem(TOKEN_KEY);
 }
 
 /** End the custody of this page's token, just before the state drops it. All
@@ -283,6 +291,18 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       forgetStoredToken();
       usePreferencesStore.getState().reset();
       set({ token: null, user: null, isLoading: false, loginError: SESSION_EXPIRED_MESSAGE, signInUnconfirmed: false });
+    }
+  },
+
+  async endStoredSignIn() {
+    const token = readStoredToken();
+    if (token === null || token === get().token) return true;
+    localStorage.removeItem(TOKEN_KEY);
+    try {
+      await api.logoutSession(token);
+      return true;
+    } catch (err) {
+      return isCredentialRejected(err);
     }
   },
 }));

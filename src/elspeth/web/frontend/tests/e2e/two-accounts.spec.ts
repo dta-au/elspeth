@@ -56,7 +56,7 @@ test.describe("two pages of one browser, two accounts", () => {
     }
   });
 
-  test("signing out ends the sign-in of that page only", async ({ browser }) => {
+  test("signing out ends the sign-in of that page, and of the other account on request", async ({ browser }) => {
     const { context, first, second, firstToken, secondToken } = await openTwoAccounts(browser);
     const signedOut = await authedContext(firstToken);
     const stillSignedIn = await authedContext(secondToken);
@@ -70,6 +70,14 @@ test.describe("two pages of one browser, two accounts", () => {
       expect((await stillSignedIn.get("/api/auth/me")).status()).toBe(200);
       await second.reload();
       await expect(second.getByRole("button", { name: /session switcher/i })).toBeVisible();
+
+      // The sign-in page names the other account and ends its sign-in on request.
+      await expect(first.getByText(`This browser is still signed in as ${RECIPIENT_USER.username}.`)).toBeVisible();
+      await first.getByRole("button", { name: `Sign out ${RECIPIENT_USER.username}` }).click();
+      await expect(first.getByText("Signed out.", { exact: true })).toBeVisible();
+      expect((await stillSignedIn.get("/api/auth/me")).status()).toBe(401);
+      await second.reload();
+      await expect(second.getByLabel("Username")).toBeVisible();
     } finally {
       await signedOut.dispose();
       await stillSignedIn.dispose();

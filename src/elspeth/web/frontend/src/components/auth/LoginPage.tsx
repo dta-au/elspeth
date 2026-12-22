@@ -8,6 +8,7 @@ import {
 import * as api from "../../api/client";
 import type { ApiError, AuthConfig } from "../../types/index";
 import { Button, Input, AlertBanner, WordMark } from "../ui";
+import { OtherSignIn } from "./OtherSignIn";
 import { captureSsoCallback, ssoFailureMessage, type SsoCallbackOutcome } from "./ssoCallback";
 
 /**
@@ -363,6 +364,7 @@ export function LoginPage() {
           </p>
         </div>
 
+        <OtherSignIn />
         {isSso ? (
           <>
             {loginError && <AlertBanner tone="error">{loginError}</AlertBanner>}
