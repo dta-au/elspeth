@@ -87,7 +87,7 @@ from elspeth.web.composer.graph_recovery import qualify_editable_checkpoint
 from elspeth.web.composer.implicit_decisions import merge_implicit_decisions_meta
 from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.no_tool_policy import visible_message_segments
-from elspeth.web.composer.pipeline_commit import PipelineDispatchAuditBinding
+from elspeth.web.composer.pipeline_commit import PipelineDispatchAuditBinding, persisted_dispatch_binding
 from elspeth.web.composer.pipeline_planner import PipelinePlannerError
 from elspeth.web.composer.progress import (
     ComposerProgressRegistry,
@@ -378,13 +378,15 @@ def _composition_proposal_response(record: CompositionProposalRecord) -> Composi
 
 
 def _proposal_event_response(record: ProposalEventRecord) -> ProposalEventResponse:
+    # The admission is private evidence for the audit record, not for the browser.
+    payload = {name: value for name, value in deep_thaw(record.payload).items() if name not in {"admission", "candidate_evidence_id"}}
     return ProposalEventResponse(
         id=str(record.id),
         session_id=str(record.session_id),
         proposal_id=str(record.proposal_id) if record.proposal_id else None,
         event_type=record.event_type,
         actor=record.actor,
-        payload=deep_thaw(record.payload),
+        payload=payload,
         created_at=record.created_at,
     )
 
@@ -2076,8 +2078,9 @@ async def _persist_tool_invocations(
                     parent_assistant_id=str(parent_assistant_id) if role == "tool" and parent_assistant_id is not None else None,
                 )
             )
-            if invocation.tool_name == "set_pipeline" and invocation.status is ComposerToolStatus.SUCCESS:
-                pipeline_bindings.append(PipelineDispatchAuditBinding.from_persisted_envelope(envelope))
+            binding = persisted_dispatch_binding(invocation, envelope)
+            if binding is not None:
+                pipeline_bindings.append(binding)
     except BaseException as error:
         if producer is not None and sql is not None and projection is not None:
             producer.complete_owned(error)
@@ -2370,8 +2373,9 @@ async def _persist_turn_audit_cohort(
                     composition_state_id=tool_csid,
                 )
             )
-            if invocation.tool_name == "set_pipeline" and invocation.status is ComposerToolStatus.SUCCESS:
-                pipeline_bindings.append(PipelineDispatchAuditBinding.from_persisted_envelope(envelope))
+            binding = persisted_dispatch_binding(invocation, envelope)
+            if binding is not None:
+                pipeline_bindings.append(binding)
         for call in llm_calls:
             drafts.extend(private_diagnostic_drafts(call, context=session_operation_context, composition_state_id=llm_csid))
             drafts.append(

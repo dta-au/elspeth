@@ -28,6 +28,7 @@ from sqlalchemy.pool import StaticPool
 from tests.fixtures.identities import grant_test_pipeline_user
 from tests.helpers.prompt_guard_audit import assert_prompt_guard_check_shape, assert_prompt_guard_wire_payload
 from tests.helpers.session_fences import seed_session_operation_fence
+from tests.helpers.tool_calls import admit_stand_in
 from tests.integration.web.conftest import _make_session
 from tests.property.web.composer.strategies import (
     CANCELLATION_ARRIVAL_TIMES,
@@ -1176,8 +1177,9 @@ def _drive_unknown_response_key_trace(
         _arguments: dict[str, Any],
         state: CompositionState,
         *_args: Any,
-        **_kwargs: Any,
+        **kwargs: Any,
     ) -> ToolResult:
+        admit_stand_in(kwargs["admission"])
         return _StrayToolResult(
             success=True,
             updated_state=state,

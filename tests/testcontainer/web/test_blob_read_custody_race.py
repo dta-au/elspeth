@@ -17,6 +17,7 @@ from sqlalchemy import Connection, Engine, event, select, text
 from tests.fixtures.identities import ensure_test_identity
 from tests.fixtures.resource_identity import uuid_spelling
 from tests.helpers.composer_effect_origins import composer_origin
+from tests.helpers.tool_calls import execute_tool
 from tests.unit.web.blobs import test_fork_deletion_recovery_ack as fork_ack_proofs
 from tests.unit.web.composer.test_tools import _empty_state, _mock_catalog
 
@@ -26,7 +27,6 @@ from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.blobs.service import BlobServiceImpl, _blob_custody_session_lock
 from elspeth.web.catalog.policy_view import PolicyCatalogView
-from elspeth.web.composer.tools import execute_tool
 from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions.engine import create_session_engine

@@ -23,7 +23,7 @@ from elspeth.web.composer.tool_dictionary.eligibility import (
 from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tool_dictionary.records import ObservationRef
 from elspeth.web.composer.tools._common import ToolResult
-from elspeth.web.composer.tools._dispatch import execute_tool
+from tests.helpers.tool_calls import execute_tool
 from tests.unit.web.composer.test_audit import _make_invocation
 from tests.unit.web.composer.test_output_rejection_contracts import _context
 from tests.unit.web.composer.test_tools import _empty_state

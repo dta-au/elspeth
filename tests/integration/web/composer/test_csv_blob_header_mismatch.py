@@ -18,7 +18,6 @@ from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.service import CatalogServiceImpl
 from elspeth.web.composer.source_inspection import SourceInspectionFacts, inspect_csv_source_content
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
-from elspeth.web.composer.tools import execute_tool
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.execution.schemas import ValidationCheck, ValidationReadiness, ValidationResult
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
@@ -27,6 +26,7 @@ from elspeth.web.sessions.models import blobs_table, sessions_table
 from elspeth.web.sessions.schema import initialize_session_schema
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.tool_calls import execute_tool
 
 _HEADER_MISMATCH_CODE = "csv_source_blob_header_mismatch"
 _HEADER_RESOLUTION_ERROR_CODE = "csv_source_field_resolution_error"

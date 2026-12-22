@@ -188,6 +188,8 @@ async def test_terminal_batched_with_discovery_is_repaired_without_dispatch(
 
     assert len(completion.requests) == 2
     assert [candidate.status for candidate in recorder.private_candidates] == ["received_not_dispatched", "accepted"]
+    assert recorder.private_candidates[0].admission is None
+    assert recorder.private_candidates[1].admission is not None
     assert all(type(candidate.status) is str and candidate.result_canonical is None for candidate in recorder.private_candidates)
     assert "pipeline" in json.loads(recorder.private_candidates[0].arguments_canonical)
     assert recorder.llm_calls[0].status is ComposerLLMCallStatus.SUCCESS
@@ -931,6 +933,7 @@ async def test_empty_native_thinking_uses_discovery_wire_repair(tmp_path: Path, 
     assert feedback["error_code"] == "invalid_wire_envelope"
     assert recorder.invocations[0].status.value == "arg_error"
     assert recorder.invocations[0].error_category == "wire_envelope"
+    assert recorder.invocations[0].admission is None
 
 
 @pytest.mark.asyncio

@@ -22,7 +22,7 @@ from elspeth.contracts.composer_effect_receipts import (
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationFence
 from elspeth.core.canonical import stable_hash
 from elspeth.web.blobs.service import BlobServiceImpl
-from elspeth.web.composer.audit import PrivateCandidateStatus, begin_dispatch, finish_success
+from elspeth.web.composer.audit import PrivateCandidateStatus, finish_success
 from elspeth.web.composer.audit_storage import private_tool_invocation_draft
 from elspeth.web.composer.diagnostic_evidence import (
     ComposerDiagnosticEvidence,
@@ -35,6 +35,8 @@ from elspeth.web.sessions.composer_effect_receipts import insert_composer_effect
 from elspeth.web.sessions.models import blobs_table, chat_messages_table, quota_provider_attempts_table
 from elspeth.web.sessions.service import SessionServiceImpl
 from tests.helpers.composer_effect_origins import composer_origin
+from tests.helpers.proposal_admission import stand_in_admission
+from tests.helpers.tool_calls import begin_dispatch
 
 type EffectOutcome = Literal["missing_evidence", "audited_partial", "settled", "proposal_backed"]
 
@@ -95,8 +97,11 @@ async def seed_create_effect_receipts(
                 snapshot=EffectResultSnapshot(str(uuid4()), sha256(b"x").hexdigest(), 1, "ready"),
             )
             if success is not None:
-                audit = begin_dispatch(call_id, tool_name, {}, version_before=0, actor="composer-web:user:alice")
-                invocation = finish_success(audit, result_payload={"success": success}, version_after=0)
+                audit = begin_dispatch(call_id, tool_name, {}, version_before=1, actor="composer-web:user:alice")
+                invocation = replace(
+                    finish_success(audit, result_payload={"success": success}, version_after=1),
+                    admission=stand_in_admission(tool_name, session_id),
+                )
                 drafts.append(private_tool_invocation_draft(invocation, session_id=session_id, session_operation_context=context))
     if drafts:
         await sessions.add_messages_atomic(
@@ -109,6 +114,7 @@ async def seed_planner_effect_receipts(
 ) -> None:
     fence = context.fence
     tool_name = "emit_pipeline_proposal"
+    admission = stand_in_admission(tool_name, fence.session_id)
     drafts = []
     with sessions._engine.begin() as conn:
         origin = composer_origin(conn, context, "set_pipeline", None)
@@ -118,7 +124,13 @@ async def seed_planner_effect_receipts(
                 conn,
                 context=context,
                 origin=ComposerToolCall(
-                    replace(origin.binding, tool_call_id=call_id, tool_name=tool_name, candidate_evidence_id=evidence_id)
+                    replace(
+                        origin.binding,
+                        tool_call_id=call_id,
+                        tool_name=tool_name,
+                        admission_hash=admission.digest,
+                        candidate_evidence_id=evidence_id,
+                    )
                 ),
                 effect_kind=EffectKind.CUSTODY,
                 arguments=EffectArgumentsDigest.empty(),
@@ -132,8 +144,10 @@ async def seed_planner_effect_receipts(
                 tool_name=tool_name,
                 status=status.value,
                 arguments_canonical="{}",
+                authority_arguments_canonical="{}",
                 result_canonical=None,
                 evidence_id=evidence_id,
+                admission=admission,
             )
             drafts.append(AuditMessageDraft(role="audit", content="Private planner candidate", tool_calls=(evidence.to_envelope(),)))
     await sessions.add_messages_atomic(
@@ -273,6 +287,7 @@ async def assert_effect_receipts(
         if candidate_evidence_id is not None:
             assert receipt["candidate_evidence_id"] == candidate_evidence_id
         assert len(receipt["arguments_hash"]) == 64
+        assert len(receipt["admission_hash"]) == 64
         snapshot = {
             "blob_id": resource.blob_id,
             "content_hash": sha256(resource.content).hexdigest(),

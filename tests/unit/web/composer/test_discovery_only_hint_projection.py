@@ -728,7 +728,7 @@ def test_filtered_schema_preserves_the_producers_reference_partition() -> None:
     from elspeth.web.catalog.policy_view import PolicyCatalogView
     from elspeth.web.composer.discovery_cache import tool_result_content_parts
     from elspeth.web.composer.discovery_response import admit_discovery_result, serialize_admitted_discovery_result
-    from elspeth.web.composer.tools import execute_tool
+    from tests.helpers.tool_calls import execute_tool
     from tests.unit.web.composer.test_tools import _empty_state
 
     catalog = create_catalog_service()

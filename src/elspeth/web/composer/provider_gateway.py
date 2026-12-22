@@ -26,6 +26,7 @@ from elspeth.contracts.provider_rejection import ReasonSource
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.plugins.transforms.llm.model_catalog import OPENROUTER_LITELLM_PREFIX
 from elspeth.web.composer._compose_loop_carriers import (
+    UnusableModelResponse,
     _AdmittedAssistantMessage,
     _AdmittedLLMCompletion,
     _AdmittedLLMProviderMetadata,
@@ -84,6 +85,7 @@ class _MalformedLLMResponseError(ComposerServiceError):
         provider_metadata: _AdmittedLLMProviderMetadata,
         text_received: bool = False,
         credential_surface: CredentialScanSurface = "composer_provider_response",
+        rerequest_reason: str | None = None,
     ) -> None:
         provider_metadata = _require_no_credential_material_in_completion_fields(
             content=None,
@@ -94,6 +96,9 @@ class _MalformedLLMResponseError(ComposerServiceError):
         super().__init__(message)
         self.provider_metadata = provider_metadata
         self.text_received = text_received
+        # Set when asking the model again can repair the response. It never
+        # repeats a submitted value, so the compose loop may show it to the model.
+        self.rerequest_reason = rerequest_reason
 
 
 def advisor_provider_failure_types() -> tuple[type[Exception], ...]:
@@ -206,7 +211,6 @@ def _capture_composer_llm_completion_fields(
 def _admit_composer_llm_completion(
     response: Any,
     *,
-    wrap_tool_batch_error: bool = True,
     pricing_model: str | None = None,
 ) -> _AdmittedLLMCompletion:
     """Read one LiteLLM completion once and discard the provider objects."""
@@ -216,7 +220,6 @@ def _admit_composer_llm_completion(
         message,
         tool_calls,
         provider_metadata,
-        wrap_tool_batch_error=wrap_tool_batch_error,
     )
 
 
@@ -224,8 +227,6 @@ def _admit_captured_composer_llm_completion(
     message: _AdmittedAssistantMessage,
     tool_calls: tuple[Any, ...],
     provider_metadata: _AdmittedLLMProviderMetadata,
-    *,
-    wrap_tool_batch_error: bool,
 ) -> _AdmittedLLMCompletion:
     """Validate captured calls and finish the fully owned completion."""
 
@@ -233,12 +234,11 @@ def _admit_captured_composer_llm_completion(
 
     try:
         admitted_batch = _admit_tool_batch(tool_calls)
-    except AuditIntegrityError as exc:
-        if not wrap_tool_batch_error:
-            raise
+    except UnusableModelResponse as exc:
         raise _MalformedLLMResponseError(
             f"LLM tool batch failed admission: {exc}",
             provider_metadata=provider_metadata,
+            rerequest_reason=str(exc),
         ) from exc
     return _AdmittedLLMCompletion(
         message=message,
@@ -414,11 +414,14 @@ def composer_loop_tool_definitions(dialect: ToolContractDialect) -> list[dict[st
     affected; advisor is web-composer only by design (the tool is not
     registered in the CLI dispatch tables).
     """
+    from elspeth.web.composer.intercepted_tools import require_owned_tools
     from elspeth.web.composer.recovery_controls import recovery_tool_definitions
 
     tools = wire_tool_definitions(dialect)
     # Preserve the established trailing cache anchor.
-    return [*tools[:-1], *recovery_tool_definitions(dialect), tools[-1]]
+    sent = [*tools[:-1], *recovery_tool_definitions(dialect), tools[-1]]
+    require_owned_tools("freeform", (tool["function"]["name"] for tool in sent))
+    return sent
 
 
 def build_composer_loop_request_kwargs(
@@ -880,10 +883,18 @@ class ProviderGateway:
                 surface="composer_provider_response",
             )
             response_metadata = completion.provider_metadata
-            from elspeth.web.composer.recovery_controls import RECOVERY_TOOL_NAMES
+            from elspeth.web.composer.recovery_controls import RECOVERY_TOOL_NAMES, parse_recovery_tool_batch
 
             if any(tool.function.name in RECOVERY_TOOL_NAMES for tool in completion.tool_batch.calls):
                 recovery_batch = completion.tool_batch
+                try:
+                    completion = replace(completion, recovery_intent=parse_recovery_tool_batch(completion.tool_batch))
+                except UnusableModelResponse as exc:
+                    raise _MalformedLLMResponseError(
+                        f"LLM recovery control was refused: {exc}",
+                        provider_metadata=completion.provider_metadata,
+                        rerequest_reason=str(exc),
+                    ) from exc
             recovery_only = bool(wire_tools) and all(tool["function"]["name"] in RECOVERY_TOOL_NAMES for tool in wire_tools)
             if recovery_only and (
                 any(call.function.name not in RECOVERY_TOOL_NAMES for call in completion.tool_batch.calls)

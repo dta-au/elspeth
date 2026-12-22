@@ -528,7 +528,8 @@ def test_current_schema_includes_coordination_hard_cut_tables_and_expiry_indexes
     # Epoch 81 indexes private replay identities on both JSON copies.
     # Epoch 82 persists independent shared import custody.
     # Epoch 83 changes the stored Composer hint and inventory contracts.
-    assert SESSION_SCHEMA_EPOCH == 83
+    # Epoch 84 distinguishes the admitted operation from received tool arguments.
+    assert SESSION_SCHEMA_EPOCH == 84
     assert {"prompt_review_snapshots", "prompt_file_approvals"} <= set(inspector.get_table_names())
     approval_columns = {column["name"]: column for column in inspector.get_columns("prompt_file_approvals")}
     assert approval_columns["blob_id"]["nullable"] is False

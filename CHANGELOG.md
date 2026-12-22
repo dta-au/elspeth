@@ -17,7 +17,7 @@ store, Composer conversations with tool calls recorded by an earlier release
 cannot show their transcript or continue in this release; the pipeline, its
 YAML export and its runs stay readable. Composer reads saved graphs only in the
 current snapshot format, and this release does not migrate stored graphs.
-Payload purge requires explicit enrollment. The session epoch moves to 83
+Payload purge requires explicit enrollment. The session epoch moves to 84
 and the Landscape epoch moves to 54. Preserve both old stores with the
 application that recorded them and provision new stores. Earlier releases
 refuse stores created by 0.8.21. Resuming a run
@@ -155,7 +155,24 @@ or an image.
   formatting. It keeps destinations even for links inside code.
   Pages exceeding the tree or conversion limits produce a row error. Request
   a smaller page, or choose text output for a Markdown conversion limit.
-- **Sessions epoch 83 and Landscape epoch 54.** Sessions epoch 83 records
+- **Sessions epoch 84 and Landscape epoch 54.** Sessions epoch 84 records
+  the identity of each admitted Composer operation separately from the
+  arguments received. Stored tool records pair `admission_canonical` and
+  `admission_hash`. Every successful call has both. Both are null for a call
+  that was refused before its arguments were read, or that never completed.
+  A pending proposal keeps the admission of the call that made it
+  (`tool_proposal_created.v2`, `pipeline_proposal_created.v4`), and accepting
+  it runs only that same change. Accepted and automatically rejected
+  proposals record the operation the acceptance ran, pipeline dispatch
+  records carry `admission_hash`, and a stored call that only staged a
+  proposal carries `staged_proposal_id`. `composer_tool_effect_receipts`
+  gains the required `admission_hash` column. The proposal events API omits
+  this evidence. Accept or reject pending proposals before installing a
+  later build that changes a Composer tool's arguments. Such a build refuses
+  to accept them, and they can still be rejected. Private tool records use
+  `composer.private-tool-evidence.v2` and carry `admission_hash`. Keep earlier
+  private evidence with the application that recorded it for reinspection.
+  Do not reconstruct admission from old arguments. Epoch 83 records
   the tools required by each post-call hint and omits hints from stored
   source and sink inventories. Epoch 82 records shared pipeline imports,
   their files and publication attempts in `shared_imports`,
@@ -164,9 +181,10 @@ or an image.
   (`composer_tool_effect_receipts`) introduced in epoch 80 and the two
   indexed keys for replaying private Composer evidence introduced in epoch 81.
   ELSPETH refuses Sessions stores from earlier releases on open. It also
-  refuses epoch-80, epoch-81 and epoch-82 stores from earlier 0.8.21 builds.
+  refuses epoch-80, epoch-81, epoch-82 and epoch-83 stores from earlier
+  0.8.21 builds.
   Preserve the old store with the application that recorded it and provision
-  a new epoch-83 Sessions store. There is no migration. Start new conversations
+  a new epoch-84 Sessions store. There is no migration. Start new conversations
   in the new store.
 - **Update Composer clients and custom plugins.** The `list_sources` and
   `list_sinks` tools omit `composer_hints`. Request hints for the chosen
@@ -568,8 +586,13 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - The LLM-audit messages view now shows stored END advisor review passes that made three provider attempts (a
   size resend after two ordinary attempts). The view's accepted values now come from the same definitions the
   pass record and response schema use.
-- Composer: the Composer asks the model again, up to twice, when its reply is malformed (a duplicate call ID, invalid
-  arguments or an unusable control call), instead of ending the turn at once.
+- Composer: the Composer asks the model again, up to twice, when its reply is malformed (a duplicate or already used
+  call ID, invalid arguments or an unusable control call), instead of ending the turn at once. This now covers
+  ordinary editing turns as well as the planner.
+- Composer: a pipeline proposed for approval can be accepted after the turn that proposed it was interrupted.
+  Accepting it used to fail with a server error each time.
+- Composer: a file named by a pending change is kept until the change is accepted or rejected, whichever tool
+  proposed the change.
 - Composer: on an escape-hatch turn, a refused admission (a credential in the model's reply, an invalid thinking
   state, or a refused chargeable admission) is reported as that refusal instead of as an exhausted repair budget.
 - Composer: persisted tool responses keep the error codes `connection_label_invalid` and `contract_probe_failed` in

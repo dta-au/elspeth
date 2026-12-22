@@ -479,6 +479,8 @@ async def persist_turn_audit(
             invocation = invocations[outcome.call.id]
             if invocation.tool_name != outcome.call.function.name:
                 raise AuditIntegrityError("private tool checkpoint invocation names another tool")
+            if invocation.admission is not None and invocation.version_before != outcome.pre_version:
+                raise AuditIntegrityError("private tool checkpoint admission names another input revision")
             if invocation.private_authoring is not None and invocation.private_authoring != authoring:
                 raise AuditIntegrityError("private tool checkpoint receipt differs from its invocation")
             if invocation.status is ComposerToolStatus.FAILED:
@@ -502,6 +504,7 @@ async def persist_turn_audit(
                     tool_call_id=outcome.call.id,
                     tool_name=outcome.call.function.name,
                     status=invocation.status.value,
+                    admission=invocation.admission,
                     arguments_canonical=authoring.arguments_canonical,
                     authority_arguments_canonical=authoring.authority_arguments_canonical,
                     raw_arguments=authoring.raw_arguments,

@@ -9,9 +9,10 @@ import pytest
 
 from elspeth.contracts.composer_planner_audit import ComposerPlannerAttemptLedTo, ComposerPlannerAttemptOutcome, ComposerPlannerCode
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.web.composer.audit import BufferingRecorder, begin_dispatch, finish_plugin_crash
+from elspeth.web.composer.audit import BufferingRecorder, finish_plugin_crash
 from elspeth.web.composer.pipeline_planner import _RESPONSE_REREQUEST_BUDGET, PipelinePlannerError, _malformed_response_notice
 from elspeth.web.composer.private_diagnostic_facts import capture_failure_facts, capture_received_response
+from tests.helpers.tool_calls import begin_dispatch
 from tests.unit.web.composer.test_pipeline_planner import _pipeline, _plan, _response, _ScriptedCompletion
 from tests.unit.web.composer.test_pipeline_planner_protocol_rejections import _cut_off_response
 
@@ -93,12 +94,13 @@ def test_nonnull_private_facts_preserve_exact_public_serialization_and_repr():
     from elspeth.contracts.composer_audit import PrivateFailureFacts, PrivateReceivedDiagnostic
     from elspeth.web.composer.audit import llm_call_audit_envelope
     from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
+    from tests.helpers.proposal_admission import admitted
     from tests.unit.contracts.test_composer_audit import _make_invocation
     from tests.unit.contracts.test_composer_llm_audit import _make_call
 
     facts = PrivateFailureFacts('{"text":"PRIVATE FACT CANARY"}')
     receipt = PrivateReceivedDiagnostic("evidence", "call", "unknown_tool", '{"text":"PRIVATE FACT CANARY"}', "{}", "PRIVATE FACT CANARY")
-    original_call, original_invocation = _make_call(), _make_invocation(tool_name="unknown_tool")
+    original_call, original_invocation = _make_call(), admitted(_make_invocation(tool_name="unknown_tool"))
     call = replace(original_call, private_failure=facts, private_diagnostics=(receipt,))
     invocation = replace(original_invocation, private_failure=facts)
     assert call.to_dict() == original_call.to_dict()
@@ -349,7 +351,7 @@ async def test_received_arguments_survive_response_rerequest_exhaustion(tmp_path
 
 
 def test_benign_failure_causes_remain_distinguishable_without_public_expansion():
-    audit = begin_dispatch("call-failure", "get_pipeline_state", {}, version_before=0, actor="composer-web:user:alice")
+    audit = begin_dispatch("call-failure", "get_pipeline_state", {}, version_before=1, actor="composer-web:user:alice")
     left = finish_plugin_crash(audit, exc=ValueError("missing column category"))
     right = finish_plugin_crash(audit, exc=ValueError("missing column amount"))
     assert left.private_failure is not None

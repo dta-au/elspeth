@@ -46,9 +46,6 @@ from elspeth.web.composer.tools import (
     generation,
     get_tool_definitions,
 )
-from elspeth.web.composer.tools import (
-    execute_tool as _execute_tool,
-)
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions.engine import create_session_engine
@@ -57,6 +54,7 @@ from elspeth.web.sessions.schema import initialize_session_schema
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers.composer_effect_origins import effect_binder
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.tool_calls import execute_tool as _execute_tool
 from tests.unit.web.composer.test_output_rejection_contracts import _context, _saved_state
 from tests.unit.web.composer.test_tools_discovery import _assert_discovery_refusal, _invoke_discovery
 

@@ -15,6 +15,7 @@ from uuid import UUID
 from pydantic import JsonValue
 from sqlalchemy import Engine
 
+from elspeth.contracts.composer_admission import AdmittedOperation
 from elspeth.contracts.composer_audit import (
     ComposerToolInvocation,
     ComposerToolStatus,
@@ -52,7 +53,8 @@ from elspeth.web.composer.reviewed_source_authority import (
     resolve_owned_composition_source_authority,
 )
 from elspeth.web.composer.state import CompositionState, MissingRequiredControl
-from elspeth.web.composer.stored_tool_invocation import StoredToolInvocation
+from elspeth.web.composer.stored_tool_invocation import StoredToolInvocation, StoredToolInvocationEnvelope
+from elspeth.web.composer.tool_admission import AdmissionCapture, require_accepted_change
 from elspeth.web.composer.tool_error_payloads import arg_error_payload
 from elspeth.web.composer.tools._common import RuntimePreflight, ToolContext, ToolResult
 from elspeth.web.composer.tools._dispatch import execute_tool
@@ -60,7 +62,7 @@ from elspeth.web.composer.tools.sessions import build_set_pipeline_candidate
 from elspeth.web.interpretation_state import refuse_unregistered_stored_decision_pipeline
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.secrets.wiring_policy import SecretWiringPolicy
-from elspeth.web.sessions.protocol import AuthoritativePipelineProposal, SessionOperationAuthority
+from elspeth.web.sessions.protocol import AuthoritativePipelineProposal, PipelineDispatchRecovery, SessionOperationAuthority
 
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 
@@ -135,6 +137,15 @@ def _validate_reversible_authority_projection(
     return restored
 
 
+def executed_admission(invocation: ComposerToolInvocation | StoredToolInvocation) -> AdmittedOperation:
+    """Return the operation an executed pipeline call was admitted as."""
+    if invocation.status is not ComposerToolStatus.SUCCESS:
+        raise AuditIntegrityError("pipeline dispatch binding requires a successful dispatch")
+    if invocation.admission is None:
+        raise AuditIntegrityError("successful pipeline dispatch is missing its admission")
+    return invocation.admission
+
+
 @dataclass(frozen=True, slots=True)
 class PipelineDispatchAuditBinding:
     """Smallest durable binding exposed by the current redacted audit store."""
@@ -144,6 +155,7 @@ class PipelineDispatchAuditBinding:
     status: ComposerToolStatus
     arguments_hash: str
     result_hash: str
+    admission_hash: str
 
     def __post_init__(self) -> None:
         if type(self.tool_call_id) is not str or not self.tool_call_id.strip():
@@ -152,7 +164,11 @@ class PipelineDispatchAuditBinding:
             raise AuditIntegrityError("pipeline dispatch tool_name must be set_pipeline")
         if type(self.status) is not ComposerToolStatus or self.status is not ComposerToolStatus.SUCCESS:
             raise AuditIntegrityError("pipeline dispatch binding requires a successful dispatch")
-        for name, value in (("arguments_hash", self.arguments_hash), ("result_hash", self.result_hash)):
+        for name, value in (
+            ("arguments_hash", self.arguments_hash),
+            ("result_hash", self.result_hash),
+            ("admission_hash", self.admission_hash),
+        ):
             if type(value) is not str or _SHA256_HEX.fullmatch(value) is None:
                 raise AuditIntegrityError(f"pipeline dispatch {name} must be a SHA-256 hash")
 
@@ -177,6 +193,7 @@ class PipelineDispatchAuditBinding:
             status=invocation.status,
             arguments_hash=arguments_hash,
             result_hash=invocation.result_hash,
+            admission_hash=executed_admission(invocation).digest,
         )
 
     # ``@classmethod`` must stay OUTERMOST: ``trust_boundary`` reads the wrapped
@@ -197,7 +214,7 @@ class PipelineDispatchAuditBinding:
             "never returns a binding without fully validating and type-checking all required fields"
         ),
         test_ref="tests/unit/web/composer/test_row_union_authority_hashing.py::test_persisted_set_pipeline_binding_rejects_recomputed_authority_member_tampering",
-        test_fingerprint="0e0b81af35de756ada81baa144209802092142c1adf9f5312f9fccd360c4cf78",
+        test_fingerprint="fbc853564ee7b848aca899183ec179fa4417dbdf1dac7309cde36afada3a7ab6",
     )
     def from_persisted_envelope(cls, envelope: Mapping[str, Any]) -> PipelineDispatchAuditBinding:
         """Restore the binding from the exact redacted envelope written to chat audit."""
@@ -227,6 +244,7 @@ class PipelineDispatchAuditBinding:
             status=invocation.status,
             arguments_hash=semantic_arguments_hash,
             result_hash=invocation.result_hash,
+            admission_hash=executed_admission(invocation).digest,
         )
 
     def to_dict(self) -> PipelineDispatchAuditPayload:
@@ -236,7 +254,35 @@ class PipelineDispatchAuditBinding:
             "status": self.status.value,
             "arguments_hash": self.arguments_hash,
             "result_hash": self.result_hash,
+            "admission_hash": self.admission_hash,
         }
+
+    @classmethod
+    def from_payload(cls, payload: JsonValue) -> PipelineDispatchAuditBinding:
+        """Restore the closed form a terminal event stores."""
+        if type(payload) is not dict or payload.keys() != PipelineDispatchAuditPayload.__annotations__.keys():
+            raise AuditIntegrityError("pipeline dispatch binding fields are malformed")
+        fields = {name: value for name, value in payload.items() if type(value) is str}
+        if len(fields) != len(payload):
+            raise AuditIntegrityError("pipeline dispatch binding is malformed")
+        try:
+            status = ComposerToolStatus(fields.pop("status"))
+        except ValueError as exc:
+            raise AuditIntegrityError("pipeline dispatch binding is malformed") from exc
+        return cls(status=status, **fields)
+
+
+def persisted_dispatch_binding(
+    invocation: ComposerToolInvocation, envelope: StoredToolInvocationEnvelope
+) -> PipelineDispatchAuditBinding | None:
+    """Bind a persisted call that executed a pipeline; staging one for approval executes nothing."""
+    if (
+        invocation.tool_name != "set_pipeline"
+        or invocation.status is not ComposerToolStatus.SUCCESS
+        or invocation.staged_proposal_id is not None
+    ):
+        return None
+    return PipelineDispatchAuditBinding.from_persisted_envelope(envelope)
 
 
 class PipelineCommitError(RuntimeError):
@@ -423,6 +469,7 @@ def _dispatch_binding_for_own_invocation(
         status=invocation.status,
         arguments_hash=authority_hash,
         result_hash=invocation.result_hash,
+        admission_hash=executed_admission(invocation).digest,
     )
 
 
@@ -436,10 +483,14 @@ async def prepare_pipeline_proposal_commit(
     config: PipelineCommitConfig,
     recorder: BufferingRecorder,
     actor: str,
-    recovery_dispatch: PipelineDispatchAuditBinding | None = None,
-    recovery_executor_content_hash: str | None = None,
+    recovery: PipelineDispatchRecovery | None = None,
 ) -> PreparedPipelineCommit | RecoveredPipelineCommit:
-    """Revalidate and audited-dispatch exact arguments; never settle state."""
+    """Revalidate and audited-dispatch exact arguments; never settle state.
+
+    ``recovery`` is an execution an interrupted earlier attempt recorded.
+    It must be the operation this preparation admits, and is never repeated.
+    """
+    recovery_dispatch = recovery.binding if recovery is not None else None
     if type(authority) is not AuthoritativePipelineProposal:
         raise TypeError("authority must be an exact AuthoritativePipelineProposal")
     if config.session_operation_context.fence.session_id != str(authority.row.session_id):
@@ -458,6 +509,9 @@ async def prepare_pipeline_proposal_commit(
             raise PipelineCommitError("pipeline proposal base content changed", code="BASE_CONFLICT")
     else:
         raise AuditIntegrityError("pipeline proposal base is malformed")
+    proposed_from = authority.admission.scope
+    if (proposed_from.version, proposed_from.content_hash) != (current_state.version, composition_content_hash(current_state)):
+        raise AuditIntegrityError("pipeline proposal admission names another base")
 
     pipeline_arguments = deep_thaw(authority.proposal.pipeline)
     if type(pipeline_arguments) is not dict:
@@ -536,12 +590,16 @@ async def prepare_pipeline_proposal_commit(
         _interpretation_requirements_are_internal=True,
     )
 
+    prepared = AdmissionCapture.for_call(
+        "set_pipeline", current_state, session_scope=f"session:{authority.row.session_id}", plugin_snapshot=plugin_snapshot
+    )
     try:
         candidate = await bounded(
             build_set_pipeline_candidate,
             execution_arguments,
             current_state,
             context,
+            admission=prepared,
         )
     except ToolArgumentError as exc:
         raise PipelineCommitError(exc.safe_message, code="ARGUMENT_ERROR", dispatch=recovery_dispatch) from exc
@@ -551,12 +609,12 @@ async def prepare_pipeline_proposal_commit(
     if proposed_content_hash is not None and candidate_hash != proposed_content_hash:
         raise AuditIntegrityError("owned composition-state candidate differs from the exact proposed content")
 
-    if (recovery_dispatch is None) != (recovery_executor_content_hash is None):
-        raise AuditIntegrityError("pipeline recovery dispatch and executor hash must be supplied together")
-    if recovery_dispatch is not None:
-        assert recovery_executor_content_hash is not None
-        if candidate_hash != recovery_executor_content_hash:
-            raise PipelineCommitMismatchError(None, recovery_dispatch)
+    if prepared.operation is None:
+        raise AuditIntegrityError("pipeline commit candidate was built without its admission")
+    if recovery is not None:
+        require_accepted_change(prepared.operation, recovery.admission)
+        if candidate_hash != recovery.executor_content_hash:
+            raise PipelineCommitMismatchError(None, recovery.binding)
 
     # What the user accepts is what commits, and the server never adds a
     # required control itself. If the controls this deployment requires, or
@@ -577,21 +635,28 @@ async def prepare_pipeline_proposal_commit(
     if candidate_hash == composition_content_hash(current_state):
         raise PipelineCommitError("pipeline proposal does not change the current composition", code="NO_CHANGE", dispatch=recovery_dispatch)
 
-    if recovery_dispatch is not None:
-        assert recovery_executor_content_hash is not None
+    if recovery is not None:
         return RecoveredPipelineCommit(
             result=candidate.result,
             candidate_content_hash=candidate_hash,
-            executor_content_hash=recovery_executor_content_hash,
-            dispatch=recovery_dispatch,
+            executor_content_hash=recovery.executor_content_hash,
+            dispatch=recovery.binding,
         )
 
+    execution = AdmissionCapture.for_call(
+        "set_pipeline",
+        current_state,
+        session_scope=f"session:{authority.row.session_id}",
+        plugin_snapshot=plugin_snapshot,
+        expected=prepared.operation,
+    )
     audit = begin_dispatch(
         authority.row.tool_call_id,
         "set_pipeline",
         pipeline_arguments,
         version_before=current_state.version,
         actor=actor,
+        admission=execution,
     )
     before_count = len(recorder.invocations)
 
@@ -604,6 +669,7 @@ async def prepare_pipeline_proposal_commit(
                 execution_arguments,
                 current_state,
                 policy_catalog,
+                admission=execution,
                 plugin_snapshot=plugin_snapshot,
                 data_dir=config.data_dir,
                 require_explicit_file_sink_policy=True,
@@ -650,8 +716,6 @@ async def prepare_pipeline_proposal_commit(
     if len(captured) != 1:
         raise AuditIntegrityError("pipeline commit dispatch must produce exactly one audit invocation")
     invocation = captured[0]
-    if invocation.tool_call_id != authority.row.tool_call_id or invocation.authority_arguments_hash != authority.row.tool_arguments_hash:
-        raise AuditIntegrityError("pipeline commit dispatch audit does not bind exact proposal arguments")
     if invocation.status is ComposerToolStatus.FAILED:
         raise PipelineCommitError(
             "pipeline proposal failed current executor validation",

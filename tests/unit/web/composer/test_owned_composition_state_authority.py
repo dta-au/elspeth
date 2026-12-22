@@ -14,7 +14,7 @@ import pytest
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import FrozenJsonArray, deep_thaw
 from elspeth.core.canonical import canonical_json, stable_hash
-from elspeth.web.composer.audit import begin_dispatch, finish_success
+from elspeth.web.composer.audit import finish_success
 from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.authority_hashing import composer_authority_hash, project_composer_authority_payload
 from elspeth.web.composer.pipeline_commit import PipelineDispatchAuditBinding
@@ -34,6 +34,8 @@ from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.state import CompositionRestoreError, CompositionState
 from elspeth.web.interpretation_state import SOURCE_AUTHORING_KEY
 from elspeth.web.sessions.proposal_blob_refs import proposal_blob_reference_ids
+from tests.helpers.proposal_admission import admitted
+from tests.helpers.tool_calls import begin_dispatch
 
 _BLOB_A = "00000000-0000-4000-8000-00000000000a"
 _BLOB_B = "00000000-0000-4000-8000-00000000000b"
@@ -212,7 +214,7 @@ def test_owned_state_draft_hash_binds_every_private_source_identity() -> None:
 def test_owned_state_dispatch_keeps_private_binding_and_persists_only_review_projection() -> None:
     authority = owned_composition_state_authority(_state())
     audit = begin_dispatch("call-owned-state", "set_pipeline", authority, version_before=7, actor="test")
-    invocation = finish_success(audit, result_payload=_dispatch_result(), version_after=8)
+    invocation = admitted(finish_success(audit, result_payload=_dispatch_result(), version_after=8))
 
     private_binding = PipelineDispatchAuditBinding.from_invocation(invocation)
     assert private_binding.arguments_hash == composer_authority_hash(authority)
@@ -617,7 +619,7 @@ def _owned_dispatch() -> tuple[Any, Any]:
     audit = begin_dispatch("call-owned-state", "set_pipeline", authority, version_before=7, actor="test")
     payload = _dispatch_result()
     del payload["pipeline_content_hash_schema"], payload["pipeline_content_hash"]
-    invocation = finish_success(audit, result_payload=payload, version_after=8)
+    invocation = admitted(finish_success(audit, result_payload=payload, version_after=8))
     return audit, pipeline_commit._bind_executor_content_hash(invocation, executor_content_hash=stable_hash({"state": "owned"}))
 
 

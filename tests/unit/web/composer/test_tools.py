@@ -40,9 +40,6 @@ from elspeth.web.composer.tools import (
     _inject_prior_validation,
     get_tool_definitions,
 )
-from elspeth.web.composer.tools import (
-    execute_tool as _execute_tool,
-)
 from elspeth.web.composer.tools._common import rejected_component_prefix
 from elspeth.web.config import WebSettings
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
@@ -80,6 +77,7 @@ from tests.fixtures.argument_refusals import assert_schema_refusal
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers.composer_effect_origins import effect_binder
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.tool_calls import execute_tool as _execute_tool
 
 
 def _attached_notes(exc: BaseException) -> tuple[str, ...]:

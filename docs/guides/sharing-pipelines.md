@@ -83,17 +83,20 @@ available in this release.
 ## First-deploy operator action
 
 Since 0.8.1, shareable-review state is part of the broader web session
-database contract. The 0.8.21 candidate expects `SESSION_SCHEMA_EPOCH=83`
+database contract. The 0.8.21 candidate expects `SESSION_SCHEMA_EPOCH=84`
 and `SQLITE_SCHEMA_EPOCH=54`. Confirm both against the deployed service's
 live schema constants before a fresh installation.
 
-Sessions epoch 83 records the tools required by each post-call hint and
-omits hints from source and sink inventories. Epoch 82 records shared pipeline
+Sessions epoch 84 records the identity of each admitted Composer operation
+separately from the arguments received. Epoch 83 records the tools required
+by each post-call hint and omits hints from source and sink inventories.
+Epoch 82 records shared pipeline
 imports, their files and publication attempts. It retains the Composer tool
 effect receipts from epoch 80 and the private replay indexes from epoch 81.
 ELSPETH refuses Sessions stores from earlier releases and epoch-80,
-epoch-81 and epoch-82 stores from earlier 0.8.21 builds. Preserve those stores
-and their compatible applications. Provision a new epoch-83 Sessions store.
+epoch-81, epoch-82 and epoch-83 stores from earlier 0.8.21 builds. Preserve
+those stores and their compatible applications. Provision a new epoch-84
+Sessions store.
 There is no migration. Preserve epoch-51, epoch-52 and epoch-53 Landscape stores with
 their original payload stores and compatible applications. Use a separate
 epoch-54 Landscape target and a new, empty payload directory for the candidate.

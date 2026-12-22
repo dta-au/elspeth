@@ -38,8 +38,9 @@ from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
 from elspeth.web.composer.service import ComposerAvailability, ComposerServiceImpl
 from elspeth.web.composer.state import ValidationSummary
 from elspeth.web.composer.tools import ToolResult
-from elspeth.web.composer.tools import execute_tool as _real_execute_tool
 from elspeth.web.sessions.models import chat_messages_table
+from tests.helpers.tool_calls import answering
+from tests.helpers.tool_calls import execute_tool as _real_execute_tool
 from tests.unit.web.composer._helpers import (
     FakeChoice,
     FakeFunction,
@@ -355,11 +356,11 @@ class TestPersistedP4RowCarriesTheFacts:
             patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm,
             patch(
                 "elspeth.web.composer.tool_batch.execute_tool",
-                side_effect=[
+                side_effect=answering(
                     success_result,
                     ToolArgumentError(argument="patch", expected="a string", actual_type="int", code="semantic_rule"),
                     RuntimeError("synthetic plugin bug"),
-                ],
+                ),
             ),
         ):
             mock_llm.side_effect = turns

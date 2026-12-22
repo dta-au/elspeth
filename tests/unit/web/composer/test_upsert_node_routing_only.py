@@ -42,7 +42,6 @@ from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.skills import load_skill
 from elspeth.web.composer.state import CompositionState, EdgeSpec, NodeSpec, OutputSpec
 from elspeth.web.composer.tools import ToolResult, get_tool_definitions, transforms
-from elspeth.web.composer.tools import execute_tool as production_execute_tool
 from elspeth.web.composer.tools._common import (
     _DUPLICATE_CONSUMER_REASON,
     _serialize_set_pipeline_node,
@@ -61,9 +60,11 @@ from elspeth.web.interpretation_state import (
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.protocol import CompositionStateData
-from elspeth.web.sessions.routes.composer import proposals as proposal_routes
+from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
 from tests.helpers.prompt_review import reviewed_anchor_kwargs
+from tests.helpers.proposal_admission import admitted
 from tests.helpers.session_fences import acquire_compose_context
+from tests.helpers.tool_calls import execute_tool as production_execute_tool
 from tests.unit.web.composer import _fork_facts_graph as fork_graph
 from tests.unit.web.composer.test_prompt_patch_reviews import _approved_state
 from tests.unit.web.composer.test_service import _make_llm_response, _make_settings
@@ -768,7 +769,7 @@ async def _stage_proposal(
             initial_version=state.version,
             deadline=asyncio.get_running_loop().time() + 60,
             progress=None,
-            session_scope="routing-only-approval-test",
+            session_scope=f"session:{session_id}",
             advisor_calls_used=0,
             composition_turns_used=0,
             discovery_turns_used=0,
@@ -794,10 +795,8 @@ async def test_a_staged_rewire_accepted_through_the_route_commits_the_previewed_
         catalog=catalog, settings=_make_settings(data_dir=tmp_path), sessions_service=service, session_engine=service._engine
     )
 
-    def trained_dispatch(name: str, arguments: dict[str, Any], state: Any, _route_catalog: Any, **kwargs: Any) -> Any:
-        return production_execute_tool(name, arguments, state, policy_catalog, **{**kwargs, "plugin_snapshot": snapshot})
-
-    monkeypatch.setattr(proposal_routes, "execute_tool", trained_dispatch)
+    app.state.catalog_service = catalog
+    app.state.plugin_snapshot_factory = StaticPluginSnapshotFactory(snapshot)
     session = await service.create_session("alice", "Routing-only approval", "local")
     await service.update_composer_preferences(session.id, trust_mode="explicit_approve", density_default="high", actor="user:alice")
     document = _with_sinks(_approved_state(), "errors").to_dict()
@@ -937,22 +936,24 @@ def test_the_persisted_tool_row_never_carries_a_reopened_reviews_user_term(monke
     # The chat-storage projection (chat_messages.tool_calls) built from the same row.
     arguments_canonical = canonical_json(arguments)
     result_canonical = canonical_json(response)
-    invocation = ComposerToolInvocation(
-        tool_call_id="call-r1",
-        tool_name="upsert_node",
-        arguments_canonical=arguments_canonical,
-        arguments_hash=hashlib.sha256(arguments_canonical.encode("utf-8")).hexdigest(),
-        result_canonical=result_canonical,
-        result_hash=hashlib.sha256(result_canonical.encode("utf-8")).hexdigest(),
-        status=ComposerToolStatus.SUCCESS,
-        error_class=None,
-        error_message=None,
-        version_before=1,
-        version_after=2,
-        started_at=datetime(2026, 11, 21, tzinfo=UTC),
-        finished_at=datetime(2026, 11, 21, tzinfo=UTC),
-        latency_ms=3,
-        actor="composer-web:user-test",
+    invocation = admitted(
+        ComposerToolInvocation(
+            tool_call_id="call-r1",
+            tool_name="upsert_node",
+            arguments_canonical=arguments_canonical,
+            arguments_hash=hashlib.sha256(arguments_canonical.encode("utf-8")).hexdigest(),
+            result_canonical=result_canonical,
+            result_hash=hashlib.sha256(result_canonical.encode("utf-8")).hexdigest(),
+            status=ComposerToolStatus.SUCCESS,
+            error_class=None,
+            error_message=None,
+            version_before=1,
+            version_after=2,
+            started_at=datetime(2026, 11, 21, tzinfo=UTC),
+            finished_at=datetime(2026, 11, 21, tzinfo=UTC),
+            latency_ms=3,
+            actor="composer-web:user-test",
+        )
     )
     content, envelope = redacted_tool_invocation_content_and_envelope(invocation)
     assert _R1_SENTINEL not in content

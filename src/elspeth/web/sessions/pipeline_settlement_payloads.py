@@ -152,6 +152,7 @@ class PipelineDispatchEvidence(_ClosedEvidence):
     status: Literal["success"]
     arguments_hash: Hash
     result_hash: Hash
+    admission_hash: Hash
 
 
 class PipelineAcceptedEvidence(_ClosedEvidence):

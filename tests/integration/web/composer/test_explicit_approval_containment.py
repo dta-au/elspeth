@@ -26,10 +26,10 @@ from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.state import CompositionState, ValidationSummary
-from elspeth.web.composer.tools import execute_tool as real_execute_tool
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions.models import blobs_table, chat_messages_table, composition_states_table
 from elspeth.web.sessions.protocol import CompositionStateData
+from tests.helpers.tool_calls import execute_tool as real_execute_tool
 from tests.integration.web.composer.test_freeform_proposal_prevalidation import (
     _count_rows,
     _fake_llm_response,

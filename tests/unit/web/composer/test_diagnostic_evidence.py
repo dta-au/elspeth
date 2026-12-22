@@ -5,8 +5,9 @@ from dataclasses import replace
 
 import pytest
 
+from elspeth.contracts.composer_admission import AdmissionScope, AdmittedOperation
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.hashing import canonical_json
+from elspeth.contracts.hashing import canonical_json, stable_hash
 from elspeth.web.composer.diagnostic_evidence import (
     DIAGNOSTIC_EVIDENCE_KIND,
     ComposerDiagnosticEvidence,
@@ -16,7 +17,9 @@ from elspeth.web.composer.diagnostic_evidence import (
 )
 
 
-def build(arguments: object, *, wire: str | None = None, result: object = None, tool: str = "add_node") -> ComposerDiagnosticEvidence:
+def build(
+    arguments: object, *, wire: str | None = None, result: object = None, tool: str = "add_node", admission: AdmittedOperation | None = None
+) -> ComposerDiagnosticEvidence:
     return build_private_tool_evidence(
         session_id="session-a",
         operation_id="operation-a",
@@ -27,7 +30,67 @@ def build(arguments: object, *, wire: str | None = None, result: object = None, 
         arguments_canonical=canonical_json(arguments),
         result_canonical=canonical_json(result) if result is not None else None,
         raw_arguments=wire,
+        admission=admission,
     )
+
+
+def _operation(tool: str = "add_node") -> AdmittedOperation:
+    scope = AdmissionScope(stable_hash({"session_scope": "session:session-a"}), 1, "b" * 64, None, None)
+    return AdmittedOperation(tool, "a" * 64, scope)
+
+
+@pytest.mark.parametrize("admitted", [True, False])
+def test_private_admission_does_not_depend_on_retaining_original_bytes(admitted: bool) -> None:
+    operation = _operation() if admitted else None
+    evidence = build({"api_key": "private-value"}, wire='{"api_key":"private-value"}', admission=operation)
+    envelope = evidence.to_envelope()
+    assert "private-value" not in json.dumps(envelope)
+    assert evidence.arguments.disposition == "filtered"
+    assert evidence.wire_arguments.disposition == "unavailable"
+    payload = envelope["evidence"]
+    assert payload["schema_version"] == "composer.private-tool-evidence.v2"
+    assert payload["admission_hash"] == (operation.digest if admitted else None)
+    assert ComposerDiagnosticEvidence.from_envelope(envelope, expected_session_id="session-a") == evidence
+
+
+@pytest.mark.parametrize("change", ["old", "missing", "malformed", "type"])
+def test_private_evidence_refuses_an_unreadable_admission_after_rehash(change: str) -> None:
+    envelope = build({}, wire="{}", admission=_operation()).to_envelope()
+    payload = envelope["evidence"]
+    if change == "old":
+        payload["schema_version"] = "composer.private-tool-evidence.v1"
+        del payload["admission_hash"]
+    elif change == "missing":
+        del payload["admission_hash"]
+    elif change == "malformed":
+        payload["admission_hash"] = payload["admission_hash"].upper()
+    else:
+        payload["admission_hash"] = 1
+    envelope["evidence_sha256"] = stable_hash(payload)
+    with pytest.raises(AuditIntegrityError):
+        ComposerDiagnosticEvidence.from_envelope(envelope, expected_session_id="session-a")
+
+
+def test_private_admission_requires_an_admitted_origin() -> None:
+    for identity, status in (
+        ("planner-response:namespace:1:0", "received_response"),
+        (diagnostic_evidence_identity("planner-candidate", "namespace:1:call-a"), "received_not_dispatched"),
+        (diagnostic_evidence_identity("tool-failure", "call-a"), "tool_failure"),
+    ):
+        with pytest.raises(AuditIntegrityError):
+            build_private_tool_evidence(
+                session_id="session-a",
+                operation_id="operation-a",
+                operation_epoch=1,
+                tool_call_id="call-a",
+                evidence_id=identity,
+                tool_name="emit_pipeline_proposal",
+                status=status,
+                arguments_canonical="{}",
+                authority_arguments_canonical="{}",
+                result_canonical=None,
+                admission=_operation("emit_pipeline_proposal"),
+            )
 
 
 @pytest.mark.parametrize("tool", ("upsert_node", "splice_transform", "set_pipeline", "emit_pipeline_proposal"))

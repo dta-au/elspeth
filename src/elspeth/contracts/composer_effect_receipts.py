@@ -119,12 +119,15 @@ class ToolEffectBinding:
     user_message_id: str
     tool_call_id: str
     tool_name: str
+    admission_hash: str
     candidate_evidence_id: str | None = None
     proposal_locator: UUID | None = None
 
     def __post_init__(self) -> None:
         if type(self.fence) is not SessionOperationFence:
             raise AuditIntegrityError("Composer effect binding requires an owned fence")
+        if not is_lower_sha256_hex(self.admission_hash):
+            raise AuditIntegrityError("Composer effect binding requires the admission of its call")
         _validate_call(self.provider_attempt_id, self.user_message_id, self.tool_call_id, self.tool_name, self.candidate_evidence_id)
         _validate_locator(self.tool_name, self.proposal_locator)
 
@@ -230,6 +233,8 @@ class ComposerEffectReceipt:
     ``arguments_hash`` covers the A8 effective semantic mutation arguments:
     the authority projection of custody-safe arguments including deterministic
     blob IDs, computed after rebinding and before the transactional insert.
+    ``admission_hash`` names the operation the call was admitted as, before
+    that preparation.
     """
 
     session_id: str
@@ -242,6 +247,7 @@ class ComposerEffectReceipt:
     blob_id: str
     effect_kind: EffectKind
     arguments_hash: str
+    admission_hash: str
     result_snapshot: EffectResultSnapshot
     result_hash: str
     candidate_evidence_id: str | None
@@ -259,7 +265,7 @@ class ComposerEffectReceipt:
             raise AuditIntegrityError("Composer effect receipt has invalid tool and effect kind pairing")
         if (self.proposal_locator is not None) != (self.effect_kind is EffectKind.APPROVAL_CUSTODY):
             raise AuditIntegrityError("Composer effect receipt has inconsistent approval custody")
-        if not is_lower_sha256_hex(self.arguments_hash) or not is_lower_sha256_hex(self.result_hash):
+        if not all(is_lower_sha256_hex(value) for value in (self.arguments_hash, self.admission_hash, self.result_hash)):
             raise AuditIntegrityError("Composer effect receipt has invalid digest")
         if (
             type(self.result_snapshot) is not EffectResultSnapshot

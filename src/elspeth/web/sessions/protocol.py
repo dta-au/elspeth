@@ -40,6 +40,7 @@ from elspeth.contracts.chargeable_admission import (
     ChargeableAdmissionPolicy,
     ChargeableOperation,
 )
+from elspeth.contracts.composer_admission import AdmittedOperation
 from elspeth.contracts.composer_effect_receipts import ComposerEffectReceiptFinding, EffectArgumentsDigest, EffectOrigin, SessionAuditExport
 from elspeth.contracts.composer_interpretation import (
     InterpretationChoice,
@@ -857,8 +858,9 @@ class AuthoritativePipelineProposal:
     proposal: PipelineProposal
     creation_event_id: UUID
     custody_result: Literal["not_required", "ready"]
+    admission: AdmittedOperation
+    candidate_evidence_id: str | None
     composer_operation: ComposerOperationBinding | None = None
-    creation_schema: Literal["pipeline_proposal_created.v2", "pipeline_proposal_created.v3"] = "pipeline_proposal_created.v2"
     creation_actor: str | None = None
 
 
@@ -868,6 +870,7 @@ class AuthoritativeCompositionProposal:
 
     row: CompositionProposalRecord
     pipeline: AuthoritativePipelineProposal | None
+    admission: AdmittedOperation
 
 
 @final
@@ -891,6 +894,7 @@ class PipelineDispatchRecovery:
 
     binding: PipelineDispatchAuditBinding
     executor_content_hash: str
+    admission: AdmittedOperation
 
 
 class PendingInterpretationPolicy(StrEnum):
@@ -2835,6 +2839,7 @@ class SessionServiceProtocol(Protocol):
         arguments_redacted_json: Mapping[str, Any],
         base_state_id: UUID | None,
         actor: str,
+        admission: AdmittedOperation,
         user_message_id: UUID | None = None,
         composer_model_identifier: str | None = None,
         composer_model_version: str | None = None,
@@ -2995,6 +3000,7 @@ class SessionServiceProtocol(Protocol):
         actor: str,
         session_operation_context: SessionOperationContext,
         refusal: ProposalAcceptanceRefusal | None = None,
+        admission: AdmittedOperation | None = None,
     ) -> CompositionProposalRecord: ...
 
     async def accept_composition_proposal(
@@ -3006,6 +3012,7 @@ class SessionServiceProtocol(Protocol):
         state: CompositionStateData | None,
         actor: str,
         session_operation_context: SessionOperationContext,
+        admission: AdmittedOperation | None,
         prepared_interpretations: tuple[PreparedInterpretationEventDraft, ...] = (),
     ) -> CompositionProposalRecord: ...
 

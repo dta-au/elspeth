@@ -4,28 +4,100 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from dataclasses import replace
 from hashlib import sha256
 from uuid import uuid4
 
 import pytest
 
+from elspeth.contracts.composer_admission import AdmissionScope, AdmittedOperation
+from elspeth.contracts.composer_audit import ComposerToolInvocation
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.hashing import stable_hash
 from elspeth.web.composer.advisor_transcript import AdvisorTranscriptHistory, AdvisorTranscriptOwner
-from elspeth.web.composer.audit import begin_dispatch, finish_success
-from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
+from elspeth.web.composer.audit import finish_success
+from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope, redacted_tool_invocation_content_and_record
 from elspeth.web.composer.hint_projection import project_advisor_transcript
 from elspeth.web.composer.pipeline_commit import PipelineDispatchAuditBinding
 from elspeth.web.composer.stored_tool_invocation import (
     EarlierReleaseStoredToolInvocationError,
+    ListedToolInvocation,
     StoredToolInvocation,
+    project_tool_invocation_listing,
     require_readable_stored_tool_invocations,
 )
 from elspeth.web.sessions.proposal_authority import _pipeline_dispatch_recovery_from_envelope
 from elspeth.web.sessions.routes._helpers import _tool_call_outcomes_by_call_id
+from tests.helpers.proposal_admission import stored_admission
+from tests.helpers.tool_calls import begin_dispatch
 from tests.unit.web.composer.test_advisor_transcript import _row
 from tests.unit.web.composer.test_row_union_authority_hashing import _dispatch_result, _pipeline
 
 _CALL_ID = "stored-dispatch"
+
+
+def _operation(session_id: str) -> AdmittedOperation:
+    scope = AdmissionScope(stable_hash({"session_scope": f"session:{session_id}"}), 1, "c" * 64, None, None)
+    return AdmittedOperation("set_pipeline", "a" * 64, scope)
+
+
+def _admitted_dispatch(operation: AdmittedOperation) -> ComposerToolInvocation:
+    dispatch = begin_dispatch(_CALL_ID, "set_pipeline", _pipeline(("a", "c", "b")), version_before=1, actor="test")
+    return replace(finish_success(dispatch, result_payload=_dispatch_result(), version_after=2), admission=operation)
+
+
+def test_admission_is_verified_and_never_displayed() -> None:
+    operation = _operation(str(uuid4()))
+    invocation = _admitted_dispatch(operation)
+    content, stored = redacted_tool_invocation_content_and_record(invocation)
+    envelope = json.loads(json.dumps(stored.to_envelope()))
+    assert StoredToolInvocation.from_envelope(envelope) == stored
+    assert stored.admission == operation
+    project_tool_invocation_listing(envelope, content)
+    assert ListedToolInvocation.from_envelope(envelope).tool_call_id == _CALL_ID
+    assert "admission_" not in json.dumps(envelope)
+    assert operation.digest not in content and operation.scope.subject_hash not in content
+    object.__setattr__(operation, "digest", "0" * 64)
+    with pytest.raises(AuditIntegrityError):
+        redacted_tool_invocation_content_and_record(invocation)
+
+
+@pytest.mark.parametrize("change", ["old", "partial", "mixed", "drop", "revision", "tool", "bytes"])
+def test_listing_rejects_changed_admission_evidence(change: str) -> None:
+    operation = _operation(str(uuid4()))
+    content, original = redacted_tool_invocation_content_and_envelope(_admitted_dispatch(operation))
+    envelope = json.loads(json.dumps(original))
+    payload = envelope["invocation"]
+    assert payload["admission_hash"] == operation.digest and payload["admission_canonical"] == operation.canonical
+    assert _listing(content, envelope) == ("applied", 2)
+    if change == "old":
+        del payload["admission_hash"], payload["admission_canonical"]
+        with pytest.raises(EarlierReleaseStoredToolInvocationError):
+            _listing(content, envelope)
+        return
+    if change == "partial":
+        del payload["admission_hash"]
+    elif change == "mixed":
+        payload["admission_canonical"] = None
+    elif change == "drop":
+        # A successful call always has an operation, so its absence is not a legitimate null.
+        payload.update(admission_canonical=None, admission_hash=None)
+    elif change == "revision":
+        other = replace(operation, scope=replace(operation.scope, version=2))
+        payload.update(admission_canonical=other.canonical, admission_hash=other.digest)
+    elif change == "tool":
+        other = replace(operation, tool_name="set_metadata")
+        payload.update(admission_canonical=other.canonical, admission_hash=other.digest)
+    else:
+        payload["admission_canonical"] += " "
+    with pytest.raises(AuditIntegrityError):
+        _listing(content, envelope)
+
+
+def test_a_successful_call_cannot_be_written_without_its_operation() -> None:
+    invocation = replace(_admitted_dispatch(_operation(str(uuid4()))), admission=None)
+    with pytest.raises(AuditIntegrityError, match="no admitted operation"):
+        redacted_tool_invocation_content_and_record(invocation)
 
 
 def _advisor(content: str, envelope: dict[str, object]) -> object:
@@ -49,7 +121,9 @@ def _binding(_content: str, envelope: dict[str, object]) -> object:
 
 
 def _recovery(_content: str, envelope: dict[str, object]) -> object:
-    recovered = _pipeline_dispatch_recovery_from_envelope(json.loads(json.dumps(envelope)), expected_tool_call_id=_CALL_ID)
+    recovered = _pipeline_dispatch_recovery_from_envelope(
+        json.loads(json.dumps(envelope)), session_id=str(uuid4()), expected_tool_call_id=_CALL_ID
+    )
     assert recovered is not None and recovered.binding.tool_call_id == _CALL_ID
     return recovered.executor_content_hash
 
@@ -137,6 +211,16 @@ _WIRE_FACTS = {**_ERROR_CATEGORY, "strict_sent": None, "wire_conformant": None}
 _COMPLETED_VARIANTS = {"display_result_variant": "completed", "result_variant": "completed"}
 _SUBSTITUTION_VARIANT = {"display_result_variant": "substitution"}
 
+
+def _bind_admission(payload: dict[str, object]) -> None:
+    """Give a completed call its operation. Other calls may have none."""
+    payload.update(
+        stored_admission(str(payload["tool_name"]))
+        if payload["status"] == "success"
+        else {"admission_canonical": None, "admission_hash": None}
+    )
+
+
 EARLIER_RELEASE_INVOCATION_SHAPES = (
     ("617e9fcce4-original", {}, "success", 2),
     ("617e9fcce4-null-after", {}, "plugin_crash", None),
@@ -215,6 +299,7 @@ def test_listing_classifies_current_invocations_and_refuses_earlier_releases(
         with pytest.raises(EarlierReleaseStoredToolInvocationError):
             StoredToolInvocation.from_envelope(envelope)
     else:
+        _bind_admission(payload)
         assert _listing(content, envelope) == expected
 
 
@@ -231,6 +316,7 @@ def test_listing_and_full_decoder_refuse_unwritten_versions(field: str, omit: bo
     payload = _historical_invocation_payload(content)
     payload["tool_name"] = "set_pipeline"
     payload.update(_WIRE_FACTS, **_COMPLETED_VARIANTS)
+    _bind_admission(payload)
     if omit:
         del payload[field]
     else:
@@ -262,6 +348,7 @@ def test_tagged_invocation_readers_require_the_current_field_shape(remove: str |
     content = '{"success":true}'
     payload = _historical_invocation_payload(content, version_after=1)
     payload.update(_WIRE_FACTS, **_COMPLETED_VARIANTS, **overrides)
+    _bind_admission(payload)
     if remove is not None:
         del payload[remove]
     envelope = {"_kind": "audit", "invocation": payload}
@@ -275,6 +362,7 @@ def test_tagged_invocation_readers_tolerate_extra_keys() -> None:
     content = '{"success":true}'
     payload = _historical_invocation_payload(content, version_after=1)
     payload.update(_WIRE_FACTS, **_COMPLETED_VARIANTS, extra_field="opaque")
+    _bind_admission(payload)
     envelope = {"_kind": "audit", "invocation": payload, "extra_field": "opaque"}
     assert _listing(content, envelope) == ("completed", None)
     assert StoredToolInvocation.from_envelope(envelope).display_variant.value == "completed"
@@ -293,6 +381,7 @@ def test_storage_refuses_inconsistent_authority_or_listing_references(key: str, 
     content = '{"success":true}'
     payload = _historical_invocation_payload(content)
     payload.update(_WIRE_FACTS, **_AUTHORITY_ARGUMENTS, **_COMPLETED_VARIANTS, tool_name="set_pipeline")
+    _bind_admission(payload)
     envelope = {"_kind": "audit", "invocation": payload}
     assert StoredToolInvocation.from_envelope(envelope).authority_arguments_hash == _EMPTY_ARGUMENTS_HASH
     payload[key] = value
@@ -318,14 +407,15 @@ def test_storage_refuses_inconsistent_authority_or_listing_references(key: str, 
         ("latency_ms", None),
         ("finished_at", 5),
         ("actor", None),
+        ("admission_canonical", None),
+        ("admission_hash", None),
     ],
 )
 def test_listed_invocation_keeps_stored_references_separate_from_rendered_bytes(key: str, replacement: object) -> None:
-    from elspeth.web.composer.stored_tool_invocation import ListedToolInvocation, project_tool_invocation_listing
-
     content = '{"success":true}'
     payload = _historical_invocation_payload(content)
     payload.update(_WIRE_FACTS, **_AUTHORITY_ARGUMENTS, **_COMPLETED_VARIANTS, tool_name="set_pipeline")
+    _bind_admission(payload)
     envelope = {"_kind": "audit", "invocation": payload}
     stored = StoredToolInvocation.from_envelope(envelope)
     with pytest.raises(AuditIntegrityError):
@@ -348,10 +438,9 @@ def test_listed_invocation_keeps_stored_references_separate_from_rendered_bytes(
 
 
 def test_listed_invocation_has_no_result_reference_for_cancelled_call() -> None:
-    from elspeth.web.composer.stored_tool_invocation import ListedToolInvocation, project_tool_invocation_listing
-
     payload = _historical_invocation_payload("", status="cancelled", version_after=None)
     payload.update(_WIRE_FACTS, **_SUBSTITUTION_VARIANT)
+    _bind_admission(payload)
     envelope = {"_kind": "audit", "invocation": payload}
     project_tool_invocation_listing(envelope, None)
     listed = ListedToolInvocation.from_envelope(envelope)

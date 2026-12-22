@@ -20,6 +20,7 @@ from elspeth.web.sessions.models import sessions_table
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import grant_test_pipeline_user
+from tests.helpers.proposal_admission import stand_in_admission
 
 
 def composer_origin(
@@ -71,7 +72,11 @@ def composer_origin(
                 call_id=attempt.attempt_id,
             ),
         )
-    return ComposerToolCall(ToolEffectBinding(context.fence, attempt.attempt_id, user_message_id, str(uuid4()), tool_name))
+    return ComposerToolCall(
+        ToolEffectBinding(
+            context.fence, attempt.attempt_id, user_message_id, str(uuid4()), tool_name, stand_in_admission(tool_name, sid).digest
+        )
+    )
 
 
 def effect_binder(

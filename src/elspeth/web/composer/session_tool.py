@@ -235,7 +235,7 @@ class SessionToolOwner:
                     error_payload=arg_error_payload,
                 )
             )
-            anti_anchor.record_failure(tool_name, audit.arguments_hash, category=exc.category)
+            anti_anchor.record_failure(tool_name, audit.retry_hash, category=exc.category)
             tool_feedback_json = json.dumps(arg_error_payload)
             llm_messages.append(
                 ToolResultMessage(
@@ -293,7 +293,7 @@ class SessionToolOwner:
                     },
                 )
             else:
-                result = await handler(**kwargs)
+                result = await handler(**kwargs, admission=audit.admission)
         except ToolArgumentError as exc:
             # Two sub-paths: rate-cap (write F-6 row + emit F-15 telemetry
             # BEFORE raising the LLM-facing ARG_ERROR) vs. generic
@@ -352,7 +352,7 @@ class SessionToolOwner:
                     error_payload=arg_error_payload,
                 )
             )
-            anti_anchor.record_failure(tool_name, audit.arguments_hash, category=exc.category)
+            anti_anchor.record_failure(tool_name, audit.retry_hash, category=exc.category)
             tool_feedback_json = json.dumps(arg_error_payload)
             llm_messages.append(
                 ToolResultMessage(
@@ -387,6 +387,7 @@ class SessionToolOwner:
                 audit,
                 result_payload=result.to_dict(),
                 version_after=result.updated_state.version,
+                refused_before_admission=review_preflight is not None,
             )
         )
         # Don't claim mutation success when the handler intentionally

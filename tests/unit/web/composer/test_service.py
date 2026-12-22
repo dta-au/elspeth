@@ -82,7 +82,6 @@ from elspeth.web.composer.state import (
 )
 from elspeth.web.composer.tools import ToolResult
 from elspeth.web.composer.tools import _registry as tool_registry
-from elspeth.web.composer.tools import execute_tool as _strict_execute_tool
 from elspeth.web.composer.tools.binding import BoundToolCall
 from elspeth.web.composer.turn_effects import AdvisorPublicationReview, TurnEvidence
 from elspeth.web.composer.withheld_replies import COMPOSER_WITHHELD_REPLY_KIND
@@ -134,8 +133,11 @@ from tests.helpers.advisor_review import parse_advisor_publication_review
 from tests.helpers.composer_effect_origins import effect_binder
 from tests.helpers.litellm_dispatch import Failure, Route, provider_failure
 from tests.helpers.prompt_guard_clients import SingleCallPromptGuardClient, request_from_call
+from tests.helpers.proposal_admission import admitted
 from tests.helpers.session_fences import fenced_operation_context
 from tests.helpers.stage_entry import require_mock_calls
+from tests.helpers.tool_calls import admit_stand_in
+from tests.helpers.tool_calls import execute_tool as _strict_execute_tool
 from tests.unit.web.composer._advisor_request_builders import advisor_request
 from tests.unit.web.composer._helpers import (
     FakeChoice,
@@ -1413,6 +1415,7 @@ class TestComposerSingleToolCall:
             max_blob_storage_per_session_bytes: int | None = None,
             **kwargs: Any,
         ) -> ToolResult:
+            admit_stand_in(kwargs["admission"])
             del args, kwargs
             captured_quota.append(max_blob_storage_per_session_bytes)
             return ToolResult(
@@ -1506,6 +1509,7 @@ class TestComposerSingleToolCall:
             *args: Any,
             **kwargs: Any,
         ) -> ToolResult:
+            admit_stand_in(kwargs["admission"])
             del args, _arguments, _catalog
             captured_kwargs.update(kwargs)
             return ToolResult(
@@ -4649,6 +4653,47 @@ class TestDiscoveryCache:
         assert prompt_snapshots[0] is tool_snapshots[0]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("arguments", "hits"),
+        [
+            ([{"limit": 50}, {"limit": 50}, {}], [False, True, False]),
+            ([{}, {}, {"limit": 50}], [False, True, False]),
+            ([{"limit": 50}, {}, {"limit": 50}], [False, False, True]),
+        ],
+        ids=["explicit-default", "omitted-default", "interleaved"],
+    )
+    async def test_cache_reuses_exactly_the_admitted_operation(
+        self, arguments: list[dict[str, Any]], hits: list[bool], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A default the model sent is its own operation, so it does not reuse the omitted call's result."""
+        from elspeth.web.composer import tool_batch as tool_batch_module
+        from elspeth.web.composer.tools import generation
+
+        monkeypatch.setattr(generation, "read_litellm_model_list", lambda: ["anthropic/a", "anthropic/b", "openai/c"])
+        service, session_id = _composer_service_with_session(catalog=_mock_catalog(), settings=_make_settings())
+        calls = [
+            _make_llm_response(tool_calls=[{"id": f"models-{index}", "name": "list_models", "arguments": args}])
+            for index, args in enumerate([*arguments, {"provider": "anthropic", "limit": 1}])
+        ]
+        with (
+            patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm,
+            patch.object(tool_batch_module, "execute_tool", wraps=_strict_execute_tool) as dispatch,
+        ):
+            mock_llm.side_effect = [*calls, _make_llm_response(content="Found models.")]
+            result = await service.compose("List available models", [], _empty_state(), session_id=session_id)
+
+        calls_made = result.tool_invocations
+        assert [call.tool_call_id for call in calls_made] == ["models-0", "models-1", "models-2", "models-3"]
+        assert [call.cache_hit for call in calls_made] == [*hits, False]
+        assert dispatch.call_count == 3
+        assert all(call.admission is not None for call in calls_made)
+        by_arguments = {json.dumps(sent): call.admission for sent, call in zip(arguments, calls_made, strict=False)}
+        assert [by_arguments[json.dumps(sent)] for sent in arguments] == [call.admission for call in calls_made[:3]]
+        assert len({call.admission.digest for call in calls_made if call.admission is not None}) == 3
+        assert len({call.result_hash for call in calls_made[:3]}) == 1
+        assert calls_made[3].result_hash != calls_made[0].result_hash
+
+    @pytest.mark.asyncio
     async def test_cacheable_tool_returns_cached_result(self) -> None:
         """Repeated cacheable discovery calls return cached results
         without incrementing any budget counter."""
@@ -4730,12 +4775,18 @@ class TestDiscoveryCache:
             patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock, side_effect=responses) as completion,
             patch.object(tool_batch_module, "execute_tool", wraps=_strict_execute_tool) as dispatch,
             patch.object(tool_batch_module, "_cached_discovery_payload", wraps=cached_discovery_payload) as cache_payload,
+            patch.object(tool_batch_module.AntiAnchorTracker, "record_failure", autospec=True) as anchor,
             patch.object(service._preflight, "runtime_preflight", return_value=ValidationResult(is_valid=True, checks=[], errors=[])),
         ):
             result = await service.compose("Describe the missing plugin", [], _empty_state(), session_id=session_id)
 
         assert dispatch.call_count == 2 + int(change_state)
         cache_payload.assert_not_called()
+        rejected = [inv for inv in result.tool_invocations if inv.tool_call_id in ("c1", "c2")]
+        assert len(rejected) == 2
+        assert all(inv.admission is not None for inv in rejected)
+        assert [entry.args[2] for entry in anchor.call_args_list] == [inv.admission.digest for inv in rejected]
+        assert (rejected[0].admission != rejected[1].admission) == change_state
         tool_messages = [
             message
             for message in completion.call_args_list[-1][0][0]
@@ -5337,8 +5388,9 @@ class TestComposeTimeout:
             _arguments: dict[str, Any],
             current_state: CompositionState,
             _catalog: Any,
-            **_kwargs: Any,
+            **kwargs: Any,
         ) -> ToolResult:
+            admit_stand_in(kwargs["admission"])
             updated_state = current_state.with_source(SourceSpec(**source_arguments))
             # The mutation completes after expiry; the advisor must still retain its audit.
             time.sleep(1.01)
@@ -5418,8 +5470,9 @@ class TestComposeTimeout:
         }
 
         def mutate_source(
-            _tool_name: str, _arguments: dict[str, Any], current_state: CompositionState, _catalog: Any, **_kwargs: Any
+            _tool_name: str, _arguments: dict[str, Any], current_state: CompositionState, _catalog: Any, **kwargs: Any
         ) -> ToolResult:
+            admit_stand_in(kwargs["admission"])
             updated_state = current_state.with_source(SourceSpec(**source_arguments))
             return ToolResult(
                 success=True, updated_state=updated_state, validation=updated_state.validate(), affected_nodes=("source",), data=None
@@ -5486,6 +5539,7 @@ class TestComposeTimeout:
             **kwargs: Any,
         ) -> ToolResult:
             # Simulate a blob mutation that takes time
+            admit_stand_in(kwargs["admission"])
             time.sleep(0.2)
             from elspeth.web.composer.state import SourceSpec
 
@@ -6704,6 +6758,7 @@ class TestPluginBugCrashesFromToolExecution:
         call_count = {"n": 0}
 
         def _fake_execute_tool(*args: Any, **kwargs: Any) -> ToolResult:
+            admit_stand_in(kwargs["admission"])
             call_count["n"] += 1
             if call_count["n"] == 1:
                 return successful_result
@@ -7654,6 +7709,7 @@ class TestToolExecutionThreadOffloading:
             _catalog: Any,
             **kwargs: Any,
         ) -> ToolResult:
+            admit_stand_in(kwargs["admission"])
             tool_started.set()
             release_observed.append(tool_released.wait(timeout=10.0))
             return ToolResult(
@@ -9256,22 +9312,24 @@ class TestEmptyStateFinalizePassthrough:
         canon = canonical_json(result_payload)
         h = stable_hash(result_payload)
         t = datetime(2026, 5, 14, 21, 29, 5, tzinfo=UTC)
-        return ComposerToolInvocation(
-            tool_call_id="call_proposal",
-            tool_name=tool_name,
-            arguments_canonical=b"{}",
-            arguments_hash="0" * 64,
-            result_canonical=canon,
-            result_hash=h,
-            status=ComposerToolStatus.SUCCESS,
-            error_class=None,
-            error_message=None,
-            version_before=version,
-            version_after=version,
-            started_at=t,
-            finished_at=t,
-            latency_ms=1,
-            actor="test",
+        return admitted(
+            ComposerToolInvocation(
+                tool_call_id="call_proposal",
+                tool_name=tool_name,
+                arguments_canonical=b"{}",
+                arguments_hash="0" * 64,
+                result_canonical=canon,
+                result_hash=h,
+                status=ComposerToolStatus.SUCCESS,
+                error_class=None,
+                error_message=None,
+                version_before=version,
+                version_after=version,
+                started_at=t,
+                finished_at=t,
+                latency_ms=1,
+                actor="test",
+            )
         )
 
     def test_last_mutation_was_pending_proposal_true_for_approval_required_payload(self) -> None:
@@ -9295,22 +9353,24 @@ class TestEmptyStateFinalizePassthrough:
         from elspeth.web.composer.no_tool_policy import last_mutation_was_pending_proposal as _last_mutation_was_pending_proposal
 
         proposal = self._proposal_invocation()
-        discovery = ComposerToolInvocation(
-            tool_call_id="call_discovery",
-            tool_name="get_plugin_schema",
-            arguments_canonical=b"{}",
-            arguments_hash="0" * 64,
-            result_canonical=b'{"success": true}',
-            result_hash="1" * 64,
-            status=ComposerToolStatus.SUCCESS,
-            error_class=None,
-            error_message=None,
-            version_before=1,
-            version_after=1,
-            started_at=datetime(2026, 5, 14, 21, 29, 5, tzinfo=UTC),
-            finished_at=datetime(2026, 5, 14, 21, 29, 5, tzinfo=UTC),
-            latency_ms=1,
-            actor="test",
+        discovery = admitted(
+            ComposerToolInvocation(
+                tool_call_id="call_discovery",
+                tool_name="get_plugin_schema",
+                arguments_canonical=b"{}",
+                arguments_hash="0" * 64,
+                result_canonical=b'{"success": true}',
+                result_hash="1" * 64,
+                status=ComposerToolStatus.SUCCESS,
+                error_class=None,
+                error_message=None,
+                version_before=1,
+                version_after=1,
+                started_at=datetime(2026, 5, 14, 21, 29, 5, tzinfo=UTC),
+                finished_at=datetime(2026, 5, 14, 21, 29, 5, tzinfo=UTC),
+                latency_ms=1,
+                actor="test",
+            )
         )
         assert _last_mutation_was_pending_proposal((proposal, discovery)) is True
 
@@ -9350,22 +9410,24 @@ class TestEmptyStateFinalizePassthrough:
         from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus
         from elspeth.web.composer.no_tool_policy import last_mutation_was_pending_proposal as _last_mutation_was_pending_proposal
 
-        create_blob_inv = ComposerToolInvocation(
-            tool_call_id="call_blob",
-            tool_name="create_blob",
-            arguments_canonical=b"{}",
-            arguments_hash="0" * 64,
-            result_canonical=b'{"success": true, "data": {"blob_id": "abc"}}',
-            result_hash="2" * 64,
-            status=ComposerToolStatus.SUCCESS,
-            error_class=None,
-            error_message=None,
-            version_before=1,
-            version_after=1,
-            started_at=datetime(2026, 5, 14, 21, 29, 5, tzinfo=UTC),
-            finished_at=datetime(2026, 5, 14, 21, 29, 5, tzinfo=UTC),
-            latency_ms=1,
-            actor="test",
+        create_blob_inv = admitted(
+            ComposerToolInvocation(
+                tool_call_id="call_blob",
+                tool_name="create_blob",
+                arguments_canonical=b"{}",
+                arguments_hash="0" * 64,
+                result_canonical=b'{"success": true, "data": {"blob_id": "abc"}}',
+                result_hash="2" * 64,
+                status=ComposerToolStatus.SUCCESS,
+                error_class=None,
+                error_message=None,
+                version_before=1,
+                version_after=1,
+                started_at=datetime(2026, 5, 14, 21, 29, 5, tzinfo=UTC),
+                finished_at=datetime(2026, 5, 14, 21, 29, 5, tzinfo=UTC),
+                latency_ms=1,
+                actor="test",
+            )
         )
         assert _last_mutation_was_pending_proposal((create_blob_inv,)) is False
 

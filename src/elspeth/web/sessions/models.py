@@ -79,7 +79,8 @@ from elspeth.web.sessions.composer_operations import COMPOSER_OPERATION_REQUEST_
 # Epoch 82 retains independent share import custody and acceptance outcomes.
 # Epoch 83 records post-call hint requirements in retained Composer results.
 # Source and sink inventory rows no longer carry composer_hints.
-SESSION_SCHEMA_EPOCH = 83
+# Epoch 84 binds admitted Composer operations to tool calls and private evidence.
+SESSION_SCHEMA_EPOCH = 84
 
 _SQLITE_ASCII_WHITESPACE = "char(9) || char(10) || char(11) || char(12) || char(13) || char(32)"
 _POSTGRESQL_ASCII_WHITESPACE = "chr(9) || chr(10) || chr(11) || chr(12) || chr(13) || chr(32)"
@@ -1131,20 +1132,28 @@ session_operation_receipt_events_table = Table(
 #
 # Payload contract for event_type="proposal.created":
 #   Generic tool proposals use the closed current
-#   {schema="tool_proposal_created.v1", tool_call_id, tool_name,
-#   status="pending"} shape. The old schema-less three-field payload is
-#   invalid and is never inferred or upgraded by readers.
+#   {schema="tool_proposal_created.v2", tool_call_id, tool_name,
+#   status="pending", base_state_id, private_arguments_hash, admission}
+#   shape. Earlier shapes are refused, never inferred or upgraded.
 #   Canonical set_pipeline rows use the distinct closed
-#   schema="pipeline_proposal_created.v2" metadata. It binds the exact
+#   schema="pipeline_proposal_created.v4" metadata. It binds the exact
 #   private arguments, manifest-redacted audit projection, provenance,
-#   tagged base, draft/skill hashes, repair count, and custody result.
+#   tagged base, draft/skill hashes, repair count, custody result, composer
+#   operation (or null) and admission. candidate_evidence_id names the
+#   private candidate when the planner made the call and is null otherwise.
+#   admission is {canonical, hash, version_before}: the operation the
+#   proposing call was admitted as. It holds digests only and is omitted
+#   from the HTTP projection of these events.
 #   Readers must never reinterpret malformed metadata as another schema.
 #
 # Payload contract for event_type="proposal.accepted":
 #   Canonical pipeline rows use schema="pipeline_proposal_accepted.v1" and
 #   bind the draft, committed state id/content, final composer metadata, and
 #   the exact durable redacted dispatch envelope (including its canonical
-#   executor-content hash).
+#   executor-content hash and admission hash).
+#   Generic tool proposals use {committed_state_id, admission}: the operation
+#   the acceptance ran, or null when an earlier attempt had already applied
+#   the file change and nothing ran.
 #
 # Payload contract for event_type="proposal.rejected":
 #   Canonical pipeline rows use schema="pipeline_proposal_rejected.v1" with a
@@ -1154,6 +1163,7 @@ session_operation_receipt_events_table = Table(
 #   by ``protocol.ordinary_proposal_rejected_payload``:
 #   - {status="rejected"}: an ordinary rejection (user or system). This
 #     default shape carries no schema tag; it is read by exact equality only.
+#     It also carries admission when an acceptance ran and was then refused.
 #   - {schema="tool_proposal_rejected.v1", status="rejected",
 #     operation_status="failed", error_code="proposal_tool_not_eligible"}:
 #     the accept itself failed and no tool ran, because the stored tool cannot
@@ -1261,6 +1271,7 @@ composer_tool_effect_receipts_table = Table(
     Column("tool_name", String, nullable=False),
     Column("effect_kind", String, nullable=False),
     Column("arguments_hash", String, nullable=False),
+    Column("admission_hash", String, nullable=False),
     Column("result_snapshot", JSON, nullable=False),
     Column("result_hash", String, nullable=False),
     Column("candidate_evidence_id", String),
@@ -1316,6 +1327,12 @@ composer_tool_effect_receipts_table = Table(
         dialect="sqlite"
     ),
     CheckConstraint(_lower_sha256_check("arguments_hash", dialect="postgresql"), name="ck_composer_effect_receipts_arguments_hash").ddl_if(
+        dialect="postgresql"
+    ),
+    CheckConstraint(_lower_sha256_check("admission_hash", dialect="sqlite"), name="ck_composer_effect_receipts_admission_hash").ddl_if(
+        dialect="sqlite"
+    ),
+    CheckConstraint(_lower_sha256_check("admission_hash", dialect="postgresql"), name="ck_composer_effect_receipts_admission_hash").ddl_if(
         dialect="postgresql"
     ),
     CheckConstraint(_lower_sha256_check("result_hash", dialect="sqlite"), name="ck_composer_effect_receipts_result_hash").ddl_if(

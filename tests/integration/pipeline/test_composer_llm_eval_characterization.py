@@ -60,7 +60,7 @@ from elspeth.web.composer.state import (
     SourceSpec,
     ValidationSummary,
 )
-from elspeth.web.composer.tools import ToolResult, execute_tool
+from elspeth.web.composer.tools import ToolResult
 from elspeth.web.config import WebSettings
 from elspeth.web.execution.schemas import ValidationResult
 from elspeth.web.execution.validation import validate_pipeline_for_trained_operator
@@ -77,6 +77,7 @@ from elspeth.web.sessions.telemetry import build_sessions_telemetry, observed_va
 from tests.fixtures.factories import make_context
 from tests.fixtures.identities import grant_test_pipeline_user
 from tests.helpers.session_fences import acquire_compose_context, seed_session_operation_fence
+from tests.helpers.tool_calls import admit_stand_in, execute_tool
 from tests.integration.web.conftest import _make_session
 
 pytestmark = pytest.mark.composer_llm_eval
@@ -969,9 +970,8 @@ async def test_cl_pp_13_unknown_response_key_redacted_in_persisted_tool_row(
     redaction_telemetry = NoopRedactionTelemetry()
     service._redaction_telemetry = redaction_telemetry  # type: ignore[attr-defined]
 
-    def _return_stray_result(
-        tool_name: str, _arguments: dict[str, Any], state: CompositionState, *_args: Any, **_kwargs: Any
-    ) -> ToolResult:
+    def _return_stray_result(tool_name: str, _arguments: dict[str, Any], state: CompositionState, *_args: Any, **kwargs: Any) -> ToolResult:
+        admit_stand_in(kwargs["admission"])
         if tool_name != "set_metadata":
             raise AssertionError(f"unexpected tool {tool_name!r}")
         return _StrayToolResult(

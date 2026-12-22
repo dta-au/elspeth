@@ -5,11 +5,12 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from types import MappingProxyType
-from typing import Any
+from typing import Any, TypedDict
 from uuid import UUID
 
-from pydantic import ValidationError
+from pydantic import JsonValue, ValidationError
 
+from elspeth.contracts.composer_admission import AdmissionRecord, AdmittedOperation
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
@@ -25,10 +26,10 @@ from elspeth.web.sessions.protocol import (
 )
 from elspeth.web.sessions.time_normalization import restore_utc
 
-_PIPELINE_CREATED_SCHEMA = "pipeline_proposal_created.v3"
+_PIPELINE_CREATED_SCHEMA = "pipeline_proposal_created.v4"
 
 
-_TOOL_PROPOSAL_CREATED_SCHEMA = "tool_proposal_created.v1"
+_TOOL_PROPOSAL_CREATED_SCHEMA = "tool_proposal_created.v2"
 
 
 _PIPELINE_CREATED_FIELDS = frozenset(
@@ -45,11 +46,58 @@ _PIPELINE_CREATED_FIELDS = frozenset(
         "private_arguments_hash",
         "provenance_hash",
         "audit_payload_hash",
+        "composer_operation",
+        "admission",
+        "candidate_evidence_id",
     }
 )
 
 
-_TOOL_PROPOSAL_CREATED_FIELDS = frozenset({"schema", "tool_call_id", "tool_name", "status"})
+class _ToolProposalCreatedEventPayload(TypedDict):
+    schema: str
+    tool_call_id: str
+    tool_name: str
+    status: str
+    base_state_id: str | None
+    private_arguments_hash: str
+    admission: AdmissionRecord
+
+
+_TOOL_PROPOSAL_CREATED_FIELDS = frozenset(_ToolProposalCreatedEventPayload.__annotations__)
+
+
+def _tool_proposal_created_payload(
+    *, tool_call_id: str, tool_name: str, base_state_id: UUID | None, arguments: Mapping[str, JsonValue], admission: AdmissionRecord
+) -> _ToolProposalCreatedEventPayload:
+    """Bind an ordinary proposal's stored change to the admission of the call that made it."""
+    return {
+        "schema": _TOOL_PROPOSAL_CREATED_SCHEMA,
+        "tool_call_id": tool_call_id,
+        "tool_name": tool_name,
+        "status": "pending",
+        "base_state_id": str(base_state_id) if base_state_id is not None else None,
+        "private_arguments_hash": stable_hash({"schema": "composer.tool-proposal-private-arguments.v1", "arguments": deep_thaw(arguments)}),
+        "admission": admission,
+    }
+
+
+def _pipeline_creation_admission(
+    record: JsonValue | AdmissionRecord, *, session_id: UUID, candidate_evidence_id: str | None, base: AbsentBase | PresentBase
+) -> AdmittedOperation:
+    """Verify the admission a pipeline proposal was created with, on write and on every read.
+
+    The planner admits its terminal call and names the candidate it judged;
+    a freeform call admits ``set_pipeline``. Both hash what the model sent.
+    The stored pipeline follows preparation, so it has its own binding.
+    """
+    operation = AdmittedOperation.from_session_record(
+        record,
+        tool_name="set_pipeline" if candidate_evidence_id is None else "emit_pipeline_proposal",
+        session_id=str(session_id),
+    )
+    if type(base) is PresentBase and operation.scope.content_hash != base.composition_content_hash:
+        raise AuditIntegrityError("pipeline proposal admission names another base")
+    return operation
 
 
 def _pipeline_private_arguments_hash(arguments: Mapping[str, Any]) -> str:
@@ -159,14 +207,12 @@ def _restore_authoritative_pipeline_proposal(
     payload = deep_thaw(creation_event.payload)
     if type(payload) is not dict:
         raise AuditIntegrityError("pipeline proposal creation event payload is malformed")
-    schema = payload["schema"] if "schema" in payload else None
-    expected_fields = _PIPELINE_CREATED_FIELDS | {"composer_operation"} if schema == _PIPELINE_CREATED_SCHEMA else _PIPELINE_CREATED_FIELDS
-    if set(payload) != expected_fields:
+    if set(payload) != _PIPELINE_CREATED_FIELDS:
         raise AuditIntegrityError("pipeline proposal creation event fields are malformed")
-    if schema not in ("pipeline_proposal_created.v2", _PIPELINE_CREATED_SCHEMA):
+    if payload["schema"] != _PIPELINE_CREATED_SCHEMA:
         raise AuditIntegrityError("pipeline proposal creation event schema is malformed")
     binding = None
-    if schema == _PIPELINE_CREATED_SCHEMA and payload["composer_operation"] is not None:
+    if payload["composer_operation"] is not None:
         try:
             binding = ComposerOperationBinding.model_validate(payload["composer_operation"])
         except ValidationError as exc:
@@ -252,8 +298,11 @@ def _restore_authoritative_pipeline_proposal(
         proposal=proposal,
         creation_event_id=creation_event.id,
         custody_result=payload["custody_result"],
+        admission=_pipeline_creation_admission(
+            payload["admission"], session_id=row.session_id, candidate_evidence_id=payload["candidate_evidence_id"], base=base
+        ),
+        candidate_evidence_id=payload["candidate_evidence_id"],
         composer_operation=binding,
-        creation_schema=schema,
         creation_actor=creation_event.actor,
     )
     # The metadata carries the hash verified above from these same row fields;
@@ -279,20 +328,25 @@ def _classify_authoritative_composition_proposal(
     if type(payload) not in (dict, MappingProxyType):
         raise AuditIntegrityError("proposal creation event payload must be a mapping")
     if set(payload) == _TOOL_PROPOSAL_CREATED_FIELDS:
-        expected = {
-            "schema": _TOOL_PROPOSAL_CREATED_SCHEMA,
-            "tool_call_id": row.tool_call_id,
-            "tool_name": row.tool_name,
-            "status": "pending",
-        }
-        if payload != expected or creation_event.session_id != row.session_id or creation_event.proposal_id != row.id:
+        stored = deep_thaw(payload)
+        admission = AdmittedOperation.from_session_record(
+            stored["admission"], tool_name=row.tool_name, session_id=str(creation_event.session_id)
+        )
+        expected = _tool_proposal_created_payload(
+            tool_call_id=row.tool_call_id,
+            tool_name=row.tool_name,
+            base_state_id=row.base_state_id,
+            arguments=row.arguments_json,
+            admission=admission.to_record(),
+        )
+        if stored != expected or creation_event.session_id != row.session_id or creation_event.proposal_id != row.id:
             raise AuditIntegrityError("tool proposal creation event binding is malformed")
-        return AuthoritativeCompositionProposal(row=row, pipeline=None)
+        return AuthoritativeCompositionProposal(row=row, pipeline=None, admission=admission)
     pipeline = _restore_authoritative_pipeline_proposal(
         row=row,
         creation_event=creation_event,
     )
-    return AuthoritativeCompositionProposal(row=pipeline.row, pipeline=pipeline)
+    return AuthoritativeCompositionProposal(row=pipeline.row, pipeline=pipeline, admission=pipeline.admission)
 
 
 def _pipeline_public_metadata(

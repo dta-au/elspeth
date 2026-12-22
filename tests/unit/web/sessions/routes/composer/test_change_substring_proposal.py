@@ -3,11 +3,11 @@
 import asyncio
 from hashlib import sha256
 from pathlib import Path
-from typing import Any
 from uuid import UUID
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
 from tests.helpers.session_fences import acquire_compose_context
 from tests.unit.web.composer.test_prompt_patch_reviews import _approved_state
 from tests.unit.web.composer.test_service import _make_llm_response, _make_settings
@@ -20,10 +20,9 @@ from elspeth.web.composer._compose_loop_carriers import _CallModelOutcome
 from elspeth.web.composer.anti_anchor import AntiAnchorTracker
 from elspeth.web.composer.audit import BufferingRecorder
 from elspeth.web.composer.service import ComposerServiceImpl
-from elspeth.web.composer.tools import execute_tool as production_execute_tool
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.protocol import CompositionStateData
-from elspeth.web.sessions.routes.composer import proposals as proposal_routes
 
 
 def _args(text: str, state_id: UUID, old: str, replacement: str) -> dict[str, object]:
@@ -68,7 +67,7 @@ async def _preview_proposal(
             initial_version=state.version,
             deadline=asyncio.get_running_loop().time() + 60,
             progress=None,
-            session_scope="prompt-edit-approval-test",
+            session_scope=f"session:{session_id}",
             advisor_calls_used=0,
             composition_turns_used=0,
             discovery_turns_used=0,
@@ -87,15 +86,13 @@ async def test_change_substring_preview_stale_accept_then_fresh_accept(tmp_path:
     app, service = _make_app(tmp_path)
     catalog = _mock_catalog()
     snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
-    policy_catalog = PolicyCatalogView.for_trained_operator(catalog, snapshot)
+    PolicyCatalogView.for_trained_operator(catalog, snapshot)
     composer = ComposerServiceImpl.for_trained_operator(
         catalog=catalog, settings=_make_settings(data_dir=tmp_path), sessions_service=service, session_engine=service._engine
     )
 
-    def trained_dispatch(name: str, arguments: dict[str, object], state: object, _route_catalog: object, **kwargs: Any) -> object:
-        return production_execute_tool(name, arguments, state, policy_catalog, **{**kwargs, "plugin_snapshot": snapshot})
-
-    monkeypatch.setattr(proposal_routes, "execute_tool", trained_dispatch)
+    app.state.catalog_service = catalog
+    app.state.plugin_snapshot_factory = StaticPluginSnapshotFactory(snapshot)
     session = await service.create_session("alice", "Prompt edit proposals", "local")
     await service.update_composer_preferences(session.id, trust_mode="explicit_approve", density_default="high", actor="user:alice")
     state = _approved_state()
@@ -115,7 +112,7 @@ async def test_change_substring_preview_stale_accept_then_fresh_accept(tmp_path:
     )
     text = state.nodes[0].options["prompt_template"]
     first_args = _args(text, saved.id, "Classify", "Assess")
-    stale_proposal = await _preview_proposal(composer, service, session.id, state, saved.id, first_args, "stale-edit")
+    stale_proposal = await _preview_proposal(composer, service, session.id, state_from_record(saved), saved.id, first_args, "stale-edit")
     assert (await service.get_current_state(session.id)).id == saved.id
 
     advance_args = _args(text, saved.id, "Classify", "Review")
@@ -144,7 +141,9 @@ async def test_change_substring_preview_stale_accept_then_fresh_accept(tmp_path:
 
         current_text = advance.updated_state.nodes[0].options["prompt_template"]
         fresh_args = _args(current_text, current.id, "Review", "Assess")
-        fresh_proposal = await _preview_proposal(composer, service, session.id, advance.updated_state, current.id, fresh_args, "fresh-edit")
+        fresh_proposal = await _preview_proposal(
+            composer, service, session.id, state_from_record(current), current.id, fresh_args, "fresh-edit"
+        )
         accepted = await client.post(f"/api/sessions/{session.id}/proposals/{fresh_proposal.id}/accept")
         assert accepted.status_code == 200, accepted.text
     final = await service.get_current_state(session.id)

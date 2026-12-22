@@ -13,8 +13,7 @@ files:
   src/elspeth/cli_plugins.py:
     dict[str, object]: 2
   src/elspeth/composer_mcp/server.py:
-    Mapping[str, object]: 1
-    dict[str, Any]: 8
+    dict[str, Any]: 6
   src/elspeth/config_loading.py:
     Mapping[str, object]: 2
     boundary: 2
@@ -778,8 +777,6 @@ files:
     Mapping[str, Any]: 1
   src/elspeth/web/composer/control_messages.py:
     Mapping[str, Any]: 1
-  src/elspeth/web/composer/discovery_cache.py:
-    dict[str, Any]: 1
   src/elspeth/web/composer/implicit_decisions.py:
     Mapping[str, Any]: 3
     dict[str, object]: 2
@@ -830,7 +827,6 @@ files:
   src/elspeth/web/composer/reasoning.py:
     dict[str, object]: 1
   src/elspeth/web/composer/recovery_controls.py:
-    Mapping[str, Any]: 1
     dict[str, object]: 3
   src/elspeth/web/composer/redaction.py:
     Mapping[str, Any]: 1
@@ -1064,10 +1060,10 @@ files:
   src/elspeth/web/shareable_reviews/service.py:
     dict[str, object]: 1
 totals:
-  Mapping[str, Any]: 731
-  Mapping[str, object]: 317
+  Mapping[str, Any]: 730
+  Mapping[str, object]: 316
   MutableMapping[str, Any]: 9
   boundary: 67
-  dict[str, Any]: 889
+  dict[str, Any]: 886
   dict[str, object]: 389
-  soft: 2335
+  soft: 2330

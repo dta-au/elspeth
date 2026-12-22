@@ -77,6 +77,7 @@ from elspeth.web.composer.state import (
     _validate_gate_route_parity,
     queue_node_contract_error,
 )
+from elspeth.web.composer.tool_admission import AdmissionCapture, admit_intercepted
 from elspeth.web.composer.tools._common import (
     _ECHOED_REVIEW_METADATA_NOTE,
     _ECHOED_SOURCE_AUTHORING_NOTE,
@@ -702,6 +703,8 @@ def build_set_pipeline_candidate(
     arguments: Mapping[str, Any],
     state: CompositionState,
     context: ToolContext,
+    *,
+    admission: AdmissionCapture | None = None,
 ) -> SetPipelineCandidate:
     """Admit raw planner arguments and construct a candidate without persisting it."""
     declaration = _SET_PIPELINE_DECLARATION
@@ -710,6 +713,8 @@ def build_set_pipeline_candidate(
     )
     if not isinstance(bound.arguments, SetPipelineArgumentsModel):
         raise AuditIntegrityError("set_pipeline candidate requires admitted pipeline arguments")
+    if admission is not None:
+        admission.record(bound, state, context.plugin_snapshot)
     return _build_set_pipeline_candidate(bound.arguments, state, context)
 
 
@@ -3694,6 +3699,7 @@ async def _handle_request_interpretation_review(
     composer_skill_hash: str,
     create_pending_interpretation_event: Callable[..., Awaitable[InterpretationEventRecord]],
     list_interpretation_events: Callable[..., Awaitable[list[InterpretationEventRecord]]],
+    admission: AdmissionCapture | None = None,
 ) -> ToolResult:
     """Stage a pending interpretation event for user review.
 
@@ -3712,6 +3718,8 @@ async def _handle_request_interpretation_review(
         arguments,
         "request_interpretation_review arguments",
     )
+    if admission is not None:
+        admit_intercepted(admission, parsed)
     # F-34 credential prefilter: Tier-3 boundary check before any DB write.
     # ``reject_credential_shaped_content`` raises ``ValueError``; we wrap
     # as ToolArgumentError so the compose loop's ARG_ERROR routing catches

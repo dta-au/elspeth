@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import count
 from pathlib import Path
-from typing import Any, TypedDict, cast
+from typing import Any, TypedDict
 
 from jsonschema import Draft202012Validator
 from mcp.server import Server
@@ -40,13 +40,12 @@ from elspeth.composer_mcp.session import (
 )
 from elspeth.composer_mcp.session_tools import SESSION_TOOL_DEFS as _SESSION_TOOL_DEFS
 from elspeth.composer_mcp.session_tools import SESSION_TOOL_NAMES as _SESSION_TOOL_NAMES
+from elspeth.composer_mcp.session_tools import NewSessionArguments, SessionSelectorArguments
 from elspeth.contracts.composer_audit import (
     ComposerArgErrorPayload,
     ComposerToolInvocation,
     ComposerToolRecorder,
     ComposerToolStatus,
-    SchemaViolation,
-    SchemaViolationCode,
     ToolArgumentErrorCategory,
 )
 from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
@@ -61,10 +60,12 @@ from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.composer import yaml_generator
 from elspeth.web.composer.audit import CREDENTIAL_REFUSAL_ERROR_MESSAGE
 from elspeth.web.composer.discovery_response import PLUGIN_DISCOVERY_RESPONSE_CONTRACTS, admit_discovery_result
+from elspeth.web.composer.intercepted_tools import require_owned_tools
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.redaction import redact_source_storage_path, safe_arg_error_class
 from elspeth.web.composer.state import CompositionState, EdgeContractDict, PipelineMetadata, ValidationEntryDict
+from elspeth.web.composer.tool_admission import AdmissionCapture
 from elspeth.web.composer.tool_error_payloads import (
     arg_error_arguments_projection,
     arg_error_payload,
@@ -78,6 +79,7 @@ from elspeth.web.composer.tools import (
     get_tool_definitions,
     validate_composer_file_sink_collision_policy,
 )
+from elspeth.web.composer.tools._common import _validate_mutation_arguments
 from elspeth.web.composer.tools._dispatch import _validate_tool_arguments, require_arguments_conform_to_schema
 from elspeth.web.composer.tools._registry import response_contract_for
 from elspeth.web.composer.yaml_generator import (
@@ -161,7 +163,9 @@ def _build_tool_defs() -> list[dict[str, Any]]:
         and ``parameters`` keys.
     """
     composer_defs = [d for d in get_tool_definitions() if d["name"] in _COMPOSER_TOOL_NAMES]
-    return composer_defs + [dict(definition) for definition in _SESSION_TOOL_DEFS]
+    tool_defs = composer_defs + [dict(definition) for definition in _SESSION_TOOL_DEFS]
+    require_owned_tools("mcp", (definition["name"] for definition in tool_defs))
+    return tool_defs
 
 
 def _ensure_serializable(obj: Any) -> Any:
@@ -280,6 +284,11 @@ def _dispatch_tool(
             mcp_root_authority=mcp_root_authority,
             current_state_id=working_revision if tool_name in ("inspect_prompt_targets", "change_substring") else None,
             raise_schema_argument_errors=True,
+            # This transport has no approval step and its record keeps the received
+            # arguments, so nothing compares or stores the admitted operation.
+            admission=AdmissionCapture.for_call(
+                tool_name, state, session_scope="composer-mcp", plugin_snapshot=plugin_snapshot, baseline=baseline
+            ),
         )
         if result_sink is not None:
             result_sink.append(ToolResultVariant.COMPLETED)
@@ -349,22 +358,10 @@ def _validation_to_dict(validation: Any) -> _ValidationPayload:
     }
 
 
-def _session_id_argument(arguments: dict[str, Any]) -> str:
-    """Return a validated session_id or raise the Tier-3 argument exception."""
+def _checked_session_id(selector: SessionSelectorArguments) -> str:
+    """Return the selected session, or refuse an ID this server never issues."""
     try:
-        session_id = arguments["session_id"]
-    except KeyError as exc:
-        raise ToolArgumentError(
-            argument="session_id",
-            expected="a 12-character lowercase hex string",
-            actual_type="missing",
-            code="schema_validation",
-            category=ToolArgumentErrorCategory.SCHEMA_SHAPE,
-            schema_violations=(SchemaViolation(("session_id",), SchemaViolationCode.MISSING),),
-        ) from exc
-
-    try:
-        _validate_session_id(session_id)
+        _validate_session_id(selector.session_id)
     except InvalidSessionIdError as exc:
         raise ToolArgumentError(
             argument="session_id",
@@ -372,52 +369,19 @@ def _session_id_argument(arguments: dict[str, Any]) -> str:
             actual_type="invalid_session_id",
             code="semantic_rule",
         ) from exc
-    except TypeError as exc:
-        raise ToolArgumentError(
-            argument="session_id",
-            expected="a 12-character lowercase hex string",
-            actual_type=type(session_id).__name__,
-            code="schema_validation",
-            category=ToolArgumentErrorCategory.SCHEMA_SHAPE,
-            schema_violations=(SchemaViolation(("session_id",), SchemaViolationCode.INVALID_TYPE),),
-        ) from exc
-
-    return cast(str, session_id)
-
-
-def _new_session_name_argument(arguments: Mapping[str, object]) -> str:
-    """Return a validated new_session name or the documented default."""
-    if "name" not in arguments:
-        return "Untitled Pipeline"
-
-    name = arguments["name"]
-    if type(name) is not str:
-        raise ToolArgumentError(
-            argument="name",
-            expected="a string",
-            actual_type=type(name).__name__,
-            code="schema_validation",
-            category=ToolArgumentErrorCategory.SCHEMA_SHAPE,
-            schema_violations=(SchemaViolation(("name",), SchemaViolationCode.INVALID_TYPE),),
-        )
-
-    return name
+    return selector.session_id
 
 
 def _dispatch_session_tool(
     tool_name: str,
-    arguments: dict[str, Any],
+    arguments: Mapping[str, JsonValue],
     state: CompositionState,
     manager: SessionManager,
     active_checkout_ref: list[SessionCheckout | None],
 ) -> dict[str, Any]:
     """Handle session management tools."""
     if tool_name == "new_session":
-        # Tier-3 MCP args. ``name`` is optional (required: []); its schema
-        # documents the default "Untitled Pipeline", so absence is a declared
-        # API-contract default, not an inference from adjacent fields. If present,
-        # the value must match the advertised string schema exactly.
-        name = _new_session_name_argument(arguments)
+        name = _validate_mutation_arguments(NewSessionArguments, arguments, "new_session arguments").name
         session_id, new_state = manager.new_session(name=name)
         saved = manager.save_if_current(session_id, new_state, expected_token=None)
         active_checkout_ref[0] = SessionCheckout(
@@ -432,7 +396,7 @@ def _dispatch_session_tool(
         }
 
     if tool_name == "save_session":
-        session_id = _session_id_argument(arguments)
+        session_id = _checked_session_id(_validate_mutation_arguments(SessionSelectorArguments, arguments, "save_session arguments"))
         active_checkout = active_checkout_ref[0]
         if active_checkout is None or active_checkout.session_id != session_id:
             raise SessionCheckoutMismatchError(
@@ -456,7 +420,7 @@ def _dispatch_session_tool(
         }
 
     if tool_name == "load_session":
-        session_id = _session_id_argument(arguments)
+        session_id = _checked_session_id(_validate_mutation_arguments(SessionSelectorArguments, arguments, "load_session arguments"))
         try:
             checkout = manager.checkout(session_id)
         except SessionNotFoundError:
@@ -481,7 +445,7 @@ def _dispatch_session_tool(
         }
 
     if tool_name == "delete_session":
-        session_id = _session_id_argument(arguments)
+        session_id = _checked_session_id(_validate_mutation_arguments(SessionSelectorArguments, arguments, "delete_session arguments"))
         try:
             manager.delete(session_id)
         except SessionNotFoundError:

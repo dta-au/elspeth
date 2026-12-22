@@ -14,12 +14,13 @@ from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer._compose_loop_carriers import _CallModelOutcome
 from elspeth.web.composer.advisor_checkpoint import _AdvisorCheckpointComposeDeadlineExpired
 from elspeth.web.composer.anti_anchor import AntiAnchorTracker
-from elspeth.web.composer.audit import BufferingRecorder, begin_dispatch, finish_success
+from elspeth.web.composer.audit import BufferingRecorder, finish_success
 from elspeth.web.composer.protocol import ComposerRuntimePreflightError
 from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from tests.helpers.tool_calls import begin_dispatch
 from tests.unit.web.execution.test_validation_complaint_triage import complaint_triage_state
 
 from .conftest import _fake_llm_response
@@ -48,7 +49,7 @@ async def test_review_preflight_failure_is_not_a_plugin_crash(
     state = complaint_triage_state(pending=True)
     recorder = BufferingRecorder()
     prior = finish_success(
-        begin_dispatch("previous", "set_metadata", {"patch": {"name": "Complaint triage"}}, version_before=0, actor="test"),
+        begin_dispatch("previous", "set_metadata", {"patch": {"name": "Complaint triage"}}, version_before=1, actor="test"),
         result_payload={"success": True},
         version_after=state.version,
     )

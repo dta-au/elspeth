@@ -21,7 +21,6 @@ from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.application_policy import PluginPolicyContextFactory
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
-from elspeth.web.composer.tools._dispatch import execute_tool
 from elspeth.web.config import WebSettings
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy import validation as policy_validation
@@ -29,6 +28,7 @@ from elspeth.web.plugin_policy.availability import build_plugin_snapshot
 from elspeth.web.plugin_policy.compiler import compile_web_plugin_policy
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry, RuntimeWebPluginConfig
+from tests.helpers.tool_calls import execute_tool
 
 
 class _Inventory:

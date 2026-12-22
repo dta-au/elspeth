@@ -1,0 +1,117 @@
+"""The admitted operation persists only value-free commitments and scope."""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import FrozenInstanceError, replace
+
+import pytest
+
+from elspeth.contracts.composer_admission import AdmissionScope, AdmittedOperation
+from elspeth.contracts.errors import AuditIntegrityError
+
+_TOOL = "inspect_π"
+_ARGUMENTS = "a" * 64
+_SUBJECT = "b" * 64
+_CONTENT = "c" * 64
+_POLICY = "d" * 64
+_BASELINE = "e" * 64
+_RECORD = (
+    f'{{"arguments_hash":"{_ARGUMENTS}","schema":"composer.admitted-operation.v1",'
+    f'"scope":{{"baseline_hash":null,"content_hash":"{_CONTENT}","policy_hash":"{_POLICY}",'
+    f'"subject_hash":"{_SUBJECT}","version":7}},"tool_name":"{_TOOL}"}}'
+)
+
+
+def _digest(record: str) -> str:
+    return hashlib.sha256(record.encode("utf-8")).hexdigest()
+
+
+def _operation() -> AdmittedOperation:
+    return AdmittedOperation(_TOOL, _ARGUMENTS, AdmissionScope(_SUBJECT, 7, _CONTENT, _POLICY, None))
+
+
+def test_exact_canonical_bytes_and_immutable_round_trip() -> None:
+    operation = _operation()
+    assert operation.canonical == _RECORD
+    assert operation.digest == _digest(_RECORD)
+    assert AdmittedOperation.from_record(_RECORD, _digest(_RECORD), tool_name=_TOOL) == operation
+    with pytest.raises(FrozenInstanceError):
+        del operation.digest
+    with pytest.raises(FrozenInstanceError):
+        del operation.scope.version
+
+
+def test_each_semantic_component_affects_identity() -> None:
+    op = _operation()
+    variants = (
+        op,
+        replace(op, tool_name="other"),
+        replace(op, arguments_hash=_CONTENT),
+        replace(op, scope=replace(op.scope, subject_hash=_CONTENT)),
+        replace(op, scope=replace(op.scope, version=8)),
+        replace(op, scope=replace(op.scope, content_hash=_SUBJECT)),
+        replace(op, scope=replace(op.scope, policy_hash=None)),
+        replace(op, scope=replace(op.scope, baseline_hash=_BASELINE)),
+    )
+    assert len({item.digest for item in variants}) == len(variants)
+    for item in variants:
+        restored = AdmittedOperation.from_record(item.canonical, item.digest, tool_name=item.tool_name)
+        assert restored == item
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("v1", "v2"),
+        ('"schema"', '"private":"canary","schema"'),
+        ('"baseline_hash":null,', ""),
+        ('"policy_hash"', '"private":"canary","policy_hash"'),
+        ('"scope":', '"scope":{}, "scope":'),
+        ('"version":7', '"version":7,"version":7'),
+        ('"version":7', '"version":7.0'),
+        ('"version":7', '"version":true'),
+        ('"version":7', '"version":NaN'),
+        ('"version":7', '"version":9007199254740992'),
+        (_SUBJECT, _SUBJECT.upper()),
+        (_CONTENT, "canary"),
+        (_POLICY, _POLICY[:-1]),
+        (_ARGUMENTS, _ARGUMENTS.upper()),
+        ("null", "false"),
+        ("π", r"\u03c0"),
+        ("π", r"\ud800"),
+        (",", ", "),
+        (_RECORD, "[]"),
+        (_RECORD, "canary"),
+        (_RECORD, "[" * 2000 + "]" * 2000),
+    ],
+)
+def test_even_rehashed_invalid_records_fail_without_exposing_values(old: str, new: str) -> None:
+    record = _RECORD.replace(old, new)
+    assert record != _RECORD
+    with pytest.raises(AuditIntegrityError, match=r"^Invalid Composer admitted operation$") as caught:
+        AdmittedOperation.from_record(record, _digest(record), tool_name=_TOOL)
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+
+
+@pytest.mark.parametrize(
+    ("digest", "tool"),
+    [(_CONTENT, _TOOL), (_digest(_RECORD).upper(), _TOOL), (_digest(_RECORD), "other")],
+)
+def test_durable_pair_must_match_its_digest_and_tool(digest: str, tool: str) -> None:
+    with pytest.raises(AuditIntegrityError, match=r"^Invalid Composer admitted operation$"):
+        AdmittedOperation.from_record(_RECORD, digest, tool_name=tool)
+
+
+@pytest.mark.parametrize("invalid", [0, -1, True, 1.0, 2**53])
+def test_version_is_exact_positive_and_canonical(invalid: int) -> None:
+    op = _operation()
+    with pytest.raises(AuditIntegrityError):
+        replace(op.scope, version=invalid)
+
+
+@pytest.mark.parametrize("tool", ["", " \t", "\ud800"])
+def test_invalid_tool_before_storage(tool: str) -> None:
+    with pytest.raises(AuditIntegrityError, match=r"^Invalid Composer admitted operation$"):
+        replace(_operation(), tool_name=tool)

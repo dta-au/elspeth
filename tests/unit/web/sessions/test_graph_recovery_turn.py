@@ -17,7 +17,7 @@ from sqlalchemy import select, update
 
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.web.composer.audit import begin_dispatch, finish_success
+from elspeth.web.composer.audit import finish_success
 from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.availability import ComposerAvailability
 from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence
@@ -33,6 +33,7 @@ from elspeth.web.sessions.schemas import MessageWithStateResponse
 from tests.fixtures.resource_identity import PARK_UUID_SPELLINGS, case_bearing_uuid, park_uuid_spelling
 from tests.helpers.composer_operations import SettledComposerOperation, message_body, settle_composer_operation
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.tool_calls import begin_dispatch
 from tests.integration.web.conftest import _build_audit_readiness_app, _lifespan_test_client, _seed_session_with_state_async
 from tests.unit.web.composer._helpers import _make_settings
 from tests.unit.web.composer.test_compose_loop_interpretation_review_dispatch import _build_composer

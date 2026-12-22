@@ -44,7 +44,7 @@ from elspeth.web.blobs.service import (
     reconcile_blob_storage_versions,
     reconcile_inline_custody_publications,
 )
-from elspeth.web.composer.audit import PrivateCandidateStatus, begin_dispatch, finish_success
+from elspeth.web.composer.audit import PrivateCandidateStatus, finish_success
 from elspeth.web.composer.audit_storage import private_tool_invocation_draft
 from elspeth.web.composer.authority_hashing import composer_authority_hash
 from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence, build_private_tool_evidence, diagnostic_evidence_identity
@@ -86,7 +86,9 @@ from elspeth.web.sessions.protocol import CompositionStateData
 from tests.fixtures import composer_operation_store
 from tests.fixtures.identities import grant_test_pipeline_user
 from tests.helpers.composer_effect_receipts import seed_create_effect_receipts, seed_planner_effect_receipts
+from tests.helpers.proposal_admission import stand_in_admission
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.tool_calls import begin_dispatch
 from tests.unit.web.blobs.test_prompt_editor import _live_prompt_setup, _save
 from tests.unit.web.composer.test_blob_inline_tools import _inline_ref_state
 from tests.unit.web.sessions.test_composer_async_worker import _admit, _file_app, _worker
@@ -195,7 +197,7 @@ async def test_effect_origin_decision_by_operation_kind(
 
         origins: dict[type[EffectOrigin], EffectOrigin] = {
             ComposerToolCall: ComposerToolCall(
-                ToolEffectBinding(lease.context.fence, attempt_id, user_message_id, "blob-call", "create_blob")
+                ToolEffectBinding(lease.context.fence, attempt_id, user_message_id, "blob-call", "create_blob", "a" * 64)
             ),
             UserRequest: UserRequest(),
             SnapshotImport: SnapshotImport(),
@@ -314,6 +316,7 @@ async def approval_receipt(operation_store):
             user_message_id=str(user.id),
             tool_call_id="set-pipeline-call",
             tool_name="set_pipeline",
+            admission_hash=stand_in_admission("set_pipeline", session_id).digest,
             proposal_locator=uuid4(),
         )
         with engine.begin() as conn:
@@ -336,8 +339,11 @@ async def test_unrealised_approval_locator_stays_unsettled_after_exact_p4_succes
     assert before.outcome == "missing_evidence"
     assert before.evidence_id is None
 
-    audit = begin_dispatch(binding.tool_call_id, binding.tool_name, {}, version_before=0, actor="composer-web:user:alice")
-    success = finish_success(audit, result_payload={"success": True}, version_after=1)
+    audit = begin_dispatch(binding.tool_call_id, binding.tool_name, {}, version_before=1, actor="composer-web:user:alice")
+    success = replace(
+        finish_success(audit, result_payload={"success": True}, version_after=2),
+        admission=stand_in_admission(binding.tool_name, session_id),
+    )
     draft = private_tool_invocation_draft(success, session_id=str(session_id), session_operation_context=context)
     await service.add_messages_atomic(
         session_id, (draft,), composition_state_id=None, writer_principal="compose_loop", session_operation_context=context
@@ -404,7 +410,14 @@ async def _bound_compose_turn(tmp_path: Path, *, files: list[BlobRecord] | None 
         assert job is not None and job.status == "running" and job.user_message_id == ingress.message.id
         assert earlier.id != ingress.message.id
         attempt = await service.begin_provider_attempt(session_operation_context=context, source="composer")
-        binding = ToolEffectBinding(context.fence, attempt.attempt_id, str(ingress.message.id), "bound-call", "create_blob")
+        binding = ToolEffectBinding(
+            context.fence,
+            attempt.attempt_id,
+            str(ingress.message.id),
+            "bound-call",
+            "create_blob",
+            stand_in_admission("create_blob", session_id).digest,
+        )
         yield engine, service, session_id, context, binding, str(earlier.id)
     finally:
         engine.dispose()
@@ -584,6 +597,7 @@ def _create_blob_evidence(context: SessionOperationContext, call_id: str):
         status="success",
         arguments_canonical="{}",
         result_canonical='{"success":true}',
+        admission=stand_in_admission("create_blob", fence.session_id),
     )
 
 
@@ -1205,8 +1219,11 @@ async def approval_files(tmp_path: Path):
             "edges": [],
             "outputs": [],
         }
-        plan = replace(_pipeline_plan_result(tool_call_id=binding.tool_call_id, pipeline=pipeline), custody_result="ready")
-        approval = replace(binding, tool_name="set_pipeline", proposal_locator=uuid4())
+        admission = stand_in_admission("set_pipeline", session_id)
+        plan = replace(
+            _pipeline_plan_result(tool_call_id=binding.tool_call_id, pipeline=pipeline), custody_result="ready", admission=admission
+        )
+        approval = replace(binding, tool_name="set_pipeline", admission_hash=admission.digest, proposal_locator=uuid4())
 
         async def publish(resource: BlobRecord):
             with engine.begin() as conn:
@@ -1264,7 +1281,7 @@ async def test_approval_publication_refuses_unreferenced_blob(approval_files) ->
 @pytest.mark.parametrize("corruption", ["digest", "envelope_call", "payload_call", "mixed", "locator"])
 async def test_approval_publication_refuses_corrupt_evidence_for_its_call(approval_files, corruption) -> None:
     engine, service, sid, publish, prompt, _unrelated, context, binding = approval_files
-    audit = begin_dispatch(binding.tool_call_id, "set_pipeline", {}, version_before=0, actor="composer-web:user:alice")
+    audit = begin_dispatch(binding.tool_call_id, "set_pipeline", {}, version_before=1, actor="composer-web:user:alice")
     draft = private_tool_invocation_draft(
         finish_success(audit, result_payload={"success": True}, version_after=1),
         session_id=str(sid),
@@ -1290,6 +1307,7 @@ async def test_approval_publication_refuses_corrupt_evidence_for_its_call(approv
                 envelope["tool_call_id"] = "different-call"
             else:
                 envelope["evidence"]["tool_call_id"] = "different-call"
+                message = "cannot attest to an admitted operation"
         assert conn.execute(update(messages).where(messages.c.id == row.id).values(tool_calls=stored)).rowcount == 1
     with pytest.raises(AuditIntegrityError, match=message):
         await publish(prompt)
@@ -1395,12 +1413,56 @@ async def test_receipt_readiness_decoding_does_not_grow_with_mixed_settled_histo
     assert measurements == [(1, ["missing", "partial"], ["partial"]), (8, ["missing", "partial"], ["partial"])]
 
 
+def _name_another_operation(engine) -> None:
+    receipts = composer_tool_effect_receipts_table
+    with engine.begin() as conn:
+        assert conn.execute(update(receipts).values(admission_hash="0" * 64)).rowcount > 0
+
+
+@pytest.mark.asyncio
+async def test_receipt_settlement_refuses_evidence_of_another_operation(operation_store) -> None:
+    """Call, epoch and prepared arguments agree. Only the admitted operation differs."""
+    engine, _repository, _authority, service, session_id = operation_store
+    with fenced_operation_context(engine, session_id) as context:
+        await seed_create_effect_receipts(service, context, {"call": None})
+        _name_another_operation(engine)
+        draft = AuditMessageDraft(role="audit", content="private", tool_calls=(_create_blob_evidence(context, "call").to_envelope(),))
+        with pytest.raises(AuditIntegrityError, match="names a different admitted operation"):
+            await service.add_messages_atomic(session_id, (draft,), writer_principal="compose_loop", session_operation_context=context)
+    with engine.connect() as conn:
+        assert conn.execute(select(composer_tool_effect_receipts_table.c.settled_at)).scalar_one() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("origin", ["invocation", "planner"])
+async def test_receipt_export_refuses_evidence_of_another_operation(operation_store, origin: str) -> None:
+    engine, _repository, _authority, service, session_id = operation_store
+    with fenced_operation_context(engine, session_id) as context:
+        if origin == "planner":
+            await seed_planner_effect_receipts(service, context, {"call": PrivateCandidateStatus.ACCEPTED})
+        else:
+            await seed_create_effect_receipts(service, context, {"call": True})
+    (settled,) = await service.read_composer_effect_receipts(session_id)
+    assert settled.outcome == "settled"
+    _name_another_operation(engine)
+    with pytest.raises(AuditIntegrityError, match="names a different admitted operation"):
+        await service.export_session_audit(session_id)
+
+
+@pytest.mark.asyncio
+async def test_approval_receipt_refuses_a_proposal_from_another_operation(realised_approval_receipt) -> None:
+    engine, service, session_id, _event_id = realised_approval_receipt
+    _name_another_operation(engine)
+    with pytest.raises(AuditIntegrityError, match="proposal locator refers to different custody"):
+        await service.export_session_audit(session_id)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("change", "message"),
     [
-        ("null-v3", "proposal locator has no Composer operation binding"),
-        ("absent-v2", "proposal locator has no Composer operation binding"),
+        ("null", "proposal locator has no Composer operation binding"),
+        ("absent", "pipeline proposal creation event fields are malformed"),
         ("wrong-fence-id", "proposal locator refers to a different operation"),
         ("wrong-fence-epoch", "proposal locator refers to a different operation"),
         ("wrong-job-id", "historical proposal operation authority mismatch"),
@@ -1411,12 +1473,11 @@ async def test_approval_receipt_refuses_inexact_creation_binding(realised_approv
     event_row = proposal_events_table
     with engine.begin() as conn:
         payload = conn.execute(select(event_row.c.payload).where(event_row.c.id == str(event_id))).scalar_one()
-        assert payload["schema"] == "pipeline_proposal_created.v3"
+        assert payload["schema"] == "pipeline_proposal_created.v4"
         assert payload["composer_operation"] is not None
-        if change == "null-v3":
+        if change == "null":
             payload["composer_operation"] = None
-        elif change == "absent-v2":
-            payload["schema"] = "pipeline_proposal_created.v2"
+        elif change == "absent":
             del payload["composer_operation"]
         elif change == "wrong-fence-id":
             payload["composer_operation"]["session_operation_id"] = str(uuid4())
@@ -1433,8 +1494,11 @@ async def test_approval_receipt_refuses_inexact_creation_binding(realised_approv
 @pytest.mark.asyncio
 async def test_receipt_read_refuses_private_evidence_after_first_slot(approval_receipt) -> None:
     engine, service, session_id, context, binding = approval_receipt
-    audit = begin_dispatch(binding.tool_call_id, binding.tool_name, {}, version_before=0, actor="composer-web:user:alice")
-    success = finish_success(audit, result_payload={"success": True}, version_after=1)
+    audit = begin_dispatch(binding.tool_call_id, binding.tool_name, {}, version_before=1, actor="composer-web:user:alice")
+    success = replace(
+        finish_success(audit, result_payload={"success": True}, version_after=2),
+        admission=stand_in_admission(binding.tool_name, session_id),
+    )
     draft = private_tool_invocation_draft(success, session_id=str(session_id), session_operation_context=context)
     await service.add_messages_atomic(
         session_id, (draft,), composition_state_id=None, writer_principal="compose_loop", session_operation_context=context

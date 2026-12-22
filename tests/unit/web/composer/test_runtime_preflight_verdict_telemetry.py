@@ -31,13 +31,14 @@ from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
 from elspeth.web.composer import composer_preflight as preflight_module
 from elspeth.web.composer import composition_completion as completion_module
 from elspeth.web.composer._compose_loop_carriers import _AdmittedAssistantMessage
-from elspeth.web.composer.audit import BufferingRecorder, begin_dispatch, finish_arg_error
+from elspeth.web.composer.audit import BufferingRecorder, finish_arg_error
 from elspeth.web.composer.composer_preflight import _preflight_verdict
 from elspeth.web.composer.composition_completion import _MAX_REPAIR_TURNS
 from elspeth.web.composer.protocol import ComposerResult, ComposerRuntimePreflightError
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.execution.schemas import ValidationResult
+from tests.helpers.tool_calls import begin_dispatch
 
 from ._helpers import _empty_state, _make_settings, _mock_catalog
 from .test_no_tool_finalize_universal_qualification import (

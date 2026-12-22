@@ -38,6 +38,7 @@ from elspeth.web.sessions.routes._helpers import (
     _tool_call_outcomes_by_call_id,
     _ToolCallOutcomeKind,
 )
+from tests.helpers.proposal_admission import admitted, stored_admission
 
 _NOW = datetime(2026, 8, 6, 12, 0, 0, tzinfo=UTC)
 _SESSION = uuid4()
@@ -159,7 +160,7 @@ def _produced_audit_envelope(*, version_before: int, version_after: int | None, 
         latency_ms=1,
         actor="compose_loop",
     )
-    return redacted_tool_invocation_content_and_envelope(invocation)[1]
+    return redacted_tool_invocation_content_and_envelope(admitted(invocation))[1]
 
 
 class TestProducerBuiltFallbackEnvelope:
@@ -233,6 +234,7 @@ class TestFallbackWriterRows:
         result = overrides.pop("result_canonical", json.dumps({"success": True}) if status == "success" else None)
         assert result is None or isinstance(result, str)
         invocation: dict[str, object] = {
+            **(stored_admission("set_pipeline") if status == "success" else {"admission_canonical": None, "admission_hash": None}),
             "tool_call_id": "call-1",
             "tool_name": "set_pipeline",
             "status": status,

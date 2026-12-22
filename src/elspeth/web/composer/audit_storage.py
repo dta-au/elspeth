@@ -503,6 +503,7 @@ def private_tool_invocation_draft(
         tool_call_id=invocation.tool_call_id,
         tool_name=invocation.tool_name,
         status=invocation.status.value,
+        admission=invocation.admission,
         arguments_canonical=authoring.arguments_canonical if authoring is not None else invocation.arguments_canonical,
         authority_arguments_canonical=(
             authoring.authority_arguments_canonical if authoring is not None else invocation.authority_arguments_canonical

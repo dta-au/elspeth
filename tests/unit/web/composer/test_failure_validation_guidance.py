@@ -38,7 +38,6 @@ from elspeth.web.composer.state import (
     ValidationEntry,
     ValidationSummary,
 )
-from elspeth.web.composer.tools import execute_tool as _strict_execute_tool
 from elspeth.web.composer.tools import generation
 from elspeth.web.composer.tools._common import ToolContext, ToolResult
 from elspeth.web.composer.tools._dispatch import finalize_tool_result
@@ -49,6 +48,7 @@ from elspeth.web.composer.tools.generation import (
 )
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from tests.helpers.tool_calls import execute_tool as _strict_execute_tool
 from tests.unit.composer_mcp.test_call_tool_audit import _call_handler
 from tests.unit.web.composer.test_tools import _mock_catalog
 

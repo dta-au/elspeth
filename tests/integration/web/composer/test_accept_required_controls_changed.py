@@ -34,7 +34,6 @@ from elspeth.contracts.plugin_capabilities import ControlMode, PluginCapability
 from elspeth.plugins.transforms.aws.guardrail_profiles import BedrockGuardrailProfileSettings
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.state import CompositionState
-from elspeth.web.composer.tools import execute_tool
 from elspeth.web.config import WebSettings
 from elspeth.web.plugin_policy.availability import build_plugin_snapshot
 from elspeth.web.plugin_policy.compiler import compile_web_plugin_policy
@@ -43,6 +42,7 @@ from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry, RuntimeWebPluginConfig
 from elspeth.web.sessions.converters import state_from_record
 from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
+from tests.helpers.tool_calls import execute_tool
 from tests.integration.web.composer.test_freeform_proposal_prevalidation import (
     _clean_advisor_checkpoint,
     _raw_tool_turn,

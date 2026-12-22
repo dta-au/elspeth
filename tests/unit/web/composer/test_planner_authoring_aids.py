@@ -48,7 +48,6 @@ from elspeth.web.composer.planner_authoring_aids import (
 )
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.composer.tools import ToolContext, build_set_pipeline_candidate
-from elspeth.web.composer.tools import execute_tool as _dispatch_tool
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
@@ -59,6 +58,7 @@ from tests.fixtures.deployment_options import AZURE_SAFETY_OPTIONS
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers.composer_effect_origins import effect_binder
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.tool_calls import execute_tool as _dispatch_tool
 
 
 def _empty_state() -> CompositionState:

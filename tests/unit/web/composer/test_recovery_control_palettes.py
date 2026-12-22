@@ -11,6 +11,7 @@ from jsonschema import Draft202012Validator
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.web.composer import service as service_module
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointVerdict
+from elspeth.web.composer.protocol import ComposerServiceError
 from elspeth.web.composer.recovery_controls import recovery_tool_definitions
 from elspeth.web.composer.state import OutputSpec, SourceSpec
 from elspeth.web.execution.schemas import ValidationResult
@@ -143,12 +144,12 @@ async def test_mixed_primary_control_batch_executes_neither_call(control_first: 
         calls.reverse()
     state = _empty_state()
     with (
-        patch("litellm.acompletion", side_effect=[_make_raw_llm_response(tool_calls=calls)]) as provider,
+        patch("litellm.acompletion", side_effect=lambda **_kwargs: _make_raw_llm_response(tool_calls=calls)) as provider,
         patch.object(service, "_dispatch_tool_batch", side_effect=AssertionError("Mixed control batch dispatched")) as dispatch,
-        pytest.raises(ValueError, match="sole tool call"),
+        pytest.raises(ComposerServiceError, match="handoff_to_user must be the only tool call"),
     ):
         await service.compose("Please pause and ask me about the report.", [], state, session_id=session_id)
-    assert provider.call_count == 1
+    assert provider.call_count == 3
     dispatch.assert_not_called()
     assert state.metadata.name != "must-not-apply"
 

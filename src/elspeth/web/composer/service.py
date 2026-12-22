@@ -134,6 +134,7 @@ from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.llm_response_parsing import (
     attach_llm_calls,
 )
+from elspeth.web.composer.pipeline_planner import _RESPONSE_REREQUEST_BUDGET, is_durable_tool_call_id
 from elspeth.web.composer.planning_application import PlanningApplication
 from elspeth.web.composer.progress import (
     context_reduced_progress_event,
@@ -186,7 +187,6 @@ from elspeth.web.composer.provider_quota import ProviderCallCustody, ProviderInv
 from elspeth.web.composer.provider_retry import retry_delay_seconds
 from elspeth.web.composer.reasoning import warn_if_not_reasoning_capable
 from elspeth.web.composer.recovery_controls import (
-    parse_recovery_tool_batch,
     recovery_context_message,
     recovery_tool_definitions,
 )
@@ -746,6 +746,13 @@ def _context_budget_component_bytes(
 _ELIDE_ADVISOR_EXCHANGE_AT_FINALIZE: Final[bool] = True
 
 
+def _unusable_response_notice(reason: str) -> str:
+    return (
+        f"Your previous response was discarded and none of its tool calls ran: {reason}. "
+        "Send the intended tool calls again. Give each call a new unique ID, a declared tool name and one JSON object of arguments."
+    )
+
+
 class ComposerServiceImpl:
     """LLM-driven pipeline composer with bounded composition and discovery caching.
 
@@ -1247,11 +1254,7 @@ class ComposerServiceImpl:
         *,
         prior_tools_persisted: bool = False,
     ) -> ComposerResult | None:
-        try:
-            intent = parse_recovery_tool_batch(completion.tool_batch)
-        except (ValueError, ComposerServiceError) as exc:
-            attach_llm_calls(exc, recorder)
-            raise
+        intent = completion.recovery_intent
         if intent is None:
             return None
         return ComposerResult(
@@ -1937,6 +1940,24 @@ class ComposerServiceImpl:
             failed_turn=scope.failed_turn,
         )
 
+    async def _require_unused_tool_call_ids(
+        self, completion: _AdmittedLLMCompletion, session_id: str | None, recorder: BufferingRecorder
+    ) -> None:
+        """Refuse ordinary tool calls whose ID already owns a stored record of this session."""
+        if (
+            self._sessions_service is None
+            or session_id is None
+            or completion.recovery_intent is not None
+            or not completion.tool_batch.calls
+        ):
+            return
+        stored = await self._sessions_service.durable_composer_tool_call_ids(UUID(session_id))
+        if any(is_durable_tool_call_id(call_id, stored) for call_id in completion.tool_batch.call_ids):
+            reason = "Composer tool batch reuses a provider tool-call ID already persisted in this session"
+            reused = _MalformedLLMResponseError(reason, provider_metadata=completion.provider_metadata, rerequest_reason=reason)
+            attach_llm_calls(reused, recorder)
+            raise reused
+
     async def _call_model_turn(
         self,
         *,
@@ -1952,6 +1973,7 @@ class ComposerServiceImpl:
         discovery_turns_used: int,
         failed_turn: FailedTurnMetadata | None,
         budget_frame: _ContextBudgetFrame,
+        session_id: str | None,
         provider_owner: ProviderInvocationOwner | None = None,
         turn_evidence: TurnEvidence | None = None,
         last_chance: bool = False,
@@ -1982,13 +2004,21 @@ class ComposerServiceImpl:
         cap and confirms the delivery itself, so the carrier returns the
         delivery instead. No tool runs again on a resend; the round's changes
         are already saved.
+
+        A response the model can repair (an unusable tool-call ID, or a recovery
+        control that is malformed or not alone) is discarded before any of its
+        calls runs. The request is sent again with the reason after it, at most
+        ``_RESPONSE_REREQUEST_BUDGET`` times. The reason belongs to that request
+        only and never joins ``llm_messages``.
         """
         await emit_progress(progress, model_call_progress_event(message))
         # Set for the one retry after a provider's context-limit rejection.
         shed_all_history = False
+        request_messages = llm_messages
+        rerequests = 0
         while True:
             selected_messages, selected_tools, delivery, budget_record = await self._prepare_primary_delivery(
-                messages=llm_messages,
+                messages=request_messages,
                 tools=tools,
                 recorder=recorder,
                 turn_evidence=turn_evidence,
@@ -2015,6 +2045,13 @@ class ComposerServiceImpl:
                     provider_owner=provider_owner,
                     context_budget=budget_record,
                 )
+                await self._require_unused_tool_call_ids(completion, session_id, recorder)
+            except _MalformedLLMResponseError as unusable:
+                if unusable.rerequest_reason is None or rerequests >= _RESPONSE_REREQUEST_BUDGET:
+                    raise
+                rerequests += 1
+                request_messages = [*llm_messages, UserMessage(_unusable_response_notice(unusable.rerequest_reason))]
+                continue
             except _BadRequestLLMError as rejection:
                 size_reason = provider_size_reason(rejection.__cause__)
                 if size_reason is None:
@@ -2871,6 +2908,7 @@ class ComposerServiceImpl:
                     discovery_turns_used=discovery_turns_used,
                     failed_turn=failed_turn,
                     budget_frame=budget_frame,
+                    session_id=session_id,
                     provider_owner=provider_owner,
                     turn_evidence=turn_evidence,
                     last_chance=True,
@@ -3280,6 +3318,7 @@ class ComposerServiceImpl:
                     discovery_turns_used=discovery_turns_used,
                     failed_turn=failed_turn,
                     budget_frame=budget_frame,
+                    session_id=session_id,
                     provider_owner=provider_owner,
                     turn_evidence=turn_evidence,
                 )
