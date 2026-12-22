@@ -11,6 +11,7 @@ held tokens only.
 from __future__ import annotations
 
 import dataclasses
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -22,17 +23,31 @@ from elspeth.contracts.enums import AggregationMemberAction, BatchStatus, FrameK
 from elspeth.contracts.errors import AuditIntegrityError, GracefulShutdownError
 from elspeth.contracts.identity import LineageFrame, lineage_path_from_json
 from elspeth.contracts.scheduler import TokenWorkStatus
+from elspeth.contracts.sink_effects import SinkEffectExecutionPurpose
 from elspeth.core.checkpoint import RecoveryManager
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import (
     aggregation_result_members_table,
     batches_table,
+    edges_table,
     nodes_table,
     runs_table,
     token_outcomes_table,
     token_work_items_table,
 )
-from tests.integration.pipeline.test_sequential_holds_resume import CutAtRead, NewDatabase, build, pipeline_body, run, step_names
+from tests.integration.pipeline.test_sequential_holds_resume import (
+    TRIPLE,
+    TWO_PASSTHROUGH,
+    CutAtRead,
+    NewDatabase,
+    ProcessFault,
+    build,
+    fault_before_release,
+    pipeline_body,
+    resume,
+    run,
+    step_names,
+)
 
 
 @pytest.fixture
@@ -199,9 +214,9 @@ def test_two_holds_of_one_token_in_a_row_are_not_a_duplicate_acceptance(tmp_path
 def test_a_double_write_beside_a_settled_hold_is_still_a_duplicate_acceptance(tmp_path: Path, new_database: NewDatabase, how: str) -> None:
     """Settled holds excuse neither a second row in one step nor a second open hold elsewhere.
 
-    Each corrupted token then has four rows: two settled holds and two more,
-    of which ``open-batch-of-a-later-step`` is two open holds in different
-    batches of different steps.
+    A corrupted token with an added row then has four: two settled holds and
+    two more, of which ``open-batch-of-a-later-step`` is two open holds in
+    different batches of different steps. The last case adds no row.
     """
     env, run_id, held = _stopped_with_the_second_step_holding(tmp_path, THREE_PASSTHROUGH, new_database)
     try:
@@ -225,6 +240,116 @@ def test_a_double_write_beside_a_settled_hold_is_still_a_duplicate_acceptance(tm
             )
     finally:
         env["db"].close()
+
+
+@pytest.mark.parametrize("opened", ["first-of-three", "middle-of-three"])
+def test_an_open_hold_before_a_settled_one_is_a_duplicate_acceptance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, new_database: NewDatabase, opened: str
+) -> None:
+    """One open hold is legal only as the token's latest hold.
+
+    The fault leaves three tokens with three settled holds each and nothing
+    open: the second step's batch is COMPLETED and not yet released. Two of
+    them then lose the release receipt of an earlier hold.
+    """
+    url = new_database()
+    env = build(tmp_path, pipeline_body(TWO_PASSTHROUGH), database_url=url)
+    try:
+        with monkeypatch.context() as patch:
+            fault_before_release(patch, "passthrough_2", 1)
+            with pytest.raises(ProcessFault, match="fault before"):
+                run(env, threading.Event())
+        with env["db"].connection() as conn:
+            run_id = str(conn.execute(select(runs_table.c.run_id)).scalar_one())
+            tokens = sorted(
+                str(token_id)
+                for (token_id,) in conn.execute(
+                    select(aggregation_result_members_table.c.token_id)
+                    .join(batches_table, batches_table.c.batch_id == aggregation_result_members_table.c.batch_id)
+                    .where(batches_table.c.aggregation_node_id == _node_id(env, "passthrough_2"))
+                )
+            )
+        assert len(tokens) == 3
+        reads = RecorderFactory(env["db"]).barrier_restore
+        assert reads.find_duplicate_live_buffered_acceptances(run_id) == []
+        corrupted = tokens[:2]
+        for token_id in corrupted:
+            buffer, first, _second = _holds(env, token_id)
+            reopened = buffer if opened == "first-of-three" else first
+            with env["db"].engine.begin() as conn:
+                changed = conn.execute(
+                    update(aggregation_result_members_table)
+                    .where(aggregation_result_members_table.c.token_id == token_id)
+                    .where(aggregation_result_members_table.c.batch_id == reopened.batch_id)
+                    .values(action=AggregationMemberAction.DROP_FILTERED.value)
+                )
+            assert changed.rowcount == 1
+        # The open hold and every hold after it.
+        conflicting = 3 if opened == "first-of-three" else 2
+        assert reads.find_duplicate_live_buffered_acceptances(run_id) == [(token_id, conflicting) for token_id in corrupted]
+    finally:
+        env["db"].close()
+    fresh = build(tmp_path, pipeline_body(TWO_PASSTHROUGH), purpose=SinkEffectExecutionPurpose.RESUME, database_url=url)
+    try:
+        with pytest.raises(AuditIntegrityError, match="duplicate live BUFFERED acceptances"):
+            resume(fresh)
+    finally:
+        fresh["db"].close()
+
+
+def test_a_hold_at_a_node_without_a_sequence_number_is_reported(tmp_path: Path, new_database: NewDatabase) -> None:
+    """Nothing orders such a hold, so every token it holds is refused."""
+    env, run_id, held = _stopped_with_the_second_step_holding(tmp_path, THREE_PASSTHROUGH, new_database)
+    try:
+        reads = RecorderFactory(env["db"]).barrier_restore
+        assert reads.find_duplicate_live_buffered_acceptances(run_id) == []
+        with env["db"].engine.begin() as conn:
+            changed = conn.execute(
+                update(nodes_table).where(nodes_table.c.node_id == _node_id(env, "passthrough_2")).values(sequence_in_pipeline=None)
+            )
+        assert changed.rowcount == 1
+        assert reads.find_duplicate_live_buffered_acceptances(run_id) == [(token_id, 1) for token_id in sorted(held)]
+    finally:
+        env["db"].close()
+
+
+@pytest.mark.parametrize(
+    "kinds",
+    [TRIPLE, ("row_union", "passthrough"), ("coalesce", "transform"), ("collector", "passthrough"), ("queue", "passthrough")],
+    ids="-".join,
+)
+def test_the_stored_node_sequence_orders_every_edge_and_a_resume_keeps_it(
+    tmp_path: Path, new_database: NewDatabase, kinds: tuple[str, ...]
+) -> None:
+    """The order the duplicate hold check relies on: unique, never NULL, rising along every edge, written once per run."""
+    url = new_database()
+    names = step_names(kinds)
+    env = build(tmp_path, pipeline_body(kinds), database_url=url)
+
+    def sequences(of: dict[str, Any]) -> dict[str, int | None]:
+        with of["db"].connection() as conn:
+            return {
+                str(node_id): sequence
+                for node_id, sequence in conn.execute(select(nodes_table.c.node_id, nodes_table.c.sequence_in_pipeline))
+            }
+
+    try:
+        with pytest.raises(ProcessFault):
+            run(env, CutAtRead(env, names, cut_when=lambda held: any(count for _name, count in held), fault=True))
+        before = sequences(env)
+        assert None not in before.values() and len(set(before.values())) == len(before)
+        with env["db"].connection() as conn:
+            edges = conn.execute(select(edges_table.c.from_node_id, edges_table.c.to_node_id)).all()
+        assert len(edges) >= len(before) - 1
+        assert all(before[str(source)] < before[str(target)] for source, target in edges), edges
+    finally:
+        env["db"].close()
+    fresh = build(tmp_path, pipeline_body(kinds), purpose=SinkEffectExecutionPurpose.RESUME, database_url=url)
+    try:
+        resume(fresh)
+        assert sequences(fresh) == before
+    finally:
+        fresh["db"].close()
 
 
 def test_a_step_reads_only_its_own_acceptance_of_a_token_held_before(tmp_path: Path, new_database: NewDatabase) -> None:

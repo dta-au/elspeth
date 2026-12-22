@@ -619,7 +619,7 @@ def test_two_passthrough_aggregations_in_a_row_resume(tmp_path: Path, new_databa
 TWO_PASSTHROUGH = ("passthrough", "passthrough")
 
 
-def _fault_before_release(monkeypatch: pytest.MonkeyPatch, step: str, flush: int) -> None:
+def fault_before_release(monkeypatch: pytest.MonkeyPatch, step: str, flush: int) -> None:
     """Fault after a step's n-th flush committed its result, before its rows leave the barrier."""
     route = RowProcessor._route_passthrough_results
     seen: list[str] = []
@@ -652,12 +652,12 @@ def _fault_before_hold(monkeypatch: pytest.MonkeyPatch, step: str, arrival: int)
 _SEAMS: dict[str, tuple[Callable[[pytest.MonkeyPatch], None], Held]] = {
     # The first step's second batch is COMPLETED with its two rows unreleased; the second step holds the first two.
     "first-step-completed-not-released": (
-        lambda patch: _fault_before_release(patch, "passthrough_1", 2),
+        lambda patch: fault_before_release(patch, "passthrough_1", 2),
         (("passthrough_1", 2), ("passthrough_2", 2)),
     ),
     # The second step's batch of rows the first released is COMPLETED and unreleased.
     "second-step-completed-not-released": (
-        lambda patch: _fault_before_release(patch, "passthrough_2", 1),
+        lambda patch: fault_before_release(patch, "passthrough_2", 1),
         (("passthrough_1", 0), ("passthrough_2", 3)),
     ),
     # The first step released its first two rows; the second step has recorded no hold yet.
