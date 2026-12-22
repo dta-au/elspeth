@@ -660,6 +660,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   the installed files, references visible in the binaries and additional
   candidates from the build dependencies. The release workflow checks the
   generated files against the installed wheels in each selected image.
+- A run with an `output_mode: passthrough` aggregation no longer fails when its sink discards a row. With
+  `on_write_failure: discard`, a row the sink rejected (an encoding or schema refusal, for example) ended the whole run
+  with "recovered sink discard outcome is divergent" if a passthrough aggregation had held that row earlier. The row
+  is now discarded and counted as failed, the other rows are written, and the run ends `completed_with_failures`. A
+  failure sink (`on_write_failure: <sink>`) was not affected. 0.8.20 has the defect.
 - A stopped or failed run can be resumed when a row that one aggregation released is held by a later one. Two
   aggregations in a row, the first with `output_mode: passthrough`, left each held row with two acceptance records, and
   resume refused the run with "found duplicate live BUFFERED acceptances" (0.8.20 as well). No row was lost or counted

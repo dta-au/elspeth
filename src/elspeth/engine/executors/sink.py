@@ -1547,7 +1547,10 @@ class SinkExecutor:
             # ADR-019: discard-mode diversions are predicate-input
             # failures, not transient failsink bookkeeping.
             existing = self._data_flow.get_token_outcome(token.token_id)
-            if existing is None:
+            # A token that a passthrough aggregation held and released still
+            # carries that hold's BUFFERED row; only a completed outcome is a
+            # recovered discard to compare against.
+            if existing is None or not existing.completed:
                 self._data_flow.record_token_outcome_leader(
                     coordination_token=self._require_coordination_token(),
                     ref=TokenRef(token_id=token.token_id, run_id=self._run_id),
