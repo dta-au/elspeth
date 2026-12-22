@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import pickle
 from collections import UserDict
 from datetime import UTC, date, datetime, time, timedelta, timezone
 from decimal import Decimal
@@ -20,7 +21,7 @@ import pandas as pd
 import pytest
 
 import elspeth.contracts.errors as contract_errors
-from elspeth.contracts import EarlierReleaseTransformVerdictError, NodeStateStatus, NodeType, RoutingMode
+from elspeth.contracts import EarlierReleaseTransformVerdictError, NodeStateStatus, NodeType, RoutingMode, recorded_error
 from elspeth.contracts.credential_material import REDACTED_CREDENTIAL_TEXT
 from elspeth.contracts.errors import AuditIntegrityError, PluginContractViolation, TransformErrorReason
 from elspeth.contracts.results import FailureInfo
@@ -290,13 +291,12 @@ def test_reserved_evidence_marker(nested: bool) -> None:
         record_transform_reason(reason)
 
 
-def test_total_node_budget_envelope() -> None:
-    reason: Any = {"reason": "api_error", "items": [[1] * 500 for _ in range(9)]}
+def test_total_node_budget_withholds_the_value_that_exceeds_it() -> None:
+    reason: Any = {"reason": "api_error", "items": [[1] * 500 for _ in range(9)], "error": "HTTP 500"}
     assert audit.read_transform_verdict(record_transform_reason(reason).text) == {
-        "__non_canonical__": True,
-        "representation": "unavailable",
-        "serialization_error": "EvidenceBudgetExceeded: detail withheld",
         "reason": "api_error",
+        "items": {"__evidence_redacted__": "budget", "path": "/items"},
+        "error": "HTTP 500",
     }
 
 
@@ -407,6 +407,25 @@ def test_reason_projection_cannot_be_rebound_through_its_cache() -> None:
         vars(view)["_fields"] = {"reason": "invalid_input"}
     assert view["reason"] == "batch_failed"
     assert audit.recorded_text(carrier, view) == carrier.text
+
+
+def test_reason_projection_decodes_once_and_copies_carry_text_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    decoded: list[str] = []
+    read = recorded_error.read_transform_verdict
+
+    def counting(text: str) -> Any:
+        decoded.append(text)
+        return read(text)
+
+    monkeypatch.setattr(recorded_error, "read_transform_verdict", counting)
+    view: Any = contract_errors.RecordedReason('{"reason":"batch_failed"}').reason
+    decoded.clear()
+    assert (view["reason"], len(view), dict(view)) == ("batch_failed", 1, {"reason": "batch_failed"})
+    assert decoded == [view.text]
+    for clone in (copy.copy(view), copy.deepcopy(view), pickle.loads(pickle.dumps(view))):
+        decoded.clear()
+        assert dict(clone) == {"reason": "batch_failed"}
+        assert decoded == [view.text]
 
 
 @pytest.mark.parametrize("consumer", ["execution", "failure"])

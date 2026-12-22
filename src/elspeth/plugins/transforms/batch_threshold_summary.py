@@ -9,14 +9,15 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import TransformContext
-from elspeth.contracts.errors import RowErrorEntry, TransformErrorReason
+from elspeth.contracts.errors import TransformErrorReason
+from elspeth.contracts.evidence_excerpt import evidence_count, evidence_type
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.config_base import TransformDataConfig
 from elspeth.plugins.infrastructure.results import TransformResult
-from elspeth.plugins.transforms._batch_row_types import BatchRowTypeError
+from elspeth.plugins.transforms._batch_row_types import BatchRowTypeError, attach_row_errors
 
 type ThresholdOperator = Literal["<", "<=", ">", ">=", "==", "!="]
 type BatchThresholdSummaryRow = dict[str, object]
@@ -112,7 +113,7 @@ class BatchThresholdSummary(BaseTransform):
     name = "batch_threshold_summary"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:b9b4a21cbca8f1de"
+    source_file_hash: str | None = "sha256:93fdd3c5000300dc"
     config_model = BatchThresholdSummaryConfig
     is_batch_aware = True
     # Not passthrough-capable: a flush reduces the batch to summary rows, not one row per buffered row.
@@ -254,12 +255,12 @@ class BatchThresholdSummary(BaseTransform):
             # A wrong TYPE fails the whole batch (elspeth-d5034647f0): no summary
             # is published over survivors the operator never specified. Raised
             # here and converted in `process`, because this helper returns values.
-            if type(value) not in (int, float):
+            if type(value) is not int and type(value) is not float:
                 raise BatchRowTypeError(
                     field=self._value_field,
                     row_index=row_index,
                     expected="numeric (int or float)",
-                    found=type(value).__name__,
+                    found=evidence_type(value),
                 )
 
             if type(value) is float and not math.isfinite(value):
@@ -277,19 +278,14 @@ class BatchThresholdSummary(BaseTransform):
         missing_indices: list[int],
         non_finite_indices: list[int],
     ) -> TransformResult:
-        row_errors: list[RowErrorEntry] = []
-        for row_index in missing_indices:
-            row_errors.append({"row_index": row_index, "reason": "missing_value"})
-        for row_index in non_finite_indices:
-            row_errors.append({"row_index": row_index, "reason": "non_finite_value"})
         reason: TransformErrorReason = {
             "reason": "validation_failed",
             "cause": "no_finite_values",
-            "batch_size": batch_size,
+            "batch_size": evidence_count(batch_size),
             "valid_count": 0,
-            "skipped_count": len(missing_indices) + len(non_finite_indices),
-            "row_errors": row_errors,
+            "skipped_count": evidence_count(len(missing_indices) + len(non_finite_indices)),
         }
+        attach_row_errors(reason, ("missing_value", missing_indices), ("non_finite_value", non_finite_indices))
         return TransformResult.error(reason, retryable=False)
 
     @staticmethod
