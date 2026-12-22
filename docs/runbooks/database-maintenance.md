@@ -276,6 +276,9 @@ are printed; the counts cover every entry.
   than one name, and folders such as `shares/` and `library/`. These are
   never opened, followed or removed. The command covers the registered
   payload folder only; it does not look inside `shares/` or `library/`.
+  When one database serves more than one store, the command lists the store
+  whose payload folder the settings name, and counts only the runs of that
+  store. It offers nothing of another store for removal.
 - A file is recognised by its name. A file that has a payload's name and
   other content, and that no record names, is listed and removed as a
   leftover file.
