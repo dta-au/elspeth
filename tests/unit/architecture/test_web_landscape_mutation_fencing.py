@@ -10969,26 +10969,67 @@ _reserve_SINK_OWNER_DIGESTS = {
     "SinkEffectReservation": "23147e906e2d92b873262a1ed72e7fe34b4cda750865f4b028e19a633f4279f9",
     "SinkEffectCoordinator": "e2fc36308cfdaff18cef0f7e40d36819ab54da0706a5e134303558fa9de2e396",
 }
+# Every member the coordinator keeps, with the value its constructor gives it.
+_reserve_SINK_COORDINATOR_MEMBERS = (
+    "self._factory = factory",
+    "self._effects = factory.execution.sink_effects",
+    "self._worker_id = worker_id",
+    "self._coordination_token = coordination_token",
+    "self._lease_ttl = lease_ttl",
+    "self._fault_hook = fault_hook",
+    "self._clock = clock",
+    "self._sleep = sleep if sleep is not None else clock.sleep",
+    "self._wait_on_shutdown_event = sleep is None and isinstance(clock, SystemClock)",
+    "self._poll_interval = float(poll_interval)",
+    "self._shutdown_event = shutdown_event",
+    "self._check_coordination_latch = check_coordination_latch",
+    "self._make_shutdown_error = make_shutdown_error",
+    "self._http_post_factory = http_post_factory",
+    "self._http_environment = http_environment",
+    "self._bind_original_headers = bind_original_headers",
+)
 # Every use the coordinator makes of its Landscape repositories and of the
-# sink, method by method; ``()`` marks a direct call. A new write, a callable
-# taken aside for a later call, or a replaced member changes this inventory.
+# sink, method by method; ``()`` marks a direct call and ``(sink)`` a call that
+# receives the sink. A new write, a callable taken aside for a later call, or a
+# replaced member changes this inventory.
 _reserve_SINK_COORDINATOR_USES = {
-    "_execute": ("self._effects.get_members()", "self._effects.reserve()"),
+    "execute": ("self._execute(sink)",),
+    "execute_with_lease_wait": ("self._execute(sink)",),
+    "_execute": ("self._effects.get_members()", "self._effects.reserve()", "self._execute_effect(sink)"),
     "_wait_until_predecessor_finalized": ("self._effects.get_effect()",),
     "_held_lease_remaining_seconds": ("self._effects.lease_validity_seconds()",),
     "_member_attempt_context": ("self._factory.execution",),
-    "_execute_effect": ("self._effects", "self._factory.data_flow.get_node_contracts()"),
-    "_execute_effect_under_lease": ("cast('_RestagingSinkEffectAdapter', sink).restage_effect()", "self._effects.get_attempts()"),
+    "_execute_effect": (
+        "self._effects",
+        "self._execute_effect_under_lease(sink)",
+        "self._factory.data_flow.get_node_contracts()",
+        "self._prepare(sink)",
+    ),
+    "_execute_effect_under_lease": (
+        "cast('_RestagingSinkEffectAdapter', sink).restage_effect()",
+        "cast(sink)",
+        "cast(sink)",
+        "self._commit(sink)",
+        "self._effects.get_attempts()",
+        "self._is_member_effect_adapter(sink)",
+        "self._is_restaging_adapter(sink)",
+        "self._reconcile(sink)",
+    ),
+    "_is_restaging_adapter": ("isinstance(sink)",),
+    "_is_member_effect_adapter": ("isinstance(sink)",),
     "_execute_member_effects": (
+        "self._commit_member(sink)",
         "self._effects.complete_member_result()",
         "self._effects.complete_member_result()",
         "self._effects.complete_member_result()",
         "self._effects.get_attempts()",
         "self._effects.get_members()",
         "self._effects.get_members()",
+        "self._reconcile_member(sink)",
     ),
     "_member_dispatch": ("self._effects.mark_response_lost()", "self._effects.record_attempt_result()"),
     "_reconcile_member": (
+        "isinstance(sink)",
         "self._effects.begin_attempt()",
         "self._effects.record_attempt_result()",
         "sink.effect_call_type",
@@ -11066,6 +11107,14 @@ _reserve_SINK_COORDINATOR_USES = {
 
 def _reserve_sink_coordinator_failures(owner):
     """Check repository and sink use without relying on the class digest."""
+    constructor = next(method for method in owner.body if isinstance(method, ast.FunctionDef) and method.name == "__init__")
+    members = tuple(
+        ast.unparse(statement)
+        for statement in ast.walk(constructor)
+        if isinstance(statement, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.NamedExpr))
+    )
+    if members != _reserve_SINK_COORDINATOR_MEMBERS:
+        return ["sink-effect coordinator members changed"]
     actual = {}
     for method in owner.body:
         if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -11082,6 +11131,11 @@ def _reserve_sink_coordinator_failures(owner):
                 )
                 if not transferred and not isinstance(parent, ast.Attribute):
                     return ["sink-effect coordinator receiver is aliased or replaced " + method.name]
+                if transferred:
+                    call = parents[id(parent)] if isinstance(parent, ast.keyword) else parent
+                    uses.append(ast.unparse(call.func) + "(sink)")
+                elif node.id == "self" and parent.attr.startswith("__"):
+                    return ["sink-effect coordinator namespace is read " + method.name]
             if not isinstance(node, ast.Attribute):
                 continue
             if not isinstance(node.ctx, ast.Load):
