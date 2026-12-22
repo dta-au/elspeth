@@ -14,6 +14,7 @@ import pytest
 from tests.helpers.postgres_target import postgres_test_target
 from tests.unit.engine.test_follower_result_events import (
     _DROPPED,
+    _NEIGHBOUR_EVENTS,
     _NEIGHBOUR_TIMES,
     _TWO_CLAIMS,
     _claim,
@@ -62,9 +63,10 @@ def test_many_items_that_end_on_an_error_count_once_each_on_postgres(db: Landsca
 
 
 @pytest.mark.parametrize("time", _NEIGHBOUR_TIMES)
+@pytest.mark.parametrize("event", _NEIGHBOUR_EVENTS)
 @pytest.mark.parametrize("claims", _TWO_CLAIMS)
-def test_events_of_another_token_prove_nothing_on_postgres(db: LandscapeDB, claims: str, time: str) -> None:
-    scenario_events_of_another_token_prove_nothing(claims, "hold", time, db=db)
+def test_events_of_another_token_prove_nothing_on_postgres(db: LandscapeDB, claims: str, event: str, time: str) -> None:
+    scenario_events_of_another_token_prove_nothing(claims, event, time, db=db)
 
 
 def test_a_missing_recovery_is_refused_on_postgres(db: LandscapeDB) -> None:
