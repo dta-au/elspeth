@@ -1,0 +1,1151 @@
+"""Register an executing RUN's payloads inside the transaction that records them.
+
+Staging runs outside any transaction: one read of the digest rows, then the
+byte work, then an exact seal that no ledger row backs yet. Registration runs
+inside the owner's write transaction: it locks and checks the authority, rereads
+the digest rows under the namespace lock, compares them and the files with what
+staging saw, and inserts the attempt, acquisition and claim already sealed
+beside the publication. Any difference is refused before the first write.
+
+Only two digest shapes are registered here: a digest with no row whose bytes
+the caller supplies, and an ACTIVE, receipted, protected digest. The first
+install of a digest carries a receipt that every writer computes alike, so
+writers that stage the same new bytes at once share one digest row. No lock
+orders their installs: a file that another writer's identical install has
+replaced is verified again in place and kept. Every other
+shape, and every acquisition this module cannot prove safe, returns to the
+two-phase protocol in ``store.py``, which stays the authority for its refusals.
+
+An entry is the only memory of a staged attempt. Whether its registration
+committed is never remembered from the commit call: an entry whose transaction
+has ended is read back from the claims before it is trusted.
+"""
+
+from __future__ import annotations
+
+import errno
+import json
+import os
+from collections import OrderedDict
+from collections.abc import Iterable, Sequence
+from contextlib import suppress
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
+from functools import partial
+from random import uniform
+from threading import Lock, RLock
+from time import monotonic, sleep, time
+from typing import TYPE_CHECKING, Any
+from uuid import uuid4
+from weakref import WeakKeyDictionary
+
+from sqlalchemy import BindParameter, Connection, DateTime, Executable, Row, bindparam, func, literal, select
+from sqlalchemy.engine import Engine, RootTransaction
+
+from elspeth.contracts.enums import RunStatus
+from elspeth.contracts.errors import RunLeadershipLostError, RunMembershipLostError, SchedulerLeaseLostError
+from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.payload_admission import SealedAttempt, VerifiedMember
+from elspeth.contracts.payload_identity import (
+    PayloadAttemptError,
+    PayloadAuthority,
+    PayloadAuthorityError,
+    PayloadBinding,
+    PayloadHolderKind,
+    PayloadLedgerError,
+    PayloadRunMode,
+)
+from elspeth.contracts.payload_store import IntegrityError
+from elspeth.contracts.scheduler import TokenWorkStatus
+from elspeth.core.landscape.database import WRITE_INTENT_OPTION, LandscapeDB
+from elspeth.core.landscape.fenced_proofs import open_fenced_proofs, proofs_on
+from elspeth.core.landscape.journal import defer_journal_delivery
+from elspeth.core.landscape.lease_deadlines import has_issued_deadline
+from elspeth.core.landscape.run_coordination_repository import _leader_deadline_key
+from elspeth.core.landscape.run_start_admission import RunStartAdmissionState
+from elspeth.core.landscape.schema import (
+    FROZEN_MEMBER_STATES,
+    SQLITE_SCHEMA_EPOCH,
+    PayloadAttemptState,
+    PayloadAuditEventKind,
+    PayloadClaimState,
+    PayloadDigestState,
+    PayloadHolderState,
+    PayloadPermitState,
+    PayloadProvisioningState,
+)
+from elspeth.core.landscape.schema import payload_acquisitions_table as acquisitions
+from elspeth.core.landscape.schema import payload_attempts_table as attempts
+from elspeth.core.landscape.schema import payload_audit_events_table as events
+from elspeth.core.landscape.schema import payload_claims_table as claims
+from elspeth.core.landscape.schema import payload_digests_table as digests
+from elspeth.core.landscape.schema import payload_holders_table as holders
+from elspeth.core.landscape.schema import payload_manifest_members_table as manifest
+from elspeth.core.landscape.schema import payload_members_table as members
+from elspeth.core.landscape.schema import payload_namespaces_table as namespaces
+from elspeth.core.landscape.schema import payload_permits_table as permits
+from elspeth.core.landscape.schema import payload_publications_table as publications
+from elspeth.core.landscape.schema import payload_quarantine_table as quarantine
+from elspeth.core.landscape.schema import payload_store_identity_table as identity
+from elspeth.core.landscape.schema import run_coordination_table as seats
+from elspeth.core.landscape.schema import run_start_admissions_table as start_permits
+from elspeth.core.landscape.schema import run_workers_table as workers
+from elspeth.core.landscape.schema import runs_table as runs
+from elspeth.core.landscape.schema import token_work_items_table as work_items
+from elspeth.core.payload_ledger import files
+from elspeth.core.payload_ledger.arbitration import _transaction
+from elspeth.core.payload_ledger.durability import _require_local, durable_transaction, require_postgres_local
+from elspeth.core.payload_ledger.protection import PayloadProtectionError
+from elspeth.core.payload_ledger.provisioning import _owned_fd
+from elspeth.core.payload_ledger.publication import PublicationReceipt, write_publication_on
+
+if TYPE_CHECKING:
+    from elspeth.core.payload_ledger.store import LedgerStore
+
+type _FileIdentity = tuple[int, int, int, int]
+
+
+class PayloadRegistrationRace(PayloadLedgerError):
+    """A digest or its file changed between staging and the owner's transaction.
+
+    Nothing was written. Roll the transaction back, acquire again and rerun the unit of work.
+    """
+
+
+class _Unrecognised(Exception):
+    """The file is not in a shape this module installs or verifies. The two-phase protocol decides."""
+
+
+class _Replaced(_Unrecognised):
+    """The name was given to another file while this one was being verified. Verify it again."""
+
+
+@dataclass(frozen=True, slots=True)
+class _Member:
+    sha256: str
+    supplied: bool
+    temp_id: str | None
+    # Staging saw no digest row and expects to insert it.
+    fresh: bool
+    # Staging saw an open registered claim of this RUN on the digest, so retention cannot remove its file.
+    covered: bool
+    file: _FileIdentity
+
+
+@dataclass(slots=True, eq=False)
+class Staged:
+    """One staged attempt. ``pending`` names the transaction that last inserted its rows."""
+
+    sealed: SealedAttempt
+    members: tuple[_Member, ...]
+    registered: bool = False
+    pending: RootTransaction | None = None
+
+    def written_in(self, transaction: RootTransaction | None) -> bool:
+        return self.pending is not None and self.pending is transaction and self.pending.is_active
+
+    @property
+    def undecided(self) -> bool:
+        """Its rows were inserted in a transaction that has ended. Only the claims say how."""
+        return not self.registered and self.pending is not None and not self.pending.is_active
+
+
+_CAPACITY = 4096
+# An unregistered file older than this is given a new modification time when it is staged again.
+# A younger one keeps its time, so a file in use can be this much older than the acquisition that
+# uses it. Anything that judges such a file by its age must allow more than this.
+STAGING_REFRESH_SECONDS = 60.0
+
+
+@dataclass(slots=True, eq=False)
+class StagedMap:
+    """Bounded memory of this process's deferred attempts on one database and payload root.
+
+    Every writer in the process shares it, so a payload one writer has staged
+    is registered before another writer acquires the same digest. Another
+    process sees a payload only once its registration has committed.
+
+    Dropping a registered entry loses nothing: its seal is then checked like a
+    two-phase seal. An entry that is not registered is settled before it is dropped.
+    """
+
+    capacity: int = _CAPACITY
+    lock: RLock = field(default_factory=RLock)
+    entries: OrderedDict[str, Staged] = field(default_factory=OrderedDict)
+    # The newest entry naming each digest. At most one of a digest's entries is unregistered.
+    newest: dict[str, Staged] = field(default_factory=dict)
+    # Shard directories whose own name this process has made durable.
+    shards: set[str] = field(default_factory=set)
+
+    def find(self, attempt_id: str) -> Staged | None:
+        with self.lock:
+            return self.entries[attempt_id] if attempt_id in self.entries else None
+
+    def add(self, entry: Staged) -> None:
+        with self.lock:
+            self.entries[entry.sealed.attempt_id] = entry
+            for member in entry.members:
+                self.newest[member.sha256] = entry
+
+    def discard(self, entry: Staged) -> None:
+        with self.lock:
+            if entry.sealed.attempt_id in self.entries:
+                del self.entries[entry.sealed.attempt_id]
+            for member in entry.members:
+                if member.sha256 in self.newest and self.newest[member.sha256] is entry:
+                    del self.newest[member.sha256]
+
+    def naming(self, keys: list[str]) -> list[Staged]:
+        with self.lock:
+            found = {id(self.newest[key]): self.newest[key] for key in keys if key in self.newest}
+            return list(found.values())
+
+    def overflow(self) -> list[Staged]:
+        with self.lock:
+            excess = len(self.entries) - self.capacity
+            return list(self.entries.values())[:excess] if excess > 0 else []
+
+
+_MAPS: WeakKeyDictionary[Engine, dict[tuple[str, str, str], StagedMap]] = WeakKeyDictionary()
+_MAPS_LOCK = Lock()
+
+
+def staging_of(db: LandscapeDB, binding: PayloadBinding) -> StagedMap:
+    key = (binding.namespace, binding.store_id, binding.root_id)
+    with _MAPS_LOCK:
+        if db.engine not in _MAPS:
+            _MAPS[db.engine] = {}
+        maps = _MAPS[db.engine]
+        if key not in maps:
+            maps[key] = StagedMap()
+        return maps[key]
+
+
+# ---------------------------------------------------------------- statements, built once
+
+_NS: BindParameter[str] = bindparam("ns")
+_KEYS: BindParameter[str] = bindparam("keys", expanding=True)
+_HELD: BindParameter[str] = bindparam("held", expanding=True)
+_RUN: BindParameter[str] = bindparam("run_id")
+_GENERATION: BindParameter[int] = bindparam("generation")
+
+_h, _r, _s, _w, _wi, _d, _c = holders.c, runs.c, seats.c, workers.c, work_items.c, digests.c, claims.c
+_run_kind = PayloadHolderKind.RUN.value
+_holder_run = holders.join(
+    runs, (_r.run_id == _h.holder_id) & (_r.payload_holder_kind == _h.kind) & (_r.payload_generation == _h.generation)
+)
+_run_live = (
+    (_h.namespace == _NS)
+    & (_h.kind == _run_kind)
+    & (_h.holder_id == _RUN)
+    & (_h.generation == _GENERATION)
+    & (_h.reservation_id == bindparam("reservation_id"))
+    & (_h.state == PayloadHolderState.ACTIVE.value)
+    & _h.expires_at.is_(None)
+    & (_r.payload_mode == PayloadRunMode.RUNNABLE.value)
+    & _r.payload_admission_hash.is_not(None)
+    & (_r.status == RunStatus.RUNNING.value)
+    & _r.completed_at.is_(None)
+    & _r.payloads_purged_at.is_(None)
+)
+_prepared = (
+    select(start_permits.c.run_id)
+    .where(start_permits.c.run_id == _RUN, start_permits.c.state == RunStartAdmissionState.PREPARED.value)
+    .exists()
+)
+_not_executing = (
+    select(start_permits.c.run_id)
+    .where(start_permits.c.run_id == _RUN, start_permits.c.state != RunStartAdmissionState.EXECUTING.value)
+    .exists()
+)
+_item_claim = (
+    (_wi.run_id == _RUN)
+    & (_wi.work_item_id == bindparam("item_id"))
+    & (_wi.attempt == bindparam("item_attempt"))
+    & (_wi.row_id == bindparam("item_row"))
+    & (_wi.token_id == bindparam("item_token"))
+    & (_wi.lease_owner == bindparam("worker_id"))
+    & (_wi.status == TokenWorkStatus.LEASED.value)
+)
+_leader_live = (
+    select(_h.generation)
+    .select_from(
+        _holder_run.join(seats, _s.run_id == _r.run_id).join(workers, (_w.run_id == _r.run_id) & (_w.worker_id == _s.leader_worker_id))
+    )
+    .where(
+        _run_live,
+        _s.leader_worker_id == bindparam("worker_id"),
+        _s.leader_epoch == bindparam("epoch"),
+        _w.role == "leader",
+        _w.status == "active",
+    )
+)
+_member_live = (
+    select(_h.generation)
+    .select_from(_holder_run.join(seats, _s.run_id == _r.run_id).join(workers, _w.run_id == _r.run_id))
+    .where(
+        _run_live,
+        ~_not_executing,
+        _s.leader_epoch == bindparam("epoch"),
+        _w.worker_id == bindparam("worker_id"),
+        _w.status == "active",
+        (_w.role == "follower") | ((_w.role == "leader") & (_s.leader_worker_id == _w.worker_id)),
+    )
+)
+_item_live = _member_live.where(select(_wi.work_item_id).where(_item_claim).exists())
+# Unlocked, for staging and holds. The locked statements below are the authority.
+_CURRENT = {
+    "leader": _leader_live.exists() & ~_prepared,
+    "member": _member_live.exists(),
+    "item": _item_live.exists(),
+}
+
+
+def _member_lock(*item: Any) -> Any:
+    source = holders.join(workers, _w.run_id == _h.holder_id)
+    for claim in item:
+        source = source.join(work_items, claim)
+    return (
+        select(_h.generation)
+        .select_from(source)
+        .where(
+            _h.namespace == _NS,
+            _h.kind == _run_kind,
+            _h.holder_id == _RUN,
+            _h.generation == _GENERATION,
+            _h.reservation_id == bindparam("reservation_id"),
+            _w.worker_id == bindparam("worker_id"),
+            _w.status == "active",
+        )
+    )
+
+
+# One statement takes each scope's row locks in the two-phase order: seat, worker, RUN, holder for a
+# leader, and worker, claimed item, holder for a member. PostgreSQL locks in the order of the OF list.
+_LOCKS: dict[str, Executable] = {
+    "leader": _leader_live.with_for_update(of=[seats, workers, runs, holders]),
+    "member": _member_lock().with_for_update(of=[workers, holders]),
+    "item": _member_lock(_item_claim).with_for_update(of=[workers, work_items, holders]),
+}
+
+
+def _namespace(current: Any) -> Executable:
+    # Read after the locks above: a member cannot lock the seat, so it reads the epoch behind the holder lock.
+    return (
+        select(
+            namespaces.c.store_id,
+            namespaces.c.root_id,
+            namespaces.c.state,
+            namespaces.c.schema_epoch,
+            identity.c.singleton_id,
+            identity.c.store_id.label("identity"),
+            current.label("current"),
+        )
+        .select_from(namespaces.outerjoin(identity, literal(True)))
+        .where(namespaces.c.namespace == _NS)
+        .with_for_update(of=namespaces)
+    )
+
+
+_NAMESPACES: dict[str, Executable] = {
+    "leader": _namespace(~_prepared),
+    "member": _namespace(_member_live.exists()),
+    "item": _namespace(_item_live.exists()),
+}
+
+_frozen_states = tuple(literal(state.value, literal_execute=True) for state in FROZEN_MEMBER_STATES)
+_frozen = select(members.c.work_id).where(members.c.namespace == _NS, members.c.state.in_(_frozen_states), members.c.sha256.in_(_KEYS))
+_issuing = select(permits.c.issuance_id).where(
+    permits.c.namespace == _NS, permits.c.state == PayloadPermitState.ISSUING.value, permits.c.sha256.in_(_KEYS)
+)
+_quarantined = select(quarantine.c.original_event_id).where(
+    quarantine.c.namespace == _NS, quarantine.c.sha256.in_(_KEYS), quarantine.c.clearance_event_id.is_(None)
+)
+_p = publications.c
+_prior = (
+    select(func.count())
+    .select_from(publications)
+    .where(
+        ((_p.kind == _run_kind) & (_p.holder_id == _RUN) & (_p.generation == _GENERATION) & (_p.operation_id == bindparam("operation_id")))
+        | (_p.publication_id == bindparam("publication_id"))
+    )
+    .scalar_subquery()
+)
+_one = select(literal(1).label("one")).subquery("one")
+_open_claim = (
+    (_c.namespace == _d.namespace)
+    & (_c.sha256 == _d.sha256)
+    & (_c.incarnation == _d.incarnation)
+    & _c.attempt_id.in_(_HELD)
+    & (_c.kind == _run_kind)
+    & (_c.holder_id == _RUN)
+    & (_c.generation == _GENERATION)
+    & (_c.state == PayloadClaimState.SEALED.value)
+    & _c.retirement_id.is_(None)
+    & _c.protection_ended_by.is_(None)
+)
+_POSTGRES_ROUTE = (
+    func.current_setting("fsync").label("fsync"),
+    func.current_setting("full_page_writes").label("pages"),
+    func.current_setting("synchronous_commit").label("sync"),
+    func.current_setting("synchronous_standby_names").label("standbys"),
+    func.pg_is_in_recovery().label("recovery"),
+)
+
+
+def _view(*extra: Any) -> Executable:
+    """Digest rows for the keys, with this RUN's open claims under the held attempts and the retention flags.
+
+    Always at least one row. Every statement that decides anything about a digest is this one read.
+    """
+    return select(
+        _d.sha256,
+        _d.state,
+        _d.incarnation,
+        _d.byte_receipt,
+        _d.protection_hint,
+        _c.attempt_id.label("held"),
+        _frozen.exists().label("frozen"),
+        _issuing.exists().label("issuing"),
+        _quarantined.exists().label("quarantined"),
+        *extra,
+    ).select_from(_one.outerjoin(digests, (_d.namespace == _NS) & _d.sha256.in_(_KEYS)).outerjoin(claims, _open_claim))
+
+
+_OUTSIDE: dict[str, Executable] = {kind: _view(current.label("current")) for kind, current in _CURRENT.items()}
+# Inside the owner's transaction the same read also samples the clock behind the locks, counts a prior
+# publication of this operation and, on PostgreSQL, reads the commit route without another round trip.
+_INSIDE: dict[str, Executable] = {
+    "postgresql": _view(func.clock_timestamp().label("now"), _prior.label("prior"), *_POSTGRES_ROUTE),
+    "sqlite": _view(func.strftime("%Y-%m-%d %H:%M:%f", "now", type_=DateTime()).label("now"), _prior.label("prior")),
+}
+
+
+def _kind(authority: PayloadAuthority) -> str:
+    if authority.token is not None:
+        return "leader"
+    if authority.member_token is None:
+        raise PayloadAuthorityError("Expected an executing RUN's leader or member")
+    return "member" if authority.item is None else "item"
+
+
+def _values(binding: PayloadBinding, authority: PayloadAuthority) -> dict[str, object]:
+    holder = authority.holder
+    values: dict[str, object] = {
+        "ns": binding.namespace,
+        "run_id": holder.holder_id,
+        "generation": holder.generation,
+        "reservation_id": authority.reservation_id,
+        "worker_id": authority.worker_id,
+        "epoch": authority.seat_epoch,
+    }
+    item = authority.item
+    if item is not None:
+        values |= {"item_id": item.work_item_id, "item_attempt": item.attempt, "item_row": item.row_id, "item_token": item.token_id}
+    return values
+
+
+@dataclass(slots=True, eq=False)
+class _View:
+    """What one read showed. ``pairs`` are this RUN's open sealed claims on a current incarnation."""
+
+    rows: dict[str, Row[Any]]
+    pairs: frozenset[tuple[str, str]]
+    first: Row[Any]
+
+    @classmethod
+    def of(cls, fetched: Sequence[Row[Any]]) -> _View:
+        if not fetched:
+            raise PayloadAttemptError("Expected one payload digest view")
+        rows = {row.sha256: row for row in fetched if row.sha256 is not None}
+        pairs = frozenset((row.held, row.sha256) for row in fetched if row.held is not None)
+        return cls(rows, pairs, fetched[0])
+
+    def row(self, key: str) -> Row[Any] | None:
+        return self.rows[key] if key in self.rows else None
+
+    def claims(self, entry: Staged) -> int:
+        attempt_id = entry.sealed.attempt_id
+        return sum((attempt_id, member.sha256) in self.pairs for member in entry.members)
+
+    def holds(self, entry: Staged) -> bool | None:
+        """For a read of all the entry's digests: True when every member has its claim, False when none, None when some."""
+        found = self.claims(entry)
+        return True if found == len(entry.members) else False if found == 0 else None
+
+    def backs(self, proven: VerifiedMember) -> bool:
+        """The member is the ACTIVE, receipted, protected incarnation its seal names."""
+        row = self.row(proven.sha256)
+        return (
+            row is not None
+            and row.state == PayloadDigestState.ACTIVE
+            and row.incarnation == proven.incarnation
+            and row.byte_receipt == proven.byte_receipt
+            and row.protection_hint == 1
+        )
+
+    def refuse_changed(self, store: LedgerStore, entry: Staged, *, deadline: float) -> None:
+        """The digest rows are what staging saw or the same first install, and the names still hold the verified bytes."""
+        if self.first.frozen or self.first.issuing:
+            raise PayloadRegistrationRace("Payload was frozen for retention after staging")
+        if self.first.quarantined:
+            raise PayloadRegistrationRace("Payload was quarantined after staging")
+        for member, proven in zip(entry.members, entry.sealed.members, strict=True):
+            if member.fresh and member.sha256 not in self.rows:
+                continue
+            # A row that appeared after staging is accepted only as the same first install this seal names.
+            if not self.backs(proven):
+                raise PayloadRegistrationRace("Payload digest changed after staging")
+        if not _current(store, entry, deadline=deadline):
+            raise PayloadRegistrationRace("Payload file changed after staging")
+
+
+def _read_outside(db: LandscapeDB, kind: str, values: dict[str, object]) -> Sequence[Row[Any]]:
+    with db.read_only_connection() as conn:
+        return conn.execute(_OUTSIDE[kind], values).all()
+
+
+def _outside(store: LedgerStore, keys: list[str], held: list[str]) -> _View:
+    """One autocommit read. It holds no lock, so it only routes and refuses early."""
+    values = _values(store.binding, store.authority) | {"keys": keys, "held": held}
+    return _View.of(_read_outside(store.db, _kind(store.authority), values))
+
+
+def _decide(entry: Staged, view: _View) -> None:
+    """Replace a remembered outcome with what the claims say."""
+    held = view.holds(entry)
+    if held is None or (entry.registered and not held):
+        raise PayloadAttemptError("No complete current payload attempt")
+    entry.registered = held
+    entry.pending = None
+
+
+# ---------------------------------------------------------------- staging, outside any transaction
+
+
+def _first_receipt(key: str) -> str:
+    """The receipt of a digest's first install by this module.
+
+    Every writer computes the same value. Writers that stage the same new
+    bytes therefore seal the same member, and each one after the first adds
+    its claim to the row the first one inserted. A two-phase install writes
+    its own temp id here, which never equals a digest.
+    """
+    return key
+
+
+def _identity(info: os.stat_result) -> _FileIdentity:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _existing(root_fd: int, key: str, *, durable: bool, refresh: bool = False) -> _FileIdentity | None:
+    """Verify the canonical file in place. None means no file has that name.
+
+    ``refresh`` is for a file that no digest row names yet: an old one gets a
+    new modification time before it is verified, so that its age counts from
+    this use and not from the writer that left it.
+    """
+    try:
+        try:
+            shard_fd = files._open_entry(root_fd, key[:2], directory=True)
+        except FileNotFoundError:
+            return None
+        with _owned_fd(shard_fd):
+            files._check_directory(shard_fd)
+            try:
+                fd = files._open_entry(shard_fd, key)
+            except FileNotFoundError:
+                return None
+            with _owned_fd(fd):
+                if refresh and time() - files._regular_file(fd, canonical=True).st_mtime > STAGING_REFRESH_SECONDS:
+                    os.utime(fd)
+                info = files._regular_file(fd, canonical=True)
+                files._verify_bytes(fd, key)
+                if durable:
+                    # Whoever renamed this file may have died before its name was durable.
+                    os.fsync(fd)
+                    os.fsync(shard_fd)
+                    os.fsync(root_fd)
+                files._check_shard(root_fd, key, shard_fd)
+                if not files._still_verified(shard_fd, key, info):
+                    raise _Replaced
+                return _identity(info)
+    except (IntegrityError, FileNotFoundError) as exc:
+        raise _Unrecognised from exc
+    except OSError as exc:
+        if exc.errno != errno.ESTALE:
+            raise
+        # A shared folder's handle for a name that another host has replaced. Look the name up again.
+        raise _Replaced from exc
+
+
+def _verified(root_fd: int, key: str, *, durable: bool, deadline: float, refresh: bool = False) -> _FileIdentity | None:
+    """``_existing``, repeated while identical installs replace the name under it.
+
+    Each writer installs a name at most once, so this ends. The budget bounds it anyway.
+    """
+    delay = 0.01
+    while True:
+        try:
+            return _existing(root_fd, key, durable=durable, refresh=refresh)
+        except _Replaced:
+            delay = _pause(deadline, delay)
+            if not delay:
+                raise
+
+
+def _install(root_fd: int, key: str, content: bytes, temp_id: str, shards: set[str]) -> _FileIdentity:
+    """Write, sync and rename one new file. The same four syncs as the two-phase install, less a repeated root sync."""
+    with suppress(FileExistsError):
+        os.mkdir(key[:2], 0o700, dir_fd=root_fd)
+    shard_fd = files._open_entry(root_fd, key[:2], directory=True)
+    with _owned_fd(shard_fd):
+        files._check_directory(shard_fd)
+        temp_name = f".{key}.{temp_id}.tmp"
+        # An existing name is another writer's file. The exclusive open refuses it before anything here could remove it.
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+        created = os.open(temp_name, flags, 0o600, dir_fd=shard_fd)
+        try:
+            with _owned_fd(created):
+                view = memoryview(content)
+                while view:
+                    count = os.write(created, view)
+                    if count == 0:
+                        raise files.PayloadUnavailableError("Payload write made no progress")
+                    view = view[count:]
+                os.fsync(created)
+                written = files._regular_file(created)
+            temp_fd = files._open_entry(shard_fd, temp_name)
+            with _owned_fd(temp_fd):
+                if not os.path.samestat(written, files._regular_file(temp_fd)):
+                    raise IntegrityError("Payload temp changed after writing")
+                files._verify_bytes(temp_fd, key)
+            files._check_shard(root_fd, key, shard_fd)
+            if not files._still_verified(shard_fd, temp_name, written):
+                raise IntegrityError("Payload temp changed after verification")
+            os.replace(temp_name, key, src_dir_fd=shard_fd, dst_dir_fd=shard_fd)
+        except BaseException:
+            # No ledger row names this temp, so nothing else would ever remove it.
+            with suppress(OSError):
+                os.unlink(temp_name, dir_fd=shard_fd)
+            raise
+        os.fsync(shard_fd)
+        if key[:2] not in shards:
+            # Another process may have created the shard and not yet synced its name.
+            os.fsync(root_fd)
+            shards.add(key[:2])
+        files._check_shard(root_fd, key, shard_fd)
+        return _identity(written)
+
+
+def _current(store: LedgerStore, entry: Staged, *, deadline: float) -> bool:
+    """Whether every staged name still holds the verified bytes of its digest.
+
+    A writer that found no file installs the same bytes under the same name,
+    and its rename replaces the file this entry verified. A name whose file
+    changed is therefore verified and synced again in place, and the entry
+    keeps the new file. Only a missing file or other bytes is a change.
+    The usual cost is one ``stat`` per member.
+    """
+    root = str(store.binding.root)
+    moved: list[int] = []
+    for index, member in enumerate(entry.members):
+        try:
+            info = os.stat(f"{root}/{member.sha256[:2]}/{member.sha256}", follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            if exc.errno != errno.ESTALE:
+                raise
+            # A shared folder's cached name went stale. Opening the name again decides.
+            moved.append(index)
+            continue
+        if _identity(info) != member.file:
+            moved.append(index)
+    if not moved:
+        return True
+    members = list(entry.members)
+    with files._bound_root(store.binding, store._reopen(deadline)) as root_fd:
+        for index in moved:
+            try:
+                found = _verified(root_fd, members[index].sha256, durable=True, deadline=deadline)
+            except _Unrecognised:
+                return False
+            if found is None:
+                return False
+            members[index] = replace(members[index], file=found)
+    entry.members = tuple(members)
+    return True
+
+
+def _pause(deadline: float, delay: float) -> float:
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        return 0.0
+    sleep(min(remaining, delay * uniform(0.5, 1.0)))
+    return min(delay * 2, 1.0)
+
+
+def stage(store: LedgerStore, contents: dict[str, bytes | None], *, deadline: float, deferred: bool) -> SealedAttempt | None:
+    """Verify or install every member and return an exact unregistered seal.
+
+    None sends the acquisition to the two-phase protocol, which either
+    completes it or raises the refusal that protocol has always raised.
+    """
+    authority = store.authority
+    staging, binding = store.staging, store.binding
+    keys = sorted(contents)
+    if not deferred or not authority.active_run or store.prepared_permit is not None or store.open_operation_id is not None:
+        # The two-phase install replaces the file, which would change it under another writer's staged attempt.
+        settle_naming(store, keys, deadline=deadline)
+        return None
+    delay = 0.05
+    while True:
+        earlier = staging.naming(keys)
+        view = _outside(store, keys, [entry.sealed.attempt_id for entry in earlier])
+        unsettled = False
+        for entry in earlier:
+            if entry.undecided and view.claims(entry):
+                # This read may name only some of its digests. One claim shows the whole attempt committed.
+                entry.registered = True
+                entry.pending = None
+            if not entry.registered:
+                # Two unregistered attempts on one digest would refuse each other. Register the earlier one first.
+                try:
+                    settle(store, entry, deadline=deadline)
+                except PayloadRegistrationRace:
+                    # Its bytes are gone or changed. Only a caller that brings the bytes again can go on.
+                    if any(contents[member.sha256] is None for member in entry.members if member.sha256 in contents):
+                        raise
+                unsettled = True
+        if unsettled:
+            continue
+        if not view.first.current or view.first.quarantined:
+            return None
+        deleting = any(row.state == PayloadDigestState.DELETING for row in view.rows.values())
+        if not (deleting or view.first.frozen or view.first.issuing):
+            break
+        # Retention is deciding one of these digests. Its decision is short, so wait for it inside the budget.
+        delay = _pause(deadline, delay)
+        if not delay:
+            if deleting:
+                raise PayloadAttemptError("Cannot acquire a deleting payload")
+            raise PayloadProtectionError("Payload is frozen for retention")
+    for key in keys:
+        row = view.row(key)
+        if row is None:
+            if contents[key] is None:
+                return None
+        elif row.state != PayloadDigestState.ACTIVE or row.byte_receipt is None or row.protection_hint != 1:
+            return None
+        elif contents[key] is None and not any(key == claimed for _, claimed in view.pairs):
+            # Without bytes, only a digest this RUN already protects with a registered claim is taken here.
+            return None
+    attempt_id = uuid4().hex
+    covered = {key for _, key in view.pairs}
+    staged: list[_Member] = []
+    verified: list[VerifiedMember] = []
+    try:
+        with files._bound_root(binding, store._reopen(deadline)) as root_fd:
+            for key in keys:
+                row = view.row(key)
+                content = contents[key]
+                temp_id = None if content is None else uuid4().hex
+                if row is not None:
+                    found = _verified(root_fd, key, durable=False, deadline=deadline)
+                    if found is None:
+                        return None
+                    staged.append(_Member(key, content is not None, temp_id, False, key in covered, found))
+                    verified.append(VerifiedMember(key, row.incarnation, row.byte_receipt, attempt_id=attempt_id, quarantine_ids=()))
+                    continue
+                if content is None or temp_id is None:
+                    return None
+                found = _verified(root_fd, key, durable=True, deadline=deadline, refresh=True)
+                if found is None:
+                    found = _install(root_fd, key, content, temp_id, staging.shards)
+                staged.append(_Member(key, True, temp_id, True, False, found))
+                verified.append(VerifiedMember(key, 1, _first_receipt(key), attempt_id=attempt_id, quarantine_ids=()))
+    except _Unrecognised:
+        return None
+    sealed = SealedAttempt(authority, attempt_id, tuple(verified))
+    staging.add(Staged(sealed, tuple(staged)))
+    for old in staging.overflow():
+        if not old.registered:
+            with suppress(PayloadRegistrationRace):
+                settle(store, old, deadline=deadline)
+        staging.discard(old)
+    return sealed
+
+
+def settle(store: LedgerStore, entry: Staged, *, deadline: float) -> bool:
+    """Register one staged attempt in a transaction of its own, under the authority that staged it.
+
+    False means the attempt can no longer register and was forgotten: its seal then matches nothing.
+    Lost authority is the owner's own refusal to meet. Changed bytes are raised to this caller.
+    """
+    sealed = entry.sealed
+    owner = replace(store, authority=sealed.authority, open_operation_id=None, prepared_permit=None)
+    binding = owner.binding
+    keys = [member.sha256 for member in sealed.members]
+    values = _values(binding, sealed.authority) | {"keys": keys, "held": [sealed.attempt_id], "operation_id": "", "publication_id": ""}
+
+    def confirmed(conn: Connection) -> bool:
+        # The attempt id is this entry's alone, so its sealed claims exist only if this registration committed.
+        found = conn.scalar(
+            select(func.count())
+            .select_from(claims)
+            .where(
+                claims.c.namespace == binding.namespace,
+                claims.c.attempt_id == sealed.attempt_id,
+                claims.c.sha256.in_(keys),
+                claims.c.state == PayloadClaimState.SEALED.value,
+            )
+        )
+        return found == len(keys)
+
+    # The journal is delivered after the transaction block has ended, so the block alone can be run again.
+    with defer_journal_delivery(store.db.engine):
+        try:
+            with durable_transaction(
+                store.db, transaction=partial(_transaction, store.db, store.limits, deadline), confirm=confirmed
+            ) as conn:
+                owner._authorize(conn)
+                view = _View.of(conn.execute(_INSIDE[conn.dialect.name], values).all())
+                _decide(entry, view)
+                if not entry.registered:
+                    view.refuse_changed(owner, entry, deadline=deadline)
+                    _register_on(conn, binding, entry, _clock(view), frozenset(view.rows))
+        except PayloadRegistrationRace:
+            store.staging.discard(entry)
+            raise
+        except (PayloadAuthorityError, RunLeadershipLostError, RunMembershipLostError, SchedulerLeaseLostError):
+            store.staging.discard(entry)
+            return False
+    entry.registered = True
+    entry.pending = None
+    return True
+
+
+def settle_naming(store: LedgerStore, keys: Iterable[str], *, deadline: float) -> None:
+    """Before anything reads these digests' rows as the whole truth, register what this process has staged for them."""
+    for entry in store.staging.naming(list(keys)):
+        if not entry.registered:
+            settle(store, entry, deadline=deadline)
+
+
+def _budget(store: LedgerStore) -> float:
+    """The deadline for file work that a hold or a registration may need and that its caller did not bound."""
+    return monotonic() + store.limits.statement_timeout_ms / 1000
+
+
+def check_hold(store: LedgerStore, sealed: SealedAttempt, *, after_read: bool = False) -> bool:
+    """Prove an inline seal outside a transaction with one read. False leaves a two-phase seal to its own check.
+
+    After a read under a seal that no row backs yet, the only question is whether the bytes read were the
+    staged file, which needs no statement.
+    """
+    entry = store.staging.find(sealed.attempt_id)
+    if entry is None:
+        return False
+    if entry.sealed != sealed or sealed.authority != store.authority:
+        raise PayloadAttemptError("No matching live payload seal")
+    if after_read and not entry.registered and entry.pending is None:
+        if not _current(store, entry, deadline=_budget(store)):
+            raise PayloadAttemptError("No matching live payload seal")
+        return True
+    # Only a read that began after the registering transaction ended can say how it ended.
+    decidable = entry.registered or entry.undecided
+    view = _outside(store, [member.sha256 for member in sealed.members], [sealed.attempt_id])
+    if decidable:
+        _decide(entry, view)
+    backed = all(map(view.backs, sealed.members)) if entry.registered else _current(store, entry, deadline=_budget(store))
+    if not view.first.current or not backed:
+        raise PayloadAttemptError("No matching live payload seal")
+    return True
+
+
+def protect(store: LedgerStore, sealed: SealedAttempt) -> bool:
+    """Before a read, after its hold check. False means no ledger row backs the seal, so a miss has nothing to record against.
+
+    Retention cannot remove a file with no digest row, nor one this RUN already
+    protects with a registered claim. A staged member that is neither is
+    registered first, so that its bytes too are read under a committed claim.
+    """
+    entry = store.staging.find(sealed.attempt_id)
+    if entry is None or entry.registered:
+        return True
+    if all(member.fresh or member.covered for member in entry.members):
+        return False
+    if not settle(store, entry, deadline=_budget(store)):
+        raise PayloadAttemptError("No matching live payload seal")
+    return True
+
+
+# ---------------------------------------------------------------- the owner's transaction
+
+
+def _clock(view: _View) -> datetime:
+    stamped = view.first.now
+    if type(stamped) is not datetime:
+        raise PayloadAuthorityError("Expected a decision clock")
+    return stamped.astimezone(UTC) if stamped.tzinfo is not None else stamped.replace(tzinfo=UTC)
+
+
+def prove_on(conn: Connection, store: LedgerStore) -> None:
+    """Lock and check the scope's rows and the namespace, once for a fenced transaction.
+
+    The proof is kept only in the fenced context's own scope, which forgets it
+    when the transaction writes any row the proof read.
+    """
+    authority, binding = store.authority, store.binding
+    transaction = conn.get_transaction()
+    options = conn.get_execution_options()
+    if (
+        conn.engine is not store.db.engine
+        or transaction is None
+        or not transaction.is_active
+        or WRITE_INTENT_OPTION not in options
+        or options[WRITE_INTENT_OPTION] is not True
+    ):
+        raise PayloadAuthorityError("Expected the active RUN's Landscape connection")
+    if not authority.active_run or store.prepared_permit is not None:
+        raise PayloadAuthorityError("Expected an executing RUN")
+    proofs = proofs_on(conn)
+    if proofs is None and authority.token is not None and has_issued_deadline(conn, key=_leader_deadline_key(authority.token)):
+        # The leader fence renewed this deadline in this transaction, so the transaction is fenced.
+        proofs = open_fenced_proofs(conn)
+    key = ("payload", binding.namespace, binding.store_id, binding.root_id, authority)
+    if proofs is not None and key in proofs:
+        return
+    kind = _kind(authority)
+    values = _values(binding, authority)
+    locked = conn.execute(_LOCKS[kind], values).scalar_one_or_none()
+    bound = conn.execute(_NAMESPACES[kind], values).all()
+    if (
+        locked != authority.holder.generation
+        or len(bound) != 1
+        or bound[0].current is not True
+        or bound[0].state != PayloadProvisioningState.READY
+        or bound[0].schema_epoch != SQLITE_SCHEMA_EPOCH
+        or bound[0].store_id != binding.store_id
+        or bound[0].root_id != binding.root_id
+        or bound[0].singleton_id != 1
+        or bound[0].identity != binding.store_id
+    ):
+        # The two-phase check takes the same locks in the same order and names the exact refusal.
+        _refuse_on(conn, store)
+    if conn.dialect.name == "sqlite":
+        _require_local(conn)
+    if proofs is not None:
+        proofs[key] = True
+
+
+def _refuse_on(conn: Connection, store: LedgerStore) -> None:
+    from elspeth.core.payload_ledger.admission import resolve_run_authority_on
+    from elspeth.core.payload_ledger.authority import require_authority_on
+
+    authority = store.authority
+    if authority.token is None:
+        require_authority_on(conn, store.binding, authority)
+    elif resolve_run_authority_on(conn, store.binding, token=authority.token, prepared_permit=None) != authority:
+        raise PayloadAuthorityError("Unexpected RUN authority for publication")
+    raise PayloadAuthorityError("Payload authority is no longer current for this RUN generation")
+
+
+@dataclass(slots=True)
+class Decision:
+    """The checked outcome of one publication's seals: what to insert, and at what time."""
+
+    binding: PayloadBinding
+    now: datetime
+    prior: bool
+    staged: list[Staged]
+    # The digests that had a row when the decision was read. Registration inserts only the others.
+    present: frozenset[str]
+
+
+def decide_on(
+    conn: Connection, store: LedgerStore, seals: tuple[SealedAttempt, ...], *, operation_id: str, publication_id: str
+) -> tuple[Decision, list[SealedAttempt]]:
+    """Prove authority, then check every inline seal with one read. Nothing is written.
+
+    Also returns the seals this module does not know, for the two-phase seal check.
+    """
+    prove_on(conn, store)
+    transaction = conn.get_transaction()
+    binding, authority = store.binding, store.authority
+    unknown: list[SealedAttempt] = []
+    written: list[Staged] = []
+    reading: list[Staged] = []
+    for seal in seals:
+        entry = store.staging.find(seal.attempt_id)
+        if entry is None:
+            unknown.append(seal)
+        elif entry.sealed != seal or seal.authority != authority:
+            raise PayloadAuthorityError("Payload seal belongs to another writer")
+        elif entry.written_in(transaction):
+            written.append(entry)
+        else:
+            reading.append(entry)
+    keys = sorted({member.sha256 for entry in (*reading, *written) for member in entry.members})
+    held = [entry.sealed.attempt_id for entry in reading if entry.registered or entry.pending is not None]
+    held.extend(entry.sealed.attempt_id for entry in written)
+    values = _values(binding, authority) | {"keys": keys, "held": held, "operation_id": operation_id, "publication_id": publication_id}
+    view = _View.of(conn.execute(_INSIDE[conn.dialect.name], values).all())
+    if conn.dialect.name == "postgresql":
+        first = view.first
+        require_postgres_local(first.fsync, first.pages, first.sync, first.standbys, first.recovery)
+    staged: list[Staged] = []
+    for entry in written:
+        kept = view.holds(entry)
+        if kept is None:
+            raise PayloadAttemptError("No complete current payload attempt")
+        if not kept:
+            # A savepoint of this transaction rolled the rows back. Insert them again.
+            entry.pending = None
+            staged.append(entry)
+    for entry in reading:
+        if entry.registered or entry.pending is not None:
+            _decide(entry, view)
+        if not entry.registered:
+            staged.append(entry)
+        elif not all(map(view.backs, entry.sealed.members)):
+            raise PayloadAttemptError("No complete current payload attempt")
+    for entry in staged:
+        view.refuse_changed(store, entry, deadline=_budget(store))
+    # With nothing staged these are the two-phase seal check's own refusals.
+    if view.first.frozen or view.first.issuing:
+        raise PayloadProtectionError("Payload is frozen for retention")
+    if view.first.quarantined:
+        raise PayloadAttemptError("No complete current payload attempt")
+    return Decision(binding, _clock(view), int(view.first.prior) > 0, staged, frozenset(view.rows)), unknown
+
+
+def _record_on(conn: Connection, decision: Decision, receipt: PublicationReceipt | None) -> None:
+    for entry in decision.staged:
+        _register_on(conn, decision.binding, entry, decision.now, decision.present)
+    if receipt is not None:
+        write_publication_on(conn, receipt, decision.now)
+
+
+def record_on(conn: Connection, decision: Decision, receipt: PublicationReceipt | None) -> None:
+    """Insert the decided attempts and, with a receipt, their publication, as one group.
+
+    PostgreSQL aborts the transaction at the first failed statement. SQLite
+    does not, so there a caller that handled the failure could commit a part.
+    """
+    if conn.dialect.name == "postgresql":
+        _record_on(conn, decision, receipt)
+        return
+    with conn.begin_nested():
+        _record_on(conn, decision, receipt)
+
+
+def _register_on(conn: Connection, binding: PayloadBinding, entry: Staged, now: datetime, present: frozenset[str]) -> None:
+    """Insert one attempt already sealed. The caller compared the digest rows and files under the namespace lock.
+
+    ``present`` names the digests that already had a row in that comparison: another writer
+    registered the same first install, and this attempt adds its claim to that row.
+    """
+    sealed = entry.sealed
+    authority = sealed.authority
+    holder = authority.holder
+    created: list[dict[str, object]] = []
+    decisions: list[dict[str, object]] = []
+    for member, proven in zip(entry.members, sealed.members, strict=True):
+        if not member.fresh or member.sha256 in present:
+            continue
+        created.append(
+            {
+                "namespace": binding.namespace,
+                "sha256": member.sha256,
+                "state": PayloadDigestState.ACTIVE.value,
+                "incarnation": 1,
+                "byte_receipt": proven.byte_receipt,
+                "protection_hint": 1,
+                "purge_epoch": None,
+            }
+        )
+        decisions.append(
+            {
+                "event_id": uuid4().hex,
+                "namespace": binding.namespace,
+                "sha256": member.sha256,
+                "event_kind": PayloadAuditEventKind.DECISION.value,
+                "operation_id": sealed.attempt_id,
+                "actor_id": authority.worker_id,
+                "recorded_at": now,
+                "evidence_json": json.dumps(
+                    {
+                        "prior_state": None,
+                        "prior_incarnation": None,
+                        "state": PayloadDigestState.ACTIVE.value,
+                        "incarnation": 1,
+                        "byte_receipt": proven.byte_receipt,
+                        "protection_hint": 1,
+                    },
+                    sort_keys=True,
+                ),
+            }
+        )
+    if created and len(conn.execute(digests.insert().returning(digests.c.sha256), created).all()) != len(created):
+        raise PayloadAttemptError("Payload digest insert did not preserve exact coverage")
+    if decisions and len(conn.execute(events.insert().returning(events.c.event_id), decisions).all()) != len(decisions):
+        raise PayloadAttemptError("Payload decision insert did not preserve exact coverage")
+    conn.execute(
+        attempts.insert(),
+        {
+            "namespace": binding.namespace,
+            "kind": holder.kind.value,
+            "holder_id": holder.holder_id,
+            "generation": holder.generation,
+            "attempt_id": sealed.attempt_id,
+            "worker_id": authority.worker_id,
+            "seat_epoch": authority.seat_epoch,
+            "state": PayloadAttemptState.SEALED.value,
+            "member_count": len(entry.members),
+            "manifest_hash": stable_hash([(m.sha256, m.supplied) for m in entry.members]),
+            "admitted_at": now,
+            "sealed_at": now,
+            "invalidated_at": None,
+            "disposition_id": None,
+        },
+    )
+    conn.execute(manifest.insert(), [{"attempt_id": sealed.attempt_id, "sha256": m.sha256, "supplied": m.supplied} for m in entry.members])
+    conn.execute(
+        acquisitions.insert(),
+        [
+            {
+                "attempt_id": sealed.attempt_id,
+                "sha256": m.sha256,
+                "namespace": binding.namespace,
+                "incarnation": v.incarnation,
+                "temp_id": m.temp_id,
+                "byte_receipt": v.byte_receipt,
+                "supplied": m.supplied,
+                "protection_ended_by": None,
+            }
+            for m, v in zip(entry.members, sealed.members, strict=True)
+        ],
+    )
+    protected = conn.execute(
+        claims.insert().returning(claims.c.sha256),
+        [
+            {
+                "namespace": binding.namespace,
+                "sha256": v.sha256,
+                "kind": holder.kind.value,
+                "holder_id": holder.holder_id,
+                "generation": holder.generation,
+                "attempt_id": sealed.attempt_id,
+                "incarnation": v.incarnation,
+                "state": PayloadClaimState.SEALED.value,
+                "retirement_id": None,
+                "protection_ended_by": None,
+            }
+            for v in sealed.members
+        ],
+    ).all()
+    if len(protected) != len(entry.members):
+        raise PayloadAttemptError("Payload claim insert did not preserve exact coverage")
+    entry.pending = conn.get_transaction()

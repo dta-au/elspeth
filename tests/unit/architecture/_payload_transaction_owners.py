@@ -24,6 +24,7 @@ type _Function = ast.FunctionDef | ast.AsyncFunctionDef
 _PREFIX = "elspeth.core.payload_ledger."
 _BUSINESS = "elspeth.core.landscape."
 _BRIDGE = "runtime.RunPayloadPublication.publish_on"
+_PRIOR = "runtime.RunPayloadPublication.require_prior_on"
 
 # Each named operation accepts the existing transaction's conn. All its
 # callees that may perform ledger writes are listed in lexical order. The
@@ -94,6 +95,9 @@ _OPERATIONS: dict[str, tuple[str, ...]] = {
     "discrepancy.observe_on": ("discrepancy._original_on",),
     "discrepancy.record_discrepancy_on": ("discrepancy._original_on",),
     "discrepancy.record_repair_on": ("discrepancy._link_on",),
+    "inline._record_on": ("inline._register_on", "publication.write_publication_on"),
+    "inline._register_on": (),
+    "inline.record_on": ("inline._record_on", "inline._record_on"),
     "issuance._decision": (),
     "issuance._dispose": ("issuance._decision",),
     "issuance._new_permit": ("issuance._decision",),
@@ -125,10 +129,15 @@ _OPERATIONS: dict[str, tuple[str, ...]] = {
     "publication._write_on": ("publication._connect_on",),
     "publication.publish_on": ("publication._publish_on",),
     "publication.publish_staging_on": ("publication._publish_on",),
+    "publication.write_publication_on": ("publication._write_on",),
     "retirement._record_ownership": ("retirement._retire_claims",),
     "retirement._retire_claims": (),
     "retirement.retire_on": ("retirement._record_ownership", "protection.refresh_hints_on"),
-    _BRIDGE: ("publication.publish_on",),
+    # An executing RUN records its staged attempts with the publication. Every other authority, and a prior
+    # publication of the same operation, takes the two-phase comparison.
+    _BRIDGE: ("inline.record_on", "publication.publish_on"),
+    # A retry that finds its publication keeps the attempt it staged for the comparison. It publishes nothing.
+    _PRIOR: ("inline.record_on",),
     "seat.invalidate_displaced_on": ("attempts.end_attempt_protection_on", "protection.refresh_hints_on"),
     "transitions.transition_digest": (),
 }
@@ -167,6 +176,8 @@ _OWNERS: dict[str, tuple[str, tuple[str, ...]]] = {
     "grants.ShareGrants.close": ("60e9e3aadfdf5ab13c8b4295", ("pins.expire_grant_on", "pins.close_grant_on")),
     "grants.ShareGrants.create": ("08ce8244a5a03d616f160033", ("authority.reserve_holder_on", "pins.activate_share_on")),
     "grants.ShareGrants.hold": ("37be7b5f33f36d2c2d0fe2dd", ("pins.issue_share_pin_on",)),
+    # A staged attempt that must gain its claim before the owner publishes it registers alone, under its own authority.
+    "inline.settle": ("e30897e2864a05810848682e", ("inline._register_on",)),
     "inheritance.prepare_source_pin": ("1092cdd822720b50a3311e05", ("pins.issue_source_pin_on",)),
     "inheritance.release_source_pin": ("71c2f8a032dcbc825c58162f", ("pins.release_pin_on",)),
     "rejections.record_rejection": ("0ee2b45127dec52b2c55adbc", ("discrepancy._insert_event_on",)),
@@ -202,6 +213,8 @@ _PAGED = {
     "closure.admit_page_on": "e0219f6c02547c06d22454d8",
     "closure.advance_closure_on": "217bc0d5b323d5cc9efd9f00",
     "closure.finish_closure_on": "ccfbb3e91abc02af51d4cdbb",
+    # One attempt per seal of the publication, each registered once.
+    "inline._record_on": "4851fa58d78dd2639019f1d4",
     "issuance.close_epoch_on": "66be4e91744f59b8a6c6644e",
     "pins._issue": "c989bf818f25ed6d05d74358",
     "pins._release": "97216101c3ff263ccf7cc17e",
@@ -225,7 +238,7 @@ _UNCALLED = {
 # the existing business transaction are part of the same decision.
 _CALLBACKS = {
     "admission.admit_run_on": "961f26b42e0a8782f04ebabd",
-    _BRIDGE: "6c8468ae1e57c45040701238",
+    _BRIDGE: "f0e32be096a4492f75d9bc3a",
     # Seal pages use the digest and incarnation of each locked acquisition.
     "attempts._coverage_on": "b7e45f2e29d61ba9851ef8cc",
     "attempts._member_evidence_on": "47bc3cf0199f506dd2a53db4",
@@ -241,6 +254,12 @@ _CALLBACKS = {
     "grants.HeldShare._require_on": "5e6c4d8469a10109b4cacbc0",
     "grants.ShareGrants._decision": "354c3e3641b4093f4db1501e",
     "grants.ShareGrants._transaction": "3b0471cb674c6d924071f9aa",
+    # The locked authority proof and the one read that decides every staged seal of a publication.
+    "inline.decide_on": "98ba892cc91575e38dc615f9",
+    "inline.prove_on": "633c84616397f043cf9767ed",
+    "runtime.RunPayloadPublication._decide_on": "b910950a7563b85ca14b660e",
+    "runtime.RunPayloadPublication._validated_on": "6dcee519d2079aea9571d130",
+    _PRIOR: "955eafbee94ab8d756ab5256",
     "runtime.RunPayloadPublication._require_active_on": "8936d10ec0691b795d191723",
     "store.LedgerStore._authorize": "adfd265cd7667569f98ec172",
 }
@@ -249,31 +268,42 @@ _CALLBACKS = {
 # same name is not enough to confer a new route to a publication.
 _FORWARD = {
     "data_flow.tokens._PreparedChild.publish_child_on": ("self.publication.publish_on",),
+    "data_flow.tokens._require_prior_on": ("rebound.require_prior_on",),
+    "data_flow.tokens.RowTokenRepository._reconcile_expansion_replay": ("_require_prior_on",),
     "data_flow.tokens.RowTokenRepository.insert_row_with_token_on": ("publication.publish_on",),
     "execution.calls._CallPublication.publish_on": ("publication.publish_on", "self.pages.publish_on"),
     "execution.calls.CallAuditRepository._insert_allocated_call": ("publication.publish_on",),
     "execution.calls.CallAuditRepository._update_call_refs_on": ("materialized.publication.publish_on",),
-    "execution.node_payloads.RoutingPayload.publish_on": ("prepared.publish_on",),
+    "execution.node_payloads.RoutingPayload.publish_on": ("prepared.require_prior_on", "prepared.publish_on"),
     "execution.node_payloads.publish_fetch_on": ("prepared.publication.publish_on",),
     "execution.node_states.NodeStateRepository._completion_readback": ("publish_fetch_on",),
     "execution.node_states.NodeStateRepository._insert_or_load_routing_decision": ("payload.publish_on",) * 2,
     "execution.operation_payloads.OperationPayload.publish_on": ("self.publication.publish_on",),
-    "execution.result_payloads.SinkPayloads.publish_on": ("evidence.publish_on",),
+    "execution.result_payloads.SinkPayloads.publish_on": ("evidence.require_prior_on", "evidence.publish_on"),
     "execution.sink_effect_reservation.SinkEffectReservation._reserve_pipeline_locked": ("payloads.publish_on",) * 3,
     "scheduler.leases.SchedulerLeaseRepository._rotate_expired_leases": ("self._payloads.publish_rotations_on",),
     "scheduler.payloads.SchedulerPayloads.publish_batch_on": ("self.publish_on",),
     "scheduler.payloads.SchedulerPayloads.publish_rotations_on": ("self.publish_on", "self.publish_batch_on"),
-    "scheduler.payloads.SchedulerPayloads.publish_on": ("prepared.publish_on",),
+    "scheduler.payloads.SchedulerPayloads.publish_on": ("prepared.require_prior_on", "prepared.publish_on"),
     "scheduler.queue.SchedulerQueueRepository.enqueue_ready_claimed_on": ("self._payloads.publish_on",),
 }
 _FENCED = {
-    "data_flow.tokens.RowTokenRepository.coalesce_tokens": ("proposed.publish_child_on", "effect_publication.publish_on"),
-    "data_flow.tokens.RowTokenRepository.fork_token": ("proposed.publish_child_on",),
-    "data_flow.tokens.RowTokenRepository.expand_token": ("proposed.publish_child_on",),
-    "data_flow.tokens.RowTokenRepository.collect_tokens": ("proposed.publish_child_on",),
+    "data_flow.tokens.RowTokenRepository.coalesce_tokens": (
+        "_require_prior_on",
+        "_require_prior_on",
+        "proposed.publish_child_on",
+        "effect_publication.publish_on",
+    ),
+    "data_flow.tokens.RowTokenRepository.fork_token": ("_require_prior_on", "proposed.publish_child_on"),
+    "data_flow.tokens.RowTokenRepository.expand_token": (
+        "self._reconcile_expansion_replay",
+        "self._reconcile_expansion_replay",
+        "proposed.publish_child_on",
+    ),
+    "data_flow.tokens.RowTokenRepository.collect_tokens": ("_require_prior_on", "proposed.publish_child_on"),
     "execution.operations.OperationRepository.begin_operation": ("prepared.publish_on",),
     "execution.operations.OperationRepository.complete_operation": ("prepared.publish_on",),
-    "execution_repository.ExecutionRepository.complete_aggregation_result": ("publication.publish_on",),
+    "execution_repository.ExecutionRepository.complete_aggregation_result": ("publication.require_prior_on", "publication.publish_on"),
     "scheduler.barrier.BarrierJournalRepository.complete_barrier": ("self._payloads.publish_batch_on",),
     "scheduler.barrier.BarrierJournalRepository.adopt_blocked_barrier_item": ("self._payloads.publish_on",),
     "scheduler.dispositions.SchedulerDispositionRepository._transition": ("prepared.publish_on",),
@@ -292,7 +322,22 @@ _ESTABLISHMENT = {
 }
 
 
-_BRIDGE_METHODS = {"publish_on", "publish_batch_on", "publish_child_on", "publish_rotations_on", "publish_fetch_on"}
+# A prior-publication check registers the retrying writer's staged attempts, so its callers are routes as well.
+_BRIDGE_METHODS = {
+    "publish_on",
+    "publish_batch_on",
+    "publish_child_on",
+    "publish_rotations_on",
+    "publish_fetch_on",
+    "require_prior_on",
+    "_require_prior_on",
+    "_reconcile_expansion_replay",
+}
+# Module-level business relays, called by bare name.
+_RELAYS = {
+    "publish_fetch_on": (_BUSINESS + "execution.node_payloads.publish_fetch_on", "<unresolved fetch publication>"),
+    "_require_prior_on": (_BUSINESS + "data_flow.tokens._require_prior_on", "<unresolved prior publication>"),
+}
 _EXTERNAL = _FORWARD | _FENCED | _ESTABLISHMENT
 _CALLS = _OPERATIONS | {name: calls for name, (_, calls) in _OWNERS.items()}
 _ROUTES = _CALLS | _EXTERNAL
@@ -472,10 +517,9 @@ def _caller_target(node: ast.Name | ast.Attribute, resolver: fence._Resolver) ->
         return _REFERENCES[qualified]
     if isinstance(node, ast.Attribute) and node.attr in _BRIDGE_METHODS:
         return fence._dotted_name(node) or "<unresolved publication>"
-    if isinstance(node, ast.Name) and node.id == "publish_fetch_on":
-        if qualified != _BUSINESS + "execution.node_payloads.publish_fetch_on":
-            return "<unresolved fetch publication>"
-        return node.id
+    if isinstance(node, ast.Name) and node.id in _RELAYS:
+        expected, unresolved = _RELAYS[node.id]
+        return node.id if qualified == expected else unresolved
     return None
 
 

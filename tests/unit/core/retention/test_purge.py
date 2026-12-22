@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from dataclasses import FrozenInstanceError
 from datetime import timedelta
 from pathlib import Path
+from time import monotonic
 from typing import Any
 from unittest.mock import patch
 
@@ -42,7 +43,7 @@ from elspeth.core.landscape.schema import (
     run_coordination_table,
     runs_table,
 )
-from elspeth.core.payload_ledger import retirement
+from elspeth.core.payload_ledger import inline, retirement
 from elspeth.core.payload_ledger.discovery import PurgeCursor, dry_run_on
 from elspeth.core.payload_ledger.executor import PurgePass, PurgeQualification
 from elspeth.core.payload_ledger.files import MissingPayloadError
@@ -1027,6 +1028,8 @@ def test_mixed_removals_absences_and_failure_account_for_each_digest(deployment:
 def test_discovery_pages_more_than_999_exact_claims_under_the_sqlite_bind_limit(deployment: RetentionLandscape) -> None:
     run = deployment.start("many")
     keys = sorted(run.store.store(f"candidate-{i}".encode()) for i in range(1051))
+    # A payload that nothing has published has no claim yet. Register each one, as its publication would.
+    inline.settle_naming(run.store._ledger, keys, deadline=monotonic() + 120)
     _finish(deployment, run)
     first = deployment.preview(30)
     assert first.has_more

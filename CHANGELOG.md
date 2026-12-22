@@ -472,6 +472,23 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Changed
 
+- A running pipeline registers each payload in the same transaction as the
+  row or record that refers to it, not in separate transactions before it.
+  On the pinned linear workload a row now costs 176 statements and 16 commits
+  on SQLite (497 and 34 before) and 133 and 16 on PostgreSQL (509 and 34).
+  On the fork workload it costs 608 and 60 on SQLite (1,173 and 85) and 446
+  and 60 on PostgreSQL (1,114 and 85). The audit record of such a payload is
+  shorter. Its attempt is recorded once, already sealed, in the commit that
+  records its row, and a new digest is recorded as active with one decision
+  event. A write whose transaction does not commit leaves no ledger record.
+  If the process stops after it has written a payload file and before that
+  commit, the file can stay in the payload directory with no ledger record;
+  no record refers to it, and `elspeth --managed reconcile-payloads` lists
+  and removes such files. Writers that store the same new payload at the
+  same time share one digest record, also on a payload directory that
+  several hosts mount. Preflight staging, operation-scoped writes and the
+  adoption of a payload that another process registered keep the two-step
+  registration.
 - LLM transforms record rejected attempts by call ID and reason on recovery
   and failure. Empty or malformed replies and invalid structured output can
   be retried. A length stop is retryable only for declared structured output.
