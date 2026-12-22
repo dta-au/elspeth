@@ -1262,7 +1262,7 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 244
 # verdict transaction.
 # Preserve the recorded reason at both aggregation writers, journal the
 # decision at both parking paths and bind the original quarantine reason.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "060d012d862996619cace0233f8ef789046eaf46e8dbfd009aae6218e886b963"
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "66d6f6d273aeab3c3010be2245ea731ad9a3d1deb4e3d9a1f67479d14f9f3d8a"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
