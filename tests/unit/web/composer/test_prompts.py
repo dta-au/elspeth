@@ -772,16 +772,14 @@ class TestBuildSystemPrompt:
         assert "retry with its exact `kind` and `user_term`, and omit `llm_draft`" in flattened
         assert "exact `draft`" not in flattened
         assert "mutation's `applied_component` first to find the exact requirement" in flattened
-        assert (
-            "when that mutation omitted the echo or its echo does not cover the affected component, call `get_pipeline_state`" in flattened
-        )
+        assert "then call `get_pipeline_state` for that component to see whether it is pending" in flattened
         assert "Then retry only if a matching pending requirement exists, omitting `llm_draft`" in flattened
         assert "using its exact draft" not in flattened
         assert "If it is resolved, continue without another review call" in flattened
         assert "If it is absent, establish whether the current change actually requires a new review before staging one" in flattened
         assert "missing-pending-site rejection alone is not evidence that a review is needed" in flattened
         assert "Before stopping, enumerate pending `interpretation_requirements` from the source and from every node" in flattened
-        assert 'Use `affected_node_id="source"` for requirements stored on `source.options.interpretation_requirements`' in flattened
+        assert 'Use `affected_node_id="source"` (or `"source:<name>"` for a named source) for requirements stored on' in flattened
         assert "For persisted review kinds, if review handoff fails for a staged requirement" in flattened
         assert "do not describe the workflow as otherwise complete and ask whether to keep repairing" in flattened
         assert "For source rows or URLs you generated yourself, create a session blob first" in flattened

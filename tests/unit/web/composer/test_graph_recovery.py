@@ -134,23 +134,14 @@ def test_malformed_identity_or_spec_is_not_a_recovery_checkpoint(state: Composit
 
 
 @pytest.mark.parametrize(
-    ("node_fields", "write_error", "reason"),
+    ("node_fields", "write_error"),
     [
-        pytest.param(
-            {"node_type": "not_a_node"}, "node.node_type must be a known composer node kind", "unknown_node_type", id="unknown-node-kind"
-        ),
-        pytest.param({"input": 47}, "node.input must be text", "checkpoint_not_representable", id="nontext-input"),
-        pytest.param(
-            {"expected_output_count": True},
-            "node.expected_output_count must be an integer",
-            "checkpoint_not_representable",
-            id="boolean-count",
-        ),
+        pytest.param({"node_type": "not_a_node"}, "node.node_type must be a known composer node kind", id="unknown-node-kind"),
+        pytest.param({"input": 47}, "node.input must be text", id="nontext-input"),
+        pytest.param({"expected_output_count": True}, "node.expected_output_count must be an integer", id="boolean-count"),
     ],
 )
-def test_malformed_in_memory_producer_result_is_not_an_editable_checkpoint(
-    node_fields: dict[str, object], write_error: str, reason: str
-) -> None:
+def test_malformed_in_memory_producer_result_is_not_an_editable_checkpoint(node_fields: dict[str, object], write_error: str) -> None:
     # A malformed producer result is not stored data. Exercise qualification
     # without first sending the values through the closed storage reader. The
     # writer now refuses these scalars before shape reconstruction can begin.
@@ -160,7 +151,7 @@ def test_malformed_in_memory_producer_result_is_not_an_editable_checkpoint(
     assert str(exc.value) == write_error
     result = qualify_editable_checkpoint(state)
     assert not result.eligible
-    assert result.reason_codes == (reason,)
+    assert result.reason_codes == ("checkpoint_not_representable",)
 
 
 @pytest.mark.parametrize("unrepresentable", [object(), float("nan"), float("inf"), frozenset({"private-value"})])

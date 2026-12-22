@@ -2841,7 +2841,7 @@ class TestExplainValidationCode:
         assert resolved is not None
         explanation, fix = resolved
         assert "gate" in explanation.lower()
-        assert "upsert_node" in fix
+        assert "Gate evaluation-error routing is configured on the gate node" in fix
         assert "discard" in fix
 
     def test_pipeline_decision_unregistered_lists_registered_kinds(self) -> None:
@@ -4705,7 +4705,7 @@ class TestExplainDanglingDestinations:
 
         assert result.success is True
         assert "gate" in result.data["explanation"].lower()
-        assert "upsert_node" in result.data["suggested_fix"]
+        assert "Gate evaluation-error routing is configured on the gate node" in result.data["suggested_fix"]
         assert "discard" in result.data["suggested_fix"]
 
 

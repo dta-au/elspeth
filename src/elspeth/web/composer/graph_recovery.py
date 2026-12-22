@@ -17,7 +17,6 @@ from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_s
 from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.literal_values import literal_values
 from elspeth.web.composer.state import (
-    COMPOSER_NODE_TYPES,
     CompositionState,
     EdgeSpec,
     NodeSpec,
@@ -222,9 +221,6 @@ def qualify_editable_checkpoint(state: CompositionState) -> EditableCheckpointQu
     """
     if not _checkpoint_has_owned_sections(state):
         return EditableCheckpointQualification(False, ("checkpoint_sections_malformed",))
-    node_types: list[object] = [node.node_type for node in state.nodes]
-    if any(type(kind) is str and kind not in COMPOSER_NODE_TYPES for kind in node_types):
-        return EditableCheckpointQualification(False, ("unknown_node_type",))
     try:
         reconstructed = _reconstruct_checkpoint_shapes(state)
     except ValidationError:

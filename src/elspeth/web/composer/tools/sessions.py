@@ -723,7 +723,6 @@ _CHECKPOINT_VALIDATION_CODES: Final = frozenset(
         "output_name_invalid",
         "source_name_invalid",
         "structural_node_plugin_forbidden",
-        "unknown_node_type",
     }
 )
 
@@ -1584,6 +1583,16 @@ def _build_set_pipeline_candidate(
         node_id = node.id
         node_ref = f"node:{node_id}"
         node_type = node.node_type
+        if node_type not in COMPOSER_NODE_TYPES:
+            _record_component_rejection(
+                _failure_result(
+                    state,
+                    f"The node_type is not supported. Expected one of: {', '.join(sorted(COMPOSER_NODE_TYPES))}.",
+                    error_code="unknown_node_type",
+                    rejected_component=node_ref,
+                )
+            )
+            continue
         node_plugin = node.plugin
         node_options: Mapping[str, Any] = node.options
         if node_plugin == "llm":
@@ -2298,7 +2307,7 @@ def _build_set_pipeline_candidate(
                         state,
                         "The edge references an unknown endpoint (edge_unknown_node). "
                         "Correct its endpoints or remove it and resubmit set_pipeline.",
-                        error_code=reason,
+                        error_code="edge_unknown_node",
                         rejected_component=f"edge:{edge_id}",
                     )
                 )
@@ -2309,12 +2318,8 @@ def _build_set_pipeline_candidate(
         return _failure_result(
             state,
             f"The replacement graph is not editable ({', '.join(qualification.reason_codes)}). "
-            + (
-                f"Use a node_type from: {', '.join(sorted(COMPOSER_NODE_TYPES))}. "
-                if reason == "unknown_node_type"
-                else "Use distinct component names, unique nonblank IDs and edges between existing components. "
-            )
-            + "Correct the graph and resubmit set_pipeline.",
+            "Use distinct component names, unique nonblank IDs and edges between existing components. "
+            "Correct the graph and resubmit set_pipeline.",
             error_code=reason,
             rejected_component=None,
         )
