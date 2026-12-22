@@ -762,6 +762,15 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   "lineage journal/table divergence", because the row union removes the fork frame from the rows it releases.
 - The MCP outcome analysis counts a token as non-terminal only while it has no completed outcome.
   `non_terminal_tokens` counted one for every hold of an aggregation, also for rows that had finished.
+- Replay and verify no longer stop at a row that failed before it sent a request. One row whose host name could not be
+  resolved, or resolved to an address that is not allowed, ended the whole replay or verify run with "Archived DNS pin is
+  missing or ambiguous" or "HTTP source request is missing or ambiguous before DNS". This affected `web_scrape` (also for
+  a later page of a paginated row), `blob_fetch` and `azure_ai_search`, and Azure rows without a managed identity token.
+  Replay now gives the row its recorded failure without a lookup. Verify looks the name up as it does for any other row,
+  and reports a mismatch if the row could now send its request or fails for another reason. A row with neither a request
+  nor such a failure on record still stops the run. For these Azure failures the recorded reason now has
+  `error_type: RetrievalNotSentError` and a fixed code in `cause`, such as `blocked_range` or `token_unavailable`; the
+  text stays in `error`.
 
 ### Dependencies
 

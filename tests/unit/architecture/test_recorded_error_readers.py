@@ -127,6 +127,11 @@ _REVIEWED = {
         "state.error_json",
         f"{_RECORDED}.read_node_error(state.error_json)",
     ),
+    "plugins/infrastructure/clients/retrieval/base.py:RetrievalNotSentError.from_source_row": (
+        "state.error_json",
+        "state.error_json",
+        f"{_RECORDED}.read_node_error(state.error_json)",
+    ),
     # Export and lineage validate the stored text without replacing it. CLI and MCP serialize the full dataclass.
     "core/landscape/exporter.py:LandscapeExporter._iter_records": (
         "transform_error.error_details_json",

@@ -59,6 +59,13 @@ records a new audit call with the source-call relationship. It refuses an
 original error unless the adapter can reconstruct the same classified error.
 Unmatched current calls and unconsumed source calls are run failures.
 
+A row can fail before it sends a request, for example when its host name does
+not resolve. Such a row has no call, so the adapter records the kind of failure
+in the row's node state. Replay repeats that recorded failure without a lookup.
+Verify repeats the live steps up to the one that failed and requires the same
+kind of failure; it sends no request. A source row with neither the request nor
+such a failure is incomplete audit evidence and stops the run.
+
 Verify makes its live call only after explicit mode admission, records the
 actual result, compares it with the corresponding source call, and durably
 records match, mismatch, missing-recording, or unverifiable evidence. A

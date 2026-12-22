@@ -12,9 +12,10 @@ import httpx
 from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 
 from elspeth.contracts.call_data import HTTPCallRequest, RawCallPayload
-from elspeth.contracts.call_mode import CallModeSession, ReplaySSRFRequest
+from elspeth.contracts.call_mode import CallModeSession, ReplaySSRFRequest, SourceRequestNotSentError
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import CallType, RunMode
+from elspeth.contracts.errors import VerificationMismatchError
 from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue, require_bearer_token, require_http_header_value
 from elspeth.contracts.malformed_response import MalformedResponseError, MalformedResponseReason, ResponseRefusedError
@@ -34,7 +35,7 @@ from elspeth.core.url_validation import parse_credential_url_components
 from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_headers, fingerprint_url
 from elspeth.plugins.infrastructure.clients.http import HTTPResponseBodyRefused, ResponseParse
 from elspeth.plugins.infrastructure.clients.response_text import ResponseAdmissionError, decode_response_text, parse_response_json
-from elspeth.plugins.infrastructure.clients.retrieval.base import RetrievalError
+from elspeth.plugins.infrastructure.clients.retrieval.base import RetrievalError, RetrievalNotSentError
 from elspeth.plugins.infrastructure.clients.retrieval.types import RetrievalChunk
 
 if TYPE_CHECKING:
@@ -353,17 +354,18 @@ class AzureSearchProvider:
 
                 token = credential.get_token(_AZURE_SEARCH_TOKEN_SCOPE)
             except AzureError as exc:
-                raise RetrievalError(
+                raise RetrievalNotSentError(
                     f"Azure managed identity token acquisition failed for {self._config.endpoint} index {self._config.index!r}: {exc}",
+                    cause="token_unavailable",
                     retryable=False,
                 ) from exc
             bearer = token.token
             if type(bearer) is not str or not bearer:
-                raise RetrievalError(InvalidHTTPHeaderValue.message, retryable=False)
+                raise RetrievalNotSentError(InvalidHTTPHeaderValue.message, cause="token_unavailable", retryable=False)
             try:
                 require_bearer_token(bearer)
             except InvalidHTTPHeaderValue:
-                raise RetrievalError(InvalidHTTPHeaderValue.message, retryable=False) from None
+                raise RetrievalNotSentError(InvalidHTTPHeaderValue.message, cause="token_unavailable", retryable=False) from None
             return {"Authorization": f"Bearer {bearer}"}
         return {}
 
@@ -376,9 +378,10 @@ class AzureSearchProvider:
             try:
                 from azure.identity import ManagedIdentityCredential
             except ImportError as exc:
-                raise RetrievalError(
+                raise RetrievalNotSentError(
                     "Azure managed identity token acquisition failed: azure-identity is not installed. "
                     "Install elspeth with the 'azure' extra or use api_key authentication.",
+                    cause="token_unavailable",
                     retryable=False,
                 ) from exc
             client_id = self._config.client_id
@@ -389,15 +392,34 @@ class AzureSearchProvider:
     def _safe_request(self, url: str, *, state_id: str | None = None, operation_id: str | None = None) -> SSRFSafeRequest:
         """Validate a live URL or an exact archived DNS pin for replay."""
         session = self._call_mode_session
-        if session is not None and session.mode is RunMode.REPLAY:
-            archived = session.replay_ssrf_request(
-                original_url=url,
-                call_type=CallType.HTTP,
-                current_state_id=state_id,
-                current_operation_id=operation_id,
-            )
-            return validate_archived_ssrf_request(url, archived)
-        return validate_url_for_ssrf(url)
+        try:
+            if session is not None and session.mode is RunMode.REPLAY:
+                archived = session.replay_ssrf_request(
+                    original_url=url,
+                    call_type=CallType.HTTP,
+                    current_state_id=state_id,
+                    current_operation_id=operation_id,
+                )
+                return validate_archived_ssrf_request(url, archived)
+            return validate_url_for_ssrf(url)
+        except SSRFBlockedError as exc:
+            raise RetrievalNotSentError.from_refusal(f"Azure AI Search endpoint blocked by SSRF validation: {exc}", exc) from exc
+        except NetworkError as exc:
+            raise RetrievalNotSentError.from_refusal(f"Azure AI Search endpoint DNS validation failed: {exc}", exc) from exc
+
+    def _verify_not_sent(self, recorded: RetrievalNotSentError) -> RetrievalNotSentError:
+        """Repeat the live steps up to the one which failed in the source row, and require the same failure."""
+        try:
+            self._safe_request(self._search_url)
+            if recorded.cause == "token_unavailable":
+                self._auth_headers()
+        except RetrievalNotSentError as live:
+            if live.cause == recorded.cause:
+                return live
+            raise VerificationMismatchError(
+                f"Verify search failure differs from the source run: {live.cause}, not {recorded.cause}"
+            ) from live
+        raise VerificationMismatchError(f"Verify search could send a request which the source run could not: {recorded.cause}")
 
     def _verify_preflight_request(
         self,
@@ -502,15 +524,14 @@ class AzureSearchProvider:
         self._http_client.update_call_context(state_id, token_id, member_token=member_token, work_item=work_item)
 
         try:
-            verify_source_call_id = self._verify_preflight_request(
-                method="POST", url=self._search_url, json_body=RawCallPayload(body), state_id=state_id, operation_id=None
-            )
             try:
+                verify_source_call_id = self._verify_preflight_request(
+                    method="POST", url=self._search_url, json_body=RawCallPayload(body), state_id=state_id, operation_id=None
+                )
                 safe_request = self._safe_request(self._search_url, state_id=state_id)
-            except SSRFBlockedError as exc:
-                raise RetrievalError(f"Azure AI Search endpoint blocked by SSRF validation: {exc}", retryable=False) from exc
-            except NetworkError as exc:
-                raise RetrievalError(f"Azure AI Search endpoint DNS validation failed: {exc}", retryable=True) from exc
+            except SourceRequestNotSentError as unsent:
+                recorded = RetrievalNotSentError.from_source_row(unsent)
+                raise (recorded if unsent.mode is RunMode.REPLAY else self._verify_not_sent(recorded)) from unsent
 
             response, _final_hostname_url, _call = self._http_client.request_ssrf_safe(
                 "POST",
@@ -712,12 +733,7 @@ class AzureSearchProvider:
         verify_source_call_id = self._verify_preflight_request(
             method="GET", url=count_url, json_body=None, state_id=None, operation_id=operation_id
         )
-        try:
-            safe_request = self._safe_request(count_url, operation_id=operation_id)
-        except SSRFBlockedError as exc:
-            raise RetrievalError(f"Azure AI Search endpoint blocked by SSRF validation: {exc}", retryable=False) from exc
-        except NetworkError as exc:
-            raise RetrievalError(f"Azure AI Search endpoint DNS validation failed: {exc}", retryable=True) from exc
+        safe_request = self._safe_request(count_url, operation_id=operation_id)
 
         client = AuditedHTTPClient(
             execution=self._execution,
