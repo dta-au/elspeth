@@ -3,8 +3,8 @@
 Omitted ``options`` keep the source's stored ones. When the new file differs,
 ``set_source_from_blob`` reads its header the way the kept options would. A
 setting that does not fit refuses the call by name; nothing is chosen or
-corrected for the caller. A header that cannot be read leaves the options in
-place, and the result says they were not checked.
+corrected for the caller. When the start of the file does not show whether they
+fit, the options stay in place and the result says they were not checked.
 """
 
 from __future__ import annotations
@@ -18,6 +18,8 @@ from typing import Any
 import pytest
 
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.plugins.sources.csv_source import CSVSourceConfig
+from elspeth.web.composer.source_rebind_fit import FileSample, RebindFit, csv_rebind_fit
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools import ToolResult, build_set_pipeline_candidate, sources
 from elspeth.web.composer.tools.generation import explain_validation_code
@@ -124,9 +126,8 @@ def test_a_kept_setting_that_does_not_fit_the_new_file_is_refused(
         {"delimiter": ";", "schema": _ORDERS},
         {"skip_rows": 2, "schema": {"mode": "fixed", "fields": ["order_id: int", "total: int"]}},
         {"field_mapping": {"order_id": "oid"}, "schema": {"mode": "flexible", "fields": ["oid: int"]}},
-        {"columns": ["order_id", "total"], **_OBSERVED},
     ],
-    ids=["columns", "delimiter", "skip-rows", "mapping", "headerless"],
+    ids=["columns", "delimiter", "skip-rows", "mapping"],
 )
 def test_a_new_file_with_the_same_layout_keeps_the_options(blob_env: dict[str, Any], options: dict[str, Any]) -> None:
     state = _bound(blob_env, "a.csv", _first_file(options), options)
@@ -158,6 +159,78 @@ def test_a_header_that_cannot_be_read_keeps_the_options_and_says_so(blob_env: di
     kept_line, unchecked_line = _hints(kept)
     assert kept_line.startswith("Source 'source' kept its stored options (schema)")
     assert "were not checked against the new file" in unchecked_line
+
+
+_LATIN = {"encoding": "latin-1", **_OBSERVED}
+_HEADERLESS = {"columns": ["order_id", "total"], **_OBSERVED}
+
+
+@pytest.mark.parametrize(
+    ("options", "content", "checked"),
+    [
+        # Nothing names a column, so the first line read may be data.
+        ({"skip_rows": 1, **_OBSERVED}, "order_id,total\n1,2\n3,4\n", False),
+        ({"skip_rows": 1, "schema": _ORDERS}, "# exported\norder_id,total\n1,2\n", True),
+        ({"skip_rows": 1, "field_mapping": {"order_id": "oid"}, **_OBSERVED}, "# exported\norder_id,total\n1,2\n", True),
+        # The width fits. Whether the first line is a header, or the columns moved, is not in the file.
+        (_HEADERLESS, "name,email\nx,y\n", False),
+        (_HEADERLESS, "1,2\n3,4\n", False),
+        # latin-1 reads any bytes, so reading them proves nothing beyond ASCII.
+        (_LATIN, "order_id,note\n1,caf\u00e9\n", False),
+        (_LATIN, "order_id,note\n1,cafe\n", True),
+        ({"schema": _ORDERS}, "order_id,total\n1,2\n\u00e9,3\n", True),
+        # One column may be a line that was never split.
+        ({"delimiter": "|", **_OBSERVED}, "order_id;total\n1;2\n", False),
+        ({"delimiter": "|", "schema": {"mode": "flexible", "fields": ["order_id: int"]}}, "order_id\n1\n", True),
+    ],
+    ids=[
+        "skip-rows-observed",
+        "skip-rows-declared",
+        "skip-rows-mapped",
+        "headerless-other-names",
+        "headerless-same-width",
+        "latin-1-beyond-ascii",
+        "latin-1-ascii",
+        "utf-8-beyond-ascii",
+        "one-unnamed-column",
+        "one-declared-column",
+    ],
+)
+def test_options_that_only_seem_to_fit_are_reported_as_not_checked(
+    blob_env: dict[str, Any], options: dict[str, Any], content: str, checked: bool
+) -> None:
+    state = _bound(blob_env, "a.csv", _first_file(options), options)
+    kept = _call(blob_env, state, _upload_csv(blob_env, "b.csv", content))
+
+    assert kept.success is True, [error.message for error in kept.validation.errors]
+    rebound = deep_thaw(kept.updated_state.sources["source"].options)
+    assert {key: rebound[key] for key in options} == options
+    assert ("not checked against the new file" not in " ".join(_hints(kept))) is checked
+
+
+def test_bytes_the_kept_encoding_cannot_read_are_reported_as_not_checked() -> None:
+    def fit(content: bytes, **options: Any) -> RebindFit:
+        config = {"path": "b.csv", "on_validation_failure": "discard", "schema": _ORDERS, **options}
+        return csv_rebind_fit(CSVSourceConfig.from_dict(config), FileSample(content, "b.csv", "text/csv", len(content) + 100))
+
+    table = "order_id,total\n1,caf\u00e9"
+    assert fit(table.encode()) == RebindFit(checked=True)
+    assert fit(table.encode("latin-1") + b"\n2,3\n") == RebindFit(checked=False)
+    # The sample may end inside a character.
+    assert fit(table.encode()[:-1]) == RebindFit(checked=True)
+    # A proven misfit is still refused.
+    assert fit(b"name,email\ncaf\xe9,y\n") == RebindFit(checked=True, misfits=("schema",))
+    assert fit("name,email\ncaf\u00e9,y\n".encode(), encoding="latin-1") == RebindFit(checked=True, misfits=("schema",))
+
+
+@pytest.mark.parametrize(("encoding", "checked"), [("latin-1", False), ("utf-8", True)])
+def test_a_kept_encoding_is_judged_the_same_way_for_json(blob_env: dict[str, Any], encoding: str, checked: bool) -> None:
+    options = {"encoding": encoding, **_JSON_ORDERS}
+    state = _bound(blob_env, "a.json", json.dumps([_ORDER]), options, plugin="json")
+    second = json.dumps([{**_ORDER, "note": "caf\u00e9"}], ensure_ascii=False)
+    kept = _call(blob_env, state, _upload_csv(blob_env, "b.json", second), plugin="json")
+    assert kept.success is True, [error.message for error in kept.validation.errors]
+    assert ("not checked against the new file" not in " ".join(_hints(kept))) is checked
 
 
 def test_the_same_file_is_not_checked_again(blob_env: dict[str, Any]) -> None:

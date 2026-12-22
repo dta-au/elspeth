@@ -820,8 +820,8 @@ without `options`: a source of the same plugin keeps its configured options,
 and the result names them. If its columns or delimiter differ, send `options`
 for the new file; they replace all the stored ones. `set_source_from_blob`
 refuses, by name, kept settings that do not fit the new file's header, and
-changes nothing. When its result says the kept options were not checked, no
-header could be read: compare them with the file yourself.
+changes nothing. When its result says the kept options were not checked, the
+file does not show whether they fit: compare them with the file yourself.
 
 If a generated-source mutation is rejected before the source blob is created or
 bound, the generated artifact is still yours to use. Do not ask the user for a

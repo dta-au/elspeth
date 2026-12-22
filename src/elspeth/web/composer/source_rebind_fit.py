@@ -8,6 +8,7 @@ value. No column name or cell leaves this module.
 
 from __future__ import annotations
 
+import codecs
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -19,6 +20,7 @@ from elspeth.plugins.sources.json_source import JSONSourceConfig
 from elspeth.web.composer.source_inspection import (
     ConfiguredJsonInspection,
     SourceInspectionFacts,
+    decode_leading_text,
     delimiter_for_filename,
     inspect_csv_source_content,
     inspect_json_source_content,
@@ -27,7 +29,7 @@ from elspeth.web.composer.source_inspection import (
 
 @dataclass(frozen=True, slots=True)
 class RebindFit:
-    """``misfits`` names config settings; ``checked`` is False when no header could be read."""
+    """``misfits`` names config settings; ``checked`` is False when the sample does not show whether they all fit."""
 
     checked: bool
     misfits: tuple[str, ...] = ()
@@ -64,6 +66,23 @@ def _schema_fits(schema: SchemaConfig, rows: Sequence[frozenset[str]]) -> bool:
     if declared and not declared & present:
         return False
     return schema.mode != "fixed" or any(row <= declared for row in rows)
+
+
+def _names_a_field(schema: SchemaConfig) -> bool:
+    return bool(schema.fields or schema.guaranteed_fields or schema.required_fields)
+
+
+def _encoding_shown(encoding: str, sample: FileSample) -> bool:
+    """Whether the sample can be read in this encoding, and only a right one reads it like this.
+
+    A single-byte encoding reads any file, so its reading proves something only
+    while the text is ASCII. UTF-8 refuses the text of other encodings.
+    """
+    try:
+        text = decode_leading_text(sample.content, encoding, complete=len(sample.content) == sample.size_bytes)
+    except UnicodeDecodeError:
+        return False
+    return text.isascii() or codecs.lookup(encoding).name in ("utf-8", "utf-8-sig")
 
 
 def csv_rebind_fit(config: CSVSourceConfig, sample: FileSample) -> RebindFit:
@@ -117,14 +136,20 @@ def csv_rebind_fit(config: CSVSourceConfig, sample: FileSample) -> RebindFit:
         misfits.append("field_mapping")
     if not fits(names):
         misfits.append("schema")
-    return RebindFit(checked=True, misfits=tuple(misfits))
+    if misfits:
+        return RebindFit(checked=True, misfits=tuple(misfits))
+    # With no column named by the options, the line read may be data (skip_rows) or a line that was never split.
+    named = bool(config.field_mapping) or _names_a_field(config.schema_config)
+    if not named and (config.skip_rows or len(names) == 1):
+        return _UNCHECKED
+    return _FITS if _encoding_shown(config.encoding, sample) else _UNCHECKED
 
 
 def _headerless_fit(columns: tuple[str, ...], *, kept: SourceInspectionFacts, usual: SourceInspectionFacts) -> RebindFit:
     if kept.runtime_headers is not None and set(kept.runtime_headers) == set(columns):
         return RebindFit(checked=True, misfits=("columns",))  # the file has a header row, which would be read as data
     if kept.observed_headers is not None and len(kept.observed_headers) == len(columns):
-        return _FITS
+        return _UNCHECKED  # the width fits; no file shows whether its first line is a header or its columns moved
     if usual.observed_headers is not None and len(usual.observed_headers) == len(columns):
         return RebindFit(checked=True, misfits=("delimiter",))
     return RebindFit(checked=True, misfits=("columns",))
@@ -162,4 +187,6 @@ def json_rebind_fit(config: JSONSourceConfig, sample: FileSample) -> RebindFit:
             return RebindFit(checked=True, misfits=("data_key",)) if hidden else _UNCHECKED
     except FieldMappingCollisionError:
         return RebindFit(checked=True, misfits=("field_mapping",))
-    return _FITS if _schema_fits(config.schema_config, records) else RebindFit(checked=True, misfits=("schema",))
+    if not _schema_fits(config.schema_config, records):
+        return RebindFit(checked=True, misfits=("schema",))
+    return _FITS if _encoding_shown(config.encoding, sample) else _UNCHECKED

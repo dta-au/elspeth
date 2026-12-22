@@ -1270,7 +1270,7 @@ def _check_kept_options(
 ) -> tuple[ToolResult | None, bool]:
     """Read the new file's header as the kept options would.
 
-    Returns the refusal, if any, and whether a header was there to check.
+    Returns the refusal, if any, and whether the file shows that the options fit.
     """
 
     def refuse(message: str, error_code: str) -> tuple[ToolResult, bool]:
@@ -1340,7 +1340,7 @@ def _rebind_hints(
         if not checked:
             hints.append(
                 ComposerHint(
-                    f"The kept options of source '{source_name}' were not checked against the new file: no header could be read from it.",
+                    f"The kept options of source '{source_name}' were not checked against the new file: its start does not show whether they fit.",
                     requires_tools=frozenset(),
                 )
             )
