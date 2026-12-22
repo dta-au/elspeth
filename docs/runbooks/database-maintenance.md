@@ -184,6 +184,60 @@ request can take longer. Advisory fallback alone does not mean failure.
   another executor's close or elapsed time cannot establish that the earlier
   executor stopped.
 
+### Remove files that no record accounts for
+
+A run that stops unexpectedly can leave a payload file, or a temporary file,
+that no ledger record names. Purge starts from ledger records, so it does not
+find these files. `reconcile-payloads` lists them and, on request, removes
+them. It uses the enrolled environment and settings described above and
+requires local storage. Do not delete such files by hand.
+
+```bash
+elspeth --managed reconcile-payloads --settings settings.yaml
+```
+
+Without `--delete` the command reports and changes nothing. **Stop all
+managed clients before a SQLite report**, as for a purge preview. The output
+holds digests, names and counts, never file content. At most 100 detail lines
+are printed; the counts cover every entry.
+
+- `Leftover file` and `Leftover temporary file`: no ledger record names the
+  file and it is old enough to remove.
+- `Too recent, left`: no record names the file, but it changed within the
+  minimum age. The default is 24 hours; set `--min-age-hours N` (1 or more).
+  The age is taken from the later of the file's content and status change
+  times, so every file is recent for that long after a restore.
+- `Not recognised, left`: any other name, including links, files with more
+  than one name, and folders such as `shares/` and `library/`. These are
+  never opened, followed or removed.
+- A file with a ledger record is counted and left to purge. A temporary file
+  that a record names is counted and left to its own cleanup.
+
+```bash
+elspeth --managed reconcile-payloads --settings settings.yaml --delete
+```
+
+Confirm at the prompt or add `--yes`. `--yes` needs `--delete`. Removal can
+run with other clients connected. Each file is decided again in the database
+when it is removed, with the lock, the recount and the records that purge
+uses. A file that a run has recorded since the listing is kept and counted
+under `Kept because a run recorded them`; this is not a failure. A run that
+tries to record the same bytes while their removal is in progress is refused
+until the removal ends, as during a purge.
+
+- Each removed file has the same audit records as a purged one: a reconcile
+  group, a reservation, an issuance and a `DELETED` digest. Each removed
+  temporary file has two decision events under the printed audit operation
+  ID: one before the removal and one with its result.
+- The command works through the folder in pages and takes the purge lock
+  only for a page that has something to remove. Ctrl-C requests a stop at a
+  safe boundary. It is safe to stop and to repeat: the next invocation first
+  finishes work that an earlier one recorded.
+- Partial progress exits 1. For contention or a stop, run the command again.
+  For quarantine or an unresolved issuance, follow the purge guidance above.
+  A process that is killed after it records a removal request and before it
+  records the result leaves an unresolved issuance, as a killed purge does.
+
 ## Audit Database Retention
 
 Do not hand-delete rows from Landscape tables as routine maintenance. Landscape

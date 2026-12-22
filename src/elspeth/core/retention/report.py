@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from elspeth.core.landscape.schema import PayloadPermitState
 from elspeth.core.payload_ledger.executor import CloseState, PurgePass, PurgeProgress
 from elspeth.core.payload_ledger.issuance import PurgeMember
+from elspeth.core.payload_ledger.leftovers import LeftoverTotals
 
 _DETAIL_LIMIT = 10
 
@@ -92,4 +93,38 @@ def purge_summary(root_id: str, result: PurgePass) -> tuple[tuple[str, ...], str
         else:
             action = "Resolve reported holds and invoke purge again."
         warning = f"Partial progress. {len(members)} observed members pending. Writers of affected payloads may be deferred. {action}"
+    return tuple(lines), warning
+
+
+def leftover_summary(root_id: str, totals: LeftoverTotals) -> tuple[tuple[str, ...], str | None]:
+    """Counts only. A removal names the audit operation that recorded its temporary files."""
+    lines = [
+        f"Root {_audit_id(root_id)}. Entries listed {totals.listed}, with a ledger record {totals.registered}, "
+        f"gone during the scan {totals.vanished}.",
+        f"Leftover files {totals.leftovers}, too recent {totals.young}. "
+        f"Leftover temporary files {totals.temps}, too recent {totals.young_temps}, with a ledger record {totals.attributed_temps}. "
+        f"Names not recognised {totals.unknown}.",
+    ]
+    if not totals.removing:
+        lines.append("Report only. No changes made. Repeat with --delete to remove the leftover files.")
+        warning = None if totals.complete else "The scan stopped before the end of the folder. Counts are partial."
+        return tuple(lines), warning
+    lines.append(
+        f"Removed files {totals.removed}, bytes {totals.removed_bytes}, already absent {totals.already_absent}. "
+        f"Removed temporary files {totals.removed_temps}, kept {totals.retained_temps}, already absent {totals.absent_temps}."
+    )
+    lines.append(
+        f"Kept because a run recorded them {totals.now_referenced}, held by other cleanup {totals.occupied}, "
+        f"failed {totals.failed}, unresolved {totals.unresolved}, quarantined {totals.quarantined}, pending {totals.pending}."
+    )
+    lines.append(f"Audit operation for temporary files {_audit_id(totals.operation_id)}.")
+    warning = None
+    if not totals.complete:
+        if totals.unresolved:
+            action = "An earlier removal has no recorded outcome. Check the audit before continuing."
+        elif totals.quarantined:
+            action = "Check the quarantine records in the audit before continuing."
+        else:
+            action = "Run the command again to continue."
+        warning = f"Partial progress. {action}"
     return tuple(lines), warning

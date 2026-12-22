@@ -1,0 +1,25 @@
+"""Files that no ledger row accounts for, against a disposable PostgreSQL authority."""
+
+from pathlib import Path
+
+import pytest
+from tests.helpers.postgres_target import postgres_test_target
+from tests.testcontainer.core import test_payload_arbitration_postgres as postgres
+from tests.unit.cli.test_reconcile_payloads_command import assert_managed_reconcile
+from tests.unit.core.payload_ledger.test_leftovers import LeftoverCases
+from tests.unit.core.payload_ledger.test_leftovers import root as root
+from tests.unit.core.payload_ledger.test_leftovers import second as second
+from tests.unit.core.payload_ledger.test_leftovers import store as store
+
+pytestmark = pytest.mark.testcontainer
+ledger_db = postgres.ledger_db
+postgres_url = postgres.postgres_url
+
+
+class TestPostgresLeftovers(LeftoverCases):
+    """Run the same filesystem and committed-state assertions on PostgreSQL, with row locks in place of the write lock."""
+
+
+def test_managed_reconcile_postgres(tmp_path: Path) -> None:
+    with postgres_test_target(driver="psycopg") as url:
+        assert_managed_reconcile(tmp_path, url)

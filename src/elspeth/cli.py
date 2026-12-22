@@ -598,7 +598,7 @@ def main(
     configure_logging(json_output=json_logs, level=log_level)
 
     if managed:
-        if ctx.invoked_subcommand not in PIPELINE_COMMANDS | {"web", "purge", "composer"} or env_file is not None:
+        if ctx.invoked_subcommand not in PIPELINE_COMMANDS | {"web", "purge", "reconcile-payloads", "composer"} or env_file is not None:
             raise click.ClickException("Managed activation requires a supported deployment command without an environment file.")
     elif activation_configured():
         raise click.ClickException("Deployment activation requires --managed.")
@@ -3166,6 +3166,106 @@ def purge(
         # Settings and driver messages may contain database credentials.
         raise click.ClickException(
             f"Purge stopped ({type(exc).__name__}). Check the activation record, settings, stores and audit before retrying."
+        ) from exc
+
+
+@app.command("reconcile-payloads", cls=ElspethCommand)
+def reconcile_payloads(
+    ctx: typer.Context,
+    settings: Path = typer.Option(
+        ..., "--settings", exists=True, dir_okay=False, readable=True, help="Pipeline settings for this deployment."
+    ),
+    min_age_hours: int = typer.Option(
+        24, "--min-age-hours", min=1, max=87600, help="Leave any file changed more recently than this many hours."
+    ),
+    delete: bool = typer.Option(False, "--delete", help="Remove the reported files. Without it nothing changes."),
+    yes: bool = typer.Option(False, "--yes", help="Confirm removal without prompting. Needs --delete."),
+) -> None:
+    """Report payload files that no ledger record accounts for. Requires --managed before reconcile-payloads.
+
+    A run that stops between writing a payload file and recording it can leave
+    the file, or its temporary file, behind. Retention does not find these.
+    This command lists them and, with --delete, removes them. Each removal is
+    decided again in the database, so a file a run has since recorded is kept.
+    Names it does not recognise are listed and left. Safe to stop and repeat.
+    """
+    import sqlite3
+
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from elspeth.cli_helpers import resolve_audit_passphrase
+    from elspeth.cli_purge import LeftoverReport, stop_after_disposition
+    from elspeth.core.landscape import LandscapeDB
+    from elspeth.core.payload_store import FilesystemPayloadStore
+    from elspeth.core.retention.leftovers import LeftoverManager
+    from elspeth.managed import activation_target
+
+    options = ctx.find_root().obj
+    if type(options) is not _LaunchOptions or not options.managed:
+        raise click.ClickException("Use elspeth --managed reconcile-payloads on the enrolled host.")
+    if yes and not delete:
+        raise click.UsageError("--yes needs --delete.")
+    try:
+        target = activation_target()
+        with target.launch(inspect_only=not delete) as active:
+            config = load_settings(settings)
+            store = config.payload_store
+            if store.shared or store.backend != "filesystem":
+                raise click.ClickException("Payload reconciliation requires local filesystem storage.")
+            active.require_payload_root(store.base_path.expanduser())
+            url = config.landscape.url
+            active.require_landscape(url)
+            if delete and not yes:
+                typer.confirm(
+                    f"Remove payload files that no ledger record accounts for and that are older than {min_age_hours} hours "
+                    f"on {active.activation_id}? This cannot be undone.",
+                    default=False,
+                    abort=True,
+                )
+            try:
+                passphrase = resolve_audit_passphrase(config.landscape)
+                active.verify_existing(landscape_url=url, passphrase=passphrase)
+                if active.has_web_stores:
+                    from elspeth.web.managed_launch import admit_managed_web
+
+                    admit_managed_web(active)
+            except (RuntimeError, sqlite3.Error) as exc:
+                raise click.ClickException(
+                    f"Payload reconciliation setup failed ({type(exc).__name__}). Check the settings, service environment, "
+                    "audit key configuration and enrolled stores before retrying."
+                ) from None
+            with (
+                _open_writable_landscape(config, db_url=url, passphrase=passphrase, create_tables=False)
+                if delete
+                else LandscapeDB.from_url(url, passphrase=passphrase, create_tables=False, read_only=True)
+            ) as db:
+                binding = ready_binding(db, store)
+                manager = LeftoverManager(db, FilesystemPayloadStore.open_existing(binding))
+                report = LeftoverReport(binding.root_id)
+                with stop_after_disposition() as stop:
+                    if delete:
+                        totals = manager.remove_leftovers(
+                            target=target,
+                            min_age_seconds=min_age_hours * 3600,
+                            actor_id="reconcile-" + generate_id(),
+                            observe=report.step,
+                            stop=stop,
+                        )
+                    else:
+                        totals = manager.report_leftovers(
+                            active=active, min_age_seconds=min_age_hours * 3600, observe=report.step, stop=stop
+                        )
+                report.finish(totals)
+                if totals.exit_code:
+                    raise typer.Exit(totals.exit_code)
+    except PayloadLedgerError as exc:
+        _emit_payload_error(exc, "text")
+        raise typer.Exit(1) from exc
+    except (ValueError, OSError, SQLAlchemyError, yaml.YAMLError, YamlParserError, YamlScannerError) as exc:
+        # Settings and driver messages may contain database credentials.
+        raise click.ClickException(
+            f"Payload reconciliation stopped ({type(exc).__name__}). Check the activation record, settings, stores and audit "
+            "before retrying."
         ) from exc
 
 

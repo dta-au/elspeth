@@ -449,6 +449,18 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 | Planner | `TOOL_CALLS_EXHAUSTED` | `tool_calls_exhausted` |
 | Planner | `VALIDATION_FAILED` | `validation_failed` |
 
+### Added
+
+- `elspeth --managed reconcile-payloads --settings settings.yaml` reports
+  payload files and temporary files in an enrolled local payload folder that
+  no ledger record accounts for. Such files can remain when a run stops
+  unexpectedly, and purge does not find them. The command changes nothing
+  unless `--delete` is given; removal asks for confirmation unless `--yes`
+  is added. It leaves any file changed within `--min-age-hours` (default 24),
+  any file a run has recorded and any name it does not recognise. Removals
+  are recorded in the audit as purge removals are. See
+  [Remove files that no record accounts for](docs/runbooks/database-maintenance.md#remove-files-that-no-record-accounts-for).
+
 ### Changed
 
 - LLM transforms record rejected attempts by call ID and reason on recovery

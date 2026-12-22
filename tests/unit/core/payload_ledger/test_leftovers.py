@@ -1,0 +1,601 @@
+"""Files that no ledger row accounts for, on disposable, explicitly qualified local payload roots."""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
+from dataclasses import replace
+from hashlib import sha256
+from pathlib import Path
+from threading import Event
+from time import monotonic
+from typing import Any
+from unittest.mock import patch
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import Connection, select
+
+from elspeth.contracts.payload_admission import ClaimRequest
+from elspeth.contracts.payload_identity import PayloadBinding, PayloadLedgerError
+from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.schema import FROZEN_MEMBER_STATES, PayloadPermitState, metadata
+from elspeth.core.landscape.schema import payload_audit_events_table as events
+from elspeth.core.landscape.schema import payload_digests_table as digests
+from elspeth.core.landscape.schema import payload_members_table as members
+from elspeth.core.landscape.schema import payload_permits_table as permits
+from elspeth.core.landscape.schema import payload_reservations_table as reservations
+from elspeth.core.landscape.schema import payload_work_table as work
+from elspeth.core.payload_ledger import arbitration, effects, executor, leftovers
+from elspeth.core.payload_ledger.attempts import claim_on, seal_on
+from elspeth.core.payload_ledger.binding import recheck_payload_binding
+from elspeth.core.payload_ledger.liveness import LockMode
+from elspeth.core.payload_ledger.protection import has_live_sources_on
+from elspeth.core.payload_ledger.store import LedgerStore
+from tests.unit.core.payload_ledger.test_executor import _approval, _file, _orphan, _policy
+from tests.unit.core.payload_ledger.test_files import DATA, KEY, _Root, _temp, _verify
+from tests.unit.core.payload_ledger.test_store import _store
+
+HOUR = leftovers.MIN_AGE_FLOOR_SECONDS
+# One more than the ledger transactions of one removal, so the last case lets the process finish.
+_KILL_POINTS = 32
+
+
+@pytest.fixture
+def ledger_db(tmp_path: Path) -> Iterator[LandscapeDB]:
+    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'ledger.db'}") as db:
+        yield db
+
+
+@pytest.fixture
+def store(ledger_db: LandscapeDB, tmp_path: Path) -> LedgerStore:
+    return _store(ledger_db, tmp_path)
+
+
+@pytest.fixture
+def root(ledger_db: LandscapeDB, store: LedgerStore) -> _Root:
+    return _Root(ledger_db, store.binding, store.authority)
+
+
+@pytest.fixture
+def second(ledger_db: LandscapeDB) -> Iterator[LandscapeDB]:
+    """Another process: its own engine and connections on the same database."""
+    with LandscapeDB.from_url(ledger_db.engine.url.render_as_string(hide_password=False), create_tables=False) as db:
+        yield db
+
+
+def _aged(hours: float = 2) -> AbstractContextManager[object]:
+    """Every file written so far is older than the minimum age."""
+    return patch.object(leftovers, "_wall_clock", lambda: time.time() + hours * 3600)
+
+
+def _sweep(
+    db: LandscapeDB, binding: PayloadBinding, *, remove: bool, policy: executor.PurgePolicy | None = None, stop: Event | None = None
+) -> leftovers.LeftoverSweep:
+    return leftovers.LeftoverSweep(
+        db,
+        binding,
+        min_age_seconds=HOUR,
+        policy=_policy() if policy is None else policy,
+        actor_id="operator" if remove else None,
+        qualification=_approval(db, binding) if remove else None,
+        stop=stop,
+    )
+
+
+def _run(
+    db: LandscapeDB, binding: PayloadBinding, *, remove: bool, policy: executor.PurgePolicy | None = None, stop: Event | None = None
+) -> tuple[leftovers.LeftoverTotals, list[leftovers.LeftoverProgress]]:
+    steps: list[leftovers.LeftoverProgress] = []
+    with _sweep(db, binding, remove=remove, policy=policy, stop=stop) as sweep:
+        totals = leftovers.run_sweep(sweep, steps.append)
+    return totals, steps
+
+
+def _orphan_temp(binding: PayloadBinding, key: str, content: bytes = b"partial") -> Path:
+    path = _file(binding, key).with_name(f".{key}.{uuid4().hex}.tmp")
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    path.write_bytes(content)
+    return path
+
+
+def _rows(db: LandscapeDB) -> dict[str, list[tuple[object, ...]]]:
+    with db.read_only_connection() as conn:
+        return {
+            table.name: [tuple(row) for row in conn.execute(select(table).order_by(*table.primary_key.columns))]
+            for table in metadata.tables.values()
+        }
+
+
+def _tree(base: Path) -> dict[str, tuple[int, int, int]]:
+    return {
+        str(path.relative_to(base)): (info.st_ino, info.st_size, info.st_mtime_ns)
+        for path in sorted(base.rglob("*"))
+        for info in (path.lstat(),)
+    }
+
+
+def _digest(db: LandscapeDB, key: str) -> tuple[str, int] | None:
+    with db.connection() as conn:
+        row = conn.execute(select(digests.c.state, digests.c.incarnation).where(digests.c.sha256 == key)).one_or_none()
+    return None if row is None else (row.state, row.incarnation)
+
+
+class _Refused(Exception):
+    """A registration found that the digest or the file changed after it staged the file."""
+
+
+def _register_as_a_run_would(db: LandscapeDB, root: _Root, key: str, staged: os.stat_result, *, commit: bool = True) -> bool:
+    """One registration on its own connection, with the checks an in-transaction registration makes.
+
+    Under the namespace lock: no frozen member, no issuing permit, no digest row,
+    and the file is the one that was staged. Only then are the digest and its
+    claim written, in the same transaction.
+    """
+    path = _file(root.binding, key)
+    with db.write_connection() as conn:
+        try:
+            _registration_checks(conn, root.binding, key, path, staged)
+        except _Refused:
+            return False
+        if commit:
+            claim_on(conn, root.binding, root.authority, attempt_id=uuid4().hex, members=(ClaimRequest(key, True),))
+    return True
+
+
+def _registration_checks(conn: Connection, binding: PayloadBinding, key: str, path: Path, staged: os.stat_result) -> None:
+    recheck_payload_binding(conn, binding)
+    namespace = binding.namespace
+    if conn.scalar(
+        select(members.c.work_id).where(
+            members.c.namespace == namespace, members.c.sha256 == key, members.c.state.in_(FROZEN_MEMBER_STATES)
+        )
+    ):
+        raise _Refused("frozen")
+    if conn.scalar(
+        select(permits.c.issuance_id).where(
+            permits.c.namespace == namespace, permits.c.sha256 == key, permits.c.state == PayloadPermitState.ISSUING
+        )
+    ):
+        raise _Refused("issuing")
+    if conn.scalar(select(digests.c.sha256).where(digests.c.namespace == namespace, digests.c.sha256 == key)) is not None:
+        raise _Refused("digest")
+    try:
+        current = path.lstat()
+    except FileNotFoundError:
+        raise _Refused("file") from None
+    if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != (
+        staged.st_dev,
+        staged.st_ino,
+        staged.st_size,
+        staged.st_mtime_ns,
+    ):
+        raise _Refused("file")
+
+
+@contextmanager
+def _at_boundary(index: int, action: Callable[[], None]) -> Iterator[list[int]]:
+    """Run ``action`` once, before the sweep opens its transaction number ``index`` (from 0).
+
+    Every ledger transaction of the sweep opens through this one function, and
+    none is open when it is entered, so this steps a second connection between
+    any two of the sweep's commits.
+    """
+    opened = [0]
+    original = arbitration._transaction
+
+    @contextmanager
+    def counted(*args: Any, **kwargs: Any) -> Iterator[Connection]:
+        opened[0] += 1
+        if opened[0] == index + 1:
+            action()
+        with original(*args, **kwargs) as conn:
+            yield conn
+
+    with patch.object(arbitration, "_transaction", counted):
+        yield opened
+
+
+class LeftoverCases:
+    def test_leftover_file_and_temp_are_reported_then_removed(self, root: _Root) -> None:
+        key = _orphan(root.binding, b"written, never recorded")
+        temp = _orphan_temp(root.binding, key)
+        path = _file(root.binding, key)
+        with _aged():
+            report, _ = _run(root.db, root.binding, remove=False)
+            assert (report.leftovers, report.temps, report.removed, report.removed_temps) == (1, 1, 0, 0)
+            assert report.complete and path.exists() and temp.exists()
+            assert _digest(root.db, key) is None
+
+            totals, steps = _run(root.db, root.binding, remove=True)
+        assert (totals.leftovers, totals.removed, totals.removed_bytes) == (1, 1, len(b"written, never recorded"))
+        assert (totals.temps, totals.removed_temps) == (1, 1)
+        assert totals.complete and totals.exit_code == 0
+        assert [digest for step in steps for digest in step.removed] == [key]
+        assert not path.exists() and not temp.exists()
+        # The same records a purge makes: a reservation from ABSENT, a settled permit and a DELETED digest.
+        assert _digest(root.db, key) == ("DELETED", 1)
+        with root.db.connection() as conn:
+            assert conn.execute(select(reservations.c.origin, reservations.c.sha256)).all() == [("ABSENT", key)]
+            assert conn.execute(select(permits.c.state, permits.c.sha256)).all() == [("REMOVED", key)]
+            assert conn.execute(select(work.c.kind, work.c.state)).all() == [("RECONCILE", "COMPLETE")]
+            recorded = [json.loads(body) for body in conn.scalars(select(events.c.evidence_json).where(events.c.sha256 == key))]
+        actions = [body["action"] for body in recorded if "action" in body]
+        assert actions.count("reserve") == 1
+        temp_id = temp.name.split(".")[2]
+        assert sorted((body["action"], body["size"], body["temp_id"]) for body in recorded if "temp_id" in body) == [
+            ("orphan_temp_removed", 7, temp_id),
+            ("remove_orphan_temp", 7, temp_id),
+        ]
+
+        with _aged():
+            again, _ = _run(root.db, root.binding, remove=True)
+        assert (again.leftovers, again.temps, again.removed, again.removed_temps) == (0, 0, 0, 0) and again.complete
+
+    def test_report_changes_nothing(self, root: _Root, tmp_path: Path) -> None:
+        key = _orphan(root.binding, b"leftover")
+        _orphan_temp(root.binding, key)
+        (root.binding.root / "notes.txt").write_text("operator note")
+        rows, tree = _rows(root.db), _tree(root.binding.root)
+        with (
+            _aged(),
+            patch.object(os, "unlink", side_effect=AssertionError("a report must not unlink")),
+            patch.object(arbitration, "arbitrate", side_effect=AssertionError("a report must not take the purge lock")),
+        ):
+            totals, _ = _run(root.db, root.binding, remove=False)
+        assert (totals.leftovers, totals.temps, totals.unknown) == (1, 1, 1)
+        assert totals.complete and totals.exit_code == 0
+        assert _rows(root.db) == rows and _tree(root.binding.root) == tree
+
+    def test_registration_at_every_point_of_a_removal_keeps_the_file_or_is_refused(
+        self, root: _Root, store: LedgerStore, second: LandscapeDB
+    ) -> None:
+        """Step a second connection between every two commits of the sweep, in both orders.
+
+        Whenever the registration commits, the file must survive. Whenever the
+        sweep goes on to unlink, the registration must already have been refused.
+        """
+        outcomes: dict[bool, int] = {True: 0, False: 0}
+        index = 0
+        while True:
+            data = b"in flight %d" % index
+            key = _orphan(root.binding, data)
+            path = _file(root.binding, key)
+            staged = path.lstat()
+            registered: list[bool] = []
+            unlink = os.unlink
+
+            def register(key: str = key, staged: os.stat_result = staged, registered: list[bool] = registered) -> None:
+                registered.append(_register_as_a_run_would(second, root, key, staged))
+
+            def checked_unlink(
+                name: str,
+                *,
+                dir_fd: int,
+                key: str = key,
+                staged: os.stat_result = staged,
+                unlink: Callable[..., None] = unlink,
+            ) -> None:
+                if name == key:
+                    # At the unlink itself a registration cannot pass.
+                    assert _register_as_a_run_would(second, root, key, staged, commit=False) is False
+                unlink(name, dir_fd=dir_fd)
+
+            with _aged(), _at_boundary(index, register) as opened, patch.object(os, "unlink", side_effect=checked_unlink):
+                totals, _ = _run(root.db, root.binding, remove=True)
+            if not registered:
+                # The sweep finished in fewer transactions: every boundary has been stepped.
+                assert opened[0] <= index
+                assert not path.exists()
+                break
+            outcomes[registered[0]] += 1
+            if registered[0]:
+                assert path.read_bytes() == data, f"registered at boundary {index} and the file was removed"
+                assert _digest(root.db, key) == ("ACTIVE", 1)
+                with root.db.connection() as conn:
+                    assert has_live_sources_on(conn, root.binding, (key,))
+                assert totals.removed == 0
+            else:
+                assert not path.exists() and _digest(root.db, key) == ("DELETED", 1)
+                assert totals.removed == 1
+                assert _register_as_a_run_would(second, root, key, staged, commit=False) is False
+                if outcomes[False] == 1:
+                    # The refused writer writes again through the full protocol and gets a new incarnation.
+                    assert store.acquire(data, deadline=monotonic() + 10).members[0].incarnation == 2
+                    assert path.read_bytes() == data and _digest(root.db, key) == ("ACTIVE", 2)
+            index += 1
+        assert outcomes[True] >= 2 and outcomes[False] >= 2, outcomes
+
+    def test_sweep_waits_for_a_registration_that_holds_the_namespace_lock(self, root: _Root, second: LandscapeDB) -> None:
+        key = _orphan(root.binding, b"being registered")
+        path = _file(root.binding, key)
+        staged = path.lstat()
+        with _aged():
+            with second.write_connection() as conn:
+                _registration_checks(conn, root.binding, key, path, staged)
+                # The registration has passed its checks and has not committed.
+                totals, _ = _run(root.db, root.binding, remove=True)
+                assert totals.removed == 0 and not totals.complete and totals.exit_code == 1
+                assert path.read_bytes() == b"being registered"
+                claim_on(conn, root.binding, root.authority, attempt_id=uuid4().hex, members=(ClaimRequest(key, True),))
+            after, _ = _run(root.db, root.binding, remove=True)
+        assert (after.registered, after.leftovers, after.removed) == (1, 0, 0) and after.complete
+        assert path.read_bytes() == b"being registered" and _digest(root.db, key) == ("ACTIVE", 1)
+
+    def test_file_adopted_between_scan_and_decision_survives(self, root: _Root) -> None:
+        root.plant()
+        read_page = leftovers.LeftoverSweep._read_page
+
+        def adopt_after_listing(sweep: leftovers.LeftoverSweep) -> leftovers._Page:
+            page = read_page(sweep)
+            if page.leftovers:
+                assert page.leftovers == (KEY,)
+                assert root.claim().members[0].sha256 == KEY
+            return page
+
+        with _aged(), patch.object(leftovers.LeftoverSweep, "_read_page", adopt_after_listing):
+            totals, _ = _run(root.db, root.binding, remove=True)
+        assert (totals.leftovers, totals.now_referenced, totals.removed) == (1, 1, 0)
+        assert totals.complete, "a file a run recorded in time is not a failure"
+        assert root.path.read_bytes() == DATA and _digest(root.db, KEY) == ("ACTIVE", 1)
+        with root.db.connection() as conn:
+            assert conn.execute(select(reservations)).first() is None
+            assert conn.execute(select(permits)).first() is None
+            assert conn.execute(select(work.c.kind, work.c.state)).all() == [("RECONCILE", "WITHDRAWN")]
+
+    def test_file_written_again_between_listing_and_nomination_waits(self, root: _Root) -> None:
+        """A writer that installs the same bytes after the listing has a recent file and no ledger row yet."""
+        root.plant()
+        read_page = leftovers.LeftoverSweep._read_page
+        later = time.time() + 2 * HOUR
+
+        def install_after_listing(sweep: leftovers.LeftoverSweep) -> leftovers._Page:
+            page = read_page(sweep)
+            if page.leftovers:
+                assert page.leftovers == (KEY,)
+                fresh = root.path.with_name(f".{KEY}.{'0' * 32}.tmp")
+                fresh.write_bytes(DATA)
+                os.utime(fresh, (later, later))
+                os.replace(fresh, root.path)
+            return page
+
+        rows = _rows(root.db)
+        with (
+            patch.object(leftovers, "_wall_clock", lambda: later),
+            patch.object(leftovers.LeftoverSweep, "_read_page", install_after_listing),
+            patch.object(os, "unlink", side_effect=AssertionError("recent payload")),
+        ):
+            totals, _ = _run(root.db, root.binding, remove=True)
+        assert (totals.leftovers, totals.removed) == (1, 0) and totals.complete
+        assert root.path.read_bytes() == DATA and _digest(root.db, KEY) is None
+        after = _rows(root.db)
+        for table in ("payload_work", "payload_members", "payload_reservations", "payload_permits", "payload_digests"):
+            assert after[table] == rows[table], f"a file that is too recent is not nominated: {table}"
+
+    def test_referenced_file_is_never_nominated(self, root: _Root) -> None:
+        pending = root.claim()
+        proof = _verify(root, pending)
+        with root.db.write_connection() as conn:
+            seal_on(conn, root.binding, pending, verified=(proof,))
+        rows = _rows(root.db)
+        with _aged(), patch.object(os, "unlink", side_effect=AssertionError("referenced payload")):
+            totals, _ = _run(root.db, root.binding, remove=True)
+        assert (totals.listed, totals.registered, totals.leftovers, totals.removed) == (1, 1, 0, 0) and totals.complete
+        assert root.path.read_bytes() == DATA
+        after = _rows(root.db)
+        # Nothing is nominated, so no work, member, reservation or permit row exists to withdraw.
+        for table in ("payload_work", "payload_members", "payload_reservations", "payload_permits", "payload_digests", "payload_claims"):
+            assert after[table] == rows[table], table
+
+    def test_unknown_names_and_links_are_listed_and_left(self, root: _Root, tmp_path: Path) -> None:
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        target = outside / "kept.bin"
+        target.write_bytes(b"not in the payload folder")
+        binding = root.binding
+        shard = binding.root / KEY[:2]
+        shard.mkdir(mode=0o700)
+        linked = sha256(b"linked").hexdigest()
+        linked = KEY[:2] + linked[2:]
+        (shard / linked).symlink_to(target)
+        twice = KEY[:2] + sha256(b"two names").hexdigest()[2:]
+        (shard / twice).write_bytes(b"two names")
+        os.link(shard / twice, outside / "second-name")
+        (shard / f".{KEY}.{uuid4().hex}.tmp").symlink_to(target)
+        (shard / "README").write_text("unexpected")
+        (shard / (KEY[:2] + "f" * 62)).mkdir()
+        (binding.root / "notes.txt").write_text("operator note")
+        # A shard-shaped name that is a link to a folder outside, holding a canonical name.
+        elsewhere = outside / "ab"
+        elsewhere.mkdir()
+        foreign = "ab" + sha256(b"foreign").hexdigest()[2:]
+        (elsewhere / foreign).write_bytes(b"foreign")
+        (binding.root / "ab").symlink_to(elsewhere, target_is_directory=True)
+        tree, beyond = _tree(binding.root), _tree(outside)
+
+        with _aged():
+            report, steps = _run(root.db, binding, remove=False)
+            totals, _ = _run(root.db, binding, remove=True)
+        for result in (report, totals):
+            assert (result.leftovers, result.temps, result.removed, result.removed_temps) == (0, 0, 0, 0)
+            assert result.unknown == 7 and result.complete
+        names = {(entry.shard, entry.name) for step in steps for entry in step.unknown}
+        assert (None, "ab") in names and (None, "notes.txt") in names and (KEY[:2], linked) in names and (KEY[:2], twice) in names
+        assert _tree(binding.root) == tree and _tree(outside) == beyond
+        assert target.read_bytes() == b"not in the payload folder" and (elsewhere / foreign).read_bytes() == b"foreign"
+        with root.db.connection() as conn:
+            assert conn.execute(select(work)).first() is None
+
+    def test_recent_files_and_attributed_temps_are_left(self, root: _Root) -> None:
+        key = _orphan(root.binding, b"just written")
+        recent_temp = _orphan_temp(root.binding, key)
+        claimed = root.claim()
+        attributed = _temp(root, claimed)
+        attributed.parent.mkdir(mode=0o700, exist_ok=True)
+        attributed.write_bytes(b"a two-phase writer owns this")
+
+        # No clock patch: every file is seconds old.
+        totals, _ = _run(root.db, root.binding, remove=True)
+        assert (totals.young, totals.young_temps, totals.attributed_temps) == (1, 1, 1)
+        assert (totals.leftovers, totals.temps, totals.removed, totals.removed_temps) == (0, 0, 0, 0) and totals.complete
+        assert _file(root.binding, key).read_bytes() == b"just written" and recent_temp.exists() and attributed.exists()
+        assert _digest(root.db, key) is None
+
+        # Old enough: the leftover temp goes, the temp an acquisition names stays for its own disposition.
+        with _aged():
+            totals, _ = _run(root.db, root.binding, remove=True)
+        assert (totals.temps, totals.removed_temps, totals.attributed_temps) == (1, 1, 1)
+        assert not recent_temp.exists() and attributed.read_bytes() == b"a two-phase writer owns this"
+
+    def test_temp_that_an_acquisition_names_or_that_is_recent_is_kept(self, root: _Root) -> None:
+        """The decision is made again under the lock, whatever an earlier listing showed."""
+        key = sha256(b"late").hexdigest()
+        orphan = _orphan_temp(root.binding, key)
+        claimed = root.claim()
+        owned = _temp(root, claimed)
+        owned.parent.mkdir(mode=0o700, exist_ok=True)
+        owned.write_bytes(b"a two-phase writer owns this")
+        namespace = root.binding.namespace
+        with arbitration.arbitrate(
+            root.db, root.binding, LockMode.EXCLUSIVE, limits=_policy().arbitration, deadline=monotonic() + 10, owner_id="operator"
+        ) as scope:
+            local = _approval(root.db, root.binding).qualify(scope)
+
+            def clean(temp: effects.OrphanTemp, older_than: float) -> effects.TempResult:
+                return effects.cleanup_orphan_temp(scope, temp, older_than=older_than, operation_id="op", actor_id="operator", local=local)
+
+            unowned = effects.OrphanTemp(namespace=namespace, sha256=key, temp_id=orphan.name.split(".")[2])
+            named = effects.OrphanTemp(namespace=namespace, sha256=KEY, temp_id=owned.name.split(".")[2])
+            with patch.object(os, "unlink", side_effect=AssertionError("kept temp")):
+                assert clean(unowned, time.time() - HOUR) is effects.TempResult.RETAINED
+                assert clean(named, time.time() + HOUR) is effects.TempResult.RETAINED
+            assert orphan.exists() and owned.read_bytes() == b"a two-phase writer owns this"
+            with root.db.connection() as conn:
+                assert conn.execute(select(events).where(events.c.operation_id == "op")).first() is None
+            with pytest.raises(PayloadLedgerError, match="exact bound temporary payload"):
+                clean(replace(unowned, namespace="other"), time.time() + HOUR)
+            # Another file takes the name after the decision is recorded: it is kept, and the record says so.
+            insert = effects._insert_event_on
+
+            def record_then_replace(conn: Any, binding: Any, event_id: str, event: Any) -> None:
+                if "remove_orphan_temp" in event.evidence_json:
+                    orphan.unlink()
+                    orphan.write_bytes(b"another writer")
+                insert(conn, binding, event_id, event)
+
+            with patch.object(effects, "_insert_event_on", record_then_replace):
+                assert clean(unowned, time.time() + HOUR) is effects.TempResult.RETAINED
+            assert orphan.read_bytes() == b"another writer"
+            with root.db.connection() as conn:
+                kept = conn.scalars(select(events.c.evidence_json).where(events.c.operation_id == "op")).all()
+            assert sorted(json.loads(item)["action"] for item in kept) == ["orphan_temp_kept", "remove_orphan_temp"]
+            assert clean(unowned, time.time() + HOUR) is effects.TempResult.REMOVED
+            assert clean(unowned, time.time() + HOUR) is effects.TempResult.UNOBSERVED
+        assert not orphan.exists() and owned.exists()
+
+    @pytest.mark.parametrize("index", range(_KILL_POINTS))
+    def test_killed_removal_is_finished_or_reported_by_the_next_run(self, root: _Root, index: int) -> None:
+        """Kill a separate process before one of its ledger transactions, then run the command again."""
+        url = root.db.engine.url.render_as_string(hide_password=False)
+        key = _orphan(root.binding, b"killed")
+        path = _file(root.binding, key)
+        child = os.fork()
+        if child == 0:
+            # A separate process with its own connections. It never returns to pytest.
+            code = 99
+            try:
+                with LandscapeDB.from_url(url, create_tables=False) as db, _aged(), _at_boundary(index, lambda: os._exit(70)):
+                    _run(db, root.binding, remove=True)
+                code = 0
+            finally:
+                os._exit(code)
+        _, status = os.waitpid(child, 0)
+        code = os.waitstatus_to_exitcode(status)
+        assert code in (0, 70), f"the child failed: {code}"
+        if code == 0:
+            # The removal has fewer transactions than this. Every earlier point is another case.
+            assert index >= _KILL_POINTS - 8
+        with root.db.connection() as conn:
+            issued = conn.scalar(select(permits.c.state).where(permits.c.sha256 == key))
+        with _aged():
+            totals, _ = _run(root.db, root.binding, remove=True)
+        if issued == PayloadPermitState.ISSUING:
+            # The request was recorded and its outcome was not. Only the dead process knew whether it
+            # unlinked, so the next run reports the request and deletes nothing on a guess.
+            assert (totals.unresolved, totals.exit_code, totals.removed) == (1, 1, 0)
+            assert _digest(root.db, key) == ("DELETING", 1)
+        else:
+            assert not path.exists() and _digest(root.db, key) == ("DELETED", 1)
+            assert (totals.unresolved, totals.exit_code) == (0, 0) and totals.complete
+            with _aged():
+                again, _ = _run(root.db, root.binding, remove=True)
+            assert (again.removed, again.leftovers) == (0, 0) and again.complete
+
+    def test_kill_points_cover_every_transaction_of_a_removal(self, root: _Root) -> None:
+        _orphan(root.binding, b"killed")
+        with _aged(), _at_boundary(-1, lambda: None) as opened:
+            totals, _ = _run(root.db, root.binding, remove=True)
+        assert totals.removed == 1 and _KILL_POINTS - 8 < opened[0] < _KILL_POINTS, opened[0]
+
+    def test_large_folder_is_walked_in_bounded_pages(self, root: _Root) -> None:
+        pending = root.claim()
+        with root.db.write_connection() as conn:
+            seal_on(conn, root.binding, pending, verified=(_verify(root, pending),))
+        keys = {_orphan(root.binding, bytes([value])) for value in range(7)}
+        policy = replace(_policy(), page_size=3)
+        windows = executor.execute_reconcile_batch
+        opened: list[tuple[str, ...]] = []
+
+        def counted(*args: Any, candidates: tuple[str, ...], **kwargs: Any) -> executor.PurgeProgress:
+            opened.append(candidates)
+            return windows(*args, candidates=candidates, **kwargs)
+
+        with _aged(), patch.object(executor, "execute_reconcile_batch", counted):
+            totals, steps = _run(root.db, root.binding, remove=True, policy=policy)
+        assert all(step.listed <= 3 and len(step.leftovers) <= 3 for step in steps)
+        assert all(len(candidates) <= 3 for candidates in opened)
+        assert (totals.listed, totals.registered, totals.leftovers, totals.removed) == (8, 1, 7, 7) and totals.complete
+        assert all(not _file(root.binding, key).exists() for key in keys) and root.path.read_bytes() == DATA
+
+        opened.clear()
+        with _aged(), patch.object(executor, "execute_reconcile_batch", counted):
+            again, _ = _run(root.db, root.binding, remove=True, policy=policy)
+        # With nothing left over, the only ledger window is the one that looks for interrupted work.
+        assert opened == [()] and again.removed == 0 and again.complete
+
+    def test_stop_leaves_everything_for_the_next_run(self, root: _Root) -> None:
+        key = _orphan(root.binding, b"stopped")
+        temp = _orphan_temp(root.binding, key)
+        stop = Event()
+        stop.set()
+        with _aged():
+            totals, _ = _run(root.db, root.binding, remove=True, stop=stop)
+            assert not totals.complete and totals.exit_code == 1 and totals.removed == 0
+            assert _file(root.binding, key).exists() and temp.exists()
+            stop.clear()
+            totals, _ = _run(root.db, root.binding, remove=True, stop=stop)
+        assert totals.complete and (totals.removed, totals.removed_temps) == (1, 1)
+
+    def test_inputs_are_checked_before_the_folder_is_listed(self, root: _Root) -> None:
+        with patch.object(effects, "nominate") as listing:
+            with pytest.raises(PayloadLedgerError, match="at least one hour"):
+                leftovers.LeftoverSweep(root.db, root.binding, min_age_seconds=HOUR - 1, policy=_policy())
+            with pytest.raises(PayloadLedgerError, match="report has no actor"):
+                leftovers.LeftoverSweep(root.db, root.binding, min_age_seconds=HOUR, policy=_policy(), actor_id="operator")
+            with pytest.raises(PayloadLedgerError, match="external activation"):
+                leftovers.LeftoverSweep(
+                    root.db,
+                    root.binding,
+                    min_age_seconds=HOUR,
+                    policy=_policy(),
+                    actor_id="operator",
+                    qualification=replace(_approval(root.db, root.binding), activation_id=""),
+                )
+        listing.assert_not_called()
+
+
+class TestSQLiteLeftovers(LeftoverCases):
+    """Exercise the SQLite authority on local storage."""
