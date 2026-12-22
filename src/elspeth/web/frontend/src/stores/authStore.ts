@@ -14,11 +14,20 @@ const TOKEN_KEY = "auth_token";
 export const SESSION_EXPIRED_MESSAGE = "Your sign-in has expired. Sign in again to continue.";
 let pendingLogoutCleanup: Promise<void> | null = null;
 
+/** Only a 401 says that the server rejected the credential. A network error, a
+ *  restarting server or a proxy's own refusal says nothing about it. */
+function isCredentialRejected(err: unknown): boolean {
+  return (err as Partial<ApiError> | null)?.status === 401;
+}
+
 interface AuthState {
   token: string | null;
   user: UserProfile | null;
   loginError: string | null;
   isLoading: boolean;
+  /** True when `token` is kept but the server could neither confirm nor reject
+   *  it. Nobody is signed in (`user` is null); `loadFromStorage` tries again. */
+  signInUnconfirmed: boolean;
 
   login: (username: string, password: string) => Promise<boolean>;
   loginWithToken: (token: string) => Promise<void>;
@@ -27,11 +36,20 @@ interface AuthState {
   loadFromStorage: () => Promise<void>;
 }
 
+/** Keep the stored token after a check that the server did not answer. The
+ *  caller has established that its generation is still current. */
+function keepUnconfirmedSignIn(): void {
+  usePreferencesStore.getState().reset();
+  usePluginCatalogStore.getState().clear();
+  useAuthStore.setState({ user: null, loginError: null, isLoading: false, signInUnconfirmed: true });
+}
+
 export const useAuthStore = create<AuthState>((set) => ({
   token: null,
   user: null,
   loginError: null,
   isLoading: true, // starts true; loadFromStorage resolves it
+  signInUnconfirmed: false,
 
   async login(username: string, password: string) {
     const generation = advanceAuthGeneration();
@@ -49,10 +67,12 @@ export const useAuthStore = create<AuthState>((set) => ({
     // Returns true on success so the form can clear only the password
     // (never the username) after a failed attempt.
     set({ loginError: null });
+    let tokenIssued = false;
     try {
       const { access_token } = await api.login(username, password);
       if (!isCurrentAuthGeneration(generation)) return false;
       localStorage.setItem(TOKEN_KEY, access_token);
+      tokenIssued = true;
       set({ token: access_token, user: null });
 
       const user = await api.fetchCurrentUser({ logoutOnUnauthorized: false });
@@ -70,7 +90,7 @@ export const useAuthStore = create<AuthState>((set) => ({
       if (!isCurrentAuthGeneration(generation)) return false;
       usePluginCatalogStore.getState().clear();
       usePreferencesStore.getState().bindPrincipal(user.user_id, config.provider);
-      set({ user, isLoading: false });
+      set({ user, isLoading: false, signInUnconfirmed: false });
       const { useSessionStore } = await import("./sessionStore");
       if (!isCurrentAuthGeneration(generation)) return false;
       const activeSessionId = useSessionStore.getState().activeSessionId;
@@ -79,12 +99,16 @@ export const useAuthStore = create<AuthState>((set) => ({
       return true;
     } catch (err) {
       if (!isCurrentAuthGeneration(generation)) return false;
+      if (tokenIssued && !isCredentialRejected(err)) {
+        keepUnconfirmedSignIn();
+        return false;
+      }
       const apiErr = err as ApiError;
       const message =
         apiErr.status === 401
           ? "Invalid username or password."
           : apiErr.detail ?? "Login failed. Please try again.";
-      set({ token: null, user: null, loginError: message, isLoading: false });
+      set({ token: null, user: null, loginError: message, isLoading: false, signInUnconfirmed: false });
       usePluginCatalogStore.getState().clear();
       localStorage.removeItem(TOKEN_KEY);
       return false;
@@ -98,7 +122,7 @@ export const useAuthStore = create<AuthState>((set) => ({
     if (!isCurrentAuthGeneration(generation)) return;
     usePluginCatalogStore.getState().clear();
     localStorage.setItem(TOKEN_KEY, token);
-    set({ token, user: null, loginError: null, isLoading: true });
+    set({ token, user: null, loginError: null, isLoading: true, signInUnconfirmed: false });
     try {
       const user = await api.fetchCurrentUser({ logoutOnUnauthorized: false });
       if (!isCurrentAuthGeneration(generation)) return;
@@ -114,14 +138,18 @@ export const useAuthStore = create<AuthState>((set) => ({
       authenticateComposerCustody(nextScope);
       if (!isCurrentAuthGeneration(generation)) return;
       usePreferencesStore.getState().bindPrincipal(user.user_id, config.provider);
-      set({ user, isLoading: false });
+      set({ user, isLoading: false, signInUnconfirmed: false });
       const { useSessionStore } = await import("./sessionStore");
       if (!isCurrentAuthGeneration(generation)) return;
       const activeSessionId = useSessionStore.getState().activeSessionId;
       if (activeSessionId !== null) void useSessionStore.getState().resumeComposerOperation(activeSessionId);
       void useSessionStore.getState().reconcileInactiveComposerCustody();
-    } catch {
+    } catch (err) {
       if (!isCurrentAuthGeneration(generation)) return;
+      if (!isCredentialRejected(err)) {
+        keepUnconfirmedSignIn();
+        return;
+      }
       set({
         token: null,
         user: null,
@@ -179,7 +207,7 @@ export const useAuthStore = create<AuthState>((set) => ({
     pendingLogoutCleanup = cleanup;
     localStorage.removeItem(TOKEN_KEY);
     usePluginCatalogStore.getState().clear();
-    set({ token: null, user: null, loginError: options?.expired === true ? SESSION_EXPIRED_MESSAGE : null, isLoading: false });
+    set({ token: null, user: null, loginError: options?.expired === true ? SESSION_EXPIRED_MESSAGE : null, isLoading: false, signInUnconfirmed: false });
     await cleanup;
     if (pendingLogoutCleanup === cleanup) pendingLogoutCleanup = null;
   },
@@ -193,7 +221,8 @@ export const useAuthStore = create<AuthState>((set) => ({
     if (!token) {
       usePluginCatalogStore.getState().clear();
       usePreferencesStore.getState().reset();
-      set({ isLoading: false });
+      // A retry can find that another tab signed out: drop the kept token too.
+      set((state) => ({ isLoading: false, signInUnconfirmed: false, ...(state.signInUnconfirmed ? { token: null } : {}) }));
       return;
     }
     set({ token, user: null });
@@ -213,7 +242,7 @@ export const useAuthStore = create<AuthState>((set) => ({
       authenticateComposerCustody(nextScope);
       if (!isCurrentAuthGeneration(generation)) return;
       usePreferencesStore.getState().bindPrincipal(user.user_id, config.provider);
-      set({ user, isLoading: false });
+      set({ user, isLoading: false, signInUnconfirmed: false });
       const { useSessionStore } = await import("./sessionStore");
       if (!isCurrentAuthGeneration(generation)) return;
       const activeSessionId = useSessionStore.getState().activeSessionId;
@@ -221,12 +250,14 @@ export const useAuthStore = create<AuthState>((set) => ({
       void useSessionStore.getState().reconcileInactiveComposerCustody();
     } catch (err) {
       if (!isCurrentAuthGeneration(generation)) return;
+      if (!isCredentialRejected(err)) {
+        keepUnconfirmedSignIn();
+        return;
+      }
       // Token invalid or expired -- clear it
       localStorage.removeItem(TOKEN_KEY);
       usePreferencesStore.getState().reset();
-      // Only a server rejection says the stored sign-in expired.
-      const expired = (err as Partial<ApiError> | null)?.status === 401;
-      set({ token: null, user: null, isLoading: false, ...(expired ? { loginError: SESSION_EXPIRED_MESSAGE } : {}) });
+      set({ token: null, user: null, isLoading: false, loginError: SESSION_EXPIRED_MESSAGE, signInUnconfirmed: false });
     }
   },
 }));
