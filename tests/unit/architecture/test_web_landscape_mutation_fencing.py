@@ -1265,7 +1265,7 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 245
 # verdict transaction.
 # Preserve the recorded reason at both aggregation writers, journal the
 # decision at both parking paths and bind the original quarantine reason.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "fd4a309e3443e7a131aaaa2beb1756984d9f3cc0a0098ea8645da813895898ec"
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "0e746ab8a3da8d59aa99488fbd70bb7c2d5810332e4296540b38c411ab7466bf"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -10976,7 +10976,7 @@ def _reserve_local_owner_call_receipts(units):
 
 _reserve_SINK_OWNER_DIGESTS = {
     "RecorderFactory": "d352f6b584213b95e54b12b9648fad48d4d78ce3e1c11854a33691a1b6afabd9",
-    "ExecutionRepository": "153b5d4f708ac5a903b2857239d60dfc084d891d820bdc692da33b1b2abbc37e",
+    "ExecutionRepository": "020529767609e30d4ead2d659e2b7a8150c61c1c2bd9c9a9503f2e94f78509ca",
     "SinkEffectRepository": "40d004f6f34f0ee76106cdb65f93a84920eeb27a44c7b18a089c99ac2f0d4c7b",
     "SinkEffectReservation": "23147e906e2d92b873262a1ed72e7fe34b4cda750865f4b028e19a633f4279f9",
     "SinkEffectCoordinator": "e2fc36308cfdaff18cef0f7e40d36819ab54da0706a5e134303558fa9de2e396",

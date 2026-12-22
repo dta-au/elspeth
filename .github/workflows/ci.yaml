@@ -261,7 +261,7 @@ jobs:
         working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
           PYTHONPATH=elspeth-lints/src uv run python -m elspeth_lints.core.cli check \
-            --rules audit_evidence.nominal_base,audit_evidence.tier_1_decoration,audit_evidence.guard_symmetry,audit_evidence.gve_attribution \
+            --rules audit_evidence.nominal_base,audit_evidence.tier_1_decoration,audit_evidence.guard_symmetry,audit_evidence.gve_attribution,audit_evidence.bounded_transform \
             --root src/elspeth
 
       - name: Run composer elspeth-lints rules
@@ -364,7 +364,7 @@ jobs:
         run: |
           set +e
           PYTHONPATH=elspeth-lints/src uv run python -m elspeth_lints.core.cli check \
-            --rules audit_evidence.nominal_base,audit_evidence.tier_1_decoration,audit_evidence.guard_symmetry,audit_evidence.gve_attribution \
+            --rules audit_evidence.nominal_base,audit_evidence.tier_1_decoration,audit_evidence.guard_symmetry,audit_evidence.gve_attribution,audit_evidence.bounded_transform \
             --root src/elspeth \
             --format sarif > elspeth-lints-audit-evidence.sarif
           status=$?

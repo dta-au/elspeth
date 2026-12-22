@@ -231,6 +231,23 @@ or an image.
   hashes can differ and remain unchanged. An `expand_width_exceeded`
   refusal still hashes the Python rendering of the reason. It has no
   transform error row to compare.
+- **Review the size of transform diagnostics.** One error reason, one
+  success reason and one completion context may each hold 1 MiB of ordinary
+  detail. In an error reason above that, `budget` markers replace the largest
+  top-level values until the rest fits. A single text above 256 KiB is also
+  replaced by a marker. A success reason or context above the limit now fails
+  that row, batch or group through its error route, and the run continues. The
+  context of an error is replaced by a note instead, so the error keeps its
+  cause. An aggregation stores its own context, so it does not check the one
+  its transform returns. These lists do not count
+  toward the limit and are stored in full: the missing fields of a JSON
+  expansion, the colliding fields of a JSON or CSV expansion, field changes
+  that name fields of the row, unscanned field warnings, quarantined batch
+  positions, rejected LLM attempts and pagination pages.
+- **Read omission counts in batch diagnostics.** The shipped batch transforms
+  store at most 512 `row_errors` and report the rest in `row_errors_omitted`.
+  Other sampled lists use the same `_omitted` suffix. A configured baseline
+  label above 200 characters is cut in the error, with a note of its length.
 - **Check custom transform error details.** Return a dictionary with string
   keys and a valid `reason`. Use dictionaries for nested mappings and
   materialize set views such as `dict.keys()` as lists. The root fields

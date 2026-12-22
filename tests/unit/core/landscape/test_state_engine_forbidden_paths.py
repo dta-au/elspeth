@@ -1518,7 +1518,7 @@ def test_f10_aggregation_result_requires_current_leader(harness: _Harness, stale
                 members=members,
                 expansion_parent_token_id=None,
                 duration_ms=1.0,
-                success_reason=None,
+                success_reason_json=None,
                 context_after=context,
             )
         assert raised.value.verb == "complete_aggregation_result"
@@ -1537,7 +1537,7 @@ def test_f10_aggregation_result_requires_current_leader(harness: _Harness, stale
             members=members,
             expansion_parent_token_id=None,
             duration_ms=1.0,
-            success_reason=None,
+            success_reason_json=None,
             context_after=context,
         )
         assert receipt.batch_id == batch.batch_id

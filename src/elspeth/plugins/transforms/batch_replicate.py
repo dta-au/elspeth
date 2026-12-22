@@ -21,6 +21,7 @@ from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.credential_material import DEFAULT_CREDENTIAL_TRAVERSAL_POLICY
 from elspeth.contracts.errors import TransformErrorReason, TransformSuccessReason
+from elspeth.contracts.evidence_excerpt import evidence_count, evidence_field, evidence_index, evidence_type
 from elspeth.contracts.field_collision import detect_field_collisions
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition
@@ -134,7 +135,7 @@ class BatchReplicate(BaseTransform):
     name = "batch_replicate"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:e14b4a0ce1b5aa4b"
+    source_file_hash: str | None = "sha256:0684392d43586e5a"
     config_model = BatchReplicateConfig
     is_batch_aware = True  # CRITICAL: Engine buffers rows for batch processing
     # Not passthrough-capable: each row asks for its own number of copies.
@@ -332,7 +333,7 @@ class BatchReplicate(BaseTransform):
                             field=self._copies_field,
                             row_index=row_index,
                             expected="int",
-                            found=type(raw_copies).__name__,
+                            found=evidence_type(raw_copies),
                         ).as_reason(),
                         retryable=False,
                     )
@@ -371,18 +372,18 @@ class BatchReplicate(BaseTransform):
         # The engine needs every index for member disposition and recovery.
         # Only diagnostic details share the scrubber's width limit. Never
         # include the copies value or the original row in those details.
-        count = len(quarantined_indices)
+        count = evidence_count(len(quarantined_indices))
         limit = DEFAULT_CREDENTIAL_TRAVERSAL_POLICY.max_width
         diagnostic_indices = islice(quarantined_indices, limit)
         if not valid_rows:
             reason: TransformErrorReason = {
                 "reason": "all_rows_failed",
                 "error": f"All {count} rows quarantined: invalid copies values",
-                "batch_size": len(rows),
-                "row_errors": [{"row_index": index, "reason": "invalid_copies"} for index in diagnostic_indices],
+                "batch_size": evidence_count(len(rows)),
+                "row_errors": [{"row_index": evidence_index(index), "reason": "invalid_copies"} for index in diagnostic_indices],
             }
             if count > limit:
-                reason["row_errors_omitted"] = count - limit
+                reason["row_errors_omitted"] = evidence_count(count - limit)
             return TransformResult.error(reason, retryable=False)
 
         # Build the emitted contract from rows that actually produced output.
@@ -422,15 +423,17 @@ class BatchReplicate(BaseTransform):
             "fields_added": [COPY_INDEX_FIELD] if self._include_copy_index else [],
         }
         if quarantined_indices:
+            diagnostic_field = evidence_field(self._copies_field)
             success_reason["metadata"] = {
                 "quarantined_count": count,
                 "quarantined": [
-                    {"reason": "invalid_copies", "field": self._copies_field, "row_index": index} for index in diagnostic_indices
+                    {"reason": "invalid_copies", "field": diagnostic_field, "row_index": evidence_index(index)}
+                    for index in diagnostic_indices
                 ],
                 "quarantined_indices": quarantined_indices,
             }
             if count > limit:
-                success_reason["metadata"]["quarantined_omitted"] = count - limit
+                success_reason["metadata"]["quarantined_omitted"] = evidence_count(count - limit)
 
         # Return only valid replicated rows — quarantined rows are in success_reason
         return TransformResult.success_multi(

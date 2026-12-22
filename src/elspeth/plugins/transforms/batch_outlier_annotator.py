@@ -12,7 +12,8 @@ from pydantic import Field, field_validator, model_validator
 from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.emitted_option import EmittedToOutput
-from elspeth.contracts.errors import RowErrorEntry, TransformErrorReason
+from elspeth.contracts.errors import TransformErrorReason
+from elspeth.contracts.evidence_excerpt import evidence_count, evidence_type
 from elspeth.contracts.field_collision import detect_field_collisions
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
@@ -20,7 +21,7 @@ from elspeth.contracts.schema_contract import FieldContract, PipelineRow, Schema
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.config_base import PluginConfigError, TransformDataConfig
 from elspeth.plugins.infrastructure.results import TransformResult
-from elspeth.plugins.transforms._batch_row_types import MAX_BATCH_ROWS, BatchRowFieldCollisionError, BatchRowTypeError
+from elspeth.plugins.transforms._batch_row_types import MAX_BATCH_ROWS, BatchRowFieldCollisionError, BatchRowTypeError, attach_row_errors
 
 type BatchOutlierAnnotationRow = dict[str, object]
 
@@ -176,7 +177,7 @@ class BatchOutlierAnnotator(BaseTransform):
     name = "batch_outlier_annotator"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:332f3cfb6500f2d7"
+    source_file_hash: str | None = "sha256:4dc1dbc5a6bc33dc"
     config_model = BatchOutlierAnnotatorConfig
     is_batch_aware = True
     max_batch_rows: int = MAX_BATCH_ROWS
@@ -377,12 +378,12 @@ class BatchOutlierAnnotator(BaseTransform):
             # No coercion: a str that is not a number is not a number. A
             # present wrong-typed value fails the WHOLE batch (the None and
             # non-finite branches either side keep skip-and-report).
-            if type(raw_value) not in (int, float):
+            if type(raw_value) is not int and type(raw_value) is not float:
                 raise BatchRowTypeError(
                     field=self._value_field,
                     row_index=row_index,
                     expected="numeric (int or float)",
-                    found=type(raw_value).__name__,
+                    found=evidence_type(raw_value),
                 )
 
             if type(raw_value) is float and not math.isfinite(raw_value):
@@ -400,19 +401,14 @@ class BatchOutlierAnnotator(BaseTransform):
         missing_indices: tuple[int, ...],
         non_finite_indices: tuple[int, ...],
     ) -> TransformResult:
-        row_errors: list[RowErrorEntry] = []
-        for row_index in missing_indices:
-            row_errors.append({"row_index": row_index, "reason": "missing_value"})
-        for row_index in non_finite_indices:
-            row_errors.append({"row_index": row_index, "reason": "non_finite_value"})
         reason: TransformErrorReason = {
             "reason": "validation_failed",
             "cause": "no_finite_values",
-            "batch_size": batch_size,
+            "batch_size": evidence_count(batch_size),
             "valid_count": 0,
-            "skipped_count": len(missing_indices) + len(non_finite_indices),
-            "row_errors": row_errors,
+            "skipped_count": evidence_count(len(missing_indices) + len(non_finite_indices)),
         }
+        attach_row_errors(reason, ("missing_value", missing_indices), ("non_finite_value", non_finite_indices))
         return TransformResult.error(reason, retryable=False)
 
     @staticmethod
@@ -434,8 +430,8 @@ class BatchOutlierAnnotator(BaseTransform):
         reason: TransformErrorReason = {
             "reason": "float_overflow",
             "operation": operation or "outlier_annotation",
-            "batch_size": batch_size,
-            "valid_count": valid_count,
+            "batch_size": evidence_count(batch_size),
+            "valid_count": evidence_count(valid_count),
         }
         return TransformResult.error(reason, retryable=False)
 
@@ -444,8 +440,8 @@ class BatchOutlierAnnotator(BaseTransform):
         reason: TransformErrorReason = {
             "reason": "validation_failed",
             "cause": "batch_too_large",
-            "batch_size": batch_size,
-            "expected": f"at most {max_batch_rows} rows",
+            "batch_size": evidence_count(batch_size),
+            "expected": f"at most {evidence_count(max_batch_rows)} rows",
         }
         return TransformResult.error(reason, retryable=False)
 

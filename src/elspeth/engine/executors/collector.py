@@ -45,7 +45,6 @@ from elspeth.core.config import CollectorSettings, ScopeSettings
 from elspeth.core.landscape.collector_group_failure_holds import collector_group_failure_hold_error
 from elspeth.core.landscape.data_flow.serialization import record_transform_reason
 from elspeth.core.landscape.data_flow_repository import DataFlowRepository
-from elspeth.core.landscape.execution.node_states import serialize_completion_metadata
 from elspeth.core.landscape.execution_repository import ExecutionRepository
 from elspeth.engine._error_hash import compute_error_hash
 from elspeth.engine.admission import AdmissionPermit, admit_work, shutdown_requested
@@ -57,6 +56,7 @@ from elspeth.engine.executors.batch_contract_validation import (
     validate_success_outputs,
 )
 from elspeth.engine.executors.batch_violation_outcomes import record_batch_violation_failures
+from elspeth.engine.executors.evidence_limit import require_bounded_evidence
 from elspeth.engine.executors.non_canonical_output import non_canonical_output_violation
 from elspeth.engine.executors.payload_scope import payload_row_scope
 from elspeth.engine.executors.state_guard import NodeStateGuard, render_exception_message
@@ -1287,6 +1287,18 @@ class CollectorExecutor:
                             result=result,
                             exc=exc,
                         ) from exc
+                # The plugin's success reason and context go through the
+                # persistence layer's own validator and serialiser HERE, before
+                # the verdict writes, the release and the member-hold
+                # completions below: a value the audit write refuses then
+                # raises with no side effect (the guard auto-fails this
+                # attempt and the group stays installed, as after a plugin
+                # exception), and the flush state persists exactly these
+                # serialised bytes rather than serialising a second time. Too
+                # much evidence is a contract violation and fails the group.
+                flush_metadata = require_bounded_evidence(
+                    result, producer=f"Collector transform '{transform.name}'", input_rows=pipeline_rows
+                )
             except BatchDeclaredInputFieldsViolation as input_violation:
                 # Tier 1 (a required field the build proved present is missing,
                 # or a contract lost a field its payload carries): the run ends,
@@ -1350,14 +1362,6 @@ class CollectorExecutor:
                         f"Collector transform '{transform.name}' returned error but reason is None. "
                         'Use TransformResult.error({"reason": "...", ...}) to create error results.'
                     )
-                # The returned error's post-execution context goes through the
-                # same serialiser as the success path, BEFORE the verdict
-                # writes: a context the audit write refuses raises before any
-                # verdict write (a plugin bug, as on the success path); the
-                # guard auto-fails this attempt and the group stays installed
-                # with every hold OPEN. A FAILED state never carries a success
-                # reason.
-                error_metadata = serialize_completion_metadata(success_reason=None, context_after=result.context_after)
                 return self._fail_group_after_flush(
                     collector_name,
                     key,
@@ -1373,17 +1377,9 @@ class CollectorExecutor:
                         phase="collector_flush",
                     ),
                     flush_duration_ms=(self._clock.monotonic() - now) * 1000,
-                    flush_metadata=error_metadata,
+                    flush_metadata=flush_metadata,
                 )
 
-            # The plugin's success reason and context go through the
-            # persistence layer's own validator and serialiser HERE, before the
-            # release and the member-hold completions below: a value the audit
-            # write refuses then raises with no side effect (the guard
-            # auto-fails this attempt and the group stays installed, as after a
-            # plugin exception), and the flush state persists exactly these
-            # serialised bytes rather than serialising a second time.
-            flush_metadata = serialize_completion_metadata(success_reason=result.success_reason, context_after=result.context_after)
             output_rows: tuple[PipelineRow, ...] = (result.row,) if result.row is not None else tuple(result.rows or ())
             quarantined = validated_quarantined_indices(result, buffered_token_count=len(members), aggregation_name=collector_name)
             surviving = tuple(entry for index, entry in enumerate(entries) if index not in quarantined)
