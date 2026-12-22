@@ -309,6 +309,19 @@ def test_published_item_whose_evidence_is_lost_is_damage(run: _Run, step: str, l
         assert conn.execute(select(payload_audit_events_table).where(refused)).all() == []
 
 
+def test_published_item_never_decides_its_malformed_reference_again(run: _Run) -> None:
+    """The value itself shows the defect, so the item continues, but only its first commit may record a decision."""
+    item = _enqueue(run.scheduler, run.member, ref="bad-ref")
+    refused = payload_audit_events_table.c.operation_id.startswith("refuse:")
+    with run.store.db.write_connection() as conn:
+        conn.exec_driver_sql("DROP TRIGGER trg_payload_audit_events_delete")
+        assert conn.execute(payload_audit_events_table.delete().where(refused)).rowcount == 1
+    claimed = run.cold_scheduler().claim_ready(member_token=run.member, lease_owner=run.member.worker_id, lease_seconds=60)
+    assert claimed is not None and claimed.work_item_id == item.work_item_id
+    with run.store.db.read_only_connection() as conn:
+        assert conn.execute(select(payload_audit_events_table).where(refused)).all() == []
+
+
 def test_blocked_hold_publishes_post_traversal_payload_at_actual_barrier(run: _Run) -> None:
     item = _block(run)
     assert item.status is TokenWorkStatus.BLOCKED

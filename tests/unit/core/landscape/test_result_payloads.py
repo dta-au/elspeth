@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -27,7 +28,7 @@ from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import AggregationMemberAction
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.node_state_context import AggregationFlushContext
-from elspeth.contracts.payload_identity import PayloadAuthorityError
+from elspeth.contracts.payload_identity import PayloadAuthorityError, PayloadUnregisteredError
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.contracts.sink_effects import (
@@ -54,6 +55,7 @@ from elspeth.core.landscape.execution.batches import add_batch_member_guarded
 from elspeth.core.landscape.execution.sink_effect_identity import resolve_sink_effect_members
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
+from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import (
     aggregation_result_outputs_table,
     aggregation_results_table,
@@ -541,3 +543,34 @@ class ResultPayloadCases:
 
 class TestSQLiteResults(ResultPayloadCases):
     """File-backed SQLite with actual payload bindings."""
+
+    def test_repeated_batch_never_replaces_a_lost_decision_with_a_members(self, writer: _Writer) -> None:
+        """The first commit continued the member's refusal under the output's own row. Its loss is damage."""
+        absent = sha256(b"never registered").hexdigest()
+        writer.factory.scheduler.enqueue_ready(
+            member_token=writer.leader.membership,
+            token_id="tok-1",
+            row_id="row-1",
+            node_id="reader",
+            step_index=2,
+            ingest_sequence=1,
+            row_payload_json=TokenSchedulerRepository.serialize_row_payload(PipelineRow({"blob_ref": absent}, _CONTRACT)),
+        )
+        writer.start_batch()
+        writer.complete(writer.factory, absent)
+        writer.complete(writer.resume(), absent)
+        events = payload_audit_events_table
+
+        def decided() -> dict[str, str]:
+            with writer.db.read_only_connection() as conn:
+                found = conn.execute(select(events.c.event_id, events.c.evidence_json).where(events.c.operation_id.startswith("refuse:")))
+                return {json.loads(row.evidence_json)["row_id"]: row.event_id for row in found}
+
+        before = decided()
+        assert before.keys() == {"row-0", "row-1"}
+        with writer.db.write_connection() as conn:
+            conn.exec_driver_sql("DROP TRIGGER trg_payload_audit_events_delete")
+            assert conn.execute(events.delete().where(events.c.event_id == before["row-0"])).rowcount == 1
+        with pytest.raises(PayloadUnregisteredError):
+            writer.complete(writer.resume(), absent)
+        assert decided().keys() == {"row-1"}

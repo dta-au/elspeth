@@ -134,6 +134,20 @@ def assign_plugin_node_ids(
         sink.node_id = sink_id_map[sink_name_typed]
 
 
+def collector_transforms(graph: ExecutionGraph) -> tuple[RowPlugin, ...]:
+    """Return the plugins that close expanded groups, each with its graph node ID.
+
+    A collector's plugin is a transform instance that the graph holds. It is
+    not in ``PipelineConfig.transforms``, because no row is routed to it by
+    position. The run still owes it the lifecycle of any other transform.
+    """
+    node_ids = graph.get_collector_id_map()
+    transforms = graph.get_collector_transform_map()
+    for name, transform in transforms.items():
+        transform.node_id = node_ids[name]
+    return tuple(transforms.values())
+
+
 def build_source_id_map(graph: ExecutionGraph) -> dict[str, NodeID]:
     """Source-name -> source-node-id map from the graph's source nodes.
 
