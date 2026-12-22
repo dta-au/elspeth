@@ -5,8 +5,10 @@ Tests that CLI resume properly validates output target schema compatibility
 before proceeding with resume operations. This prevents data corruption from
 schema drift (P1-2026-01-21-csvsink-append-schema-mismatch).
 
-The validation happens AFTER configure_for_resume() but BEFORE any writes,
-ensuring fail-fast behavior when schemas don't match.
+These tests call ``validate_output_target()`` on the sink directly. The
+command line applies that check only to a sink the user configured to append
+(tests/integration/cli/test_resume_output_content.py): a write-mode sink
+rebuilds its output and never reads the file that was there before.
 """
 
 import csv
@@ -239,10 +241,10 @@ class TestJSONLSinkResumeSchemaValidation:
 
 
 class TestResumeSchemaValidationOrder:
-    """Tests verifying validation happens after configure_for_resume."""
+    """Tests verifying validation after configure_for_resume."""
 
     def test_validation_uses_configured_mode(self, tmp_path: Path):
-        """Validation should use the mode set by configure_for_resume."""
+        """configure_for_resume keeps the configured mode (it used to switch to append)."""
         csv_path = tmp_path / "output.csv"
 
         # Create CSV with matching headers
@@ -265,9 +267,8 @@ class TestResumeSchemaValidationOrder:
 
         # Simulate CLI flow
         sink.configure_for_resume()
-        assert sink._mode == "append"
+        assert sink._mode == "write"
 
-        # Validation should work with append mode
         validation = sink.validate_output_target()
         assert validation.valid is True
 

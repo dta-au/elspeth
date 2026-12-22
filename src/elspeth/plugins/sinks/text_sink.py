@@ -82,7 +82,7 @@ class TextSink(BaseSink):
     name = "text"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:ae7267acdd4eb477"
+    source_file_hash: str | None = "sha256:6c2dee038a005f2d"
     config_model = TextSinkConfig
     supports_resume = True
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
@@ -130,12 +130,11 @@ class TextSink(BaseSink):
         *,
         purpose: SinkEffectExecutionPurpose,
     ) -> ResolvedSinkEffectMode | None:
+        # Every purpose runs the configured mode. A resumed run does too: the
+        # effect chain in the Landscape carries the rows this run already
+        # delivered, so resume never needs "append".
+        del purpose
         cfg = TextSinkConfig.from_dict(dict(config), plugin_name=cls.name)
-        if purpose is SinkEffectExecutionPurpose.RESUME:
-            # configure_for_resume() switches the live sink to canonical
-            # append before admission is issued; the resolved mode must claim
-            # the mode resume actually executes (elspeth-fc9906e398).
-            return ResolvedSinkEffectMode("append")
         return ResolvedSinkEffectMode(cfg.mode)
 
     def __init__(self, config: dict[str, Any]) -> None:
@@ -157,9 +156,11 @@ class TextSink(BaseSink):
         self.declared_required_fields = self._schema_config.get_effective_required_fields() | {self._field}
 
     def configure_for_resume(self) -> None:
-        """Switch a configured write sink to canonical append mode."""
-        self._mode = "append"
-        self._collision_policy = "append_or_create"
+        """Configure text sink for resume: nothing to switch.
+
+        A resumed run keeps the configured mode and collision policy; the
+        rows this run already delivered come back from its effect chain.
+        """
 
     def validate_output_target(self) -> OutputValidationResult:
         """Validate that an existing target is canonical for safe append."""

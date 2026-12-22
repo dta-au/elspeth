@@ -218,7 +218,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
     name = "csv"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:38d72b2c1b309592"
+    source_file_hash: str | None = "sha256:5475acba40292443"
     config_model = CSVSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -256,11 +256,9 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
         cfg = CSVSinkConfig.from_dict(dict(config), plugin_name=cls.name)
         if purpose is SinkEffectExecutionPurpose.AUDIT_EXPORT:
             cls._validate_audit_export_config(cfg)
-        if purpose is SinkEffectExecutionPurpose.RESUME:
-            # configure_for_resume() switches the live sink to canonical
-            # append before admission is issued; the resolved mode must claim
-            # the mode resume actually executes (elspeth-fc9906e398).
-            return ResolvedSinkEffectMode("append")
+        # Every purpose but the audit export runs the configured mode. A
+        # resumed run does too: the effect chain in the Landscape carries the
+        # rows this run already delivered, so resume never needs "append".
         return ResolvedSinkEffectMode(cfg.mode)
 
     @classmethod
@@ -300,7 +298,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
 
     # determinism inherited from BaseSink (IO_WRITE)
 
-    # Resume capability: CSV can append to existing files
+    # The command line resumes a CSV output in its configured mode.
     supports_resume: bool = True
     _collision_policy: OutputCollisionPolicy | None
 
@@ -322,13 +320,14 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
         return (*_AUDIT_CONTEXT_FIELDS, "error_reason") if self._include_error_reason else _AUDIT_CONTEXT_FIELDS
 
     def configure_for_resume(self) -> None:
-        """Configure CSV sink for resume mode.
+        """Configure CSV sink for resume: nothing to switch.
 
-        Switches from truncate mode to append mode so resume operations
-        add to existing output instead of overwriting.
+        A resumed run keeps the configured mode and collision policy. The
+        rows this run already delivered come back from its effect chain, so
+        a write-mode sink rebuilds exactly this run's rows and an append-mode
+        sink keeps the earlier content once. Switching a write-mode sink to
+        append here would keep another run's bytes under this run's rows.
         """
-        self._mode = "append"
-        self._collision_policy = "append_or_create"
 
     def validate_output_target(self) -> OutputValidationResult:
         """Validate existing CSV file headers against configured schema.

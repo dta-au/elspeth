@@ -1148,18 +1148,19 @@ def _preflight_execution_sinks(
 
 
 def _configure_execution_sinks_for_resume(execution_sinks: Mapping[str, SinkProtocol]) -> None:
-    """Switch live execution sinks to their resume (append) mode.
+    """Refuse sinks the command line does not resume and prepare the rest.
 
-    Must run BEFORE sink-effect admission is issued so the admission receipt
-    and the durable effect identity bind the mode resume actually executes
-    (elspeth-fc9906e398). Uses the polymorphic resume capability: each sink
-    self-configures via configure_for_resume().
+    A resumed sink keeps its configured mode and collision policy: the rows
+    the run already delivered come back from its effect chain, so no sink is
+    switched to append here. Runs BEFORE sink-effect admission is issued so
+    the admission receipt binds the sinks as they will execute
+    (elspeth-fc9906e398).
     """
     for sink_name, sink in execution_sinks.items():
         if not sink.supports_resume:
             typer.echo(
                 f"Error: Cannot resume with sink '{sink_name}' (plugin: {sink.name}). "
-                f"This sink does not support resume/append mode.\n"
+                f"This sink does not support resume.\n"
                 f"Hint: Use a different sink type or start a new run.",
                 err=True,
             )
@@ -3739,9 +3740,8 @@ def resume(
         raise typer.Exit(1) from None
 
     if execute:
-        # Resume executes sinks in their post-resume live mode. Switch the
-        # live instances BEFORE admission is issued so the admission receipt
-        # and the durable effect identity bind the mode resume actually uses
+        # Resume executes sinks in their configured mode. Refuse the sinks
+        # the command line does not resume BEFORE admission is issued
         # (elspeth-fc9906e398).
         _configure_execution_sinks_for_resume(_execution_sinks_for_graph(settings_config, plugins.sinks))
         try:
@@ -3891,11 +3891,11 @@ def resume(
         binding = ready_binding(db, settings_config.payload_store)
         payload_store = FilesystemPayloadStore.open_existing(binding)
 
-        # CRITICAL: Validate sink output targets for resume mode.
-        # The sinks were already switched to their resume (append) mode by
-        # _configure_execution_sinks_for_resume BEFORE admission was issued,
-        # so the admission receipt binds the live post-resume mode
-        # (elspeth-fc9906e398).
+        # Validate an existing output target only where the sink will keep
+        # its content: a sink the user configured to append. A write-mode
+        # sink rebuilds its output from the run's effect chain and never
+        # reads a file that was there before, so a file left by an earlier
+        # run is neither a reason to refuse nor something to check.
         resume_sinks = {}
 
         for sink_name, sink in execution_sinks.items():
@@ -3912,8 +3912,11 @@ def resume(
                     typer.echo(f"Error: Cannot resume with sink '{sink_name}' (plugin: {sink.name}). {e}", err=True)
                     raise typer.Exit(1) from None
 
-            else:
+            elif execution_sink_modes[sink_name] == "append":
                 validation = sink.validate_output_target()
+            else:
+                resume_sinks[sink_name] = sink
+                continue
             if not validation.valid:
                 typer.echo(
                     f"\nError: Cannot resume with sink '{sink_name}'.\nOutput target schema mismatch: {validation.error_message}",
@@ -3944,7 +3947,7 @@ def resume(
 
         resume_plugins = replace(
             plugins,
-            sinks=resume_sinks,  # Use append-mode sinks
+            sinks=resume_sinks,
         )
 
         # Execute resume from persisted rows with the original plugin evidence.

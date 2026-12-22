@@ -664,7 +664,7 @@ def test_cli_resume_rejects_legacy_sink_before_resume_mutation_or_payload_access
     assert result.exit_code == 1
     # The persisted run-mode guard reads Landscape before plugin construction;
     # sink capability refusal still precedes any live-instance mutation.
-    assert "does not support resume/append mode" in result.output.lower()
+    assert "this sink does not support resume." in result.output.lower()
     sink.configure_for_resume.assert_not_called()
     resolve_passphrase.assert_not_called()
     open_database.assert_called_once()
@@ -675,7 +675,8 @@ def test_cli_resume_rejects_legacy_sink_before_resume_mutation_or_payload_access
 
 def test_cli_resume_reissues_admission_for_post_resume_live_mode(tmp_path: Path) -> None:
     """elspeth-fc9906e398: modes and admission handed to execution must bind the
-    post-resume live sink mode (append), not the pre-mutation configured mode."""
+    mode the live sink executes. Resume keeps the configured mode (write here);
+    this test used to pin a switch to append, which kept an earlier run's bytes."""
     from elspeth.contracts.checkpoint import ResumeCheck
     from elspeth.contracts.sink_effects import SinkEffectInputKind
     from elspeth.engine.orchestrator.preflight import require_sink_effect_admission
@@ -718,11 +719,12 @@ def test_cli_resume_reissues_admission_for_post_resume_live_mode(tmp_path: Path)
     # Durable effect identity derives from these modes (sink_flush passes them
     # into SinkExecutor.write); they must record what resume actually executes.
     modes = captured["sink_effect_modes"]
-    assert modes == {"output": "append"}
+    assert modes == {"output": "write"}
 
     resume_plugins = captured["plugins"]
     live_sink = resume_plugins.sinks["output"]
-    assert live_sink._mode == "append"
+    assert live_sink._mode == "write"
+    assert live_sink._collision_policy is None
 
     # The admission receipt must bind the exact live sinks and live modes.
     require_sink_effect_admission(

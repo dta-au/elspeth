@@ -157,7 +157,7 @@ def test_csv_audit_context_retains_heterogeneous_rows_and_exact_provenance(setup
     assert len({record["row_id"] for record in records}) == 2
 
 
-@pytest.mark.parametrize("resume", [False, True], ids=["write", "resume-append"])
+@pytest.mark.parametrize("resume", [False, True], ids=["write", "append-successor"])
 @pytest.mark.parametrize("corruption", [None, "missing", "changed_reference"], ids=["restored", "missing-context", "altered-context"])
 def test_cumulative_csv_context_is_recovered_and_bound_after_factory_restart(
     setup: RecorderSetup, tmp_path: Path, corruption: str | None, resume: bool
@@ -190,10 +190,19 @@ def test_cumulative_csv_context_is_recovered_and_bound_after_factory_restart(
     fresh_sink.node_id = sink.node_id
     effect_mode = "write"
     if resume:
+        # A resume keeps the configured mode, so the write case above is what a
+        # resume executes today.
         resolved = CSVSink._resolve_sink_effect_mode(dict(fresh_sink.config), purpose=SinkEffectExecutionPurpose.RESUME)
-        assert resolved is not None and resolved.value == "append"
+        assert resolved is not None and resolved.value == "write"
         fresh_sink.configure_for_resume()
-        effect_mode = resolved.value
+        assert fresh_sink._mode == "write"
+        # Earlier builds switched the live sink to append on resume without
+        # changing its configuration. Such a run can hold an append-mode
+        # successor behind a write-mode effect in one chain; keep that mixed
+        # chain covered by setting the mode the way those builds did.
+        fresh_sink._mode = "append"
+        fresh_sink._collision_policy = "append_or_create"
+        effect_mode = "append"
     executor = SinkExecutor(
         recovered.execution,
         recovered.data_flow,
