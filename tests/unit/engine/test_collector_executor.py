@@ -36,6 +36,7 @@ from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.contracts.types import NodeID
 from elspeth.core.config import CollectorSettings, ScopeSettings
+from elspeth.core.landscape.scheduler import BarrierRestoreReadModel
 from elspeth.core.landscape.scheduler.group_losses import record_group_loss
 from elspeth.core.landscape.scheduler.work_items import collector_barrier_key
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
@@ -640,6 +641,44 @@ class TestArrivals:
         impostor = env.reissue_with_new_token_id(members[0])
         with pytest.raises(AuditIntegrityError, match="not among the members"):
             env.executor.accept(impostor, "stitch")
+
+    @pytest.mark.parametrize("lost", [0, 2])
+    @pytest.mark.parametrize("count", [4, 16])
+    def test_an_open_group_is_looked_up_once_whatever_its_size(
+        self, best_effort_env: _CollectorEnv, monkeypatch: pytest.MonkeyPatch, count: int, lost: int
+    ) -> None:
+        # The lookup visits every member of an open group, so one per arrival
+        # or loss would cost the square of the group's size.
+        env = best_effort_env
+        members, group_id = env.seed_group(count=count)
+        lookup = BarrierRestoreReadModel.has_completed_group_for_node
+        asked: list[str] = []
+
+        def counted(self: BarrierRestoreReadModel, *, run_id: str, node_id: str, group_id: str) -> bool:
+            asked.append(group_id)
+            return lookup(self, run_id=run_id, node_id=node_id, group_id=group_id)
+
+        monkeypatch.setattr(BarrierRestoreReadModel, "has_completed_group_for_node", counted)
+        for member in members[lost:]:
+            env.executor.accept(member, "stitch")
+        for member in members[:lost]:
+            closed = env.executor.notify_member_lost("stitch", group_id, member.lineage_path[-1].member_key, "lost")
+        assert env.transform.call_count == 1
+        assert lost == 0 or (closed is not None and not closed.held)
+        assert asked == [group_id]
+
+    def test_a_group_closed_by_an_earlier_process_is_found_in_the_audit_record(self, collector_env: _CollectorEnv) -> None:
+        # The second executor holds nothing in memory, neither open nor
+        # closed, so only the lookup can tell it that the group is over.
+        env = collector_env
+        members, group_id = env.seed_group(count=2)
+        for member in members:
+            env.executor.accept(member, "stitch")
+        fresh = env.fresh_executor()
+        assert fresh.notify_member_lost("stitch", group_id, members[0].lineage_path[-1].member_key, "lost") is None
+        with pytest.raises(AuditIntegrityError, match=r"after group .* closed"):
+            env.fresh_executor().accept(members[0], "stitch")
+        assert fresh.transform.call_count == 0
 
     def test_arriving_token_whose_innermost_frame_is_not_expand_crashes(self, collector_env: _CollectorEnv) -> None:
         env = collector_env
