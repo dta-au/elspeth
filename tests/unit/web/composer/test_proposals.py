@@ -75,7 +75,8 @@ def test_set_pipeline_summary_is_plain_language() -> None:
     "target",
     [{"kind": "blob", "blob_id": "old-file"}, {"kind": "unknown", "node_id": "not-an-inline-target"}, None],
 )
-def test_change_substring_summary_falls_back_for_unrecognized_target(target: object) -> None:
+def test_change_substring_summary_refuses_an_unrecognized_target(target: object) -> None:
+    """A proposal card's effects come from admitted arguments, so a malformed target never reaches a card."""
     arguments = {
         "target": target,
         "expected_sha256": "0" * 64,
@@ -84,10 +85,16 @@ def test_change_substring_summary_falls_back_for_unrecognized_target(target: obj
     }
     redacted = {**arguments, "edits": [{"old": "<inline-blob:1-bytes>", "replacement": "<inline-blob:1-bytes>"}]}
 
-    summary = build_tool_proposal_summary(tool_name="change_substring", arguments=arguments, redacted_arguments=redacted)
+    with pytest.raises(ToolArgumentError) as caught:
+        build_tool_proposal_summary(tool_name="change_substring", arguments=arguments, redacted_arguments=redacted)
+    assert caught.value.code == "model_validation"
 
-    assert summary.summary == "Edit prompt text on selected prompt — 1 exact edit."
-    assert summary.affects == ()
+    admitted = {**arguments, "target": {"kind": "node_option", "node_id": "n", "option": "prompt_template"}}
+    summary = build_tool_proposal_summary(
+        tool_name="change_substring", arguments=admitted, redacted_arguments={**redacted, "target": admitted["target"]}
+    )
+    assert summary.summary == 'Edit prompt text on node "n" — 1 exact edit.'
+    assert summary.affects == ("graph", "validation", "yaml", "interpretation")
 
 
 @pytest.mark.parametrize("declaration", _REGISTERED_TOOLS, ids=lambda declaration: declaration.name)

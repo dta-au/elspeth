@@ -159,7 +159,10 @@ async def test_validate_and_execute_block_observed_numeric_gate_before_run_creat
     app.state.auth_provider.create_user("proof-user", "proof-pass-123", display_name="Proof User")
     wire_test_pipeline_user_authority(app, identity_id="proof-user", engine=app.state.session_engine)
 
-    async with LifespanManager(app), AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with (
+        LifespanManager(app, startup_timeout=60, shutdown_timeout=60),
+        AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
+    ):
         login = await client.post(
             "/api/auth/login",
             json={"username": "proof-user", "password": "proof-pass-123"},

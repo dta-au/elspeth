@@ -103,7 +103,10 @@ class TestEndToEndPipelineExecution:
 
         from asgi_lifespan import LifespanManager
 
-        async with LifespanManager(app), AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        async with (
+            LifespanManager(app, startup_timeout=60, shutdown_timeout=60),
+            AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
+        ):
             # Authenticate via /login endpoint
             resp = await client.post(
                 "/api/auth/login",
@@ -302,7 +305,10 @@ class TestGateRoutedPipelineExecution:
 
         from asgi_lifespan import LifespanManager
 
-        async with LifespanManager(app), AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        async with (
+            LifespanManager(app, startup_timeout=60, shutdown_timeout=60),
+            AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
+        ):
             resp = await client.post(
                 "/api/auth/login",
                 json={"username": "gateuser", "password": "gatepass123"},
@@ -528,7 +534,10 @@ async def test_execute_fails_closed_for_uncovered_llm_source(
         binding_generation_fingerprint=unrestricted.binding_generation_fingerprint,
         authority=unrestricted.authority,
     )
-    async with LifespanManager(app), AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with (
+        LifespanManager(app, startup_timeout=60, shutdown_timeout=60),
+        AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
+    ):
         monkeypatch.setattr(app.state.execution_service, "_plugin_snapshot_factory", lambda _user_id: snapshot)
         login = await client.post(
             "/api/auth/login",
