@@ -8,7 +8,11 @@ staging saw, and inserts the attempt, acquisition and claim already sealed
 beside the publication. Any difference is refused before the first write.
 
 Only two digest shapes are registered here: a digest with no row whose bytes
-the caller supplies, and an ACTIVE, receipted, protected digest. Every other
+the caller supplies, and an ACTIVE, receipted, protected digest. The first
+install of a digest carries a receipt that every writer computes alike, so
+writers that stage the same new bytes at once share one digest row. No lock
+orders their installs: a file that another writer's identical install has
+replaced is verified again in place and kept. Every other
 shape, and every acquisition this module cannot prove safe, returns to the
 two-phase protocol in ``store.py``, which stays the authority for its refusals.
 
@@ -109,6 +113,10 @@ class PayloadRegistrationRace(PayloadLedgerError):
 
 class _Unrecognised(Exception):
     """The file is not in a shape this module installs or verifies. The two-phase protocol decides."""
+
+
+class _Replaced(_Unrecognised):
+    """The name was given to another file while this one was being verified. Verify it again."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -472,16 +480,19 @@ class _View:
             and row.protection_hint == 1
         )
 
-    def refuse_changed(self, binding: PayloadBinding, entry: Staged) -> None:
-        """Strict comparison: the digest rows and the files are exactly what staging saw."""
+    def refuse_changed(self, store: LedgerStore, entry: Staged, *, deadline: float) -> None:
+        """The digest rows are what staging saw or the same first install, and the names still hold the verified bytes."""
         if self.first.frozen or self.first.issuing:
             raise PayloadRegistrationRace("Payload was frozen for retention after staging")
         if self.first.quarantined:
             raise PayloadRegistrationRace("Payload was quarantined after staging")
         for member, proven in zip(entry.members, entry.sealed.members, strict=True):
-            if (member.sha256 in self.rows) if member.fresh else not self.backs(proven):
+            if member.fresh and member.sha256 not in self.rows:
+                continue
+            # A row that appeared after staging is accepted only as the same first install this seal names.
+            if not self.backs(proven):
                 raise PayloadRegistrationRace("Payload digest changed after staging")
-        if not _unchanged(binding, entry):
+        if not _current(store, entry, deadline=deadline):
             raise PayloadRegistrationRace("Payload file changed after staging")
 
 
@@ -503,6 +514,17 @@ def _decide(entry: Staged, view: _View) -> None:
 
 
 # ---------------------------------------------------------------- staging, outside any transaction
+
+
+def _first_receipt(key: str) -> str:
+    """The receipt of a digest's first install by this module.
+
+    Every writer computes the same value. Writers that stage the same new
+    bytes therefore seal the same member, and each one after the first adds
+    its claim to the row the first one inserted. A two-phase install writes
+    its own temp id here, which never equals a digest.
+    """
+    return key
 
 
 def _identity(info: os.stat_result) -> _FileIdentity:
@@ -532,10 +554,23 @@ def _existing(root_fd: int, key: str, *, durable: bool) -> _FileIdentity | None:
                     os.fsync(root_fd)
                 files._check_shard(root_fd, key, shard_fd)
                 if not files._still_verified(shard_fd, key, info):
-                    raise _Unrecognised
+                    raise _Replaced
                 return _identity(info)
     except (IntegrityError, FileNotFoundError) as exc:
         raise _Unrecognised from exc
+
+
+def _verified(root_fd: int, key: str, *, durable: bool, deadline: float) -> _FileIdentity | None:
+    """``_existing``, repeated while identical installs replace the name under it.
+
+    Each writer installs a name at most once, so this ends. The budget bounds it anyway.
+    """
+    while True:
+        try:
+            return _existing(root_fd, key, durable=durable)
+        except _Replaced:
+            if monotonic() >= deadline:
+                raise
 
 
 def _install(root_fd: int, key: str, content: bytes, temp_id: str, shards: set[str]) -> _FileIdentity:
@@ -546,8 +581,19 @@ def _install(root_fd: int, key: str, content: bytes, temp_id: str, shards: set[s
     with _owned_fd(shard_fd):
         files._check_directory(shard_fd)
         temp_name = f".{key}.{temp_id}.tmp"
-        written = files._write_temp(shard_fd, temp_name, content)
+        # An existing name is another writer's file. The exclusive open refuses it before anything here could remove it.
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+        created = os.open(temp_name, flags, 0o600, dir_fd=shard_fd)
         try:
+            with _owned_fd(created):
+                view = memoryview(content)
+                while view:
+                    count = os.write(created, view)
+                    if count == 0:
+                        raise files.PayloadUnavailableError("Payload write made no progress")
+                    view = view[count:]
+                os.fsync(created)
+                written = files._regular_file(created)
             temp_fd = files._open_entry(shard_fd, temp_name)
             with _owned_fd(temp_fd):
                 if not os.path.samestat(written, files._regular_file(temp_fd)):
@@ -571,15 +617,37 @@ def _install(root_fd: int, key: str, content: bytes, temp_id: str, shards: set[s
         return _identity(written)
 
 
-def _unchanged(binding: PayloadBinding, entry: Staged) -> bool:
-    root = str(binding.root)
-    for member in entry.members:
+def _current(store: LedgerStore, entry: Staged, *, deadline: float) -> bool:
+    """Whether every staged name still holds the verified bytes of its digest.
+
+    A writer that found no file installs the same bytes under the same name,
+    and its rename replaces the file this entry verified. A name whose file
+    changed is therefore verified and synced again in place, and the entry
+    keeps the new file. Only a missing file or other bytes is a change.
+    The usual cost is one ``stat`` per member.
+    """
+    root = str(store.binding.root)
+    moved: list[int] = []
+    for index, member in enumerate(entry.members):
         try:
             info = os.stat(f"{root}/{member.sha256[:2]}/{member.sha256}", follow_symlinks=False)
         except FileNotFoundError:
             return False
         if _identity(info) != member.file:
-            return False
+            moved.append(index)
+    if not moved:
+        return True
+    members = list(entry.members)
+    with files._bound_root(store.binding, store._reopen(deadline)) as root_fd:
+        for index in moved:
+            try:
+                found = _verified(root_fd, members[index].sha256, durable=True, deadline=deadline)
+            except _Unrecognised:
+                return False
+            if found is None:
+                return False
+            members[index] = replace(members[index], file=found)
+    entry.members = tuple(members)
     return True
 
 
@@ -657,7 +725,7 @@ def stage(store: LedgerStore, contents: dict[str, bytes | None], *, deadline: fl
                 content = contents[key]
                 temp_id = None if content is None else uuid4().hex
                 if row is not None:
-                    found = _existing(root_fd, key, durable=False)
+                    found = _verified(root_fd, key, durable=False, deadline=deadline)
                     if found is None:
                         return None
                     staged.append(_Member(key, content is not None, temp_id, False, key in covered, found))
@@ -665,11 +733,11 @@ def stage(store: LedgerStore, contents: dict[str, bytes | None], *, deadline: fl
                     continue
                 if content is None or temp_id is None:
                     return None
-                found = _existing(root_fd, key, durable=True)
+                found = _verified(root_fd, key, durable=True, deadline=deadline)
                 if found is None:
                     found = _install(root_fd, key, content, temp_id, staging.shards)
                 staged.append(_Member(key, True, temp_id, True, False, found))
-                verified.append(VerifiedMember(key, 1, temp_id, attempt_id=attempt_id, quarantine_ids=()))
+                verified.append(VerifiedMember(key, 1, _first_receipt(key), attempt_id=attempt_id, quarantine_ids=()))
     except _Unrecognised:
         return None
     sealed = SealedAttempt(authority, attempt_id, tuple(verified))
@@ -706,8 +774,8 @@ def settle(store: LedgerStore, entry: Staged, *, deadline: float) -> bool:
             view = _View.read(conn, _INSIDE[conn.dialect.name], values)
             _decide(entry, view)
             if not entry.registered:
-                view.refuse_changed(binding, entry)
-                _register_on(conn, binding, entry, _clock(view))
+                view.refuse_changed(owner, entry, deadline=deadline)
+                _register_on(conn, binding, entry, _clock(view), frozenset(view.rows))
     except PayloadRegistrationRace:
         store.staging.discard(entry)
         raise
@@ -726,6 +794,11 @@ def settle_naming(store: LedgerStore, keys: Iterable[str], *, deadline: float) -
             settle(store, entry, deadline=deadline)
 
 
+def _budget(store: LedgerStore) -> float:
+    """The deadline for file work that a hold or a registration may need and that its caller did not bound."""
+    return monotonic() + store.limits.statement_timeout_ms / 1000
+
+
 def check_hold(store: LedgerStore, sealed: SealedAttempt, *, after_read: bool = False) -> bool:
     """Prove an inline seal outside a transaction with one read. False leaves a two-phase seal to its own check.
 
@@ -738,13 +811,13 @@ def check_hold(store: LedgerStore, sealed: SealedAttempt, *, after_read: bool = 
     if entry.sealed != sealed or sealed.authority != store.authority:
         raise PayloadAttemptError("No matching live payload seal")
     if after_read and not entry.registered and entry.pending is None:
-        if not _unchanged(store.binding, entry):
+        if not _current(store, entry, deadline=_budget(store)):
             raise PayloadAttemptError("No matching live payload seal")
         return True
     view = _outside(store, [member.sha256 for member in sealed.members], [sealed.attempt_id])
     if entry.registered or entry.undecided:
         _decide(entry, view)
-    backed = all(map(view.backs, sealed.members)) if entry.registered else _unchanged(store.binding, entry)
+    backed = all(map(view.backs, sealed.members)) if entry.registered else _current(store, entry, deadline=_budget(store))
     if not view.first.current or not backed:
         raise PayloadAttemptError("No matching live payload seal")
     return True
@@ -762,7 +835,7 @@ def protect(store: LedgerStore, sealed: SealedAttempt) -> bool:
         return True
     if all(member.fresh or member.covered for member in entry.members):
         return False
-    if not settle(store, entry, deadline=monotonic() + store.limits.statement_timeout_ms / 1000):
+    if not settle(store, entry, deadline=_budget(store)):
         raise PayloadAttemptError("No matching live payload seal")
     return True
 
@@ -846,6 +919,8 @@ class Decision:
     now: datetime
     prior: bool
     staged: list[Staged]
+    # The digests that had a row when the decision was read. Registration inserts only the others.
+    present: frozenset[str]
 
 
 def decide_on(
@@ -887,18 +962,18 @@ def decide_on(
         elif not all(map(view.backs, entry.sealed.members)):
             raise PayloadAttemptError("No complete current payload attempt")
     for entry in staged:
-        view.refuse_changed(binding, entry)
+        view.refuse_changed(store, entry, deadline=_budget(store))
     # With nothing staged these are the two-phase seal check's own refusals.
     if view.first.frozen or view.first.issuing:
         raise PayloadProtectionError("Payload is frozen for retention")
     if view.first.quarantined:
         raise PayloadAttemptError("No complete current payload attempt")
-    return Decision(binding, _clock(view), int(view.first.prior) > 0, staged), unknown
+    return Decision(binding, _clock(view), int(view.first.prior) > 0, staged, frozenset(view.rows)), unknown
 
 
 def _record_on(conn: Connection, decision: Decision, receipt: PublicationReceipt | None) -> None:
     for entry in decision.staged:
-        _register_on(conn, decision.binding, entry, decision.now)
+        _register_on(conn, decision.binding, entry, decision.now, decision.present)
     if receipt is not None:
         write_publication_on(conn, receipt, decision.now)
 
@@ -916,15 +991,19 @@ def record_on(conn: Connection, decision: Decision, receipt: PublicationReceipt 
         _record_on(conn, decision, receipt)
 
 
-def _register_on(conn: Connection, binding: PayloadBinding, entry: Staged, now: datetime) -> None:
-    """Insert one attempt already sealed. The caller compared the digest rows and files under the namespace lock."""
+def _register_on(conn: Connection, binding: PayloadBinding, entry: Staged, now: datetime, present: frozenset[str]) -> None:
+    """Insert one attempt already sealed. The caller compared the digest rows and files under the namespace lock.
+
+    ``present`` names the digests that already had a row in that comparison: another writer
+    registered the same first install, and this attempt adds its claim to that row.
+    """
     sealed = entry.sealed
     authority = sealed.authority
     holder = authority.holder
     created: list[dict[str, object]] = []
     decisions: list[dict[str, object]] = []
     for member, proven in zip(entry.members, sealed.members, strict=True):
-        if not member.fresh:
+        if not member.fresh or member.sha256 in present:
             continue
         created.append(
             {

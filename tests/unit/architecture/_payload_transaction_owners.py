@@ -175,7 +175,7 @@ _OWNERS: dict[str, tuple[str, tuple[str, ...]]] = {
     "grants.ShareGrants.create": ("08ce8244a5a03d616f160033", ("authority.reserve_holder_on", "pins.activate_share_on")),
     "grants.ShareGrants.hold": ("37be7b5f33f36d2c2d0fe2dd", ("pins.issue_share_pin_on",)),
     # A staged attempt that must gain its claim before the owner publishes it registers alone, under its own authority.
-    "inline.settle": ("f5e924d9506c5aee07ed5639", ("inline._register_on",)),
+    "inline.settle": ("7a72d5ef2cda1c8c693626d1", ("inline._register_on",)),
     "inheritance.prepare_source_pin": ("1092cdd822720b50a3311e05", ("pins.issue_source_pin_on",)),
     "inheritance.release_source_pin": ("71c2f8a032dcbc825c58162f", ("pins.release_pin_on",)),
     "rejections.record_rejection": ("0ee2b45127dec52b2c55adbc", ("discrepancy._insert_event_on",)),
@@ -212,7 +212,7 @@ _PAGED = {
     "closure.advance_closure_on": "217bc0d5b323d5cc9efd9f00",
     "closure.finish_closure_on": "ccfbb3e91abc02af51d4cdbb",
     # One attempt per seal of the publication, each registered once.
-    "inline._record_on": "6a0ae89498d72da1b7fadaef",
+    "inline._record_on": "4851fa58d78dd2639019f1d4",
     "issuance.close_epoch_on": "66be4e91744f59b8a6c6644e",
     "pins._issue": "c989bf818f25ed6d05d74358",
     "pins._release": "97216101c3ff263ccf7cc17e",
@@ -253,7 +253,7 @@ _CALLBACKS = {
     "grants.ShareGrants._decision": "354c3e3641b4093f4db1501e",
     "grants.ShareGrants._transaction": "3b0471cb674c6d924071f9aa",
     # The locked authority proof and the one read that decides every staged seal of a publication.
-    "inline.decide_on": "7148879d7a7b6be5826009f8",
+    "inline.decide_on": "1122d46b5455bab733dde287",
     "inline.prove_on": "633c84616397f043cf9767ed",
     "runtime.RunPayloadPublication._decide_on": "b910950a7563b85ca14b660e",
     "runtime.RunPayloadPublication._validated_on": "6dcee519d2079aea9571d130",

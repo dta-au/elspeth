@@ -765,14 +765,18 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
     # An executing RUN's first install of a new file, before any ledger row names it.
     "core/payload_ledger/inline.py": (
         ("", "import", "elspeth.core.payload_ledger.store.LedgerStore"),
+        ("_View.refuse_changed", "construct value", "store: LedgerStore"),
         ("_outside", "construct value", "store: LedgerStore"),
         ("_install", "filesystem", "os.mkdir(key[:2], 448, dir_fd=root_fd)"),
+        ("_install", "filesystem", "os.open(temp_name, flags, 384, dir_fd=shard_fd)"),
         ("_install", "filesystem", "os.replace(temp_name, key, src_dir_fd=shard_fd, dst_dir_fd=shard_fd)"),
         ("_install", "filesystem", "os.unlink(temp_name, dir_fd=shard_fd)"),
+        ("_current", "construct value", "store: LedgerStore"),
         ("stage", "construct value", "store: LedgerStore"),
         ("stage", "route", "_install(root_fd, key, content, temp_id, staging.shards)"),
         ("settle", "construct value", "store: LedgerStore"),
         ("settle_naming", "construct value", "store: LedgerStore"),
+        ("_budget", "construct value", "store: LedgerStore"),
         ("check_hold", "construct value", "store: LedgerStore"),
         ("protect", "construct value", "store: LedgerStore"),
         ("prove_on", "construct value", "store: LedgerStore"),

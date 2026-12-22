@@ -117,12 +117,16 @@ def _change(units: Sequence[gate.SourceUnit], path: str, before: str, after: str
         ("landscape/data_flow/tokens", "_require_prior_on(conn, effect_publication,", "_require_prior_on(other, effect_publication,"),
         ("landscape/execution_repository", "publication.require_prior_on(conn)", "publication.require_prior_on(other)"),
         ("landscape/scheduler/payloads", "prepared.require_prior_on(conn)", "prepared.require_prior_on(other)"),
-        ("inline", "_register_on(conn, binding, entry, _clock(view))", "_register_on(other, binding, entry, _clock(view))"),
+        (
+            "inline",
+            "_register_on(conn, binding, entry, _clock(view), frozenset(view.rows))",
+            "_register_on(other, binding, entry, _clock(view), frozenset(view.rows))",
+        ),
         ("inline", "owner._authorize(conn)", "owner._authorize(other)"),
         (
             "inline",
-            "_register_on(conn, decision.binding, entry, decision.now)",
-            "_register_on(other, decision.binding, entry, decision.now)",
+            "_register_on(conn, decision.binding, entry, decision.now, decision.present)",
+            "_register_on(other, decision.binding, entry, decision.now, decision.present)",
         ),
         ("inline", "write_publication_on(conn, receipt, decision.now)", "write_publication_on(other, receipt, decision.now)"),
         (

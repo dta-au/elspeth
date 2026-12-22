@@ -462,7 +462,10 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   event. A write whose transaction does not commit leaves no ledger record.
   If the process stops after it has written a payload file and before that
   commit, the file can stay in the payload directory with no ledger record;
-  no record refers to it. Preflight staging, operation-scoped writes and the
+  no record refers to it, and `elspeth --managed reconcile-payloads` lists
+  and removes such files. Writers that store the same new payload at the
+  same time share one digest record, also on a payload directory that
+  several hosts mount. Preflight staging, operation-scoped writes and the
   adoption of a payload that another process registered keep the two-step
   registration.
 - LLM transforms record rejected attempts by call ID and reason on recovery

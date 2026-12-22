@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import multiprocessing
 import os
 from collections.abc import Iterator
@@ -12,6 +13,7 @@ from pathlib import Path
 from time import monotonic, sleep
 from typing import Any
 from unittest.mock import patch
+from uuid import UUID
 
 import pytest
 from sqlalchemy import Table, event, false, select
@@ -37,6 +39,7 @@ from elspeth.core.landscape.run_coordination_repository import (
     fenced_member_transaction,
 )
 from elspeth.core.landscape.schema import (
+    PayloadAuditEventKind,
     payload_acquisitions_table,
     payload_attempts_table,
     payload_audit_events_table,
@@ -158,7 +161,8 @@ class InlineCases:
         (attempt,) = [row for row in _all(ledger_db, payload_attempts_table) if row.attempt_id == sealed.attempt_id]
         assert attempt.state == "SEALED" and attempt.admitted_at == attempt.sealed_at and attempt.worker_id == token.worker_id
         (acquired,) = [row for row in _all(ledger_db, payload_acquisitions_table) if row.attempt_id == sealed.attempt_id]
-        assert acquired.supplied is True and acquired.temp_id == acquired.byte_receipt == member.byte_receipt
+        # The receipt of a first install is the digest, so that every writer of the same new bytes names the same one.
+        assert acquired.supplied is True and len(acquired.temp_id) == 32 and acquired.byte_receipt == member.byte_receipt == ref
         (claim,) = [row for row in _all(ledger_db, payload_claims_table) if row.attempt_id == sealed.attempt_id]
         assert claim.state == "SEALED" and claim.retirement_id is None and claim.protection_ended_by is None
         # One decision records the digest's creation with its receipt.
@@ -453,19 +457,111 @@ class InlineCases:
 
     # ------------------------------------------------------------ changes between staging and registration
 
-    def test_a_digest_another_process_registers_first_is_refused_whole_and_the_retry_completes(
+    def _two_runs(self, db: LandscapeDB, other: LandscapeDB, tmp_path: Path) -> tuple[Any, Any]:
+        first = _leader(db, tmp_path)
+        context = staged(other, tmp_path, run_id="second")
+        peer = promoted(context)
+        return first, (context.activate(token=peer), peer)
+
+    def _shared(self, db: LandscapeDB, ref: str) -> None:
+        """Both runs hold one digest: one row, one first-install record, a sealed claim each, and no temp file."""
+        assert [(row.state, row.incarnation, row.byte_receipt) for row in _all(db, payload_digests_table) if row.sha256 == ref] == [
+            ("ACTIVE", 1, ref)
+        ]
+        events = [row for row in _all(db, payload_audit_events_table) if row.sha256 == ref]
+        assert [row.event_kind for row in events] == [PayloadAuditEventKind.DECISION.value]
+        claims = [row for row in _all(db, payload_claims_table) if row.sha256 == ref and row.state == "SEALED"]
+        assert sorted(row.holder_id for row in claims) == sorted([_RUN, "second"])
+
+    @pytest.mark.parametrize("order", ["staged first registers first", "staged first registers last"])
+    def test_writers_that_find_the_same_new_file_share_its_row(self, ledger_db: LandscapeDB, tmp_path: Path, order: str) -> None:
+        with _another_process(ledger_db) as other:
+            (store, token), (second, peer) = self._two_runs(ledger_db, other, tmp_path)
+            ref = store.store(_DATA)
+            identity = _path(store, ref).stat()
+            assert second.store(_DATA) == ref
+            assert os.path.samestat(identity, _path(store, ref).stat())
+            turns = [(store, token, "one"), (second, peer, "two")]
+            for writer, held, name in turns if order.endswith("first") else reversed(turns):
+                _publish(writer, held, ref, name)
+            self._shared(ledger_db, ref)
+            assert store.retrieve(ref) == second.retrieve(ref) == _DATA
+            assert [entry.name for entry in _path(store, ref).parent.iterdir()] == [ref]
+
+    @pytest.mark.parametrize("order", ["replaced registers first", "replaced registers last"])
+    def test_writers_that_both_install_the_same_new_file_converge(self, ledger_db: LandscapeDB, tmp_path: Path, order: str) -> None:
+        """Nothing orders two installs of one name here, as on a folder where no lock would hold."""
+        with _another_process(ledger_db) as other:
+            (store, token), (second, peer) = self._two_runs(ledger_db, other, tmp_path)
+            ref = store.store(_DATA)
+            verified = _path(store, ref).stat()
+            before = inline._verified
+
+            def unseen(root_fd: int, key: str, *, durable: bool, deadline: float) -> Any:
+                # The second writer looked before the first one's rename, so it installs too.
+                return None if durable else before(root_fd, key, durable=durable, deadline=deadline)
+
+            with patch.object(inline, "_verified", unseen):
+                assert second.store(_DATA) == ref
+            assert not os.path.samestat(verified, _path(store, ref).stat())
+            turns = [(store, token, "one"), (second, peer, "two")]
+            for writer, held, name in turns if order.endswith("first") else reversed(turns):
+                _publish(writer, held, ref, name)
+            self._shared(ledger_db, ref)
+            assert store.retrieve(ref) == second.retrieve(ref) == _DATA
+            assert [entry.name for entry in _path(store, ref).parent.iterdir()] == [ref]
+
+    def test_a_name_replaced_while_it_is_verified_is_verified_again(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        store, token = _leader(ledger_db, tmp_path)
+        path = _path(store, _KEY)
+        path.parent.mkdir(mode=0o700)
+        path.write_bytes(_DATA)
+        before = _attempts(ledger_db)
+        checked = files._still_verified
+        seen: list[bool] = []
+
+        def replaced_once(shard_fd: int, name: str, info: os.stat_result) -> bool:
+            if name == _KEY and not seen:
+                # Another writer's identical install takes the name between the open and this check.
+                path.unlink()
+                path.write_bytes(_DATA)
+            seen.append(checked(shard_fd, name, info))
+            return seen[-1]
+
+        with patch.object(files, "_still_verified", replaced_once):
+            ref = store.store(_DATA)
+        assert seen == [False, True]
+        # Still staged here: the two-phase protocol would have written its attempt at once.
+        assert _attempts(ledger_db) == before and len(store._ledger.staging.naming([_KEY])) == 1
+        _publish(store, token, ref)
+        assert store.retrieve(ref) == _DATA
+
+    def test_a_file_replaced_by_an_identical_install_is_read_under_its_unregistered_seal(
+        self, ledger_db: LandscapeDB, tmp_path: Path
+    ) -> None:
+        store, token = _leader(ledger_db, tmp_path)
+        ref = store.store(_DATA)
+        path = _path(store, ref)
+        path.unlink()
+        path.write_bytes(_DATA)
+        assert store.retrieve(ref) == _DATA
+        assert _all(ledger_db, payload_claims_table) == []
+        _publish(store, token, ref)
+        assert store.retrieve(ref) == _DATA
+
+    def test_a_digest_that_the_protocol_registers_after_staging_is_refused_whole_and_the_retry_completes(
         self, ledger_db: LandscapeDB, tmp_path: Path
     ) -> None:
         store, token = _leader(ledger_db, tmp_path)
         with _another_process(ledger_db) as other:
             context = staged(other, tmp_path, run_id="second")
-            second = context.activate(token=(peer := promoted(context)))
+            second = context.activate(token=promoted(context))
             ref = store.store(_DATA)
-            assert second.store(_DATA) == ref
-            _publish(second, peer, ref, "second")
+            # The two-phase protocol records its own install of this digest, which is not the one the seal names.
+            second._ledger.acquire(_DATA, deadline=monotonic() + 30, deferred=False)
             before = _attempts(ledger_db)
             publication = _prepare(store, ref)
-            with pytest.raises(inline.PayloadRegistrationRace), _leading(store, token) as conn:
+            with pytest.raises(inline.PayloadRegistrationRace, match="digest changed"), _leading(store, token) as conn:
                 publication.publish_on(conn)
             assert _attempts(ledger_db) == before
             assert [row for row in _all(ledger_db, payload_publications_table) if row.owner_key == "one"] == []
@@ -474,9 +570,51 @@ class InlineCases:
             _publish(store, token, ref)
             claims = [row for row in _all(ledger_db, payload_claims_table) if row.sha256 == ref and row.state == "SEALED"]
             assert {row.holder_id for row in claims} == {_RUN, "second"}
-            assert store.retrieve(ref) == second.retrieve(ref) == _DATA
+            assert store.retrieve(ref) == _DATA
 
-    @pytest.mark.parametrize("change", ["replaced", "removed"])
+    @pytest.mark.parametrize("fault", ["write", "sync"])
+    def test_an_install_that_fails_part_way_leaves_no_temp_file(self, ledger_db: LandscapeDB, tmp_path: Path, fault: str) -> None:
+        store, token = _leader(ledger_db, tmp_path)
+        shard = store.binding.root / _KEY[:2]
+        write, sync = os.write, os.fsync
+
+        def half(fd: int, data: Any) -> int:
+            if bytes(data) == _DATA:
+                return write(fd, data[:5])
+            if bytes(data) == _DATA[5:]:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return write(fd, data)
+
+        def unsynced(fd: int) -> None:
+            if any(shard.glob(".*.tmp")):
+                raise OSError(errno.EIO, "Input/output error")
+            sync(fd)
+
+        failing = patch.object(os, "write", half) if fault == "write" else patch.object(os, "fsync", unsynced)
+        with failing, pytest.raises(files.PayloadUnavailableError) as refused:
+            store.store(_DATA)
+        cause = refused.value.__cause__
+        assert isinstance(cause, OSError) and cause.errno == (errno.ENOSPC if fault == "write" else errno.EIO)
+        assert list(shard.iterdir()) == []
+        assert store._ledger.staging.naming([_KEY]) == []
+        ref = store.store(_DATA)
+        _publish(store, token, ref)
+        assert store.retrieve(ref) == _DATA
+
+    def test_an_install_never_removes_a_temp_file_it_did_not_create(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        store, _ = _leader(ledger_db, tmp_path)
+        shard = store.binding.root / _KEY[:2]
+        shard.mkdir(mode=0o700)
+        ids = iter(["a" * 32, "b" * 32])
+        other = shard / f".{_KEY}.{'b' * 32}.tmp"
+        other.write_bytes(b"another writer")
+        with patch.object(inline, "uuid4", lambda: UUID(next(ids))), pytest.raises(files.PayloadUnavailableError) as refused:
+            store.store(_DATA)
+        assert isinstance(refused.value.__cause__, FileExistsError)
+        assert other.read_bytes() == b"another writer"
+        assert [entry.name for entry in shard.iterdir()] == [other.name]
+
+    @pytest.mark.parametrize("change", ["other bytes", "removed"])
     def test_a_file_that_changed_after_staging_is_refused(self, ledger_db: LandscapeDB, tmp_path: Path, change: str) -> None:
         store, token = _leader(ledger_db, tmp_path)
         before = _attempts(ledger_db)
@@ -484,9 +622,8 @@ class InlineCases:
         publication = _prepare(store, ref)
         path = _path(store, ref)
         path.unlink()
-        if change == "replaced":
-            # The same bytes under the same name, but not the file that staging verified.
-            path.write_bytes(_DATA)
+        if change == "other bytes":
+            path.write_bytes(_DATA[::-1])
         with pytest.raises(inline.PayloadRegistrationRace), _leading(store, token) as conn:
             publication.publish_on(conn)
         assert _attempts(ledger_db) == before
@@ -629,13 +766,13 @@ class InlineCases:
         # No digest row: retention has nothing to act on, and the read is checked against the staged file.
         ref = store.store(_DATA)
         assert store.retrieve(ref) == _DATA and _attempts(ledger_db) == before
-        # The file is replaced while it is being read: the bytes returned were not the staged file's.
+        # Other bytes take the name while it is being read: the name no longer holds what was staged.
         reading = files.read_held
 
         def replaced_during_read(*args: Any, **kwargs: Any) -> bytes:
             content = reading(*args, **kwargs)
             _path(store, ref).unlink()
-            _path(store, ref).write_bytes(_DATA)
+            _path(store, ref).write_bytes(_DATA[::-1])
             return content
 
         with patch.object(files, "read_held", replaced_during_read), pytest.raises(PayloadAttemptError):
