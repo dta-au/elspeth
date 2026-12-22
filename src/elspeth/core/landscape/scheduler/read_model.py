@@ -9,6 +9,7 @@ events. Extracted from ``TokenSchedulerRepository``
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from itertools import groupby
 from operator import itemgetter
 from types import MappingProxyType
@@ -19,6 +20,7 @@ from sqlalchemy.sql import FromClause
 
 from elspeth.contracts.enums import TerminalOutcome
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.scheduler import (
     CHILDREN_OWED_PAIRS,
     FINISHED_IN_CLAIM_PAIRS,
@@ -373,6 +375,39 @@ def unquiesced_work_predicate() -> ColumnElement[bool]:
             token_work_items_table.c.pending_sink_name.is_(None),
         ),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class RemainingWork:
+    """The work a run still owes, in an order every legal step moves down.
+
+    ``by_position`` maps a pipeline position to its (claimable, blocked) item
+    counts. Work only moves forward through the graph: finishing or blocking an
+    item lowers its own position, and whatever it emits lands at a later one.
+    Compared from the first position on, the counts therefore fall whatever the
+    size of a fan-out, and cannot fall for ever. A merged token continues at the
+    step of its own coalesce, so it takes a position after that barrier's
+    arrivals.
+    """
+
+    rows_entered: int
+    by_position: Mapping[tuple[int, bool], tuple[int, int]]
+    sink_handoffs: int
+    peer_leases: int
+
+    def __post_init__(self) -> None:
+        freeze_fields(self, "by_position")
+
+    def advanced_since(self, earlier: RemainingWork) -> bool:
+        """Whether another source row entered the queue or the run got closer to its end."""
+        if self.rows_entered != earlier.rows_entered:
+            return self.rows_entered > earlier.rows_entered
+        for position in sorted({*self.by_position, *earlier.by_position}):
+            now = self.by_position[position] if position in self.by_position else (0, 0)
+            before = earlier.by_position[position] if position in earlier.by_position else (0, 0)
+            if now != before:
+                return now < before
+        return (self.sink_handoffs, self.peer_leases) < (earlier.sink_handoffs, earlier.peer_leases)
 
 
 class SchedulerReadModel:
@@ -732,6 +767,60 @@ class SchedulerReadModel:
                 .where(token_work_items_table.c.status.in_(active_statuses))
             ).scalar_one()
         return int(result)
+
+    def remaining_work(self, *, run_id: str, caller_owner: str) -> RemainingWork:
+        """Measure the work left in the journal, for a drain that checks its own progress.
+
+        Reads every item of the run, so a drain asks once in many claims. The
+        leader can queue more source rows, new or left over from before a resume,
+        while a follower drains: they count as rows entered, not as lost progress.
+        A sink handoff that ``caller_owner`` holds is done as far as its drain is
+        concerned: it waits only for the sink write.
+        """
+        items = token_work_items_table.c
+        claimable = unquiesced_work_predicate()
+        held = and_(items.status == TokenWorkStatus.LEASED.value, items.lease_owner.is_distinct_from(caller_owner))
+        handoff = or_(
+            items.status == TokenWorkStatus.PENDING_SINK.value,
+            and_(held, items.pending_sink_name.is_not(None)),
+        )
+        merged = items.join_group_id.is_not(None)
+        active = (
+            TokenWorkStatus.READY.value,
+            TokenWorkStatus.LEASED.value,
+            TokenWorkStatus.BLOCKED.value,
+            TokenWorkStatus.PENDING_SINK.value,
+        )
+
+        def count(condition: ColumnElement[bool]) -> ColumnElement[int]:
+            return func.coalesce(func.sum(case((condition, 1), else_=0)), 0)
+
+        with _maybe_serialize_shared_connection(self._engine), self._engine.connect() as conn:
+            rows_entered = conn.execute(select(func.count(items.row_id.distinct())).where(items.run_id == run_id)).scalar_one()
+            groups = (
+                conn.execute(
+                    select(
+                        items.step_index,
+                        merged,
+                        count(claimable),
+                        count(items.status == TokenWorkStatus.BLOCKED.value),
+                        count(handoff),
+                        count(held),
+                    )
+                    .where(items.run_id == run_id, items.status.in_(active))
+                    .group_by(items.step_index, merged)
+                )
+                .tuples()
+                .all()
+            )
+        return RemainingWork(
+            rows_entered=int(rows_entered),
+            by_position={
+                (int(step), bool(after)): (int(ready), int(blocked)) for step, after, ready, blocked, _, _ in groups if ready or blocked
+            },
+            sink_handoffs=sum(int(group[4]) for group in groups),
+            peer_leases=sum(int(group[5]) for group in groups),
+        )
 
     def count_unquiesced_work(self, *, run_id: str) -> int:
         """Count work items still able to deposit new barrier arrivals (§D step 2)."""
