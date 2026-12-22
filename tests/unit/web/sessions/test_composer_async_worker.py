@@ -7,14 +7,15 @@ import threading
 import time
 from dataclasses import dataclass, replace
 from itertools import pairwise
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import Engine
+from sqlalchemy import Engine, update
 from sqlalchemy.exc import OperationalError
 from structlog.testing import capture_logs
 
 from elspeth.contracts.composer_progress import ComposerProgressEvent
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.composer.progress import ComposerProgressRegistry
 from elspeth.web.coordination.composer_operation_authority import ComposerAsyncOperationAuthority
@@ -27,6 +28,7 @@ from elspeth.web.required_work import RequiredWorkSource, required_failure_leave
 from elspeth.web.sessions import composer_async_worker as worker_module
 from elspeth.web.sessions.composer_async_worker import ComposerAsyncWorker
 from elspeth.web.sessions.composer_operations import ComposerOperationError, ComposerTurnDeadlineExpired, composer_operation_request_hash
+from elspeth.web.sessions.models import composer_async_operations_table
 from elspeth.web.sessions.schemas import SendMessageRequest
 from tests.fixtures.process_watchdog import OwnedTestProcessWatchdog
 from tests.unit.web.sessions.test_freeform_route_custody import _AuditedComposer
@@ -1046,3 +1048,93 @@ async def test_poll_loop_retries_a_transient_error_from_a_custody_free_reap_stat
         assert watchdog.reasons == [] and watchdog.signals == []
     finally:
         await _stop_poll_loop(worker, engine)
+
+
+def _damage_stored_operation(engine: Engine, record, damage: str) -> tuple[str, str]:
+    """Damage one stored row below the owned writers; returns its stored identity."""
+    jobs = composer_async_operations_table
+    past = record.created_at
+    running = {
+        "status": "running",
+        "claim_token": "lost-claim",
+        "claim_owner_instance_id": "lost-instance",
+        "attempt": 1,
+        "session_operation_id": str(uuid4()),
+        "session_operation_lease_token": "lost-lease",
+        "session_operation_epoch": 1,
+        "started_at": past,
+    }
+    # The owned contract admits no empty correlation id and no other operation id spelling.
+    values = {
+        "queued_field": {"request_id": "", "cancel_requested_at": past},
+        "running_field": {**running, "request_id": ""},
+        "queued_identity": {"operation_id": record.operation_id.upper()},
+        "queued_timestamp": {"cancel_requested_at": past},
+        "claimable_attempt": {"attempt": "none"},
+        "claimable_field": {"request_id": ""},
+        "claimable_body": {"request_json": "{}"},
+    }[damage]
+    where = (jobs.c.session_id == str(record.session_id), jobs.c.operation_id == record.operation_id)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("DROP TRIGGER IF EXISTS trg_composer_async_operations_transition_guard")
+        assert conn.execute(update(jobs).where(*where).values(**values)).rowcount == 1
+        if damage == "queued_timestamp":
+            changed = conn.exec_driver_sql(
+                "UPDATE composer_async_operations SET updated_at = 'not a time' WHERE operation_id = ?", (record.operation_id,)
+            )
+            assert changed.rowcount == 1
+    return str(record.session_id), str(values.get("operation_id", record.operation_id))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "damage",
+    (
+        "queued_field",
+        "running_field",
+        "queued_identity",
+        "queued_timestamp",
+        "claimable_attempt",
+        "claimable_field",
+        "claimable_body",
+    ),
+)
+async def test_unreadable_stored_operations_never_stop_the_worker(tmp_path, damage: str) -> None:
+    # Two damaged rows, older than a sound job, fill the worker's whole scan
+    # limit. A row its scan cannot decode is set aside and reported once; one that
+    # can still be claimed fails in its own job. The sound job still runs and
+    # nothing asks the process to restart.
+    app, service, engine, composer = _file_app(tmp_path)
+    authority = ComposerAsyncOperationAuthority(
+        engine, owner_instance_id=service.session_operation_owner_instance_id, claim_lease_seconds=30
+    )
+    stored = []
+    for _ in range(2):
+        damaged = await _admit(app, service, authority, operation_id="abcdef" + str(uuid4())[6:])
+        stored.append(_damage_stored_operation(engine, damaged, damage))
+    record = await _admit(app, service, authority, operation_id=str(uuid4()))
+    worker = _worker(app, authority)
+    watchdog = worker._process_recovery.watchdog
+    with capture_logs() as logs:
+        worker.start()
+        try:
+
+            def completed() -> bool:
+                current = authority.get(session_id=record.session_id, operation_id=record.operation_id)
+                return current is not None and current.status == "completed"
+
+            assert await _until(lambda: completed() or worker._loop_task.done())
+            assert not worker._loop_task.done(), f"a damaged row ended the poll loop: {worker._loop_task.exception()!r}"
+            assert completed() and composer.calls == 1
+            assert watchdog.reasons == [] and watchdog.signals == []
+            if damage not in ("queued_identity", "claimable_body"):
+                with pytest.raises((AuditIntegrityError, ValueError)):
+                    authority.get(session_id=UUID(stored[0][0]), operation_id=stored[0][1])
+        finally:
+            await _stop_poll_loop(worker, engine)
+    reported = [entry for entry in logs if entry["event"] == "composer_operation.stored_row_set_aside"]
+    unsettled = [entry for entry in logs if entry["event"] == "composer_operation.owner_unsettled"]
+    named = unsettled if damage in ("claimable_field", "claimable_body") else reported
+    assert sorted((entry["session_id"], entry["operation_id"]) for entry in named) == sorted(stored)
+    assert len(reported) + len(unsettled) == len(stored)
+    assert all(entry["log_level"] == "error" for entry in reported)
