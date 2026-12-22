@@ -553,7 +553,8 @@ async def test_a_secret_mutation_tool_between_two_preflights_recomputes(rig: _Ri
     first = await rig.preflight()
     epoch = rig.view.mutation_epoch.value
 
-    result = execute_tool("wire_secret_ref", {}, rig.state, rig.view, plugin_snapshot=rig.snapshot)
+    arguments = {"name": "absent", "target": "source", "option_key": "api_key"}
+    result = execute_tool("wire_secret_ref", arguments, rig.state, rig.view, plugin_snapshot=rig.snapshot)
 
     assert result.success is False  # refused: there is no secret service here
     assert rig.view.mutation_epoch.value == epoch + 1

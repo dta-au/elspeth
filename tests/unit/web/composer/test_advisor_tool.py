@@ -29,7 +29,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from elspeth.contracts.composer_audit import ComposerToolInvocation
+from elspeth.contracts.composer_audit import ComposerToolInvocation, ToolArgumentErrorCategory
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.catalog.protocol import CatalogService
@@ -337,15 +337,15 @@ def test_advisor_argument_validation_rejects_unknown_keys() -> None:
     )
 
     assert type(rejection) is AdvisorArgumentRejection
+    # The closed-root S gate rejects the extra key before the pydantic model.
+    assert rejection.error_class == "ToolArgumentError"
+    assert rejection.category is ToolArgumentErrorCategory.SCHEMA_SHAPE
     payload = rejection.to_payload()
-    assert payload["status"] == "ARG_ERROR"
-    # The closed-root S gate rejects the extra key before the pydantic model:
-    # an honest ToolArgumentError of category schema_shape (was "ValueError").
-    assert payload["error_class"] == "ToolArgumentError"
-    assert payload["error_category"] == "schema_shape"
+    assert payload["success"] is False
+    assert payload["error_code"] == rejection.code == "schema_validation"
     assert "extra keys" in payload["error"]
-    assert "full_context" not in payload["error"]
-    assert raw_extra_context not in payload["error"]
+    assert "full_context" not in json.dumps(payload)
+    assert raw_extra_context not in json.dumps(payload)
 
 
 def test_reactive_trigger_is_retired() -> None:
@@ -363,10 +363,12 @@ def test_reactive_trigger_is_retired() -> None:
         }
     )
     assert type(rejection) is AdvisorArgumentRejection
+    assert rejection.category is ToolArgumentErrorCategory.SCHEMA_SHAPE
     payload = rejection.to_payload()
-    assert payload["status"] == "ARG_ERROR"
+    assert payload["success"] is False
+    assert payload["error_code"] == rejection.code == "schema_validation"
     assert "published schema" in payload["error"]
-    assert "reactive_validation_loop" not in payload["error"]
+    assert "reactive_validation_loop" not in json.dumps(payload)
 
 
 def test_proactive_triggers_still_valid() -> None:
@@ -1561,16 +1563,17 @@ async def test_f2_failed_advisor_call_consumes_budget() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("budget", [0, 3])
 @pytest.mark.parametrize(
-    "field,value",
+    "field,value,violation",
     [
-        ("recent_errors", "single error string not list"),
-        ("schema_excerpt", None),
-        ("user_message", "secret backend-only value"),
-        ("trigger", "deterministic_early_checkpoint"),
-        ("trigger", "deterministic_end_checkpoint"),
+        ("recent_errors", "single error string not list", (["recent_errors"], "invalid_type")),
+        ("schema_excerpt", None, (["schema_excerpt"], "invalid_type")),
+        # An undeclared key is reported at the root, without its name.
+        ("user_message", "secret backend-only value", ([], "unexpected")),
+        ("trigger", "deterministic_early_checkpoint", (["trigger"], "invalid_choice")),
+        ("trigger", "deterministic_end_checkpoint", (["trigger"], "invalid_choice")),
     ],
 )
-async def test_f3a_advisor_rejects_non_list_recent_errors(budget: int, field: str, value: object) -> None:
+async def test_f3a_advisor_rejects_non_list_recent_errors(budget: int, field: str, value: object, violation: tuple[list[str], str]) -> None:
     """F3a: recent_errors must be list[str]. _TOOL_REQUIRED_PATHS only
     checks key presence, so a non-list value (LLM bug, prompt injection)
     slips through schema validation. Without local type-check, the
@@ -1621,14 +1624,17 @@ async def test_f3a_advisor_rejects_non_list_recent_errors(budget: int, field: st
     assert mock_acompletion.call_count == 0, "advisor sent malformed-typed argument to provider — should reject locally"
     invs = [i for i in result.tool_invocations if i.tool_name == "request_advisor_hint"]
     assert len(invs) == 1
-    assert "ARG_ERROR" in _result_canonical(invs[0])
-    assert invs[0].status.name == "ARG_ERROR", (
-        "advisor argument rejection must use the audit ARG_ERROR status, not SUCCESS with ARG_ERROR buried inside result_canonical"
-    )
+    refusal = json.loads(_result_canonical(invs[0]))
+    assert refusal["success"] is False
+    assert refusal["error_code"] == "schema_validation"
+    assert [(entry["loc"], entry["type"]) for entry in refusal["validation_errors"]] == [violation]
+    assert invs[0].status.name == "ARG_ERROR", "advisor argument rejection must use the audit ARG_ERROR status, not SUCCESS"
+    assert invs[0].error_category is ToolArgumentErrorCategory.SCHEMA_SHAPE
     assert result.state == state
     assert invs[0].version_before == state.version
     assert invs[0].version_after is None
-    assert "secret backend-only value" not in _result_canonical(invs[0])
+    if value is not None:
+        assert str(value) not in _result_canonical(invs[0])
 
 
 @pytest.mark.asyncio
@@ -1665,7 +1671,8 @@ async def test_invalid_advisor_call_preserves_budget_for_next_valid_call() -> No
     assert invalid_invocation.version_before == state.version
     assert invalid_invocation.version_after is None
     invalid_payload = _result_canonical(invalid_invocation)
-    assert json.loads(invalid_payload)["status"] == "ARG_ERROR"
+    assert json.loads(invalid_payload)["success"] is False
+    assert json.loads(invalid_payload)["error_code"] == "schema_validation"
     assert secret_marker not in invalid_payload
     assert secret_marker not in (invalid_invocation.error_message or "")
     assert len(invalid_payload) < 1000
@@ -1743,11 +1750,13 @@ async def test_f3b_advisor_rejects_oversized_prompt() -> None:
     assert mock_acompletion.call_count == 0, "oversized prompt was sent to provider — local cap not enforced"
     invs = [i for i in result.tool_invocations if i.tool_name == "request_advisor_hint"]
     assert len(invs) == 1
-    assert "ARG_ERROR" in _result_canonical(invs[0])
-    assert "prompt size" in _result_canonical(invs[0])
-    assert invs[0].status.name == "ARG_ERROR", (
-        "advisor oversized prompt rejection must use the audit ARG_ERROR status, not SUCCESS with ARG_ERROR buried inside result_canonical"
-    )
+    refusal = json.loads(_result_canonical(invs[0]))
+    assert refusal["success"] is False
+    assert refusal["error_code"] == "prompt_budget"
+    assert "prompt size" in refusal["error"]
+    assert huge_string not in _result_canonical(invs[0])
+    assert invs[0].status.name == "ARG_ERROR", "advisor oversized prompt rejection must use the audit ARG_ERROR status, not SUCCESS"
+    assert invs[0].error_category is ToolArgumentErrorCategory.PROMPT_BUDGET
 
 
 @pytest.mark.asyncio
@@ -1820,6 +1829,7 @@ async def test_f3c_advisor_prompt_size_counts_formatting_overhead(prompt_tokens:
     if prompt_tokens == 76:
         assert mock_acompletion.await_count == 0
         assert invs[0].status.name == "ARG_ERROR"
+        assert json.loads(_result_canonical(invs[0]))["error_code"] == "prompt_budget"
         assert "prompt size" in _result_canonical(invs[0])
     else:
         assert mock_acompletion.await_count == 1

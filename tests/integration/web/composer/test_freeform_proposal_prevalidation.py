@@ -2089,21 +2089,23 @@ def _assert_repaired_inline_builder_stages(builder: Any, *, first_valid_call: in
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("case", "expected_error_fragment", "rejected_fragment", "expected_invalid_builder_calls"),
+    ("case", "expected_code", "expected_violations", "rejected_fragment", "expected_invalid_builder_calls"),
     [
         (
             "disallowed_mime",
-            "must be object conforming to SetPipelineArgumentsModel",
+            "schema_validation",
+            [(["source", "inline_blob", "mime_type"], "invalid_choice")],
             "application/octet-stream",
             0,
         ),
-        ("unsanitizable_filename", "'filename' must be", "..", 1),
+        ("unsanitizable_filename", "semantic_rule", None, "..", 1),
     ],
 )
 async def test_inline_candidate_argument_error_is_audited_once_and_repairable(
     tmp_path: Path,
     case: str,
-    expected_error_fragment: str,
+    expected_code: str,
+    expected_violations: list[tuple[list[str], str]] | None,
     rejected_fragment: str,
     expected_invalid_builder_calls: int,
 ) -> None:
@@ -2185,7 +2187,13 @@ async def test_inline_candidate_argument_error_is_audited_once_and_repairable(
 
     feedback = next(message for message in message_snapshots[1] if message.get("tool_call_id") == f"call_{case}")
     feedback_payload = json.loads(feedback["content"])
-    assert expected_error_fragment in feedback_payload["error"]
+    assert feedback_payload["success"] is False
+    assert feedback_payload["error_code"] == expected_code
+    if expected_violations is None:
+        assert "validation_errors" not in feedback_payload
+        assert "'filename' must be" in feedback_payload["error"]
+    else:
+        assert [(entry["loc"], entry["type"]) for entry in feedback_payload["validation_errors"]] == expected_violations
     assert rejected_fragment not in feedback["content"]
     assert "caused by" not in feedback["content"]
 
@@ -2732,7 +2740,8 @@ async def test_unapplied_incremental_feedback_then_repair_stages_once(
     assert [proposal.tool_call_id for proposal in proposals] == ["call_repair"]
     assert result.state is state
     assert len(result.tool_invocations) == 2
-    assert execution.call_count == 2
+    # The declared schema refuses malformed arguments before the tool executes.
+    assert execution.call_count == (1 if expected_error else 2)
     assert len(batches[0]) == 1
     outcome = batches[0][0]
     assert outcome.post_version == state.version
@@ -2747,6 +2756,10 @@ async def test_unapplied_incremental_feedback_then_repair_stages_once(
         assert "validation_delta" not in payload
         assert "applied_component" not in payload
         assert "PREVALIDATION_REJECTED" not in feedback[0]["content"]
+    else:
+        assert payload["success"] is False
+        assert payload["error_code"] == "schema_validation"
+        assert [(entry["loc"], entry["type"]) for entry in payload["validation_errors"]] == [(["patch"], "invalid_type")]
     if expected_success:
         assert payload["validation"]["is_valid"] is False
         assert payload["validation"]["errors"]

@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import math
 import secrets
+from collections.abc import Sequence
 from datetime import datetime, timedelta
 from typing import Any, Literal, NotRequired, TypedDict, cast, final
 from uuid import UUID
 
+import structlog
 from pydantic import JsonValue, ValidationError
-from sqlalchemy import Connection, Engine, Row, and_, case, func, insert, or_, select, update
+from sqlalchemy import ColumnElement, Connection, Engine, Row, and_, case, func, insert, or_, select, true, tuple_, update
 from sqlalchemy.exc import IntegrityError
 
 from elspeth.contracts.errors import AuditIntegrityError
@@ -48,6 +50,7 @@ from elspeth.web.sessions.composer_operations import (
     ComposerTurnDeadlineExpired,
     composer_operation_request_hash,
     composer_operation_result_hash,
+    require_canonical_operation_id,
 )
 from elspeth.web.sessions.locking import locked_session_transaction
 from elspeth.web.sessions.models import (
@@ -65,6 +68,12 @@ from elspeth.web.sessions.pipeline_settlement_payloads import ComposerOperationB
 from elspeth.web.sessions.schemas import MessageWithStateResponse, RecomposeRequest, SendMessageRequest
 from elspeth.web.sessions.time_normalization import restore_utc
 
+slog = structlog.get_logger()
+
+# Damaged stored rows the scans pass over; the oldest is forgotten first, and is
+# then found, reported and set aside again.
+_STORED_ROWS_SET_ASIDE_RETAINED = 256
+
 
 def _bounded(limit: int) -> None:
     if type(limit) is not int or not 1 <= limit <= 10_000:
@@ -74,6 +83,15 @@ def _bounded(limit: int) -> None:
 def _identity(session_id: UUID, operation_id: str) -> None:
     if type(session_id) is not UUID or type(operation_id) is not str or str(UUID(operation_id)) != operation_id:
         raise ValueError("session and operation identities must be canonical UUIDs")
+
+
+def _stored_session_id(row: Row[Any]) -> UUID:
+    """Read a scanned row's identity; a spelling no writer stores raises ValueError."""
+    session_id = UUID(row.session_id)
+    if str(session_id) != row.session_id:
+        raise ValueError("stored session identity must be a canonical UUID")
+    require_canonical_operation_id(row.operation_id)
+    return session_id
 
 
 def _key(session_id: UUID, operation_id: str) -> tuple[Any, ...]:
@@ -123,6 +141,22 @@ def _record_from_row(row: Row[Any], *, request_json: str | None = None) -> Compo
 def _read(conn: Connection, session_id: UUID, operation_id: str, *, body: bool = False) -> Row[Any] | None:
     columns = tuple(jobs.c) if body else tuple(c for c in jobs.c if c.name != "request_json")
     return conn.execute(select(*columns).where(*_key(session_id, operation_id)).limit(1)).one_or_none()
+
+
+def _decode_each(
+    conn: Connection, rows: Sequence[Row[Any]]
+) -> tuple[tuple[ComposerOperationRecord, ...], tuple[tuple[Row[Any], Exception], ...]]:
+    """Decode each scanned identity's row by itself, so one damaged row cannot hide the others."""
+    records: list[ComposerOperationRecord] = []
+    unreadable: list[tuple[Row[Any], Exception]] = []
+    for row in rows:
+        try:
+            stored = _read(conn, _stored_session_id(row), row.operation_id)
+            if stored is not None:
+                records.append(_record_from_row(stored))
+        except (AuditIntegrityError, ValueError, TypeError) as exc:
+            unreadable.append((row, exc))
+    return tuple(records), tuple(unreadable)
 
 
 def _read_at_database_now(
@@ -314,6 +348,7 @@ class ComposerAsyncOperationAuthority:
         self._engine = engine
         self._owner_instance_id = owner_instance_id
         self._claim_lease_seconds = claim_lease_seconds
+        self._rows_set_aside: dict[tuple[str, str], None] = {}
 
     def admit(
         self,
@@ -499,7 +534,7 @@ class ComposerAsyncOperationAuthority:
         with self._engine.connect() as conn:
             now = database_now(conn)
             candidates = conn.execute(
-                select(jobs.c.session_id, jobs.c.operation_id)
+                select(jobs.c.session_id, jobs.c.operation_id, jobs.c.attempt)
                 .where(
                     jobs.c.status == "queued",
                     jobs.c.cancel_requested_at.is_(None),
@@ -511,16 +546,28 @@ class ComposerAsyncOperationAuthority:
                     select(sessions_table.c.id)
                     .where(sessions_table.c.id == jobs.c.session_id, sessions_table.c.archived_at.is_(None))
                     .exists(),
+                    self._not_set_aside(),
                 )
                 .order_by(jobs.c.created_at, jobs.c.operation_id)
                 .limit(limit)
             ).all()
         claims: list[ComposerOperationClaim] = []
         for candidate in candidates:
-            sid = UUID(candidate.session_id)
+            try:
+                sid = _stored_session_id(candidate)
+                if type(candidate.attempt) is not int:
+                    raise ValueError("stored claim attempt must be an integer")
+            except ValueError as exc:
+                self._set_aside(candidate, exc)
+                continue
             with locked_session_transaction(self._engine, candidate.session_id) as conn:
                 now = database_now(conn)
-                query = select(jobs).where(*_key(sid, candidate.operation_id), jobs.c.status == "queued").limit(1)
+                # Only what the claim writes from: the job decodes the whole row under its own claim.
+                query = (
+                    select(jobs.c.operation_id, jobs.c.attempt)
+                    .where(*_key(sid, candidate.operation_id), jobs.c.status == "queued")
+                    .limit(1)
+                )
                 if conn.dialect.name == "postgresql":
                     query = query.with_for_update(skip_locked=True)
                 row = conn.execute(query).one_or_none()
@@ -669,28 +716,52 @@ class ComposerAsyncOperationAuthority:
                 raise AuditIntegrityError("settled operation missing")
             return _record_from_row(settled)
 
+    def _not_set_aside(self) -> ColumnElement[bool]:
+        rows = tuple(self._rows_set_aside)
+        return tuple_(jobs.c.session_id, jobs.c.operation_id).not_in(rows) if rows else true()
+
+    def _set_aside(self, row: Row[Any], exc: Exception) -> None:
+        """Keep one damaged stored row out of this process's scans, and report it.
+
+        The row is left exactly as stored: it never runs, its own reads still
+        refuse it, and its session admits no new turn until it is repaired.
+        """
+        self._rows_set_aside[(row.session_id, row.operation_id)] = None
+        while len(self._rows_set_aside) > _STORED_ROWS_SET_ASIDE_RETAINED:
+            del self._rows_set_aside[next(iter(self._rows_set_aside))]
+        slog.error(
+            "composer_operation.stored_row_set_aside",
+            session_id=row.session_id,
+            operation_id=row.operation_id,
+            exc_class=type(exc).__name__,
+        )
+
     def list_expired_queued(self, *, limit: int) -> tuple[ComposerOperationRecord, ...]:
         _bounded(limit)
         with self._engine.connect() as conn:
             now = database_now(conn)
             rows = conn.execute(
-                select(*(c for c in jobs.c if c.name != "request_json"))
+                select(jobs.c.session_id, jobs.c.operation_id)
                 .where(
                     jobs.c.status == "queued",
                     or_(jobs.c.deadline_at <= now, jobs.c.cancel_requested_at.is_not(None)),
                     or_(jobs.c.claim_token.is_(None), jobs.c.claim_expires_at <= now),
+                    self._not_set_aside(),
                 )
                 .order_by(jobs.c.created_at)
                 .limit(limit)
             ).all()
-            return tuple(_record_from_row(row) for row in rows)
+            records, unreadable = _decode_each(conn, rows)
+        for row, exc in unreadable:
+            self._set_aside(row, exc)
+        return records
 
     def list_expired_running(self, *, limit: int) -> tuple[ComposerOperationRecord, ...]:
         _bounded(limit)
         with self._engine.connect() as conn:
             now = database_now(conn)
             rows = conn.execute(
-                select(*(c for c in jobs.c if c.name != "request_json"))
+                select(jobs.c.session_id, jobs.c.operation_id)
                 .where(
                     jobs.c.status == "running",
                     ~select(fences.c.session_id)
@@ -703,11 +774,15 @@ class ComposerAsyncOperationAuthority:
                         fences.c.lease_expires_at > now,
                     )
                     .exists(),
+                    self._not_set_aside(),
                 )
                 .order_by(jobs.c.created_at)
                 .limit(limit)
             ).all()
-            return tuple(_record_from_row(row) for row in rows)
+            records, unreadable = _decode_each(conn, rows)
+        for row, exc in unreadable:
+            self._set_aside(row, exc)
+        return records
 
     def count_nonterminal(self, *, limit: int) -> int:
         _bounded(limit)

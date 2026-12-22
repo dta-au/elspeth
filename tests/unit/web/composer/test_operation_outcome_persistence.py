@@ -672,7 +672,9 @@ async def test_mcp_pre_admission_argument_error_is_not_a_domain_refusal(tmp_path
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("probe_result", [_embedded_probe_result, _stdio_probe_result], ids=["embedded", "stdio"])
-async def test_mcp_probe_keeps_domain_payload_distinct_from_transport_error(tmp_path: Path, probe_result) -> None:
+async def test_mcp_probe_keeps_domain_payload_distinct_from_transport_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, probe_result
+) -> None:
     server = create_server(create_catalog_service(), tmp_path, runtime_preflight=None, runtime_preflight_settings_hash=None)
     handler = server.request_handlers[CallToolRequest]
     refused = await handler(
@@ -684,7 +686,23 @@ async def test_mcp_probe_keeps_domain_payload_distinct_from_transport_error(tmp_
         CallToolRequest(method="tools/call", params=CallToolRequestParams(name="inspect_prompt_targets", arguments={"node_id": 12}))
     )
     assert invalid.root.isError is True
-    assert probe_result(invalid.root) == {"transport_error": invalid.root.content[0].text}
+    # Refused arguments are a tool result too: the same typed body every caller gets.
+    assert probe_result(invalid.root) == {
+        "success": False,
+        "error_code": "schema_validation",
+        "error": "Tool 'inspect_prompt_targets' arguments do not match the declared schema.",
+        "validation_errors": [{"loc": ["node_id"], "msg": "Value has invalid type", "type": "invalid_type"}],
+    }
+
+    def unexpected_validation_failure(*args, **kwargs):
+        raise RuntimeError("Synthetic argument validator fault")
+
+    monkeypatch.setattr(mcp_server, "_validate_tool_arguments", unexpected_validation_failure)
+    crashed = await handler(
+        CallToolRequest(method="tools/call", params=CallToolRequestParams(name="inspect_prompt_targets", arguments={"node_id": "missing"}))
+    )
+    assert crashed.root.isError is True
+    assert probe_result(crashed.root) == {"transport_error": crashed.root.content[0].text}
 
 
 @pytest.mark.asyncio

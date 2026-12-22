@@ -70,14 +70,32 @@ def _queue_name_collision_args(tmp_path: Path) -> dict[str, Any]:
     return args
 
 
+def _queue_name_collision(args: dict[str, Any], context: ToolContext) -> ToolResult:
+    """Reach the collision through the incremental tools; a full replacement refuses it."""
+    refused = dispatch("set_pipeline", args, _empty_state(), context)
+    assert not refused.success
+    assert refused.updated_state == _empty_state()
+    (refusal,) = refused.validation.errors
+    assert refusal.error_code == "checkpoint_ineligible"
+    assert "graph_namespace_collision" in refusal.message
+
+    (queue,) = (node for node in args["nodes"] if node["node_type"] == "queue")
+    saved = dispatch("set_pipeline", args | {"nodes": [n for n in args["nodes"] if n is not queue], "edges": []}, _empty_state(), context)
+    assert saved.success, saved.validation.errors
+    collided = dispatch("upsert_node", queue, saved.updated_state, context)
+    assert collided.success, collided.validation.errors
+    assert any(
+        entry.error_code == "queue_name_collision" and entry.component == f"node:{queue['id']}" for entry in collided.validation.errors
+    )
+    return collided
+
+
 def test_queue_rename_requires_its_own_input_and_the_producer_routes(tmp_path: Path) -> None:
     args = _queue_name_collision_args(tmp_path)
     edge = {"id": "to_queue", "from_node": "inbound", "to_node": "inbound", "edge_type": "on_success"}
     args["edges"] = [edge]
     context = _trained_context(data_dir=tmp_path)
-    original = dispatch("set_pipeline", args, _empty_state(), context)
-    assert original.success, original.validation.errors
-    assert any(entry.error_code == "queue_name_collision" for entry in original.validation.errors)
+    original = _queue_name_collision(args, context)
 
     queue, consumer = args["nodes"]
     renamed_queue = queue | {"id": "combined"}
@@ -88,7 +106,7 @@ def test_queue_rename_requires_its_own_input_and_the_producer_routes(tmp_path: P
     assert any(entry.error_code == "queue_config_invalid" for entry in stale_input.validation.errors)
 
     fixed_nodes = [renamed_queue | {"input": "combined"}, renamed_consumer]
-    stale_producers = dispatch("set_pipeline", args | {"nodes": fixed_nodes}, original.updated_state, context)
+    stale_producers = dispatch("set_pipeline", args | {"nodes": fixed_nodes, "edges": []}, original.updated_state, context)
     assert stale_producers.success
     assert any(
         entry.error_code == "node_input_not_reachable" and entry.component == "node:combined" for entry in stale_producers.validation.errors
@@ -97,6 +115,8 @@ def test_queue_rename_requires_its_own_input_and_the_producer_routes(tmp_path: P
     fixed_sources = {name: source | {"on_success": "combined"} for name, source in args["sources"].items()}
     renamed = args | {"nodes": fixed_nodes, "sources": fixed_sources}
     stale_edge = dispatch("set_pipeline", renamed, original.updated_state, context)
+    assert not stale_edge.success
+    assert stale_edge.updated_state is original.updated_state
     assert any(entry.error_code == "edge_unknown_node" for entry in stale_edge.validation.errors)
 
     repaired = dispatch("set_pipeline", renamed | {"edges": [edge | {"to_node": "combined"}]}, original.updated_state, context)
@@ -127,12 +147,12 @@ def test_queue_rename_updates_the_mapped_row_union_branch_and_first_input(tmp_pa
             ]
         }
 
-    original = dispatch("set_pipeline", candidate("inbound", "inbound", "inbound"), _empty_state(), context)
-    assert original.success
-    assert any(entry.error_code == "queue_name_collision" for entry in original.validation.errors)
-    state = original.updated_state
+    state = _queue_name_collision(candidate("inbound", "inbound", "inbound"), context).updated_state
     sink = dispatch("set_pipeline", candidate("main", "main", "main"), state, context)
-    assert any(entry.error_code == "connection_sink_name_overlap" for entry in sink.validation.errors)
+    assert not sink.success
+    assert sink.updated_state is state
+    assert [entry.error_code for entry in sink.validation.errors] == ["checkpoint_ineligible"]
+    assert "graph_namespace_collision" in sink.validation.errors[0].message
     stale_branch = dispatch("set_pipeline", candidate("combined", "inbound", "inbound"), state, context)
     assert any(entry.error_code == "queue_no_consumer" for entry in stale_branch.validation.errors)
     stale_input = dispatch("set_pipeline", candidate("combined", "combined", "inbound"), state, context)

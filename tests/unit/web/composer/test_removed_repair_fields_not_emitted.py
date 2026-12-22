@@ -115,9 +115,14 @@ def test_duplicate_consumer_producer_and_shared_tool_validation_have_only_facts(
 
     catalog = _mock_catalog()
     cases = {
-        "create_blob": {},
-        "get_blob_content": {},
-        "request_interpretation_review": {},
+        "create_blob": {"filename": "rows.csv", "mime_type": "text/csv", "content": "id\n1\n"},
+        "get_blob_content": {"blob_id": str(uuid4())},
+        "request_interpretation_review": {
+            "affected_node_id": "llm_00",
+            "kind": "vague_term",
+            "user_term": "important",
+            "llm_draft": "Affects a customer",
+        },
         "patch_node_options": {"node_id": "llm_00", "patch": {}},
     }
     for tool, arguments in cases.items():

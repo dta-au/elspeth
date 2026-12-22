@@ -227,13 +227,15 @@ def test_blob_target_is_refused_at_direct_argument_admission() -> None:
     args = _edit(state.nodes[0].options["prompt_template"], "Classify", "Assess")
     args["target"] = {"kind": "blob", "blob_id": "abc"}
 
-    result = execute_tool("change_substring", args, state, _mock_catalog(), current_state_id="state-1")
+    with pytest.raises(ToolArgumentError) as caught:
+        execute_tool("change_substring", args, state, _mock_catalog(), current_state_id="state-1")
 
-    assert not result.success
-    assert result.validation.errors[0].error_code == "invalid_arguments"
-    assert result.updated_state is state
+    assert caught.value.code == "schema_validation"
+    assert [violation.loc for violation in caught.value.schema_violations] == [("target",)]
     assert state.to_dict() == before
-    assert resolve_tool_effects("change_substring", args).domains == ()
+    with pytest.raises(ToolArgumentError) as unresolved:
+        resolve_tool_effects("change_substring", args)
+    assert unresolved.value.code == "model_validation"
 
 
 def test_blob_target_is_refused_at_audited_schema_admission() -> None:
@@ -297,7 +299,7 @@ def test_effects_and_proposal_summary_expose_only_target_and_count() -> None:
 
 def test_prospective_effects_require_admitted_substring_arguments() -> None:
     from elspeth.web.composer.tools._registry import resolve_tool_effects
-    from elspeth.web.composer.tools.declarations import EffectDomain, ToolEffects
+    from elspeth.web.composer.tools.declarations import EffectDomain
 
     args = _edit("Classify ", "Classify", "Assess")
     target = {"kind": "prompt_part", "node_id": "code_themes", "part_index": 0}
@@ -310,7 +312,9 @@ def test_prospective_effects_require_admitted_substring_arguments() -> None:
         EffectDomain.YAML,
         EffectDomain.INTERPRETATION,
     )
-    assert resolve_tool_effects("change_substring", invalid) == ToolEffects()
+    with pytest.raises(ToolArgumentError) as caught:
+        resolve_tool_effects("change_substring", invalid)
+    assert caught.value.code == "model_validation"
 
 
 @pytest.mark.asyncio
