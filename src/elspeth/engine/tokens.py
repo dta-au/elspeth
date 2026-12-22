@@ -707,6 +707,14 @@ class TokenManager:
         ]
         return child_infos, expand_group_id
 
+    def read_committed_expansion(
+        self, parent_token: TokenInfo, *, member_token: WorkerMembershipToken, work_item: TokenWorkItem
+    ) -> tuple[list[PipelineRow], int]:
+        """The rows a lost claim's expansion committed, and the audit step of its transform."""
+        return self._data_flow.read_committed_expansion(
+            TokenRef(token_id=parent_token.token_id, run_id=member_token.run_id), member_token=member_token, work_item=work_item
+        )
+
     def record_empty_expansion(self, parent_token: TokenInfo, *, member_token: WorkerMembershipToken) -> str:
         """Durable member_count=0 group record for a zero-row expansion (spec §4.3).
 

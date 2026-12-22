@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from typing import Any, Protocol, TypeGuard
 
-from sqlalchemy import String, and_, case, column, func, literal, or_, select, tuple_, values
+from sqlalchemy import String, and_, case, column, false, func, literal, or_, select, true, values
 from sqlalchemy.sql import ColumnElement, FromClause, Select, Subquery
 from sqlalchemy.sql.selectable import Exists
 
@@ -58,7 +58,7 @@ from elspeth.core.landscape.batch_lineage import batch_retry_lineage_ids, record
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.collector_group_failure_holds import RecordedCollectorGroupFailureHold, parse_collector_group_failure_hold
 from elspeth.core.landscape.data_flow.serialization import decode_recorded_json
-from elspeth.core.landscape.lineage_frames import load_lineage_frame
+from elspeth.core.landscape.lineage_frames import load_lineage_frame, load_member_keys
 from elspeth.core.landscape.model_loaders import TokenOutcomeLoader
 from elspeth.core.landscape.scheduler.collector_residual import read_collector_residual
 from elspeth.core.landscape.scheduler.group_losses import (
@@ -94,7 +94,7 @@ from elspeth.core.landscape.schema import (
 )
 
 _TOKEN_ID_CHUNK_SIZE = 500
-_FAILURE_CANDIDATE_BATCH_SIZE = 64
+_FAILURE_CANDIDATE_PAGE_SIZE = 1000
 
 
 def _branch_names(value: object) -> TypeGuard[list[str]]:
@@ -778,7 +778,7 @@ class BarrierRestoreReadModel:
             .distinct()
         )
         rows = self._ops.execute_fetchall(query)
-        return frozenset(row.member_key for row in rows)
+        return load_member_keys(rows, run_id=run_id, group_id=group_id)
 
     def get_group_member_ordinals(self, *, run_id: str, opener_token_id: str) -> dict[str, int]:
         """member token_id -> opener expansion ordinal (spec §5 flush order, decision 11).
@@ -1114,41 +1114,116 @@ class BarrierRestoreReadModel:
         check_group_lineage: Callable[[str], None],
         best_effort_by_opener: Mapping[str, str] | None = None,
     ) -> Iterator[tuple[str, str]]:
-        """Yield potential enclosing losses in bounded pages. Point reads prove the exact roster."""
+        """Yield potential enclosing losses in closer and group order. Point reads prove the exact roster.
+
+        Each page takes the next group ids that carry failure evidence at one
+        closer and then tests only those, so memory holds one page and no page
+        reads the settled history before its cursor again. Only the groups that
+        may owe a loss are fetched, and the last id of a full page.
+        """
+        nodes_by_collector: dict[str, list[str]] = {}
+        for node_id, name in collector_by_node.items():
+            nodes_by_collector.setdefault(name, []).append(node_id)
+        for closer_name in sorted({*coalesce_closer_nodes, *nodes_by_collector}):
+            after: str | None = None
+            while True:
+                page = self._ops.execute_fetchall(
+                    self._failure_candidate_page(
+                        run_id=run_id,
+                        closer_name=closer_name,
+                        collector_nodes=nodes_by_collector.get(closer_name, ()),
+                        after=after,
+                        coalesce_closer_nodes=coalesce_closer_nodes,
+                        collector_by_node=collector_by_node,
+                        empty_collector_by_opener=empty_collector_by_opener,
+                        scope_opener_nodes=scope_opener_nodes,
+                        fork_branch_closers=fork_branch_closers,
+                        enclosing_fork_closers=enclosing_fork_closers,
+                        best_effort_by_opener=best_effort_by_opener,
+                    )
+                )
+                for row in page:
+                    if row.delivery_unproven is None:
+                        # The last id of a full page, of a group that owes nothing.
+                        continue
+                    group_id = str(row.group_id)
+                    if row.delivery_unproven:
+                        check_group_lineage(group_id)
+                        raise AuditIntegrityError(
+                            f"SQL and Python member lineage checks disagree for group {group_id!r} in run {run_id!r}."
+                        )
+                    yield closer_name, group_id
+                if not page or page[-1].position != _FAILURE_CANDIDATE_PAGE_SIZE:
+                    break
+                after = str(page[-1].group_id)
+
+    def _failure_candidate_page(
+        self,
+        *,
+        run_id: str,
+        closer_name: str,
+        collector_nodes: Sequence[str],
+        after: str | None,
+        coalesce_closer_nodes: Mapping[str, str],
+        collector_by_node: Mapping[str, str],
+        empty_collector_by_opener: Mapping[str, str],
+        scope_opener_nodes: Sequence[str],
+        fork_branch_closers: Mapping[str, str],
+        enclosing_fork_closers: Mapping[str, str] | None,
+        best_effort_by_opener: Mapping[str, str] | None,
+    ) -> Select[tuple[str, int, bool | None]]:
+        """The groups that may owe an enclosing loss among the next ones with failure evidence at one closer.
+
+        ``position`` counts the tested groups. The group at the page size is
+        returned in any case: it shows that the page is full, and the next page
+        starts after it. ``delivery_unproven`` is NULL if that group owes nothing,
+        and true for a group whose enclosing loss is on record while its member
+        lineage is not valid.
+        """
         failures = collector_group_failures_table
-        coalesce_candidates = (
-            select(group_losses_table.c.closer_name, group_losses_table.c.group_id)
-            .where(group_losses_table.c.run_id == run_id, group_losses_table.c.closer_name.in_(coalesce_closer_nodes))
-            .distinct()
-        )
-        if collector_by_node:
-            recorded = select(case(dict(collector_by_node), value=failures.c.collector_node_id), failures.c.group_id).where(
-                failures.c.run_id == run_id, failures.c.collector_node_id.in_(collector_by_node)
-            )
-            if best_effort_by_opener:
+        losses = group_losses_table.c
+
+        def next_groups(evidence: Select[tuple[str]], group_id: ColumnElement[str]) -> Select[tuple[str]]:
+            """One arm of the page: seek past the cursor, and never read more than a page."""
+            if after is not None:
+                evidence = evidence.where(group_id > after)
+            return evidence.order_by(group_id).limit(_FAILURE_CANDIDATE_PAGE_SIZE)
+
+        arms: list[Select[tuple[str]]] = []
+        if closer_name in coalesce_closer_nodes:
+            lost = select(losses.group_id).where(losses.run_id == run_id, losses.closer_name == closer_name).distinct()
+            arms.append(next_groups(lost, losses.group_id))
+        if collector_nodes:
+            recorded = select(failures.c.group_id).where(failures.c.run_id == run_id, failures.c.collector_node_id.in_(collector_nodes))
+            arms.append(next_groups(recorded, failures.c.group_id))
+            if best_effort_by_opener and closer_name in best_effort_by_opener.values():
                 # No verdict is written when a best_effort collector loses every member.
                 # Losses are unique by member. Include inconsistent counts and let the
                 # point read refuse conflicting evidence, even if a verdict also exists.
-                losses = group_losses_table.c
                 groups = group_records_table.c
+                declared = func.max(groups.member_count)
                 all_lost = (
-                    select(losses.closer_name, losses.group_id)
+                    select(losses.group_id)
                     .outerjoin(group_records_table, and_(groups.run_id == losses.run_id, groups.group_id == losses.group_id))
-                    .where(losses.run_id == run_id, losses.closer_name.in_(tuple(best_effort_by_opener.values())))
-                    .group_by(losses.closer_name, losses.group_id, groups.member_count)
-                    .having(or_(groups.member_count.is_(None), func.count() >= groups.member_count))
+                    .where(losses.run_id == run_id, losses.closer_name == closer_name)
+                    .group_by(losses.group_id)
+                    .having(or_(declared.is_(None), func.count() >= declared))
                 )
-                candidates = coalesce_candidates.union(recorded, all_lost).subquery()
-            else:
-                candidates = coalesce_candidates.union_all(recorded).subquery()
-        else:
-            candidates = coalesce_candidates.subquery()
-        key = tuple_(candidates.c.closer_name, candidates.c.group_id)
-        query = (
-            select(candidates.c.closer_name, candidates.c.group_id)
-            .order_by(candidates.c.closer_name, candidates.c.group_id)
-            .limit(_FAILURE_CANDIDATE_BATCH_SIZE)
+                arms.append(next_groups(all_lost, losses.group_id))
+        found = [arm.subquery() for arm in arms]
+        first, *rest = (select(arm.c.group_id) for arm in found)
+        evidence = first.union(*rest).subquery() if rest else found[0]
+        candidates = (
+            select(
+                literal(closer_name).label("closer_name"),
+                evidence.c.group_id,
+                func.row_number().over(order_by=evidence.c.group_id).label("position"),
+            )
+            .order_by(evidence.c.group_id)
+            .limit(_FAILURE_CANDIDATE_PAGE_SIZE)
+            .subquery()
         )
+        survives: list[ColumnElement[bool]] = []
         delivered: ColumnElement[bool] | None = None
         if enclosing_fork_closers:
             delivered = self._has_delivered_enclosing_loss(
@@ -1179,10 +1254,10 @@ class BarrierRestoreReadModel:
             invalid_lineage = self._has_invalid_group_member_lineage(
                 run_id=run_id, group_id=candidates.c.group_id, dialect_name=self._dialect_name
             )
-            # CASE gates the member scan on delivery, before the page limit.
-            query = query.where(case((delivered, invalid_lineage), else_=True)).add_columns(delivered.label("delivered"))
+            # CASE gates the member scan on delivery.
+            survives.append(case((delivered, invalid_lineage), else_=True))
         if coalesce_closer_nodes and fork_branch_closers:
-            query = query.where(
+            survives.append(
                 ~self._has_released_coalesce_candidate(
                     run_id=run_id,
                     candidates=candidates,
@@ -1199,23 +1274,30 @@ class BarrierRestoreReadModel:
                 .scalar_subquery()
             )
             expected_node = case(dict(empty_collector_by_opener), value=opener)
-            query = query.where(
+            survives.append(
                 ~self._empty_collector_verdict_query(run_id=run_id, group_id=candidates.c.group_id, node_id=expected_node)
                 .where(candidates.c.closer_name.in_(tuple(collector_by_node.values())))
                 .correlate(candidates)
                 .exists()
             )
-        page = self._ops.execute_fetchall(query)
-        while page:
-            for row in page:
-                group_id = str(row.group_id)
-                if delivered is not None and row.delivered:
-                    check_group_lineage(group_id)
-                    raise AuditIntegrityError(f"SQL and Python member lineage checks disagree for group {group_id!r} in run {run_id!r}.")
-                yield str(row.closer_name), group_id
-            if len(page) < _FAILURE_CANDIDATE_BATCH_SIZE:
-                return
-            page = self._ops.execute_fetchall(query.where(key > (page[-1].closer_name, page[-1].group_id)))
+        delivery_unproven = false() if delivered is None else func.coalesce(delivered, false())
+        # The limit removes nothing. It keeps the database from merging this
+        # query into the outer one, which would test each group twice.
+        tested = (
+            select(
+                candidates.c.group_id,
+                candidates.c.position,
+                case((and_(true(), *survives), delivery_unproven)).label("delivery_unproven"),
+            )
+            .order_by(candidates.c.group_id)
+            .limit(_FAILURE_CANDIDATE_PAGE_SIZE)
+            .subquery()
+        )
+        return (
+            select(tested.c.group_id, tested.c.position, tested.c.delivery_unproven)
+            .where(or_(tested.c.delivery_unproven.is_not(None), tested.c.position == _FAILURE_CANDIDATE_PAGE_SIZE))
+            .order_by(tested.c.group_id)
+        )
 
     @staticmethod
     def _has_invalid_group_member_lineage(*, run_id: str, group_id: str | ColumnElement[str], dialect_name: str) -> ColumnElement[bool]:
@@ -1352,14 +1434,33 @@ class BarrierRestoreReadModel:
             .exists()
         )
         closer_node = case(dict(coalesce_closer_nodes), value=candidates.c.closer_name)
-        # Build the released set once per page, independent of the candidate.
-        released = _completed_group_pairs(run_id, frozenset(coalesce_closer_nodes.values())).where(
-            node_states_table.c.status == NodeStateStatus.COMPLETED.value
+        # Probe each candidate's own carriers. A set of the run's released
+        # groups would be built again for every page.
+        carriers = token_lineage_frames_table.alias("released_carrier")
+        states = node_states_table.c
+        released = (
+            select(1)
+            .where(
+                carriers.c.run_id == run_id,
+                carriers.c.group_id == candidates.c.group_id,
+                select(1)
+                .where(
+                    states.token_id == carriers.c.token_id,
+                    (states.run_id == carriers.c.run_id).is_(True),
+                    states.node_id == closer_node,
+                    states.completed_at.is_not(None),
+                    states.status == NodeStateStatus.COMPLETED.value,
+                )
+                .correlate(carriers, candidates)
+                .exists(),
+            )
+            .correlate(candidates)
+            .exists()
         )
         return (
             select(1)
             .where(
-                tuple_(closer_node, candidates.c.group_id).in_(released),
+                released,
                 records.c.run_id == run_id,
                 records.c.group_id == candidates.c.group_id,
                 records.c.kind == FrameKind.FORK.value,

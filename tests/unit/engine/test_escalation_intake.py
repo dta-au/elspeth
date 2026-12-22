@@ -71,14 +71,23 @@ class _UnusedCoalesceExecutor:
     Its presence enables intake. During replay, `has_recorded_branch_loss`
     returns `False`, letting replay call `notify_branch_lost`, which returns
     `None` without producing a verdict. The tests that replay losses check
-    ledger idempotence and what work is still owed.
+    ledger idempotence and what work is still owed. ``failed_groups`` names the
+    groups it reports as closed by failure.
     """
+
+    def __init__(self) -> None:
+        self.failed_groups: set[tuple[str, str]] = set()
+        self.notified: list[tuple[str, str, str]] = []
 
     def has_recorded_branch_loss(self, *args: Any, **kwargs: Any) -> bool:
         return False
 
-    def notify_branch_lost(self, *args: Any, **kwargs: Any) -> Any:
+    def notify_branch_lost(self, *, coalesce_name: Any, fork_group_id: str, lost_branch: str, **_kwargs: Any) -> Any:
+        self.notified.append((str(coalesce_name), fork_group_id, lost_branch))
         return None
+
+    def closed_by_failure(self, coalesce_name: str, fork_group_id: str) -> bool:
+        return (coalesce_name, fork_group_id) in self.failed_groups
 
 
 @dataclass
@@ -341,6 +350,27 @@ def test_escalation_staging_is_idempotent_across_redrive(nested_intake_harness):
     h.reark_inner_failure()  # simulate takeover re-deriving the identical FAIL verdict
     h.coordinator.run_barrier_intake(h.ctx)  # re-derive
     assert len([loss for loss in h.group_losses() if loss.reason == "group_failed"]) == 1
+
+
+@pytest.mark.parametrize("failed", [True, False], ids=["closed-by-failure", "closed-by-merge"])
+def test_a_repeated_loss_at_a_closed_group_reaches_the_enclosing_closer_once(nested_intake_harness, failed: bool):
+    """A loss at a group that failed owes the enclosing member's loss; at a group that merged it owes nothing."""
+    h = nested_intake_harness()
+    executor = h.coordinator._coalesce_executor
+    if failed:
+        executor.failed_groups.add((h.inner_closer_name, h.inner_group_id))
+    h.settle_remaining_member()
+
+    for _repeat in range(3):
+        for _again in range(2):
+            h.coordinator._barrier_intake.note_loss_at_coalesce(coalesce_name=h.inner_closer_name, group_id=h.inner_group_id)
+        h.coordinator.run_barrier_intake(h.ctx)
+        h.coordinator.run_barrier_intake(h.ctx)
+
+    expected = [(h.outer_closer_name, h.outer_group_id, h.outer_member_key)] if failed else []
+    assert [(loss.closer_name, loss.group_id, loss.member_key) for loss in h.group_losses()] == expected
+    assert executor.notified == expected
+    assert h.coordinator._barrier_intake.count_parked_group_failures() == 0
 
 
 def test_staged_escalation_replays_and_settles_the_enclosing_closer_on_next_pass():

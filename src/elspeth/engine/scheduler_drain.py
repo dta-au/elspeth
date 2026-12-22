@@ -761,11 +761,17 @@ class SchedulerDrainCoordinator:
                         self._preserve_unstarted_claim(claimed)
                         return results
                     except Exception as processing_exc:
+                        # As after a process death, only what the claim committed
+                        # stands. A member's own loss committed with its outcome.
+                        # A staged loss whose group did not finish failing must
+                        # not reach the ledger as applied: resume would apply it
+                        # and then derive it a second time.
+                        self._discard_claim_state(claimed)
                         try:
                             self._scheduler.mark_failed(
                                 work_item_id=claimed.work_item_id,
                                 expected_lease_owner=claimed_lease_owner,
-                                group_losses=self.take_claim_group_losses(claimed),
+                                group_losses=(),
                                 member_token=self._member_token,
                             )
                         except SchedulerLeaseLostError as exc:

@@ -2,6 +2,7 @@
 """Integration tests for CLI end-to-end workflow."""
 
 import json
+import logging
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -511,6 +512,79 @@ class TestRunExitCodes:
         result = runner.invoke(app, ["run", "-s", str(config_file), "--execute"])
         assert result.exit_code == 1, f"PARTIAL run must exit 1, got {result.exit_code}: {result.output}"
         assert "PARTIAL" in result.output
+
+    @pytest.mark.parametrize("mode", ["console", "json"])
+    def test_partial_run_names_transform_failures(self, tmp_path: Path, mode: str) -> None:
+        from elspeth.cli import app
+
+        csv_file = tmp_path / "data.csv"
+        csv_file.write_text("id,name,score\n1,alice,95\n2,bob,bad\n")
+        config = self._base_config(tmp_path, csv_file)
+        config["sources"]["primary"]["on_success"] = "coerce_input"
+        config["transforms"] = [self._failing_coerce_transform()]
+        config_file = self._write_config(tmp_path, config)
+
+        result = runner.invoke(app, ["run", "-s", str(config_file), "--execute", "--format", mode])
+        assert result.exit_code == 1, result.output
+        if mode == "console":
+            assert "Rows not completed" in result.stdout
+            assert "Source row index 1" in result.stdout
+            assert "A value had the wrong type" in result.stdout
+        else:
+            completion = json.loads(result.stdout.splitlines()[-1])
+            assert completion["event"] == "execution_result"
+            assert completion["rows_not_completed_total"] == 1
+            [row] = completion["rows_not_completed"]
+            assert row["source_row_index"] == 1
+            assert row["reason"] == "type_mismatch"
+
+    @pytest.mark.parametrize("mode", ["console", "json"])
+    def test_run_reports_unreadable_failure_details(
+        self, tmp_path: Path, mode: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from elspeth import cli
+        from elspeth.contracts.enums import RunStatus
+        from elspeth.contracts.transform_failures import TransformFailureSummary
+        from elspeth.core.landscape import LandscapeDB
+        from elspeth.core.landscape.schema import runs_table, transform_errors_table
+
+        csv_file = tmp_path / "data.csv"
+        csv_file.write_text("id,name,score\n1,alice,95\n2,bob,bad\n3,carol,worse\n")
+        config = self._base_config(tmp_path, csv_file)
+        config["sources"]["primary"]["on_success"] = "coerce_input"
+        config["transforms"] = [self._failing_coerce_transform()]
+        config_file = self._write_config(tmp_path, config)
+        read_completion = cli._completion_failures
+
+        def corrupt_last_record(db: LandscapeDB, run_id: str, status: RunStatus) -> TransformFailureSummary:
+            with db.write_connection() as conn:
+                last = conn.execute(transform_errors_table.select().order_by(transform_errors_table.c.created_at)).all()[-1]
+                conn.execute(
+                    transform_errors_table.update()
+                    .where(transform_errors_table.c.error_id == last.error_id)
+                    .values(error_details_json='{"reason":"private-reason","error":"private-value"}')
+                )
+            return read_completion(db, run_id, status)
+
+        monkeypatch.setattr(cli, "_completion_failures", corrupt_last_record)
+        result = runner.invoke(cli.app, ["run", "-s", str(config_file), "--execute", "--format", mode])
+        assert result.exit_code == 4, result.output
+        with LandscapeDB.from_url(config["landscape"]["url"], create_tables=False) as db, db.read_only_connection() as conn:
+            run = conn.execute(runs_table.select()).one()
+            assert run.status == "completed_with_failures"
+        message = "Invalid transform failure details in the audit record."
+        assert any(r.levelno == logging.ERROR and run.run_id in r.getMessage() and message in r.getMessage() for r in caplog.records)
+        for forbidden in ("private-reason", "private-value", "Traceback", "Source row index"):
+            assert forbidden not in result.output and forbidden not in caplog.text
+        if mode == "console":
+            assert result.stdout.index("PARTIAL") < result.stdout.index(f"Rows not completed: cannot be listed — {message}")
+        else:
+            completion = json.loads(result.stdout.splitlines()[-1])
+            assert completion["event"] == "execution_result" and completion["run_id"] == run.run_id
+            assert completion["status"] == run.status and completion["rows_processed"] == 3
+            assert completion["exit_code"] == 4
+            assert completion["rows_not_completed_total"] == 2 and completion["rows_not_completed"] == []
+            assert completion["rows_not_completed_error"] == {"error_type": "AuditIntegrityError", "message": message}
 
     def test_all_rows_quarantined_exits_1(self, tmp_path: Path) -> None:
         """The literal F17 case: 0 succeeded, all rows quarantined -> exit 1.

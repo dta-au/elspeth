@@ -78,6 +78,7 @@ from elspeth.engine.orchestrator.preflight import (
 )
 from elspeth.engine.orchestrator.run_state import ResumeState
 from elspeth.engine.orchestrator.run_status import assert_bound_groups_settled_from_audit
+from elspeth.engine.processor import RowProcessor
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.infrastructure.runtime_factory import instantiate_plugins_from_config
 from elspeth.plugins.transforms.json_explode import JSONExplode
@@ -531,6 +532,8 @@ def _every_branch_below_outer_a(transform: ValueTransform, _row: object) -> bool
 
 
 _SHAPES["coalesce-depth-three-losing-all"] = (_THIRD_LEVEL, _every_branch_below_outer_a)
+# The deepest row is the last to run, so its loss fails all three groups in one claim.
+_SHAPES["coalesce-depth-three"] = (_THIRD_LEVEL, _writes("x2"))
 
 # Both inner branches fork once more, so every branch merge_inner waits for is itself the
 # member of a group: merge_inner has no loss of its own until a deeper failure reaches it.
@@ -1146,6 +1149,54 @@ def test_resume_after_empty_collector_verdict_preserves_filter_loss(tmp_path: Pa
         fresh["db"].close()
 
 
+def test_resume_after_an_empty_openers_outcome_keeps_its_enclosing_loss(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An opener with nothing to expand records its own outcome and its enclosing member's loss together."""
+    shape = "collector-in-coalesce-settled-at-once"
+
+    def emit_empty(self: JSONExplode, row: PipelineRow, ctx: PluginContext) -> TransformResult:
+        return TransformResult.success_empty(success_reason={"action": "transformed"})
+
+    monkeypatch.setattr(JSONExplode, "passes_through_input", True)
+    monkeypatch.setattr(JSONExplode, "can_drop_rows", True)
+    monkeypatch.setattr(JSONExplode, "process", emit_empty)
+    docs = [dict(_DOCS[0], items=[])]
+    control_root = tmp_path / "control"
+    control = _build(control_root, shape, docs=docs)
+    try:
+        _run(control, threading.Event())
+        expected = _record(control, control_root, shape)
+    finally:
+        control["db"].close()
+
+    record_filter_outcome = RowProcessor._record_dropped_by_filter_outcome
+
+    def crash_after_outcome(self: RowProcessor, **kwargs: Any) -> None:
+        record_filter_outcome(self, **kwargs)
+        raise _ProcessFault("opener outcome committed")
+
+    crash_root = tmp_path / "crash"
+    env = _build(crash_root, shape, docs=docs)
+    try:
+        with monkeypatch.context() as fault_patch:
+            fault_patch.setattr(RowProcessor, "_record_dropped_by_filter_outcome", crash_after_outcome)
+            with pytest.raises(_ProcessFault, match="opener outcome committed"):
+                _run(env, threading.Event())
+        with env["db"].connection() as conn:
+            verdict = conn.execute(select(collector_group_failures_table.c.failure_reason)).scalar_one()
+            paths = conn.execute(select(token_outcomes_table.c.path).where(token_outcomes_table.c.completed == 1)).scalars().all()
+        assert verdict == "empty_expansion"
+        assert "filter_dropped" in paths
+    finally:
+        env["db"].close()
+
+    fresh = _build(crash_root, shape, purpose=SinkEffectExecutionPurpose.RESUME, docs=docs)
+    try:
+        assert _resume(fresh) is None
+        assert _record(fresh, crash_root, shape) == expected
+    finally:
+        fresh["db"].close()
+
+
 def test_failed_groups_finds_only_failures_that_still_owe_an_enclosing_loss(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     shape = _HELD_NOTHING
     monkeypatch.setattr(ValueTransform, "process", _lose(_SHAPES[shape][1], ValueTransform.process))
@@ -1414,7 +1465,13 @@ def test_resume_runs_group_failure_page_once_per_caller(tmp_path: Path, monkeypa
         # The entry work decision scans once. The first intake disarms the
         # restore repark before it scans, so later intake passes cannot repeat
         # it. Advisory can_resume uses the per-member satisfiability gate.
-        assert calls == {"has_owed_group_failure": 1, "_repark_restored_group_failures": 1}
+        #
+        # A scan reads each closer of the graph separately, so its pages follow the closers
+        # and not the history. The decision stops at merge_inner, whose group owes the loss.
+        # The repark also reads stitch_b.
+        closers = group_binding_view_from_graph(fresh["graph"]).escalation_candidate_closers()
+        assert set(closers) == {"merge_inner", "stitch_b"}
+        assert calls == {"has_owed_group_failure": 1, "_repark_restored_group_failures": len(closers)}
     finally:
         fresh["db"].close()
 
@@ -1526,7 +1583,10 @@ def test_whole_resume_vm_steps_scale_with_settled_carrier_frames(
                 assert _undecided_tokens(fresh) == []
             finally:
                 fresh["db"].close()
-            assert sum("AS failure_witness" in sql and "AS member_path" in sql for sql, _ in reads) == 1
+            # One read for each closer that can owe a loss, whatever the number of settled rows.
+            closers = group_binding_view_from_graph(fresh["graph"]).escalation_candidate_closers()
+            assert set(closers) == {"merge_inner", "stitch_b"}
+            assert sum("AS failure_witness" in sql and "AS member_path" in sql for sql, _ in reads) == len(closers)
             assert sum("barrier_blocked_at IS NOT NULL" in sql and "token_lineage_frames" in sql for sql, _ in reads) >= rows
             record_property(
                 f"pending_sibling_reads_at_{rows}",

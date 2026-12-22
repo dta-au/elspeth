@@ -1119,5 +1119,6 @@ class TestBranchLossReplay:
         assert outcomes == [("tok-branch-a", "failure", "unrouted"), ("tok-branch-c", "failure", "unrouted")]
         (loss_after,) = _loss_rows(db)
         assert loss_after["adopted_epoch"] == processor_b._require_coordination_token().leader_epoch
+        assert loss_after["reason"] == "quarantined:boom"
         assert counters.rows_coalesce_failed == 1
         _assert_quiescent_and_finalize_ready(processor_b)

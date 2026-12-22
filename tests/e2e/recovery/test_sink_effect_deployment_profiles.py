@@ -239,10 +239,11 @@ def _install_profile_run_liveness() -> None:
     patch.setattr(run_coordination_repository, "_renew_leader_deadline_on", profile_renew)
     real_finalize = run_coordination_repository.RunCoordinationRepository._finalize_leader_registration_on
 
-    def profile_finalize(conn: Connection, *, token: CoordinationToken, window_seconds: float) -> None:
+    def profile_finalize(conn: Connection, *, token: CoordinationToken, window_seconds: float) -> datetime:
         # Begin-run and takeover explicitly finalize both newly issued rows;
         # resume must not restore the product window at this separate seam.
-        real_finalize(conn, token=token, window_seconds=_PROFILE_RUN_LIVENESS_SECONDS)
+        # The caller confirms its commit against the returned deadline.
+        return real_finalize(conn, token=token, window_seconds=_PROFILE_RUN_LIVENESS_SECONDS)
 
     patch.setattr(run_coordination_repository.RunCoordinationRepository, "_finalize_leader_registration_on", staticmethod(profile_finalize))
 

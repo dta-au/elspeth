@@ -16,9 +16,9 @@ durable roster authority instead (declared FORK roster, or an EXPAND
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from itertools import pairwise, product
 from pathlib import Path
@@ -34,9 +34,10 @@ from elspeth.contracts import NodeStateStatus, NodeType, RunStatus
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import FrameKind
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.scheduler import GroupLossSpec
-from elspeth.core.landscape import execution_repository
+from elspeth.core.landscape import data_flow_repository, execution_repository
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.group_settlement import GroupSettlementReads
@@ -212,6 +213,51 @@ def test_same_key_different_token_raises_tier1(seeded_run):
         record_group_loss(conn, run_id=run_id, spec=_spec(), recorded_by="w1", now=_NOW)
         with pytest.raises(AuditIntegrityError, match="token lineage corruption"):
             record_group_loss(conn, run_id=run_id, spec=_spec(token_id="tok_IMPOSTOR"), recorded_by="w1", now=_NOW)
+
+
+def test_a_loss_committed_with_its_outcome_is_only_adopted_when_its_claim_closes(seeded_run):
+    """The claim's close adds no second row, keeps an earlier adoption, and leaves an unapplied loss for replay."""
+    db, run_id = seeded_run
+    repo = GroupLossRepository(db.engine)
+
+    def close(**fields: object) -> list[int | None]:
+        spec = _spec(committed_with_outcome=True, **fields)
+        with db.engine.begin() as conn:
+            assert group_losses.record_group_losses(conn, run_id=run_id, specs=(spec,), recorded_by="w1", now=_NOW) == 0
+        return [row.adopted_epoch for row in repo.list_group_losses(run_id=run_id)]
+
+    with db.engine.begin() as conn:
+        record_group_loss(conn, run_id=run_id, spec=_spec(), recorded_by="w1", now=_NOW)
+    assert close() == [None]
+    assert close(applied_in_memory_epoch=1) == [1]
+    assert close(applied_in_memory_epoch=2) == [1]
+
+
+def test_the_close_of_a_claim_adopts_only_the_losses_it_names(seeded_run):
+    db, run_id = seeded_run
+    neighbours = {"closer": {"closer_name": "other"}, "group": {"group_id": "fg_002"}, "member": {"member_key": "path_b"}}
+    named = replace(_spec(), committed_with_outcome=True, applied_in_memory_epoch=1)
+    with db.engine.begin() as conn:
+        for fields in ({}, *neighbours.values()):
+            assert record_group_loss(conn, run_id=run_id, spec=_spec(**fields), recorded_by="w1", now=_NOW)
+        group_losses.record_group_losses(conn, run_id=run_id, specs=(named,), recorded_by="w1", now=_NOW)
+    adopted = [
+        (row.closer_name, row.group_id, row.member_key)
+        for row in GroupLossRepository(db.engine).list_group_losses(run_id=run_id)
+        if row.adopted_epoch is not None
+    ]
+    assert adopted == [(named.closer_name, named.group_id, named.member_key)]
+
+
+@pytest.mark.parametrize("held", [None, "tok_b"], ids=["absent", "another-token"])
+def test_a_committed_loss_the_ledger_does_not_hold_fails_closed(seeded_run, held: str | None):
+    db, run_id = seeded_run
+    with db.engine.begin() as conn:
+        if held is not None:
+            record_group_loss(conn, run_id=run_id, spec=_spec(token_id=held), recorded_by="w1", now=_NOW)
+        spec = _spec(committed_with_outcome=True, applied_in_memory_epoch=1)
+        with pytest.raises(AuditIntegrityError, match="the ledger does not hold it"):
+            group_losses.record_group_losses(conn, run_id=run_id, specs=(spec,), recorded_by="w1", now=_NOW)
 
 
 def test_sibling_inner_groups_do_not_collide(seeded_run):
@@ -471,7 +517,7 @@ def _measure_sqlite_read(
 
 
 def _is_group_lineage_read(statement: str) -> bool:
-    return statement.splitlines()[0].strip() == "SELECT DISTINCT token_lineage_frames.token_id"
+    return statement.splitlines()[0].strip() == "SELECT token_lineage_frames.member_key, token_lineage_frames.token_id"
 
 
 def _is_group_witness_read(statement: str) -> bool:
@@ -800,19 +846,54 @@ def test_group_scan_steps_are_flat_as_branch_grows(tmp_path: Path, monkeypatch: 
             reference_steps.append(count)
 
     assert reference_steps[0] < reference_steps[1], reference_steps
-    assert steps[0] == steps[1], steps
+    if site == "release-roster":
+        # The release probe looks at each carrier of the candidate group once and stops at the
+        # first release. Measured 2026-12-22, sqlite 3.46.1: 821 and 1076 steps, 17 per carrier.
+        assert 0 <= steps[1] - steps[0] <= 20 * 15, steps
+    else:
+        assert steps[0] == steps[1], steps
+
+
+def test_release_check_grows_with_the_tokens_of_its_own_group_only(tmp_path: Path) -> None:
+    def steps(name: str, *, members: int, groups: int = 1, other_rows: int = 0) -> int:
+        path = tmp_path / f"{name}.db"
+        with LandscapeDB.from_url(f"sqlite:///{path}") as db:
+            _seed_group_scans(db, members, released=True, groups=groups)
+            for index in range(other_rows):
+                _seed_row_and_token(db, row_id=f"other-{index}", token_id=f"other-{index}", source_row_index=groups + index)
+            factory = RecorderFactory(db)
+
+            def read() -> None:
+                assert _group_scan_candidates(factory, delivery=False) == []
+
+            _, count = _measure_sqlite_read(db, path, read, statement_fragment="released_carrier")
+        return count
+
+    small, large, larger = (steps(f"members-{count}", members=count) for count in (16, 1024, 2048))
+    print(f"release check: members 16/1024/2048 {small}/{large}/{larger}")
+    # Linear in the tokens that carry the candidate group's frame. Measured 17 steps for each.
+    assert (larger - large) / 1024 == pytest.approx((large - small) / 1008, rel=0.01)
+    assert (large - small) / 1008 <= 20
+
+    # Nothing else in the run is read: other rows cost nothing, and each group costs the same.
+    crowded = steps("other-rows", members=16, other_rows=2000)
+    few, many = (steps(f"groups-{count}", members=16, groups=count) for count in (8, 64))
+    print(f"release check: with 2000 other rows {crowded}; 8/64 groups {few}/{many}")
+    assert crowded == small
+    assert many <= few * 64 / 8
 
 
 _SETTLED_GROUP_COUNTS = (5, 50, 500)
 _SETTLED_CARRIER_WIDTHS = (2, 8)
-# measured: 2026-12-14, sqlite 3.46.1. VM steps at 5/50/500 groups: width 2 (20/200/2000
-# carrier frames) 3047/29822/297572; width 8 (110/1100/11000 frames) 9467/94022/939572.
-# Secants per added carrier frame: width 2 148.75 and 148.75; width 8 85.41 and 85.41.
-# The spread is between a width's two secants, so per-group fixed cost cannot hide a steeper
-# later interval. The per-frame cap is the measured maximum, 152.35 at 5 groups of width 2,
-# with 5% headroom.
+# measured: 2026-12-23, sqlite 3.46.1. VM steps at 5/50/500 groups: width 2 (20/200/2000
+# carrier frames) 3464/33479/333629; width 8 (110/1100/11000 frames) 9884/97679/975629.
+# Secants per added carrier frame: width 2 166.75 and 166.75; width 8 88.68 and 88.68.
+# Numbering the candidates, so that the last group of a full page can be told, costs 72
+# steps a group. The spread is between a width's two secants, so per-group fixed cost
+# cannot hide a steeper later interval. The per-frame cap is the measured maximum, 173.20
+# at 5 groups of width 2, with 5% headroom.
 _MAX_VM_STEP_SLOPE_SPREAD_PER_CARRIER_FRAME = 1.0
-_MAX_VM_STEPS_PER_CARRIER_FRAME = 160.0
+_MAX_VM_STEPS_PER_CARRIER_FRAME = 182.0
 
 _WIDTH_SERIES_GROUP_COUNT = 5
 _WIDTH_SERIES_CARRIER_WIDTHS = (2, 8, 32)
@@ -863,6 +944,7 @@ def _measure_page_query_frame_scaling(tmp_path: Path, points: Iterable[tuple[int
             assert "AS member_path" in delivery[0]
             with closing(sqlite3.connect(path)) as conn:
                 rows, steps = _replay_sqlite_read(conn, delivery)
+            # No group here owes work and none ends a full page, so nothing is returned.
             assert rows == []
             samples.append(_PageFrameScalingSample(group_count, carrier_width, carrier_frames, len(captured), len(rows), steps))
     return samples
@@ -1084,6 +1166,76 @@ def test_lineage_loader_rejects_malformed_frame_values(db: LandscapeDB, field: s
         factory.data_flow.load_lineage_paths(RUN_ID, [token_id])
     assert repr(token_id) in str(caught.value)
     assert repr(RUN_ID) in str(caught.value)
+
+
+def _spy_on_carrier_pages(factory: RecorderFactory, monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, ...]]:
+    pages: list[tuple[str, ...]] = []
+    load = factory.data_flow.load_lineage_paths
+
+    def spy(run_id: str, token_ids: Sequence[str]) -> dict[str, tuple[LineageFrame, ...]]:
+        pages.append(tuple(token_ids))
+        return load(run_id, token_ids)
+
+    monkeypatch.setattr(factory.data_flow, "load_lineage_paths", spy)
+    return pages
+
+
+@pytest.mark.parametrize("carriers", [5, 6, 7, 17])
+def test_group_lineage_check_holds_one_page_of_descendants(db: LandscapeDB, monkeypatch: pytest.MonkeyPatch, carriers: int) -> None:
+    monkeypatch.setattr(data_flow_repository, "_GROUP_LINEAGE_PAGE_SIZE", 3)
+    _seed_group_scans(db, carriers - 1, released=False)
+    factory = RecorderFactory(db)
+    pages = _spy_on_carrier_pages(factory, monkeypatch)
+    reads = GroupSettlementReads(execution=factory.execution, data_flow=factory.data_flow, scheduler=factory.scheduler)
+
+    reads._check_group_lineage(run_id=RUN_ID, group_id="inner-group")
+
+    opener, *members = pages
+    assert opener == ("opener",)
+    assert max(map(len, members)) <= 3
+    checked = [token for page in members for token in page]
+    expected = {"z-left", "right", *(f"a-desc-{index:02}" for index in range(carriers - 2))}
+    assert len(checked) == carriers and set(checked) == expected
+
+
+def test_group_lineage_check_refuses_damage_on_the_last_page(db: LandscapeDB, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(data_flow_repository, "_GROUP_LINEAGE_PAGE_SIZE", 3)
+    _seed_group_scans(db, 16, released=False)
+    factory = RecorderFactory(db)
+    frames = token_lineage_frames_table
+    # "right" is the greatest member key, so its carrier is read last.
+    with db.engine.begin() as conn:
+        crossed = conn.execute(
+            frames.update()
+            .where(frames.c.run_id == RUN_ID, frames.c.token_id == "right", frames.c.depth == 0)
+            .values(member_key="outer-right")
+        )
+        assert crossed.rowcount == 1
+    pages = _spy_on_carrier_pages(factory, monkeypatch)
+    reads = GroupSettlementReads(execution=factory.execution, data_flow=factory.data_flow, scheduler=factory.scheduler)
+
+    with pytest.raises(AuditIntegrityError, match=r"token 'right' lineage prefix disagrees with opener"):
+        reads._check_group_lineage(run_id=RUN_ID, group_id="inner-group")
+
+    assert len(pages) > 2 and "right" in pages[-1]
+
+
+@pytest.mark.parametrize("key", [b"left", 7, ""], ids=["bytes", "integer", "empty"])
+def test_member_roster_refuses_a_key_no_writer_produces(db: LandscapeDB, key: object) -> None:
+    _seed_group_scans(db, 2, released=False)
+    # A copy without column affinity keeps the integer storage class.
+    _prepare_group_scan_lineage(db, "original", integer_member_key=True)
+    with db.engine.begin() as conn:
+        changed = conn.exec_driver_sql(
+            "UPDATE token_lineage_frames SET member_key = ? WHERE token_id = 'z-left' AND group_id = 'inner-group'", (key,)
+        )
+        assert changed.rowcount == 1
+    factory = RecorderFactory(db)
+
+    for read in (factory.execution.member_keys_for_group, factory.barrier_restore.get_group_member_keys):
+        assert set(read(run_id=RUN_ID, group_id="outer-group")) == {"outer-left", "outer-right"}
+        with pytest.raises(AuditIntegrityError, match=r"inner-group.*invalid member_key"):
+            read(run_id=RUN_ID, group_id="inner-group")
 
 
 def test_delivered_group_density_disagreement_refuses(db: LandscapeDB, monkeypatch: pytest.MonkeyPatch) -> None:
