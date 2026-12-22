@@ -2152,6 +2152,9 @@ export async function verifyEmail(token: string): Promise<AuthTokenResponse> {
  * fragment) for the session token. The code is spent by this call whether
  * or not the login is admitted, so a refusal here is final for that code.
  *
+ * A sign-in completes in the browser that started it: the backend also needs
+ * the HttpOnly cookie its callback set, so this request must carry cookies.
+ *
  * `logoutOnUnauthorized: false` for the same reason as `verifyEmail`: a 401
  * is the backend refusing THIS handoff (pending, disabled, already spent) and
  * must not evict a session that may already be signed in.
@@ -2162,6 +2165,7 @@ export async function completeSsoLogin(code: string): Promise<AuthTokenResponse>
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ code }),
     cache: "no-store",
+    credentials: "same-origin",
   });
   return parseResponse<AuthTokenResponse>(response, { logoutOnUnauthorized: false });
 }

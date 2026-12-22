@@ -48,7 +48,7 @@ from elspeth.web.auth.models import IdentityClaims
 from elspeth.web.auth.providers import _mechanics
 from elspeth.web.auth.routes import create_auth_router
 from elspeth.web.auth.session_token import SessionTokenIssuer
-from elspeth.web.auth.sso import COOKIE_NAME, SsoClient, SsoRuntime
+from elspeth.web.auth.sso import COOKIE_NAME, HANDOFF_TTL_SECONDS, SsoClient, SsoRuntime, handoff_cookie_name
 from elspeth.web.auth.urls import DiscoveredEndpoints
 from elspeth.web.config import WebSettings
 from elspeth.web.coordination.database_clock import database_now
@@ -256,7 +256,8 @@ def _present_cookie(client: AsyncClient, value: str) -> None:
 
 def _set_cookie(response: Response) -> SimpleCookie:
     cookie: SimpleCookie = SimpleCookie()
-    cookie.load(response.headers["set-cookie"])
+    for header in response.headers.get_list("set-cookie"):
+        cookie.load(header)
     return cookie
 
 
@@ -684,6 +685,203 @@ class TestCallbackRefusals:
             "AuthProviderUnavailable",
         )
         assert recorder.of("login_success") == [], "no login row for a walk that never reached the upsert"
+
+
+async def _handed_off(client: AsyncClient, idp: FakeIdP, *, subject: str) -> str:
+    """Walk one browser from start through the callback; return the handoff code its page receives."""
+    started = await _start(client)
+    _present_cookie(client, started.cookie_value)
+    code = idp.authorize(nonce=started.nonce, subject=subject)
+    callback = await client.get("/api/auth/sso/callback", params={"code": code, "state": started.state})
+    assert callback.status_code == 302, callback.text
+    (handoff,) = _fragment_params(callback.headers["location"])["code"]
+    return handoff
+
+
+def _handoff_refusal_rows(recorder: _RecordingRecorder) -> list[tuple[str, str, str]]:
+    return [(row["failure_category"], row["failure_stage"], row["exception_class"]) for row in recorder.of("auth_failure")]
+
+
+_ONE_REFUSAL = ("sso_handoff_invalid", "sso_complete", "SsoHandoffInvalid")
+
+
+class TestASignInCompletesInTheBrowserThatStartedIt:
+    """Each ``AsyncClient`` is one browser: its own cookie jar over the same deployment."""
+
+    @pytest.mark.asyncio
+    async def test_the_starting_browser_completes_and_no_other_does(self, idp: FakeIdP) -> None:
+        recorder = _RecordingRecorder()
+        app = _app(sso=_runtime(idp, _Substrate(_engine())), recorder=recorder)
+        async with _client(app) as browser, _client(app) as other_browser:
+            handoff = await _handed_off(browser, idp, subject="ada")
+            elsewhere = await other_browser.post("/api/auth/sso/complete", json={"code": handoff})
+            unknown = await other_browser.post("/api/auth/sso/complete", json={"code": "x" * 43})
+            own = await browser.post("/api/auth/sso/complete", json={"code": handoff})
+
+        assert elsewhere.status_code == 401, elsewhere.text
+        assert elsewhere.json() == unknown.json(), "one answer for every handoff that does not complete"
+        assert own.status_code == 200, "a refusal elsewhere does not spend the sign-in"
+        assert _handoff_refusal_rows(recorder) == [_ONE_REFUSAL, _ONE_REFUSAL]
+        assert len(recorder.of("token_issued")) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_browser_with_a_sign_in_of_its_own_completes_only_that_one(self, idp: FakeIdP) -> None:
+        recorder = _RecordingRecorder()
+        runtime = _runtime(idp, _Substrate(_engine()))
+        app = _app(sso=runtime, recorder=recorder)
+        async with _client(app) as browser, _client(app) as other_browser:
+            ada = await _handed_off(browser, idp, subject="ada")
+            bob = await _handed_off(other_browser, idp, subject="bob")
+            crossed = await other_browser.post("/api/auth/sso/complete", json={"code": ada})
+            own = await other_browser.post("/api/auth/sso/complete", json={"code": bob})
+
+        assert crossed.status_code == 401, crossed.text
+        assert own.status_code == 200, own.text
+        assert runtime.issuer.decode(own.json()["access_token"]).identity_id == "id-bob"
+        assert [row["user_id"] for row in recorder.of("token_issued")] == ["id-bob"]
+
+    @pytest.mark.asyncio
+    async def test_a_browser_that_keeps_no_cookie_is_refused(self, idp: FakeIdP) -> None:
+        recorder = _RecordingRecorder()
+        async with _client(_app(sso=_runtime(idp, _Substrate(_engine())), recorder=recorder)) as browser:
+            handoff = await _handed_off(browser, idp, subject="ada")
+            browser.cookies.clear()
+            response = await browser.post("/api/auth/sso/complete", json={"code": handoff})
+        assert response.status_code == 401, response.text
+        assert _handoff_refusal_rows(recorder) == [_ONE_REFUSAL]
+        assert recorder.of("token_issued") == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("order", [(0, 1), (1, 0)], ids=["first-tab-first", "second-tab-first"])
+    async def test_two_tabs_of_one_browser_each_complete_their_own_sign_in(self, idp: FakeIdP, order: tuple[int, int]) -> None:
+        runtime = _runtime(idp, _Substrate(_engine()))
+        async with _client(_app(sso=runtime)) as browser:
+            handoffs = [await _handed_off(browser, idp, subject=subject) for subject in ("ada", "bob")]
+            for tab in order:
+                complete = await browser.post("/api/auth/sso/complete", json={"code": handoffs[tab]})
+                assert complete.status_code == 200, complete.text
+                assert runtime.issuer.decode(complete.json()["access_token"]).identity_id == ("id-ada", "id-bob")[tab]
+
+    @pytest.mark.asyncio
+    async def test_the_callback_and_the_completion_may_reach_different_instances(self, idp: FakeIdP) -> None:
+        """Nothing about the binding lives in one process: two runtimes share only the store."""
+        engine = _engine()
+        first, second = _Substrate(engine), _Substrate(engine)
+        second.identities = first.identities
+        recorder = _RecordingRecorder()
+        first_app = _app(sso=_runtime(idp, first), recorder=recorder)
+        second_app = _app(sso=_runtime(idp, second), recorder=recorder)
+        async with _client(first_app) as browser, _client(second_app) as same_browser, _client(second_app) as other_browser:
+            handoff = await _handed_off(browser, idp, subject="ada")
+            same_browser.cookies = browser.cookies
+            elsewhere = await other_browser.post("/api/auth/sso/complete", json={"code": handoff})
+            complete = await same_browser.post("/api/auth/sso/complete", json={"code": handoff})
+        assert elsewhere.status_code == 401, elsewhere.text
+        assert complete.status_code == 200, complete.text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "value",
+        ["", "x", "y" * 43, "y" * 42, "y" * 44, "y" * 42 + ".", "y" * 4000],
+        ids=["empty", "short", "well-formed-but-not-this-one", "one-short", "one-long", "outside-the-alphabet", "oversized"],
+    )
+    async def test_a_binding_other_than_the_one_set_is_refused(self, idp: FakeIdP, value: str) -> None:
+        recorder = _RecordingRecorder()
+        async with _client(_app(sso=_runtime(idp, _Substrate(_engine())), recorder=recorder)) as browser:
+            handoff = await _handed_off(browser, idp, subject="ada")
+            headers = {"cookie": f"{handoff_cookie_name(handoff)}={value}"}
+            browser.cookies.clear()
+            response = await browser.post("/api/auth/sso/complete", json={"code": handoff}, headers=headers)
+        assert response.status_code == 401, response.text
+        assert _handoff_refusal_rows(recorder) == [_ONE_REFUSAL]
+        assert recorder.of("token_issued") == []
+
+    @pytest.mark.asyncio
+    async def test_the_binding_of_one_sign_in_does_not_complete_another(self, idp: FakeIdP) -> None:
+        """A genuine binding, under the right name, from this same browser: still not this sign-in's."""
+        async with _client(_app(sso=_runtime(idp, _Substrate(_engine())))) as browser:
+            first = await _handed_off(browser, idp, subject="ada")
+            second = await _handed_off(browser, idp, subject="bob")
+            swapped = {"cookie": f"{handoff_cookie_name(first)}={browser.cookies[handoff_cookie_name(second)]}"}
+            matching = {"cookie": f"{handoff_cookie_name(first)}={browser.cookies[handoff_cookie_name(first)]}"}
+            browser.cookies.clear()
+            refused = await browser.post("/api/auth/sso/complete", json={"code": first}, headers=swapped)
+            complete = await browser.post("/api/auth/sso/complete", json={"code": first}, headers=matching)
+        assert refused.status_code == 401, refused.text
+        assert complete.status_code == 200, complete.text
+
+    @pytest.mark.asyncio
+    async def test_a_code_outside_ascii_gets_the_same_refusal(self, idp: FakeIdP) -> None:
+        recorder = _RecordingRecorder()
+        async with _client(_app(sso=_runtime(idp, _Substrate(_engine())), recorder=recorder)) as browser:
+            headers = {"cookie": f"{handoff_cookie_name('é')}={'y' * 43}"}
+            response = await browser.post("/api/auth/sso/complete", json={"code": "é"}, headers=headers)
+        assert response.status_code == 401, response.text
+        assert _handoff_refusal_rows(recorder) == [_ONE_REFUSAL]
+
+
+class TestTheBindingCookie:
+    @staticmethod
+    def _assert_attributes(cookie: SimpleCookie, name: str, *, max_age: int) -> None:
+        morsel = cookie[name]
+        assert name.startswith("__Host-")
+        assert morsel["secure"] and morsel["httponly"]
+        assert morsel["samesite"].lower() == "strict"
+        assert morsel["path"] == "/" and not morsel["domain"], "what the __Host- prefix requires"
+        assert morsel["max-age"] == str(max_age)
+
+    @pytest.mark.asyncio
+    async def test_it_is_set_at_the_callback_and_removed_at_completion(self, idp: FakeIdP) -> None:
+        async with _client(_app(sso=_runtime(idp, _Substrate(_engine())))) as browser:
+            started = await _start(browser)
+            code = idp.authorize(nonce=started.nonce, subject="ada")
+            callback = await browser.get("/api/auth/sso/callback", params={"code": code, "state": started.state})
+            (handoff,) = _fragment_params(callback.headers["location"])["code"]
+            name = handoff_cookie_name(handoff)
+            complete = await browser.post("/api/auth/sso/complete", json={"code": handoff})
+            assert name not in browser.cookies, "a browser that applies the answer no longer holds it"
+
+        assert complete.status_code == 200, complete.text
+        binding = _set_cookie(callback)[name].value
+        assert len(binding) == 43, "sized as a credential, like the code"
+        self._assert_attributes(_set_cookie(callback), name, max_age=HANDOFF_TTL_SECONDS)
+        assert _set_cookie(complete)[name].value == ""
+        self._assert_attributes(_set_cookie(complete), name, max_age=0)
+        assert handoff not in name and binding not in callback.headers["location"]
+
+    @pytest.mark.asyncio
+    async def test_a_refused_callback_sets_none(self, idp: FakeIdP) -> None:
+        async with _client(_app(sso=_runtime(idp, _Substrate(_engine())))) as browser:
+            await _start(browser)
+            refused = await browser.get("/api/auth/sso/callback", params={"code": "c", "state": "other"})
+        assert list(_set_cookie(refused)) == [COOKIE_NAME]
+
+    @pytest.mark.asyncio
+    async def test_a_refused_completion_removes_it(self, idp: FakeIdP) -> None:
+        async with _client(_app(sso=_runtime(idp, _Substrate(_engine(), access_state="pending")))) as browser:
+            handoff = await _handed_off(browser, idp, subject="ada")
+            refused = await browser.post("/api/auth/sso/complete", json={"code": handoff})
+        assert refused.status_code == 401
+        self._assert_attributes(_set_cookie(refused), handoff_cookie_name(handoff), max_age=0)
+
+    @pytest.mark.asyncio
+    async def test_neither_half_of_a_sign_in_reaches_the_trail_an_answer_or_the_log(
+        self, idp: FakeIdP, caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        caplog.set_level("DEBUG")
+        recorder = _RecordingRecorder()
+        app = _app(sso=_runtime(idp, _Substrate(_engine())), recorder=recorder)
+        async with _client(app) as browser, _client(app) as other_browser:
+            handoff = await _handed_off(browser, idp, subject="ada")
+            binding = browser.cookies[handoff_cookie_name(handoff)]
+            elsewhere = await other_browser.post("/api/auth/sso/complete", json={"code": handoff})
+            complete = await browser.post("/api/auth/sso/complete", json={"code": handoff})
+        assert (elsewhere.status_code, complete.status_code) == (401, 200)
+        printed = capsys.readouterr()
+        for secret in (handoff, binding):
+            assert secret not in repr(recorder.rows)
+            assert secret not in elsewhere.text + complete.text
+            assert secret not in caplog.text + printed.out + printed.err
 
 
 class TestCompleteShape:

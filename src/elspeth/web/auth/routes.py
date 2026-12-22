@@ -34,6 +34,7 @@ from elspeth.web.auth.sso import (
     PROVIDER_UNAVAILABLE_CATEGORY,
     AdmittedIdentity,
     CallbackQuery,
+    CookieAttributes,
     SsoLoginError,
     SsoRuntime,
     authorization_redirect,
@@ -41,6 +42,8 @@ from elspeth.web.auth.sso import (
     cookie_attributes,
     failure_category,
     failure_location,
+    handoff_cookie_attributes,
+    handoff_cookie_name,
     login_callback,
 )
 from elspeth.web.config import WebSettings
@@ -179,6 +182,17 @@ def _mark_sensitive_auth_response_uncacheable(response: Response) -> None:
     """Bearer-token and live authority responses must not be retained by caches."""
     response.headers["Cache-Control"] = "no-store"
     response.headers["Pragma"] = "no-cache"
+
+
+def _cleared_binding_header(code: str) -> dict[str, str]:
+    """The ``Set-Cookie`` header that removes one sign-in's binding cookie from a refusal.
+
+    An ``HTTPException`` carries headers, not a response to call ``set_cookie``
+    on, so the header is rendered by a response made for the purpose.
+    """
+    rendered = Response()
+    rendered.set_cookie(**handoff_cookie_attributes(code, None))
+    return {"Set-Cookie": rendered.headers["set-cookie"]}
 
 
 def _auth_audit_recorder(request: Request) -> AuthAuditWriter:
@@ -595,7 +609,9 @@ def create_auth_router() -> APIRouter:
         Every outcome is a redirect to the SPA's ``#/auth/callback`` route
         with either ``code`` or ``error`` in the FRAGMENT, and every outcome
         clears the transaction cookie — a cookie that survived a failed
-        callback would be a state the next login compares against.
+        callback would be a state the next login compares against. A
+        successful callback also sets the binding cookie that ``complete``
+        requires, so the sign-in completes in this browser.
         """
         runtime = await _sso_runtime(request)
         settings: WebSettings = request.app.state.settings
@@ -641,8 +657,9 @@ def create_auth_router() -> APIRouter:
                 identity_id=identity.identity_id,
             )
 
+        binding_cookie: CookieAttributes | None = None
         try:
-            location = await login_callback(
+            completed = await login_callback(
                 query,
                 cookie_value,
                 client=client,
@@ -655,6 +672,7 @@ def create_auth_router() -> APIRouter:
                 request_id=request.state.request_id,
                 transport=runtime.transport,
             )
+            location, binding_cookie = completed.location, completed.binding_cookie
         except (SsoLoginError, AuthProviderUnavailable) as exc:
             category = failure_category(exc)
             if not failure_audited:
@@ -663,6 +681,8 @@ def create_auth_router() -> APIRouter:
 
         response = RedirectResponse(location, status_code=302)
         response.set_cookie(**cookie_attributes(None))
+        if binding_cookie is not None:
+            response.set_cookie(**binding_cookie)
         _mark_sensitive_auth_response_uncacheable(response)
         return response
 
@@ -673,10 +693,18 @@ def create_auth_router() -> APIRouter:
         response: Response,
         _rate_limit: None = Depends(check_auth_rate_limit),
     ) -> TokenResponse:
-        """Trade the handoff code for the session token. The only place one is minted."""
+        """Trade the handoff code for the session token. The only place one is minted.
+
+        Needs the code from the page and the binding cookie the callback set,
+        so a sign-in completes in the browser that started it. The cookie is
+        cleared once the sign-in has an answer. A 503 is not an answer: the
+        handoff is unspent and the browser keeps what it needs to try again.
+        """
         runtime = await _sso_runtime(request)
         settings: WebSettings = request.app.state.settings
         recorder = _auth_audit_recorder(request)
+        binding_name = handoff_cookie_name(body.code)
+        browser_binding = request.cookies[binding_name] if binding_name in request.cookies else None
 
         def record_token_issued(identity: AdmittedIdentity, token: str, login_request_id: str) -> None:
             recorder.record_token_issued(
@@ -696,6 +724,7 @@ def create_auth_router() -> APIRouter:
             try:
                 session = complete_login(
                     body.code,
+                    browser_binding=browser_binding,
                     handoffs=runtime.handoffs,
                     read_identity=runtime.read_identity,
                     issuer=runtime.issuer,
@@ -711,7 +740,7 @@ def create_auth_router() -> APIRouter:
                     username=None,
                     exception_class=type(exc).__name__,
                 )
-                raise HTTPException(status_code=401, detail=exc.detail) from exc
+                raise HTTPException(status_code=401, detail=exc.detail, headers=_cleared_binding_header(body.code)) from exc
             return TokenResponse(access_token=session.access_token)
 
         try:
@@ -732,6 +761,7 @@ def create_auth_router() -> APIRouter:
                 exception_class=type(exc).__name__,
             )
             raise HTTPException(status_code=503, detail="Sign-in could not be completed right now — try again shortly") from exc
+        response.set_cookie(**handoff_cookie_attributes(body.code, None))
         _mark_sensitive_auth_response_uncacheable(response)
         return token_response
 
