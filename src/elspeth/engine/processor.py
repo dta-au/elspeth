@@ -3391,8 +3391,13 @@ class RowProcessor:
         *,
         notify_in_memory: bool = True,
         escalated: bool = False,
+        committed_with_outcome: bool = False,
     ) -> list[RowResult]:
         """THE single settlement seam (spec §6.1) — now actually single.
+
+        ``committed_with_outcome`` is the caller's statement that this claim
+        already wrote ``member_loss_specs(current_token, reason)`` in the
+        transaction of the token's outcome.
 
         ``escalated`` (fix round 2, Ruling 42): the ONLY caller that passes
         `True` is `_record_group_member_terminals`'s escalation walk. There,
@@ -3488,6 +3493,7 @@ class RowProcessor:
                 member_key=frame.member_key,
                 token_id=member_token_id,
                 reason=effective_reason,
+                committed_with_outcome=committed_with_outcome,
             )
         )
         if not notify_in_memory:

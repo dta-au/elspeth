@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, NoReturn
 
-from sqlalchemy import String, and_, bindparam, case, false, or_, select, tuple_, update
+from sqlalchemy import String, and_, bindparam, case, false, func, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection, Row, RowMapping
@@ -205,8 +205,7 @@ def record_group_loss(
     """Append one group-loss row in the CALLER's transaction (§E.5 carried).
 
     Idempotent on ``(run_id, closer_name, group_id, member_key)``: a member's
-    loss is written with its token's outcome and again by the claim that told
-    the closer of it, which then marks the row adopted. A
+    loss may be observed more than once. A
     natural-key hit with a DIFFERENT token_id is token lineage corruption
     (two distinct tokens claiming one member of one group) and raises
     Tier-1; a different reason is tolerated and logged — first durable
@@ -218,6 +217,27 @@ def record_group_loss(
     return record_group_losses(conn, run_id=run_id, specs=(spec,), recorded_by=recorded_by, now=now) == 1
 
 
+def _adopt_committed_loss(conn: Connection, *, run_id: str, spec: GroupLossSpec, epoch: int) -> None:
+    """Record that no replay is owed for a loss whose closer this claim told. An earlier adoption stands."""
+    ledger = group_losses_table.c
+    adopted = conn.execute(
+        update(group_losses_table)
+        .where(
+            ledger.run_id == run_id,
+            ledger.closer_name == spec.closer_name,
+            ledger.group_id == spec.group_id,
+            ledger.member_key == spec.member_key,
+            ledger.token_id == spec.token_id,
+        )
+        .values(adopted_epoch=func.coalesce(ledger.adopted_epoch, epoch))
+    )
+    if adopted.rowcount != 1:
+        raise AuditIntegrityError(
+            f"Group loss for run {run_id!r}, group {spec.group_id!r} member {spec.member_key!r} at closer {spec.closer_name!r} "
+            f"committed with the outcome of token {spec.token_id!r}, but the ledger does not hold it when its claim closes."
+        )
+
+
 def record_group_losses(
     conn: Connection,
     *,
@@ -226,7 +246,15 @@ def record_group_losses(
     recorded_by: str,
     now: datetime,
 ) -> int:
-    """Append a batch, checking natural-key conflicts before and after insertion."""
+    """Append a batch, checking natural-key conflicts before and after insertion.
+
+    A loss that committed with its token's outcome is not written again. Only
+    its adoption is, when this claim told the closer of it in memory.
+    """
+    for spec in specs:
+        if spec.committed_with_outcome and spec.applied_in_memory_epoch is not None:
+            _adopt_committed_loss(conn, run_id=run_id, spec=spec, epoch=spec.applied_in_memory_epoch)
+    specs = tuple(spec for spec in specs if not spec.committed_with_outcome)
     if not specs:
         return 0
     by_key: dict[tuple[str, str, str], GroupLossSpec] = {}
@@ -301,7 +329,6 @@ def record_group_losses(
     existing_by_key = {(row["closer_name"], row["group_id"], row["member_key"]): row for row in existing_rows}
     if len(existing_by_key) != len(by_key):
         raise AuditIntegrityError("Group-loss batch insertion left a missing natural key")
-    applied: list[tuple[str, int]] = []
     for spec in specs:
         existing = existing_by_key[(spec.closer_name, spec.group_id, spec.member_key)]
         if existing["token_id"] != spec.token_id:
@@ -321,18 +348,6 @@ def record_group_losses(
                 existing["reason"],
                 spec.reason,
             )
-        if spec.applied_in_memory_epoch is not None and existing["adopted_epoch"] is None:
-            applied.append((existing["loss_id"], spec.applied_in_memory_epoch))
-    if applied:
-        # The loss committed with its token's outcome, before its closer was
-        # told of it. This claim told the closer, so no replay is owed.
-        conn.execute(
-            update(group_losses_table)
-            .where(group_losses_table.c.loss_id == bindparam("b_loss_id"))
-            .where(group_losses_table.c.adopted_epoch.is_(None))
-            .values(adopted_epoch=bindparam("b_epoch")),
-            [{"b_loss_id": loss_id, "b_epoch": epoch} for loss_id, epoch in applied],
-        )
     return len(inserted)
 
 

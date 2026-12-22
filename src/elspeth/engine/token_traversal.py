@@ -198,6 +198,7 @@ class TokenTraversalEngine:
                 current_token,
                 "max_retries_exceeded",
                 child_items,
+                committed_with_outcome=True,
             )
             current_result = RowResult(
                 token=current_token,
@@ -269,6 +270,7 @@ class TokenTraversalEngine:
                     current_token,
                     "dropped_by_filter",
                     child_items,
+                    committed_with_outcome=True,
                 )
                 current_result = RowResult(
                     token=current_token,
@@ -471,6 +473,7 @@ class TokenTraversalEngine:
                 current_token,
                 branch_loss_reason,
                 child_items,
+                committed_with_outcome=True,
             )
             current_result = RowResult(
                 token=current_token,
@@ -643,6 +646,7 @@ class TokenTraversalEngine:
                 current_token,
                 "gate_discarded",
                 child_items,
+                committed_with_outcome=True,
             )
             current_result = RowResult(
                 token=current_token,
@@ -862,6 +866,7 @@ class TokenTraversalEngine:
                 current_token,
                 "gate_error_discarded",
                 child_items,
+                committed_with_outcome=True,
             )
             current_result = RowResult(
                 token=current_token,

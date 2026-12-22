@@ -215,6 +215,35 @@ def test_same_key_different_token_raises_tier1(seeded_run):
             record_group_loss(conn, run_id=run_id, spec=_spec(token_id="tok_IMPOSTOR"), recorded_by="w1", now=_NOW)
 
 
+def test_a_loss_committed_with_its_outcome_is_only_adopted_when_its_claim_closes(seeded_run):
+    """The claim's close adds no second row, keeps an earlier adoption, and leaves an unapplied loss for replay."""
+    db, run_id = seeded_run
+    repo = GroupLossRepository(db.engine)
+
+    def close(**fields: object) -> list[int | None]:
+        spec = _spec(committed_with_outcome=True, **fields)
+        with db.engine.begin() as conn:
+            assert group_losses.record_group_losses(conn, run_id=run_id, specs=(spec,), recorded_by="w1", now=_NOW) == 0
+        return [row.adopted_epoch for row in repo.list_group_losses(run_id=run_id)]
+
+    with db.engine.begin() as conn:
+        record_group_loss(conn, run_id=run_id, spec=_spec(), recorded_by="w1", now=_NOW)
+    assert close() == [None]
+    assert close(applied_in_memory_epoch=1) == [1]
+    assert close(applied_in_memory_epoch=2) == [1]
+
+
+@pytest.mark.parametrize("held", [None, "tok_b"], ids=["absent", "another-token"])
+def test_a_committed_loss_the_ledger_does_not_hold_fails_closed(seeded_run, held: str | None):
+    db, run_id = seeded_run
+    with db.engine.begin() as conn:
+        if held is not None:
+            record_group_loss(conn, run_id=run_id, spec=_spec(token_id=held), recorded_by="w1", now=_NOW)
+        spec = _spec(committed_with_outcome=True, applied_in_memory_epoch=1)
+        with pytest.raises(AuditIntegrityError, match="the ledger does not hold it"):
+            group_losses.record_group_losses(conn, run_id=run_id, specs=(spec,), recorded_by="w1", now=_NOW)
+
+
 def test_sibling_inner_groups_do_not_collide(seeded_run):
     """The rev-2 key-collision hazard is structurally gone: same closer, same
     member_key, DISTINCT group_ids — two rows, no conflict."""

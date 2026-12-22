@@ -177,6 +177,10 @@ class GroupLossSpec:
     # leaves the loss for the intake replay, which is then its only
     # application.
     applied_in_memory_epoch: int | None = None
+    # The loss is already in the ledger: it committed with the outcome of the
+    # token this claim holds. The claim's close then writes nothing for it
+    # except the adoption above.
+    committed_with_outcome: bool = False
 
 
 @dataclass(frozen=True)
