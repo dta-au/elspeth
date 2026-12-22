@@ -18231,7 +18231,9 @@ _REVIEWED_REGISTRY_MODULES = {
     # statement limit is recognised by the limit that _set_local recorded for the thread.
     # A committed claim gets a completion deadline for its seal or abort. The openers and
     # the three SET LOCAL statements are unchanged.
-    _PAYLOAD_ARBITRATION_PATH: "32a6891b446624ce90d5d67624a4c190f71f1b753165567bc586a243f44553fc",
+    # 32a6891b… -> the value below: the note on an exhausted budget takes its statement of
+    # what was saved from a table by step. No executable path of a transaction changed.
+    _PAYLOAD_ARBITRATION_PATH: "fbe7e1671936c3b02f30be80a09e6c34e84970f28bccc0ec6d2f7a62db7cba41",
 }
 
 

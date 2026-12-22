@@ -147,6 +147,18 @@ def _contention(exc: DBAPIError, db: LandscapeDB) -> bool:
 type Phase = Literal["claim", "seal", "abort", "settle", "confirmation"]
 type _Reason = Literal["lock", "deadlock", "serialization", "statement_timeout", "idle_timeout", "disconnect", "connect"]
 
+# What is known about the ledger when a step's budget runs out. A write step
+# that is repeated here has not sent its COMMIT, so it saved nothing. A seal or
+# an abort follows a claim that was confirmed. A confirmation read decides a
+# COMMIT that was sent: when the read runs out, the outcome is not known.
+_SAVED: dict[Phase, str] = {
+    "claim": "This step saved nothing.",
+    "settle": "This step saved nothing.",
+    "seal": "This step saved nothing. The claim before it is saved; its attempt stays pending until a takeover or a resume settles it.",
+    "abort": "This step saved nothing. The claim before it is saved; its attempt stays pending until a takeover or a resume settles it.",
+    "confirmation": "It is not known whether the step that this read confirms was saved. A resume checks it.",
+}
+
 # Provisional until measured: first pause, doubling to the longest pause, each
 # shortened at random by up to half so that waiting writers do not move together.
 _BACKOFF_FIRST_SECONDS = 0.05
@@ -254,7 +266,7 @@ class PhaseWaits:
         _PHASE_EXHAUSTED.add(1, {"phase": self.phase, "reason": self._reason})
         exc.add_note(
             f"The payload ledger waited {monotonic() - self._since:.0f} s over {self._attempts} attempts for the Landscape database "
-            f"({_database_label(self.db)}) in its {self.phase} step; the last wait was: {self._reason}. This step committed nothing. "
+            f"({_database_label(self.db)}) in its {self.phase} step; the last wait was: {self._reason}. {_SAVED[self.phase]} "
             "Check the database for long-held locks or heavy load, then resume the run with `elspeth resume`."
         )
 

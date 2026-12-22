@@ -28,7 +28,12 @@ from sqlalchemy.exc import DBAPIError, OperationalError
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
 from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.core.landscape.database import LandscapeDB
-from elspeth.core.landscape.schema import PayloadAttemptState, payload_attempts_table, payload_namespaces_table
+from elspeth.core.landscape.schema import (
+    PayloadAttemptState,
+    payload_attempts_table,
+    payload_manifest_members_table,
+    payload_namespaces_table,
+)
 from elspeth.core.payload_ledger import arbitration
 from elspeth.core.payload_ledger import store as module
 from elspeth.core.payload_ledger.arbitration import PayloadContentionError, PayloadDeadlineError, Phase
@@ -45,6 +50,8 @@ REASONS = frozenset({"lock", "deadlock", "serialization", "statement_timeout", "
 def test_the_closed_sets_are_the_ones_the_code_declares() -> None:
     assert frozenset(get_args(arbitration.Phase.__value__)) == PHASES
     assert frozenset(get_args(arbitration._Reason.__value__)) == REASONS
+    # Every step has its statement of what is known when its budget runs out.
+    assert frozenset(arbitration._SAVED) == PHASES
 
 
 def run_phase[T](db: LandscapeDB, deadline: float, phase: Phase, attempt: Callable[[], T]) -> T:
@@ -342,6 +349,57 @@ class PhaseRetryCases:
         assert "could not be invalidated in time" in note and "PayloadDeadlineError" in note
         assert attempt_states(ledger_db) == [PayloadAttemptState.PENDING]
 
+    @pytest.mark.parametrize(
+        ("step", "error", "known", "left"),
+        [
+            # The claim never sent its COMMIT.
+            (
+                "claim",
+                (PayloadContentionError, PayloadDeadlineError),
+                "claim step; the last wait was: lock. This step saved nothing. Check",
+                0,
+            ),
+            # The claim is confirmed. Its seal never sent its COMMIT.
+            (
+                "seal",
+                (PayloadContentionError, PayloadDeadlineError),
+                "seal step; the last wait was: lock. This step saved nothing. The claim",
+                1,
+            ),
+            # The claim's COMMIT was sent and the read that confirms it ran out of time.
+            ("confirmation", PayloadCommitUnknown, "confirmation step; the last wait was: lock. It is not known whether", 1),
+        ],
+    )
+    def test_the_error_at_the_budget_says_what_is_known_of_the_ledger(
+        self, ledger_db: LandscapeDB, tmp_path: Path, counts: Counts, step: str, error: Any, known: str, left: int
+    ) -> None:
+        store = _store(ledger_db, tmp_path)
+        store = replace(store, limits=replace(store.limits, completion_timeout_ms=600, confirmation_timeout_ms=600))
+        payloads = (b"first payload", b"second payload", b"third payload")
+        name, original = {
+            "claim": ("claim_on", module.claim_on),
+            "seal": ("seal_on", module.seal_on),
+            "confirmation": ("matches_attempt_on", module.matches_attempt_on),
+        }[step]
+
+        def always_waits(conn: Connection, *args: Any, **kwargs: Any) -> Any:
+            # The real work runs on the step's connection and is rolled back with it.
+            original(conn, *args, **kwargs)
+            raise PayloadContentionError("injected lock wait")
+
+        with patch.object(module, name, side_effect=always_waits), pytest.raises(error) as failure:
+            store.acquire_many(supplied=payloads, adopt=(), deadline=monotonic() + 0.6)
+        # A read that ran out is the cause of the error that reports the unknown outcome.
+        carrier = failure.value.__cause__ if step == "confirmation" else failure.value
+        assert carrier is not None
+        (note,) = carrier.__notes__
+        assert known in note
+        # What the note says is what the ledger holds: nothing, or one pending attempt with every member.
+        assert attempt_states(ledger_db) == [PayloadAttemptState.PENDING] * left
+        with ledger_db.connection() as conn:
+            assert len(conn.execute(select(payload_manifest_members_table)).all()) == left * len(payloads)
+        assert counts.exhausted.added == [{"phase": step, "reason": "lock"}]
+
     def test_a_failure_in_the_body_repeats_the_whole_transaction_with_a_new_identity(
         self, ledger_db: LandscapeDB, tmp_path: Path, counts: Counts
     ) -> None:
@@ -429,7 +487,7 @@ def test_repeats_stop_at_the_budget_with_the_last_wait(
     (note,) = failure.value.__notes__
     assert f"waited 6 s over {len(attempts)} attempts" in note
     assert f"sqlite local {ledger_db.engine.url.database}" in note
-    assert "seal step" in note and "last wait was: lock" in note and "committed nothing" in note
+    assert "seal step" in note and "last wait was: lock" in note and "This step saved nothing. The claim before it is saved" in note
     assert "long-held locks or heavy load" in note and "`elspeth resume`" in note
     # One sign for the whole stall, not one per attempt.
     (sign,) = [record for record in caplog.records if record.name == arbitration.__name__]

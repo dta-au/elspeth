@@ -175,3 +175,88 @@ def test_a_kill_during_a_ledger_wait_leaves_a_run_that_a_resume_finishes(tmp_pat
     # Every row reached the sink once, and the run's totals say so.
     assert sorted(output_path.read_text().splitlines()) == _EXPECTED_LINES
     assert json.loads(output_path.with_suffix(".result.json").read_text()) == {"status": "completed", "succeeded": len(_ROWS), "failed": 0}
+
+
+def _run_until_a_seal_runs_out_of_budget(db: LandscapeDB, run_id: str, output_path: str, payload_path: str) -> None:
+    """A seal that waits for the whole of its budget ends the run with its error. Nothing is killed."""
+    _install_short_sink_lease()
+    armed: list[bool] = []
+    fault = SinkEffectCoordinator._fault
+
+    def arm_once_the_source_is_read(self: SinkEffectCoordinator, seam: SinkEffectExecutionSeam) -> None:
+        armed.append(True)
+        fault(self, seam)
+
+    patch.object(SinkEffectCoordinator, "_fault", arm_once_the_source_is_read).start()
+    seal = ledger_store.seal_on
+
+    def always_waits(conn: Connection, *args: Any, **kwargs: Any) -> Any:
+        sealed = seal(conn, *args, **kwargs)
+        if armed:
+            raise PayloadContentionError("injected lock wait")
+        return sealed
+
+    patch.object(ledger_store, "seal_on", always_waits).start()
+    # The seal's own budget, shortened so that the test does not wait the shipped five seconds.
+    patch.object(arbitration.ArbitrationScope, "completion_deadline", lambda self: arbitration.monotonic() + 0.5).start()
+    config, graph = _build_pipeline(Path(output_path), rows=_ROWS)
+    record = Path(output_path).with_suffix(".failure.json")
+    try:
+        Orchestrator(
+            db,
+            checkpoint_manager=CheckpointManager(db),
+            checkpoint_config=RuntimeCheckpointConfig.from_settings(CheckpointSettings(enabled=True, frequency="every_row")),
+        ).run(
+            config,
+            graph=graph,
+            payload_store=FilesystemPayloadStore(Path(payload_path)),
+            run_id=run_id,
+            openrouter_catalog_sha256="0" * 64,
+            openrouter_catalog_source="bundled",
+        )
+    except (PayloadContentionError, PayloadDeadlineError) as failure:
+        record.write_text(json.dumps({"error": type(failure).__name__, "notes": list(failure.__notes__)}))
+        return
+    record.write_text(json.dumps({"error": None, "notes": []}))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="uses the process harness of the kill tests")
+@pytest.mark.timing_sensitive
+def test_a_seal_that_ran_out_of_budget_leaves_a_run_that_a_resume_finishes(tmp_path: Path) -> None:
+    database_url = f"sqlite:///{tmp_path / 'landscape.db'}"
+    payload_path = tmp_path / "payloads"
+    output_path = tmp_path / "output.jsonl"
+    run_id = "run-ledger-seal-without-time"
+    with LandscapeDB(database_url):
+        pass
+
+    with spawn_database_process_at_seam(
+        database_url=database_url,
+        seam="run-ended-with-the-error",
+        action=_run_until_a_seal_runs_out_of_budget,
+        action_args=(run_id, str(output_path), str(payload_path)),
+    ) as child:
+        child.wait_until_ready(timeout=_PROCESS_TIMEOUT_SECONDS)
+        child.release()
+        assert child.wait_for_exit(timeout=_PROCESS_TIMEOUT_SECONDS).exitcode == 0
+
+    # The run ended with the ledger's error, which says that the claim is saved and its attempt pending.
+    failure = json.loads(output_path.with_suffix(".failure.json").read_text())
+    assert failure["error"] in {"PayloadContentionError", "PayloadDeadlineError"}
+    (note,) = failure["notes"]
+    assert "seal step" in note and "The claim before it is saved" in note
+    assert _attempt_states(database_url).count(PayloadAttemptState.PENDING) == 1
+
+    _wait_until_run_is_resumable(database_url, run_id)
+    with spawn_database_process_at_seam(
+        database_url=database_url,
+        seam="resume-completed",
+        action=_resume_and_record,
+        action_args=(run_id, str(output_path), str(payload_path)),
+    ) as child:
+        child.wait_until_ready(timeout=_PROCESS_TIMEOUT_SECONDS)
+        child.release()
+        assert child.wait_for_exit(timeout=_PROCESS_TIMEOUT_SECONDS).exitcode == 0
+
+    assert sorted(output_path.read_text().splitlines()) == _EXPECTED_LINES
+    assert json.loads(output_path.with_suffix(".result.json").read_text()) == {"status": "completed", "succeeded": len(_ROWS), "failed": 0}

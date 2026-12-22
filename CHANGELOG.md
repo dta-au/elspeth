@@ -576,7 +576,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   statement 6 seconds (was 2) and an idle transaction 10 seconds (was 3).
   These values are provisional. The first wait of a step is logged once as a
   warning, and the error that ends a step whose budget ran out says how long
-  and how often it waited, on which database, and what to check before
+  and how often it waited, on which database, what is known about the step
+  (it saved nothing; it saved nothing but the claim before it is saved; or
+  it is not known whether it was saved), and what to check before
   `elspeth resume`. The counters `payload_ledger_phase_waits_total`,
   `payload_ledger_phase_retries_total` and
   `payload_ledger_phase_budget_exhausted_total` report waits by phase and

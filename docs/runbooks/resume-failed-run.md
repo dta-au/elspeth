@@ -309,7 +309,18 @@ The payload ledger is waiting for the Landscape database (<dialect> <host> <data
 
 If the budget runs out, the run fails with the last database error, and a
 note on that error says how long and how often the ledger waited, on which
-database, and in which step. Nothing of that step was committed.
+database, and in which step. The note also says what is known about the
+step:
+
+- `This step saved nothing.` The step never sent its commit.
+- `This step saved nothing. The claim before it is saved; ...` The step was
+  a seal or an abort. The claim that it follows is saved, and its attempt
+  stays pending until a takeover or a resume settles it.
+- `It is not known whether the step that this read confirms was saved.` The
+  commit was sent and the read that confirms it ran out of time. The run
+  ends with `PayloadCommitUnknown`. A resume reads the ledger and decides.
+
+In each case a resume is safe: it writes nothing twice.
 
 1. Check the database for a long-held lock, a long transaction or heavy load
    (PostgreSQL: `pg_stat_activity` and `pg_locks`; SQLite: another process
@@ -324,9 +335,11 @@ reason before a run fails.
 
 If the web service is stopped while the database has been stuck for more
 than about 30 seconds, the service is ended hard, because it gets 30 seconds
-to stop. A ledger step that was waiting had committed nothing. The run
-continues by takeover or resume, as after any other process death, and the
-rules above for a run whose source was not read to its end apply.
+to stop. A ledger step that was waiting to be repeated had saved nothing;
+a step that was waiting for its confirmation may or may not be saved, and
+the takeover or resume reads the ledger and decides. The run continues by
+takeover or resume, as after any other process death, and the rules above
+for a run whose source was not read to its end apply.
 
 ## Prevention
 
