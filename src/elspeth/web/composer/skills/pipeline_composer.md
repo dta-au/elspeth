@@ -21,6 +21,10 @@ call to make and nothing to look for. Mutation-echo, preview and advisor steps
 apply only where those tools are offered. If you are reviewing another model's
 turn, apply the rules for the surface that model is on.
 
+A call to a tool that the request did not offer is refused with
+`error_code: "tool_not_offered"`: nothing ran and nothing changed. The refusal
+lists the tools offered in that request; continue with one of them.
+
 ## Operating Contract — read first
 
 Five rules override convenience. Detailed mechanics for each follow further down;

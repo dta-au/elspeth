@@ -880,8 +880,8 @@ _REVIEW_REGISTRY_RULES: Final[tuple[str, ...]] = (
     # The staging half is unconditional; the CALL half is not. These aids ride
     # on two surfaces with different palettes — the planner request, whose
     # palette carries no request_interpretation_review (obeying an
-    # unconditional instruction to call it lands on the DISCOVERY_ONLY terminal
-    # guard), and the compose-loop catalog context, whose palette does carry
+    # unconditional instruction to call it is refused as a tool the request
+    # did not offer), and the compose-loop catalog context, whose palette does carry
     # it. The scoping clause borrows the capability core's phrasing — the two
     # texts ride in the same context, so where they overlap they must not
     # disagree. A test pins the overlapping phrases against the live core.
