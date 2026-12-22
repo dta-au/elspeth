@@ -5,9 +5,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, final
 
 from elspeth.contracts.enums import CallStatus, CallType, RunMode
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_freeze
 from elspeth.contracts.token_usage import UNKNOWN_TOKEN_USAGE, TokenUsage
 
@@ -102,6 +103,23 @@ class ArchivedCallRequestEvidence:
         object.__setattr__(self, "request_data", deep_freeze(self.request_data))
 
 
+@final
+class SourceRequestNotSentError(AuditIntegrityError):
+    """The matched source row has no record of the request which the current row needs.
+
+    The source row may have failed before it sent that request. An adapter which
+    records such failures reads ``state`` and repeats the recorded failure.
+    ``recorded_calls`` counts the calls of the same type which the source row did
+    make. Without a handler, the missing record stops the run.
+    """
+
+    def __init__(self, message: str, *, mode: RunMode, state: NodeState, recorded_calls: int) -> None:
+        super().__init__(message)
+        self.mode = mode
+        self.state = state
+        self.recorded_calls = recorded_calls
+
+
 class CallModeSession(Protocol):
     """Per-run call lookup and durable comparison authority.
 
@@ -141,7 +159,10 @@ class CallModeSession(Protocol):
         current_state_id: str | None,
         current_operation_id: str | None,
     ) -> ReplaySSRFRequest:
-        """Recover a recorded DNS pin without doing current DNS resolution."""
+        """Recover a recorded DNS pin without doing current DNS resolution.
+
+        Raises SourceRequestNotSentError when the source row has no such request.
+        """
         ...
 
     def source_parent_identity(
@@ -222,7 +243,10 @@ class CallModeSession(Protocol):
         current_state_id: str | None,
         current_operation_id: str | None,
     ) -> ArchivedCallRequestEvidence:
-        """Require one archived MI HTTP request before DNS or token acquisition."""
+        """Require one archived MI HTTP request before DNS or token acquisition.
+
+        Raises SourceRequestNotSentError when the source row has no such request.
+        """
         ...
 
     def preflight_verify_http_request(
@@ -232,7 +256,10 @@ class CallModeSession(Protocol):
         current_state_id: str | None,
         current_operation_id: str | None,
     ) -> ArchivedCallRequestEvidence:
-        """Require one exact archived HTTP request before current DNS resolution."""
+        """Require one exact archived HTTP request before current DNS resolution.
+
+        Raises SourceRequestNotSentError when the source row has no such request.
+        """
         ...
 
     def admit_verify_http_managed_identity(

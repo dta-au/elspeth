@@ -9,6 +9,7 @@ from unittest.mock import Mock
 import pytest
 
 from elspeth.contracts.call_data import HTTPCallError, HTTPCallRequest, LLMCallError
+from elspeth.contracts.call_mode import SourceRequestNotSentError
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import CallStatus, CallType, RunMode
 from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, VerificationMismatchError
@@ -502,7 +503,7 @@ def test_managed_identity_verify_refuses_missing_auth_and_ambiguous_parent() -> 
     archived["headers"] = {"Host": "example.org", "Authorization": f"<fingerprint:{'0' * 64}>"}
     factory.execution.get_call_request_data.return_value = CallDataResult(state=CallDataState.AVAILABLE, data=archived)
     factory.execution.list_source_calls_for_current_parent.return_value = [call, SimpleNamespace(**vars(call))]
-    with pytest.raises(AuditIntegrityError, match="missing or ambiguous"):
+    with pytest.raises(AuditIntegrityError, match="ambiguous before token"):
         session.preflight_verify_http_managed_identity(request_data=partial, current_state_id="current-state", current_operation_id=None)
 
 
@@ -553,8 +554,50 @@ def test_http_verify_preflight_compares_frozen_form_request_to_current_wire_shap
     assert evidence.source_call_id == "source-call"
 
     changed = {**request, "form": [["q", "Different"], ["scope", "public"], ["scope", "active"]]}
-    with pytest.raises(AuditIntegrityError, match="missing or ambiguous"):
+    with pytest.raises(SourceRequestNotSentError, match="missing before DNS") as unsent:
         session.preflight_verify_http_request(request_data=changed, current_state_id="current-state", current_operation_id=None)
+    assert unsent.value.recorded_calls == 1
+
+
+@pytest.mark.parametrize("mode", [RunMode.REPLAY, RunMode.VERIFY])
+def test_missing_address_gives_the_source_row_and_its_mode(mode: RunMode) -> None:
+    factory, call = _factory()
+    factory.execution.list_source_calls_for_current_parent.return_value = [call]
+    factory.execution.get_call_request_data.return_value = CallDataResult(
+        state=CallDataState.AVAILABLE, data={"url": "https://example.org/other", "resolved_ip": "93.184.216.34"}
+    )
+    session = AuditedCallModeSession(
+        factory, current_run_id="current", source_run_id="source", mode=mode, coordination_token=_CURRENT_TOKEN
+    )
+    with pytest.raises(SourceRequestNotSentError, match="Archived DNS pin is missing") as unsent:
+        session.replay_ssrf_request(
+            original_url="https://example.org/", call_type=CallType.HTTP, current_state_id="current-state", current_operation_id=None
+        )
+    assert unsent.value.mode is mode
+    assert unsent.value.recorded_calls == 1
+    assert unsent.value.state is factory.execution.get_node_state.return_value
+
+
+@pytest.mark.parametrize("defect", ["operation", "ambiguous"])
+def test_missing_operation_address_and_two_addresses_stay_corrupt(defect: str) -> None:
+    factory, call = _factory()
+    calls = [] if defect == "operation" else [call, SimpleNamespace(**{**vars(call), "call_id": "other-call"})]
+    factory.execution.list_source_calls_for_current_parent.return_value = calls
+    addresses = {"source-call": "93.184.216.34", "other-call": "93.184.216.35"}
+    factory.execution.get_call_request_data.side_effect = lambda call_id: CallDataResult(
+        state=CallDataState.AVAILABLE, data={"url": "https://example.org/", "resolved_ip": addresses[call_id]}
+    )
+    session = AuditedCallModeSession(
+        factory, current_run_id="current", source_run_id="source", mode=RunMode.REPLAY, coordination_token=_CURRENT_TOKEN
+    )
+    with pytest.raises(AuditIntegrityError, match="Archived DNS pin is") as corrupt:
+        session.replay_ssrf_request(
+            original_url="https://example.org/",
+            call_type=CallType.HTTP,
+            current_state_id=None if defect == "operation" else "current-state",
+            current_operation_id="current-operation" if defect == "operation" else None,
+        )
+    assert type(corrupt.value) is AuditIntegrityError
 
 
 def _source_load_factory() -> tuple[Mock, SimpleNamespace]:

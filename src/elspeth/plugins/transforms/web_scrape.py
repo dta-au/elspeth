@@ -38,6 +38,7 @@ from elspeth.contracts.call_data import (
     encode_urlencoded_form,
     multipart_min_body_size,
 )
+from elspeth.contracts.call_mode import SourceRequestNotSentError
 from elspeth.contracts.contexts import LifecycleContext, TransformContext
 from elspeth.contracts.contract_propagation import narrow_contract_to_output
 from elspeth.contracts.emitted_option import EmittedToOutput
@@ -101,6 +102,7 @@ from elspeth.plugins.transforms.web_scrape_errors import (
     ServerError,
     UnauthorizedError,
     WebScrapeError,
+    repeat_url_refusal,
     row_url_policy_refusal,
     row_url_value_refusal,
 )
@@ -903,7 +905,7 @@ class WebScrapeTransform(BaseTransform):
     name = "web_scrape"
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:60c5653d8dac6b64"
+    source_file_hash: str | None = "sha256:251786e773b03418"
     config_model = WebScrapeConfig
     passes_through_input = True
     fetches_http = True
@@ -1568,7 +1570,9 @@ class WebScrapeTransform(BaseTransform):
                 safe_request = validate_url_for_ssrf(target, allowed_ranges=self._allowed_ranges)
             else:
                 safe_request = validate_url_for_ssrf(target, allowed_ranges=self._allowed_ranges)
-        except (SSRFBlockedError, SSRFNetworkError) as e:
+        except (SourceRequestNotSentError, SSRFBlockedError, SSRFNetworkError) as e:
+            if type(e) is SourceRequestNotSentError:
+                e = repeat_url_refusal(e, target, allowed_ranges=self._allowed_ranges)
             return TransformResult.error(row_url_policy_refusal(e))
 
         # Fetch URL using pinned IP (prevents DNS rebinding between validation and fetch)
@@ -1743,7 +1747,9 @@ class WebScrapeTransform(BaseTransform):
             if next_target is None or not isinstance(outcome, Follow):
                 raise FrameworkBugError("Pagination continued without a selected target")
             try:
-                safe_next = self._validate_pagination_url(next_target, ctx, request_headers=request_headers)
+                safe_next = self._validate_pagination_url(
+                    next_target, ctx, request_headers=request_headers, pages_sent=len(pagination_pages)
+                )
             except (SSRFBlockedError, SSRFNetworkError) as exc:
                 return _page_error(row_url_policy_refusal(exc), pagination_pages, stop=ResponseRefusedReason.LINK_NOT_ALLOWED)
             # The next page shares the remaining budget with the whole walk.
@@ -1923,19 +1929,24 @@ class WebScrapeTransform(BaseTransform):
             return None, None, first_refusal
         return rows, provenance, None
 
-    def _validate_pagination_url(self, target: HttpTarget, ctx: TransformContext, *, request_headers: dict[str, str]) -> SSRFSafeRequest:
+    def _validate_pagination_url(
+        self, target: HttpTarget, ctx: TransformContext, *, request_headers: dict[str, str], pages_sent: int
+    ) -> SSRFSafeRequest:
         """Admit every discovered GET through the same origin and SSRF gates."""
         url = target.url
         validate_allowed_http_origin(target, self._allowed_origins)
         session = ctx.call_mode_session
         if session is not None and session.mode in (RunMode.REPLAY, RunMode.VERIFY):
-            archived = session.replay_ssrf_request(
-                original_url=url,
-                audited_url=fingerprint_url(url),
-                call_type=CallType.HTTP,
-                current_state_id=ctx.state_id,
-                current_operation_id=None,
-            )
+            try:
+                archived = session.replay_ssrf_request(
+                    original_url=url,
+                    audited_url=fingerprint_url(url),
+                    call_type=CallType.HTTP,
+                    current_state_id=ctx.state_id,
+                    current_operation_id=None,
+                )
+            except SourceRequestNotSentError as unsent:
+                raise repeat_url_refusal(unsent, target, allowed_ranges=self._allowed_ranges, pages_sent=pages_sent) from unsent
             archived_safe = validate_archived_ssrf_request(target, archived, allowed_ranges=self._allowed_ranges)
             if session.mode is RunMode.REPLAY:
                 return archived_safe

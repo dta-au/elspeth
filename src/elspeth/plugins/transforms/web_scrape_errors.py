@@ -4,12 +4,24 @@ Follows LLM plugin pattern: retryable errors are re-raised for engine
 RetryManager, non-retryable errors return TransformResult.error().
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from ipaddress import IPv4Network, IPv6Network
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
-from elspeth.contracts.errors import PluginRetryableError, TransformErrorCategory, TransformErrorReason
-from elspeth.core.security.web import DNSFailureKind, SSRFRefusalKind
+from elspeth.contracts.audit import NodeStateFailed
+from elspeth.contracts.call_mode import SourceRequestNotSentError
+from elspeth.contracts.enums import RunMode
+from elspeth.contracts.errors import (
+    AuditIntegrityError,
+    PluginRetryableError,
+    TransformErrorCategory,
+    TransformErrorReason,
+    VerificationMismatchError,
+)
+from elspeth.contracts.recorded_error import read_node_error
+from elspeth.contracts.uri import HttpTarget
+from elspeth.core.security.web import DNSFailureKind, SSRFRefusalKind, recorded_resolution_refusal, validate_url_for_ssrf
 from elspeth.core.security.web import NetworkError as SSRFNetworkError
 from elspeth.core.security.web import SSRFBlockedError as PolicySSRFBlockedError
 
@@ -147,6 +159,46 @@ def row_url_policy_refusal(exc: PolicySSRFBlockedError | SSRFNetworkError) -> Tr
         "error_type": type(exc).__name__,
         "cause": exc.kind,
     }
+
+
+def repeat_url_refusal(
+    unsent: SourceRequestNotSentError,
+    target: HttpTarget,
+    *,
+    allowed_ranges: Sequence[IPv4Network | IPv6Network],
+    pages_sent: int = 0,
+) -> PolicySSRFBlockedError | SSRFNetworkError:
+    """Repeat the refusal which stopped the source row before it requested this URL.
+
+    Replay uses the recorded refusal. Verify looks the name up again, as it does
+    for a row with a recorded address, and requires the same refusal. The source
+    row must have sent exactly the pages before this one and recorded a refusal
+    by name resolution. Anything else is a missing request record.
+    """
+    recorded: PolicySSRFBlockedError | SSRFNetworkError | None = None
+    state = unsent.state
+    if type(state) is NodeStateFailed and state.error_json is not None and unsent.recorded_calls == pages_sent:
+        reason = read_node_error(state.error_json)
+        if (
+            "reason" in reason
+            and reason["reason"] == "validation_failed"
+            and "error_type" in reason
+            and "cause" in reason
+            and (refusal := recorded_resolution_refusal(reason["cause"], "Recorded URL refusal")) is not None
+            and reason["error_type"] == type(refusal).__name__
+        ):
+            recorded = refusal
+    if recorded is None:
+        raise AuditIntegrityError("The source row has neither a request nor a recorded refusal for this URL") from unsent
+    if unsent.mode is RunMode.REPLAY:
+        return recorded
+    try:
+        validate_url_for_ssrf(target, allowed_ranges=allowed_ranges)
+    except (PolicySSRFBlockedError, SSRFNetworkError) as live:
+        if live.kind == recorded.kind:
+            return live
+        raise VerificationMismatchError(f"Verify URL refusal differs from the source run: {live.kind}, not {recorded.kind}") from live
+    raise VerificationMismatchError(f"Verify resolved a URL which the source run refused: {recorded.kind}")
 
 
 def row_url_value_refusal(message: str, exc: KeyError | TypeError) -> TransformErrorReason:

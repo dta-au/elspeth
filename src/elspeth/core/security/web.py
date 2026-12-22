@@ -29,7 +29,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import dataclass
 from ipaddress import IPv4Network, IPv6Network
-from typing import Literal
+from typing import Literal, get_args
 
 import httpx
 
@@ -111,6 +111,23 @@ class NetworkError(Exception):
     def __init__(self, message: str, *, kind: DNSFailureKind) -> None:
         super().__init__(message)
         self.kind: DNSFailureKind = kind
+
+
+# The refusals which depend on what the name resolved to. Every other kind
+# depends only on the URL and is decided again from the URL itself.
+_RESOLVED_ADDRESS_REFUSALS: tuple[SSRFRefusalKind, ...] = ("unparseable_ip", "always_blocked_range", "blocked_range")
+_DNS_FAILURES: tuple[DNSFailureKind, ...] = get_args(DNSFailureKind)
+
+
+def recorded_resolution_refusal(kind: object, message: str) -> SSRFBlockedError | NetworkError | None:
+    """Rebuild a refusal by name resolution from its recorded kind; None for any other value."""
+    for refusal in _RESOLVED_ADDRESS_REFUSALS:
+        if kind == refusal:
+            return SSRFBlockedError(message, kind=refusal)
+    for failure in _DNS_FAILURES:
+        if kind == failure:
+            return NetworkError(message, kind=failure)
+    return None
 
 
 ALLOWED_SCHEMES = {"http", "https"}
