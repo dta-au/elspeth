@@ -12,7 +12,7 @@ from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, cast, get_args
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, Protocol, TypedDict, cast, get_args
 
 import click
 import typer
@@ -46,12 +46,14 @@ from elspeth.contracts.errors import (
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.payload_identity import PayloadLedgerError
 from elspeth.contracts.preflight import PreflightResult
+from elspeth.contracts.transform_failures import TransformFailureSummary
 from elspeth.contracts.types import AggregationName
 from elspeth.contracts.url import SQLiteFilenameError, require_sqlite_filename
 from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.config import ElspethSettings, resolve_config
 from elspeth.core.dag import ExecutionGraph, GraphValidationError
 from elspeth.core.ids import generate_id
+from elspeth.core.landscape.transform_failure_summary import TRANSFORM_REASON_TEXT, read_transform_failures
 from elspeth.core.logging import route_elspeth_logs_to_stderr
 from elspeth.core.secrets import refuse_deferred_secret_validation_in_run
 from elspeth.core.security.config_secrets import SecretLoadError, load_secrets_from_config
@@ -1566,6 +1568,8 @@ def run(
     from elspeth.engine.orchestrator.run_status import cli_completion_for
 
     _, exit_code = cli_completion_for(execution_result["status"])
+    if "rows_not_completed_error" in execution_result:
+        exit_code = 4
 
     # Emit final execution summary in JSON mode for machine consumption
     if output_format == "json":
@@ -2077,6 +2081,52 @@ def _open_recovery_landscape(config: ElspethSettings, *, db_url: str, passphrase
     return _open_writable_landscape(config, db_url=db_url, passphrase=passphrase, create_tables=False)
 
 
+class _FailureFields(TypedDict):
+    rows_not_completed_total: int
+    rows_not_completed: list[dict[str, str | int]]
+    rows_not_completed_error: NotRequired[dict[str, str]]
+
+
+class _RunCompletion(ExecutionResult, _FailureFields):
+    """CLI completion event fields, assembled before the run closes its audit database."""
+
+
+def _completion_failures(db: LandscapeDB, run_id: str, status: RunStatus) -> TransformFailureSummary:
+    if status not in (RunStatus.COMPLETED_WITH_FAILURES, RunStatus.FAILED):
+        return TransformFailureSummary(0, {}, ())
+    with db.read_only_connection() as conn:
+        return read_transform_failures(conn, (run_id,), include_routed=True)[run_id]
+
+
+def _failure_fields(summary: TransformFailureSummary) -> _FailureFields:
+    rows: list[dict[str, str | int]] = [
+        {
+            "row_id": row.row_id,
+            "source_row_index": row.source_row_index,
+            "token_id": row.token_id,
+            "node_id": row.node_id,
+            "reason": row.reason,
+        }
+        for row in summary.rows
+    ]
+    fields: _FailureFields = {"rows_not_completed_total": summary.total, "rows_not_completed": rows}
+    if summary.error is not None:
+        fields["rows_not_completed_error"] = {"error_type": summary.error.error_type, "message": summary.error.message}
+    return fields
+
+
+def _echo_incomplete_rows(summary: TransformFailureSummary) -> None:
+    if summary.error is not None:
+        typer.echo(f"\nRows not completed: cannot be listed — {summary.error.message}")
+        return
+    if not summary.total:
+        return
+    unit = "transform failure" if summary.total == 1 else "transform failures"
+    typer.echo(f"\nRows not completed (showing {len(summary.rows)} of {summary.total} {unit})")
+    for row in summary.rows:
+        typer.echo(f"  Source row index {row.source_row_index} ({row.row_id}) at {row.node_id} — {TRANSFORM_REASON_TEXT[row.reason]}")
+
+
 def _execute_pipeline_with_instances(
     config: ElspethSettings,
     graph: ExecutionGraph,
@@ -2090,7 +2140,7 @@ def _execute_pipeline_with_instances(
     sink_effect_admission: object | None = None,
     *,
     run_id: str | None = None,
-) -> ExecutionResult:
+) -> _RunCompletion:
     """Execute pipeline using pre-instantiated plugin instances.
 
     Args:
@@ -2106,7 +2156,7 @@ def _execute_pipeline_with_instances(
             and commencement gates. Passed to orchestrator for audit recording.
 
     Returns:
-        ExecutionResult with run_id, status, rows_processed
+        Execution result with the bounded transform failure report.
     """
     refuse_deferred_secret_validation_in_run()
     db = _open_writable_landscape(config, db_url=config.landscape.url, passphrase=passphrase, create_tables=True)
@@ -2159,11 +2209,15 @@ def _execute_pipeline_with_instances(
                 openrouter_catalog_source=catalog_source,
             )
 
-            return {
+            failures = _completion_failures(db, result.run_id, result.status)
+            if output_format == "console":
+                _echo_incomplete_rows(failures)
+            execution: ExecutionResult = {
                 "run_id": result.run_id,
                 "status": result.status,  # RunStatus enum (str subclass)
                 "rows_processed": result.rows_processed,
             }
+            return {**execution, **_failure_fields(failures)}
     finally:
         import sys
 
@@ -3859,6 +3913,7 @@ def resume(
                 sink_effect_modes=execution_sink_modes,
                 sink_effect_admission=sink_effect_admission,
             )
+            failures = _completion_failures(db, run_id, result.status)
         except PayloadLedgerError:
             raise
         except GracefulShutdownError as e:
@@ -3946,6 +4001,8 @@ def resume(
         from elspeth.engine.orchestrator.run_status import cli_completion_for
 
         _, resume_exit_code = cli_completion_for(result.status)
+        if failures.error is not None:
+            resume_exit_code = 4
 
         if output_format == "json":
             import json as json_module
@@ -3961,6 +4018,7 @@ def resume(
                             "collector_groups_failed": result.collector_groups_failed,
                             "status": result.status.value,
                             "exit_code": resume_exit_code,
+                            **_failure_fields(failures),
                         },
                     },
                     indent=2,
@@ -3973,6 +4031,7 @@ def resume(
             typer.echo(f"  Rows failed: {result.rows_failed}")
             typer.echo(f"  Collector groups failed: {result.collector_groups_failed}")
             typer.echo(f"  Status: {result.status.value}")
+            _echo_incomplete_rows(failures)
 
         if resume_exit_code != 0:
             raise typer.Exit(resume_exit_code)

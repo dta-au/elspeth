@@ -30,8 +30,8 @@ This module therefore never lets free text out.  Only three things leave it:
   established disclosure on these same surfaces (``FailedData.node_id``, and
   the node line in ``_operator_failure_diagnostic``);
 * an error *category* proved to be a member of the closed
-  :data:`~elspeth.contracts.errors.TransformErrorCategory` vocabulary, or one
-  of two fixed sentinels when it is not, or a collector group's
+  :data:`~elspeth.contracts.errors.TransformErrorCategory` vocabulary, or a
+  fixed sentinel when it is not, or a collector group's
   :class:`~elspeth.contracts.enums.CollectorGroupFailureReason` (an
   engine-authored code the authority has already parsed into that enum);
 * which of the two arms the category came from; and
@@ -72,11 +72,6 @@ KNOWN_ERROR_CATEGORIES: frozenset[str] = frozenset(get_args(TransformErrorCatego
 # must stay distinguishable on the operator surface.
 UNRECOGNIZED_CATEGORY = "unrecognized_category"
 
-# The ``__non_canonical__`` envelope carries ``representation: "unavailable"``,
-# an engine constant in ``serialization_error`` and the original ``reason``.
-# Only the envelope flag determines the category displayed here.
-NON_CANONICAL_CATEGORY = "non_canonical_error_details"
-
 # Bound on the rendered node id.  Node ids are authored configuration and the
 # runtime name rule already caps them well below this, so this never fires in
 # practice; it exists because ``runs.error`` is a single text column rendered
@@ -99,7 +94,7 @@ class ClientSafeFailureSummary:
     formatter overload that could route it to a client surface by accident.
 
     ``kind`` names the arm: ``transform_error`` (``category`` is a
-    ``TransformErrorCategory`` or a sentinel) or ``collector_group``
+    ``TransformErrorCategory`` or the sentinel) or ``collector_group``
     (``transform_id`` is the collector node and ``category`` its group's
     recorded ``CollectorGroupFailureReason``).
     """
@@ -113,16 +108,12 @@ class ClientSafeFailureSummary:
 def _client_safe_category(details: dict[str, JsonValue]) -> str:
     """Release a content-free category token for one validated verdict.
 
-    The two documented ``error_details_json`` shapes are discriminated the
-    same way the audit writer produces them:
+    Both ``error_details_json`` shapes the audit writer produces, the canonical
+    :class:`~elspeth.contracts.errors.TransformErrorReason` and the envelope
+    that replaces details with no canonical JSON form, carry the error
+    *category* in ``reason``. No other field is read.
 
-    1. the non-canonical envelope, keyed by ``__non_canonical__`` — mapped to
-       :data:`NON_CANONICAL_CATEGORY` without reading either of its Tier-3
-       fields; and
-    2. the canonical :class:`~elspeth.contracts.errors.TransformErrorReason`,
-       whose ``reason`` is the error *category*.
-
-    ``reason`` is read with direct subscription: its absence from a canonical
+    ``reason`` is read with direct subscription: its absence from a
     record is corruption of our own audit data and the ``KeyError`` is the
     prescribed loud failure.  Its *value* is admitted only by membership in
     :data:`KNOWN_ERROR_CATEGORIES`; anything else — an unknown token, or a
@@ -137,8 +128,6 @@ def _client_safe_category(details: dict[str, JsonValue]) -> str:
     ``NotRequired``, and is validated nowhere at runtime — so unlike
     ``reason`` it has no closed vocabulary to prove it content-free against.
     """
-    if "__non_canonical__" in details:
-        return NON_CANONICAL_CATEGORY
     reason = details["reason"]
     if type(reason) is not str or reason not in KNOWN_ERROR_CATEGORIES:
         return UNRECOGNIZED_CATEGORY

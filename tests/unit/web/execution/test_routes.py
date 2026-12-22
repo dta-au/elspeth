@@ -3575,6 +3575,7 @@ class TestResultsEndpoint:
                 "transform_errors": 1,
                 "gate_errors": 0,
                 "sink_discards": 1,
+                "transform_details_error": None,
                 "stages": [],
             }
 

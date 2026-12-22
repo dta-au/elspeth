@@ -680,12 +680,17 @@ export type PipelineStatus = "valid" | "valid-with-warnings" | "invalid";
 // ── Execution ───────────────────────────────────────────────────────────────
 
 /** Counts routed to the virtual discard sink. */
+export interface TransformDiscardStageSummary {
+  stage: "transform_validation";
+  node_id: string;
+  count: number;
+  reason: string;
+  reason_text: string;
+  rows: { row_id: string; source_row_index: number; token_id: string }[];
+}
+
 export interface DiscardStageSummary {
-  stage:
-    | "source_validation"
-    | "transform_validation"
-    | "gate_evaluation"
-    | "sink_discard";
+  stage: "source_validation" | "gate_evaluation" | "sink_discard";
   node_id: string | null;
   count: number;
 }
@@ -696,7 +701,8 @@ export interface DiscardSummary {
   transform_errors: number;
   gate_errors: number;
   sink_discards: number;
-  stages?: DiscardStageSummary[];
+  stages?: (DiscardStageSummary | TransformDiscardStageSummary)[];
+  transform_details_error?: { error_type: "AuditIntegrityError"; message: string } | null;
 }
 
 /**

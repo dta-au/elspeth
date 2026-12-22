@@ -1,0 +1,320 @@
+"""A stop between tail_b and tail_b2 must remain visible after a real CLI resume."""
+
+from __future__ import annotations
+
+import json
+import logging
+import sys
+import threading
+from pathlib import Path
+from types import FrameType
+
+import pytest
+import yaml
+from sqlalchemy import select
+from typer.testing import CliRunner
+
+from elspeth.cli import app
+from elspeth.core.landscape import LandscapeDB
+from elspeth.core.landscape.schema import (
+    rows_table,
+    runs_table,
+    token_lineage_frames_table,
+    token_outcomes_table,
+    tokens_table,
+    transform_errors_table,
+)
+from elspeth.plugins.transforms.value_transform import ValueTransform
+from elspeth.web.execution.discard_summary import load_discard_summaries_from_db
+from tests.fixtures.passthrough_batch_plugins import passthrough_batch_plugins
+
+_REASON = "cancelled_after_partial_work"
+_DOCS = [{"id": 1, "value": 10, "items": [1, 2], "more": [7, 8]}]
+
+_SETTINGS = """
+sources:
+  docs:
+    plugin: json
+    on_success: buffered
+    options:
+      path: @INPUT@
+      format: jsonl
+      on_validation_failure: discard
+      schema: {mode: observed}
+concurrency:
+  max_workers: 1
+sinks:
+  out:
+    plugin: json
+    on_write_failure: discard
+    options:
+      path: @OUTPUT@
+      format: jsonl
+      schema: {mode: observed}
+aggregations:
+  - name: eof_buffer
+    plugin: test_passthrough_identity_batch
+    input: buffered
+    on_success: fork_input
+    on_error: discard
+    trigger: {count: 100}
+    output_mode: passthrough
+    options:
+      schema: {mode: observed}
+gates:
+  - name: outer_fork
+    input: fork_input
+    condition: "True"
+    routes: {"true": fork, "false": discard}
+    fork_to: [outer_a, outer_b]
+  - name: inner_fork
+    input: stitched
+    condition: "True"
+    routes: {"true": fork, "false": discard}
+    fork_to: [inner_a1, inner_a2]
+transforms:
+  - name: explode
+    plugin: json_explode
+    input: outer_a
+    on_success: page_in
+    on_error: discard
+    options:
+      array_field: items
+      output_field: item
+      schema: {mode: observed}
+  - name: lift
+    plugin: value_transform
+    input: page_in
+    on_success: pages
+    on_error: discard
+    options:
+      schema: {mode: observed}
+      operations:
+        - target: n
+          expression: "row['item'] * 10"
+  - name: mark_a1
+    plugin: value_transform
+    input: inner_a1
+    on_success: in_a1
+    on_error: discard
+    options:
+      schema: {mode: observed}
+      operations: [{target: mark_a1, expression: "'a1'"}]
+  - name: mark_a2
+    plugin: value_transform
+    input: inner_a2
+    on_success: in_a2
+    on_error: discard
+    options:
+      schema: {mode: observed}
+      operations: [{target: mark_a2, expression: "'a2'"}]
+  - name: tail_b
+    plugin: value_transform
+    input: outer_b
+    on_success: b_1
+    on_error: discard
+    options:
+      schema: {mode: observed}
+      operations: [{target: tail_b, expression: "'b'"}]
+  - name: tail_b2
+    plugin: value_transform
+    input: b_1
+    on_success: b_out
+    on_error: discard
+    options:
+      schema: {mode: observed}
+      operations: [{target: tail_b2, expression: "'b2'"}]
+collectors:
+  - name: stitch
+    plugin: batch_stats
+    input: pages
+    on_success: stitched
+    options:
+      value_field: n
+      schema: {mode: observed}
+scopes:
+  - name: document_pages
+    opener: explode
+    closer: stitch
+    policy: require_all
+coalesce:
+  - name: merge_inner
+    branches: {inner_a1: in_a1, inner_a2: in_a2}
+    policy: require_all
+    merge: nested
+  - name: merge_outer
+    branches: {outer_a: merge_inner, outer_b: b_out}
+    policy: require_all
+    merge: nested
+    on_success: out
+"""
+
+
+class _Window:
+    """Count reads of the CLI's actual shutdown signal from the first value transform."""
+
+    def __init__(self, stop_at: int | None = None) -> None:
+        self.stop_at = stop_at
+        self.reads = 0
+        self.signal: threading.Event | None = None
+        self.tail_return: int | None = None
+        self.next_call: int | None = None
+
+    def observe(self, frame: FrameType, event: str, arg: object) -> None:
+        if event not in ("call", "return"):
+            return
+        code = frame.f_code
+        if code.co_name == "process" and code is ValueTransform.process.__code__:
+            target = frame.f_locals["self"].config["operations"][0]["target"]
+            if self.signal is None:
+                self.signal = frame.f_locals["ctx"].shutdown_event
+            if target == "tail_b" and event == "return":
+                self.tail_return = self.reads
+            if target == "tail_b2" and event == "call":
+                self.next_call = self.reads
+        elif (
+            event == "call"
+            and code is threading.Event.is_set.__code__
+            and self.signal is not None
+            and frame.f_locals["self"] is self.signal
+        ):
+            self.reads += 1
+            if self.reads == self.stop_at:
+                self.signal.set()
+
+
+def _invoke(args: list[str], window: _Window, expected_exit: int) -> str:
+    old_profile, old_threads = sys.getprofile(), threading.getprofile()
+    try:
+        threading.setprofile(window.observe)
+        sys.setprofile(window.observe)
+        result = CliRunner().invoke(app, args)
+    finally:
+        sys.setprofile(old_profile)
+        threading.setprofile(old_threads)
+    assert result.exit_code == expected_exit, (result.output, result.exception)
+    if expected_exit == 4:
+        assert "Traceback" not in result.output and "private-value" not in result.output
+    return result.stdout
+
+
+def _settings(root: Path) -> tuple[str, list[str]]:
+    root.mkdir()
+    source = root / "docs.jsonl"
+    source.write_text("".join(json.dumps(doc) + "\n" for doc in _DOCS))
+    url = f"sqlite:///{root / 'audit.db'}"
+    settings = root / "settings.yaml"
+    config = yaml.safe_load(_SETTINGS.replace("@INPUT@", str(source)).replace("@OUTPUT@", str(root / "out.jsonl")))
+    config["landscape"] = {"url": url}
+    config["checkpoint"] = {"enabled": True, "frequency": "every_row"}
+    config["payload_store"] = {"backend": "filesystem", "base_path": str(root / "payloads")}
+    settings.write_text(yaml.safe_dump(config, sort_keys=False))
+    return url, ["--settings", str(settings)]
+
+
+@pytest.mark.parametrize(
+    ("mode", "corrupt"),
+    [("console", False), ("json", False), ("console", True), ("json", True)],
+    ids=["console", "json", "corrupt-console", "corrupt-json"],
+)
+def test_stop_cancelled_row_is_visible_after_resume(tmp_path: Path, mode: str, corrupt: bool, caplog: pytest.LogCaptureFixture) -> None:
+    with passthrough_batch_plugins():
+        # Calibrate the final shutdown read before the second transform starts.
+        _, control_args = _settings(tmp_path / "control")
+        control = _Window()
+        _invoke(["run", *control_args, "--execute"], control, 0)
+        assert len((tmp_path / "control" / "out.jsonl").read_text().splitlines()) == 1
+        assert control.tail_return is not None and control.next_call is not None and control.tail_return < control.next_call
+
+        url, args = _settings(tmp_path / "cut")
+        args.extend(["--format", mode, "--execute"])
+        cut = _Window(control.next_call)
+        _invoke(["run", *args], cut, 3)
+        assert cut.tail_return is not None and cut.tail_return < control.next_call <= cut.reads
+        assert cut.next_call is None
+        with LandscapeDB.from_url(url, create_tables=False) as db, db.read_only_connection() as conn:
+            run_id, status = conn.execute(select(runs_table.c.run_id, runs_table.c.status)).one()
+            assert status == "interrupted"
+            row_id, position = conn.execute(
+                select(rows_table.c.row_id, rows_table.c.source_row_index).where(rows_table.c.run_id == run_id)
+            ).one()
+            # Identify the cut token by its lineage and outcome independently of the error.
+            token_id = conn.execute(
+                select(tokens_table.c.token_id).where(
+                    tokens_table.c.run_id == run_id,
+                    tokens_table.c.row_id == row_id,
+                    token_lineage_frames_table.c.run_id == run_id,
+                    token_lineage_frames_table.c.token_id == tokens_table.c.token_id,
+                    token_lineage_frames_table.c.member_key == "outer_b",
+                    token_outcomes_table.c.run_id == run_id,
+                    token_outcomes_table.c.token_id == tokens_table.c.token_id,
+                    token_outcomes_table.c.completed == 1,
+                    token_outcomes_table.c.outcome == "failure",
+                    token_outcomes_table.c.path == "quarantined_at_source",
+                )
+            ).scalar_one()
+            node_id, details = conn.execute(
+                select(transform_errors_table.c.transform_id, transform_errors_table.c.error_details_json).where(
+                    transform_errors_table.c.run_id == run_id, transform_errors_table.c.token_id == token_id
+                )
+            ).one()
+            assert json.loads(details)["reason"] == _REASON
+
+        if corrupt:
+            with LandscapeDB.from_url(url, create_tables=False) as db, db.write_connection() as conn:
+                conn.execute(
+                    transform_errors_table.update()
+                    .where(transform_errors_table.c.token_id == token_id)
+                    .values(error_details_json='{"error":"private-value"}')
+                )
+            caplog.clear()
+        resumed = _Window()
+        stdout = _invoke(["resume", run_id, *args], resumed, 4 if corrupt else 1)
+        assert resumed.tail_return is None and resumed.next_call is None
+        output = tmp_path / "cut" / "out.jsonl"
+        assert not output.exists() or not output.read_text().strip()
+
+    with LandscapeDB.from_url(url, create_tables=False) as db:
+        with db.read_only_connection() as conn:
+            assert conn.execute(select(runs_table.c.status).where(runs_table.c.run_id == run_id)).scalar_one() == "completed_with_failures"
+        if corrupt:
+            message = "Invalid transform failure details in the audit record."
+            assert any(r.levelno == logging.ERROR and run_id in r.getMessage() and message in r.getMessage() for r in caplog.records)
+            for forbidden in ("private-value", "Traceback", "Source row index"):
+                assert forbidden not in stdout and forbidden not in caplog.text
+            if mode == "console":
+                block = stdout.split("Resume complete:")[1]
+                assert block.index("Status: completed_with_failures") < block.index(f"Rows not completed: cannot be listed — {message}")
+            else:
+                lines = stdout.splitlines()
+                result = json.loads("\n".join(lines[lines.index("{") :]))["result"]
+                assert result["status"] == "completed_with_failures" and result["rows_failed"] == 2
+                assert result["exit_code"] == 4
+                assert result["rows_not_completed_total"] == 1 and result["rows_not_completed"] == []
+                assert result["rows_not_completed_error"] == {"error_type": "AuditIntegrityError", "message": message}
+            return
+        summary = load_discard_summaries_from_db(db, [run_id])[run_id]
+
+    assert "shutdown requested before transform admission" not in stdout
+    if mode == "console":
+        block = stdout.split("Resume complete:")[1]
+        assert "Rows not completed" in block
+        assert f"Source row index {position} ({row_id}) at {node_id}" in block
+        assert "Stopped during shutdown after an earlier step ran" in block
+        assert "not retried" in block
+    else:
+        # Progress events are single lines before the indented completion object.
+        lines = stdout.splitlines()
+        result = json.loads("\n".join(lines[lines.index("{") :]))["result"]
+        assert result["rows_not_completed_total"] == 1
+        assert result["rows_not_completed"] == [
+            {"row_id": row_id, "source_row_index": position, "token_id": token_id, "node_id": node_id, "reason": _REASON}
+        ]
+
+    assert summary.transform_errors == 1
+    [stage] = summary.model_dump(mode="json")["stages"]
+    assert stage["node_id"] == node_id
+    assert stage["reason"] == _REASON
+    assert "Stopped during shutdown after an earlier step ran" in stage["reason_text"]
+    assert stage["rows"] == [{"row_id": row_id, "source_row_index": position, "token_id": token_id}]
+    assert "shutdown requested before transform admission" not in summary.model_dump_json()

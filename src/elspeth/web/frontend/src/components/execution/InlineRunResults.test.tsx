@@ -625,7 +625,46 @@ describe("InlineRunResults", () => {
     expect(screen.getByRole("alert")).toHaveTextContent(/int_parsing/);
   });
 
-  it("warns with the transform node when transform validation discards rows", () => {
+  it.each([2, 0])("shows unreadable failure details without a row list for %i discards", (count) => {
+    useExecutionStore.setState({
+      activeRunId: null,
+      progress: null,
+      runs: [
+        {
+          id: "run-unreadable",
+          session_id: "sess-1",
+          status: "completed_with_failures",
+          discard_summary: {
+            total: count,
+            validation_errors: 0,
+            transform_errors: count,
+            gate_errors: 0,
+            sink_discards: 0,
+            transform_details_error: {
+              error_type: "AuditIntegrityError",
+              message: "Invalid transform failure details in the audit record.",
+            },
+            stages: [],
+          },
+        } as never,
+      ],
+    });
+
+    render(<InlineRunResults />);
+
+    const warning = screen.getByRole("alert");
+    if (count) {
+      expect(warning).toHaveTextContent("2 rows discarded during processing.");
+    } else {
+      expect(warning).not.toHaveTextContent("discarded");
+    }
+    expect(warning).toHaveTextContent("Failure details could not be read.");
+    expect(warning).toHaveTextContent("Invalid transform failure details in the audit record.");
+    expect(warning).not.toHaveTextContent(/showing|source row index/i);
+    expect(warning.querySelector("ul")).toBeNull();
+  });
+
+  it("names the transform node, source position and recorded reason", () => {
     useExecutionStore.setState({
       activeRunId: null,
       progress: null,
@@ -645,6 +684,9 @@ describe("InlineRunResults", () => {
                 stage: "transform_validation",
                 node_id: "normalize_url",
                 count: 1,
+                reason: "validation_failed",
+                reason_text: "The row failed validation.",
+                rows: [{ row_id: "row-a", source_row_index: 17, token_id: "token-a" }],
               },
             ],
           },
@@ -655,8 +697,68 @@ describe("InlineRunResults", () => {
     render(<InlineRunResults />);
 
     const warning = screen.getByRole("alert");
-    expect(warning).toHaveTextContent(/1 row discarded at transform validation/i);
+    expect(warning).toHaveTextContent(/1 row discarded/i);
     expect(warning).toHaveTextContent(/normalize_url/i);
+    expect(warning).toHaveTextContent("The row failed validation.");
+    expect(warning).toHaveTextContent("Source row index 17");
+    expect(warning).toHaveTextContent("row-a");
+  });
+
+  it("explains a shutdown alongside another reason and bounds positions across the run", () => {
+    useExecutionStore.setState({
+      runs: [
+        {
+          id: "run-stopped",
+          session_id: "sess-1",
+          status: "completed_with_failures",
+          discard_summary: {
+            total: 9,
+            validation_errors: 0,
+            transform_errors: 9,
+            gate_errors: 0,
+            sink_discards: 0,
+            stages: [
+              {
+                stage: "transform_validation",
+                node_id: "clean",
+                count: 8,
+                reason: "missing_field",
+                reason_text: "A required field was missing.",
+                rows: [1, 2, 3, 4, 5].map((index) => ({
+                  row_id: `row-${index}`,
+                  token_id: `token-${index}`,
+                  source_row_index: index,
+                })),
+              },
+              {
+                stage: "transform_validation",
+                node_id: "next_step",
+                count: 1,
+                reason: "cancelled_after_partial_work",
+                reason_text: "Stopped during shutdown after an earlier step ran. The row was not retried to avoid repeating that step.",
+                rows: [{ row_id: "row-cut", source_row_index: 0, token_id: "token-cut" }],
+              },
+            ],
+          },
+        } as never,
+      ],
+    });
+
+    render(<InlineRunResults />);
+
+    const warning = screen.getByRole("alert");
+    expect(warning).toHaveTextContent("9 rows discarded");
+    expect(warning).toHaveTextContent("Stopped during shutdown after an earlier step ran");
+    expect(warning).toHaveTextContent("not retried");
+    expect(warning).not.toHaveTextContent(/transform validation|common causes/i);
+    expect(warning).toHaveTextContent("A required field was missing.");
+    expect(warning).toHaveTextContent("Showing 5 of 9");
+    const rows = screen.getAllByRole("listitem");
+    expect(rows).toHaveLength(5);
+    expect(rows[0]).toHaveTextContent("Source row index 0 (row-cut) at next_step");
+    expect(rows[0]).toHaveTextContent("not retried");
+    expect(rows[4]).toHaveTextContent("Source row index 4");
+    expect(warning).not.toHaveTextContent("row-5");
   });
 
   it("warns with the gate node when expression evaluation discards rows", () => {

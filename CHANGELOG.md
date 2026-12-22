@@ -381,6 +381,8 @@ or an image.
   with an audit integrity error that names the run and token. Run diagnostics for a run with one such frame now fail
   as a whole instead of showing the frame as stored. `can_resume` raises that error instead of returning a result.
   Minting a token from a parent whose stored lineage has a gap stops with the same error.
+- Resume refuses a stored group loss filed under a different coalesce or collector than the one that owns the group,
+  and a stored member key that is empty or not text. No release writes either.
 - A run interrupted after a nested group failed, which earlier releases refused to resume, now resumes and settles the
   enclosing member.
 - ELSPETH now requires Python 3.14: `requires-python` is `>=3.14,<3.15`, so an installer refuses Python 3.15 or later
@@ -554,6 +556,16 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - Resuming a run whose pipeline forks into many groups now reads the audit trail in time proportional to the number of
   groups. Restore previously probed every lineage frame in the run for each completed node state, so resume time grew
   with the square of the group count.
+- A run whose process ended after a row's final outcome was recorded, but before the row's work item closed, can now be
+  resumed. A member's loss is recorded together with its outcome, and resume closes the item with the recorded outcome
+  instead of running the row again. Resume previously refused such a run, or failed on a second outcome for the row.
+- When a run or resume ends with failures, the command line lists rows whose transform failed: source position, step
+  and reason in plain words, at most five rows with the full total. JSON output has the same list in
+  `rows_not_completed` and the total in `rows_not_completed_total`. The web run results show the same for discarded
+  rows, including a row that a stop ended after an earlier step had run. If a failure record cannot be read, the
+  output says so and the command exits 4.
+- Resume with many surviving failed groups no longer reads the run's settled groups again for every 64 failures.
+- Checking a group's stored lineage reads its descendants in pages instead of loading them all at once.
 - Opening a session no longer leaves a stale "Jump to latest" control showing.
 - When the audit database, sessions database, rate-limit store or local account store fails to start, ELSPETH now closes the database connections and files it had opened before reporting the original error.
 - Switching chat sessions opens the new transcript at the right place: an empty one at the top and a loaded one at its latest message, reached without an animated scroll. The jump-to-latest button no longer stays visible or flashes after a switch or when the transcript is cleared.
