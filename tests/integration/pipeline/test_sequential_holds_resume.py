@@ -756,3 +756,114 @@ def test_a_hold_settled_by_a_retried_batch_is_not_a_duplicate(
         assert counters(result) == control["counters"]
     finally:
         env["db"].close()
+
+
+# --- Every ordered pair of holding steps ----------------------------------------
+
+
+def _id(kinds: tuple[str, ...]) -> str:
+    return "-then-".join(kinds)
+
+
+def tracked_names(kinds: tuple[str, ...]) -> tuple[str, ...]:
+    """The steps in order, then the end-of-source buffer in front of them."""
+    return (*step_names(kinds), "eof_buffer")
+
+
+def assert_cuts_resume_as_control(
+    root: Path,
+    kinds: tuple[str, ...],
+    *,
+    fault: bool,
+    database_url: NewDatabase,
+    only_cuts_with_a_later_hold: bool = False,
+) -> list[Held]:
+    """Cut at each distinct held state after the source is exhausted; every resume must equal the control."""
+    body = pipeline_body(kinds)
+    names = tracked_names(kinds)
+    control = control_run(root / "control", body, names, database_url=database_url())
+    assert control["record"]["status"] == "completed"
+    assert control["record"]["undecided"] == 0
+    cuts = resumable_cuts(control["states"], cap=2)
+    if only_cuts_with_a_later_hold:
+        cuts = [(read, held) for read, held in cuts if any(count for _name, count in held[1 : len(kinds)])]
+    assert cuts
+    for read, held in cuts:
+        seen, seen_counters = cut_and_resume(root / f"cut-{read}", body, names, cut_at=read, fault=fault, database_url=database_url())
+        assert seen == control["record"], (kinds, read, held)
+        assert seen_counters == control["counters"], (kinds, read, held)
+    return [held for _read, held in cuts]
+
+
+def refused_pairs(root: Path) -> dict[tuple[str, str], str]:
+    """The ordered pairs the graph build refuses, each with the build's reason."""
+    refused: dict[tuple[str, str], str] = {}
+    for pair in PAIRS:
+        reason = build_refusal(root / _id(pair), pipeline_body(pair))
+        if reason is not None:
+            refused[pair] = reason
+    return refused
+
+
+def test_the_graph_build_refuses_only_a_correlated_barrier_after_a_row_union(tmp_path: Path) -> None:
+    """Names the pairs the matrix below cannot run, and the trigger an aggregation needs after a row union."""
+    refused = refused_pairs(tmp_path)
+    assert sorted(refused) == [("row_union", "coalesce"), ("row_union", "row_union")]
+    assert all("is downstream of row_union" in reason and "correlated barrier" in reason for reason in refused.values()), refused
+    for kind in sorted(_AGGREGATIONS):
+        reason = build_refusal(tmp_path / f"count-{kind}", pipeline_body(("row_union", kind), count_after_row_union=True))
+        assert reason is not None and "declares a count/timeout/condition trigger" in reason, reason
+
+
+@pytest.mark.parametrize("fault", [False, True], ids=["stop", "fault"])
+@pytest.mark.parametrize("pair", PAIRS, ids=_id)
+def test_every_accepted_pair_resumes_as_the_uninterrupted_run(
+    tmp_path: Path, new_database: NewDatabase, record_property: Callable[[str, object], None], pair: tuple[str, str], fault: bool
+) -> None:
+    if build_refusal(tmp_path / "build", pipeline_body(pair)) is not None:
+        pytest.skip("the graph build refuses this pair; test_the_graph_build_refuses_only_a_correlated_barrier_after_a_row_union names it")
+    states = assert_cuts_resume_as_control(tmp_path, pair, fault=fault, database_url=new_database)
+    record_property("held_states", repr(states))
+    print(f"held states [{_id(pair)}]: {states}")
+    first, second = (kind != "queue" for kind in pair)
+    # A queue holds nothing at a barrier; every other step must be cut while it holds rows.
+    assert not first or any(held[0][1] for held in states), states
+    assert not second or any(held[1][1] for held in states), states
+
+
+TRIPLE = ("passthrough", "passthrough", "transform")
+
+
+@pytest.mark.parametrize("fault", [False, True], ids=["stop", "fault"])
+def test_a_token_held_three_times_resumes_as_the_uninterrupted_run(tmp_path: Path, new_database: NewDatabase, fault: bool) -> None:
+    states = assert_cuts_resume_as_control(tmp_path, TRIPLE, fault=fault, database_url=new_database)
+    # The third step holds rows that two passthrough aggregations (and the buffer) released before it.
+    assert any(held[2][1] for held in states), states
+    assert any(held[1][1] and held[2][1] for held in states), states
+
+
+def _the_last_step_holds_rows(held: Held) -> bool:
+    return held[1][1] > 0
+
+
+@pytest.mark.parametrize("fault", [False, True], ids=["stop", "fault"])
+@pytest.mark.parametrize("pair", [("passthrough", "passthrough"), ("row_union", "passthrough")], ids=_id)
+def test_a_resumed_run_that_is_cut_again_resumes_as_the_uninterrupted_run(
+    tmp_path: Path, new_database: NewDatabase, pair: tuple[str, str], fault: bool
+) -> None:
+    body = pipeline_body(pair)
+    names = tracked_names(pair)
+    control = control_run(tmp_path / "control", body, names, database_url=new_database())
+    # First cut: the buffer still holds every row. Second cut, in the resumed run: the second step holds rows.
+    first_cut = next(read for read, held in resumable_cuts(control["states"]) if held[2][1] == len(DOCS))
+    seen, seen_counters = cut_and_resume(
+        tmp_path / "cut",
+        body,
+        names,
+        cut_at=first_cut,
+        fault=fault,
+        database_url=new_database(),
+        second_cut_when=_the_last_step_holds_rows,
+    )
+    assert seen == control["record"]
+    assert seen_counters == control["counters"]
