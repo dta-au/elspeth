@@ -2507,23 +2507,143 @@ class BarrierRestoreReadModel:
         return frozenset(result)
 
     def find_duplicate_live_buffered_acceptances(self, run_id: str) -> list[tuple[str, int]]:
-        """Run-wide sweep for tokens with more than one live BUFFERED outcome."""
+        """Run-wide sweep for tokens with conflicting live BUFFERED acceptances.
+
+        A passthrough aggregation releases the token it held, so a later
+        aggregation may hold the same token again and a live token legally
+        carries one BUFFERED row per hold. Two rules separate that history
+        from a double write:
+
+        - one row per aggregation node. A token reaches a node once and a
+          retried batch keeps its members' original acceptance rows, so two
+          rows whose batches belong to one node are a duplicate whatever
+          those batches are;
+        - at most one OPEN hold. A hold is settled only by its batch's result
+          receipt: the ``continue_passthrough`` member row that
+          ``complete_aggregation_result`` commits together with the COMPLETED
+          batch, on the acceptance batch or on a retry of it. The token's
+          journal row leaves the barrier only after that commit, so every
+          hold before the latest one has the receipt, and a hold without it
+          still owns the token.
+
+        Returns ``(token_id, conflicting row count)`` in token order.
+        """
         terminal = token_outcomes_table.alias("terminal_outcomes")
         terminal_witness = (
             select(terminal.c.outcome_id)
             .where(terminal.c.token_id == token_outcomes_table.c.token_id)
             .where(terminal.c.run_id == run_id)
             .where(terminal.c.completed == 1)
+            .correlate(token_outcomes_table)
             .exists()
         )
-        query = (
-            select(token_outcomes_table.c.token_id, func.count())
-            .where(token_outcomes_table.c.run_id == run_id)
-            .where(token_outcomes_table.c.completed == 0)
-            .where(token_outcomes_table.c.path == TerminalPath.BUFFERED.value)
-            .where(~terminal_witness)
+        receipt = aggregation_result_members_table
+        holds = token_outcomes_table.outerjoin(
+            batches_table,
+            and_(batches_table.c.batch_id == token_outcomes_table.c.batch_id, batches_table.c.run_id == token_outcomes_table.c.run_id),
+        ).outerjoin(
+            receipt,
+            and_(
+                receipt.c.batch_id == token_outcomes_table.c.batch_id,
+                receipt.c.run_id == token_outcomes_table.c.run_id,
+                receipt.c.token_id == token_outcomes_table.c.token_id,
+                receipt.c.action == AggregationMemberAction.CONTINUE_PASSTHROUGH.value,
+            ),
+        )
+        live = and_(
+            token_outcomes_table.c.run_id == run_id,
+            token_outcomes_table.c.completed == 0,
+            token_outcomes_table.c.path == TerminalPath.BUFFERED.value,
+            ~terminal_witness,
+        )
+        # Every token whose rows are not all at different nodes, or that has
+        # more than one row without a receipt on its own acceptance batch. A
+        # hold settled on a RETRY of its batch has no such receipt either, so
+        # these are suspects; the retry chain decides below.
+        suspect_query = (
+            select(token_outcomes_table.c.token_id)
+            .select_from(holds)
+            .where(live)
             .group_by(token_outcomes_table.c.token_id)
-            .having(func.count() > 1)
+            .having(
+                or_(
+                    func.count() > func.count(batches_table.c.aggregation_node_id.distinct()),
+                    func.count() - func.count(receipt.c.batch_id) > 1,
+                )
+            )
             .order_by(token_outcomes_table.c.token_id)
         )
-        return [(str(row[0]), int(row[1])) for row in self._ops.execute_fetchall(query)]
+        suspects = [str(row.token_id) for row in self._ops.execute_fetchall(suspect_query)]
+        retries_of: dict[str, tuple[str, ...]] = {}
+        duplicates: list[tuple[str, int]] = []
+        for chunk in bind_budget_chunks(suspects):
+            rows_by_token: dict[str, list[tuple[str | None, str | None, bool]]] = {token_id: [] for token_id in chunk}
+            for row in self._ops.execute_fetchall(
+                select(
+                    token_outcomes_table.c.token_id,
+                    token_outcomes_table.c.batch_id,
+                    batches_table.c.aggregation_node_id,
+                    receipt.c.batch_id.label("receipt_batch_id"),
+                )
+                .select_from(holds)
+                .where(live)
+                .where(token_outcomes_table.c.token_id.in_(chunk))
+            ):
+                rows_by_token[str(row.token_id)].append((row.batch_id, row.aggregation_node_id, row.receipt_batch_id is not None))
+            for token_id in chunk:
+                token_rows = rows_by_token[token_id]
+                per_node: dict[str | None, int] = {}
+                for _batch_id, node_id, _settled in token_rows:
+                    per_node[node_id] = per_node.get(node_id, 0) + 1
+                open_rows = [
+                    index
+                    for index, (batch_id, node_id, settled) in enumerate(token_rows)
+                    if not settled
+                    and (
+                        batch_id is None
+                        or node_id is None
+                        or not self._continued_on_a_retry(run_id, token_id, batch_id=batch_id, node_id=node_id, retries_of=retries_of)
+                    )
+                ]
+                conflicting = set(open_rows) if len(open_rows) > 1 else set()
+                conflicting.update(index for index, (_batch_id, node_id, _settled) in enumerate(token_rows) if node_id is None)
+                conflicting.update(index for index, (_batch_id, node_id, _settled) in enumerate(token_rows) if per_node[node_id] > 1)
+                if conflicting:
+                    duplicates.append((token_id, len(conflicting)))
+        return duplicates
+
+    def _continued_on_a_retry(
+        self, run_id: str, token_id: str, *, batch_id: str, node_id: str, retries_of: dict[str, tuple[str, ...]]
+    ) -> bool:
+        """Whether a retry of ``batch_id`` committed a receipt that continued ``token_id``."""
+        if batch_id not in retries_of:
+            chain: list[str] = []
+            ancestor_id = batch_id
+            while True:
+                retry = self._ops.execute_fetchone(
+                    select(batches_table.c.batch_id, batches_table.c.aggregation_node_id)
+                    .where(batches_table.c.retry_of_batch_id == ancestor_id)
+                    .where(batches_table.c.run_id == run_id)
+                )
+                if retry is None:
+                    break
+                if retry.batch_id == batch_id or retry.batch_id in chain or retry.aggregation_node_id != node_id:
+                    raise AuditIntegrityError(
+                        f"aggregation batch {batch_id!r} has a cyclic or wrong-node retry {retry.batch_id!r} — audit corruption"
+                    )
+                chain.append(str(retry.batch_id))
+                ancestor_id = str(retry.batch_id)
+            retries_of[batch_id] = tuple(chain)
+        retry_ids = retries_of[batch_id]
+        if not retry_ids:
+            return False
+        return (
+            self._ops.execute_fetchone(
+                select(aggregation_result_members_table.c.batch_id)
+                .where(aggregation_result_members_table.c.batch_id.in_(retry_ids))
+                .where(aggregation_result_members_table.c.run_id == run_id)
+                .where(aggregation_result_members_table.c.token_id == token_id)
+                .where(aggregation_result_members_table.c.action == AggregationMemberAction.CONTINUE_PASSTHROUGH.value)
+            )
+            is not None
+        )

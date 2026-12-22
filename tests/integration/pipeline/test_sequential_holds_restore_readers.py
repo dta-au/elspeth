@@ -1,0 +1,224 @@
+"""What the restore readers make of a token that was held more than once.
+
+A passthrough aggregation releases the token it held, so a later aggregation
+can hold the same token again and the token then carries one non-completed
+BUFFERED outcome per hold. Each test stops a run of several rows while a later
+step holds some of them and asks one reader of the stopped run's durable
+state. The corrupt histories are written beside the legal ones, on some of the
+held tokens only.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+from sqlalchemy import insert, select, update
+
+from elspeth.contracts.enums import AggregationMemberAction, BatchStatus, TerminalPath
+from elspeth.contracts.errors import AuditIntegrityError, GracefulShutdownError
+from elspeth.contracts.scheduler import TokenWorkStatus
+from elspeth.core.checkpoint import RecoveryManager
+from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.landscape.schema import (
+    aggregation_result_members_table,
+    batches_table,
+    nodes_table,
+    runs_table,
+    token_outcomes_table,
+    token_work_items_table,
+)
+from tests.integration.pipeline.test_sequential_holds_resume import CutAtRead, NewDatabase, build, pipeline_body, run, step_names
+
+
+@pytest.fixture
+def new_database() -> NewDatabase:
+    """A database URL for each run of a test; None is a SQLite file beside the run's own files.
+
+    The PostgreSQL twin of the resume module runs the same tests with its own fixture of this name.
+    """
+    return lambda: None
+
+
+THREE_PASSTHROUGH = ("passthrough", "passthrough", "passthrough")
+
+
+def _stopped_with_the_second_step_holding(
+    root: Path, kinds: tuple[str, ...], database_url: NewDatabase
+) -> tuple[dict[str, Any], str, list[str]]:
+    """Stop a run once its second step has recorded several holds; return it, its run id and the held token ids."""
+    names = step_names(kinds)
+    env = build(root, pipeline_body(kinds), database_url=database_url())
+
+    def adopted_by_the_second_step() -> list[str]:
+        with env["db"].connection() as conn:
+            return [
+                str(token_id)
+                for token_id, key in conn.execute(
+                    select(token_work_items_table.c.token_id, token_work_items_table.c.barrier_key)
+                    .where(token_work_items_table.c.status == TokenWorkStatus.BLOCKED.value)
+                    .where(token_work_items_table.c.barrier_adopted_epoch.is_not(None))
+                    .order_by(token_work_items_table.c.token_id)
+                )
+                if key is not None and names[1] in key
+            ]
+
+    signal = CutAtRead(env, names, cut_when=lambda _held: len(adopted_by_the_second_step()) >= 2)
+    with pytest.raises(GracefulShutdownError):
+        run(env, signal)
+    assert signal.cut_state is not None
+    with env["db"].connection() as conn:
+        run_id = str(conn.execute(select(runs_table.c.run_id)).scalar_one())
+    held = adopted_by_the_second_step()
+    assert len(held) >= 2
+    return env, run_id, held
+
+
+def _node_id(env: dict[str, Any], step: str) -> str:
+    with env["db"].connection() as conn:
+        (node_id,) = (str(node) for (node,) in conn.execute(select(nodes_table.c.node_id)) if step in str(node))
+    return node_id
+
+
+def _buffered_rows(env: dict[str, Any], token_id: str) -> list[Any]:
+    """A token's BUFFERED rows with their aggregation node, in pipeline order (node ids carry the step names)."""
+    with env["db"].connection() as conn:
+        rows = conn.execute(
+            select(token_outcomes_table, batches_table.c.aggregation_node_id)
+            .join(batches_table, batches_table.c.batch_id == token_outcomes_table.c.batch_id)
+            .where(token_outcomes_table.c.token_id == token_id)
+            .where(token_outcomes_table.c.path == TerminalPath.BUFFERED.value)
+        ).all()
+    order = ("eof_buffer", "passthrough_1", "passthrough_2", "passthrough_3")
+    return sorted(
+        rows, key=lambda row: (next(index for index, step in enumerate(order) if step in row.aggregation_node_id), row.outcome_id)
+    )
+
+
+def _add_buffered_row(env: dict[str, Any], run_id: str, token_id: str, batch_id: str) -> None:
+    with env["db"].engine.begin() as conn:
+        template = conn.execute(
+            select(token_outcomes_table.c.recorded_at).where(token_outcomes_table.c.token_id == token_id).limit(1)
+        ).scalar_one()
+        conn.execute(
+            insert(token_outcomes_table).values(
+                outcome_id=f"out_extra_{token_id[:8]}_{batch_id[:8]}",
+                run_id=run_id,
+                token_id=token_id,
+                outcome=None,
+                path=TerminalPath.BUFFERED.value,
+                completed=0,
+                recorded_at=template,
+                batch_id=batch_id,
+            )
+        )
+
+
+def _add_draft_batch(env: dict[str, Any], run_id: str, node_id: str, token_id: str) -> str:
+    with env["db"].engine.begin() as conn:
+        created_at = conn.execute(select(batches_table.c.created_at).limit(1)).scalar_one()
+        batch_id = f"extra_batch_{node_id[-8:]}_{token_id[:8]}"
+        conn.execute(
+            insert(batches_table).values(
+                batch_id=batch_id,
+                run_id=run_id,
+                aggregation_node_id=node_id,
+                attempt=0,
+                status=BatchStatus.DRAFT.value,
+                created_at=created_at,
+            )
+        )
+    return batch_id
+
+
+def _second_acceptance(env: dict[str, Any], run_id: str, token_id: str, how: str) -> None:
+    """Write the acceptance a double write would leave for a token that is legally held twice."""
+    _buffer, first, second = _buffered_rows(env, token_id)
+    if how == "same-batch":
+        _add_buffered_row(env, run_id, token_id, str(second.batch_id))
+    elif how == "another-batch-of-the-same-step":
+        _add_buffered_row(env, run_id, token_id, _add_draft_batch(env, run_id, str(second.aggregation_node_id), token_id))
+    elif how == "open-batch-of-a-later-step":
+        _add_buffered_row(env, run_id, token_id, _add_draft_batch(env, run_id, _node_id(env, "passthrough_3"), token_id))
+    elif how == "settled-batch-again":
+        _add_buffered_row(env, run_id, token_id, str(first.batch_id))
+    elif how == "release-receipt-is-not-a-continue":
+        # The first step's receipt no longer says the token went on: that hold is open again.
+        with env["db"].engine.begin() as conn:
+            changed = conn.execute(
+                update(aggregation_result_members_table)
+                .where(aggregation_result_members_table.c.token_id == token_id)
+                .where(aggregation_result_members_table.c.batch_id == first.batch_id)
+                .values(action=AggregationMemberAction.DROP_FILTERED.value)
+            )
+        assert changed.rowcount == 1
+    else:
+        raise AssertionError(how)
+
+
+def _holds(env: dict[str, Any], token_id: str) -> tuple[Any, Any, Any]:
+    """The acceptances of the buffer, the first step and the second step for one held token."""
+    buffer, first, second = _buffered_rows(env, token_id)
+    assert len({buffer.aggregation_node_id, first.aggregation_node_id, second.aggregation_node_id}) == 3
+    assert second.aggregation_node_id == _node_id(env, "passthrough_2")
+    return buffer, first, second
+
+
+def test_two_holds_of_one_token_in_a_row_are_not_a_duplicate_acceptance(tmp_path: Path, new_database: NewDatabase) -> None:
+    env, run_id, held = _stopped_with_the_second_step_holding(tmp_path, THREE_PASSTHROUGH, new_database)
+    try:
+        for token_id in held:
+            buffer, first, _second = _holds(env, token_id)
+            with env["db"].connection() as conn:
+                settled = conn.execute(
+                    select(aggregation_result_members_table.c.batch_id, aggregation_result_members_table.c.action).where(
+                        aggregation_result_members_table.c.token_id == token_id
+                    )
+                ).all()
+            # Only the holds before the open one have their release receipt.
+            assert sorted(settled) == sorted([(buffer.batch_id, "continue_passthrough"), (first.batch_id, "continue_passthrough")])
+        assert RecorderFactory(env["db"]).barrier_restore.find_duplicate_live_buffered_acceptances(run_id) == []
+    finally:
+        env["db"].close()
+
+
+@pytest.mark.parametrize(
+    "how",
+    [
+        "same-batch",
+        "another-batch-of-the-same-step",
+        "open-batch-of-a-later-step",
+        "settled-batch-again",
+        "release-receipt-is-not-a-continue",
+    ],
+)
+def test_a_double_write_beside_a_settled_hold_is_still_a_duplicate_acceptance(tmp_path: Path, new_database: NewDatabase, how: str) -> None:
+    """Settled holds excuse neither a second row in one step nor a second open hold elsewhere.
+
+    Each corrupted token then has four rows: two settled holds and two more,
+    of which ``open-batch-of-a-later-step`` is two open holds in different
+    batches of different steps.
+    """
+    env, run_id, held = _stopped_with_the_second_step_holding(tmp_path, THREE_PASSTHROUGH, new_database)
+    try:
+        reads = RecorderFactory(env["db"]).barrier_restore
+        assert reads.find_duplicate_live_buffered_acceptances(run_id) == []
+        # Two of the held tokens get the extra acceptance; every other held token stays legal.
+        corrupted = sorted(held[:2])
+        assert len(held) > len(corrupted) or len(held) == 2
+        for token_id in corrupted:
+            _second_acceptance(env, run_id, token_id, how)
+            assert len(_buffered_rows(env, token_id)) == (3 if how == "release-receipt-is-not-a-continue" else 4)
+        assert reads.find_duplicate_live_buffered_acceptances(run_id) == [(token_id, 2) for token_id in corrupted]
+        recovery = RecoveryManager(env["db"], env["checkpoints"])
+        with pytest.raises(AuditIntegrityError, match="duplicate live BUFFERED acceptances"):
+            env["orchestrator"].resume(
+                resume_point=recovery.get_resume_point(run_id, env["graph"]),
+                config=env["config"],
+                graph=env["graph"],
+                settings=env["settings"],
+                payload_store=env["payload_store"],
+            )
+    finally:
+        env["db"].close()
