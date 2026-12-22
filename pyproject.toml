@@ -497,6 +497,10 @@ strict_markers = true
 strict_config = true
 testpaths = ["tests"]
 pythonpath = ["src", "elspeth-lints/src"]
+# Keep `tmp_path` only for tests that fail. The default, "all", keeps every
+# passing test's databases whenever one test in the run fails: over 20 GiB for
+# a full run. A failure in setup or teardown alone does not keep its directory.
+tmp_path_retention_policy = "failed"
 addopts = [
     "-ra",
     "-m", "not slow and not stress and not performance and not testcontainer and not live_provider and not timing_sensitive",  # Remote-provider evidence is separately operator-gated
