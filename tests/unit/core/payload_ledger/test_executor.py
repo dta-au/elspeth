@@ -245,6 +245,17 @@ def _connected(db: LandscapeDB, tmp_path: Path, *, outputs: int = 2) -> tuple[Pa
     return store.binding, tuple(sorted(refs)), cutoff
 
 
+@contextmanager
+def _killed(target: type, name: str) -> Iterator[None]:
+    """End the process at this call. Nothing is joined, certified or closed afterwards."""
+    with (
+        patch.object(target, name, autospec=True, side_effect=KeyboardInterrupt),
+        patch.object(executor._Batch, "_finish_after_yield", autospec=True),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        yield
+
+
 @pytest.mark.parametrize("primary_kind", [OSError, AuditIntegrityError, KeyboardInterrupt])
 @pytest.mark.parametrize("cleanup_kind", [RuntimeError, AuditIntegrityError])
 def test_purge_preserves_failure_identity_and_reports_failed_cleanup(

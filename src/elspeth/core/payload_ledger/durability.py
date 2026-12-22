@@ -34,6 +34,10 @@ class PayloadCommitUnknown(PayloadDurabilityError):
     """A stable commit was attempted but its operation is unconfirmed."""
 
 
+class PayloadRemovalRefused(PayloadDurabilityError):
+    """The server accepts runs, but a payload removal on it could not be confirmed after a failover."""
+
+
 class _CommitRoute(Enum):
     SQLITE_FULL = auto()
     POSTGRES_LOCAL = auto()
@@ -130,9 +134,9 @@ def require_removal_route(conn: Connection) -> None:
         return
     settings = conn.exec_driver_sql(POSTGRES_DURABILITY_SQL).one()
     if require_postgres_route(*settings) is _CommitRoute.POSTGRES_LOCAL and settings[3]:
-        raise PayloadDurabilityError(
+        raise PayloadRemovalRefused(
             "Payload removal is refused while the Landscape database has synchronous standbys: synchronous_standby_names=set "
-            f"(required: empty). Runs are not affected. {_observed(*settings)} {_GUIDANCE}"
+            f"(required: empty). {_observed(*settings)} {_GUIDANCE}"
         )
 
 

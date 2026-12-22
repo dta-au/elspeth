@@ -29750,7 +29750,7 @@ def _retirement_writer_is_proven(units: tuple[SourceUnit, ...]) -> bool:
         return False
     executor = next(u for u in selected if u.path == _PAYLOAD_EXECUTOR_PATH)
     if hashlib.sha256(_registry_executable_ast(executor.source).encode()).hexdigest() != (
-        "2c84f39b7ed85a5e3050231caa2866eeb82f990e87b5adc68adf3b85afd09eac"
+        "a68a9b796d77ac75d02f151b54a661dcd04aaee73728bc09a6933c8f8ee84fac"
     ):
         return False
     if any(stable_ast_dump(u.tree) != stable_ast_dump(ast.parse(u.source)) for u in selected):

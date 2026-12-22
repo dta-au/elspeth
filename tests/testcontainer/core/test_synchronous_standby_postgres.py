@@ -23,8 +23,10 @@ from tests.unit.core.payload_ledger.test_arbitration import purge
 from tests.unit.core.payload_ledger.test_effects import _local
 from tests.unit.core.payload_ledger.test_executor import (
     _attestation,
+    _connected,
     _execute,
     _file,
+    _killed,
     _orphan,
     _outstanding,
     _reconcile,
@@ -139,6 +141,30 @@ def test_removal_command_refuses_before_it_changes_the_ledger(servers: _Pair, le
     assert _counts(ledger_db) == before and _file(binding, key).read_bytes() == b"content"
     result = _execute(ledger_db, binding) if command == "purge" else _reconcile(ledger_db, binding, (key,))
     assert result.physical_removals == 1 and not _file(binding, key).exists()
+
+
+@pytest.mark.parametrize("command", ["purge", "reconcile"])
+def test_a_refused_command_gives_back_the_content_a_run_writes(
+    servers: _Pair, ledger_db: LandscapeDB, tmp_path: Path, command: str
+) -> None:
+    """An interrupted removal reserved a whole group. The standby is named before anyone finishes it."""
+    binding, keys, cutoff = _connected(ledger_db, tmp_path)
+    content = {key: _file(binding, key).read_bytes() for key in keys}
+    with _killed(effects.PayloadIssuer, "issue"):
+        _execute(ledger_db, binding, cutoff=cutoff)
+    _require(servers, ledger_db)
+    try:
+        with patch.object(os, "unlink", wraps=os.unlink) as unlink, pytest.raises(PayloadDurabilityError, match=_REFUSED):
+            _execute(ledger_db, binding, cutoff=cutoff) if command == "purge" else _reconcile(ledger_db, binding, ())
+        unlink.assert_not_called()
+        store = active_run_payload(ledger_db, tmp_path / "payload", "later")
+        assert {store.store(payload): payload for payload in content.values()} == content
+        assert _names(ledger_db) == "*"
+    finally:
+        servers.standby_required(False)
+    _await(lambda: _names(ledger_db) == "", "Landscape connection missed the reload")
+    assert _execute(ledger_db, binding).physical_removals == 0
+    assert {key: _file(binding, key).read_bytes() for key in keys} == content
 
 
 @pytest.mark.parametrize("reconcile", [False, True])

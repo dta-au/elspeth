@@ -610,7 +610,18 @@ def _discrepancy(conn: Connection, binding: PayloadBinding, plan: ClosurePlan, r
     return _withdraw(plan)
 
 
-def _release(conn: Connection, plan: ClosurePlan, limit: int) -> ClosurePlan:
+def withdraw_closure_on(conn: Connection, binding: PayloadBinding, plan: ClosurePlan) -> ClosurePlan:
+    """Stop a closure before full admission. Its reservations are given back page by page."""
+    _locked(conn, binding, plan)
+    if plan.state not in (PayloadWorkState.DISCOVERING, PayloadWorkState.FROZEN, PayloadWorkState.APPROVED):
+        raise PayloadClosureError("Expected a closure before full admission")
+    with conn.begin_nested():
+        return _save(conn, plan, _withdraw(plan))
+
+
+def _release(conn: Connection, binding: PayloadBinding, plan: ClosurePlan, limit: int) -> ClosurePlan:
+    from elspeth.core.payload_ledger.issuance import return_page_on
+
     remaining = limit
     for state in (PayloadMemberState.FROZEN, PayloadMemberState.VERIFIED, PayloadMemberState.DISCOVERED, PayloadMemberState.QUEUED):
         page = _member_page(conn, plan, state, remaining + 1)
@@ -619,8 +630,43 @@ def _release(conn: Connection, plan: ClosurePlan, limit: int) -> ClosurePlan:
         if len(page) > remaining:
             return plan
         remaining -= len(page)
+    if remaining:
+        return_page_on(conn, binding, work_id=plan.work_id, verified=frozenset(), limit=remaining)
     if _member_page(conn, plan, PayloadMemberState.RESERVED, 1):
-        raise PayloadClosureError("A reserved closure cannot be withdrawn")
+        return plan
+    _unassign_seed(conn, plan)
+    return replace(plan, state=PayloadWorkState.WITHDRAWN)
+
+
+def returning_on(conn: Connection, plan: ClosurePlan) -> bool:
+    """A released member of an admitted closure shows an interrupted return. It can only continue."""
+    return plan.state is PayloadWorkState.ADMITTED and bool(_member_page(conn, plan, PayloadMemberState.RELEASED, 1))
+
+
+def return_closure_on(conn: Connection, binding: PayloadBinding, plan: ClosurePlan, *, verified: frozenset[str], limit: int) -> ClosurePlan:
+    """Give back one page of a fully admitted closure which removed nothing.
+
+    An admitted singleton ends WITHDRAWN. The work table allows an admitted
+    group to end only as COMPLETE: its released members, returned reservations
+    and return decisions record that no content was removed.
+    """
+    from elspeth.core.payload_ledger.issuance import return_page_on
+
+    _page(limit)
+    _locked(conn, binding, plan)
+    if plan.state is not PayloadWorkState.ADMITTED:
+        raise PayloadClosureError("Expected a fully admitted closure")
+    with conn.begin_nested():
+        return_page_on(conn, binding, work_id=plan.work_id, verified=verified, limit=limit)
+        updated = plan
+        if not _member_page(conn, plan, PayloadMemberState.RESERVED, 1):
+            _unassign_seed(conn, plan)
+            updated = replace(plan, state=PayloadWorkState.WITHDRAWN if plan.member_count == 1 else PayloadWorkState.COMPLETE)
+        return _save(conn, plan, updated)
+
+
+def _unassign_seed(conn: Connection, plan: ClosurePlan) -> None:
+    """Make the nominated retirement due again for a later purge."""
     if plan.kind is PayloadWorkKind.PURGE:
         r = retirements.c
         assigned = (
@@ -641,7 +687,6 @@ def _release(conn: Connection, plan: ClosurePlan, limit: int) -> ClosurePlan:
             != 1
         ):
             raise PayloadClosureError("Missing closure retirement during withdrawal")
-    return replace(plan, state=PayloadWorkState.WITHDRAWN)
 
 
 def _reachable(conn: Connection, plan: ClosurePlan, row: RowMapping) -> bool:
@@ -888,7 +933,7 @@ def advance_closure_on(conn: Connection, binding: PayloadBinding, plan: ClosureP
         elif plan.state is PayloadWorkState.FROZEN:
             updated = _verify(conn, binding, plan, limit)
         elif plan.state is PayloadWorkState.WITHDRAWING:
-            updated = _release(conn, plan, limit)
+            updated = _release(conn, binding, plan, limit)
         else:
             raise PayloadClosureError("Expected a closure in preparation or withdrawal")
         return _save(conn, plan, updated)

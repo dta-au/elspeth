@@ -104,8 +104,25 @@ failover, check the last runs in the audit before you repeat their work.
 
 **Payload removal.** On PostgreSQL, purge refuses to start while
 `synchronous_standby_names` is set, because a removed file cannot be restored
-if a failover loses the record of its removal. Runs are not affected. On
-Aurora the setting has no effect on purge.
+if a failover loses the record of its removal. On Aurora the setting has no
+effect on purge.
+
+An unfinished purge keeps content reserved. A run that writes the same bytes
+is then refused and ends as failed. Finish a pending purge before you set
+standby names. If the names are already set, start purge once: before it
+refuses, it gives the reserved content back and removes nothing. The message
+says whether that is complete. Repeat the command if it says so.
+
+Some content cannot be given back: another part of its group was already
+removed, the result of a removal is not known, or its file is missing or
+changed after an earlier attempt. The message then counts the payloads that
+stay held. To release them:
+
+1. Empty `synchronous_standby_names` and reload the server.
+2. Repeat purge until it exits 0. See
+   [Interpret progress and retry](#interpret-progress-and-retry) for a removal
+   whose result is not known and for quarantined content.
+3. Set the standby names again.
 
 ## Payload Retention
 

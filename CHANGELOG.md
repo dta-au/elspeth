@@ -36,7 +36,9 @@ or an image.
   `landscape_commit_route`; update automation that expects an exact list of
   checks. A commit is durable on the primary only: after a failover to a
   standby, synchronous or not, recent commits can be missing. On PostgreSQL,
-  payload purge is refused while `synchronous_standby_names` is set. See
+  payload purge is refused while `synchronous_standby_names` is set. Finish a
+  pending purge before you set the names, because content it reserved refuses
+  the runs that write the same bytes. See
   [Commit requirements](docs/runbooks/database-maintenance.md#commit-requirements).
 - **Expect the Composer MCP server to keep running past a damaged session.**
   The server used to refuse every call after one session's stored data

@@ -33,7 +33,16 @@ from elspeth.core.payload_ledger.arbitration import ArbitrationScope
 from elspeth.core.payload_ledger.attempts import attempt_disposition_complete
 from elspeth.core.payload_ledger.binding import PayloadBindingError
 from elspeth.core.payload_ledger.durability import durable_transaction, require_removal_route
-from elspeth.core.payload_ledger.files import _check_directory, _check_root, _check_shard, _open_entry
+from elspeth.core.payload_ledger.files import (
+    PayloadUnavailableError,
+    _check_directory,
+    _check_root,
+    _check_shard,
+    _open_entry,
+    _regular_file,
+    _still_verified,
+    _verify_bytes,
+)
 from elspeth.core.payload_ledger.issuance import Issuance, PurgeEpoch, Reservation
 from elspeth.core.payload_ledger.liveness import LockMode
 from elspeth.core.payload_ledger.provisioning import IDENTITY_RECORD_NAME, LOCK_NAME, _open_root, _owned_fd
@@ -84,6 +93,23 @@ def _shard(root_fd: int, prefix: str) -> Iterator[int]:
         _check_shard(root_fd, prefix, shard_fd)
         yield shard_fd
         _check_shard(root_fd, prefix, shard_fd)
+
+
+def file_verified(scope: ArbitrationScope, sha256: str) -> bool:
+    """Read the whole canonical file. Under exclusive arbitration no other purge can remove it afterwards."""
+    _require_exclusive(scope)
+    with _root(scope.binding) as root_fd:
+        try:
+            with _shard(root_fd, sha256[:2]) as shard_fd:
+                fd = _open_entry(shard_fd, sha256)
+                with _owned_fd(fd):
+                    info = _regular_file(fd)
+                    _verify_bytes(fd, sha256)
+                    verified = _still_verified(shard_fd, sha256, info)
+        except (OSError, IntegrityError, PayloadUnavailableError):
+            return False
+    _require_exclusive(scope)
+    return verified
 
 
 def _regular(info: os.stat_result) -> bool:
