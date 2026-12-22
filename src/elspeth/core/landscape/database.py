@@ -4,6 +4,7 @@ Handles SQLite (development) and PostgreSQL (production) backends
 with appropriate settings for each.
 """
 
+import logging
 import os
 import re
 import sqlite3
@@ -12,6 +13,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from enum import Enum
 from pathlib import Path
+from time import monotonic
 from types import MappingProxyType
 from typing import Any, Literal, NewType, Self, cast
 from urllib.parse import quote
@@ -20,15 +22,18 @@ from weakref import WeakKeyDictionary
 from sqlalchemy import Connection, create_engine, event, text
 from sqlalchemy.engine import URL, Dialect, Engine
 from sqlalchemy.engine.reflection import Inspector
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.pool import StaticPool
 from sqlalchemy.schema import CreateIndex
 
+from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
 from elspeth.contracts.database_url import InvalidDatabaseURL, parse_database_url
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.contracts.url import SQLITE_CONNECT_PARAMS, SQLiteArguments, _scrub_database_query, require_sqlite_filename
 from elspeth.core.landscape.journal import LandscapeJournal
 from elspeth.core.landscape.lease_deadlines import install_deadline_guard
+from elspeth.core.landscape.refused_sessions import report_refused_sessions
 from elspeth.core.landscape.schema import SQLITE_SCHEMA_EPOCH, metadata, schema_identity_table
 from elspeth.core.landscape.transaction_ownership import install_transaction_ownership
 from elspeth.core.schema_identity import (
@@ -133,6 +138,11 @@ _SQLITE_PRAGMA_INVARIANTS_MEMORY: tuple[tuple[str, str], ...] = (
     ("foreign_keys", "1"),
     ("busy_timeout", "5000"),
 )
+
+
+logger = logging.getLogger(__name__)
+
+_SQLITE_STANDING_BUSY_MS = int(dict(_SQLITE_PRAGMA_INVARIANTS_FILE)["busy_timeout"])
 
 
 def _install_commit_guards(engine: Engine) -> None:
@@ -336,6 +346,40 @@ def _begin_sqlite_write(conn: Connection, timeout_ms: Callable[[], int]) -> Iter
             yield
 
 
+def _sqlite_begin_refusals(conn: Connection) -> tuple[type[Exception], ...]:
+    """The errors a refused BEGIN can arrive as. The optional SQLCipher driver's own pass through unwrapped."""
+    if conn.dialect.name != "sqlite" or isinstance(conn.connection.driver_connection, sqlite3.Connection):
+        return (OperationalError,)
+    import sqlcipher3
+
+    return (OperationalError, sqlcipher3.OperationalError)
+
+
+def _sqlite_write_lock_busy(exc: Exception) -> bool:
+    """Whether SQLite refused ``BEGIN IMMEDIATE`` because another connection holds the write lock."""
+    if not isinstance(exc, OperationalError):
+        # SQLCipher's own error, from the BEGIN that the begin listener issued.
+        return exc.args == ("database is locked",)
+    if exc.statement != "BEGIN IMMEDIATE" or not isinstance(exc.orig, sqlite3.Error):
+        return False
+    # A plain SQLITE_LOCKED is a conflict inside one connection, which no wait resolves.
+    code = sqlite_result_code(exc.orig)
+    return code & 0xFF == sqlite3.SQLITE_BUSY or code == sqlite3.SQLITE_LOCKED_SHAREDCACHE
+
+
+def sqlite_result_code(exc: sqlite3.Error) -> int:
+    """The SQLite result code, or SQLITE_OK for an error that Python's own checks raised without one."""
+    attributes = vars(exc)
+    return int(attributes["sqlite_errorcode"]) if "sqlite_errorcode" in attributes else sqlite3.SQLITE_OK
+
+
+def sqlite_standing_wait(engine: Engine) -> Callable[[], int] | None:
+    """For a writer that must fail fast: one request for the write lock, with the connection's standing timeout."""
+    if engine.dialect.name != "sqlite":
+        return None
+    return lambda: _SQLITE_STANDING_BUSY_MS
+
+
 @contextmanager
 def begin_write(engine: Engine, *, sqlite_busy_timeout_ms: Callable[[], int] | None = None) -> Iterator[Connection]:
     """Drop-in replacement for ``engine.begin()`` that carries write intent.
@@ -345,10 +389,13 @@ def begin_write(engine: Engine, *, sqlite_busy_timeout_ms: Callable[[], int] | N
     read-then-write transactions cannot abort with the non-retryable
     ``SQLITE_BUSY_SNAPSHOT`` (the lock is held from transaction start, so the
     snapshot can never go stale under a concurrent writer).  Under contention
-    the BEGIN itself polls for up to ``busy_timeout`` (5000 ms) before raising
-    a retryable ``OperationalError`` ("database is locked"). A bounded SQLite
-    writer can supply its remaining lock budget after checkout. The driver
-    timeout is restored after commit, rollback or a failed BEGIN.
+    the BEGIN itself polls for up to ``busy_timeout`` (5000 ms). A busy BEGIN
+    has run no statement of the caller's unit, so it is asked again, for up to
+    the run liveness window, before the ``OperationalError`` ("database is
+    locked") is raised. A fence verified after BEGIN still refuses a writer
+    that waited past its authority. A bounded SQLite writer can supply its own
+    lock budget after checkout and then gets one request. The driver timeout
+    is restored after commit, rollback or a failed BEGIN.
 
     Commit/rollback semantics are identical to ``engine.begin()``: commit on
     successful block exit, rollback on exception.  On non-SQLite engines the
@@ -359,10 +406,41 @@ def begin_write(engine: Engine, *, sqlite_busy_timeout_ms: Callable[[], int] | N
     (e.g. ``TokenSchedulerRepository``); LandscapeDB holders should prefer
     :meth:`LandscapeDB.write_connection`.
     """
-    with _maybe_serialize_shared_connection(engine), engine.connect() as conn:
-        conn.execution_options(**{WRITE_INTENT_OPTION: True})
-        with conn.begin() if sqlite_busy_timeout_ms is None else _begin_sqlite_write(conn, sqlite_busy_timeout_ms):
-            yield conn
+    started = monotonic()
+    told = False
+    while True:
+        with _maybe_serialize_shared_connection(engine), engine.connect() as conn:
+            conn.execution_options(**{WRITE_INTENT_OPTION: True})
+            if sqlite_busy_timeout_ms is not None:
+                with _begin_sqlite_write(conn, sqlite_busy_timeout_ms):
+                    yield conn
+                return
+            refusals = _sqlite_begin_refusals(conn)
+            try:
+                transaction = conn.begin()
+            except refusals as exc:
+                if not _sqlite_write_lock_busy(exc):
+                    raise
+                waited = monotonic() - started
+                if waited < DEFAULT_RUN_LIVENESS_WINDOW_SECONDS:
+                    # Nothing of the caller's unit has run. Ask again on a
+                    # new checkout; each request waits the standing timeout.
+                    if not told:
+                        told = True
+                        logger.warning(
+                            "A Landscape write is waiting for the SQLite write lock. It asks again for up to %d s.",
+                            DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
+                        )
+                    continue
+                exc.add_note(
+                    f"Waited {waited:.0f} s for the SQLite write lock of the Landscape database, the run liveness window. "
+                    "Nothing was written. Check for another process that holds a write transaction open, "
+                    "or for storage that is slow to complete a commit, then resume the run."
+                )
+                raise
+            with transaction:
+                yield conn
+            return
 
 
 # Required columns that have been added since initial schema.
@@ -1705,6 +1783,7 @@ class LandscapeDB:
                 **engine_kwargs,
             )
         install_transaction_ownership(self._engine)
+        report_refused_sessions(self._engine)
         if self._passphrase is not None or self.connection_string.startswith("sqlite"):
             LandscapeDB._configure_sqlite(self._engine)
         if self._journal is not None:
@@ -2744,6 +2823,7 @@ class LandscapeDB:
 
         try:
             install_transaction_ownership(engine)
+            report_refused_sessions(engine)
             # SQLite-specific configuration
             if passphrase is not None or parsed.get_backend_name() == "sqlite":
                 cls._configure_sqlite(engine, read_only=read_only)

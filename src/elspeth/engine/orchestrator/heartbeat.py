@@ -26,17 +26,20 @@ communicates through :class:`threading.Event` flags:
 
 Design invariants enforced here:
 
-- **BUSY = liveness-unknown** — a heartbeat ``OperationalError`` whose DBAPI
-  evidence is SQLite write-lock contention or PostgreSQL lock/deadlock
-  SQLSTATE (``_is_lock_contention``), or a
+- **BUSY = liveness-unknown** — a beat that the database did not answer
+  (``HeartbeatUnansweredError``: a held lock, the beat's own statement limit,
+  a lost connection or a session the server refused to open), or a
   rolled-back lease deadline rejection (``LeaseDeadlineExpiredError``), is
   logged at DEBUG and counted toward the ``heartbeat_degraded`` threshold
-  ``k``; the thread never sets the latch on either. An ``OperationalError``
-  that is NOT contention (unable to open the database file, disk I/O error, a
-  readonly database) is an audit-store failure carrying no liveness evidence,
-  and latches like any other non-contention failure.
+  ``k``; the thread never sets the latch on either. The repository decides,
+  by the payload ledger's rules, so the two cannot drift apart. The seat still
+  lapses at its deadline in database time, however many beats go unanswered,
+  and every write is fenced. Any other database error (unable to open the
+  database file, disk I/O error, a readonly database, a refused credential, a
+  statement cancelled by a user) is an audit-store failure carrying no
+  liveness evidence, and latches like any other failure.
 - **Never self-terminate on DB errors** — the per-tick try/except contains
-  contention and continues looping; every other error latches a fatal failure
+  an unanswered beat and continues looping; every other error latches a fatal failure
   for the drain thread. A failure of the thread's own clock or diagnostic
   channel also latches a fatal cause before the thread exits. Tier-1 integrity errors
   (e.g. a vanished ``run_workers`` row) are corruption, not contention — they
@@ -64,8 +67,6 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Protocol
 
-from sqlalchemy.exc import OperationalError
-
 # Module import (not a from-import of TIER_1_ERRORS): the tuple is lazily
 # materialized via PEP 562 __getattr__, so only live attribute access sees
 # late registrations — a from-import would snapshot a stale/empty tuple.
@@ -77,58 +78,17 @@ from elspeth.contracts.coordination import (
     WorkerMembershipLost,
     WorkerMembershipToken,
 )
-from elspeth.contracts.errors import RunWorkerEvictedError
+from elspeth.contracts.errors import HeartbeatUnansweredError, RunWorkerEvictedError
 from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
 
 __all__ = ["RunHeartbeatThread"]
 
 logger = logging.getLogger(__name__)
 
-# After this many consecutive BUSY failures (DB error ticks) the thread emits
+# After this many consecutive BUSY failures (unanswered beats) the thread emits
 # a ``heartbeat_degraded`` coordination event so a later eviction is
 # diagnosable as "could not reach the DB" rather than "process died".
 _DEFAULT_DEGRADED_THRESHOLD: int = 3
-
-
-def _is_lock_contention(exc: OperationalError) -> bool:
-    """Recognize SQLite busy/locked and PostgreSQL lock/deadlock contention.
-
-    PostgreSQL's DBAPI SQLSTATE is authoritative independently of diagnostic
-    text. Lock-not-available and deadlock-victim errors roll back the tick;
-    query cancellation (57014) proves no lock contention and remains fatal.
-    The optional psycopg drivers expose different foreign exception fields,
-    admitted here without requiring either driver on SQLite installations.
-
-    ``begin_write`` takes the WAL write lock at BEGIN IMMEDIATE and raises
-    ``OperationalError("database is locked")`` after the 5000 ms busy_timeout
-    poll; SQLITE_LOCKED renders as "database table is locked". Both driver
-    messages end in "is locked" and neither says anything about this worker's
-    liveness, which is what makes the BUSY = liveness-unknown arm legitimate.
-
-    The message is read from the DBAPI exception (``exc.orig``), never from
-    ``str(exc)``: SQLAlchemy's rendering appends ``[SQL: <statement>]``, so a
-    statement that merely mentions a lock would read as contention. An
-    ``OperationalError`` carrying no DBAPI exception at all proves nothing
-    about contention and is reported as non-contention — this predicate gates
-    a fatal latch, so its unknown case must fail closed.
-
-    PostgreSQL's shorter lock timeout fires before its statement timeout so
-    the server reports the specific lock SQLSTATE. Statement timeouts and
-    explicit query cancellation remain fatal database failures.
-
-    Every other ``OperationalError`` — unable to open the database file, disk
-    I/O error, a readonly database — is an audit-store failure rather than
-    contention, and the heartbeat must not silently count it as a busy tick.
-    """
-    origin = exc.orig
-    if origin is None:
-        return False
-    sqlstate = getattr(origin, "sqlstate", None)
-    if sqlstate is None:
-        sqlstate = getattr(origin, "pgcode", None)
-    if sqlstate is not None:
-        return type(sqlstate) is str and sqlstate in {"55P03", "40P01"}
-    return "is locked" in str(origin).lower()
 
 
 class _HeartbeatRepository(Protocol):
@@ -405,14 +365,13 @@ class RunHeartbeatThread:
            vanished registry row) → corruption, not contention: latch the
            exception for ``check_and_raise()`` to re-raise at the next drain
            boundary (fail closed); never raises on this thread's stack.
-        4. Lock contention ``OperationalError`` (``_is_lock_contention``:
-           SQLite lock contention or PostgreSQL lock timeout) → liveness-unknown;
-           DEBUG log, count toward degraded threshold, continue.
-        5. Any other ``OperationalError`` (unable to open the database file,
-           disk I/O error, readonly database) → an audit-store failure with no
-           liveness evidence: latch it for the drain thread and log it.
-        6. Any other exception (programming error / repository contract
-           regression) → latch the failure for the drain thread and log it.
+        4. ``HeartbeatUnansweredError`` (the database did not answer: a held
+           lock, a time limit or a lost connection) or
+           ``LeaseDeadlineExpiredError`` → liveness-unknown; DEBUG log, count
+           toward degraded threshold, continue.
+        5. Any other exception (an audit store that is broken, a programming
+           error, a repository contract regression) → latch the failure for
+           the drain thread and log it.
 
         ADR-030 §B: ``snapshot.worker_role`` discriminates leader vs follower
         so that the deposed-latch is role-gated.  The field defaults to
@@ -478,23 +437,7 @@ class RunHeartbeatThread:
                 self._token.run_id,
                 exc_info=exc,
             )
-        except (OperationalError, LeaseDeadlineExpiredError) as exc:
-            if isinstance(exc, OperationalError) and not _is_lock_contention(exc):
-                # NOT contention: an operational failure of the audit store
-                # itself (unable to open the database file, disk I/O error, a
-                # readonly database). It carries no evidence about this
-                # worker's liveness, so counting it as a busy tick would let
-                # the run keep traversing while its beat never lands. Fail
-                # closed at the next drain boundary, like every other
-                # non-contention failure this thread sees.
-                self._capture_fatal(exc)
-                logger.error(
-                    "run_heartbeat: non-contention operational failure for worker %r in run %r — failing closed at next drain boundary",
-                    self._token.worker_id,
-                    self._token.run_id,
-                    exc_info=exc,
-                )
-                return
+        except (HeartbeatUnansweredError, LeaseDeadlineExpiredError) as exc:
             # BUSY = liveness-unknown (design §A.3): count toward degraded
             # threshold but never crash and never set the latch. A deadline
             # guard rejects before commit and rolls the heartbeat back; the
@@ -525,8 +468,9 @@ class RunHeartbeatThread:
 
         ``record_heartbeat_degraded`` delegates to the repository's
         best-effort recorder, which already catches every ``SQLAlchemyError``
-        and reports it as the declared ``LOST_TO_DB_FAULT`` result, so audit
-        -store unavailability never reaches this frame. Anything that does
+        and a busy SQLCipher BEGIN (``SQLiteBeginBusy``) and reports it as the
+        declared ``LOST_TO_DB_FAULT`` result, so a store that is busy or
+        refuses the write never reaches this frame. Anything that does
         reach it is a breach of that owned contract rather than a DB
         availability event, and is latched for ``check_and_raise`` at the next
         drain boundary. Raising on this stack instead would kill the beat

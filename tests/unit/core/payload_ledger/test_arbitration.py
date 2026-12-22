@@ -54,6 +54,8 @@ def limits() -> ArbitrationLimits:
         lock_timeout_ms=80,
         statement_timeout_ms=2000,
         idle_timeout_ms=3000,
+        confirmation_timeout_ms=1000,
+        completion_timeout_ms=1000,
         batch_limit=10,
         fallback_batch_limit=2,
     )

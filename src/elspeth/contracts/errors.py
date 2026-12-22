@@ -1334,6 +1334,24 @@ class RunWorkerEvictedError(Exception):
         )
 
 
+# TIER-2: The database did not answer one heartbeat; it says nothing about the audit trail or this worker's authority.
+class HeartbeatUnansweredError(Exception):
+    """The Landscape database did not answer a heartbeat, for a reason that a later one can outlive.
+
+    Raised by ``worker_heartbeat`` for a lock wait, a time limit, a lost
+    connection or a session that the server refused to open. Whether the beat
+    was saved is not known. Liveness is then unknown too: this is never
+    evidence of eviction, and a store that is broken is never reported so.
+
+    Attributes:
+        reason: The wait, from the payload ledger's closed set of names.
+    """
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(f"The Landscape database did not answer a heartbeat ({reason}).")
+
+
 # Joining this run is not currently admissible (run terminal, config-hash
 # mismatch, no live leader, or a failed filesystem preflight). The audit DB is
 # intact; same register as NonResumableRunError on the resume path.
