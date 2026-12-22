@@ -17633,13 +17633,13 @@ _REVIEWED_REGISTRY_MODULES = {
     # a read with its own arbitration budget can be repeated. The guard, the commit route
     # checks, the independent transaction and the required lookup are unchanged, and the
     # write is still never repeated here.
-    _PAYLOAD_DURABILITY_PATH: "7db3f5a0e098b8623b3ed4df34b27ed1a17a0b008ffd5e50532785754313e77e",
+    _PAYLOAD_DURABILITY_PATH: "fdf443ad1dff9e7d8ee061f2651fe1f35d6374254e09b46658cc6962e33d21b7",
     # Arbitration and purge preflight now share the same entry checks before checkout.
     # ca7eeb79… -> the value below: adds the classification of failures that precede COMMIT,
     # the bounded repeat of one whole transaction, its three counters and the confirmation
     # reader. A failed PostgreSQL attempt closes its session. The openers, the SET LOCAL
     # budgets and their readback, and the binding recheck are unchanged.
-    _PAYLOAD_ARBITRATION_PATH: "6859c53ba794bd391c12225103a6ca4a67ebdcad70ff279bf09547a91befdeb5",
+    _PAYLOAD_ARBITRATION_PATH: "45e16c5fb1063b35068038c61435a681e655a8b74d832b57f27f2c1a8608f925",
 }
 
 
@@ -28977,7 +28977,7 @@ def test_payload_arbitration_opener_and_settings_require_the_guarded_transaction
         ("_set_local(conn, limits, deadline)", "_set_local(other, limits, deadline)"),
         ("if actual !=", "if actual =="),
         ("from elspeth.contracts.payload_policy import ArbitrationLimits", "from foreign import ArbitrationLimits"),
-        ("statement - 1", "statement + 1"),
+        ("statement - gap", "statement + gap"),
         ('diag.sqlstate == "57014"', "True"),
         ("SET LOCAL lock_timeout", "SET lock_timeout"),
         ("current_setting('lock_timeout')", "current_setting('statement_timeout')"),

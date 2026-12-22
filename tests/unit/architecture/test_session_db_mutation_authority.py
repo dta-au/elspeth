@@ -10813,8 +10813,10 @@ class _ProductionWriterCollector(ast.NodeVisitor):
             if definition.name == "_require_local":
                 return (
                     peer.path == "src/elspeth/core/payload_ledger/durability.py"
+                    # Rebound when the confirmation read gained its repeat
+                    # loop in _confirm. _require_local itself is unchanged.
                     and hashlib.sha256(stable_ast_dump(peer.tree).encode()).hexdigest()
-                    == "945a1fb153f233bd9d362c51ec7c195a6cd9ff940f7a7d5f0a068b60452a61a7"
+                    == "50869a00565471a6814c8be7dccb94f60a11a79917b0eae3dbdc4e29898ed277"
                 )
             return (
                 peer.path == "src/elspeth/core/schema_shape.py"

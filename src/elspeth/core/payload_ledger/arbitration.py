@@ -124,7 +124,8 @@ def _contention(exc: DBAPIError, db: LandscapeDB) -> bool:
     )
 
 
-type Phase = Literal["claim", "seal", "abort", "confirmation"]
+# "settle" is for a caller outside this package that settles an earlier entry in a transaction of its own.
+type Phase = Literal["claim", "seal", "abort", "settle", "confirmation"]
 type _Reason = Literal["lock", "deadlock", "serialization", "statement_timeout", "idle_timeout", "disconnect"]
 
 # Provisional until measured: first pause, doubling to the longest pause, each
@@ -185,6 +186,51 @@ def _discard_after_transient(conn: Connection, db: LandscapeDB) -> Iterator[None
         raise
 
 
+@dataclass(slots=True)
+class PhaseWaits:
+    """The waits of one phase. After each failed attempt it decides whether another may start."""
+
+    db: LandscapeDB
+    deadline: float
+    phase: Phase
+    _pause: float = _BACKOFF_FIRST_SECONDS
+    _failure: PayloadContentionError | DBAPIError | None = None
+    _reason: _Reason = "lock"
+
+    def absorb(self, exc: PayloadDeadlineError | PayloadContentionError | DBAPIError) -> None:
+        """Return after a pause when another attempt may start. Otherwise raise the error that ends the phase.
+
+        The caller must know that the failed attempt did not send COMMIT.
+        """
+        labels = {"phase": self.phase, "reason": self._reason}
+        if isinstance(exc, PayloadDeadlineError):
+            if self._failure is None:
+                raise exc
+            # The waits used the budget. Keep the deadline as the error and
+            # name the last wait as its cause.
+            _PHASE_EXHAUSTED.add(1, labels)
+            raise exc from self._failure
+        if isinstance(exc, DBAPIError):
+            found = _transient(exc, self.db)
+            if found is None:
+                raise exc
+            self._reason = found
+        else:
+            self._reason = "lock"
+        self._failure = exc
+        labels = {"phase": self.phase, "reason": self._reason}
+        _PHASE_WAITS.add(1, labels)
+        remaining = self.deadline - monotonic()
+        wait = self._pause * uniform(0.5, 1.0)
+        if remaining > 0:
+            sleep(wait if remaining - wait >= _SHORTEST_ATTEMPT_SECONDS else remaining)
+        if self.deadline - monotonic() < _SHORTEST_ATTEMPT_SECONDS:
+            _PHASE_EXHAUSTED.add(1, labels)
+            raise exc
+        _PHASE_RETRIES.add(1, labels)
+        self._pause = min(self._pause * 2, _BACKOFF_LONGEST_SECONDS)
+
+
 def retry_phase[T](db: LandscapeDB, deadline: float, phase: Phase, attempt: Callable[[], T]) -> T:
     """Repeat one whole transaction until the deadline, after failures that precede its COMMIT.
 
@@ -192,36 +238,12 @@ def retry_phase[T](db: LandscapeDB, deadline: float, phase: Phase, attempt: Call
     failure at or after COMMIT as an unknown commit, never as the database
     error. Any other failure, and the last one when time runs out, propagates.
     """
-    pause = _BACKOFF_FIRST_SECONDS
-    failure: PayloadContentionError | DBAPIError | None = None
-    reason: _Reason = "lock"
+    waits = PhaseWaits(db, deadline, phase)
     while True:
         try:
             return attempt()
-        except PayloadDeadlineError as exc:
-            if failure is None:
-                raise
-            # The waits used the budget. Keep the deadline as the error and
-            # name the last wait as its cause.
-            _PHASE_EXHAUSTED.add(1, {"phase": phase, "reason": reason})
-            raise exc from failure
-        except PayloadContentionError as exc:
-            failure, reason = exc, "lock"
-        except DBAPIError as exc:
-            found = _transient(exc, db)
-            if found is None:
-                raise
-            failure, reason = exc, found
-        _PHASE_WAITS.add(1, {"phase": phase, "reason": reason})
-        remaining = deadline - monotonic()
-        wait = pause * uniform(0.5, 1.0)
-        if remaining > 0:
-            sleep(wait if remaining - wait >= _SHORTEST_ATTEMPT_SECONDS else remaining)
-        if deadline - monotonic() < _SHORTEST_ATTEMPT_SECONDS:
-            _PHASE_EXHAUSTED.add(1, {"phase": phase, "reason": reason})
-            raise failure
-        _PHASE_RETRIES.add(1, {"phase": phase, "reason": reason})
-        pause = min(pause * 2, _BACKOFF_LONGEST_SECONDS)
+        except (PayloadDeadlineError, PayloadContentionError, DBAPIError) as exc:
+            waits.absorb(exc)
 
 
 _CONFIRMATION = "elspeth_payload_confirmation_budget"
@@ -252,9 +274,9 @@ class ConfirmationReader:
         budget = self.budget
         return _transaction(budget.db, budget.limits, self._deadline(), read_only=True)
 
-    def repeat(self, read: Callable[[], bool]) -> bool:
-        """A read changes nothing, so a failed one is repeated until it decides or its budget ends."""
-        return retry_phase(self.budget.db, self._deadline(), "confirmation", read)
+    def waits(self) -> PhaseWaits:
+        """A read changes nothing, so a failed one may be repeated until it decides or its budget ends."""
+        return PhaseWaits(self.budget.db, self._deadline(), "confirmation")
 
 
 def confirmation_reader(
