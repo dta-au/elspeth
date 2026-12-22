@@ -12,13 +12,25 @@ from tests.fixtures.identities import ensure_test_identity
 from tests.helpers.postgres_target import postgres_test_target
 from tests.testcontainer.web.test_session_operation_fence_postgres import _register_instance
 from tests.unit.web.coordination.test_composer_operation_authority import (
+    test_a_damaged_operation_refuses_its_session_with_its_own_reason as test_a_damaged_operation_refuses_its_session_with_its_own_reason,
+)
+from tests.unit.web.coordination.test_composer_operation_authority import (
     test_a_failed_read_is_not_taken_for_a_damaged_operation as test_a_failed_read_is_not_taken_for_a_damaged_operation,
 )
 from tests.unit.web.coordination.test_composer_operation_authority import (
     test_a_repaired_operation_is_found_again as test_a_repaired_operation_is_found_again,
 )
 from tests.unit.web.coordination.test_composer_operation_authority import (
+    test_a_row_deleted_before_it_is_read_alone_does_not_end_the_scan as test_a_row_deleted_before_it_is_read_alone_does_not_end_the_scan,
+)
+from tests.unit.web.coordination.test_composer_operation_authority import (
+    test_a_row_deleted_between_pages_does_not_end_the_scan as test_a_row_deleted_between_pages_does_not_end_the_scan,
+)
+from tests.unit.web.coordination.test_composer_operation_authority import (
     test_a_running_operation_holds_capacity_unless_it_is_damaged as test_a_running_operation_holds_capacity_unless_it_is_damaged,
+)
+from tests.unit.web.coordination.test_composer_operation_authority import (
+    test_a_scan_that_starts_over_counts_no_row_twice as test_a_scan_that_starts_over_counts_no_row_twice,
 )
 from tests.unit.web.coordination.test_composer_operation_authority import (
     test_a_stored_time_the_driver_cannot_load_is_damage_to_its_own_row as test_a_stored_time_the_driver_cannot_load_is_damage_to_its_own_row,

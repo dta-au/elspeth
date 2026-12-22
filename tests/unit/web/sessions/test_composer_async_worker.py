@@ -10,7 +10,7 @@ from itertools import pairwise
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import Engine, update
+from sqlalchemy import Engine, literal_column, update
 from sqlalchemy.exc import OperationalError
 from structlog.testing import capture_logs
 
@@ -26,7 +26,7 @@ from elspeth.web.process_recovery import ProcessRecovery
 from elspeth.web.process_watchdog_codec import RecoveryReason
 from elspeth.web.required_work import RequiredWorkSource, required_failure_leaves
 from elspeth.web.sessions import composer_async_worker as worker_module
-from elspeth.web.sessions.composer_async_worker import ComposerAsyncWorker
+from elspeth.web.sessions.composer_async_worker import _POLL_MAX_CONSECUTIVE_TRANSIENT_FAILURES, ComposerAsyncWorker
 from elspeth.web.sessions.composer_operations import ComposerOperationError, ComposerTurnDeadlineExpired, composer_operation_request_hash
 from elspeth.web.sessions.models import composer_async_operations_table
 from elspeth.web.sessions.schemas import SendMessageRequest
@@ -1073,6 +1073,10 @@ def _damage_stored_operation(engine: Engine, record, damage: str) -> tuple[str, 
         "claimable_attempt": {"attempt": "none"},
         "claimable_field": {"request_id": ""},
         "claimable_body": {"request_json": "{}"},
+        # Text that is not UTF-8, which the driver reports as an operational error.
+        "claimable_text": {"request_id": literal_column("CAST(X'ff' AS TEXT)")},
+        "queued_text": {"request_id": literal_column("CAST(X'ff' AS TEXT)"), "cancel_requested_at": past},
+        "running_text": {**running, "request_id": literal_column("CAST(X'ff' AS TEXT)")},
     }[damage]
     where = (jobs.c.session_id == str(record.session_id), jobs.c.operation_id == record.operation_id)
     with engine.begin() as conn:
@@ -1097,6 +1101,9 @@ def _damage_stored_operation(engine: Engine, record, damage: str) -> tuple[str, 
         "claimable_attempt",
         "claimable_field",
         "claimable_body",
+        "claimable_text",
+        "queued_text",
+        "running_text",
     ),
 )
 async def test_unreadable_stored_operations_never_stop_the_worker(tmp_path, damage: str) -> None:
@@ -1115,6 +1122,15 @@ async def test_unreadable_stored_operations_never_stop_the_worker(tmp_path, dama
     record = await _admit(app, service, authority, operation_id=str(uuid4()))
     worker = _worker(app, authority)
     watchdog = worker._process_recovery.watchdog
+    polls = 0
+    reap_once = worker.reap_once
+
+    async def counted_reap_once():
+        nonlocal polls
+        polls += 1
+        return await reap_once()
+
+    worker.reap_once = counted_reap_once
     with capture_logs() as logs:
         worker.start()
         try:
@@ -1126,6 +1142,10 @@ async def test_unreadable_stored_operations_never_stop_the_worker(tmp_path, dama
             assert await _until(lambda: completed() or worker._loop_task.done())
             assert not worker._loop_task.done(), f"a damaged row ended the poll loop: {worker._loop_task.exception()!r}"
             assert completed() and composer.calls == 1
+            # Longer than the run of failed polls that would end the worker.
+            enough = polls + 2 * _POLL_MAX_CONSECUTIVE_TRANSIENT_FAILURES
+            assert await _until(lambda: polls >= enough or worker._loop_task.done())
+            assert not worker._loop_task.done()
             assert watchdog.reasons == [] and watchdog.signals == []
             if damage not in ("queued_identity", "claimable_body"):
                 with pytest.raises((AuditIntegrityError, ValueError)):

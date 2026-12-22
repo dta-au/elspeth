@@ -60,8 +60,24 @@ _REVIEWED_UNRESOLVED: dict[tuple[str, str], str] = {
     ): "Blob-store SQL execute does not dispatch a session reader.",
     (
         "src/elspeth/web/coordination/composer_operation_authority.py",
-        "elspeth.web.coordination.composer_operation_authority._decode_page",
+        "elspeth.web.coordination.composer_operation_authority.ComposerAsyncOperationAuthority.list_failure_outcomes",
+    ): "Raw SQL execute; a value the driver cannot load is raised as the operation's own damage.",
+    (
+        "src/elspeth/web/coordination/composer_operation_authority.py",
+        "elspeth.web.coordination.composer_operation_authority._decode_each_alone",
     ): "Raw SQL execute on the caller's connection; a value the driver cannot load marks only its own row damaged.",
+    (
+        "src/elspeth/web/coordination/composer_operation_authority.py",
+        "elspeth.web.coordination.composer_operation_authority._read",
+    ): "Raw SQL execute on the caller's connection; a value the driver cannot load is raised as the operation's own damage.",
+    (
+        "src/elspeth/web/coordination/composer_operation_authority.py",
+        "elspeth.web.coordination.composer_operation_authority._read_at_database_now",
+    ): "Raw SQL execute on the caller's connection; a value the driver cannot load is raised as the operation's own damage.",
+    (
+        "src/elspeth/web/coordination/composer_operation_authority.py",
+        "elspeth.web.coordination.composer_operation_authority._sound_records",
+    ): "Raw SQL execute on the caller's connection; a page the driver cannot load is read again one row at a time.",
     (
         "src/elspeth/web/doctor.py",
         "elspeth.web.doctor._initialize_via_engine",
