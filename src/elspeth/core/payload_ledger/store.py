@@ -44,7 +44,7 @@ from elspeth.core.landscape.schema import runs_table as runs
 from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
 from elspeth.core.payload_ledger import discrepancy, files, liveness
 from elspeth.core.payload_ledger.admission import resolve_run_authority_on
-from elspeth.core.payload_ledger.arbitration import ArbitrationScope, PayloadDeadlineError, _transaction, arbitrate
+from elspeth.core.payload_ledger.arbitration import ArbitrationScope, PayloadDeadlineError, _transaction, arbitrate, retry_phase
 from elspeth.core.payload_ledger.attempts import abort_on, claim_on, matches_attempt_on, seal_on
 from elspeth.core.payload_ledger.authority import member_current_on, require_authority_on
 from elspeth.core.payload_ledger.durability import durable_transaction
@@ -202,8 +202,12 @@ class LedgerStore:
         requests = tuple(ClaimRequest(key, content is not None) for key, content in contents.items())
         with arbitrate(self.db, self.binding, LockMode.SHARED, limits=self.limits, deadline=deadline) as scope:
             observations: dict[str, files.PayloadObservation] = {}
+            # Each phase is one transaction keyed by its attempt. A lock wait,
+            # time limit or lost connection before its COMMIT repeats only
+            # that phase. A failure at COMMIT is decided by the confirmation
+            # read inside the phase and is never repeated here.
             while True:
-                pending = self._claim(scope, requests)
+                pending = retry_phase(self.db, deadline, "claim", partial(self._claim, scope, requests))
                 verified: list[VerifiedMember] = []
                 repairs: list[files.VerifiedRepair] = []
                 misses: dict[str, files.PayloadObservation] = {}
@@ -238,11 +242,13 @@ class LedgerStore:
                             if first_miss is None:
                                 first_miss = exc
                 except (PayloadLedgerError, IntegrityError):
-                    self._abort(scope, pending, tuple(misses.values()))
+                    retry_phase(self.db, deadline, "abort", partial(self._abort, scope, pending, tuple(misses.values())))
                     raise
                 if first_miss is None:
-                    return self._seal(scope, pending, tuple(verified), observations, repairs)
-                self._abort(scope, pending, tuple(misses.values()))
+                    return retry_phase(
+                        self.db, deadline, "seal", partial(self._seal, scope, pending, tuple(verified), observations, repairs)
+                    )
+                retry_phase(self.db, deadline, "abort", partial(self._abort, scope, pending, tuple(misses.values())))
                 # At most one fresh attempt. A second miss or an unsupplied
                 # member cannot authorize a further installation.
                 if observations or any(contents[key] is None for key in misses):

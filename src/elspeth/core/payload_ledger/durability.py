@@ -23,7 +23,7 @@ from elspeth.contracts.payload_identity import PayloadLedgerError
 from elspeth.core.landscape.database import WRITE_INTENT_OPTION, LandscapeDB, _maybe_serialize_shared_connection, begin_write
 from elspeth.core.landscape.lease_deadlines import install_deadline_guard, rollback_failed_commit
 from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
-from elspeth.core.payload_ledger.arbitration import ArbitrationScope, confirmation_reader
+from elspeth.core.payload_ledger.arbitration import ArbitrationScope, ConfirmationReader, confirmation_reader
 
 
 class PayloadDurabilityError(PayloadLedgerError):
@@ -168,15 +168,15 @@ def _confirm(
     reader: Callable[[], AbstractContextManager[Connection]],
     confirm: Callable[[Connection], bool],
 ) -> None:
-    read = False
 
-    def observe(connection: Connection, cursor: DBAPICursor, statement: str, params: object, context: object, many: bool) -> None:
-        nonlocal read
-        if cursor.description is not None:
-            read = True
+    def decide() -> bool:
+        read = False
 
-    try:
-        require_no_active_transaction(engine)
+        def observe(connection: Connection, cursor: DBAPICursor, statement: str, params: object, context: object, many: bool) -> None:
+            nonlocal read
+            if cursor.description is not None:
+                read = True
+
         with reader() as conn:
             if conn.engine is not engine or conn.get_transaction() is guard.transaction:
                 raise PayloadDurabilityError("Expected an independent confirmation transaction")
@@ -186,9 +186,15 @@ def _confirm(
             # success from the deciding transaction cannot acknowledge it.
             event.listen(conn, "after_cursor_execute", observe)
             try:
-                matched = confirm(conn) is True and read
+                return confirm(conn) is True and read
             finally:
                 event.remove(conn, "after_cursor_execute", observe)
+
+    try:
+        require_no_active_transaction(engine)
+        # Only a read with a budget of its own is repeated. It changes nothing,
+        # and the commit it decides is never sent again.
+        matched = reader.repeat(decide) if isinstance(reader, ConfirmationReader) else decide()
     except Exception as exc:
         raise PayloadCommitUnknown("Payload authority confirmation unavailable") from exc
     if not matched:

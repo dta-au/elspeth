@@ -17629,9 +17629,17 @@ _REVIEWED_REGISTRY_MODULES = {
     # Journal override validation leaves the engine constructors and deadline guard order unchanged.
     # Pending decision schema admission leaves deadline guard installation and clock issuance unchanged.
     "src/elspeth/core/landscape/database.py": "ff5fa8ffb569dc23947f41929b6811ddc46f5659876c487db7ed91cefaf41100",
-    _PAYLOAD_DURABILITY_PATH: "ed3327b4eec3af3ccbcf85d5712ed55ab72ffb483e6135c27bd4b4fe3de30fd7",
+    # ed3327b4… -> the value below: the confirmation read moves into a local function so that
+    # a read with its own arbitration budget can be repeated. The guard, the commit route
+    # checks, the independent transaction and the required lookup are unchanged, and the
+    # write is still never repeated here.
+    _PAYLOAD_DURABILITY_PATH: "7db3f5a0e098b8623b3ed4df34b27ed1a17a0b008ffd5e50532785754313e77e",
     # Arbitration and purge preflight now share the same entry checks before checkout.
-    _PAYLOAD_ARBITRATION_PATH: "ca7eeb79237ea0ab282a4d96a236c5b113d4dbc8662fd53f088a551e280eaa0b",
+    # ca7eeb79… -> the value below: adds the classification of failures that precede COMMIT,
+    # the bounded repeat of one whole transaction, its three counters and the confirmation
+    # reader. A failed PostgreSQL attempt closes its session. The openers, the SET LOCAL
+    # budgets and their readback, and the binding recheck are unchanged.
+    _PAYLOAD_ARBITRATION_PATH: "6859c53ba794bd391c12225103a6ca4a67ebdcad70ff279bf09547a91befdeb5",
 }
 
 
@@ -18921,7 +18929,10 @@ _DEADLINE_REGISTRY_NAMESPACES = frozenset(
 _PAYLOAD_CONTRACTS = {
     "src/elspeth/contracts/payload_identity.py": "89b40a5308fc25376f70e0baa08cd384e3bb44dc05d88a261fe8a1f9078367d1",
     "src/elspeth/contracts/payload_admission.py": "8550b50cae7381369fecd312479f7a513bc07c299ce9f8191cbba90c4a161fff",
-    "src/elspeth/contracts/payload_policy.py": "506712bb14002c3aa011ae5e5c81a8de1082b91cb03c3cf92ea871addb82f042",
+    # 506712bb… -> the value below: ArbitrationLimits gains confirmation_timeout_ms and the
+    # shipped lock, statement, idle and operation limits are longer. No field that names
+    # an authority, a holder or a storage class changed.
+    "src/elspeth/contracts/payload_policy.py": "4c3d1cb28575a6db8ba0679b7f15bdc9e6a13f66198ee4ed046a46ca663f4067",
     "src/elspeth/contracts/row_data.py": "d961f98aaea1a8c8cb8fd932addf0dafc3b35aa845e83d518537bf55ef5b3ea3",
 }
 
@@ -28982,7 +28993,7 @@ def test_payload_arbitration_opener_and_settings_require_the_guarded_transaction
         ("yield conn\n            if read_only:", "yield other\n            if read_only:"),
         ("budget.db.engine is not writer.engine", "False"),
         ("_ConfirmationBudget(db, limits, deadline)", "_ConfirmationBudget(other, limits, deadline)"),
-        ("return budget.reader", "return ordinary"),
+        ("return ConfirmationReader(budget)", "return ordinary"),
     ):
         assert source.count(before) == 1
         changed = _parse_source(path, source.replace(before, after))

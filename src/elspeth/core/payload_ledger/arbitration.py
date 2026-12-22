@@ -13,11 +13,14 @@ from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from random import uniform
 from threading import local
 from time import monotonic, sleep
+from typing import Literal
 
+from opentelemetry import metrics
 from sqlalchemy import Connection, Engine, Insert, Update, select
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import DBAPIError, OperationalError
 
 from elspeth.contracts.payload_identity import PayloadBinding, PayloadLedgerError
 from elspeth.contracts.payload_policy import ArbitrationLimits
@@ -62,13 +65,21 @@ def _remaining_ms(deadline: float) -> int:
     return remaining
 
 
+# Provisional until measured. The server starts the two timers at different
+# moments, so limits one millisecond apart can end in either order.
+_LOCK_MARGIN_MS = 100
+
+
 def _set_local(conn: Connection, limits: ArbitrationLimits, deadline: float) -> None:
     """SET LOCAL reverts on transaction completion, including rollback."""
     remaining = _remaining_ms(deadline)
     if remaining < 2:
         raise PayloadDeadlineError("insufficient time for separate lock and statement budgets")
     statement = min(limits.statement_timeout_ms, remaining)
-    lock = min(limits.lock_timeout_ms, statement - 1)
+    # A lock wait must end as a lock wait. When the deadline shortens the
+    # statement limit, keep the lock limit clear of it where there is room.
+    gap = _LOCK_MARGIN_MS if statement > 2 * _LOCK_MARGIN_MS else 1
+    lock = min(limits.lock_timeout_ms, statement - gap)
     idle = limits.idle_timeout_ms
     conn.exec_driver_sql(f"SET LOCAL lock_timeout = '{lock}ms'")
     conn.exec_driver_sql(f"SET LOCAL statement_timeout = '{statement}ms'")
@@ -89,7 +100,7 @@ def _set_local(conn: Connection, limits: ArbitrationLimits, deadline: float) -> 
         raise PayloadLedgerError("PostgreSQL arbitration budgets did not take effect")
 
 
-def _contention(exc: OperationalError, db: LandscapeDB) -> bool:
+def _contention(exc: DBAPIError, db: LandscapeDB) -> bool:
     if db.engine.dialect.name == "sqlite":
         if isinstance(exc.orig, sqlite3.Error):
             return exc.orig.sqlite_errorcode & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
@@ -113,6 +124,106 @@ def _contention(exc: OperationalError, db: LandscapeDB) -> bool:
     )
 
 
+type Phase = Literal["claim", "seal", "abort", "confirmation"]
+type _Reason = Literal["lock", "deadlock", "serialization", "statement_timeout", "idle_timeout", "disconnect"]
+
+# Provisional until measured: first pause, doubling to the longest pause, each
+# shortened at random by up to half so that waiting writers do not move together.
+_BACKOFF_FIRST_SECONDS = 0.05
+_BACKOFF_LONGEST_SECONDS = 1.0
+# An attempt needs time to open a session, set its limits and keep the lock
+# limit clear of the statement limit. With less than this left, the rest of
+# the budget is waited out and no attempt is started.
+_SHORTEST_ATTEMPT_SECONDS = 0.25
+
+# Operational counts only. The attributes come from the two closed sets above
+# and never name a run, session, operation, attempt or digest.
+_meter = metrics.get_meter(__name__)
+_PHASE_WAITS: metrics.Counter = _meter.create_counter(
+    "payload_ledger_phase_waits_total",
+    description="Count of payload ledger transactions that ended on a lock wait, time limit or lost connection before commit",
+)
+_PHASE_RETRIES: metrics.Counter = _meter.create_counter(
+    "payload_ledger_phase_retries_total",
+    description="Count of payload ledger transactions repeated in a new transaction after such a wait",
+)
+_PHASE_EXHAUSTED: metrics.Counter = _meter.create_counter(
+    "payload_ledger_phase_budget_exhausted_total",
+    description="Count of payload ledger operations whose time budget ran out while waiting",
+)
+
+
+def _transient(exc: DBAPIError, db: LandscapeDB) -> _Reason | None:
+    """Name a failure that a new transaction can outlive. The caller must know that COMMIT was not sent."""
+    if db.engine.dialect.name == "sqlite":
+        return "lock" if _contention(exc, db) else None
+    errors = db.engine.dialect.loaded_dbapi.errors
+    cause = exc.orig
+    if isinstance(cause, errors.LockNotAvailable):
+        return "lock"
+    if isinstance(cause, errors.DeadlockDetected):
+        return "deadlock"
+    if isinstance(cause, errors.SerializationFailure):
+        return "serialization"
+    if isinstance(cause, errors.IdleInTransactionSessionTimeout):
+        return "idle_timeout"
+    # 57014 is also a cancellation by a user. Only the server's own C-locale
+    # timeout text is a time limit; anything else stays the original error.
+    if isinstance(cause, errors.QueryCanceled):
+        return "statement_timeout" if cause.diag.message_primary == "canceling statement due to statement timeout" else None
+    return "disconnect" if exc.connection_invalidated else None
+
+
+@contextmanager
+def _discard_after_transient(conn: Connection, db: LandscapeDB) -> Iterator[None]:
+    """Close the PostgreSQL session of a failed attempt, so that a repeat starts on a new one."""
+    try:
+        yield
+    except DBAPIError as exc:
+        if conn.dialect.name == "postgresql" and not conn.invalidated and _transient(exc, db) is not None:
+            conn.invalidate(exc)
+        raise
+
+
+def retry_phase[T](db: LandscapeDB, deadline: float, phase: Phase, attempt: Callable[[], T]) -> T:
+    """Repeat one whole transaction until the deadline, after failures that precede its COMMIT.
+
+    ``attempt`` must open a new transaction each time and must report a
+    failure at or after COMMIT as an unknown commit, never as the database
+    error. Any other failure, and the last one when time runs out, propagates.
+    """
+    pause = _BACKOFF_FIRST_SECONDS
+    failure: PayloadContentionError | DBAPIError | None = None
+    reason: _Reason = "lock"
+    while True:
+        try:
+            return attempt()
+        except PayloadDeadlineError as exc:
+            if failure is None:
+                raise
+            # The waits used the budget. Keep the deadline as the error and
+            # name the last wait as its cause.
+            _PHASE_EXHAUSTED.add(1, {"phase": phase, "reason": reason})
+            raise exc from failure
+        except PayloadContentionError as exc:
+            failure, reason = exc, "lock"
+        except DBAPIError as exc:
+            found = _transient(exc, db)
+            if found is None:
+                raise
+            failure, reason = exc, found
+        _PHASE_WAITS.add(1, {"phase": phase, "reason": reason})
+        remaining = deadline - monotonic()
+        wait = pause * uniform(0.5, 1.0)
+        if remaining > 0:
+            sleep(wait if remaining - wait >= _SHORTEST_ATTEMPT_SECONDS else remaining)
+        if deadline - monotonic() < _SHORTEST_ATTEMPT_SECONDS:
+            _PHASE_EXHAUSTED.add(1, {"phase": phase, "reason": reason})
+            raise failure
+        _PHASE_RETRIES.add(1, {"phase": phase, "reason": reason})
+        pause = min(pause * 2, _BACKOFF_LONGEST_SECONDS)
+
+
 _CONFIRMATION = "elspeth_payload_confirmation_budget"
 
 
@@ -122,8 +233,28 @@ class _ConfirmationBudget:
     limits: ArbitrationLimits
     deadline: float
 
-    def reader(self) -> AbstractContextManager[Connection]:
-        return _transaction(self.db, self.limits, self.deadline, read_only=True)
+
+@dataclass(slots=True)
+class ConfirmationReader:
+    """Fresh read transactions that decide one sent commit, within a budget of their own."""
+
+    budget: _ConfirmationBudget
+    _end: float | None = None
+
+    def _deadline(self) -> float:
+        # Start the budget at the first read, after the commit was sent.
+        if self._end is None:
+            budget = self.budget
+            self._end = max(budget.deadline, monotonic() + budget.limits.confirmation_timeout_ms / 1000)
+        return self._end
+
+    def __call__(self) -> AbstractContextManager[Connection]:
+        budget = self.budget
+        return _transaction(budget.db, budget.limits, self._deadline(), read_only=True)
+
+    def repeat(self, read: Callable[[], bool]) -> bool:
+        """A read changes nothing, so a failed one is repeated until it decides or its budget ends."""
+        return retry_phase(self.budget.db, self._deadline(), "confirmation", read)
 
 
 def confirmation_reader(
@@ -136,7 +267,7 @@ def confirmation_reader(
     budget = options[_CONFIRMATION]
     if type(budget) is not _ConfirmationBudget or budget.db.engine is not writer.engine:
         raise PayloadBindingError("Invalid arbitration confirmation budget")
-    return budget.reader
+    return ConfirmationReader(budget)
 
 
 @contextmanager
@@ -156,6 +287,7 @@ def _transaction(db: LandscapeDB, limits: ArbitrationLimits, deadline: float, *,
             context = db.write_connection()
         with (
             context as conn,
+            _discard_after_transient(conn, db),
             sqlite_busy_timeout(conn, lambda: min(limits.lock_timeout_ms, _remaining_ms(deadline)))
             if read_only and conn.dialect.name == "sqlite"
             else nullcontext(),

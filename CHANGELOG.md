@@ -514,6 +514,19 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   order. The original request must still match before transport starts.
 - Web scrape validates the record source before address resolution or replay
   lookup and preserves the page that caused pagination to stop.
+- A payload write no longer ends the run after a short database stall. A
+  payload ledger transaction that meets a lock wait, a time limit or a lost
+  connection before its commit is repeated in a new transaction (on
+  PostgreSQL, a new session) until the operation's 30-second budget (was 10)
+  ends. A
+  failure at the commit itself is decided by a confirmation read, as before,
+  and is never repeated. The ledger now waits 5 seconds for a lock, as other
+  Landscape writes do (was 1), allows a statement 6 seconds (was 2) and an
+  idle transaction 10 seconds (was 3). These values are provisional. The
+  counters `payload_ledger_phase_waits_total`,
+  `payload_ledger_phase_retries_total` and
+  `payload_ledger_phase_budget_exhausted_total` report waits by phase and
+  reason. A purge batch keeps its 10-second budget.
 
 - Resolving an interpretation for a plugin with composer hints no longer fails with a server error.
 - In an admitted Sessions store, the YAML export action on a refused conversation's banner now opens the YAML view and uses the session name for the file.

@@ -3,6 +3,8 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from queue import Queue
+from time import monotonic
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
@@ -16,6 +18,7 @@ from tests.unit.core.payload_ledger.test_member import MemberCases, _claimed_ite
 from elspeth.contracts.coordination import mint_worker_id
 from elspeth.contracts.payload_admission import ClaimRequest
 from elspeth.contracts.payload_identity import PayloadLedgerError
+from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.schema import (
@@ -40,7 +43,12 @@ class TestPostgresMember(MemberCases):
         _, writer, member = _writers(ledger_db, tmp_path)
         item = _claimed_item(ledger_db, member)
         scoped = for_claim(writer, member_token=member, work_item=item)
-        with ThreadPoolExecutor(max_workers=1) as pool, ledger_db.write_connection() as holder:
+        # A short budget: the lock is never released, and the shipped budget would wait 30 s for it.
+        with (
+            patch.object(RunPayloadPolicy, "deadline", lambda policy: monotonic() + 2),
+            ThreadPoolExecutor(max_workers=1) as pool,
+            ledger_db.write_connection() as holder,
+        ):
             if lock == "worker":
                 holder.execute(select(run_workers_table).where(run_workers_table.c.worker_id == member.worker_id).with_for_update()).one()
             else:
