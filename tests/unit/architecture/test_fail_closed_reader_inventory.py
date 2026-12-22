@@ -59,6 +59,10 @@ _REVIEWED_UNRESOLVED: dict[tuple[str, str], str] = {
         "elspeth.web.blobs.service.BlobServiceImpl._cleanup_blobs_for_fork_sync",
     ): "Blob-store SQL execute does not dispatch a session reader.",
     (
+        "src/elspeth/web/coordination/composer_operation_authority.py",
+        "elspeth.web.coordination.composer_operation_authority._decode_page",
+    ): "Raw SQL execute on the caller's connection; a value the driver cannot load marks only its own row damaged.",
+    (
         "src/elspeth/web/doctor.py",
         "elspeth.web.doctor._initialize_via_engine",
     ): "Schema initialization SQL execute does not dispatch a session reader.",

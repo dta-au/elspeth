@@ -4,17 +4,22 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from threading import Event
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import delete, inspect, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import delete, insert, inspect, literal_column, select, update
+from sqlalchemy.exc import IntegrityError, OperationalError
+from structlog.testing import capture_logs
 from tests.fixtures import composer_operation_store
 
 from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.session_operation import SessionOperationKind
+from elspeth.web.coordination import composer_operation_authority
 from elspeth.web.coordination import repository as coordination_repository
 from elspeth.web.coordination.composer_operation_authority import ComposerAsyncOperationAuthority
 from elspeth.web.coordination.database_clock import database_now
@@ -23,6 +28,7 @@ from elspeth.web.sessions.composer_operations import (
     ComposerOperationActiveError,
     ComposerOperationAssistantWrite,
     ComposerOperationCancelledDuringTurn,
+    ComposerOperationCapacityError,
     ComposerOperationConflictError,
     ComposerOperationError,
     ComposerOperationFenceLost,
@@ -787,17 +793,12 @@ def test_distinct_ids_race_has_one_active_winner(operation_store):
 
 
 def test_stale_claim_cannot_release_or_renew_reclaimed_work(operation_store):
-    from datetime import timedelta
-
     engine, _repository, authority, _service, sid = operation_store
     record, _fresh = admit(authority, sid)
     (first,) = authority.claim_next(limit=1)
     with engine.begin() as conn:
-        conn.execute(
-            update(jobs)
-            .where(jobs.c.operation_id == record.operation_id)
-            .values(claim_expires_at=database_now(conn) - timedelta(seconds=1))
-        )
+        # The earliest expiry the owned contract admits; an earlier one is a damaged row.
+        conn.execute(update(jobs).where(jobs.c.operation_id == record.operation_id).values(claim_expires_at=record.created_at))
     with pytest.raises(ComposerOperationFenceLost):
         authority.renew_claim(first)
     (second,) = authority.claim_next(limit=1)
@@ -1903,3 +1904,180 @@ async def test_expired_job_refuses_business_write_at_database_clock(operation_st
     assert terminal.status == "failed"
     assert terminal.result_json == canonical_json(failure.model_dump(mode="json"))
     repository.release(running.session_operation_context)
+
+
+def _store_operations(
+    store, count: int, *, first: int = 0, damaged: bool = False, expired: bool = False, **values
+) -> list[tuple[str, str]]:
+    """Store queued rows directly, each in its own session, oldest first by ``first``."""
+    engine, _repository, _authority, _service, sid = store
+    now = datetime.now(UTC)
+    rows = []
+    with engine.begin() as conn:
+        template = dict(conn.execute(select(sessions_table).where(sessions_table.c.id == str(sid))).mappings().one())
+        for index in range(first, first + count):
+            session_id, operation_id = str(uuid4()), str(uuid4())
+            created_at = now - timedelta(hours=2) + timedelta(milliseconds=index)
+            request = SendMessageRequest(operation_id=operation_id, content="Build")
+            conn.execute(insert(sessions_table).values(template | {"id": session_id}))
+            conn.execute(
+                insert(jobs).values(
+                    {
+                        "session_id": session_id,
+                        "operation_id": operation_id,
+                        "kind": "compose_message",
+                        "status": "queued",
+                        "request_hash": composer_operation_request_hash(
+                            session_id=UUID(session_id), kind="compose_message", request=request
+                        ),
+                        "actor_user_id": "alice",
+                        # The owned contract admits no empty correlation id.
+                        "request_id": "" if damaged else "correlation",
+                        "request_json": request.model_dump_json(),
+                        "deadline_at": created_at + timedelta(hours=1) if expired else now + timedelta(hours=1),
+                        "attempt": 0,
+                        "created_at": created_at,
+                        "updated_at": created_at,
+                    }
+                    | values
+                )
+            )
+            rows.append((session_id, operation_id))
+    return rows
+
+
+def _set_request_id(engine, operation_id: str, value: str) -> None:
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            "DROP TRIGGER IF EXISTS trg_composer_async_operations_transition_guard"
+            + (" ON composer_async_operations" if engine.dialect.name == "postgresql" else "")
+        )
+        assert conn.execute(update(jobs).where(jobs.c.operation_id == operation_id).values(request_id=value)).rowcount == 1
+
+
+def _second_authority(store) -> ComposerAsyncOperationAuthority:
+    """Another process: the same store, and nothing remembered about it."""
+    return ComposerAsyncOperationAuthority(store[0], owner_instance_id="test-owner", claim_lease_seconds=30)
+
+
+def _stored_rows(store, rows: list[tuple[str, str]]) -> list[Any]:
+    with store[0].connect() as conn:
+        found = conn.execute(select(jobs).order_by(jobs.c.created_at)).all()
+    return [row for row in found if (row.session_id, row.operation_id) in rows]
+
+
+def test_damaged_operations_hold_no_admission_capacity_and_block_only_their_own_session(operation_store):
+    _engine, _repository, authority, _service, sid = operation_store
+    damaged = _store_operations(operation_store, 3, damaged=True)
+    before = _stored_rows(operation_store, damaged)
+    # The answer does not change when the worker's scans have already met the rows,
+    # and a process that has not met them agrees.
+    for reader in (authority, _second_authority(operation_store)):
+        for session_id, _operation_id in damaged:
+            with pytest.raises(ComposerOperationActiveError):
+                admit(reader, UUID(session_id), maximum=3)
+        assert reader.count_nonterminal(limit=3) == 0
+        assert reader.claim_next(limit=4) == ()
+    _record, created = admit(_second_authority(operation_store), sid, maximum=3)
+    assert created is True
+    assert _stored_rows(operation_store, damaged) == before
+
+
+def test_sound_operations_still_fill_admission_capacity(operation_store):
+    _engine, _repository, authority, _service, sid = operation_store
+    _store_operations(operation_store, 3)
+    for reader in (authority, _second_authority(operation_store)):
+        with pytest.raises(ComposerOperationCapacityError):
+            admit(reader, sid, maximum=3)
+        assert reader.count_nonterminal(limit=3) == 3
+    assert admit(authority, sid, maximum=4)[1] is True
+
+
+def test_a_running_operation_holds_capacity_unless_it_is_damaged(operation_store):
+    engine, _repository, authority, _service, sid = operation_store
+    record, _running = start(operation_store)
+    assert authority.count_nonterminal(limit=1) == 1
+    _set_request_id(engine, record.operation_id, "")
+    assert authority.count_nonterminal(limit=1) == 0
+    with pytest.raises(ComposerOperationActiveError):
+        admit(authority, sid, maximum=1)
+
+
+def test_admission_counts_the_sound_operations_behind_damaged_ones(operation_store):
+    _engine, _repository, authority, _service, sid = operation_store
+    _store_operations(operation_store, 4, damaged=True)
+    _store_operations(operation_store, 2, first=4)
+    _store_operations(operation_store, 1, first=6, damaged=True)
+    for reader in (authority, _second_authority(operation_store)):
+        with pytest.raises(ComposerOperationCapacityError):
+            admit(reader, sid, maximum=2)
+        assert reader.count_nonterminal(limit=7) == 2
+    assert admit(_second_authority(operation_store), sid, maximum=3)[1] is True
+
+
+def test_scans_and_admission_pass_more_damaged_rows_than_a_page_and_the_skip_list_hold(operation_store, monkeypatch):
+    _engine, _repository, authority, _service, sid = operation_store
+    monkeypatch.setattr(composer_operation_authority, "_STORED_ROW_PAGE_SIZE", 2)
+    monkeypatch.setattr(composer_operation_authority, "_DAMAGED_ROWS_SKIPPED", 2)
+    _store_operations(operation_store, 5, damaged=True, expired=True)
+    ((_, expired_id),) = _store_operations(operation_store, 1, first=5, expired=True)
+    _store_operations(operation_store, 5, first=6, damaged=True)
+    ((_, claimable_id),) = _store_operations(operation_store, 1, first=11)
+    with capture_logs() as logs:
+        for _ in range(2):
+            assert [record.operation_id for record in authority.list_expired_queued(limit=1)] == [expired_id]
+            assert authority.list_expired_running(limit=1) == ()
+            with pytest.raises(ComposerOperationCapacityError):
+                admit(authority, sid, maximum=2)
+            assert authority.count_nonterminal(limit=12) == 2
+        (claim,) = authority.claim_next(limit=1)
+    assert claim.operation_id == claimable_id
+    reported = [entry["operation_id"] for entry in logs if entry["event"] == "composer_operation.stored_row_set_aside"]
+    assert len(reported) == len(set(reported)) == 10
+    assert admit(_second_authority(operation_store), sid, maximum=3)[1] is True
+
+
+def test_a_repaired_operation_is_found_again(operation_store, monkeypatch):
+    engine, _repository, authority, _service, _sid = operation_store
+    ((_, operation_id),) = _store_operations(operation_store, 1, damaged=True)
+    assert authority.claim_next(limit=1) == ()
+    _set_request_id(engine, operation_id, "repaired")
+    assert authority.claim_next(limit=1) == ()
+    later = time.monotonic() + composer_operation_authority._DAMAGED_ROW_RECHECK_SECONDS + 1
+    monkeypatch.setattr(composer_operation_authority.time, "monotonic", lambda: later)
+    (claim,) = authority.claim_next(limit=1)
+    assert claim.operation_id == operation_id
+
+
+def test_a_stored_time_the_driver_cannot_load_is_damage_to_its_own_row(operation_store):
+    engine, _repository, authority, _service, sid = operation_store
+    unloadable = "20000-01-01 00:00:00+00" if engine.dialect.name == "postgresql" else "not a time"
+    damaged = _store_operations(operation_store, 1, deadline_at=literal_column(f"'{unloadable}'"))
+    _store_operations(operation_store, 1, first=1)
+    # Such a deadline never passes, so the claim scan is the one that meets it.
+    for reader in (authority, _second_authority(operation_store)):
+        with pytest.raises(ComposerOperationCapacityError):
+            admit(reader, sid, maximum=1)
+        assert reader.count_nonterminal(limit=2) == 1
+    (claim,) = authority.claim_next(limit=2)
+    assert (str(claim.session_id), claim.operation_id) not in damaged
+    assert authority.claim_next(limit=2) == ()
+
+
+def test_a_failed_read_is_not_taken_for_a_damaged_operation(operation_store, monkeypatch):
+    _engine, _repository, authority, _service, sid = operation_store
+    _store_operations(operation_store, 1)
+    lost = OperationalError("select", {}, Exception("connection lost"))
+
+    def fail(_row):
+        raise lost
+
+    monkeypatch.setattr(composer_operation_authority, "_decode_stored_row", fail)
+    for call in (
+        lambda: authority.claim_next(limit=1),
+        lambda: authority.count_nonterminal(limit=1),
+        lambda: admit(authority, sid, maximum=1),
+    ):
+        with pytest.raises(OperationalError) as raised:
+            call()
+        assert raised.value is lost

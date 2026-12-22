@@ -1134,7 +1134,10 @@ async def test_unreadable_stored_operations_never_stop_the_worker(tmp_path, dama
             await _stop_poll_loop(worker, engine)
     reported = [entry for entry in logs if entry["event"] == "composer_operation.stored_row_set_aside"]
     unsettled = [entry for entry in logs if entry["event"] == "composer_operation.owner_unsettled"]
-    named = unsettled if damage in ("claimable_field", "claimable_body") else reported
+    named = unsettled if damage == "claimable_body" else reported
+    if damage == "queued_identity":
+        # The log names an identity only in the spelling every writer stores.
+        stored = [(session_id, "not a canonical UUID") for session_id, _operation_id in stored]
     assert sorted((entry["session_id"], entry["operation_id"]) for entry in named) == sorted(stored)
     assert len(reported) + len(unsettled) == len(stored)
     assert all(entry["log_level"] == "error" for entry in reported)

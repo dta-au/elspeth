@@ -507,6 +507,12 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- A damaged stored Composer operation no longer counts toward
+  `composer_async_max_queued_operations`, so it blocks only its own session.
+  This holds after a restart, across processes and for any number of damaged
+  rows. The worker passes over such rows to reach the sound ones, logs each
+  one once per process and reads it again every minute in case it was
+  repaired.
 - When a full replacement gives one name to two components, or repeats a node,
   output or edge ID, the refusal now names the component and the kinds that
   share the name. It reports every clash and unknown edge endpoint at once.
