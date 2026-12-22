@@ -218,6 +218,10 @@ _COALESCE_RUNTIME_MERGE_DEFAULT: Final[str] = CoalesceSettings.model_fields["mer
 # (``coalesce_merge_select_unsupported``). Anything outside this set keeps the
 # honest "not yet checked" abstention rather than a guessed guarantee.
 _MIRRORED_COALESCE_MERGES: Final[frozenset[str]] = frozenset({"union", "nested"})
+# What a composer node can author: the validator and the repair text both read these.
+COMPOSER_COALESCE_POLICIES: Final[tuple[str, ...]] = ("require_all", "best_effort", "first")
+COMPOSER_COALESCE_MERGES: Final[tuple[str, ...]] = ("union", "nested")
+BATCH_VALUE_FIELD_TYPES: Final[tuple[str, ...]] = ("int", "float")
 # Same one-owner rule for the scope binding: ``ScopeSettings.policy`` is
 # REQUIRED with no default (spec §3), so it deliberately has NO constant here —
 # a Stage-1 default may only RECORD a runtime default, never invent one.
@@ -2745,7 +2749,6 @@ def _batch_distribution_profile_value_field_entries(
         nodes=nodes,
         sink_names=frozenset(),
     )
-    numeric_types = {"int", "float"}
 
     for node in nodes:
         if node.plugin != "batch_distribution_profile":
@@ -2796,7 +2799,7 @@ def _batch_distribution_profile_value_field_entries(
                 )
             )
             continue
-        if field_type in numeric_types:
+        if field_type in BATCH_VALUE_FIELD_TYPES:
             continue
         errors.append(
             ValidationEntry(
@@ -9685,12 +9688,12 @@ class CompositionState:
                             "coalesce_policy_quorum_unsupported",
                         )
                     )
-                elif node.policy not in ("require_all", "best_effort", "first"):
+                elif node.policy not in COMPOSER_COALESCE_POLICIES:
                     errors.append(
                         _err(
                             f"node:{node.id}",
                             f"Coalesce '{node.id}' policy {node.policy!r} is not a valid policy. "
-                            "Valid values: require_all, best_effort, first.",
+                            f"Valid values: {', '.join(COMPOSER_COALESCE_POLICIES)}.",
                             "high",
                             "coalesce_policy_invalid",
                         )
@@ -9714,11 +9717,12 @@ class CompositionState:
                             "coalesce_merge_select_unsupported",
                         )
                     )
-                elif node.merge is not None and node.merge not in ("union", "nested"):
+                elif node.merge is not None and node.merge not in COMPOSER_COALESCE_MERGES:
                     errors.append(
                         _err(
                             f"node:{node.id}",
-                            f"Coalesce '{node.id}' merge {node.merge!r} is not a valid merge mode. Valid values: union, nested.",
+                            f"Coalesce '{node.id}' merge {node.merge!r} is not a valid merge mode. "
+                            f"Valid values: {', '.join(COMPOSER_COALESCE_MERGES)}.",
                             "high",
                             "coalesce_merge_invalid",
                         )

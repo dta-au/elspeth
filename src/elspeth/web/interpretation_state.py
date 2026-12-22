@@ -64,6 +64,7 @@ from elspeth.web.plugin_policy.coverage import node_has_blocking_control, node_h
 from elspeth.web.validation import INTERPRETATION_PLACEHOLDER_RE
 
 INTERPRETATION_REQUIREMENTS_KEY = "interpretation_requirements"
+DISPLAY_TITLE_MAX_LENGTH: Final[int] = 200
 PROMPT_TEMPLATE_PARTS_KEY = "prompt_template_parts"
 SOURCE_COMPONENT_ID = "source"
 INTERPRETATION_REVIEW_PENDING_CODE = "interpretation_review_pending"
@@ -2264,8 +2265,10 @@ def _coerce_requirement(value: Mapping[str, Any]) -> InterpretationRequirement:
     )
     if "display_title" in value:
         display_title = value["display_title"]
-        if not isinstance(display_title, str) or not display_title.strip() or len(display_title) > 200:
-            raise TypeError("interpretation requirement display_title must be a non-empty string of at most 200 characters")
+        if not isinstance(display_title, str) or not display_title.strip() or len(display_title) > DISPLAY_TITLE_MAX_LENGTH:
+            raise TypeError(
+                f"interpretation requirement display_title must be a non-empty string of at most {DISPLAY_TITLE_MAX_LENGTH} characters"
+            )
         requirement["display_title"] = display_title
     return requirement
 

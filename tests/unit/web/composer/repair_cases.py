@@ -288,6 +288,12 @@ def _source(**fields: Any) -> Callable[[Args], None]:
     return lambda args: args["source"].update(fields)
 
 
+def _second_source(args: Args) -> None:
+    """Two sources that publish to the same connection."""
+    first = args.pop("source")
+    args["sources"] = {"first": first, "second": deepcopy(first)}
+
+
 def _named_source(name: str) -> Callable[[Args], None]:
     return lambda args: args.update(sources={name: args.pop("source")})
 
@@ -665,6 +671,18 @@ CASES: tuple[RepairCase, ...] = (
         "Route every fork branch to the same coalesce/row_union",
     ),
     _case(
+        "fork_mixed_closure_invalid",
+        _graph(_gate("fork_rows", "rows", ["left", "right", "third"]), _coalesce(), outputs=("main", "third")),
+        _graph(
+            _gate("fork_rows", "rows", ["left", "right", "third"]),
+            _step("left_arm", "left", "main"),
+            _step("right_arm", "right", "main"),
+            outputs=("main", "third"),
+        ),
+        "route every branch to a sink or an ordinary node",
+        name="unbound",
+    ),
+    _case(
         "fork_multiple_closers_invalid",
         _two_barriers(lambda left, right: [_SHARED_FORK, left, right | {"branches": ["right_a", "right_b"]}], "right_a"),
         _two_barriers(_own_forks, "right_a"),
@@ -724,7 +742,7 @@ CASES: tuple[RepairCase, ...] = (
         ),
         _union_graph(),
         "1-64 characters",
-        "starts with a letter or digit",
+        "starts with a letter, a digit or one underscore",
         "Rename the matching fork_to branch",
         name="alias",
     ),
@@ -738,7 +756,7 @@ CASES: tuple[RepairCase, ...] = (
             _AFTER,
         ),
         _union_graph(),
-        "not a reserved label or a name beginning with '__'",
+        "starts with a letter, a digit or one underscore",
         "every route or input that uses the old name",
         name="connection",
     ),
@@ -890,7 +908,7 @@ CASES: tuple[RepairCase, ...] = (
         "scope_name_invalid",
         _collector_graph(scope_name="1 lines"),
         _collector_graph(),
-        "Set scope_name to a name that starts with a letter",
+        "Set scope_name to a name of 1-38 characters",
     ),
     _case(
         "node_scope_fields_unsupported",
@@ -1016,7 +1034,7 @@ CASES: tuple[RepairCase, ...] = (
         "file_sink_write_policy_invalid",
         _edit(_LINEAR, _drop_output_option("collision_policy")),
         _edit(_LINEAR, _output_options(mode="write", collision_policy="auto_increment")),
-        "Set options.mode='write' with collision_policy='auto_increment'",
+        "Set options.mode='write' with collision_policy 'auto_increment'",
     ),
     _case(
         "sink_path_policy_invalid",
@@ -1118,7 +1136,14 @@ CASES: tuple[RepairCase, ...] = (
             _coalesce(input="left_done", branches={"left": "left_done", "right": "right_done"}, on_success=None),
             _step("after", "merge", "main"),
         ),
-        "To merge branches, use a coalesce node",
+        "To join a fork's branches, use a coalesce or row_union",
+    ),
+    _case(
+        "duplicate_connection_producer",
+        _edit(_graph(_step("copy", "rows", "main")), _second_source),
+        _edit(_graph(_queue("rows"), _step("copy", "rows", "main")), _second_source),
+        "add a queue whose id and input are both that name",
+        name="independent",
     ),
     _case(
         "scope_name_duplicate",
@@ -1154,7 +1179,7 @@ CASES: tuple[RepairCase, ...] = (
         "connection_label_invalid",
         _edit(_graph(_step("copy", "bad name", "main")), _source(on_success="bad name")),
         _LINEAR,
-        "Use a valid label for the field",
+        "Rename both ends of a connection together",
     ),
     _case(
         "row_union_downstream_group_invalid",

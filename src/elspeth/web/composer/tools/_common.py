@@ -111,6 +111,7 @@ from elspeth.web.composer.state import _serialize_composition_edge as _serialize
 from elspeth.web.composer.tool_result_envelope import APPLIED_COMPONENT_KEYS, ValidationGuidance
 from elspeth.web.execution.schemas import ValidationResult
 from elspeth.web.interpretation_state import (
+    DISPLAY_TITLE_MAX_LENGTH,
     INTERPRETATION_REQUIREMENTS_KEY,
     SOURCE_AUTHORING_KEY,
     SOURCE_COMPONENT_ID,
@@ -3213,7 +3214,7 @@ def _resolver_owned_interpretation_requirement_error(
             return malformed_error
         if "display_title" in requirement:
             display_title = requirement["display_title"]
-            if type(display_title) is not str or not display_title.strip() or len(display_title) > 200:
+            if type(display_title) is not str or not display_title.strip() or len(display_title) > DISPLAY_TITLE_MAX_LENGTH:
                 return malformed_error
         kind = requirement["kind"]
         user_term = requirement["user_term"]

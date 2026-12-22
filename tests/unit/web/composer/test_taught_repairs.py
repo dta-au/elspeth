@@ -18,31 +18,48 @@ import re
 from collections.abc import Iterable
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import pytest
 from pydantic import ValidationError
 
-from elspeth.core.config import _MAX_NODE_NAME_LENGTH, _RESERVED_EDGE_LABELS
+from elspeth.core.config import (
+    _MAX_CONNECTION_NAME_LENGTH,
+    _MAX_NODE_NAME_LENGTH,
+    _RESERVED_EDGE_LABELS,
+    CoalesceSettings,
+    ScopeSettings,
+)
+from elspeth.plugins.infrastructure.config_base import OutputCollisionPolicy
 from elspeth.plugins.transforms.llm.base import LLMConfig
 from elspeth.web.composer.error_codes import REGISTERED_ERROR_CODES
 from elspeth.web.composer.pipeline_planner import _PLANNER_DECLARED_TOOL_NAMES, _allowlisted_candidate_feedback
+from elspeth.web.composer.state import COMPOSER_NODE_TYPES
 from elspeth.web.composer.tools import build_set_pipeline_candidate, generation, get_tool_definitions
 from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.composer.tools.generation import explain_validation_code, validation_guidance_items
 from elspeth.web.composer.tools.sessions import SetPipelineCandidate
 from tests.unit.web.composer.repair_cases import (
+    _AFTER,
+    _ARMS,
+    _FORK,
     CASES,
     PARTIAL_REPAIRS,
     UNPROVEN,
     WITHOUT_REPAIR,
     Args,
     RepairCase,
+    _collector_graph,
     _edges,
     _edit,
+    _gate,
     _graph,
+    _merge_graph,
     _named_source,
+    _output_options,
+    _source,
     _step,
+    _union,
 )
 from tests.unit.web.composer.test_set_pipeline_candidate import _empty_state, _trained_context
 
@@ -187,32 +204,46 @@ def _name_proposal(code: str, name: str) -> Any:
         return _graph(_step(name, "rows", "main"))
     if code == "output_name_invalid":
         return _graph(_step("copy", "rows", name), outputs=(name,))
+    if code == "scope_name_invalid":
+        return _collector_graph(scope_name=name)
+    if code == "connection_label_invalid":
+        return _edit(_graph(_step("copy", name, "main")), _source(on_success=name))
+    if code == "row_union_branch_invalid":
+        arms = (_ARMS[0] | {"input": name}, _ARMS[1])
+        return _graph(
+            _gate("fork_rows", "rows", [name, "right"]), *arms, _union(branches={name: "left_done", "right": "right_done"}), _AFTER
+        )
+    if code == "row_union_on_success_invalid":
+        return _graph(_FORK, *_ARMS, _union(on_success=name), _AFTER | {"input": name})
     return _edit(_graph(_step("copy", "rows", "main")), _named_source(name))
 
 
+_LETTER = "starts with a letter and"
+_WIDER = "starts with a letter, a digit or one underscore and"
+
+
 @pytest.mark.parametrize(
-    ("code", "first_characters", "good", "bad"),
+    ("code", "limit", "first_characters", "good", "bad"),
     [
-        ("source_name_invalid", "starts with a letter and", ("b", "a-b_9"), ("9a", "_a", "Orders", "a b", "a.b")),
-        ("node_id_invalid", "starts with a letter and", ("b", "A-b_9"), ("9a", "_a", "a b", "a.b")),
-        (
-            "output_name_invalid",
-            "starts with a letter, a digit or one underscore and",
-            ("b", "9a", "_a", "a-b_9"),
-            ("__a", "-a", "Main", "a b", "a.b"),
-        ),
+        ("source_name_invalid", _MAX_NODE_NAME_LENGTH, _LETTER, ("b", "a-b_9"), ("9a", "_a", "Orders", "a b", "a.b")),
+        ("node_id_invalid", _MAX_NODE_NAME_LENGTH, _LETTER, ("b", "A-b_9"), ("9a", "_a", "a b", "a.b")),
+        ("output_name_invalid", _MAX_NODE_NAME_LENGTH, _WIDER, ("b", "9a", "_a", "a-b_9"), ("__a", "-a", "Main", "a b", "a.b")),
+        ("scope_name_invalid", _MAX_NODE_NAME_LENGTH, _LETTER, ("b", "A-b_9"), ("9a", "_a", "a b", "a.b")),
+        ("connection_label_invalid", _MAX_CONNECTION_NAME_LENGTH, _WIDER, ("b", "9a", "_a", "A-b_9"), ("__a", "-a", "a b", "a.b")),
+        ("row_union_branch_invalid", _MAX_CONNECTION_NAME_LENGTH, _WIDER, ("b", "9a", "_a", "A-b_9"), ("__a", "-a", "a b", "a.b")),
+        ("row_union_on_success_invalid", _MAX_CONNECTION_NAME_LENGTH, _WIDER, ("b", "9a", "_a", "A-b_9"), ("__a", "-a", "a b", "a.b")),
     ],
-    ids=["source", "node", "output"],
+    ids=["source", "node", "output", "scope", "connection", "union_branch", "union_release"],
 )
 def test_name_repairs_state_the_rule_the_validator_applies(
-    code: str, first_characters: str, good: tuple[str, ...], bad: tuple[str, ...], tmp_path: Path
+    code: str, limit: int, first_characters: str, good: tuple[str, ...], bad: tuple[str, ...], tmp_path: Path
 ) -> None:
     guidance = explain_validation_code(code)
     assert guidance is not None
     repair = guidance[1]
-    assert f"of 1-{_MAX_NODE_NAME_LENGTH} characters that {first_characters} uses only letters, digits, underscores and hyphens" in repair
+    assert f"of 1-{limit} characters that {first_characters} uses only letters, digits, underscores and hyphens" in repair
     # "lowercase" is a rule for sources and outputs; for nodes only a queue has it.
-    assert ("Choose a lowercase" in repair) is (code != "node_id_invalid")
+    assert ("Choose a lowercase" in repair) is (code in {"source_name_invalid", "output_name_invalid"})
     for label in _RESERVED_EDGE_LABELS:
         assert f"'{label}'" in repair
 
@@ -220,9 +251,71 @@ def test_name_repairs_state_the_rule_the_validator_applies(
         errors = _propose(_name_proposal(code, name)(tmp_path), tmp_path).result.validation.errors
         return code in {error.error_code for error in errors}
 
-    longest = "a" * _MAX_NODE_NAME_LENGTH
+    longest = "a" * limit
     assert [name for name in (*good, longest) if refused(name)] == []
     assert [name for name in (*bad, longest + "a", *sorted(_RESERVED_EDGE_LABELS)) if not refused(name)] == []
+
+
+def _policy(kind: str, value: str) -> Any:
+    if kind == "node_type":
+        return _graph(_step("copy", "rows", "main", node_type=value))
+    if kind == "scope_policy":
+        return _collector_graph(scope_policy=value)
+    if kind == "collision_policy":
+        return _edit(_graph(_step("copy", "rows", "main")), _output_options(mode="write", collision_policy=value))
+    return _merge_graph(**{"timeout_seconds": 5, kind: value})
+
+
+@pytest.mark.parametrize(
+    ("kind", "vocabulary", "codes", "phrase"),
+    [
+        ("node_type", COMPOSER_NODE_TYPES, {"unknown_node_type"}, "node kinds: {}."),
+        (
+            "policy",
+            get_args(CoalesceSettings.model_fields["policy"].annotation),
+            {"coalesce_policy_invalid", "coalesce_policy_quorum_unsupported"},
+            "Set policy to one of: {} — and merge",
+        ),
+        (
+            "merge",
+            get_args(CoalesceSettings.model_fields["merge"].annotation),
+            {"coalesce_merge_invalid", "coalesce_merge_select_unsupported"},
+            "merge to one of: {}.",
+        ),
+        (
+            "scope_policy",
+            get_args(ScopeSettings.model_fields["policy"].annotation),
+            {"collector_scope_policy_invalid"},
+            "Set scope_policy to {} There is no default",
+        ),
+        (
+            "collision_policy",
+            get_args(OutputCollisionPolicy),
+            {"file_sink_write_policy_invalid"},
+            "options.mode='write' with collision_policy {},",
+        ),
+    ],
+    ids=["node_type", "coalesce_policy", "coalesce_merge", "scope_policy", "collision_policy"],
+)
+def test_repairs_name_exactly_the_values_the_validator_accepts(
+    kind: str, vocabulary: Iterable[str], codes: set[str], phrase: str, tmp_path: Path
+) -> None:
+    def refused(value: str) -> bool:
+        errors = _propose(_policy(kind, value)(tmp_path), tmp_path).result.validation.errors
+        # The sink's own options model refuses some write policies before the shared check does.
+        return bool((codes | {"plugin_options_invalid"}) & {error.error_code for error in errors})
+
+    before, after = phrase.split("{}")
+    accepted = {value for value in vocabulary if not refused(value)}
+    assert accepted
+    assert refused("no_such_value")
+    for code in sorted(codes):
+        guidance = explain_validation_code(code)
+        assert guidance is not None
+        text = " ".join(guidance)
+        named = text[text.index(before) + len(before) :]
+        named = named[: named.index(after)]
+        assert {value for value in vocabulary if re.search(rf"\b{value}\b", named)} == accepted
 
 
 # --- tools a repair may name ---------------------------------------------------------------------
