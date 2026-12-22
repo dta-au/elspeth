@@ -1408,7 +1408,97 @@ return result
 }
 
 
+# method -> tests of the refusals its outline elides, in source order
+REFUSALS = {
+    "_run_composer_terminal_sql": ("isinstance(outcome, BaseException)",),
+    "fail_composer_async_operation": ("frozen_failure_message_id is None",),
+    "complete_composer_async_operation": ("assistant_record is None",),
+    "_create_app": (
+        "settings is None",
+        "settings.secret_key == 'change-me-in-production' and (not _allow_insecure_test_keys(settings.host))",
+        "plugin_snapshot is None",
+        "web_instance_membership.draining is not instance_draining",
+        "multi_worker_reason is not None",
+        "request.scope['type'] != 'http'",
+        "exc.errno not in _RETRYABLE_STORAGE_ERRNOS",
+    ),
+    "_run_composer_turn": (
+        "turn.budget_seconds != budget_anchor.remaining_at_running_seconds",
+        "observation.compose_result is not None or observation.pending_exception_llm_calls or observation.audit_cohort_durable or (observation.compose_base_state_id is not None)",
+        "request_lifecycle.durable_completed",
+        "compose_base_state_id != request.state_id",
+        "not isinstance(ingress_result, MessageIngressFresh)",
+        "ingress_cancellation is not None",
+        "latest_user is None or latest_user.id != request.expected_user_message_id",
+        "any((row.role == 'assistant' and (not row.tool_calls) for row in recompose_conversation[latest_user_index + 1:]))",
+        "any((p.user_message_id == latest_user.id and p.pipeline_metadata is not None and (p.status in ('pending', 'committed')) for p in proposals))",
+        "not send_conversation or send_conversation[-1].id != turn_user_message_id",
+        "commit_timeout_seconds <= 0",
+        "composition_content_hash(result.state) != composition_content_hash(state)",
+        "gate_changed and identity is None",
+        "type(history_outcome) is not _RetainedOperationReadOutcome",
+        "history_outcome.original_error is not None",
+        "history_cancellations",
+        "len(history_cancellations) == 1",
+        "history_cancellations",
+        "retained_operation_context is None",
+        "compose_budget_seconds <= 0",
+        "compose_budget_seconds <= 0",
+        "post_provider_error is not None",
+        "type(failure) is not ComposerToolFailure",
+        "crash is None",
+        "isinstance(crash_failure, BaseExceptionGroup)",
+        "isinstance(crash_failure, BaseExceptionGroup)",
+        "isinstance(exc, CredentialMaterialRefused)",
+        "post_provider_error is not None",
+        "type(post_provider_error) is ComposerTurnDeadlineExpired and continuation_cancellations",
+        "secondary",
+        "settled_record is None",
+        "deferred_cancellation is not None",
+        "observation.deferred_cancellation is not None",
+        "request_lifecycle.durable_completed",
+        "len(auto_title_cancellations) > 1",
+        "len(auto_title_cancellations) > 1",
+        "len(auto_title_cancellations) > 1",
+    ),
+    "_run_started_under_lease": (
+        "len(settlement.deferred_cancellations) == 1",
+        "owner is None",
+        "watcher_failures",
+        "unhandled_primary is not None",
+        "len(watcher_failures) == 1",
+    ),
+    "_reconcile_failed_adoption": (
+        "type(read_outcome) is RequiredSQLRaised",
+        "body_failure is not None and close_failure is not body_failure",
+    ),
+    "accept_composition_proposal": (
+        "body is None or body.draft_hash is None",
+        "not cleanup",
+        "cleanup_cancelled",
+        "cancellation_deferred or cleanup_cancelled",
+        "cancellation_deferred",
+        "cancellation_deferred",
+        "cleanup_cancelled and (not isinstance(primary, asyncio.CancelledError))",
+        "cancellation_deferred or cleanup_cancelled",
+    ),
+    "_settle_pipeline_proposal_under_compose_lock": (
+        "committed_state_id is None",
+        "type(replayed) is not PipelineProposalSettlementResult or replayed.proposal.id != proposal.id or replayed.state.id != proposal.committed_state_id or (replayed.state.session_id != proposal.session_id)",
+        "cancellation_state.requested",
+        "cancellation_state.requested",
+        "cancellation_state.requested",
+    ),
+    "settle_pipeline_proposal_under_compose_lock": (
+        "required_binding is not None and type(required_binding) is not RequiredWorkBinding",
+        "type(required_work) is not RequiredWorkCoordinator",
+        "required_work.authority.context != session_operation_context",
+        "parent_binding.coordinator is not required_work",
+    ),
+}
+
+
 def reviewed_outline_failures(label, functions):
     """Compare each ``name -> definition`` with its outline; every name must have one."""
-    failures = [reviewed_order_failure(function, *OUTLINES[name]) for name, function in functions.items()]
+    failures = [reviewed_order_failure(function, *OUTLINES[name], refusals=REFUSALS.get(name, ())) for name, function in functions.items()]
     return [f"{label}: {failure}" for failure in failures if failure is not None]
