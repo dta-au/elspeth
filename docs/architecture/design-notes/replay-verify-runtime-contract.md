@@ -66,6 +66,11 @@ Verify repeats the live steps up to the one that failed and requires the same
 kind of failure; it sends no request. A source row with neither the request nor
 such a failure is incomplete audit evidence and stops the run.
 
+A row can also fail while it follows a redirect. The first request then has a
+call, which keeps the redirect answer, each later request and the failure which
+ended the chain. A refused target has the kind of refusal in `url_refusal`.
+Replay repeats the chain and its failure from that record.
+
 Verify makes its live call only after explicit mode admission, records the
 actual result, compares it with the corresponding source call, and durably
 records match, mismatch, missing-recording, or unverifiable evidence. A

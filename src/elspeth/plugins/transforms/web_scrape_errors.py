@@ -19,11 +19,12 @@ from elspeth.contracts.errors import (
     TransformErrorReason,
     VerificationMismatchError,
 )
+from elspeth.contracts.http_policy import DNSFailureKind, SSRFRefusalKind
 from elspeth.contracts.recorded_error import read_node_error
 from elspeth.contracts.uri import HttpTarget
-from elspeth.core.security.web import DNSFailureKind, SSRFRefusalKind, recorded_resolution_refusal, validate_url_for_ssrf
 from elspeth.core.security.web import NetworkError as SSRFNetworkError
 from elspeth.core.security.web import SSRFBlockedError as PolicySSRFBlockedError
+from elspeth.core.security.web import recorded_resolution_refusal, validate_url_for_ssrf
 
 if TYPE_CHECKING:
     from elspeth.plugins.transforms.web_scrape_pagination import PageProvenance

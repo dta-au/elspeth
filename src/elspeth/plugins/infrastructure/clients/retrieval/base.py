@@ -10,10 +10,11 @@ from elspeth.contracts.audit_evidence import AuditEvidenceBase
 from elspeth.contracts.call_mode import SourceRequestNotSentError
 from elspeth.contracts.coordination import WorkerMembershipToken
 from elspeth.contracts.errors import AuditIntegrityError, PluginRetryableError
+from elspeth.contracts.http_policy import DNSFailureKind, SSRFRefusalKind
 from elspeth.contracts.probes import CollectionReadinessResult
 from elspeth.contracts.recorded_error import read_node_error
 from elspeth.contracts.scheduler import TokenWorkItem
-from elspeth.core.security.web import DNSFailureKind, NetworkError, SSRFBlockedError, SSRFRefusalKind, recorded_resolution_refusal
+from elspeth.core.security.web import NetworkError, SSRFBlockedError, recorded_resolution_refusal
 from elspeth.plugins.infrastructure.clients.retrieval.types import RetrievalChunk
 
 
