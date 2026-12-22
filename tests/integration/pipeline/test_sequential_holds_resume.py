@@ -41,7 +41,10 @@ from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
 from elspeth.core.config import CheckpointSettings
 from elspeth.core.dag import ExecutionGraph, GraphValidationError
 from elspeth.core.landscape import LandscapeDB
+from elspeth.core.landscape.scheduler import BarrierRestoreReadModel
+from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import (
+    batches_table,
     node_states_table,
     run_sources_table,
     runs_table,
@@ -58,9 +61,10 @@ from elspeth.engine.orchestrator.preflight import (
     sink_effect_modes_from_runtime_bindings,
     validate_pipeline_sink_effect_capabilities,
 )
+from elspeth.engine.processor import RowProcessor
 from elspeth.plugins.infrastructure.runtime_factory import instantiate_plugins_from_config
 from elspeth.plugins.transforms.llm.model_catalog import read_openrouter_catalog_snapshot_id
-from tests.fixtures.passthrough_batch_plugins import passthrough_batch_plugins
+from tests.fixtures.passthrough_batch_plugins import PassthroughIdentityBatch, passthrough_batch_plugins
 from tests.helpers.group_loss_facts import group_loss_facts
 
 Sections = dict[str, str]
@@ -575,3 +579,180 @@ def new_database() -> NewDatabase:
     The PostgreSQL twin of this module runs the same tests with its own fixture of this name.
     """
     return lambda: None
+
+
+# --- The reported shape, and a fault between the points of one release ---------
+
+
+REPORTED_NAMES = ("first", "second")
+# The reported shape, with no buffer in front: the first aggregation releases
+# every two rows into a second one that flushes only at the end of the source.
+REPORTED_BODY = (
+    "aggregations:"
+    + _aggregation("first", "buffered", "into_second", "passthrough", 2)
+    + _aggregation("second", "into_second", "out", "passthrough", 100)
+)
+
+
+def assert_reported_shape_resumes(root: Path, *, fault: bool, database_url: NewDatabase) -> None:
+    control = control_run(root / "control", REPORTED_BODY, REPORTED_NAMES, database_url=database_url())
+    cuts = resumable_cuts(control["states"])
+    # One row is still held by the first aggregation while the second holds four, and later the second holds all five.
+    assert [held for _read, held in cuts] == [
+        (("first", 1), ("second", 4)),
+        (("first", 0), ("second", 4)),
+        (("first", 0), ("second", 5)),
+    ]
+    for read, held in cuts:
+        seen, seen_counters = cut_and_resume(
+            root / f"cut-{read}", REPORTED_BODY, REPORTED_NAMES, cut_at=read, fault=fault, database_url=database_url()
+        )
+        assert seen == control["record"], (read, held)
+        assert seen_counters == control["counters"], (read, held)
+
+
+@pytest.mark.parametrize("fault", [False, True], ids=["stop", "fault"])
+def test_two_passthrough_aggregations_in_a_row_resume(tmp_path: Path, new_database: NewDatabase, fault: bool) -> None:
+    assert_reported_shape_resumes(tmp_path, fault=fault, database_url=new_database)
+
+
+TWO_PASSTHROUGH = ("passthrough", "passthrough")
+
+
+def _fault_before_release(monkeypatch: pytest.MonkeyPatch, step: str, flush: int) -> None:
+    """Fault after a step's n-th flush committed its result, before its rows leave the barrier."""
+    route = RowProcessor._route_passthrough_results
+    seen: list[str] = []
+
+    def fault(processor: RowProcessor, fctx: Any, result: Any) -> Any:
+        seen.append(fctx.settings.name)
+        if seen.count(step) == flush and fctx.settings.name == step:
+            raise ProcessFault(f"fault before the release of flush {flush} of {step}")
+        return route(processor, fctx, result)
+
+    monkeypatch.setattr(RowProcessor, "_route_passthrough_results", fault)
+
+
+def _fault_before_hold(monkeypatch: pytest.MonkeyPatch, step: str, arrival: int) -> None:
+    """Fault after a row left the earlier barrier, before the step records its n-th hold."""
+    adopt = TokenSchedulerRepository.adopt_blocked_barrier_item
+    seen: list[str] = []
+
+    def fault(scheduler: TokenSchedulerRepository, **kwargs: Any) -> Any:
+        if step in kwargs["barrier_key"]:
+            seen.append(kwargs["token_id"])
+            if len(seen) == arrival:
+                raise ProcessFault(f"fault before hold {arrival} of {step}")
+        return adopt(scheduler, **kwargs)
+
+    monkeypatch.setattr(TokenSchedulerRepository, "adopt_blocked_barrier_item", fault)
+
+
+# Per seam: the rows the two steps hold when the fault strikes (journal rows by barrier).
+_SEAMS: dict[str, tuple[Callable[[pytest.MonkeyPatch], None], Held]] = {
+    # The first step's second batch is COMPLETED with its two rows unreleased; the second step holds the first two.
+    "first-step-completed-not-released": (
+        lambda patch: _fault_before_release(patch, "passthrough_1", 2),
+        (("passthrough_1", 2), ("passthrough_2", 2)),
+    ),
+    # The second step's batch of rows the first released is COMPLETED and unreleased.
+    "second-step-completed-not-released": (
+        lambda patch: _fault_before_release(patch, "passthrough_2", 1),
+        (("passthrough_1", 0), ("passthrough_2", 3)),
+    ),
+    # The first step released its first two rows; the second step has recorded no hold yet.
+    "released-before-any-second-hold": (
+        lambda patch: _fault_before_hold(patch, "passthrough_2", 1),
+        (("passthrough_1", 0), ("passthrough_2", 1)),
+    ),
+    # The second step holds two rows; a third left the first step and its second hold is not recorded.
+    "released-with-earlier-rows-held": (
+        lambda patch: _fault_before_hold(patch, "passthrough_2", 3),
+        (("passthrough_1", 0), ("passthrough_2", 3)),
+    ),
+}
+
+
+def assert_a_fault_inside_a_release_resumes(root: Path, monkeypatch: pytest.MonkeyPatch, seam: str, *, database_url: NewDatabase) -> None:
+    install, held_at_fault = _SEAMS[seam]
+    body = pipeline_body(TWO_PASSTHROUGH)
+    names = step_names(TWO_PASSTHROUGH)
+    control = control_run(root / "control", body, names, database_url=database_url())
+    url = database_url()
+    env = build(root / "cut", body, database_url=url)
+    try:
+        with monkeypatch.context() as patch:
+            install(patch)
+            with pytest.raises(ProcessFault, match="fault before"):
+                run(env, threading.Event())
+        assert status(env) == "failed"
+        exhausted, held = held_state(env, names)
+        assert exhausted
+        assert held == held_at_fault
+    finally:
+        env["db"].close()
+    fresh = build(root / "cut", body, purpose=SinkEffectExecutionPurpose.RESUME, database_url=url)
+    try:
+        result = resume(fresh)
+        assert record(fresh, root / "cut") == control["record"]
+        assert counters(result) == control["counters"]
+    finally:
+        fresh["db"].close()
+
+
+@pytest.mark.parametrize("seam", sorted(_SEAMS))
+def test_a_fault_inside_a_release_resumes_as_the_uninterrupted_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, new_database: NewDatabase, seam: str
+) -> None:
+    assert_a_fault_inside_a_release_resumes(tmp_path, monkeypatch, seam, database_url=new_database)
+
+
+def test_a_hold_settled_by_a_retried_batch_is_not_a_duplicate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, new_database: NewDatabase
+) -> None:
+    """The first step's flush fails once, resume retries the batch, and a later resume finds its rows held again."""
+    body = pipeline_body(TWO_PASSTHROUGH)
+    names = step_names(TWO_PASSTHROUGH)
+    control = control_run(tmp_path / "control", body, names, database_url=new_database())
+    process = PassthroughIdentityBatch.process
+    flushes: list[int] = []
+
+    def fail_the_second_flush(plugin: PassthroughIdentityBatch, row: Any, ctx: Any) -> Any:
+        flushes.append(len(row))
+        if len(flushes) == 2:  # the buffer's flush, then the first step's first flush
+            raise ProcessFault("fault in the flush")
+        return process(plugin, row, ctx)
+
+    monkeypatch.setattr(PassthroughIdentityBatch, "process", fail_the_second_flush)
+    settled_on_a_retry: list[bool] = []
+    continued = BarrierRestoreReadModel._continued_on_a_retry
+
+    def spy(reads: BarrierRestoreReadModel, *args: Any, **kwargs: Any) -> bool:
+        settled_on_a_retry.append(continued(reads, *args, **kwargs))
+        return settled_on_a_retry[-1]
+
+    monkeypatch.setattr(BarrierRestoreReadModel, "_continued_on_a_retry", spy)
+    env = build(tmp_path / "cut", body, database_url=new_database())
+    try:
+        with pytest.raises(ProcessFault, match="fault in the flush"):
+            run(env, threading.Event())
+        second = CutAtRead(env, names, cut_when=lambda held: held[1][1] >= 2)
+        with pytest.raises(GracefulShutdownError):
+            resume(env, second)
+        assert second.cut_state is not None
+        with env["db"].connection() as conn:
+            retried = conn.execute(select(batches_table.c.batch_id).where(batches_table.c.retry_of_batch_id.is_not(None))).all()
+        assert len(retried) == 1
+        assert settled_on_a_retry == []
+        result = resume(env)
+        # Asked for each hold without a receipt on its own batch: the retried first hold, and the open second one.
+        assert sorted(set(settled_on_a_retry)) == [False, True]
+        # The failed flush and its retry add node states and journal rows of their own.
+        seen = record(env, tmp_path / "cut")
+        differs = {"node_states", "journal"}
+        assert {key: value for key, value in seen.items() if key not in differs} == {
+            key: value for key, value in control["record"].items() if key not in differs
+        }
+        assert counters(result) == control["counters"]
+    finally:
+        env["db"].close()

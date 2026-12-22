@@ -2118,9 +2118,19 @@ class BarrierRestoreReadModel:
                             aggregation_results_table.c.batch_id == batch_members_table.c.batch_id,
                             aggregation_results_table.c.run_id == batch_members_table.c.run_id,
                         ),
+                    ).join(
+                        batches_table,
+                        and_(
+                            aggregation_results_table.c.batch_id == batches_table.c.batch_id,
+                            aggregation_results_table.c.run_id == batches_table.c.run_id,
+                        ),
                     )
                 )
                 .where(aggregation_results_table.c.run_id == run_id)
+                # A member that an earlier passthrough aggregation released
+                # also belongs to that node's completed batch; only this
+                # node's receipts can still owe these members a release.
+                .where(batches_table.c.aggregation_node_id == aggregation_node_id)
                 .where(batch_members_table.c.token_id.in_(chunk))
                 .distinct()
             )

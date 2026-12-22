@@ -660,6 +660,13 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   the installed files, references visible in the binaries and additional
   candidates from the build dependencies. The release workflow checks the
   generated files against the installed wheels in each selected image.
+- A stopped or failed run can be resumed when a row that one aggregation released is held by a later one. Two
+  aggregations in a row, the first with `output_mode: passthrough`, left each held row with two acceptance records, and
+  resume refused the run with "found duplicate live BUFFERED acceptances" (0.8.20 as well). No row was lost or counted
+  twice, but the run could not be resumed. Resume now accepts one acceptance per aggregation, of which at most one is
+  without its batch's result receipt. It still refuses two acceptances in one aggregation and two open holds.
+- Resume no longer takes the completed batch of an earlier passthrough aggregation for an unreleased result of the
+  aggregation that holds the row now ("has divergent completion identity").
 
 ### Dependencies
 

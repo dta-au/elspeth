@@ -239,3 +239,19 @@ def test_a_step_reads_only_its_own_acceptance_of_a_token_held_before(tmp_path: P
             assert reads.list_live_buffered_outcomes(ref, aggregation_node_id=_node_id(env, "passthrough_3")) == []
     finally:
         env["db"].close()
+
+
+def test_a_step_owes_no_release_for_the_completed_batch_of_an_earlier_step(tmp_path: Path, new_database: NewDatabase) -> None:
+    env, run_id, held = _stopped_with_the_second_step_holding(tmp_path, THREE_PASSTHROUGH, new_database)
+    try:
+        reads = RecorderFactory(env["db"]).barrier_restore
+        # Every held token is a member of a completed batch of the buffer and of the first step.
+        assert all(len(_buffered_rows(env, token_id)) == 3 for token_id in held)
+        assert (
+            reads.list_committed_aggregation_output_receipts(
+                run_id, aggregation_node_id=_node_id(env, "passthrough_2"), blocked_token_ids=held
+            )
+            == ()
+        )
+    finally:
+        env["db"].close()
