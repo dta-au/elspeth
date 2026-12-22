@@ -96,6 +96,7 @@ _LIMITS = ArbitrationLimits(
 )
 
 
+# Provisional until 1.0: the count and the second are uncalibrated. The second runs from the first repeat.
 _REOPEN = ReopenPolicy(shared=False, max_reopens=8, retry_seconds=0, budget_seconds=1)
 
 

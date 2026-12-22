@@ -100,15 +100,15 @@ _PINS: dict[str, dict[str, dict[str, object]]] = {
     "sqlite": {
         "linear": {
             "counters": {
-                "statements": (986, 497),
-                "commits": (90, 34),
+                "statements": (857, 186),
+                "commits": (87, 21),
                 "core.canonical.canonical_json": (20, 14),
                 "core.canonical.stable_hash": (17, 15),
-                "contracts.hashing.canonical_json": (138, 107),
-                "contracts.hashing.stable_hash": (56, 66),
+                "contracts.hashing.canonical_json": (133, 92),
+                "contracts.hashing.stable_hash": (51, 51),
             },
             "sql_buckets": _bucket_pins("""
-BEGIN <expression> 101 34
+BEGIN <expression> 98 21
 DELETE checkpoints 1 0
 INSERT artifacts 1 0
 INSERT calls 3 0
@@ -120,7 +120,7 @@ INSERT operations 2 0
 INSERT payload_acquisitions 1 3
 INSERT payload_associations 1 3
 INSERT payload_attempts 1 3
-INSERT payload_audit_events 4 2
+INSERT payload_audit_events 2 1
 INSERT payload_claims 1 3
 INSERT payload_declarations 3 5
 INSERT payload_digests 2 1
@@ -147,11 +147,11 @@ INSERT token_work_items 0 1
 INSERT tokens 0 1
 PRAGMA foreign_keys 5 0
 PRAGMA journal_mode 5 0
-PRAGMA query_only 88 40
-PRAGMA synchronous 18 18
-RELEASE <expression> 10 14
-SAVEPOINT <expression> 10 14
-SELECT <expression> 155 43
+PRAGMA query_only 86 26
+PRAGMA synchronous 15 4
+RELEASE <expression> 4 6
+SAVEPOINT <expression> 4 6
+SELECT <expression> 139 11
 SELECT artifacts 1 0
 SELECT calls 3 0
 SELECT checkpoints 1 1
@@ -161,28 +161,25 @@ SELECT node_states 8 7
 SELECT nodes 5 3
 SELECT operations 15 0
 SELECT payload_associations 9 0
-SELECT payload_attempts 9 18
+SELECT payload_attempts 3 0
 SELECT payload_declarations 9 0
-SELECT payload_digests 1 3
 SELECT payload_edges 9 0
-SELECT payload_holders 28 53
-SELECT payload_members 3 9
-SELECT payload_namespaces 23 30
+SELECT payload_holders 15 6
+SELECT payload_members 5 10
+SELECT payload_namespaces 9 0
 SELECT payload_obligations 20 0
-SELECT payload_publications 12 5
-SELECT payload_purge_intents 1 3
-SELECT payload_quarantine 1 3
-SELECT payload_store_identity 23 30
+SELECT payload_publications 10 0
+SELECT payload_store_identity 9 0
 SELECT routing_events 0 4
 SELECT rows 0 2
 SELECT run_attributions 1 0
-SELECT run_coordination 10 14
+SELECT run_coordination 2 0
 SELECT run_prompt_inputs 1 0
 SELECT run_sources 3 0
-SELECT run_start_admissions 10 7
+SELECT run_start_admissions 9 2
 SELECT run_web_plugin_policy 1 0
-SELECT run_workers 12 22
-SELECT runs 34 21
+SELECT run_workers 4 0
+SELECT runs 22 0
 SELECT scheduler_events 1 0
 SELECT sink_effect_attempts 26 0
 SELECT sink_effect_members 17 0
@@ -191,40 +188,35 @@ SELECT sink_effects 56 0
 SELECT token_lineage_frames 1 1
 SELECT token_outcomes 4 1
 SELECT token_parents 0 1
-SELECT token_work_items 5 10
+SELECT token_work_items 5 8
 SELECT tokens 2 4
 UPDATE node_states 1 2
 UPDATE nodes 1 0
 UPDATE operations 2 0
-UPDATE payload_acquisitions 2 1
-UPDATE payload_attempts 1 3
-UPDATE payload_claims 1 3
-UPDATE payload_digests 2 1
 UPDATE payload_holders 1 0
 UPDATE payload_namespaces 1 0
-UPDATE run_coordination 122 18
+UPDATE run_coordination 118 10
 UPDATE run_sources 3 0
-UPDATE run_workers 3 8
+UPDATE run_workers 3 6
 UPDATE runs 1 0
 UPDATE sink_effect_attempts 3 0
 UPDATE sink_effect_members 2 0
 UPDATE sink_effect_streams 2 0
 UPDATE sink_effects 10 0
 UPDATE token_work_items 1 2
-WITH <expression> 2 1
 """),
         },
         "fork": {
             "counters": {
-                "statements": (1023, 1173),
-                "commits": (93, 85),
+                "statements": (894, 624),
+                "commits": (90, 68),
                 "core.canonical.canonical_json": (24, 36),
                 "core.canonical.stable_hash": (21, 27),
-                "contracts.hashing.canonical_json": (146, 217),
-                "contracts.hashing.stable_hash": (60, 135),
+                "contracts.hashing.canonical_json": (141, 194),
+                "contracts.hashing.stable_hash": (55, 112),
             },
             "sql_buckets": _bucket_pins("""
-BEGIN <expression> 110 93
+BEGIN <expression> 107 76
 DELETE checkpoints 1 0
 INSERT artifacts 1 0
 INSERT calls 3 0
@@ -239,7 +231,7 @@ INSERT operations 2 0
 INSERT payload_acquisitions 1 4
 INSERT payload_associations 1 6
 INSERT payload_attempts 1 4
-INSERT payload_audit_events 4 4
+INSERT payload_audit_events 2 2
 INSERT payload_claims 1 4
 INSERT payload_declarations 3 14
 INSERT payload_digests 2 2
@@ -268,11 +260,11 @@ INSERT token_work_items 0 3
 INSERT tokens 0 3
 PRAGMA foreign_keys 5 0
 PRAGMA journal_mode 5 0
-PRAGMA query_only 88 112
-PRAGMA synchronous 18 24
-RELEASE <expression> 10 27
-SAVEPOINT <expression> 10 27
-SELECT <expression> 164 104
+PRAGMA query_only 86 94
+PRAGMA synchronous 15 13
+RELEASE <expression> 4 19
+SAVEPOINT <expression> 4 19
+SELECT <expression> 148 40
 SELECT artifacts 1 0
 SELECT calls 3 0
 SELECT checkpoints 1 1
@@ -285,28 +277,25 @@ SELECT node_states 8 14
 SELECT nodes 5 8
 SELECT operations 15 0
 SELECT payload_associations 9 6
-SELECT payload_attempts 9 27
+SELECT payload_attempts 3 0
 SELECT payload_declarations 9 6
-SELECT payload_digests 1 4
 SELECT payload_edges 9 6
-SELECT payload_holders 28 112
-SELECT payload_members 3 14
-SELECT payload_namespaces 23 60
+SELECT payload_holders 15 22
+SELECT payload_members 5 26
+SELECT payload_namespaces 9 0
 SELECT payload_obligations 20 12
-SELECT payload_publications 12 26
-SELECT payload_purge_intents 1 4
-SELECT payload_quarantine 1 4
-SELECT payload_store_identity 23 60
+SELECT payload_publications 10 12
+SELECT payload_store_identity 9 0
 SELECT routing_events 0 4
 SELECT rows 0 8
 SELECT run_attributions 1 0
-SELECT run_coordination 10 26
+SELECT run_coordination 2 0
 SELECT run_prompt_inputs 1 0
 SELECT run_sources 3 0
-SELECT run_start_admissions 10 14
+SELECT run_start_admissions 9 6
 SELECT run_web_plugin_policy 1 0
-SELECT run_workers 12 50
-SELECT runs 34 40
+SELECT run_workers 4 2
+SELECT runs 22 0
 SELECT scheduler_events 1 0
 SELECT sink_effect_attempts 26 0
 SELECT sink_effect_members 17 0
@@ -315,40 +304,35 @@ SELECT sink_effects 56 0
 SELECT token_lineage_frames 4 17
 SELECT token_outcomes 4 4
 SELECT token_parents 1 4
-SELECT token_work_items 8 53
+SELECT token_work_items 8 33
 SELECT tokens 2 17
 UPDATE coalesce_effects 0 1
 UPDATE node_states 1 3
 UPDATE nodes 1 0
 UPDATE operations 2 0
-UPDATE payload_acquisitions 2 2
-UPDATE payload_attempts 1 4
-UPDATE payload_claims 1 4
-UPDATE payload_digests 2 2
 UPDATE payload_holders 1 0
 UPDATE payload_namespaces 1 0
-UPDATE run_coordination 131 37
+UPDATE run_coordination 127 25
 UPDATE run_sources 3 0
-UPDATE run_workers 3 16
+UPDATE run_workers 3 14
 UPDATE runs 1 0
 UPDATE sink_effect_attempts 3 0
 UPDATE sink_effect_members 2 0
 UPDATE sink_effect_streams 2 0
 UPDATE sink_effects 10 0
 UPDATE token_work_items 1 11
-WITH <expression> 2 2
 """),
         },
     },
     "postgres": {
         "linear": {
             "counters": {
-                "statements": (897, 509),
-                "commits": (90, 34),
+                "statements": (743, 138),
+                "commits": (87, 21),
                 "core.canonical.canonical_json": (20, 14),
                 "core.canonical.stable_hash": (17, 15),
-                "contracts.hashing.canonical_json": (138, 107),
-                "contracts.hashing.stable_hash": (56, 66),
+                "contracts.hashing.canonical_json": (133, 92),
+                "contracts.hashing.stable_hash": (51, 51),
             },
             "sql_buckets": {
                 "DELETE checkpoints": (1, 0),
@@ -362,7 +346,7 @@ WITH <expression> 2 2
                 "INSERT payload_acquisitions": (1, 3),
                 "INSERT payload_associations": (1, 3),
                 "INSERT payload_attempts": (1, 3),
-                "INSERT payload_audit_events": (4, 2),
+                "INSERT payload_audit_events": (2, 1),
                 "INSERT payload_claims": (1, 3),
                 "INSERT payload_declarations": (3, 5),
                 "INSERT payload_digests": (2, 1),
@@ -387,9 +371,9 @@ WITH <expression> 2 2
                 "INSERT token_outcomes": (1, 0),
                 "INSERT token_work_items": (0, 1),
                 "INSERT tokens": (0, 1),
-                "RELEASE <expression>": (10, 14),
-                "SAVEPOINT <expression>": (10, 14),
-                "SELECT <expression>": (193, 62),
+                "RELEASE <expression>": (2, 1),
+                "SAVEPOINT <expression>": (2, 1),
+                "SELECT <expression>": (171, 12),
                 "SELECT artifacts": (1, 0),
                 "SELECT calls": (3, 0),
                 "SELECT checkpoints": (1, 1),
@@ -399,29 +383,26 @@ WITH <expression> 2 2
                 "SELECT nodes": (5, 3),
                 "SELECT operations": (15, 0),
                 "SELECT payload_associations": (9, 0),
-                "SELECT payload_attempts": (9, 18),
+                "SELECT payload_attempts": (3, 0),
                 "SELECT payload_declarations": (9, 0),
-                "SELECT payload_digests": (1, 3),
                 "SELECT payload_edges": (9, 0),
-                "SELECT payload_holders": (28, 53),
-                "SELECT payload_members": (3, 9),
-                "SELECT payload_namespaces": (23, 30),
+                "SELECT payload_holders": (15, 6),
+                "SELECT payload_members": (5, 10),
+                "SELECT payload_namespaces": (9, 0),
                 "SELECT payload_obligations": (20, 0),
-                "SELECT payload_publications": (12, 5),
-                "SELECT payload_purge_intents": (1, 3),
-                "SELECT payload_quarantine": (1, 3),
-                "SELECT payload_store_identity": (23, 30),
-                "SELECT pg_catalog.current_setting": (9, 15),
+                "SELECT payload_publications": (10, 0),
+                "SELECT payload_store_identity": (9, 0),
+                "SELECT pg_catalog.current_setting": (4, 0),
                 "SELECT routing_events": (0, 4),
                 "SELECT rows": (0, 2),
                 "SELECT run_attributions": (1, 0),
-                "SELECT run_coordination": (10, 14),
+                "SELECT run_coordination": (2, 0),
                 "SELECT run_prompt_inputs": (1, 0),
                 "SELECT run_sources": (3, 0),
-                "SELECT run_start_admissions": (10, 7),
+                "SELECT run_start_admissions": (9, 2),
                 "SELECT run_web_plugin_policy": (1, 0),
-                "SELECT run_workers": (12, 22),
-                "SELECT runs": (34, 21),
+                "SELECT run_workers": (4, 0),
+                "SELECT runs": (22, 0),
                 "SELECT scheduler_events": (1, 0),
                 "SELECT sink_effect_attempts": (26, 0),
                 "SELECT sink_effect_members": (17, 0),
@@ -430,38 +411,33 @@ WITH <expression> 2 2
                 "SELECT token_lineage_frames": (1, 1),
                 "SELECT token_outcomes": (4, 1),
                 "SELECT token_parents": (0, 1),
-                "SELECT token_work_items": (5, 10),
+                "SELECT token_work_items": (5, 8),
                 "SELECT tokens": (3, 4),
-                "SET <expression>": (78, 71),
+                "SET <expression>": (60, 13),
                 "UPDATE node_states": (1, 2),
                 "UPDATE nodes": (1, 0),
                 "UPDATE operations": (2, 0),
-                "UPDATE payload_acquisitions": (2, 1),
-                "UPDATE payload_attempts": (1, 3),
-                "UPDATE payload_claims": (1, 3),
-                "UPDATE payload_digests": (2, 1),
                 "UPDATE payload_holders": (1, 0),
                 "UPDATE payload_namespaces": (1, 0),
-                "UPDATE run_coordination": (122, 18),
+                "UPDATE run_coordination": (118, 10),
                 "UPDATE run_sources": (3, 0),
-                "UPDATE run_workers": (3, 8),
+                "UPDATE run_workers": (3, 6),
                 "UPDATE runs": (1, 0),
                 "UPDATE sink_effect_attempts": (3, 0),
                 "UPDATE sink_effect_members": (2, 0),
                 "UPDATE sink_effect_streams": (2, 0),
                 "UPDATE sink_effects": (10, 0),
                 "UPDATE token_work_items": (1, 2),
-                "WITH <expression>": (2, 1),
             },
         },
         "fork": {
             "counters": {
-                "statements": (925, 1114),
-                "commits": (93, 85),
+                "statements": (771, 454),
+                "commits": (90, 68),
                 "core.canonical.canonical_json": (24, 36),
                 "core.canonical.stable_hash": (21, 27),
-                "contracts.hashing.canonical_json": (146, 217),
-                "contracts.hashing.stable_hash": (60, 135),
+                "contracts.hashing.canonical_json": (141, 194),
+                "contracts.hashing.stable_hash": (55, 112),
             },
             "sql_buckets": {
                 "DELETE checkpoints": (1, 0),
@@ -478,7 +454,7 @@ WITH <expression> 2 2
                 "INSERT payload_acquisitions": (1, 4),
                 "INSERT payload_associations": (1, 6),
                 "INSERT payload_attempts": (1, 4),
-                "INSERT payload_audit_events": (4, 4),
+                "INSERT payload_audit_events": (2, 2),
                 "INSERT payload_claims": (1, 4),
                 "INSERT payload_declarations": (3, 14),
                 "INSERT payload_digests": (2, 2),
@@ -505,9 +481,9 @@ WITH <expression> 2 2
                 "INSERT token_parents": (0, 2),
                 "INSERT token_work_items": (0, 3),
                 "INSERT tokens": (0, 3),
-                "RELEASE <expression>": (10, 27),
-                "SAVEPOINT <expression>": (10, 27),
-                "SELECT <expression>": (202, 129),
+                "RELEASE <expression>": (2, 1),
+                "SAVEPOINT <expression>": (2, 1),
+                "SELECT <expression>": (180, 41),
                 "SELECT artifacts": (1, 0),
                 "SELECT calls": (3, 0),
                 "SELECT checkpoints": (1, 1),
@@ -520,29 +496,26 @@ WITH <expression> 2 2
                 "SELECT nodes": (5, 8),
                 "SELECT operations": (15, 0),
                 "SELECT payload_associations": (9, 6),
-                "SELECT payload_attempts": (9, 27),
+                "SELECT payload_attempts": (3, 0),
                 "SELECT payload_declarations": (9, 6),
-                "SELECT payload_digests": (1, 4),
                 "SELECT payload_edges": (9, 6),
-                "SELECT payload_holders": (28, 112),
-                "SELECT payload_members": (3, 14),
-                "SELECT payload_namespaces": (23, 60),
+                "SELECT payload_holders": (15, 22),
+                "SELECT payload_members": (5, 26),
+                "SELECT payload_namespaces": (9, 0),
                 "SELECT payload_obligations": (20, 12),
-                "SELECT payload_publications": (12, 26),
-                "SELECT payload_purge_intents": (1, 4),
-                "SELECT payload_quarantine": (1, 4),
-                "SELECT payload_store_identity": (23, 60),
-                "SELECT pg_catalog.current_setting": (9, 20),
+                "SELECT payload_publications": (10, 12),
+                "SELECT payload_store_identity": (9, 0),
+                "SELECT pg_catalog.current_setting": (4, 0),
                 "SELECT routing_events": (0, 4),
                 "SELECT rows": (0, 8),
                 "SELECT run_attributions": (1, 0),
-                "SELECT run_coordination": (10, 26),
+                "SELECT run_coordination": (2, 0),
                 "SELECT run_prompt_inputs": (1, 0),
                 "SELECT run_sources": (3, 0),
-                "SELECT run_start_admissions": (10, 14),
+                "SELECT run_start_admissions": (9, 6),
                 "SELECT run_web_plugin_policy": (1, 0),
-                "SELECT run_workers": (12, 50),
-                "SELECT runs": (34, 40),
+                "SELECT run_workers": (4, 2),
+                "SELECT runs": (22, 0),
                 "SELECT scheduler_events": (1, 0),
                 "SELECT sink_effect_attempts": (26, 0),
                 "SELECT sink_effect_members": (17, 0),
@@ -551,29 +524,24 @@ WITH <expression> 2 2
                 "SELECT token_lineage_frames": (4, 17),
                 "SELECT token_outcomes": (4, 4),
                 "SELECT token_parents": (1, 4),
-                "SELECT token_work_items": (8, 53),
+                "SELECT token_work_items": (8, 33),
                 "SELECT tokens": (3, 20),
-                "SET <expression>": (78, 124),
+                "SET <expression>": (60, 47),
                 "UPDATE coalesce_effects": (0, 1),
                 "UPDATE node_states": (1, 3),
                 "UPDATE nodes": (1, 0),
                 "UPDATE operations": (2, 0),
-                "UPDATE payload_acquisitions": (2, 2),
-                "UPDATE payload_attempts": (1, 4),
-                "UPDATE payload_claims": (1, 4),
-                "UPDATE payload_digests": (2, 2),
                 "UPDATE payload_holders": (1, 0),
                 "UPDATE payload_namespaces": (1, 0),
-                "UPDATE run_coordination": (131, 37),
+                "UPDATE run_coordination": (127, 25),
                 "UPDATE run_sources": (3, 0),
-                "UPDATE run_workers": (3, 16),
+                "UPDATE run_workers": (3, 14),
                 "UPDATE runs": (1, 0),
                 "UPDATE sink_effect_attempts": (3, 0),
                 "UPDATE sink_effect_members": (2, 0),
                 "UPDATE sink_effect_streams": (2, 0),
                 "UPDATE sink_effects": (10, 0),
                 "UPDATE token_work_items": (1, 11),
-                "WITH <expression>": (2, 2),
             },
         },
     },

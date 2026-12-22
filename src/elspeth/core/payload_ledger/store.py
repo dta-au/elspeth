@@ -42,7 +42,7 @@ from elspeth.core.landscape.schema import run_start_admissions_table as permits
 from elspeth.core.landscape.schema import run_workers_table as workers
 from elspeth.core.landscape.schema import runs_table as runs
 from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
-from elspeth.core.payload_ledger import discrepancy, files, liveness
+from elspeth.core.payload_ledger import discrepancy, files, inline, liveness
 from elspeth.core.payload_ledger.admission import resolve_run_authority_on
 from elspeth.core.payload_ledger.arbitration import ArbitrationScope, PayloadContentionError, PayloadDeadlineError, _transaction, arbitrate
 from elspeth.core.payload_ledger.attempts import abort_on, claim_on, matches_attempt_on, seal_on
@@ -89,6 +89,11 @@ class LedgerStore:
             _validate_id(self.open_operation_id, 64)
             if self.authority.token is None:
                 raise PayloadAuthorityError("Operation outputs require an active RUN")
+
+    @property
+    def staging(self) -> inline.StagedMap:
+        """This process's deferred attempts on this database and root, shared by every writer bound to them."""
+        return inline.staging_of(self.db, self.binding)
 
     def _authorize(self, conn: Connection, *, admitting: bool = False) -> None:
         """The first deciding DML on an active RUN fences its own worker scope."""
@@ -178,14 +183,21 @@ class LedgerStore:
     def _matches(self, conn: Connection, attempt: PendingAttempt | SealedAttempt) -> bool:
         return attempt.authority == self.authority and matches_attempt_on(conn, self.binding, attempt) and self._current_on(conn)
 
-    def acquire(self, content: bytes, *, deadline: float) -> SealedAttempt:
-        return self.acquire_many(supplied=(content,), adopt=(), deadline=deadline)
+    def acquire(self, content: bytes, *, deadline: float, deferred: bool = False) -> SealedAttempt:
+        return self.acquire_many(supplied=(content,), adopt=(), deadline=deadline, deferred=deferred)
 
-    def adopt(self, sha256: str, *, deadline: float) -> SealedAttempt:
-        return self.acquire_many(supplied=(), adopt=(sha256,), deadline=deadline)
+    def adopt(self, sha256: str, *, deadline: float, deferred: bool = False) -> SealedAttempt:
+        return self.acquire_many(supplied=(), adopt=(sha256,), deadline=deadline, deferred=deferred)
 
-    def acquire_many(self, *, supplied: tuple[bytes, ...], adopt: tuple[str, ...], deadline: float) -> SealedAttempt:
-        """Claim the complete bounded manifest once before verifying any member."""
+    def acquire_many(
+        self, *, supplied: tuple[bytes, ...], adopt: tuple[str, ...], deadline: float, deferred: bool = False
+    ) -> SealedAttempt:
+        """Claim the complete bounded manifest once before verifying any member.
+
+        ``deferred`` lets an executing RUN return a verified seal that its
+        owner's transaction registers beside the publication. The caller must
+        publish, hold or read through this writer for the seal to gain a claim.
+        """
         require_no_active_transaction(self.db.engine)
         if type(supplied) is not tuple or type(adopt) is not tuple or not 1 <= len(supplied) + len(adopt) <= self.max_members:
             raise PayloadAttemptError("Expected a nonempty bounded payload acquisition")
@@ -200,6 +212,10 @@ class LedgerStore:
                 raise PayloadAttemptError("Conflicting payload supply declarations")
             contents[key] = payload
         requests = tuple(ClaimRequest(key, content is not None) for key, content in contents.items())
+        # Whatever staging cannot prove takes the protocol below, which also names every refusal.
+        staged = inline.stage(self, contents, deadline=deadline, deferred=deferred)
+        if staged is not None:
+            return staged
         with arbitrate(self.db, self.binding, LockMode.SHARED, limits=self.limits, deadline=deadline) as scope:
             observations: dict[str, files.PayloadObservation] = {}
             # Each phase is one durable transaction keyed by its attempt. A
@@ -360,7 +376,9 @@ class LedgerStore:
             confirm=committed,
         )
 
-    def _check_hold(self, sealed: SealedAttempt) -> None:
+    def _check_hold(self, sealed: SealedAttempt, *, after_read: bool = False) -> None:
+        if inline.check_hold(self, sealed, after_read=after_read):
+            return
         with self.db.read_only_connection() as conn:
             if not self._matches(conn, sealed):
                 raise PayloadAttemptError("No matching live payload seal")
@@ -376,13 +394,14 @@ class LedgerStore:
         if member is None:
             raise PayloadAttemptError("Digest is not a member of the supplied payload seal")
         self._check_hold(sealed)
+        backed = inline.protect(self, sealed)
         try:
             content = files.read_held(self.binding, member, policy=self.reopen_policy, max_bytes=max_bytes)
         except (files.MissingPayloadError, files.PayloadUnavailableError) as exc:
-            if exc.observation is not None:
+            if exc.observation is not None and backed:
                 self._record_miss(sealed, exc.observation)
             raise
-        self._check_hold(sealed)
+        self._check_hold(sealed, after_read=True)
         return content
 
     def _record_miss(self, sealed: SealedAttempt, observation: files.PayloadObservation) -> None:

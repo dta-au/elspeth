@@ -771,6 +771,29 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("verify_member", "route", "_install(root_fd, binding, member, content, policy)"),
         ("repair_member", "route", "_install(root_fd, binding, member, content, policy)"),
     ),
+    # An executing RUN's first install of a new file, before any ledger row names it.
+    "core/payload_ledger/inline.py": (
+        ("", "import", "elspeth.core.payload_ledger.store.LedgerStore"),
+        ("_View.refuse_changed", "construct value", "store: LedgerStore"),
+        ("_outside", "construct value", "store: LedgerStore"),
+        ("_install", "filesystem", "os.mkdir(key[:2], 448, dir_fd=root_fd)"),
+        ("_install", "filesystem", "os.open(temp_name, flags, 384, dir_fd=shard_fd)"),
+        ("_install", "filesystem", "os.replace(temp_name, key, src_dir_fd=shard_fd, dst_dir_fd=shard_fd)"),
+        ("_install", "filesystem", "os.unlink(temp_name, dir_fd=shard_fd)"),
+        ("_current", "construct value", "store: LedgerStore"),
+        ("stage", "construct value", "store: LedgerStore"),
+        ("stage", "route", "_install(root_fd, key, content, temp_id, staging.shards)"),
+        ("settle", "construct value", "store: LedgerStore"),
+        ("settle_held", "construct value", "store: LedgerStore"),
+        ("settle_naming", "construct value", "store: LedgerStore"),
+        ("_decide_page", "construct value", "store: LedgerStore"),
+        ("_budget", "construct value", "store: LedgerStore"),
+        ("check_hold", "construct value", "store: LedgerStore"),
+        ("protect", "construct value", "store: LedgerStore"),
+        ("prove_on", "construct value", "store: LedgerStore"),
+        ("_refuse_on", "construct value", "store: LedgerStore"),
+        ("decide_on", "construct value", "store: LedgerStore"),
+    ),
     # Run, share, replay, retention and reconciliation ownership.
     "core/payload_ledger/closure.py": (
         ("", "import", "elspeth.core.payload_ledger.provisioning.require_ready_registration_on"),
@@ -1071,9 +1094,17 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("RunPayloadStore._read", "store", "self._ledger.read_held(sealed, key, max_bytes=max_bytes)"),
         ("RunPayloadStore.exists", "store", "self.retrieve(content_hash)"),
         ("RunPayloadStore.for_operation", "returns", "RunPayloadStore"),
-        ("RunPayloadStore.journal_hold", "route", "self._ledger.acquire_many(supplied=supplied, adopt=adopted, deadline=deadline)"),
+        (
+            "RunPayloadStore.journal_hold",
+            "route",
+            "self._ledger.acquire_many(supplied=supplied, adopt=adopted, deadline=deadline, deferred=True)",
+        ),
         ("RunPayloadStore.prepare", "store value", "hold.store is not self._ledger"),
-        ("RunPayloadStore._prepare_seals", "route", "self._ledger.acquire_many(supplied=(), adopt=batch, deadline=deadline)"),
+        (
+            "RunPayloadStore._prepare_seals",
+            "route",
+            "self._ledger.acquire_many(supplied=(), adopt=batch, deadline=deadline, deferred=True)",
+        ),
         ("RunPayloadContext", "construct value", "store: RunPayloadStore"),
         ("RunPayloadContext.__post_init__", "store value", "isinstance(self.store, RunPayloadStore)"),
         ("RunPayloadContext.__post_init__", "construct value", "isinstance(self.store, RunPayloadStore)"),
@@ -1135,8 +1166,8 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
     "core/payload_ledger/store.py": (
         ("", "import", "elspeth.core.payload_ledger.attempts.claim_on"),
         ("", "import", "elspeth.core.payload_ledger.attempts.seal_on"),
-        ("LedgerStore.acquire", "route", "self.acquire_many(supplied=(content,), adopt=(), deadline=deadline)"),
-        ("LedgerStore.adopt", "route", "self.acquire_many(supplied=(), adopt=(sha256,), deadline=deadline)"),
+        ("LedgerStore.acquire", "route", "self.acquire_many(supplied=(content,), adopt=(), deadline=deadline, deferred=deferred)"),
+        ("LedgerStore.adopt", "route", "self.acquire_many(supplied=(), adopt=(sha256,), deadline=deadline, deferred=deferred)"),
         (
             "LedgerStore.acquire_many",
             "route",
@@ -1394,6 +1425,11 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
             "SourceBoundPayloadStore(mode=runtime_mode.mode, source_store=payload_store, current_store=payload_store, source_refs=refs.input_refs, output_refs=refs.output_refs, existence_refs=refs.existence_refs, refusals=source_refusals(payload_store, source_run_id))",
         ),
         ("RunContextFactory.initialize_run_context", "argument", "source_refusals[0] = payload_store"),
+    ),
+    "engine/orchestrator/run_finalization.py": (
+        ("", "import", "elspeth.core.payload_ledger.runtime.RunPayloadStore"),
+        ("settle_staged_payloads", "alias", "store = factory.payload_store"),
+        ("settle_staged_payloads", "construct value", "isinstance(store, RunPayloadStore)"),
     ),
     "engine/orchestrator/run_lifecycle.py": (
         ("", "import", "elspeth.core.payload_ledger.runtime.RunPayloadContext"),
