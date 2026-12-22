@@ -10,8 +10,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
-from functools import cached_property
-from typing import Any, cast, get_args
+from typing import Any, Self, cast, get_args
 
 import rfc8785
 from pydantic import JsonValue
@@ -229,15 +228,35 @@ def checked_verdict(recorded: RecordedReason) -> _RecordedObject:
     return read_transform_verdict(recorded.text)
 
 
-@dataclass(frozen=True, eq=False, repr=False)
-class ReasonView(Mapping[str, _FrozenValue]):
+class _ProjectionCache:
+    """One slot for a projection derived from a view's text.
+
+    It is not a field of the view, so a copy or pickle carries the text alone. It
+    needs a slot, because an instance dictionary would let a caller replace it.
+    """
+
+    __slots__ = ("_projection",)
+    _projection: Mapping[str, _FrozenValue] | None
+
+    def __new__(cls, *_args: object, **_kwargs: object) -> Self:
+        view = super().__new__(cls)
+        object.__setattr__(view, "_projection", None)
+        return view
+
+
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
+class ReasonView(_ProjectionCache, Mapping[str, _FrozenValue]):
     """Lazy, detached projection. Writers can bind the text without decoding twice."""
 
     text: str
 
-    @cached_property
+    @property
     def _fields(self) -> Mapping[str, _FrozenValue]:
-        return cast(Mapping[str, _FrozenValue], deep_freeze(read_transform_verdict(self.text)))
+        fields = self._projection
+        if fields is None:
+            fields = cast(Mapping[str, _FrozenValue], deep_freeze(read_transform_verdict(self.text)))
+            object.__setattr__(self, "_projection", fields)
+        return fields
 
     def __getitem__(self, key: str) -> _FrozenValue:
         return self._fields[key]
