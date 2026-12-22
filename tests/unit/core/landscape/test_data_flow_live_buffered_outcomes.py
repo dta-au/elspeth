@@ -39,7 +39,7 @@ def _setup_buffered_token() -> tuple[RecorderSetup, str, Batch, Token]:
     """Run + agg node + batch + one token; returns (setup, agg_node_id, batch, token)."""
     setup = make_recorder_with_run(run_id="run-buf-1")
     agg_node_id = register_test_node(
-        setup.factory.data_flow, setup.run_id, "agg-node-1", node_type=NodeType.TRANSFORM, plugin_name="batch_stats"
+        setup.factory.data_flow, setup.run_id, "agg-node-1", node_type=NodeType.TRANSFORM, plugin_name="batch_stats", sequence=1
     )
     batch = setup.factory.execution.create_batch(agg_node_id, coordination_token=leader_coordination_token(setup.factory, setup.run_id))
     _row, token = setup.factory.data_flow.create_row_with_token(
