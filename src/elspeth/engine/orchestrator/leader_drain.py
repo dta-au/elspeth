@@ -220,14 +220,14 @@ class LeaderDrainCoordinator:
             run_transform_runtime_preflights(
                 factory,
                 run_id,
-                config,
+                run_ctx.transforms,
                 run_ctx.ctx,
                 retry_manager=preflight_retry_manager,
                 shutdown_event=shutdown_event,
                 check_coordination_latch=check_coordination_latch,
             )
         except BaseException as pending_exc:
-            cleanup_plugins(config, run_ctx.ctx, include_source=True, pending_exc=pending_exc)
+            cleanup_plugins(config, run_ctx.ctx, include_source=True, pending_exc=pending_exc, started_transforms=run_ctx.transforms)
             raise
 
         loop_ctx = LoopContext(
@@ -429,7 +429,9 @@ class LeaderDrainCoordinator:
             raise
 
         finally:
-            cleanup_plugins(config, run_ctx.ctx, include_source=True, pending_exc=cleanup_pending_exc)
+            cleanup_plugins(
+                config, run_ctx.ctx, include_source=True, pending_exc=cleanup_pending_exc, started_transforms=run_ctx.transforms
+            )
 
         return loop_ctx.counters.to_run_result(run_id, status=RunStatus.RUNNING)
 

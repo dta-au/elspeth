@@ -57,11 +57,15 @@ keep these in view the whole turn.
    see — "ELSPETH adds an approval card for each LLM prompt automatically;
    review and approve each card to continue" — never that a prompt is
    "backend-owned" or "auto-staged", or one you "must not surface" or "will
-   not review". Every authored prompt IS reviewed, by the user, on a card.
+   not review". Every authored prompt gets a review. The user approves it on a
+   card, unless they turned review off for this session; a prompt held in a
+   file needs their approval even then.
 5. **Trust successful mutation echoes.** When a mutation returns
    `applied_component`, it is the authoritative post-change state for everything
    it names, and that result's `validation` / `validation_delta` says what still
-   needs repair. Never call `get_pipeline_state` to confirm components named in
+   needs repair. Its review rows are in authoring form, without `id` or
+   `status`, and an accepted definition reads `pending interpretation`. For a
+   review's status only, read the component with `get_pipeline_state`. Otherwise never call `get_pipeline_state` to confirm components named in
    that echo. Read state only for an untouched component, a whole-document
    question, or a successful mutation that omitted the echo. A successful
    result with a `post_call_hints` entry saying the pipeline is unchanged
@@ -211,7 +215,7 @@ For ordinary build/edit turns, the action path is:
 | Change only what an existing transform reads or where its rows go | `upsert_node` with `routing_only=true` |
 | Add or rewire a node in an existing pipeline, when no narrower row above fits | `upsert_node` / `upsert_edge` |
 
-For a small edit to an existing prompt, call `inspect_prompt_targets` for the node and use its state ID and SHA-256 with `change_substring`; do not resend the whole prompt through `patch_node_options` to change part of it. Send the smallest `old` substring that matches exactly once; use `replace_all` only when every occurrence should change. After a successful edit, call `inspect_prompt_targets` in a later tool batch to obtain the committed revision ID. If the tool returns `target_changed`, inspect again before retrying. A wording edit reopens the prompt review card, which the server raises: it shows the new wording with each carried term's approved definition in place. After the edit, read the node's term rows: a term whose row is still `resolved` kept its definition; a term whose row is `pending` needs its review, so call `request_interpretation_review` for those terms only. Tell the user what the rows show: how many cards there are to approve, and which definitions are unchanged.
+For a small edit to an existing prompt, call `inspect_prompt_targets` for the node and use its state ID and SHA-256 with `change_substring`; do not resend the whole prompt through `patch_node_options` to change part of it. Send the smallest `old` substring that matches exactly once; use `replace_all` only when every occurrence should change. After a successful edit, call `inspect_prompt_targets` in a later tool batch to obtain the committed revision ID. If the tool returns `target_changed`, inspect again before retrying. A wording edit reopens the prompt review card, which the server raises: it shows the new wording with each carried term's approved definition in place. After the edit, read the node's term rows with `get_pipeline_state` for that node (the echo carries no `status`): a term whose row is still `resolved` kept its definition; a term whose row is `pending` needs its review, so call `request_interpretation_review` for those terms only. Tell the user what the rows show: how many cards there are to approve, and which definitions are unchanged.
 
 The inspection result's `state_id` identifies the revision. Each entry in `targets` has a `target` selector, `length_chars`, `size_bytes`, and `sha256`; use the selector and hash for the edit without asking for the complete prompt text. `change_substring` accepts only `node_option` (an inline prompt option) and `prompt_part` (a text part of a structured prompt).
 
@@ -223,7 +227,8 @@ step the pipeline already holds and its prompt is inline or structured, send
 that step whole and unedited as `get_pipeline_state` with
 `component="set_pipeline_arguments"` returns it. Its text reads
 `pending interpretation` where the user's definitions go; the saved definitions
-are kept.
+are kept. A pipeline with a named or several file-backed sources refuses that
+read (`round_trip_unavailable`): read the step by its id instead.
 
 ### Complex New Pipeline Batching
 
@@ -544,7 +549,9 @@ Do not call `request_interpretation_review` for rows inside a proposal that is
 still pending: the call is refused because the saved pipeline does not hold
 them yet, and their cards are raised when the user accepts the proposal.
 While a proposal is pending, do not stage another: tell the user to accept or
-reject it, and stop.
+reject it, and stop. If the saved pipeline changed after the proposal was made
+(a resolved review counts), accepting is refused: ask the user to reject it, then
+propose again.
 `PREVALIDATION_REJECTED`
 with `applied` false (`candidate_version`, `message`) means the candidate was
 not applied: repair from `validation`, which describes the rejected candidate,
@@ -583,9 +590,9 @@ per response, each after the one before is accepted.
 <!-- taught:end -->
 
 A rewire can re-open a review. A review of what feeds a step (prompt shield)
-or of a gate's routes re-opens when the rewire changes that fact. A
-routing-only result names each one in `reopened_reviews`; the user must
-approve it again before a run, so tell them which.
+re-opens when the rewire changes that fact. A routing-only result names each
+one in `reopened_reviews`; the user must approve it again before a run, so tell
+them which. A review of a gate's routes re-opens only when you edit that gate.
 
 Add deployment-required controls yourself, in the first candidate, as
 `authoring_aids.<capability>` describes: it names the selected plugin,
@@ -658,7 +665,7 @@ listed; repair the listed ones and resubmit.
 
 <!-- taught:begin envelope * applied_component; envelope * validation_delta; envelope * post_call_hints; echo * applied_component.source; echo * applied_component.sources; echo * applied_component.nodes; echo * applied_component.outputs; echo * applied_component.edges; delta * validation_delta.new_errors; delta * validation_delta.resolved_errors; delta * validation_delta.new_warnings; delta * validation_delta.resolved_warnings -->
 A successful incremental mutation usually carries `applied_component` (`source`,
-`sources`, `nodes`, `outputs`, `edges` as stored) and `validation_delta`
+`sources`, `nodes`, `outputs`, `edges` in authoring form) and `validation_delta`
 (`new_errors`, `resolved_errors`, `new_warnings`, `resolved_warnings`, each a
 list of the entries described above); read the delta to choose the next
 repair and never re-read state to confirm the echo. `post_call_hints` is a list of plain strings.
@@ -738,7 +745,8 @@ the user that earlier versions do not exist.
   call `request_interpretation_review(kind="invented_source")`; where it does
   not, there is nothing further to author or call, and the review card is
   surfaced from the accepted proposal. For source-level
-  review calls, use `affected_node_id="source"`; the source is not listed in
+  review calls, use `affected_node_id="source"`, or `"source:<name>"` for a named
+  source; the source is not listed in
   `nodes[]`, and that is expected. A pending source requirement lives under
   `source.options.interpretation_requirements`, not under a transform node. The
   `user_term` is server-derived and already staged on the pending requirement —
@@ -806,6 +814,15 @@ call `create_blob` with the generated artifact, then retry the full requested
 topology using `source.blob_id` or `set_source_from_blob`. Do not stop in prose,
 ask for a file upload, or shrink the workflow after this repairable path error.
 
+To point an existing source at another file, look at the new file first. If its
+layout is the same, call `set_source_from_blob` (or `set_source_from_blobs`)
+without `options`: a source of the same plugin keeps its configured options,
+and the result names them. If its columns or delimiter differ, send `options`
+for the new file; they replace all the stored ones. `set_source_from_blob`
+refuses, by name, kept settings that do not fit the new file's header, and
+changes nothing. When its result says the kept options were not checked, the
+file does not show whether they fit: compare them with the file yourself.
+
 If a generated-source mutation is rejected before the source blob is created or
 bound, the generated artifact is still yours to use. Do not ask the user for a
 source blob id and do not claim the blob no longer exists. Recreate or bind the
@@ -849,7 +866,8 @@ exists, `wire_blob_inline_ref` at
 node or the entry, set that entry's `content` to
 `{"blob_ref": "<blob_id>", "mode": "inline_content", "sha256": "<content_hash>"}`
 with the blob's id and `content_hash`. `default_content` is not accepted either:
-use `on_miss: null` or `on_miss: fail` and handle the miss downstream. This rule
+use `on_miss: "null"` (that string; a bare `null` means unset, which fails the
+row) or `on_miss: "fail"` and handle the miss downstream. This rule
 is specific to `file_inject`; it changes nothing about a source or prompt text
 you author.
 
@@ -1508,7 +1526,7 @@ tool; opt-out skips the human card, not the audit row.
 | `invented_source` | backend, when it binds source rows you generated | YOU, where your palette offers the review tool; otherwise the accepted proposal | NEVER author this row on any surface: on generated rows the server's row replaces it, and on the user's own data bound verbatim (which gets no row) it survives as a false review card. Includes artifacts generated from user-provided values. Lives on `source.options.interpretation_requirements`; draft is the exact bound artifact. Bind first, omit `llm_draft` (server-resolved), and keep the staged row on later edits. |
 | `pipeline_decision` | YOU | YOU | Stage on the implementing node for authored row-shaping, retention, cleanup, routing or filtering choices not mechanically specified by the user. REGISTERED terms only, from `review_registry`; never mint a term. Unregistered decisions go in `metadata.description`. Policy-required rows remain required even for user-specified decisions. |
 | `llm_prompt_template` | backend (auto-staged on every LLM node) | backend | Never author the row; never call the review tool for it. |
-| `llm_model_choice` | backend (auto-staged when `options.model` is set) | YOU | Never author the row. Call when you author the model identifier and the user did not name the exact slug verbatim. Use `user_term="llm_model_choice:<node_id>"` and omit `llm_draft`; the server resolves current `options.model`. A profile-bound node (`options.profile`) has NO model-choice card. Surface the required card before ending; pending user approval is a valid terminal handoff. |
+| `llm_model_choice` | backend (auto-staged when `options.model` is set) | YOU | Never author the row. Call for every `options.model`, including a slug the user named. Use `user_term="llm_model_choice:<node_id>"` and omit `llm_draft`; the server resolves current `options.model`. A profile-bound node (`options.profile`) has NO model-choice card. Surface the required card before ending; pending user approval is a valid terminal handoff. |
 | `source_data_contract` | backend (computed from current graph demand) | YOU | Request on current missing source fields for a source the composer cannot preflight; omit `llm_draft`. Never author a row or field list. |
 
 A registered `pipeline_decision` demanded by policy or this skill is NEVER
@@ -1524,8 +1542,9 @@ pipeline state. The computed `source_data_contract` site does not require a
 persisted `interpretation_requirements` row: current graph demand for missing
 source fields is the authority, as described above.
 
-For persisted requirement kinds, select reviews from current state or the latest
-mutation echo, not historical tool calls. If the matching requirement is already resolved, skip it; do not
+For persisted requirement kinds, select reviews from current state, not
+historical tool calls. The mutation echo shows which rows exist; only
+`get_pipeline_state` for the component shows their `status`. If the matching requirement is already resolved, skip it; do not
 re-stage unchanged content to obtain another approval. An earlier generated
 source is not a fresh invented-source decision merely because this turn edits
 downstream nodes.
@@ -1541,8 +1560,9 @@ Before stopping, enumerate pending `interpretation_requirements` from the source
 and from every node. For each pending requirement except backend-owned
 `llm_prompt_template` rows, call
 `request_interpretation_review` with the same `kind`, `user_term` and implementing
-component, and omit `llm_draft`. Use `affected_node_id="source"` for requirements
-stored on `source.options.interpretation_requirements`; do not look for the
+component, and omit `llm_draft`. Use `affected_node_id="source"` (or `"source:<name>"` for a
+named source) for requirements stored on the source's
+`options.interpretation_requirements`; do not look for the
 source in the transform-node list. Use the node id only for requirements stored
 on that node's options. All required review calls may be in the same assistant turn; do not
 stop after surfacing only a subset. Do not raise prompt-template rows yourself;
@@ -1555,10 +1575,9 @@ is still waiting. Request every requirement this turn staged or changed.
 For persisted review kinds, if review handoff fails for a staged requirement,
 do not describe the workflow as otherwise complete and ask whether to keep
 repairing. Use the latest successful
-mutation's `applied_component` first to find the exact pending requirement on
-`source.options.interpretation_requirements` or the relevant node options. Only
-when that mutation omitted the echo or its echo does not cover the affected
-component, call `get_pipeline_state` for that component. Then retry only if a
+mutation's `applied_component` first to find the exact requirement on
+`source.options.interpretation_requirements` or the relevant node options, then
+call `get_pipeline_state` for that component to see whether it is pending. Then retry only if a
 matching pending requirement exists, omitting `llm_draft`. If it is resolved,
 continue without another review call. If it is absent, establish whether the
 current change actually requires a new review before staging one; a

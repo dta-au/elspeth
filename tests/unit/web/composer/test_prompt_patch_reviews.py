@@ -19,6 +19,7 @@ from elspeth.web.composer.tools import transforms as transform_tools
 from elspeth.web.composer.tools._common import _serialize_set_pipeline_arguments
 from elspeth.web.interpretation_state import (
     InterpretationReviewPending,
+    ReviewContractError,
     approved_prompt_artifact_hash_from_options,
     materialize_state_for_authoring,
     materialize_state_for_execution,
@@ -520,6 +521,10 @@ def _forced_refusal(*_args: object, **_kwargs: object) -> str:
     return "forced refusal"
 
 
+def _forced_review_contract_refusal(*_args: object, **_kwargs: object) -> ReviewContractError:
+    return ReviewContractError("interpretation_review_contract_unsatisfied", "forced refusal")
+
+
 def _forced_coded_refusal(*_args: object, **_kwargs: object) -> tuple[str, str]:
     return ("forced refusal", "plugin_options_invalid")
 
@@ -777,7 +782,7 @@ _REFUSAL_SEAMS = [
     ("_prevalidate_transform_for_context", _forced_coded_refusal, "plugin_options_invalid"),
     ("_post_mutation_invariant_error", _forced_coded_refusal, "plugin_options_invalid"),
     ("reconcile_authoritative_reviews", _forced_value_error, "review_reconciliation_failed"),
-    ("composition_review_contract_error", _forced_refusal, "interpretation_review_contract_unsatisfied"),
+    ("composition_review_contract_error", _forced_review_contract_refusal, "interpretation_review_contract_unsatisfied"),
 ]
 
 

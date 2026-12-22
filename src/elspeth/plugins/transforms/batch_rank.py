@@ -40,6 +40,7 @@ from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.emitted_option import EmittedToOutput
 from elspeth.contracts.errors import TransformErrorReason
+from elspeth.contracts.evidence_excerpt import evidence_count, evidence_type
 from elspeth.contracts.field_collision import detect_field_collisions
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition
@@ -126,7 +127,7 @@ class BatchRank(BaseTransform):
     name = "batch_rank"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:a9b2ff4a6ea66915"
+    source_file_hash: str | None = "sha256:b3fc73e1df6960c7"
     config_model = BatchRankConfig
     is_batch_aware = True
     max_batch_rows: int = MAX_BATCH_ROWS
@@ -318,7 +319,7 @@ class BatchRank(BaseTransform):
                 field=self._value_field,
                 row_index=row_index,
                 expected="numeric (int or float)",
-                found=type(raw_value).__name__,
+                found=evidence_type(raw_value),
             )
         return values
 
@@ -383,8 +384,8 @@ class BatchRank(BaseTransform):
         reason: TransformErrorReason = {
             "reason": "validation_failed",
             "cause": "batch_too_large",
-            "batch_size": batch_size,
-            "expected": f"at most {max_batch_rows} rows",
+            "batch_size": evidence_count(batch_size),
+            "expected": f"at most {evidence_count(max_batch_rows)} rows",
         }
         return TransformResult.error(reason, retryable=False)
 

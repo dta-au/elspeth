@@ -31,6 +31,7 @@ from pydantic import BaseModel, JsonValue
 
 from elspeth.composer_mcp.audit import JsonlEventRecorder
 from elspeth.composer_mcp.session import (
+    DamagedSessionError,
     InvalidSessionIdError,
     SessionCheckout,
     SessionCheckoutMismatchError,
@@ -51,7 +52,7 @@ from elspeth.contracts.composer_audit import (
 )
 from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
 from elspeth.contracts.composer_result_origin import ToolResultVariant
-from elspeth.contracts.errors import AuditIntegrityError, carries_audit_integrity_failure
+from elspeth.contracts.errors import AuditIntegrityError, carries_audit_integrity_failure, is_confined_to_session_state
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.secrets import DeferredSecretValueValidation
 from elspeth.core.canonical import canonical_json, stable_hash
@@ -197,6 +198,11 @@ class _McpClientSafeToolError(Exception):
 
 
 _INTEGRITY_STOP = "Audit integrity failure. Inspect the session and audit records before restarting the Composer server."
+
+
+# These tools act on a session named by the call, or on none. They stay
+# available while the working session is refused as damaged.
+_TOOLS_WITHOUT_WORKING_SESSION: frozenset[str] = frozenset({"new_session", "load_session", "list_sessions", "delete_session"})
 
 
 def _mcp_client_safe_tool_error(exc: Exception) -> _McpClientSafeToolError:
@@ -656,6 +662,9 @@ def create_server(
         ]
 
     integrity_failed = False
+    # Damage found in work that no session holds, by its working revision.
+    # Leaving that work ends the refusal, because its revision never returns.
+    damaged_unsaved_revision: str | None = None
 
     @server.call_tool(validate_input=False)  # type: ignore[untyped-decorator]
     async def call_tool(
@@ -676,11 +685,15 @@ def create_server(
             raise
 
     async def audited_call(name: str, arguments: dict[str, JsonValue]) -> CallToolResult | list[TextContent]:
-        nonlocal state_ref, audit_session, integrity_failed
+        nonlocal state_ref, audit_session, integrity_failed, damaged_unsaved_revision
         if sidecar is not None:
             sidecar.require_dispatch_ready()
         snapshot = state_ref
         dispatch_session = audit_session
+        # Resolution can bind a later session to dispatch_session while a
+        # preview waits. This id names the session that owns the snapshot.
+        snapshot_session_id = dispatch_session.session_id
+        damage_found = False
         runtime_preflight_callback: RuntimePreflight | None = None
         # Audit envelope around the entire dispatch. The try/finally
         # makes "audit fires before return" structurally enforceable —
@@ -751,6 +764,29 @@ def create_server(
                 isError=True,
             )
 
+        def _working_session_refusal() -> DamagedSessionError | None:
+            if snapshot_session_id is not None:
+                return session_manager.refusal(snapshot_session_id)
+            return DamagedSessionError.for_unsaved_work() if snapshot.revision == damaged_unsaved_revision else None
+
+        def _require_undamaged_working_session() -> None:
+            refusal = None if name in _TOOLS_WITHOUT_WORKING_SESSION else _working_session_refusal()
+            if refusal is not None:
+                raise refusal
+
+        def _damaged_session_result(exc: DamagedSessionError) -> CallToolResult:
+            # Nothing was changed. Record the same body the client receives,
+            # as for a checkout mismatch.
+            nonlocal status, result_dict
+            result_dict = {
+                "success": False,
+                "error": str(exc),
+                "code": "session_damaged",
+                "session_id": exc.session_id,
+            }
+            status = ComposerToolStatus.FAILED
+            return CallToolResult(content=[TextContent(type="text", text=json.dumps(result_dict, indent=2))], isError=True)
+
         def _capture_plugin_crash(exc: BaseException) -> None:
             nonlocal status, error_class, error_message
             # PLUGIN_CRASH path. Per docs/guides/data-trust-and-error-handling.md
@@ -761,6 +797,8 @@ def create_server(
             error_message = type(exc).__name__
 
         try:
+            _require_undamaged_working_session()
+
             # These paths can return feedback or start preflight before
             # _dispatch_tool applies its protective admission check.
             if canonicalization_failed is not None or (name == "preview_pipeline" and runtime_preflight is not None):
@@ -799,6 +837,7 @@ def create_server(
                 # Finish this admitted call's audit without invoking the tool.
                 if integrity_failed:
                     raise AuditIntegrityError(_INTEGRITY_STOP)
+                _require_undamaged_working_session()
                 _captured = preview_preflight
 
                 def _make_mcp_callback(
@@ -883,6 +922,10 @@ def create_server(
                         result_dict["state"] = generate_public_composition_dict(snapshot.state)
                     else:
                         result_dict["state"] = redact_source_storage_path(result_dict["state"])
+                    # A tool that left a damaged session in place must not
+                    # present its composition as usable.
+                    if state_ref is snapshot and _working_session_refusal() is not None:
+                        del result_dict["state"]
                 from elspeth.web.composer.hint_projection import project_wire_result
 
                 offered = frozenset(definition["name"] for definition in _build_tool_defs())
@@ -905,6 +948,8 @@ def create_server(
 
             status = ComposerToolStatus.SUCCESS if success else ComposerToolStatus.FAILED
             return CallToolResult(content=[TextContent(type="text", text=response_text)], isError=not success)
+        except DamagedSessionError as exc:
+            return _damaged_session_result(exc)
         except CredentialMaterialRefused as exc:
             if status is None:
                 status = ComposerToolStatus.ARG_ERROR
@@ -919,12 +964,24 @@ def create_server(
             error_message = "cancelled"
             raise
         except BaseException as exc:
-            # Stop before recording. A recorder failure in finally can
-            # supersede the original exception at the SDK boundary.
-            if carries_audit_integrity_failure(exc):
-                integrity_failed = True
             if status not in (ComposerToolStatus.ARG_ERROR, ComposerToolStatus.PLUGIN_CRASH):
                 _capture_plugin_crash(exc)
+            # Refuse before recording. A recorder failure in finally can
+            # supersede the original exception at the SDK boundary.
+            if carries_audit_integrity_failure(exc):
+                if isinstance(exc, Exception) and is_confined_to_session_state(exc) and name not in _TOOLS_WITHOUT_WORKING_SESSION:
+                    damage_found = True
+                    # error_class keeps the cause; the client gets the refusal
+                    # that every later call gets.
+                    if snapshot_session_id is not None:
+                        session_manager.mark_damaged(snapshot_session_id)
+                    else:
+                        damaged_unsaved_revision = snapshot.revision
+                    refusal = _working_session_refusal()
+                    assert refusal is not None
+                    return _damaged_session_result(refusal)
+                # The damage is not known to belong to one session.
+                integrity_failed = True
             raise
         finally:
             if status is None:
@@ -998,6 +1055,18 @@ def create_server(
                     sidecar.record_for_session(invocation, dispatch_session.session_id)
                 else:
                     audit_recorder.record(invocation)
+                # This call is on record, in a second file if need be. A
+                # session whose event file refuses records takes no more.
+                for recorded_session_id in (dispatch_session.session_id, audit_session.session_id):
+                    if sidecar is not None and recorded_session_id is not None and sidecar.events_unwritable(recorded_session_id):
+                        session_manager.mark_events_unwritable(recorded_session_id)
+            except Exception:
+                # The server's own recorder now refuses every call, and its
+                # error names a local path. Damage without its record cannot
+                # be left to one session either.
+                if damage_found or sidecar is not None:
+                    integrity_failed = True
+                raise
             finally:
                 if clear_session_after_audit:
                     audit_session = _AuditSession()

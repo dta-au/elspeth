@@ -21,6 +21,7 @@ Contract:
 
 from __future__ import annotations
 
+import codecs
 import csv
 import io
 import json
@@ -39,6 +40,7 @@ from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.json_parser import parse_json_strict
 from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.trust_boundary import trust_boundary
+from elspeth.plugins.infrastructure.text_decoding import decoding_codec
 from elspeth.plugins.sources.field_normalization import ExternalHeaderError, extend_field_resolution, resolve_field_names
 from elspeth.plugins.sources.json_source import JSONSourceConfig
 from elspeth.web.composer.invariants import InvariantError
@@ -239,6 +241,69 @@ class ConfiguredJsonInspection:
     all_rows_inspected: bool
 
 
+def decode_leading_text(sample: bytes, encoding: str, *, complete: bool, errors: str = "strict") -> str:
+    """Decode, as a source reads the file, a sample that may end inside a character."""
+    codec = decoding_codec(encoding)
+    b"".decode(codec)  # refuses a codec that is not a text encoding
+    return codecs.getincrementaldecoder(codec)(errors).decode(sample, final=complete)
+
+
+_JSON_SPACE: Final[re.Pattern[str]] = re.compile(r"[ \t\n\r]*")
+
+
+def _reject_nonfinite(constant: str) -> None:
+    raise ValueError("non-finite JSON number")
+
+
+def _leading_json_records(text: str, data_key: str | None) -> list[Any]:
+    """The complete records at the start of a JSON array, when the text may end before the array does.
+
+    The array is the document itself or, with ``data_key``, that member of the
+    top-level object. Reading stops at the first value that is not whole, so an
+    empty list means that no record could be read, for whatever reason.
+    """
+    decoder = json.JSONDecoder(parse_constant=_reject_nonfinite)
+    records: list[Any] = []
+
+    def skip(position: int) -> int:
+        space = _JSON_SPACE.match(text, position)
+        return position if space is None else space.end()
+
+    def value(position: int) -> tuple[Any, int]:
+        found, end = decoder.raw_decode(text, skip(position))
+        return found, skip(end)
+
+    position = skip(0)
+    try:
+        if data_key:
+            if text[position : position + 1] != "{":
+                return []
+            while True:
+                name, position = value(position + 1)
+                if type(name) is not str or text[position : position + 1] != ":":
+                    return []
+                if name == data_key:
+                    position = skip(position + 1)
+                    break
+                _skipped, position = value(position + 1)
+                if text[position : position + 1] != ",":
+                    return []
+        if text[position : position + 1] != "[":
+            return []
+        while len(records) < _MAX_ROWS:
+            record, position = value(position + 1)
+            separator = text[position : position + 1]
+            if not separator and type(record) not in (dict, list):
+                break  # the sample may have cut this value short
+            records.append(record)
+            if separator != ",":
+                break
+    except (ValueError, RecursionError):
+        # The next value is cut off or malformed. The records before it stand.
+        return records
+    return records
+
+
 def inspect_json_source_content(
     *,
     content: bytes,
@@ -247,8 +312,12 @@ def inspect_json_source_content(
     config: JSONSourceConfig,
     total_size_bytes: int,
     content_hash: str | None = None,
+    leading_records: bool = False,
 ) -> ConfiguredJsonInspection:
     """Inspect the configured JSON selection and the runtime's stateful key resolution.
+
+    With ``leading_records``, a JSON array that the sample cuts off reports the
+    complete records before the cut. It is never ``all_rows_inspected``.
 
     Completeness requires both the entire artifact and every selected record to
     fit the bounds. A malformed record is represented separately from object
@@ -260,7 +329,10 @@ def inspect_json_source_content(
     warnings: list[str] = []
     records: list[Any] = []
     try:
-        text = sample.decode(config.encoding, errors="surrogateescape" if kind == "jsonl" else "strict")
+        if leading_records and kind == "json":
+            text = decode_leading_text(sample, config.encoding, complete=complete)
+        else:
+            text = sample.decode(config.encoding, errors="surrogateescape" if kind == "jsonl" else "strict")
     except LookupError as exc:
         # Registry-known codecs can still be nontext codecs. The plugin config
         # admits them, but file/bytes decoding refuses them at this boundary.
@@ -271,10 +343,7 @@ def inspect_json_source_content(
         warnings.append("configured_json_decode_failed: sample cannot be decoded using the source encoding")
 
     def parse_record(value: str) -> Any:
-        def reject_nonfinite(constant: str) -> None:
-            raise ValueError("non-finite JSON number")
-
-        return json.loads(value, parse_constant=reject_nonfinite)
+        return json.loads(value, parse_constant=_reject_nonfinite)
 
     if kind == "jsonl":
         # Match universal-newline file iteration, including bare CR records.
@@ -296,6 +365,8 @@ def inspect_json_source_content(
             except (ValueError, RecursionError):
                 records.append(None)
                 warnings.append("configured_json_record_parse_failed: a sampled record is invalid")
+    elif text and leading_records and not complete:
+        records = _leading_json_records(text, config.data_key)
     elif text:
         try:
             selected = parse_record(text)

@@ -66,6 +66,7 @@ from elspeth.engine.executors.declaration_dispatch import (
 )
 from elspeth.engine.executors.declared_input_miss import classify_declared_input_miss, declared_input_proof_entry
 from elspeth.engine.executors.declared_output_types import verify_produced_output_types
+from elspeth.engine.executors.evidence_limit import require_bounded_evidence
 from elspeth.engine.executors.non_canonical_output import non_canonical_output_violation, output_validation_violation
 from elspeth.engine.executors.payload_scope import payload_row_scope
 from elspeth.engine.executors.state_guard import NodeStateGuard
@@ -73,6 +74,7 @@ from elspeth.engine.spans import SpanFactory
 
 if TYPE_CHECKING:
     from elspeth.contracts import TransformErrorReason
+    from elspeth.contracts.evidence_fields_complete import CompleteFields
     from elspeth.contracts.schema_contract import PipelineRow
     from elspeth.engine.batch_adapter import SharedBatchAdapter
 
@@ -108,6 +110,7 @@ def record_transform_error_with_routing(
     row: "dict[str, Any] | PipelineRow",
     error_details: "TransformErrorReason",
     on_error: str,
+    complete_fields: "CompleteFields | None" = None,
 ) -> tuple[RecordedReason, PendingDecisionRef | None]:
     """Record a transform error + its DIVERT routing_event (audit trail).
 
@@ -152,7 +155,7 @@ def record_transform_error_with_routing(
             ) from exc
         divert = (state_id, error_edge_id)
 
-    recorded_reason = record_transform_reason(error_details)
+    recorded_reason = record_transform_reason(error_details, complete_fields=complete_fields)
     receipt = ctx.record_transform_error(
         token_id=token.token_id,
         transform_id=node_id,
@@ -1031,6 +1034,9 @@ class TransformExecutor:
                     input_hash=guard.state.input_hash,
                     duration_ms=duration_ms,
                 )
+                completion_metadata = require_bounded_evidence(
+                    result, producer=f"Transform '{transform.name}'", input_rows=(token.row_data,)
+                )
 
                 # Initialize error_sink - will be set if transform errors with on_error configured
                 error_sink: str | None = None
@@ -1053,8 +1059,7 @@ class TransformExecutor:
                         NodeStateStatus.COMPLETED,
                         output_data=output_data,
                         duration_ms=duration_ms,
-                        success_reason=result.success_reason,
-                        context_after=result.context_after,
+                        serialized_metadata=completion_metadata,
                     )
 
                     # Update token with new PipelineRow, preserving all lineage metadata
@@ -1109,6 +1114,7 @@ class TransformExecutor:
                         row=input_dict,  # Use extracted dict for Landscape recording
                         error_details=result.reason,
                         on_error=on_error,
+                        complete_fields=result.complete_fields,
                     )
                     result.reason = result.recorded_reason.reason
 

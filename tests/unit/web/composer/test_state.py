@@ -1673,7 +1673,7 @@ class TestPromptTemplateUndeclaredRowFields:
         assert fix.index("Rewrite each reference") < fix.index("Add a name to options.required_input_fields")
         assert "ONLY if the upstream producer guarantees that exact name" in fix
         assert "refused when the pipeline is validated" in fix
-        assert "patch_node_options replaces the option's value, it does not append" in fix
+        assert "a patch replaces the option's value, it does not append" in fix
 
     def test_both_authoring_surfaces_carry_the_same_substantive_advice(self) -> None:
         """The plugin message and the composer message reach authors on disjoint

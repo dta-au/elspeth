@@ -27,8 +27,13 @@ from elspeth.contracts.schema import FieldDefinition, get_aggregation_contract_o
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
 from elspeth.contracts.value_source import get_catalog_values
+from elspeth.core.config import _MAX_CONNECTION_NAME_LENGTH, _MAX_NODE_NAME_LENGTH, _RESERVED_EDGE_LABELS
 from elspeth.core.expression_parser import ExpressionEvaluationError, ExpressionEvaluationKind, ExpressionParser
-from elspeth.plugins.infrastructure.config_base import PluginConfigError
+from elspeth.plugins.infrastructure.config_base import (
+    APPEND_OUTPUT_COLLISION_POLICIES,
+    WRITE_OUTPUT_COLLISION_POLICIES,
+    PluginConfigError,
+)
 from elspeth.plugins.infrastructure.manager import (
     get_shared_plugin_manager,
     http_fetch_transform_names,
@@ -71,6 +76,11 @@ from elspeth.web.composer.state import (
     _TRANSFORM_DECLARED_NOT_GUARANTEED_FIX,
     _TRANSFORM_OUTPUT_COLLISION_EXPLANATION,
     _TRANSFORM_OUTPUT_COLLISION_FIX,
+    BATCH_VALUE_FIELD_TYPES,
+    COMPOSER_COALESCE_MERGES,
+    COMPOSER_COALESCE_POLICIES,
+    COMPOSER_NODE_TYPES,
+    NESTED_MERGE_FIELDS_REWIRE,
     CompositionState,
     NodeSpec,
     SourceSpec,
@@ -113,8 +123,11 @@ from elspeth.web.composer.tools.declarations import (
 )
 from elspeth.web.execution.schemas import CHECK_OUTCOME_SKIPPED_AFTER_FAILURE, ValidationResult
 from elspeth.web.interpretation_state import (
+    DISPLAY_TITLE_MAX_LENGTH,
     RAW_HTML_CLEANUP_REVIEW_DRAFT,
     RAW_HTML_CLEANUP_USER_TERM,
+    REGISTERED_PIPELINE_DECISION_USER_TERMS,
+    VAGUE_TERM_QUERY_OVERRIDE_REPAIR,
     materialize_state_for_authoring,
 )
 from elspeth.web.plugin_policy.models import PluginUnavailableReason
@@ -476,13 +489,19 @@ _DUPLICATE_EDGE_FIX: Final = (
 )
 _SEPARATE_FORKS_FIX: Final = (
     "For separate barriers sharing a fork, place an unbound fan-out outside all bound regions. Give each barrier "
-    "its own fork gate on a separate arm. Preserve each arm's processing and use globally unique branch names."
+    "its own fork gate on a separate arm. Preserve each arm's processing and use globally unique branch names. "
+    f"{NESTED_MERGE_FIELDS_REWIRE}"
 )
 _SOURCE_GUARANTEES_FIX: Final = (
-    "Check the candidate's producers. Without explicit guaranteed_fields, declare the field as required in fields (fixed or flexible). "
+    "Check the candidate's producers. Trace a missing field back through forwarding nodes to the node or source that creates it, "
+    "and supply it there. Without explicit guaranteed_fields, declare the field as required in fields (fixed or flexible). "
     "required_fields alone gives no guarantee. Use flexible mode for uploads or paths. You must not author "
     "guaranteed_fields from samples. Header inference needs observed Composer-authored CSV (text/csv, UTF-8), "
     "skip_rows=0 and no columns, field_mapping, fields or guaranteed_fields overrides."
+)
+_INVALID_OPTIONS_FIX: Final = (
+    "Correct the option the validator names in the rejected call, then send that call again complete. A rejected new "
+    "component was not saved, so there is nothing to patch. Only a component get_pipeline_state shows can be edited in place."
 )
 _AGGREGATION_TRIGGER_FIX: Final = (
     "For EOF omit trigger or use {} (required for EOF-only plugins). If allowed, set trigger.count only to a "
@@ -495,31 +514,20 @@ _CONSUMER_REWIRE: Final = (
 )
 
 
+_RESERVED_NAMES: Final[str] = ", ".join(f"'{label}'" for label in sorted(_RESERVED_EDGE_LABELS))
+_CONNECTION_NAME_RULE: Final[str] = (
+    f"of 1-{_MAX_CONNECTION_NAME_LENGTH} characters that starts with a letter, a digit or one underscore and uses only letters, "
+    f"digits, underscores and hyphens. Do not use a reserved name ({_RESERVED_NAMES})"
+)
+_COALESCE_POLICIES: Final[str] = ", ".join(COMPOSER_COALESCE_POLICIES).replace("best_effort", "best_effort (requires timeout_seconds)")
+_WRITE_POLICIES: Final[str] = " or ".join(f"'{policy}'" for policy in sorted(WRITE_OUTPUT_COLLISION_POLICIES))
+_APPEND_POLICIES: Final[str] = " or ".join(f"'{policy}'" for policy in sorted(APPEND_OUTPUT_COLLISION_POLICIES))
+
 _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"diff_baseline_unavailable|No baseline available",
         "This surface supplied no usable comparison baseline; this does not establish whether saved revisions exist.",
         "Use get_pipeline_state for the current state. Request a diff again when this surface supplies its comparison baseline.",
-    ),
-    (
-        r"No source configured",
-        "The pipeline has no data source. Every pipeline needs exactly one source to read input data from.",
-        "Use set_source to configure a source plugin (e.g. csv, json, dataverse).",
-    ),
-    (
-        r"No sinks configured",
-        "The pipeline has no outputs. At least one sink is needed to write results.",
-        "Use set_output to add an output (e.g. csv, json).",
-    ),
-    (
-        r"references unknown node '(.+)' as from_node",
-        "An edge references a node that doesn't exist in the pipeline as its source.",
-        "Check the edge's from_node value. Either add the missing node with upsert_node or fix the edge with upsert_edge.",
-    ),
-    (
-        r"references unknown node '(.+)' as to_node",
-        "An edge references a node or output that doesn't exist in the pipeline as its target.",
-        "Check the edge's to_node value. Either add the missing node/output or fix the edge.",
     ),
     (
         r"Duplicate node ID: '(.+)'",
@@ -537,19 +545,9 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
         _DUPLICATE_EDGE_FIX,
     ),
     (
-        r"Gate '(.+)' is missing required field '(.+)'",
-        "A gate node is missing a required configuration field (condition or routes).",
-        "Update the gate with upsert_node, providing the missing field.",
-    ),
-    (
         r"Transform '(.+)' must not have '(.+)' field",
         "A transform node has a field that only gates should have (condition or routes).",
-        "Update the node with upsert_node. Set node_type to 'gate' if routing is needed, or remove the field.",
-    ),
-    (
-        r"Coalesce '(.+)' is missing required field '(.+)'",
-        "A coalesce node is missing a required field (branches or policy).",
-        "Update the coalesce node with upsert_node, providing the missing field.",
+        "Set node_type to 'gate' if routing is needed, or remove the field.",
     ),
     (
         r"coalesce_config_invalid|Coalesce '(.+)' does not accept options",
@@ -575,8 +573,9 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"row_union_branch_invalid",
-        "A row_union branch name or connection is empty, duplicated, or otherwise invalid.",
-        "Give every branch a non-empty unique alias and a non-empty unique incoming connection.",
+        "A row_union branch name or connection is empty or breaks the runtime name rules.",
+        f"Give every branch a unique alias and a unique incoming connection, each a name {_CONNECTION_NAME_RULE}. "
+        "Rename the matching fork_to branch, and every route or input that uses the old name, in the same proposal.",
     ),
     (
         r"row_union_input_mismatch",
@@ -585,8 +584,8 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"row_union_on_success_invalid",
-        "A row_union must publish released rows through a non-empty on_success connection.",
-        "Set on_success to a downstream processing connection.",
+        "A row_union must publish released rows through an on_success connection with a valid name.",
+        f"Set on_success to a downstream processing connection: a name {_CONNECTION_NAME_RULE}. Give the reader's input the same name.",
     ),
     (
         r"row_union_timeout_invalid",
@@ -647,9 +646,9 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"fork_mixed_closure_invalid",
-        "A fork routes some branches to a barrier and others direct to sinks. A fork is either fully "
+        "A fork routes some branches to a barrier and others to sinks or ordinary nodes. A fork is either fully "
         "bound (every branch reaches its one closer) or fully unbound (pure fan-out).",
-        "Route every fork branch to the same coalesce/row_union, or route every branch direct to sinks. "
+        "Route every fork branch to the same coalesce/row_union, or route every branch to a sink or an ordinary node. "
         "For a partial merge, use nested forks: an outer fan-out whose branch contains its own fork and closer.",
     ),
     (
@@ -785,9 +784,9 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"scope_name_invalid|Scope name '(.+)' (?:is reserved|contains invalid characters)|Scope name exceeds max length",
-        "The collector's scope_name violates the runtime name rules (length, character class, or a reserved label).",
-        "Set scope_name to a name that starts with a letter and uses only letters, digits, underscores, "
-        "and hyphens, avoiding reserved labels.",
+        "The collector's scope_name breaks the name rules, or is a reserved name.",
+        f"Set scope_name to a name of 1-{_MAX_NODE_NAME_LENGTH} characters that starts with a letter and uses only letters, digits, "
+        f"underscores and hyphens. Do not use a reserved name ({_RESERVED_NAMES}).",
     ),
     (
         r"node_scope_fields_unsupported|does not accept collector scope field",
@@ -812,7 +811,7 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"aggregation_missing_plugin|Aggregation '(.+)' is missing required field 'plugin'",
         "An aggregation node needs a plugin to define its aggregation behaviour.",
-        "Update the aggregation with upsert_node, specifying the plugin name.",
+        "Name the aggregation's plugin: a batch-aware transform from list_transforms.",
     ),
     (
         r"coalesce_branch_unreachable|branches .* are not reachable",
@@ -864,7 +863,7 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"Path violation \(S2\).*[Ss]ource",
         "The source file path is outside the allowed directories.",
-        "Source paths must be under the blobs/ directory. Upload a file first or use set_source_from_blob.",
+        "Source paths must be under the blobs/ directory. Upload a file first, then bind it by its blob_id.",
     ),
     (
         r"Path violation \(S2\).*[Ss]ink",
@@ -879,17 +878,17 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"Invalid options for source '(.+)':",
         "The source plugin configuration is invalid. A required option may be missing or have an invalid value.",
-        "Use get_pipeline_state with component='source' to see current options, then use patch_source_options to fix.",
+        _INVALID_OPTIONS_FIX,
     ),
     (
         r"Invalid options for transform '(.+)':",
         "A transform node has invalid configuration. A required option may be missing or have an invalid value.",
-        "Use get_pipeline_state to see the node's current options, then use patch_node_options to fix.",
+        _INVALID_OPTIONS_FIX,
     ),
     (
         r"Invalid options for sink '(.+)':",
         "A sink output has invalid configuration. A required option may be missing (e.g. path for file-based sinks).",
-        "Use get_pipeline_state to see the output's current options, then use patch_output_options to fix.",
+        _INVALID_OPTIONS_FIX,
     ),
     # Contract-family entries are ORDER-SENSITIVE: the extras (locked-input)
     # messages and the sink-edge messages both start with "Schema contract
@@ -913,10 +912,10 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
         "Change ONLY that edge: relax the consumer schema (mode: flexible), add every name in 'extra_fields' to the "
         "consumer schema's fields, or insert a field_mapper with select_only: true upstream to drop them — except when "
         "'consumer' is itself a field_mapper, where a second field_mapper is redundant: adjust upstream config instead so "
-        "the extras are not emitted — patch_source_options when 'producer' is a source (source_name is the part after "
-        "'source:'; bare 'source' is the default), patch_node_options when it is a node id; a row_union producer emits "
+        "the extras are not emitted — the source's options when 'producer' is a source (its name is the part after "
+        "'source:'; bare 'source' is the default), the node's options when it is a node id; a row_union producer emits "
         "what its arms emit, so change the emitting arm, not the row_union. Only without contract facts: set schema.mode: "
-        "flexible on the rejected component with patch_node_options.",
+        "flexible on the rejected component.",
     ),
     # Rule C precedes Rule D: both headlines start "Transform ", and this pass
     # matches in list order (see the order-sensitivity note above). The two rules
@@ -993,7 +992,7 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     # the only signal it carries, so each must be explainable here.
     (
         r"unknown[ _]node_type",
-        "The node_type is not one of the composer's node kinds: aggregation, coalesce, gate, queue, row_union, transform. There is no 'fork' node_type.",
+        f"The node_type is not one of the composer's node kinds: {', '.join(sorted(COMPOSER_NODE_TYPES))}. There is no 'fork' node_type.",
         "Keep your current pipeline shape and change ONLY the invalid node: forking is expressed with a GATE node — "
         "node_type='gate', condition='True', routes={'true': 'fork', 'false': 'fork'}, "
         "fork_to=['branch_a', 'branch_b']; each branch node reads one branch name as its input. "
@@ -1052,17 +1051,20 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"coalesce_policy_invalid|coalesce_merge_invalid|coalesce_policy_quorum_unsupported|coalesce_merge_select_unsupported|coalesce_best_effort_requires_timeout",
         "Coalesce policy and merge use the engine's closed vocabularies, narrowed to what the composer can make runnable.",
-        "Set policy to one of: require_all, best_effort (requires timeout_seconds), first — and merge to one of: union, nested. The engine's quorum (needs quorum_count) and select (needs select_branch) cannot be authored here. For an A/B rejoin that combines branch fields into one row: policy='require_all', merge='union'.",
+        f"Set policy to one of: {_COALESCE_POLICIES} — and merge to one of: {', '.join(COMPOSER_COALESCE_MERGES)}. The engine's quorum (needs quorum_count) and select (needs select_branch) cannot be authored here. For an A/B rejoin that combines branch fields into one row: policy='require_all', merge='union'.",
     ),
     (
         r"pipeline_decision_unregistered",
         "A pipeline_decision interpretation review may only use one of the registered decision kinds — novel decision terms can never be reviewed or resolved.",
-        "Remove the pipeline_decision entry from the node's interpretation_requirements (record the rationale in metadata.description instead), or use an llm_prompt_template review for prompt-shaped decisions. Registered kinds: drop_raw_html_fields, web_scrape_http_identity, prompt_injection_shield_recommendation.",
+        "Remove the pipeline_decision entry from the node's interpretation_requirements (record the rationale in metadata.description instead), or use an llm_prompt_template review for prompt-shaped decisions. "
+        f"Registered kinds: {', '.join(sorted(REGISTERED_PIPELINE_DECISION_USER_TERMS))}.",
     ),
     (
         r"interpretation_requirements_invalid",
         "A node's interpretation_requirements entry is malformed. interpretation_requirements is a list of review entry objects, each carrying string fields kind, user_term, and draft; the server-owned id and status fields are filled automatically.",
-        'Simplest fix: omit interpretation_requirements entirely — the required LLM reviews (prompt template, model choice) are auto-staged by the server, and the prompt-injection-shield recommendation is advisory. If you must stage a review, re-emit each entry as an object {kind, user_term, draft} with non-empty string values and optional display_title (a human-readable name of 1-200 characters) — e.g. {"kind": "pipeline_decision", "user_term": "prompt_injection_shield_recommendation", "draft": "<recommendation text>"} — and never author id, status, or resolved review metadata.',
+        "Simplest fix: omit interpretation_requirements entirely — the required LLM reviews (prompt template, model choice) are auto-staged by the server, and the prompt-injection-shield recommendation is advisory. If you must stage a review, re-emit each entry as an object {kind, user_term, draft} with non-empty string values and optional display_title "
+        f"(a human-readable name of 1-{DISPLAY_TITLE_MAX_LENGTH} characters)"
+        ' — e.g. {"kind": "pipeline_decision", "user_term": "prompt_injection_shield_recommendation", "draft": "<recommendation text>"} — and never author id, status, or resolved review metadata.',
     ),
     (
         r"plugin_options_invalid",
@@ -1094,7 +1096,7 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
         "bound-region closer. Arbitrary processing destinations are forbidden. The rejection's "
         "'connectivity' facts carry the offending value as 'dangling_on_error' and the candidate's sink names as "
         "'declared_sinks'.",
-        "Use upsert_node to set the gate's on_error='discard', or copy one of the connectivity facts' declared_sinks "
+        "Set the gate's on_error='discard', or copy one of the connectivity facts' declared_sinks "
         "exactly. If the intended destination is an eligible enclosing closer, correct that binding instead. "
         "Preserve the user's retention choices and required-control coverage. Gate evaluation-error routing "
         "is configured on the gate node; do not add an on_error edge.",
@@ -1111,8 +1113,10 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"gate_route_labels_mismatch|route labels don't match",
-        'A boolean gate condition routes on exactly the labels "true" and "false" — both must be present even when they share a destination.',
-        'Use routes={"true": <destination>, "false": <destination>}. For a pure fan-out gate: condition=\'True\', routes={"true": "fork", "false": "fork"}, fork_to=[<branch connections>]. Only string-returning conditions may use custom route labels.',
+        'A boolean gate condition routes on exactly the labels "true" and "false" — both must be present even when they share a destination. A number can never match a route label.',
+        "If the condition returns a number, compare it with the intended value (for example len(row['items']) > 3) or return a "
+        "string label. For a boolean condition, "
+        'use routes={"true": <destination>, "false": <destination>}. For a pure fan-out gate: condition=\'True\', routes={"true": "fork", "false": "fork"}, fork_to=[<branch connections>]. Only string-returning conditions may use custom route labels.',
     ),
     (
         r"gate_condition_ignores_stated_threshold",
@@ -1141,12 +1145,7 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"vague_term_query_override|Pending vague_term review is bypassed by a query template",
         "A query on the node has its own template, so the node-level reviewed slot would not reach it.",
-        "Remove the per-query template(s) or move the reviewed term to a node whose queries all use the node-level template. "
-        "A patch replaces queries whole, so restate every query when removing a template. A whole-pipeline rewrite "
-        "(set_pipeline) without the query's own template is accepted. If a review card for the term was already raised, "
-        "the user can approve it. Only if a file is meant to be the prompt for every query on the node, bind it to the "
-        "node's prompt_template with wire_blob_inline_ref; that replaces the whole node-level prompt and retires its term "
-        "reviews.",
+        VAGUE_TERM_QUERY_OVERRIDE_REPAIR,
     ),
     (
         r"vague_term_unwired|Pending vague_term review is not wired for resolution",
@@ -1159,7 +1158,7 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
         "Wire the requirement into the node's prompt: author prompt_template_parts as an ordered list of parts "
         'where exactly one entry is {"kind": "interpretation_ref", "requirement_id": "<the requirement id named '
         'in the rejection>"} and the surrounding text lives in {"kind": "text", "text": ...} parts. '
-        "Alternatively drop the interpretation_requirements row and keep exactly one legacy "
+        "Or drop the interpretation_requirements row and write the term as plain prose, with no "
         "{{interpretation:<user_term>}} placeholder. Do not restage the review; the repair is wiring.",
     ),
     (
@@ -1183,11 +1182,12 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"file_sink_write_policy_invalid|must set collision_policy explicitly|must set mode explicitly",
         "File sinks require an explicit write policy: options.mode and options.collision_policy must both be present and consistent.",
-        "Set options.mode='write' with collision_policy='auto_increment' (or 'fail_if_exists'), or options.mode='append' with collision_policy='append_or_create', on every file-based outputs[] entry.",
+        f"Set options.mode='write' with collision_policy {_WRITE_POLICIES}, or options.mode='append' with collision_policy "
+        f"{_APPEND_POLICIES}, on every file-based outputs[] entry. A document sink or a JSON array file cannot append; for JSON use format='jsonl'.",
     ),
     (
         r"no_source_configured|No source configured",
-        "The pipeline has no source; every pipeline reads rows from exactly one configured source (or named sources). "
+        "The pipeline has no source; every pipeline reads rows from one source or from a map of named sources. "
         "set_pipeline is a full replacement, so source: null never means 'keep the existing source'.",
         "Include a source block in the set_pipeline call — plugin, on_success connection, and options with a schema. "
         "Rebuilding an already-sourced pipeline: re-supply the existing source by copying its blob_id (from "
@@ -1201,7 +1201,9 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"source_name_invalid",
         "A named source uses an invalid name.",
-        "Source names must be short lowercase identifiers; rename the source key and re-emit.",
+        f"Choose a lowercase source name of 1-{_MAX_NODE_NAME_LENGTH} characters that starts with a letter and uses only letters, "
+        f"digits, underscores and hyphens. Do not use a reserved name ({_RESERVED_NAMES}). Rename the source key and update "
+        "every edge that names the source.",
     ),
     (
         r"reserved_node_id|Reserved node id|reserved source producer namespace",
@@ -1232,9 +1234,10 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"duplicate_connection_producer|Duplicate producer for connection",
-        "Two different components publish rows to the same connection name; every connection has exactly one producer.",
+        "Different components publish rows to the same connection name. Only a queue may have more than one producer.",
         "Rename one producer's on_success (or route/fork_to target) to a distinct connection name and point the intended "
-        "consumer's input at it. To merge branches, use a coalesce node — not a shared connection name.",
+        "consumer's input at it. To join a fork's branches, use a coalesce or row_union. To send independent producers to one "
+        "reader, keep the shared name and add a queue whose id and input are both that name.",
     ),
     (
         r"duplicate_connection_consumer|Duplicate consumer for connection",
@@ -1289,13 +1292,14 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"batch_value_field_not_numeric",
-        "batch_distribution_profile.value_field must reference a numeric (int/float) field, but the upstream schema declares a non-numeric type.",
+        f"batch_distribution_profile.value_field must reference a numeric ({'/'.join(BATCH_VALUE_FIELD_TYPES)}) field, but the upstream schema declares a non-numeric type.",
         "Point value_field at a numeric field, or use batch_top_k for categorical distributions.",
     ),
     (
         r"queue_config_invalid",
         "A queue node's shape is invalid — a queue's id must equal its input, with no plugin, routing, or options beyond a description.",
-        "Re-emit the queue with id == input and only a description in options, or remove the queue node.",
+        "Re-emit the queue with id == input and only a description in options, and point each producer's on_success at the "
+        "queue id. Or remove the queue node and give its consumer the producer's connection as input.",
     ),
     (
         r"structural_node_plugin_forbidden",
@@ -1304,7 +1308,7 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"queue_no_consumer",
-        "A queue has no downstream consumer; a queue must feed exactly one ordinary node.",
+        "A queue has no downstream consumer; exactly one node input or mapped branch must read it.",
         "Give one downstream node input='<queue id>', or remove the queue.",
     ),
     (
@@ -1331,8 +1335,10 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
         "A prompt_template interpolates bare variable names the render context does not define — templates see row data only "
         "as 'row.<field>' and lookup data as 'lookup.<key>', so rendering raises 'Undefined variable' at runtime and none of "
         "the row's data reaches the model.",
-        "Rewrite each bare name as '{{ row.<field> }}' using a field the upstream schema provides (e.g. '{{ text }}' becomes "
-        "'{{ row.text }}'), or '{{ lookup.<key> }}' for lookup data, or remove the reference.",
+        "Rewrite each bare name as '{{ row.<name> }}' (e.g. '{{ text }}' becomes '{{ row.text }}'), or '{{ lookup.<key> }}' for "
+        "lookup data, or remove the reference. In a single-prompt template, <name> is a field the upstream schema provides and "
+        "required_input_fields declares. In a query's template, <name> is a key of that query's input_fields; read any other "
+        "declared column as '{{ row.source_row.<column> }}'.",
     ),
     (
         r"query_template_unbound_row_fields|input_fields binds only",
@@ -1562,9 +1568,45 @@ def _direct_plugin_policy_guidance() -> tuple[DirectValidationGuidance, ...]:
 
 _DIRECT_VALIDATION_GUIDANCE: Final = (
     DirectValidationGuidance(
+        "checkpoint_ineligible",
+        "The complete graph cannot be saved for editing: a source, node and output share a name, an edge id is blank, a "
+        "queue's id is not its own input, or a value is not plain JSON. Nothing was saved.",
+        "Resubmit the complete set_pipeline proposal. Give every source, node and output a name no other component uses, and "
+        "update each route, input and edge that used the old name. Give every edge a non-blank id. Re-emit a queue with "
+        "id == input. Use only JSON values in options.",
+    ),
+    DirectValidationGuidance(
+        "node_id_collides_with_source_or_sink",
+        "The named node has the same name as an output or a source. Sources, nodes and outputs share one set of names.",
+        "Give the node an unused id. Update each input, branches value, edge and scope_opener that used the old id for the node. "
+        "A queue's own input and the routes that feed it change with its id. Leave the routes and edges that meant the source "
+        "or output as they are.",
+    ),
+    DirectValidationGuidance(
+        "coalesce_branches_invalid",
+        "A coalesce needs at least two different branches, and each branch name and connection must be a string.",
+        "Set branches to every branch of the gate that forks these rows, each name once. If the rows are not forked, remove "
+        "the coalesce and route the previous step's on_success to where the coalesce sent them.",
+    ),
+    DirectValidationGuidance(
+        "node_id_invalid",
+        "A node id breaks the name rules, or is a reserved name.",
+        f"Choose an id of 1-{_MAX_NODE_NAME_LENGTH} characters that starts with a letter and uses only letters, digits, "
+        "underscores and hyphens; a queue's id is lowercase. Do not use 'source', a 'source:' prefix or a reserved name "
+        f"({_RESERVED_NAMES}). Update every route, input, edge and scope_opener that used the old id.",
+    ),
+    DirectValidationGuidance(
+        "output_name_invalid",
+        "An output's sink_name breaks the name rules, or is a reserved name.",
+        f"Choose a lowercase sink_name of 1-{_MAX_NODE_NAME_LENGTH} characters that starts with a letter, a digit or one "
+        "underscore and uses only letters, digits, underscores and hyphens. Do not use a reserved name "
+        f"({_RESERVED_NAMES}). Update every route and edge that names the output.",
+    ),
+    DirectValidationGuidance(
         "connection_label_invalid",
         "A routing label is missing, blank, or invalid for its field.",
-        "Use a valid label for the field. Name the intended connection or sink, or omit the field where allowed.",
+        f"Use a name {_CONNECTION_NAME_RULE}; 'fork' is valid only as a route destination. Name the intended connection or sink, "
+        "or omit the field where allowed. Rename both ends of a connection together. List each branch once.",
     ),
     DirectValidationGuidance(
         "contract_probe_failed",
@@ -1759,8 +1801,8 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "such as a value_transform target — is compared as written, so the header spelling never meets the field. The "
         "rejection's 'contract' facts, when present, name the upstream node ('producer') and the rejected node "
         "('consumer') and list the header-spelled names in 'missing_fields'.",
-        "Rewrite each name in 'missing_fields' as the carried name the refusal gives: the normalized header, the source field_mapping target ({name: b} means declare b), or the headerless column as written. Patch the rejected consumer (patch_node_options for a "
-        "transform, aggregation or collector; patch_output_options for 'output:<sink name>'). For a created target, the "
+        "Rewrite each name in 'missing_fields' as the carried name the refusal gives: the normalized header, the source field_mapping target ({name: b} means declare b), or the headerless column as written. Change the options of the rejected "
+        "consumer ('output:<sink name>' is an output). For a created target, the "
         "carried name OVERWRITES the arriving field; if you meant a new field, choose a name that does not normalize "
         "to an arriving field. Never add a field_mapper to restore the header spelling to satisfy this — declare the "
         "carried name instead.",
@@ -1774,8 +1816,8 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "written), a source field_mapping or a rename (the target records the name it was renamed from), a node that "
         "creates it, or a statistics-style aggregation or collector (every field it emits records its own name), or a "
         "transform renames the field that header names away. The template fails every row.",
-        "Rewrite the lookup to the declared name the message names (row['score_text'] or row.score_text) with "
-        "patch_node_options on the rejected node. Do not rename the field back or add a field_mapper to recreate the "
+        "Rewrite the lookup to the declared name the message names (row['score_text'] or row.score_text) in "
+        "the rejected node's options. Do not rename the field back or add a field_mapper to recreate the "
         "header spelling.",
     ),
     DirectValidationGuidance(
@@ -1786,7 +1828,7 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "Remove the newly authored schema.guaranteed_fields from the rejected proposal, or echo the stored "
         "acknowledged stamp unchanged. Either declare a runtime-enforced schema with mode 'flexible' or "
         "'fixed' and non-optional fields using the source's runtime field names, then retry the proposal; "
-        "or retain observed mode and request_interpretation_review(kind='source_data_contract', "
+        "or retain observed mode and call request_interpretation_review (where offered) with (kind='source_data_contract', "
         "affected_node_id='source' or 'source:<name>', user_term='source_data_contract'), omitting llm_draft, "
         "only when the intended source and demanding consumers are already saved and have a pending "
         "source data-contract review site. The review reads the current saved graph, never the rejected "
@@ -1854,10 +1896,10 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "In the composer, file_inject content must be a file the user uploaded: anything else is refused for this "
         "plugin, and so is default_content. The candidate was not applied.",
         "Tell the user to save the text as a file and upload it. Once it is uploaded, find it with list_blobs / "
-        "get_blob_metadata and attach it: for an entry that already exists, wire_blob_inline_ref at "
+        "get_blob_metadata and attach it: for an entry that is already saved, wire_blob_inline_ref (where offered) at "
         "node:<node_id>.options.files.<entry_name>.content; when the call creates the node or the entry, set that "
         'entry\'s content to {"blob_ref": "<blob_id>", "mode": "inline_content", "sha256": "<content_hash>"} with the '
-        "blob's id and content_hash. Instead of default_content use on_miss: null or on_miss: fail and handle the "
+        'blob\'s id and content_hash. Instead of default_content use on_miss: "null" (that string) or on_miss: "fail" and handle the '
         "miss downstream. An entry name must start with a letter or '_' and contain only letters, digits, '_' and '-'.",
     ),
     DirectValidationGuidance(
@@ -1882,7 +1924,7 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
     DirectValidationGuidance(
         "inline_source_comparison_incomplete",
         "The ready uploaded CSV candidate scan exceeded its fixed limit, so the inline-source comparison did not finish.",
-        "Identify the intended input through list_blobs and bind its exact source.blob_id or use set_source_from_blob. "
+        "Identify the intended input through list_blobs and bind it as the source by its exact blob_id. "
         "Keep the intended artifact; an incomplete comparison does not prove a matching upload or a content conflict.",
     ),
     DirectValidationGuidance(
@@ -1941,6 +1983,13 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "The artifact changed while its source binding was being checked. The attempted binding was not applied.",
         "Re-read the intended artifact's current metadata and content evidence, then retry the binding against that "
         "version. Do not keep a stale hash or change unrelated graph structure.",
+    ),
+    DirectValidationGuidance(
+        "source_options_file_mismatch",
+        "The call kept the source's stored options, and the settings named in the message do not fit the new file's header. "
+        "Nothing was changed.",
+        "Look at the new file, then make the call again and send options that describe it. Options you send replace all the "
+        "stored ones, so repeat those you still need. Ask the user when the file does not settle a value.",
     ),
     DirectValidationGuidance(
         "source_blob_encoding_invalid",

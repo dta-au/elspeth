@@ -125,7 +125,7 @@ repos:
 
       - id: elspeth-lints-audit-evidence
         name: elspeth-lints audit-evidence
-        entry: env PYTHONPATH=src:elspeth-lints/src .venv/bin/python -m elspeth_lints.core.cli check --rules audit_evidence.nominal_base,audit_evidence.tier_1_decoration,audit_evidence.guard_symmetry,audit_evidence.gve_attribution --root src/elspeth
+        entry: env PYTHONPATH=src:elspeth-lints/src .venv/bin/python -m elspeth_lints.core.cli check --rules audit_evidence.nominal_base,audit_evidence.tier_1_decoration,audit_evidence.guard_symmetry,audit_evidence.gve_attribution,audit_evidence.bounded_transform --root src/elspeth
         language: system
         files: ^(config/cicd/enforce_audit_evidence_nominal/|config/cicd/enforce_tier_1_decoration/|config/cicd/enforce_guard_symmetry/|config/cicd/enforce_gve_attribution/|elspeth-lints/src/elspeth_lints/rules/audit_evidence/)
         pass_filenames: false

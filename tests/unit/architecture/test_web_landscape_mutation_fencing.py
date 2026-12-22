@@ -1268,7 +1268,7 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 246
 # verdict transaction.
 # Preserve the recorded reason at both aggregation writers, journal the
 # decision at both parking paths and bind the original quarantine reason.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "ca4b1ec8c72322a7c4afd8ba6d0674af249686505dfd2a7d102413f654bfa460"
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "0e746ab8a3da8d59aa99488fbd70bb7c2d5810332e4296540b38c411ab7466bf"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -6567,7 +6567,7 @@ _reserve_FULL_SOURCE_PATHS = (
 )
 
 _reserve_CANCEL_ROUTE_PATH = "src/elspeth/web/sessions/routes/composer/operations.py"
-_reserve_CANCEL_ROUTE_SHA256 = "04f8b27323e16ba9c21551911316e915158cd6ac7d4e662da17a81b18bf87187"
+_reserve_CANCEL_ROUTE_SHA256 = "d765fb0354e409b65dd6214f176c45b2015431ed11def9b3987d289b82a8524f"
 _reserve_CANCEL_CONSUMERS = {
     "src/elspeth/web/composer_watch_reads.py": "099b7e92f3617d5d9f39b479c1f21f229375e24e20208d294c822d7099cf6e3f",
     "src/elspeth/web/sessions/composer_turn.py": "ee051ff50c4d7f6d1f54bb22d28b162d04d4730b2a4cb89ea4016e701a01d468",
@@ -6665,20 +6665,30 @@ _reserve_CANCEL_USES = {
 }
 _reserve_CANCEL_ROUTE_OUTLINES = {
     "_authority": "return cast(ComposerAsyncOperationAuthority, request.app.state.composer_async_operation_authority)",
+    # It can only turn the damage error into a refusal: it never suppresses one.
+    "_damage_refuses_only_its_session": """
+        try:
+            yield
+        except ComposerOperationDamagedError as exc:
+            slog.error(...)
+            raise HTTPException(...) from exc
+    """,
     "cancel_composer_operation": """
         try:
             await _verify_session_ownership(session_id, user, request)
         except HTTPException as exc:
             raise HTTPException(...) from exc
-        row = await run_sync_in_worker(_authority(request).get, session_id=session_id, operation_id=str(operation_id))
+        with _damage_refuses_only_its_session(session_id):
+            row = await run_sync_in_worker(_authority(request).get, session_id=session_id, operation_id=str(operation_id))
         if row is None or row.actor_user_id != user.user_id:
             raise HTTPException(status_code=404, detail=..., headers=...)
-        await run_sync_in_worker(
-            _authority(request).request_cancel,
-            session_id=session_id,
-            operation_id=str(operation_id),
-            cancelled_failure=request_cancelled_error,
-        )
+        with _damage_refuses_only_its_session(session_id):
+            await run_sync_in_worker(
+                _authority(request).request_cancel,
+                session_id=session_id,
+                operation_id=str(operation_id),
+                cancelled_failure=request_cancelled_error,
+            )
         ...
         if result.status in ("queued", "running"):
             request.app.state.composer_async_worker.signal_local_cancel(session_id=session_id, operation_id=str(operation_id))
@@ -10969,7 +10979,7 @@ def _reserve_local_owner_call_receipts(units):
 
 _reserve_SINK_OWNER_DIGESTS = {
     "RecorderFactory": "d352f6b584213b95e54b12b9648fad48d4d78ce3e1c11854a33691a1b6afabd9",
-    "ExecutionRepository": "153b5d4f708ac5a903b2857239d60dfc084d891d820bdc692da33b1b2abbc37e",
+    "ExecutionRepository": "020529767609e30d4ead2d659e2b7a8150c61c1c2bd9c9a9503f2e94f78509ca",
     "SinkEffectRepository": "40d004f6f34f0ee76106cdb65f93a84920eeb27a44c7b18a089c99ac2f0d4c7b",
     "SinkEffectReservation": "23147e906e2d92b873262a1ed72e7fe34b4cda750865f4b028e19a633f4279f9",
     "SinkEffectCoordinator": "e2fc36308cfdaff18cef0f7e40d36819ab54da0706a5e134303558fa9de2e396",
