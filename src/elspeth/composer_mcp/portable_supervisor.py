@@ -17,6 +17,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -199,12 +200,14 @@ class _Supervisor:
                     if control is None and not self.completed and listener_open and now >= startup_deadline:
                         self.failed = True
                         status = self._kill_and_reap() or 2
-                        if not stopped:
+                        if not stopped and sys.stderr is not None:
                             # Last, so that a client that does not read stderr cannot delay the kill.
-                            sys.stderr.write(
-                                f"Composer MCP server ended: it did not start within {STARTUP_NS // 1_000_000_000} seconds "
-                                "(the machine may be slow or busy)\n"
-                            )
+                            # A client that closed stderr misses the line; the status stays the same.
+                            with suppress(OSError):
+                                sys.stderr.write(
+                                    "Composer MCP server ended: it did not complete its start within "
+                                    f"{STARTUP_NS // 1_000_000_000} seconds (slow or busy machine, or a failed start)\n"
+                                )
                         return status
                     if self.deadline is not None and now >= self.deadline:
                         self.failed = True

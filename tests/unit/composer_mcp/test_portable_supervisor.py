@@ -16,7 +16,9 @@ from elspeth.web.process_watchdog_codec import FrameReader, encode_frame
 ROOT = Path(__file__).resolve().parents[3]
 PROBE = ROOT / "tests/helpers/portable_supervisor_probe.py"
 SUPERVISOR = ROOT / "src/elspeth/composer_mcp/portable_supervisor.py"
-START_LIMIT_MESSAGE = b"Composer MCP server ended: it did not start within 30 seconds (the machine may be slow or busy)\n"
+START_LIMIT_MESSAGE = (
+    b"Composer MCP server ended: it did not complete its start within 30 seconds (slow or busy machine, or a failed start)\n"
+)
 
 
 def read_proc_stat(pid):
@@ -514,6 +516,22 @@ def test_public_owner_names_the_start_limit_on_stderr_only():
     result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
     assert result.returncode == -signal.SIGKILL
     assert result.stdout == b"" and result.stderr == START_LIMIT_MESSAGE
+
+
+@pytest.mark.skipif(os.name == "nt", reason="uses a POSIX shell and signal status")
+@pytest.mark.parametrize("closed", ["reader-gone", "before-launch"])
+def test_start_limit_status_survives_a_client_that_closed_stderr(closed):
+    hung = [sys.executable, "-c", "import time; time.sleep(60)"]
+    command = [sys.executable, "-c", OWNER_ON_TEST_CLOCK, str(SUPERVISOR), sys.platform, "30", "", *hung]
+    if closed == "before-launch":
+        command = ["sh", "-c", 'exec "$@" 2>&-', "sh", *command]
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    try:
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=write_end, timeout=15)
+    finally:
+        os.close(write_end)
+    assert result.returncode == -signal.SIGKILL and result.stdout == b""
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="reads Linux proc")
