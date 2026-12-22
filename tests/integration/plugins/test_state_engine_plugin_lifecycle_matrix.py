@@ -52,6 +52,7 @@ from elspeth.plugins.infrastructure.discovery import discover_all_plugins
 from elspeth.plugins.infrastructure.runtime_factory import PluginBundle, instantiate_plugins_from_config
 from elspeth.plugins.sinks.database_sink import database_effect_ledger_table
 from tests.fixtures.catalog_reference import materialize_example_file_options
+from tests.fixtures.deployment_options import DATABASE_OPTIONS
 from tests.fixtures.pdf_documents import minimal_pdf
 from tests.fixtures.power_automate import READ_URL, WRITE_URL, DurablePowerAutomateFlow, pipeline_settings
 
@@ -348,6 +349,7 @@ def _materialize_pipeline(
         elif case.plugin_key == "sink:database":
             database_url = f"sqlite:///{tmp_path / 'subject-sink.db'}"
             options["url"] = database_url
+            options.update(DATABASE_OPTIONS)
             options["schema"] = {"mode": "fixed", "fields": ["id: int", "value: str"]}
             target_metadata = MetaData()
             Table(
