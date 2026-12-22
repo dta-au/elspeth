@@ -11,6 +11,7 @@ POST /logout records the end of a session for any auth provider; the client disc
 
 from __future__ import annotations
 
+import time
 from typing import Literal, cast
 from urllib.parse import urlparse
 
@@ -45,6 +46,9 @@ from elspeth.web.auth.sso import (
     handoff_cookie_attributes,
     handoff_cookie_name,
     login_callback,
+    removed_handoff_cookie,
+    sent_cookies,
+    surplus_handoff_cookies,
 )
 from elspeth.web.config import WebSettings
 from elspeth.web.middleware.rate_limit import check_auth_rate_limit
@@ -606,7 +610,8 @@ def create_auth_router() -> APIRouter:
         clears the transaction cookie — a cookie that survived a failed
         callback would be a state the next login compares against. A
         successful callback also sets the binding cookie that ``complete``
-        requires, so the sign-in completes in this browser.
+        requires, so the sign-in completes in this browser, and removes the
+        oldest of the unfinished ones the browser still holds.
         """
         runtime = await _sso_runtime(request)
         settings: WebSettings = request.app.state.settings
@@ -617,7 +622,8 @@ def create_auth_router() -> APIRouter:
             state=_single_query_value(request, "state"),
             error=_single_query_value(request, "error"),
         )
-        cookie_value = request.cookies[COOKIE_NAME] if COOKIE_NAME in request.cookies else None
+        cookies = sent_cookies(request.headers.getlist("cookie"))
+        cookie_value = cookies[COOKIE_NAME] if COOKIE_NAME in cookies else None
         failure_audited = False
 
         def record_callback_failure(exc: SsoLoginError | AuthProviderUnavailable) -> None:
@@ -678,6 +684,8 @@ def create_auth_router() -> APIRouter:
         response.set_cookie(**cookie_attributes(None))
         if binding_cookie is not None:
             response.set_cookie(**binding_cookie)
+            for name in surplus_handoff_cookies(cookies, now=int(time.time())):
+                response.set_cookie(**removed_handoff_cookie(name))
         _mark_sensitive_auth_response_uncacheable(response)
         return response
 
@@ -699,7 +707,8 @@ def create_auth_router() -> APIRouter:
         settings: WebSettings = request.app.state.settings
         recorder = _auth_audit_recorder(request)
         binding_name = handoff_cookie_name(body.code)
-        browser_binding = request.cookies[binding_name] if binding_name in request.cookies else None
+        cookies = sent_cookies(request.headers.getlist("cookie"))
+        browser_binding = cookies[binding_name] if binding_name in cookies else None
 
         def record_token_issued(identity: AdmittedIdentity, token: str, login_request_id: str) -> None:
             recorder.record_token_issued(

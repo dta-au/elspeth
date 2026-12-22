@@ -21,7 +21,9 @@ out of the token row.
 from __future__ import annotations
 
 import asyncio
+import re
 import threading
+import time
 from collections.abc import AsyncIterator
 from contextlib import ExitStack, asynccontextmanager
 from dataclasses import dataclass
@@ -259,6 +261,10 @@ def _set_cookie(response: Response) -> SimpleCookie:
     for header in response.headers.get_list("set-cookie"):
         cookie.load(header)
     return cookie
+
+
+def _cookies_set(response: Response) -> list[str]:
+    return response.headers.get_list("set-cookie")
 
 
 def _fragment_params(location: str) -> dict[str, list[str]]:
@@ -819,6 +825,190 @@ class TestASignInCompletesInTheBrowserThatStartedIt:
         assert response.status_code == 401, response.text
         assert _handoff_refusal_rows(recorder) == [_ONE_REFUSAL]
 
+    @pytest.mark.asyncio
+    async def test_every_handoff_that_does_not_complete_gets_one_answer(self, idp: FakeIdP) -> None:
+        """Status, body and cookies: the answer does not say which part of the pair was wrong."""
+
+        def answer(response: Response, code: str) -> tuple[int, object, list[str]]:
+            return (
+                response.status_code,
+                response.json(),
+                [h.replace(handoff_cookie_name(code), "<its cookie>") for h in _cookies_set(response)],
+            )
+
+        async with _client(_app(sso=_runtime(idp, _Substrate(_engine())))) as browser:
+            code = await _handed_off(browser, idp, subject="ada")
+            own = {"cookie": f"{handoff_cookie_name(code)}={browser.cookies[handoff_cookie_name(code)]}"}
+            browser.cookies.clear()
+            other = await _handed_off(browser, idp, subject="ada")
+            wrong = {"cookie": f"{handoff_cookie_name(code)}={browser.cookies[handoff_cookie_name(other)]}"}
+            browser.cookies.clear()
+
+            async def complete(sent: str, headers: dict[str, str]) -> Response:
+                return await browser.post("/api/auth/sso/complete", json={"code": sent}, headers=headers)
+
+            answers = [
+                answer(await complete(code, {}), code),
+                answer(await complete(code, {"cookie": f"{handoff_cookie_name(code)}=short"}), code),
+                answer(await complete(code, wrong), code),
+                answer(await complete("x" * 43, {}), "x" * 43),
+            ]
+            assert (await complete(code, own)).status_code == 200
+            answers.append(answer(await complete(code, own), code))
+
+        assert all(given == answers[0] for given in answers), answers
+        status, _body, cookies = answers[0]
+        assert status == 401
+        (removal,) = cookies
+        assert removal.startswith('<its cookie>="";') and "Max-Age=0" in removal
+
+    @pytest.mark.asyncio
+    async def test_the_binding_is_drawn_for_each_sign_in(self, idp: FakeIdP, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Whoever knows a code knows nothing about the cookie that goes with it."""
+        monkeypatch.setattr("elspeth.web.auth.sso.new_handoff_code", lambda: "c" * 43)
+        now = time.time()
+        monkeypatch.setattr("elspeth.web.auth.sso.time.time", lambda: now)
+        bindings = []
+        for _ in range(2):
+            async with _client(_app(sso=_runtime(idp, _Substrate(_engine())))) as browser:
+                handoff = await _handed_off(browser, idp, subject="ada")
+                bindings.append(browser.cookies[handoff_cookie_name(handoff)])
+        assert bindings[0] != bindings[1]
+
+    def test_the_cookie_name_shows_no_part_of_the_code(self) -> None:
+        codes = ["a" * 42 + "b", "a" * 42 + "c", "b" + "a" * 42]
+        names = [handoff_cookie_name(code) for code in codes]
+        assert len(set(names)) == 3
+        assert all(re.fullmatch("__Host-elspeth_sso_handoff_[0-9a-f]{32}", name) for name in names)
+        assert not any("aaaa" in name for name in names)
+
+
+# To a browser each of these in front of a name makes it a different name.
+_PADDING = pytest.mark.parametrize(
+    "padding", [b"\xa0", b"\x85", b"\x1c", b"\x0b", b"\x0c", b"\t", b" "], ids=["a0", "85", "1c", "0b", "0c", "tab", "second-space"]
+)
+
+
+class TestACookieCountsOnlyUnderItsExactName:
+    @staticmethod
+    def _header(name: str, value: str, *, padding: bytes = b"", after: bytes = b"theme=dark; ") -> list[tuple[bytes, bytes]]:
+        return [(b"cookie", after + padding + f"{name}={value}".encode())]
+
+    @pytest.mark.asyncio
+    @_PADDING
+    async def test_at_completion(self, idp: FakeIdP, padding: bytes) -> None:
+        recorder = _RecordingRecorder()
+        async with _client(_app(sso=_runtime(idp, _Substrate(_engine())), recorder=recorder)) as browser:
+            code = await _handed_off(browser, idp, subject="ada")
+            name = handoff_cookie_name(code)
+            value = browser.cookies[name]
+            browser.cookies.clear()
+            near = await browser.post("/api/auth/sso/complete", json={"code": code}, headers=self._header(name, value, padding=padding))
+            exact = await browser.post("/api/auth/sso/complete", json={"code": code}, headers=self._header(name, value))
+        assert near.status_code == 401, near.text
+        assert _handoff_refusal_rows(recorder) == [_ONE_REFUSAL]
+        assert exact.status_code == 200, exact.text
+
+    @pytest.mark.asyncio
+    @_PADDING
+    async def test_at_the_callback(self, idp: FakeIdP, padding: bytes) -> None:
+        async with _client(_app(sso=_runtime(idp, _Substrate(_engine())))) as browser:
+            started = await _start(browser)
+            browser.cookies.clear()
+
+            async def callback(headers: list[tuple[bytes, bytes]]) -> dict[str, list[str]]:
+                code = idp.authorize(nonce=started.nonce, subject="ada")
+                response = await browser.get("/api/auth/sso/callback", params={"code": code, "state": started.state}, headers=headers)
+                return _fragment_params(response.headers["location"])
+
+            assert await callback(self._header(COOKIE_NAME, started.cookie_value, padding=padding)) == {"error": ["sso_cookie_missing"]}
+            assert list(await callback(self._header(COOKIE_NAME, started.cookie_value))) == ["code"]
+
+    @pytest.mark.asyncio
+    async def test_a_name_sent_twice_does_not_count_and_split_headers_do(self, idp: FakeIdP) -> None:
+        async with _client(_app(sso=_runtime(idp, _Substrate(_engine())))) as browser:
+            code = await _handed_off(browser, idp, subject="ada")
+            name = handoff_cookie_name(code)
+            value = browser.cookies[name]
+            browser.cookies.clear()
+            for first, second in ((value, "y"), ("y", value), (value, value)):
+                headers = {"cookie": f"{name}={first}; {name}={second}"}
+                assert (await browser.post("/api/auth/sso/complete", json={"code": code}, headers=headers)).status_code == 401
+            split = [(b"cookie", b"theme=dark"), (b"cookie", b"flag"), *self._header(name, value, after=b"")]
+            assert (await browser.post("/api/auth/sso/complete", json={"code": code}, headers=split)).status_code == 200
+
+
+class TestUnfinishedSignInsAreBounded:
+    """The callback removes the oldest unfinished sign-ins the browser still holds."""
+
+    @staticmethod
+    async def _removed(idp: FakeIdP, held: dict[str, str]) -> tuple[list[str], list[str]]:
+        """One sign-in in a browser that holds ``held``; what the callback removes, and all it sets."""
+        async with _client(_app(sso=_runtime(idp, _Substrate(_engine())))) as browser:
+            started = await _start(browser)
+            code = idp.authorize(nonce=started.nonce, subject="ada")
+            sent = "; ".join(f"{name}={value}" for name, value in {**held, COOKIE_NAME: started.cookie_value}.items())
+            browser.cookies.clear()
+            response = await browser.get("/api/auth/sso/callback", params={"code": code, "state": started.state}, headers={"cookie": sent})
+            (handoff,) = _fragment_params(response.headers["location"])["code"]
+        set_now = _cookies_set(response)
+        removed = [header.partition("=")[0] for header in set_now if "Max-Age=0" in header and not header.startswith(COOKIE_NAME)]
+        assert handoff_cookie_name(handoff) not in removed
+        return removed, set_now
+
+    @staticmethod
+    def _name(index: int) -> str:
+        return f"__Host-elspeth_sso_handoff_{index:032x}"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("ages", "removed"),
+        [
+            ([], []),
+            ([890, 700, 500, 300], []),
+            ([300, 890, 500, 700, 600, 400], [1, 3]),
+            ([5, 10, 15, 20, 25, 30, 35, 40], []),
+            ([5, 10, 15, 20, 25, 300, 200], [5, 6]),
+        ],
+        ids=["none", "four", "six-in-any-order", "eight-that-can-be-under-way", "both"],
+    )
+    async def test_the_oldest_go_and_a_young_one_stays(self, idp: FakeIdP, ages: list[int], removed: list[int]) -> None:
+        now = int(time.time())
+        held = {self._name(index): f"{now - age}.{'k' * 43}" for index, age in enumerate(ages)}
+        gone, _ = await self._removed(idp, held)
+        assert sorted(gone) == [self._name(index) for index in removed]
+
+    @pytest.mark.asyncio
+    async def test_a_value_not_minted_here_goes_first_and_another_cookie_never(self, idp: FakeIdP) -> None:
+        now = int(time.time())
+        held = {self._name(index): f"{now - 100}.{'k' * 43}" for index in range(4)}
+        held[self._name(9)] = "anything"
+        others = {"theme": "dark", "__Host-elspeth_sso_handoff_x": "1", "__Host-elspeth_sso_handoff_" + "A" * 32: "1"}
+        gone, set_now = await self._removed(idp, {**others, **held})
+        assert gone == [self._name(9)]
+        (removal,) = [header for header in set_now if header.startswith(self._name(9))]
+        for attribute in ("Path=/", "Secure", "HttpOnly", "SameSite=lax"):
+            assert attribute in removal, "a removal repeats what the cookie was set with"
+
+    @pytest.mark.asyncio
+    async def test_a_browser_that_never_finishes_holds_a_few(self, idp: FakeIdP) -> None:
+        base, walks = int(time.time()), 12
+        async with _client(_app(sso=_runtime(idp, _Substrate(_engine())))) as browser:
+            first = await _handed_off(browser, idp, subject="ada")
+            value = browser.cookies[handoff_cookie_name(first)]
+            minted, _, secret = value.partition(".")
+            assert abs(int(minted) - base) < 60 and len(secret) == 43
+            for _ in range(walks):
+                # Each earlier sign-in has been waiting for a while by the next one.
+                for name in [name for name in browser.cookies if name.startswith("__Host-elspeth_sso_handoff_")]:
+                    waited, _, secret = browser.cookies[name].partition(".")
+                    browser.cookies.set(name, f"{int(waited) - 61}.{secret}", domain="test.local", path="/")
+                last = await _handed_off(browser, idp, subject="ada")
+            held = [name for name in browser.cookies if name.startswith("__Host-elspeth_sso_handoff_")]
+            assert len(held) == 5
+            assert handoff_cookie_name(first) not in held
+            assert (await browser.post("/api/auth/sso/complete", json={"code": last})).status_code == 200
+
 
 class TestTheBindingCookie:
     @staticmethod
@@ -826,7 +1016,7 @@ class TestTheBindingCookie:
         morsel = cookie[name]
         assert name.startswith("__Host-")
         assert morsel["secure"] and morsel["httponly"]
-        assert morsel["samesite"].lower() == "strict"
+        assert morsel["samesite"].lower() == "lax"
         assert morsel["path"] == "/" and not morsel["domain"], "what the __Host- prefix requires"
         assert morsel["max-age"] == str(max_age)
 
@@ -843,7 +1033,7 @@ class TestTheBindingCookie:
 
         assert complete.status_code == 200, complete.text
         binding = _set_cookie(callback)[name].value
-        assert len(binding) == 43, "sized as a credential, like the code"
+        assert len(binding.partition(".")[2]) == 43, "sized as a credential, like the code"
         self._assert_attributes(_set_cookie(callback), name, max_age=HANDOFF_TTL_SECONDS)
         assert _set_cookie(complete)[name].value == ""
         self._assert_attributes(_set_cookie(complete), name, max_age=0)

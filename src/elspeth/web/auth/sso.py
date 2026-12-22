@@ -48,7 +48,7 @@ import os
 import re
 import secrets
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import ClassVar, Final, Literal, NamedTuple, Protocol, TypedDict, cast, final
 from urllib.parse import quote, urlencode
@@ -489,6 +489,27 @@ def cookie_attributes(value: str | None) -> CookieAttributes:
     return attributes
 
 
+def sent_cookies(cookie_headers: Iterable[str]) -> dict[str, str]:
+    """The cookies of a request, each under exactly the name the browser holds it.
+
+    What a browser guarantees for ``__Host-`` it guarantees for that exact
+    name, so only the one separating space is taken off a name here. A browser holds one cookie of such a name; a name sent twice is dropped.
+    """
+    cookies: dict[str, str] = {}
+    repeated: set[str] = set()
+    for header in cookie_headers:
+        for pair in header.split(";"):
+            name, separator, value = pair.removeprefix(" ").partition("=")
+            if not separator:
+                continue
+            if name in cookies:
+                repeated.add(name)
+            # ``set_cookie`` quotes a value that holds ``=``, such as base64 padding.
+            quoted = len(value) >= 2 and value[0] == value[-1] == '"'
+            cookies[name] = value[1:-1] if quoted else value
+    return {name: value for name, value in cookies.items() if name not in repeated}
+
+
 # ── the handoff ──────────────────────────────────────────────────────────
 #
 # The callback cannot hand the browser a session token: it answers a
@@ -520,13 +541,16 @@ def new_handoff_code() -> str:
 
 
 def new_browser_binding() -> str:
-    """Mint the secret that ties one sign-in to the browser completing it."""
-    return secrets.token_urlsafe(32)
+    """Mint the secret that ties one sign-in to the browser completing it.
+
+    The time in front says how old the sign-in is, for ``surplus_handoff_cookies``.
+    """
+    return f"{int(time.time())}.{secrets.token_urlsafe(32)}"
 
 
 # Exactly what ``new_browser_binding`` produces. The value is read back off the
 # wire, and a key of any other shape was not minted here.
-_BROWSER_BINDING: Final = re.compile(r"[A-Za-z0-9_-]{43}")
+_BROWSER_BINDING: Final = re.compile(r"([0-9]{10})\.[A-Za-z0-9_-]{43}")
 
 
 def handoff_code_hash(code: str, *, browser_binding: str) -> str:
@@ -542,6 +566,12 @@ def handoff_code_hash(code: str, *, browser_binding: str) -> str:
 
 _HANDOFF_COOKIE_PREFIX: Final = "__Host-elspeth_sso_handoff_"
 _HANDOFF_COOKIE_LABEL: Final = b"elspeth-sso-handoff-cookie-v1|"
+_HANDOFF_COOKIE_NAME: Final = re.compile(_HANDOFF_COOKIE_PREFIX + "[0-9a-f]{32}")
+
+UNFINISHED_SIGN_INS_KEPT: Final = 4
+"""How many earlier sign-ins a browser keeps ready to complete."""
+SIGN_IN_UNDER_WAY_SECONDS: Final = 60
+"""The page completes as soon as it has loaded; a younger sign-in is left alone."""
 
 
 def handoff_cookie_name(code: str) -> str:
@@ -558,22 +588,52 @@ def handoff_cookie_name(code: str) -> str:
 
 
 def handoff_cookie_attributes(code: str, browser_binding: str | None) -> CookieAttributes:
-    """The Set-Cookie attributes for a sign-in's binding; ``None`` clears it.
+    """The Set-Cookie attributes for a sign-in's binding; ``None`` clears it."""
+    return _binding_cookie(handoff_cookie_name(code), browser_binding)
+
+
+def removed_handoff_cookie(name: str) -> CookieAttributes:
+    """The Set-Cookie attributes that remove the binding cookie called ``name``."""
+    return _binding_cookie(name, None)
+
+
+def surplus_handoff_cookies(cookies: Mapping[str, str], *, now: int) -> tuple[str, ...]:
+    """The names of the unfinished sign-ins a browser no longer needs to hold.
+
+    A sign-in that is abandoned leaves its cookie until it expires, and every
+    request carries it. The oldest go first, beyond ``UNFINISHED_SIGN_INS_KEPT``.
+    Age is the time in the cookie's own value, not its place in the header:
+    a browser is not bound to an order. A value that was not minted here
+    counts as the oldest. A sign-in young enough to be under way in another
+    tab stays, however many there are.
+    """
+    minted_at: dict[str, int] = {}
+    for name, value in cookies.items():
+        if _HANDOFF_COOKIE_NAME.fullmatch(name) is not None:
+            minted = _BROWSER_BINDING.fullmatch(value)
+            minted_at[name] = 0 if minted is None else int(minted[1])
+    newest_first = sorted(minted_at, key=lambda name: minted_at[name], reverse=True)
+    return tuple(name for name in newest_first[UNFINISHED_SIGN_INS_KEPT:] if now - minted_at[name] > SIGN_IN_UNDER_WAY_SECONDS)
+
+
+def _binding_cookie(name: str, browser_binding: str | None) -> CookieAttributes:
+    """One place for the attributes, so that removing cannot drift from setting.
 
     ``Path=/`` is wider than the one route that reads it because the
     ``__Host-`` prefix requires it, and the prefix is worth more: it is what
     keeps any other host from setting or replacing this cookie.
     """
     return {
-        "key": handoff_cookie_name(code),
+        "key": name,
         "value": "" if browser_binding is None else browser_binding,
         "path": "/",
         # Unconditional, for the reason given in ``cookie_attributes``.
         "secure": True,
         "httponly": True,
-        # Strict, where the transaction cookie must be Lax: this one is only
-        # ever sent by the page's own POST, never on a navigation from the IdP.
-        "samesite": "strict",
+        # Lax: withheld from every POST that another site sends, like Strict,
+        # and ``complete`` is a POST. Unlike Strict it is sent when the IdP
+        # returns the browser, so the callback can see what is unfinished.
+        "samesite": "lax",
         "max_age": 0 if browser_binding is None else HANDOFF_TTL_SECONDS,
     }
 
