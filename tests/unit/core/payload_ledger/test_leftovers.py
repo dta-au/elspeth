@@ -1254,6 +1254,31 @@ class LeftoverCases:
             _publish(writer, token, key, f"again-{number}")
             assert _file(root.binding, key).read_bytes() == content and _digest(root.db, key) is not None
 
+    def test_removal_that_contention_halts_is_named_when_no_attempt_finishes_it(self, root: _Root) -> None:
+        """Contention before each ledger transaction, and no time to finish: what is left under removal is what is named."""
+
+        def fail() -> None:
+            raise PayloadContentionError("injected")
+
+        named = 0
+        for index in range(_KILL_POINTS):
+            _orphan(root.binding, f"halted {index}".encode())
+            with _aged(), _at_boundary(index, fail), patch.object(leftovers.LeftoverSweep, "settle", lambda self, seconds: iter(())):
+                try:
+                    totals = _run(root.db, root.binding, remove=True)[0]
+                except PayloadCommitUnknown:
+                    # Where the fault makes a commit unconfirmable, the attempts that are switched off here would have run.
+                    totals = None
+            with root.db.read_only_connection() as conn:
+                deleting = tuple(sorted(conn.scalars(select(digests.c.sha256).where(digests.c.state == "DELETING"))))
+            if totals is not None:
+                assert totals.begun == deleting, f"contention before transaction {index}"
+                named += bool(deleting)
+            with _aged():
+                again, _ = _run(root.db, root.binding, remove=True)
+            assert again.complete and again.begun == ()
+        assert named
+
     def test_removal_that_cannot_be_finished_names_the_file(self, root: _Root) -> None:
         """Contention that outlasts every attempt: the command says which file is left and what that means."""
         key = _orphan(root.binding, b"begun and not finished")
@@ -1267,10 +1292,25 @@ class LeftoverCases:
             with original(*args, **kwargs) as conn:
                 yield conn
 
-        with _aged(), patch.object(arbitration, "_transaction", busy), patch.object(leftovers, "SETTLE_SECONDS", 1.0):
+        _orphan(root.binding, b"a second file, which waits")
+        batch = executor.execute_reconcile_batch
+        nominated: list[int] = []
+
+        def counted(*args: Any, **kwargs: Any) -> Any:
+            nominated.append(len(kwargs["candidates"]))
+            return batch(*args, **kwargs)
+
+        with (
+            _aged(),
+            patch.object(arbitration, "_transaction", busy),
+            patch.object(leftovers, "SETTLE_SECONDS", 1.0),
+            patch.object(executor, "execute_reconcile_batch", counted),
+        ):
             started = monotonic()
             totals, _ = _run(root.db, root.binding, remove=True)
             assert 0.9 <= monotonic() - started < 20
+        # One file was begun. Every later attempt goes on with it and takes no new file.
+        assert sum(nominated) == 1 and len(nominated) > nominated.index(1) + 2, nominated
         if _digest(root.db, key) == ("DELETING", 1):
             assert totals.begun == (key,) and totals.exit_code == 1
             _, warning = leftover_summary(root.binding.root_id, totals, delete=True)

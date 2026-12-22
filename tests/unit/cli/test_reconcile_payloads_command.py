@@ -16,11 +16,13 @@ from typer.testing import CliRunner
 
 from elspeth.cli import app
 from elspeth.contracts import ReproducibilityGrade
+from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.payload_ledger import effects
 from elspeth.core.payload_ledger.closure import PayloadClosureError
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
 from elspeth.core.payload_ledger.issuance import PayloadIssuanceError
+from elspeth.core.retention import leftovers as retention_leftovers
 from elspeth.core.retention.leftovers import LeftoverManager
 from tests.fixtures.public_purge import PublicPurgeDeployment, enrolled_deployment
 from tests.unit.cli.test_purge_command import _database_rows, tree_listing
@@ -287,3 +289,9 @@ def test_reconcile_help_states_the_default_and_the_options() -> None:
     assert "State that this is the newest copy of the database" in text and "--yes does not imply it." in text
     assert "Remove the reported files. Without it nothing changes." in text
     assert "Requires --managed before reconcile-payloads." in text
+
+
+def test_one_window_of_the_command_is_shorter_than_the_wait_of_a_run() -> None:
+    """A run that stores the bytes of a file under removal waits longer than one window, with every attempt to record the result."""
+    policy = retention_leftovers._LEFTOVER_POLICY
+    assert policy.batch_seconds + policy.disposition_attempts * policy.disposition_seconds < RunPayloadPolicy().operation_seconds

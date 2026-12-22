@@ -261,7 +261,9 @@ are printed; the counts cover every entry.
   about five minutes after its last heartbeat deadline, with no further
   action. If that worker was only stalled and later continues, its run stops
   with an error at the first row whose file was removed, and nothing false is
-  recorded. Resume the run; it stores the bytes again.
+  recorded. Then resume the run if it had finished reading its source when
+  it stopped; otherwise start it again. Either way it stores the bytes
+  again.
 - `No run on record at its time, left`: the file is old enough, but its time
   falls in no period in which a run recorded in this database was executing
   (for each worker that executed the run, from its registration to its own
@@ -310,7 +312,14 @@ to ten seconds, and then stores the bytes again. One removal normally takes
 a tenth of a second, and one attempt of this command is limited to less than
 those ten seconds. If the wait still ends, the run stops with an error that
 names the payload under removal (it is the run that stops, not one row), and
-nothing false is recorded. Resume the run when the command has ended.
+nothing false is recorded. When the command has ended, resume the run if it
+had finished reading its source when it stopped, which a source with
+`snapshot_for_resume: true` has once its snapshot is sealed. Otherwise
+`resume` refuses with `source lifecycle is incomplete`, as it does for any
+run that stopped while reading its source: start the run again. While the
+removal is unresolved, a resumed or new run that stores the same bytes stops
+again in the same way and loses nothing. See the
+[resume runbook](resume-failed-run.md).
 
 The command finishes the one file it has begun before it returns, also when
 it meets contention or cannot confirm a commit: it keeps trying for up to 30
@@ -358,8 +367,8 @@ record, so neither this command nor purge removes it; it stays.
   removal is recorded, and not again at the removal itself, which follows
   within the purge time limit of ten seconds and normally within a tenth of
   a second. A run that starts, or reuses the file, inside that moment stops
-  with an error at the row that needed it, nothing false is recorded, and
-  the run can be resumed.
+  with an error at the row that needed it and nothing false is recorded.
+  Resume it if it had finished reading its source, otherwise start it again.
 - A shard folder that a group or others can write to stops the command
   before it enters that folder. The message names such folders. Make each
   one private to the service user (mode 0700) and run the command again.

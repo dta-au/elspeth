@@ -6,6 +6,7 @@ import pytest
 from tests.helpers.postgres_target import postgres_test_target
 from tests.testcontainer.core import test_payload_arbitration_postgres as postgres
 from tests.unit.cli.test_reconcile_payloads_command import assert_managed_reconcile
+from tests.unit.cli.test_reconcile_payloads_resume import CASES, assert_stopped_run_can_go_on
 from tests.unit.cli.test_reconcile_payloads_run import MODES, assert_run_meets_removal
 from tests.unit.core.payload_ledger.test_leftovers import LeftoverCases
 from tests.unit.core.payload_ledger.test_leftovers import root as root
@@ -25,6 +26,13 @@ class TestPostgresLeftovers(LeftoverCases):
 def test_run_meets_a_removal_postgres(tmp_path: Path, mode: str) -> None:
     with postgres_test_target(driver="psycopg") as url, postgres_test_target(driver="psycopg") as donor_url:
         assert_run_meets_removal(tmp_path, url, donor_url, mode)
+
+
+@pytest.mark.parametrize("snapshot", [False, True], ids=["source still being read", "source sealed before the rows"])
+@pytest.mark.parametrize("case", CASES)
+def test_stopped_run_postgres(tmp_path: Path, case: str, snapshot: bool) -> None:
+    with postgres_test_target(driver="psycopg") as url, postgres_test_target(driver="psycopg") as donor_url:
+        assert_stopped_run_can_go_on(tmp_path, url, donor_url, case, snapshot)
 
 
 def test_managed_reconcile_postgres(tmp_path: Path) -> None:

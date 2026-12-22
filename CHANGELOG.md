@@ -503,7 +503,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   planned for the next release. A run that stores the bytes of a file under
   removal waits for the removal, for up to ten seconds, and then stores them
   again; one attempt of the command is limited to less than that. If the
-  wait ends first, the run stops with an error and can be resumed. The
+  wait ends first, the run stops with an error. Resume it if it had finished
+  reading its source (as with `snapshot_for_resume: true`); otherwise start
+  it again. The
   command finishes the one file it has begun before it returns, also after
   contention or a commit it could not confirm, and otherwise names the file.
   `purge` and `reconcile-payloads` now treat a lost terminal (SIGHUP) as a

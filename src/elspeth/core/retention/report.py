@@ -176,7 +176,8 @@ def leftover_summary(root_id: str, totals: LeftoverTotals, *, delete: bool = Fal
             action = (
                 f"The removal of {len(totals.begun)} files was begun and is not finished: {', '.join(totals.begun)}. "
                 "Until this command has run again, a pipeline run that stores the same content waits and then stops with an "
-                "error; it can be resumed afterwards. Run the command again now."
+                "error. Run the command again now. Afterwards resume such a run if it had finished reading its source; "
+                "otherwise start it again."
             )
         else:
             action = "Run the command again to continue."
