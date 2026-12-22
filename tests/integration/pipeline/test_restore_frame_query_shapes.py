@@ -8,15 +8,18 @@ from collections.abc import Callable, Iterator
 from contextlib import closing
 from itertools import product
 from pathlib import Path
+from typing import Any
 
 import pytest
-from sqlalchemy import Column, bindparam, event, insert, text, update
+from sqlalchemy import Column, Executable, Row, bindparam, event, insert, text, update
 from sqlalchemy.engine import Connection, ExecutionContext
 from sqlalchemy.sql.visitors import iterate
 
 from elspeth.contracts import NodeStateStatus, NodeType
 from elspeth.core.landscape import LandscapeDB
+from elspeth.core.landscape._database_ops import DatabaseOps
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.landscape.scheduler import restore_read_model
 from elspeth.core.landscape.scheduler.restore_read_model import BarrierRestoreReadModel
 from elspeth.core.landscape.schema import (
     group_losses_table,
@@ -430,14 +433,24 @@ def test_restore_frame_steps_per_group(
     assert not over, f"restore reads grow faster than the groups: {over=} {samples=}"
 
 
-def test_surviving_failures_do_not_rescan_settled_history(tmp_path: Path) -> None:
-    """The candidate walk stays linear when many failed groups survive the prune.
+@pytest.mark.parametrize("page_size", (16, restore_read_model._FAILURE_CANDIDATE_PAGE_SIZE))
+def test_surviving_failures_do_not_rescan_settled_history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, page_size: int) -> None:
+    """The candidate walk reads bounded pages and stays linear when many failed groups survive the prune.
 
     A failed group inside a collector region is a candidate on every resume.
     Here half of the groups released and half failed at the closer.
     """
     small, large = 100, 800
     steps_per_group: dict[int, float] = {}
+    fetched: list[int] = []
+    fetch = DatabaseOps.execute_fetchall
+
+    def counting_fetch(self: DatabaseOps, query: Executable) -> list[Row[Any]]:
+        rows = fetch(self, query)
+        fetched.append(len(rows))
+        return rows
+
+    monkeypatch.setattr(restore_read_model, "_FAILURE_CANDIDATE_PAGE_SIZE", page_size)
     for size in (small, large):
         steps = 0
 
@@ -466,10 +479,14 @@ def test_surviving_failures_do_not_rescan_settled_history(tmp_path: Path) -> Non
                 )
             reads = RecorderFactory(db).barrier_restore
             event.listen(db.engine, "before_cursor_execute", count_steps)
+            fetched.clear()
             try:
-                walked = _candidates(reads, RUN_ID, COALESCE_NODE_ID)
+                with monkeypatch.context() as counted:
+                    counted.setattr(DatabaseOps, "execute_fetchall", counting_fetch)
+                    walked = _candidates(reads, RUN_ID, COALESCE_NODE_ID)
             finally:
                 event.remove(db.engine, "before_cursor_execute", count_steps)
+        assert sum(fetched) == size and max(fetched) <= page_size
         assert walked == [("merge", group) for group in sorted(failed)]
         steps_per_group[size] = steps / size
 

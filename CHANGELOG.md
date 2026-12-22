@@ -571,7 +571,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   `rows_not_completed_total`. The web run results show the same for discarded
   rows, including a row that a stop ended after an earlier step had run. If a failure record cannot be read, the
   output says so and the command exits 4.
-- Resume with many surviving failed groups no longer reads the run's settled groups again for every 64 failures.
+- Resume with many surviving failed groups no longer reads the run's settled groups again for every 64 failures, and
+  reads the surviving groups in pages.
 - Checking a group's stored lineage reads its descendants in pages instead of loading them all at once.
 - Opening a session no longer leaves a stale "Jump to latest" control showing.
 - When the audit database, sessions database, rate-limit store or local account store fails to start, ELSPETH now closes the database connections and files it had opened before reporting the original error.
