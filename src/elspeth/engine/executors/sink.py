@@ -853,6 +853,36 @@ class SinkExecutor:
             states.append((token, state))
         return states, durable_token_ids
 
+    @staticmethod
+    def _member_error_hashes(
+        *,
+        tokens: list[TokenInfo],
+        pending_outcome: PendingOutcome,
+        error_hash_by_token: Mapping[str, str | None] | None,
+        sink_name: str,
+    ) -> dict[str, str | None]:
+        """Return each token's own error reference, checked against the batch's outcome and path."""
+        token_ids = [token.token_id for token in tokens]
+        if error_hash_by_token is None:
+            return dict.fromkeys(token_ids, pending_outcome.error_hash)
+        if len(error_hash_by_token) != len(token_ids) or set(error_hash_by_token) != set(token_ids):
+            raise OrchestrationInvariantError(f"Sink '{sink_name}' received error references that do not name exactly the batch's tokens.")
+        member_error_hashes: dict[str, str | None] = {}
+        checked: set[str | None] = {pending_outcome.error_hash}
+        for token_id in token_ids:
+            member_error_hash = error_hash_by_token[token_id]
+            if member_error_hash not in checked:
+                # Same pair/error-reference rules as the queued outcome.
+                try:
+                    replace(pending_outcome, error_hash=member_error_hash)
+                except ValueError as exc:
+                    raise OrchestrationInvariantError(
+                        f"Sink '{sink_name}' received an error reference that its outcome and path do not allow."
+                    ) from exc
+                checked.add(member_error_hash)
+            member_error_hashes[token_id] = member_error_hash
+        return member_error_hashes
+
     def _write_primary_effect(
         self,
         *,
@@ -866,21 +896,28 @@ class SinkExecutor:
         sink_name: str,
         sink_node_id: str,
         join_group_id_by_token: Mapping[str, str | None],
-        error_hash_by_token: Mapping[str, str | None],
+        error_hash_by_token: Mapping[str, str | None] | None,
         ctx: PluginContext,
     ) -> _EffectPrimaryWrite:
         """Publish one primary batch through the durable effect coordinator.
 
-        ``pending_outcome`` supplies the batch's common outcome and path only.
+        ``pending_outcome`` supplies the batch's common outcome and path.
         Each member's error reference comes from ``error_hash_by_token``, so
         rows with different errors share one effect and keep their own
         reference in the member identity, the routing context and the
-        finalization record.
+        finalization record. Without the map every member carries
+        ``pending_outcome.error_hash``.
         """
         if self._factory is None:
             raise OrchestrationInvariantError("effect-capable sink execution requires the owning RecorderFactory")
         if pending_outcome.outcome is None:
             raise OrchestrationInvariantError("buffered outcomes cannot cross the sink-effect publication boundary")
+        member_error_hashes = self._member_error_hashes(
+            tokens=tokens,
+            pending_outcome=pending_outcome,
+            error_hash_by_token=error_hash_by_token,
+            sink_name=sink_name,
+        )
 
         row_contracts = [token.row_data.contract for token in tokens]
         try:
@@ -925,7 +962,7 @@ class SinkExecutor:
             canonical_rows.append(normalized)
         candidates_list = []
         for token, row in zip(tokens, canonical_rows, strict=True):
-            member_error_hash = error_hash_by_token[token.token_id]
+            member_error_hash = member_error_hashes[token.token_id]
             member_context = (
                 SinkEffectRoutingContext(outcome=pending_outcome.outcome, path=pending_outcome.path, error_hash=member_error_hash)
                 if requires_audit_context
@@ -1022,7 +1059,7 @@ class SinkExecutor:
                 path=pending_outcome.path,
                 sink_name=sink_name,
                 join_group_id=(join_group_id_by_token[member.token_id] if pending_outcome.path is TerminalPath.COALESCED else None),
-                error_hash=error_hash_by_token[member.token_id],
+                error_hash=member_error_hashes[member.token_id],
             )
             for member in members
         )
@@ -1687,29 +1724,6 @@ class SinkExecutor:
                 f"Sink '{sink_name}' received pending_outcome=None — all sink-bound tokens must have a PendingOutcome."
             )
 
-        token_ids = [token.token_id for token in tokens]
-        if error_hash_by_token is None:
-            member_error_hashes: dict[str, str | None] = dict.fromkeys(token_ids, pending_outcome.error_hash)
-        else:
-            if len(error_hash_by_token) != len(token_ids) or set(error_hash_by_token) != set(token_ids):
-                raise OrchestrationInvariantError(
-                    f"Sink '{sink_name}' received error references that do not name exactly the batch's tokens."
-                )
-            member_error_hashes = {}
-            checked: set[str | None] = {pending_outcome.error_hash}
-            for token_id in token_ids:
-                member_error_hash = error_hash_by_token[token_id]
-                if member_error_hash not in checked:
-                    # Same pair/error-reference rules as the queued outcome.
-                    try:
-                        replace(pending_outcome, error_hash=member_error_hash)
-                    except ValueError as exc:
-                        raise OrchestrationInvariantError(
-                            f"Sink '{sink_name}' received an error reference that its outcome and path do not allow."
-                        ) from exc
-                    checked.add(member_error_hash)
-                member_error_hashes[token_id] = member_error_hash
-
         # Extract exact member payloads for effect identity and preparation.
         rows = [t.row_data.to_dict() for t in tokens]
 
@@ -1744,7 +1758,7 @@ class SinkExecutor:
             sink_name=sink_name,
             sink_node_id=sink_node_id,
             join_group_id_by_token=join_group_id_by_token,
-            error_hash_by_token=member_error_hashes,
+            error_hash_by_token=error_hash_by_token,
             ctx=primary_ctx,
         )
         diversions = effect_write.diversions
