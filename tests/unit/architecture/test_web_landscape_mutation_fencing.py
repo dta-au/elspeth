@@ -6564,7 +6564,7 @@ _reserve_FULL_SOURCE_PATHS = (
 )
 
 _reserve_CANCEL_ROUTE_PATH = "src/elspeth/web/sessions/routes/composer/operations.py"
-_reserve_CANCEL_ROUTE_SHA256 = "04f8b27323e16ba9c21551911316e915158cd6ac7d4e662da17a81b18bf87187"
+_reserve_CANCEL_ROUTE_SHA256 = "d765fb0354e409b65dd6214f176c45b2015431ed11def9b3987d289b82a8524f"
 _reserve_CANCEL_CONSUMERS = {
     "src/elspeth/web/composer_watch_reads.py": "099b7e92f3617d5d9f39b479c1f21f229375e24e20208d294c822d7099cf6e3f",
     "src/elspeth/web/sessions/composer_turn.py": "ee051ff50c4d7f6d1f54bb22d28b162d04d4730b2a4cb89ea4016e701a01d468",
@@ -6662,20 +6662,30 @@ _reserve_CANCEL_USES = {
 }
 _reserve_CANCEL_ROUTE_OUTLINES = {
     "_authority": "return cast(ComposerAsyncOperationAuthority, request.app.state.composer_async_operation_authority)",
+    # It can only turn the damage error into a refusal: it never suppresses one.
+    "_damage_refuses_only_its_session": """
+        try:
+            yield
+        except ComposerOperationDamagedError as exc:
+            slog.error(...)
+            raise HTTPException(...) from exc
+    """,
     "cancel_composer_operation": """
         try:
             await _verify_session_ownership(session_id, user, request)
         except HTTPException as exc:
             raise HTTPException(...) from exc
-        row = await run_sync_in_worker(_authority(request).get, session_id=session_id, operation_id=str(operation_id))
+        with _damage_refuses_only_its_session(session_id):
+            row = await run_sync_in_worker(_authority(request).get, session_id=session_id, operation_id=str(operation_id))
         if row is None or row.actor_user_id != user.user_id:
             raise HTTPException(status_code=404, detail=..., headers=...)
-        await run_sync_in_worker(
-            _authority(request).request_cancel,
-            session_id=session_id,
-            operation_id=str(operation_id),
-            cancelled_failure=request_cancelled_error,
-        )
+        with _damage_refuses_only_its_session(session_id):
+            await run_sync_in_worker(
+                _authority(request).request_cancel,
+                session_id=session_id,
+                operation_id=str(operation_id),
+                cancelled_failure=request_cancelled_error,
+            )
         ...
         if result.status in ("queued", "running"):
             request.app.state.composer_async_worker.signal_local_cancel(session_id=session_id, operation_id=str(operation_id))

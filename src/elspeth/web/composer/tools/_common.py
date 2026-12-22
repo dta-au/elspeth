@@ -3011,7 +3011,7 @@ def _server_staged_requirement_boundary(
         return options, None
     stored_rows = stored_options[INTERPRETATION_REQUIREMENTS_KEY]
     if not isinstance(stored_rows, (list, tuple)):
-        raise AuditIntegrityError(f"Stored interpretation requirements for node {node_id!r} are not rows")
+        raise AuditIntegrityError(f"Stored interpretation requirements for node {node_id!r} are not rows", damaged_session_state=True)
     # A stored decision review whose term this release does not register is
     # not server-staged here, so the loop below would skip it and the model's
     # rows would replace it unseen. Refuse the session instead.
@@ -3019,10 +3019,12 @@ def _server_staged_requirement_boundary(
     echoes: dict[str, str] = {}
     for stored in stored_rows:
         if not isinstance(stored, Mapping):
-            raise AuditIntegrityError(f"Stored interpretation requirement for node {node_id!r} is not a row")
+            raise AuditIntegrityError(f"Stored interpretation requirement for node {node_id!r} is not a row", damaged_session_state=True)
         term = stored["user_term"]
         if not isinstance(term, str):
-            raise AuditIntegrityError(f"Stored interpretation requirement for node {node_id!r} has no valid user term")
+            raise AuditIntegrityError(
+                f"Stored interpretation requirement for node {node_id!r} has no valid user term", damaged_session_state=True
+            )
         if not is_server_staged_review(stored["kind"], term):
             continue
         shell = {
