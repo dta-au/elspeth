@@ -11,6 +11,7 @@ held tokens only.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import threading
 from pathlib import Path
 from typing import Any
@@ -487,7 +488,7 @@ def test_a_released_hold_inside_the_branch_is_no_row_union_release(tmp_path: Pat
                 insert(token_work_items_table).values(
                     entry
                     | {
-                        "work_item_id": f"earlier_{entry['work_item_id']}",
+                        "work_item_id": hashlib.sha256(f"earlier_{entry['work_item_id']}".encode()).hexdigest(),
                         "node_id": earlier_barrier,
                         "barrier_key": earlier_barrier,
                         "status": TokenWorkStatus.TERMINAL.value,
