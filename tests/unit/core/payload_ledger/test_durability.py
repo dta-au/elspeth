@@ -21,6 +21,7 @@ from elspeth.core.payload_ledger.durability import (
     _CommitRoute,
     _postgres_route,
     durable_transaction,
+    require_postgres_route,
 )
 from elspeth.core.payload_ledger.liveness import LockMode
 from elspeth.core.payload_ledger.provisioning import provision_payload_root
@@ -304,4 +305,78 @@ def test_postcommit_delivery_failure_is_not_swallowed(ledger_db: LandscapeDB) ->
 def test_postgres_route_classification(
     fsync: str, pages: str, level: str, standby: str | None, recovery: object, expected: _CommitRoute
 ) -> None:
-    assert _postgres_route(fsync, pages, level, standby, recovery) is expected
+    assert _postgres_route(fsync, pages, level, standby, recovery, False) is expected
+
+
+@pytest.mark.parametrize("fsync", ["on", "off"])
+@pytest.mark.parametrize("pages", ["on", "off"])
+@pytest.mark.parametrize("standby", ["", "ANY 1 (a,b)"])
+def test_aurora_route_does_not_read_local_disk_or_standby_settings(fsync: str, pages: str, standby: str) -> None:
+    assert _postgres_route(fsync, pages, "on", standby, False, True) is _CommitRoute.AURORA_STORAGE
+    assert require_postgres_route(fsync, pages, "on", standby, False, True) is _CommitRoute.AURORA_STORAGE
+
+
+@pytest.mark.parametrize(
+    ("settings", "named"),
+    [
+        # Recognised service: only the commit level, the role and the value types count.
+        (("on", "off", "off", "", False, True), "synchronous_commit=off (required: on)"),
+        (("on", "off", "local", "", False, True), "synchronous_commit=local (required: on)"),
+        (("on", "off", "remote_write", "", False, True), "synchronous_commit=remote_write (required: on)"),
+        (("on", "off", "remote_apply", "", False, True), "synchronous_commit=remote_apply (required: on)"),
+        (("on", "off", "surprise", "", False, True), "synchronous_commit=unrecognised (required: on)"),
+        (("on", "off", "on", "", True, True), "in_recovery=true (required: false)"),
+        (("on", "off", "on", "", 0, True), "in_recovery=unrecognised (required: false)"),
+        (("on", "off", "on", None, False, True), "synchronous_standby_names=unrecognised (required: text)"),
+        (("on", "on", "on", "", False, 1), "service=unrecognised (required: a recognised service)"),
+        (("on", "on", "on", "", False, None), "service=unrecognised (required: a recognised service)"),
+        (("on", "on", "on", "", False, "true"), "service=unrecognised (required: a recognised service)"),
+        # Ordinary PostgreSQL keeps every requirement.
+        (("off", "on", "on", "", False, False), "fsync=off (required: on)"),
+        (("on", "off", "on", "", False, False), "full_page_writes=off (required: on)"),
+        (("on", "on", "off", "", False, False), "synchronous_commit=off (required: on)"),
+        (("on", "on", "surprise", "", False, False), "synchronous_commit=unrecognised (required: on)"),
+        (("on", "on", "local", "*", False, False), "synchronous_standby_names=set (required: empty)"),
+        (("on", "on", "on", "", True, False), "in_recovery=true (required: false)"),
+        (("on", "on", "on", None, False, False), "synchronous_standby_names=unrecognised (required: text)"),
+    ],
+)
+def test_postgres_refusal_names_the_setting_and_value(settings: tuple[object, ...], named: str) -> None:
+    assert _postgres_route(*settings) is _CommitRoute.UNQUALIFIED
+    with pytest.raises(PayloadDurabilityError) as refused:
+        require_postgres_route(*settings)
+    requirement, observed = str(refused.value).split(" Observed: ")
+    assert requirement.startswith("Landscape database cannot confirm durable commits: ")
+    assert named in requirement
+    assert "Commit requirements" in observed
+
+
+def test_postgres_refusal_lists_every_failed_setting_and_the_whole_profile() -> None:
+    with pytest.raises(PayloadDurabilityError) as refused:
+        require_postgres_route("off", "off", "on", "", False, False)
+    assert str(refused.value) == (
+        "Landscape database cannot confirm durable commits: fsync=off (required: on), full_page_writes=off (required: on). "
+        "Observed: service=postgresql, fsync=off, full_page_writes=off, synchronous_commit=on, synchronous_standby_names=empty, "
+        'in_recovery=false. See docs/runbooks/database-maintenance.md, "Commit requirements".'
+    )
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        ("on", "on", "on", "private_standby", False, False),
+        ("on", "on", "local", "private_standby", False, False),
+        ("private_a", "private_b", "private_c", "private_d", "private_e", "private_f"),
+        ("on", "on", "private_c", "private_d", True, True),
+    ],
+)
+def test_postgres_refusal_never_prints_raw_values(settings: tuple[object, ...]) -> None:
+    with pytest.raises(PayloadDurabilityError) as refused:
+        require_postgres_route(*settings)
+    assert "private" not in str(refused.value)
+
+
+def test_standby_refusal_states_the_missing_evidence() -> None:
+    with pytest.raises(PayloadDurabilityError, match="qualified standby evidence") as refused:
+        require_postgres_route("on", "on", "on", "*", False, False)
+    assert "synchronous_standby_names=set" in str(refused.value)

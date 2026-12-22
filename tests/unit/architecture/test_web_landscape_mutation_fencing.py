@@ -18215,8 +18215,10 @@ _REVIEWED_REGISTRY_MODULES = {
     # transaction, final durability check and PostgreSQL commit exemption.
     # Journal override validation leaves the engine constructors and deadline guard order unchanged.
     # Pending decision schema admission leaves deadline guard installation and clock issuance unchanged.
+    # The payload guard classifies Aurora storage commits as their own route. The
+    # rechecks at commit and confirmation and the last-statement exemption still apply.
     "src/elspeth/core/landscape/database.py": "ff5fa8ffb569dc23947f41929b6811ddc46f5659876c487db7ed91cefaf41100",
-    _PAYLOAD_DURABILITY_PATH: "ed3327b4eec3af3ccbcf85d5712ed55ab72ffb483e6135c27bd4b4fe3de30fd7",
+    _PAYLOAD_DURABILITY_PATH: "f0bd66ced74dd8b8c03e6b9066400b6da12374a54bdb85ed555311e2a40243a1",
     # Arbitration and purge preflight now share the same entry checks before checkout.
     _PAYLOAD_ARBITRATION_PATH: "ca7eeb79237ea0ab282a4d96a236c5b113d4dbc8662fd53f088a551e280eaa0b",
 }

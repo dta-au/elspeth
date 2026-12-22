@@ -38,46 +38,113 @@ class _CommitRoute(Enum):
     SQLITE_FULL = auto()
     POSTGRES_LOCAL = auto()
     POSTGRES_SYNCHRONOUS = auto()
+    AURORA_STORAGE = auto()
     UNQUALIFIED = auto()
 
 
+# The last column recognises Aurora PostgreSQL. Its version function counts only
+# in pg_catalog, where an ordinary role cannot create one. SQL cannot create a
+# setting without a dot in its name. Both forms return a value on every server.
 POSTGRES_DURABILITY_SQL = (
     "SELECT current_setting('fsync'), current_setting('full_page_writes'), current_setting('synchronous_commit'), "
-    "current_setting('synchronous_standby_names'), pg_is_in_recovery()"
+    "current_setting('synchronous_standby_names'), pg_is_in_recovery(), "
+    "to_regprocedure('pg_catalog.aurora_version()') IS NOT NULL "
+    "OR current_setting('apg_enable_batch_mode_function_execution', true) IS NOT NULL"
 )
+_SWITCH = ("on", "off")
+_COMMIT_LEVELS = ("on", "off", "local", "remote_write", "remote_apply")
 
 
-def _postgres_route(fsync: object, pages: object, sync: object, standbys: object, recovery: object) -> _CommitRoute:
+def _shown(value: object, known: tuple[str, ...]) -> str:
+    """Print a setting only when it is a known word. A server can report anything."""
+    return value if isinstance(value, str) and value in known else "unrecognised"
+
+
+def _flag(value: object, yes: str, no: str) -> str:
+    if not isinstance(value, bool):
+        return "unrecognised"
+    return yes if value else no
+
+
+def _refused_settings(fsync: object, pages: object, sync: object, standbys: object, recovery: object, aurora: object) -> list[str]:
+    """Name every setting that leaves a commit unqualified on the recognised service.
+
+    Aurora acknowledges a commit after its storage quorum has the log and never
+    flushes data pages, so the local disk settings do not describe it. A failover
+    there promotes an instance on the same volume, so standby names do not either.
+    """
+    refused = []
+    if type(aurora) is not bool:
+        refused.append("service=unrecognised (required: a recognised service)")
+    if aurora is not True:
+        if fsync != "on":
+            refused.append(f"fsync={_shown(fsync, _SWITCH)} (required: on)")
+        if pages != "on":
+            refused.append(f"full_page_writes={_shown(pages, _SWITCH)} (required: on)")
+    accepted: tuple[str, ...] = ("on", "remote_apply")
+    if aurora is True:
+        accepted = ("on",)
+    elif standbys == "":
+        accepted = ("on", "local", "remote_apply", "remote_write")
+    if sync not in accepted:
+        refused.append(f"synchronous_commit={_shown(sync, _COMMIT_LEVELS)} (required: on)")
+        if aurora is not True and standbys:
+            refused.append("synchronous_standby_names=set (required: empty)")
+    if type(standbys) is not str:
+        refused.append("synchronous_standby_names=unrecognised (required: text)")
+    if recovery is not False:
+        refused.append(f"in_recovery={_flag(recovery, 'true', 'false')} (required: false)")
+    return refused
+
+
+def _postgres_route(fsync: object, pages: object, sync: object, standbys: object, recovery: object, aurora: object) -> _CommitRoute:
     """Classify actual server settings. Standby names are never identity proof."""
-    if fsync != "on" or pages != "on" or recovery is not False or type(standbys) is not str:
+    if _refused_settings(fsync, pages, sync, standbys, recovery, aurora):
         return _CommitRoute.UNQUALIFIED
-    if standbys:
-        if sync in ("on", "remote_apply"):
-            return _CommitRoute.POSTGRES_SYNCHRONOUS
-        return _CommitRoute.UNQUALIFIED
-    if sync in ("on", "local", "remote_apply", "remote_write"):
-        return _CommitRoute.POSTGRES_LOCAL
-    return _CommitRoute.UNQUALIFIED
+    if aurora:
+        return _CommitRoute.AURORA_STORAGE
+    return _CommitRoute.POSTGRES_SYNCHRONOUS if standbys else _CommitRoute.POSTGRES_LOCAL
 
 
-def require_postgres_local(fsync: object, pages: object, sync: object, standbys: object, recovery: object) -> None:
-    """Require a locally durable route from POSTGRES_DURABILITY_SQL on the target transaction."""
-    route = _postgres_route(fsync, pages, sync, standbys, recovery)
+def _observed(fsync: object, pages: object, sync: object, standbys: object, recovery: object, aurora: object) -> str:
+    names = _flag(bool(standbys), "set", "empty") if isinstance(standbys, str) else "unrecognised"
+    return (
+        f"Observed: service={_flag(aurora, 'aurora-postgresql', 'postgresql')}, fsync={_shown(fsync, _SWITCH)}, "
+        f"full_page_writes={_shown(pages, _SWITCH)}, synchronous_commit={_shown(sync, _COMMIT_LEVELS)}, "
+        f"synchronous_standby_names={names}, in_recovery={_flag(recovery, 'true', 'false')}."
+    )
+
+
+def require_postgres_route(fsync: object, pages: object, sync: object, standbys: object, recovery: object, aurora: object) -> _CommitRoute:
+    """Require a durable route from POSTGRES_DURABILITY_SQL on the target transaction."""
+    settings = (fsync, pages, sync, standbys, recovery, aurora)
+    route = _postgres_route(*settings)
+    if route in (_CommitRoute.POSTGRES_LOCAL, _CommitRoute.AURORA_STORAGE):
+        return route
     if route is _CommitRoute.POSTGRES_SYNCHRONOUS:
         # A cancelled replication wait can still return driver success.
         # This deployment has no verifier for the exact standby commit.
-        raise PayloadDurabilityError("Payload authority requires qualified standby evidence")
-    if route is not _CommitRoute.POSTGRES_LOCAL:
-        raise PayloadDurabilityError("Unqualified PostgreSQL authority commit route")
+        problem = "Landscape database has synchronous standbys and this release has no qualified standby evidence for a commit."
+    else:
+        problem = f"Landscape database cannot confirm durable commits: {', '.join(_refused_settings(*settings))}."
+    raise PayloadDurabilityError(f'{problem} {_observed(*settings)} See docs/runbooks/database-maintenance.md, "Commit requirements".')
+
+
+def postgres_commit_profile(conn: Connection) -> str:
+    """Describe the accepted route for an operator, or raise the refusal that a write would raise."""
+    settings = conn.exec_driver_sql(POSTGRES_DURABILITY_SQL).one()
+    route = require_postgres_route(*settings)
+    service = "Aurora PostgreSQL storage commits" if route is _CommitRoute.AURORA_STORAGE else "Locally durable PostgreSQL commits"
+    return f"{service}. {_observed(*settings)}"
 
 
 def require_postgres_cursor(cursor: DBAPICursor) -> None:
     """Check the exact route on a journal transaction using its own DBAPI cursor."""
     cursor.execute(POSTGRES_DURABILITY_SQL)
     settings = cursor.fetchone()
-    if not isinstance(settings, tuple) or len(settings) != 5 or cursor.fetchone() is not None:
+    if not isinstance(settings, tuple) or len(settings) != 6 or cursor.fetchone() is not None:
         raise PayloadDurabilityError("Expected exactly one PostgreSQL durability profile")
-    require_postgres_local(*settings)
+    require_postgres_route(*settings)
 
 
 def _require_local(conn: Connection) -> _CommitRoute:
@@ -92,8 +159,7 @@ def _require_local(conn: Connection) -> _CommitRoute:
     if conn.dialect.name == "postgresql":
         if driver.autocommit is not False:
             raise PayloadDurabilityError("Payload authority requires a PostgreSQL transaction")
-        require_postgres_local(*conn.exec_driver_sql(POSTGRES_DURABILITY_SQL).one())
-        return _CommitRoute.POSTGRES_LOCAL
+        return require_postgres_route(*conn.exec_driver_sql(POSTGRES_DURABILITY_SQL).one())
     raise PayloadDurabilityError("Unqualified payload authority commit route")
 
 
@@ -126,7 +192,7 @@ def _before_commit(conn: Connection) -> None:
             raise PayloadDurabilityError("Expected the complete payload authority transaction")
         if _require_local(conn) is not guard.route:
             raise PayloadDurabilityError("Payload authority route changed before commit")
-        if guard.route is _CommitRoute.POSTGRES_LOCAL:
+        if guard.route in (_CommitRoute.POSTGRES_LOCAL, _CommitRoute.AURORA_STORAGE):
             # This is the final statement, after journal work, issued deadline
             # checks and durability readback. Keep deciding SQL time-limited.
             conn.exec_driver_sql("SET LOCAL statement_timeout = '0ms'")
