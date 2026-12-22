@@ -28,8 +28,8 @@ from elspeth.contracts.payload_admission import ClaimRequest
 from elspeth.contracts.payload_identity import PayloadBinding, PayloadHolderKind, PayloadLedgerError
 from elspeth.contracts.payload_store import IntegrityError as PayloadFolderError
 from elspeth.core.landscape.database import LandscapeDB
-from elspeth.core.landscape.database_clock import read_landscape_decision_time, read_landscape_transaction_time
-from elspeth.core.landscape.run_coordination_repository import SeatReleaseOutcome
+from elspeth.core.landscape.database_clock import read_landscape_decision_time
+from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository, SeatReleaseOutcome
 from elspeth.core.landscape.schema import FROZEN_MEMBER_STATES, PayloadPermitState, metadata
 from elspeth.core.landscape.schema import payload_audit_events_table as events
 from elspeth.core.landscape.schema import payload_digests_table as digests
@@ -127,7 +127,7 @@ def _aged(hours: float = 2) -> Iterator[None]:
 def _heartbeat(db: LandscapeDB, run_id: str, *, seconds: float) -> None:
     """Set the leader seat's deadline on the database clock, as a renewing or a stopped leader leaves it."""
     with db.engine.begin() as conn:
-        deadline = read_landscape_transaction_time(conn) + timedelta(seconds=seconds)
+        deadline = read_landscape_decision_time(conn) + timedelta(seconds=seconds)
         conn.execute(
             update(seats)
             .where(seats.c.run_id == run_id, seats.c.leader_worker_id.is_not(None))
@@ -628,6 +628,111 @@ class LeftoverCases:
         for key in recorded:
             assert _file(root.binding, key).exists() and _digest(root.db, key) == ("ACTIVE", 1)
         assert later_temp.exists() and not _file(root.binding, earlier).exists()
+
+    @pytest.mark.parametrize("later_use", ["the run is resumed and ends", "the run is resumed and still runs", "the run is exported again"])
+    def test_run_used_again_on_a_restored_database_does_not_cover_the_time_between(
+        self, root: _Root, tmp_path: Path, later_use: str
+    ) -> None:
+        """Each worker gives its own span. A later worker of an old run does not stretch the run over the lost period."""
+        run = active_run_payload(root.db, root.binding.root, "old-run")
+        token = run.authority.token
+        assert token is not None
+        earlier = _orphan(root.binding, b"a true leftover of the first worker")
+        if later_use == "the run is exported again":
+            factory = make_factory(root.db, payload_store=run)
+            factory.run_lifecycle.complete_run(
+                RunStatus.COMPLETED, coordination_token=token, reproducibility_grade=ReproducibilityGrade.FULL_REPRODUCIBLE
+            )
+            assert factory.run_coordination.release_seat(token=token) is SeatReleaseOutcome.RELEASED
+        for run_id in (EARLIER_RUN, "old-run"):
+            _heartbeat(root.db, run_id, seconds=0.2)
+        restored_url = _database_copy(root.db, tmp_path)
+        time.sleep(1.5)
+        # The lost period: the newer database records these, the restored one never knew them.
+        recorded = [_orphan(root.binding, f"recorded in the lost period {index}".encode()) for index in range(5)]
+        for key in recorded:
+            assert _register_as_a_run_would(root.db, root, key, _file(root.binding, key).lstat())
+        time.sleep(1.5)
+        unlink = os.unlink
+        allowed = {earlier}
+
+        def checked_unlink(path: Any, *args: Any, **kwargs: Any) -> None:
+            assert str(path) in allowed, "a payload of the lost period"
+            unlink(path, *args, **kwargs)
+
+        with LandscapeDB.from_url(restored_url, create_tables=False) as restored, patch.object(leftovers, "CLOCK_MARGIN_SECONDS", 0.25):
+            coordination = RunCoordinationRepository(restored.engine)
+            if later_use != "the run is exported again":
+                again = coordination.acquire_run_leadership(
+                    run_id="old-run", worker_id="worker:old-run:resumed", window_seconds=80, entry_point="resume"
+                )
+                # A file that the resumed worker leaves is a leftover of the database now in use.
+                allowed.add(_orphan(root.binding, b"left by the resumed worker"))
+                if later_use == "the run is resumed and ends":
+                    make_factory(restored).run_lifecycle.complete_run(
+                        RunStatus.COMPLETED, coordination_token=again, reproducibility_grade=ReproducibilityGrade.FULL_REPRODUCIBLE
+                    )
+            else:
+                again = coordination.acquire_export_leadership(run_id="old-run", worker_id="worker:old-run:export", window_seconds=80)
+                # An export worker cannot write a payload, so it explains no file.
+                recorded.append(_orphan(root.binding, b"written while only an export held the run"))
+            if later_use != "the run is resumed and still runs":
+                assert coordination.release_seat(token=again) is SeatReleaseOutcome.RELEASED
+            # Otherwise the seat names the resumed worker, whose deadline says nothing about the first worker.
+            with _aged(30), patch.object(os, "unlink", side_effect=checked_unlink):
+                removal, steps = _run(restored, root.binding, remove=True)
+        assert sorted(key for step in steps for key in step.unplaced) == sorted(recorded)
+        assert (removal.removed, removal.exit_code) == (len(allowed), 0)
+        for key in recorded:
+            assert _file(root.binding, key).exists()
+        for key in allowed:
+            assert not _file(root.binding, key).exists()
+
+    def test_leftovers_of_a_stopped_follower_and_of_a_resumed_run_are_found(self, root: _Root) -> None:
+        """What the per-worker rule must not lose: files of a follower that stopped, of a leader that stopped, and of the leader after it."""
+        run = active_run_payload(root.db, root.binding.root, "long-run")
+        coordination = RunCoordinationRepository(root.db.engine)
+        with root.db.read_only_connection() as conn:
+            config_hash = conn.scalar(select(runs.c.config_hash).where(runs.c.run_id == "long-run"))
+        with patch.object(leftovers, "CLOCK_MARGIN_SECONDS", 0.25):
+            for run_id in (EARLIER_RUN, "long-run"):
+                _heartbeat(root.db, run_id, seconds=30)
+            follower = coordination.admit_follower(
+                run_id="long-run",
+                worker_id="worker:long-run:follower",
+                config_hash=config_hash,
+                window_seconds=30,
+                payload_binding=root.binding,
+            )
+            # Only the follower is alive from here: the leaders' last deadlines pass.
+            with root.db.engine.begin() as conn:
+                conn.execute(
+                    update(run_workers)
+                    .where(run_workers.c.worker_id != follower.worker_id)
+                    .values(heartbeat_expires_at=read_landscape_decision_time(conn))
+                )
+                conn.execute(update(seats).values(leader_heartbeat_expires_at=read_landscape_decision_time(conn)))
+            time.sleep(1)
+            by_follower = _orphan(root.binding, b"left by the follower")
+            with root.db.engine.begin() as conn:
+                conn.execute(
+                    update(run_workers)
+                    .where(run_workers.c.worker_id == follower.worker_id)
+                    .values(heartbeat_expires_at=read_landscape_decision_time(conn))
+                )
+            time.sleep(1)
+            by_nobody = _orphan(root.binding, b"written after every worker stopped")
+            time.sleep(1)
+            resumed = coordination.acquire_run_leadership(
+                run_id="long-run", worker_id="worker:long-run:resumed", window_seconds=80, entry_point="resume"
+            )
+            by_resumed = _orphan(root.binding, b"left by the resumed leader")
+            assert run.authority.token != resumed
+            with _aged(30):
+                totals, steps = _run(root.db, root.binding, remove=True)
+        assert [key for step in steps for key in step.unplaced] == [by_nobody]
+        assert sorted(key for step in steps for key in step.removed) == sorted([by_follower, by_resumed])
+        assert totals.exit_code == 0 and _file(root.binding, by_nobody).exists()
 
     def test_file_written_when_no_run_was_on_record_is_never_removed(self, store: LedgerStore, ledger_db: LandscapeDB) -> None:
         """A folder that holds files from a time this database has no run for: another store's, or a newer folder."""

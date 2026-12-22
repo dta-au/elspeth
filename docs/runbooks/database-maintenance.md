@@ -200,10 +200,12 @@ resume or start runs on a restored database, be sure that you will not go
 back to the newer one: from then on the restored database is the one in use,
 and files of the lost period count as leftovers for it.
 
-Neither the report nor `--delete` is available for a payload folder on
-network storage, as with the managed purge: the command stops with a message
-that it needs local ext4, XFS or Btrfs storage. Unrecorded files in such a
-folder stay in place. They use space and do not affect results.
+Known limit in 0.8.21: neither the report nor `--delete` is available for a
+payload folder on shared network storage such as Amazon EFS or Azure Files,
+and neither is the managed purge. The command stops with a message that it
+needs local ext4, XFS or Btrfs storage. On such storage expired payload
+files and unrecorded files stay in place. They use space and do not affect
+results. Removal on shared network storage is planned for the next release.
 
 ```bash
 elspeth --managed reconcile-payloads --settings settings.yaml
@@ -237,8 +239,9 @@ are printed; the counts cover every entry.
   whose files were removed fail with an error and nothing false is recorded.
 - `No run on record at its time, left`: the file is old enough, but its time
   falls in no period in which a run recorded in this database was executing
-  (from the start of the run to its end or its last heartbeat, with five
-  minutes on each side). Nothing that this database knows wrote the file, so
+  (for each worker that executed the run, from its registration to its own
+  last heartbeat deadline, with five minutes on each side; a worker that only
+  exported, cancelled or finalized a run does not count). Nothing that this database knows wrote the file, so
   the command never removes it. It counts such files, says so in every
   output, and does not treat them as a failure. Check that the database and
   the payload folder come from the same backup moment. The same line appears for every file after the folder

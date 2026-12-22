@@ -463,7 +463,10 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   database was executing; it counts and explains such files. The
   database and the payload folder must come from the same backup moment:
   after a point-in-time recovery of the database alone, files recorded since
-  that point look unrecorded. Removals
+  that point look unrecorded. Known limit: on shared network storage (Amazon
+  EFS, Azure Files) neither the managed purge nor this command removes
+  payload files yet, so expired and unrecorded files stay there. This is
+  planned for the next release. Removals
   are recorded in the audit as purge removals are. See
   [Remove files that no record accounts for](docs/runbooks/database-maintenance.md#remove-files-that-no-record-accounts-for).
 

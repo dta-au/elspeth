@@ -9,8 +9,8 @@ A file in flight looks the same on disk, so nothing here decides by looking.
 The listing, the unlocked ledger read and the minimum age only choose what to
 nominate. A removal also leaves every file that is not older than the start
 of the oldest holder still live in this store, because a live run may have
-staged it, and every file whose time falls in no span in which a run on
-record in this database was executing: nothing this database knows wrote it,
+staged it, and every file whose time falls in no span in which a worker on
+record in this database was executing a run: nothing this database knows wrote it,
 so the database may be older than the folder. Such a file is counted and
 never removed. Each canonical nomination is then decided by the reconcile route
 that purge already has: its recount, freeze and DELETING reservation commit
@@ -66,6 +66,10 @@ CLOCK_MARGIN_SECONDS = 300
 # now only when the file is more than this old. So a live run can hold a file whose time is up to this long
 # before the run's start. This copies the staging rule's limit until both can name one constant.
 STAGED_REUSE_SECONDS = 60
+# The entry points under which a worker executes rows and so can write a payload file before its record:
+# a run's first leader, a leader that resumes or restarts it, and a follower. A worker that only exports,
+# reconciles, cancels or finalizes a run is registered under another name and explains no file.
+EXECUTING_ENTRY_POINTS = ("run", "resume", "prepared-restart", "join")
 # How many files one ledger window takes. The live holders and file times are read just before the window,
 # and the removal step does not read them again, so one file per window keeps the time in which a run that
 # starts or reuses a file goes unseen to one removal. Measured on SQLite: about 70 ms a file against 60 ms
@@ -130,34 +134,40 @@ def _aware(value: datetime, like: datetime) -> datetime:
     return value if value.tzinfo is not None else value.replace(tzinfo=like.tzinfo)
 
 
-def _run_spans_on(conn: Connection, namespace: str, earliest: datetime, latest: datetime) -> tuple[tuple[datetime, datetime], ...]:
-    """When a run of this store was executing, for the runs whose span can contain a time in the given range.
+def _worker_spans_on(conn: Connection, namespace: str, earliest: datetime, latest: datetime) -> tuple[tuple[datetime, datetime], ...]:
+    """When a worker that can write a payload was on record, for the workers whose span can contain a time in the range.
 
-    Only an executing run writes a file before its record, so only a run
-    gives a span. It starts when the run's holder was created. It ends at
-    the last sign the database has of the run: its completion, a worker's
-    departure, or the latest heartbeat deadline of its seat or a worker.
-    A run that is still executing has no later end than that deadline, so
-    a database restored to an earlier point gives no span after that point.
+    Only a worker that executes a run writes a file before its record, so
+    only such a worker gives a span. It starts at the worker's registration
+    and ends at the last heartbeat deadline that this worker itself wrote:
+    on its own row, and on the leader seat while the seat still names it.
+    Times that others write (a completion, an eviction, a departure at the
+    end of the run, a later holder of the seat) are not used: they could
+    stretch a worker over a time in which it was not there. A deadline that
+    is too early only leaves a true leftover in place.
     """
     h, r, seat, w = holders.c, runs.c, seats.c, workers.c
-    beat, left = func.max(w.heartbeat_expires_at), func.max(w.departed_at)
-    signs = (r.started_at, r.completed_at, seat.leader_heartbeat_expires_at, beat, left)
+    held = (
+        select(h.holder_id)
+        .where(h.namespace == namespace, h.kind == PayloadHolderKind.RUN, h.holder_id == r.run_id, h.kind == r.payload_holder_kind)
+        .exists()
+    )
     found = conn.execute(
-        select(func.min(h.created_at), *signs)
+        select(w.registered_at, w.heartbeat_expires_at, seat.leader_heartbeat_expires_at)
         .select_from(
-            holders.join(runs, (r.run_id == h.holder_id) & (r.payload_holder_kind == h.kind))
-            .outerjoin(seats, seat.run_id == r.run_id)
-            .outerjoin(workers, w.run_id == r.run_id)
+            workers.join(runs, r.run_id == w.run_id).outerjoin(seats, (seat.run_id == w.run_id) & (seat.leader_worker_id == w.worker_id))
         )
-        .where(h.namespace == namespace, h.kind == PayloadHolderKind.RUN)
-        .group_by(r.run_id, r.started_at, r.completed_at, seat.leader_heartbeat_expires_at)
-        .having(func.min(h.created_at) <= latest, or_(*(sign >= earliest for sign in signs)))
+        .where(
+            held,
+            w.entry_point.in_(EXECUTING_ENTRY_POINTS),
+            w.registered_at <= latest,
+            or_(w.heartbeat_expires_at >= earliest, seat.leader_heartbeat_expires_at >= earliest),
+        )
     )
     spans: list[tuple[datetime, datetime]] = []
     for start, *ends in found:
         if type(start) is not datetime or any(end is not None and type(end) is not datetime for end in ends):
-            raise PayloadLedgerError("Expected run times")
+            raise PayloadLedgerError("Expected worker times")
         begin = _aware(start, earliest)
         spans.append((begin, max([begin, *(_aware(end, earliest) for end in ends if end is not None)])))
     return tuple(spans)
@@ -365,7 +375,7 @@ class LeftoverSweep:
             def at(when: float) -> datetime:
                 return datetime.fromtimestamp(when + limits.ahead, tz=zone)
 
-            spans = _run_spans_on(conn, self._binding.namespace, at(min(times)) - margin, at(max(times)) + margin)
+            spans = _worker_spans_on(conn, self._binding.namespace, at(min(times)) - margin, at(max(times)) + margin)
         return lambda when: any(start - margin <= at(when) <= end + margin for start, end in spans)
 
     def _limits(self) -> _Limits:
