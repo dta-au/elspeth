@@ -38,6 +38,7 @@ from tests.unit.web.composer.repair_cases import (
     WITHOUT_REPAIR,
     Args,
     RepairCase,
+    _edges,
     _edit,
     _graph,
     _named_source,
@@ -90,6 +91,48 @@ def test_a_repair_that_skips_one_taught_step_is_still_refused(partial: RepairCas
         assert phrase in guidance[1]
     assert not _propose(partial.rejected(tmp_path), tmp_path).acceptable
     assert _propose(partial.repaired(tmp_path), tmp_path).acceptable
+
+
+def test_a_name_clash_names_its_component_and_teaches_a_repair_that_works(tmp_path: Path) -> None:
+    """Two clashes in one proposal: each entry names its component, and its own repair clears it."""
+    args = _edit(
+        _graph(_step("main", "rows", "tidied"), _step("copy", "tidied", "main")),
+        _edges(("link", "source", "main"), ("link", "main", "copy")),
+    )(tmp_path)
+
+    def rename_node() -> None:
+        args["nodes"][0]["id"] = "tidy"
+        args["edges"][0]["to_node"] = "tidy"
+        args["edges"][1]["from_node"] = "tidy"
+
+    def renumber_edge() -> None:
+        args["edges"][1]["id"] = "link_2"
+
+    # (code, component the entry names, what the refusal says about it, what the repair teaches, that repair)
+    clashes = [
+        ("duplicate_edge_id", "edge:link", "More than one edge has the ID 'link'", "with unique edge ids", renumber_edge),
+        (
+            "node_id_collides_with_source_or_sink",
+            "node:main",
+            "The name 'main' is used by a node of type transform and an output.",
+            "Give the node an unused id. Update each edge and scope_opener that meant the node",
+            rename_node,
+        ),
+    ]
+    while clashes:
+        candidate = _propose(args, tmp_path)
+        assert not candidate.acceptable
+        served = _allowlisted_candidate_feedback(candidate.result)["validation"]["errors"]
+        named = [(entry["error_code"], entry["component"]) for entry in served]
+        assert named == [(code, component) for code, component, *_rest in clashes]
+        for error, entry, (_code, _component, message, taught, _repair) in zip(
+            candidate.result.validation.errors, served, clashes, strict=True
+        ):
+            assert message in error.message
+            assert taught in entry["suggested_fix"]
+        clashes.pop(0)[-1]()
+    repaired = _propose(args, tmp_path)
+    assert repaired.acceptable, [(error.component, error.error_code, error.message) for error in repaired.result.validation.errors]
 
 
 def _unproven_guidance(

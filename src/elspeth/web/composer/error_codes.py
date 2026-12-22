@@ -446,7 +446,6 @@ EXACT_VALIDATION_EXPLANATION_FACTS: Final = MappingProxyType(
         "gate_fork_to_without_fork_route": "A gate declares fork branches but none of its routes targets fork.",
         "gate_route_target_unknown": "A gate route points to neither a configured sink nor a known connection.",
         "gate_routes_empty": "The gate's routes mapping has no entries.",
-        "node_id_collides_with_source_or_sink": "A node ID duplicates an output name, or a non-queue node ID duplicates a source name.",
         "source_still_referenced": "Repoint or remove every edge from the named source before clearing it.",
         "node_timeout_unsupported": "This node type does not accept timeout_seconds.",
         "pipeline_collection_cap_exceeded": "A pipeline collection or a gate route or branch list exceeds its runtime size limit.",

@@ -1358,8 +1358,15 @@ CANCEL_WORKER = "src/elspeth/web/sessions/composer_async_worker.py"
             "        foreign(request).request_cancel,",
             "cancellation route: cancel_composer_operation departs from its reviewed order at: await run_sync_in_worker(",
         ),
+        (
+            CANCEL_ROUTE,
+            '            headers={"Cache-Control": "no-store"},\n        ) from exc\n\n\ndef composer_operation_deadline',
+            '            headers={"Cache-Control": "no-store"},\n        ) from exc\n    except Exception:\n        return\n\n\n'
+            "def composer_operation_deadline",
+            "cancellation route: _damage_refuses_only_its_session departs from its reviewed order at: try:",
+        ),
     ),
-    ids=("cause", "extra-use", "new-symbol", "authority", "receiver"),
+    ids=("cause", "extra-use", "new-symbol", "authority", "receiver", "suppressed-error"),
 )
 def test_cancellation_uses_are_checked_by_site(path: str, old: str, new: str, expected: str) -> None:
     units = _source_units((*fencing._reserve_CANCEL_USES, CANCEL_ROUTE))

@@ -119,6 +119,10 @@ def _coalesce(**fields: Any) -> Args:
     } | fields
 
 
+def _queue(node_id: str) -> Args:
+    return {"id": node_id, "node_type": "queue", "input": node_id}
+
+
 def _union(**fields: Any) -> Args:
     return {
         "id": "union",
@@ -261,6 +265,13 @@ def _outputs(*names: str) -> Callable[[Args], None]:
 
 def _edge(**fields: Any) -> Callable[[Args], None]:
     return lambda args: args["edges"][0].update(fields)
+
+
+def _edges(*edges: tuple[str, str, str]) -> Callable[[Args], None]:
+    """Replace the edges with ``on_success`` edges given as (id, from, to)."""
+    return lambda args: args.update(
+        edges=[{"id": id_, "from_node": start, "to_node": end, "edge_type": "on_success", "label": None} for id_, start, end in edges]
+    )
 
 
 def _source(**fields: Any) -> Callable[[Args], None]:
@@ -504,9 +515,30 @@ CASES: tuple[RepairCase, ...] = (
         "Choose a lowercase source name",
     ),
     _case(
+        "node_id_collides_with_source_or_sink",
+        _edit(_graph(_step("main", "rows", "main")), _edges(("out", "main", "main"))),
+        _edit(_LINEAR, _edges(("out", "copy", "main"))),
+        "Give the node an unused id. Update each edge and scope_opener that meant the node",
+        "Leave the routes and edges that meant the source or output as they are",
+    ),
+    _case(
+        "node_id_collides_with_source_or_sink",
+        _graph(_queue("main"), _step("copy", "main", "main"), on_success="main"),
+        _graph(_queue("pool"), _step("copy", "pool", "main"), on_success="pool"),
+        "a queue's own input and the routes that feed it change with its id",
+        name="queue",
+    ),
+    _case(
+        "queue_name_collision",
+        _edit(_graph(_queue("orders"), _step("copy", "orders", "main"), on_success="orders"), _named_source("orders")),
+        _edit(_graph(_queue("pool"), _step("copy", "pool", "main"), on_success="pool"), _named_source("orders")),
+        "with an unused queue name distinct from source and sink names",
+        "retarget every producer feeding the queue",
+    ),
+    _case(
         "checkpoint_ineligible",
-        _graph(_step("main", "rows", "main")),
-        _LINEAR,
+        _edit(_LINEAR, _named_source("main")),
+        _edit(_LINEAR, _named_source("orders")),
         "a name no other component uses",
         name="shared_name",
     ),
@@ -1180,7 +1212,6 @@ _UNPROVEN_REASONS: Mapping[str, frozenset[str]] = {
             "diff_baseline_unavailable",
             "no_source_configured",
             "pipeline_decision_unregistered",
-            "queue_name_collision",
             "row_union_name_invalid",
             "row_union_timeout_invalid",
             "transform_missing_on_error",
@@ -1285,7 +1316,6 @@ _WITHOUT_REPAIR_REASONS: Mapping[str, frozenset[str]] = {
             "gate_fork_to_without_fork_route",
             "gate_route_target_unknown",
             "gate_routes_empty",
-            "node_id_collides_with_source_or_sink",
             "node_timeout_unsupported",
             "pipeline_collection_cap_exceeded",
             "transform_missing_plugin",

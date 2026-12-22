@@ -1557,6 +1557,12 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "id == input. Use only JSON values in options.",
     ),
     DirectValidationGuidance(
+        "node_id_collides_with_source_or_sink",
+        "The named node has the same name as an output or a source. Sources, nodes and outputs share one set of names.",
+        "Give the node an unused id. Update each edge and scope_opener that meant the node; a queue's own input and the routes "
+        "that feed it change with its id. Leave the routes and edges that meant the source or output as they are.",
+    ),
+    DirectValidationGuidance(
         "coalesce_branches_invalid",
         "A coalesce needs at least two different branches, and each branch name and connection must be a string.",
         "Set branches to every branch of the gate that forks these rows, each name once. If the rows are not forked, remove "
