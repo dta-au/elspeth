@@ -58,6 +58,7 @@ from elspeth.engine.executors.batch_contract_validation import (
 )
 from elspeth.engine.executors.batch_violation_outcomes import record_batch_violation_failures
 from elspeth.engine.executors.non_canonical_output import non_canonical_output_violation
+from elspeth.engine.executors.payload_scope import payload_row_scope
 from elspeth.engine.executors.state_guard import NodeStateGuard, render_exception_message
 from elspeth.engine.journal_restore import CollectorJournalRestorer
 from elspeth.engine.spans import SpanFactory
@@ -1239,15 +1240,18 @@ class CollectorExecutor:
                         self._declared_input_proof, node_id=node_id, transform=transform, node_kind="Collector"
                     ),
                 )
-                with plugin_context_scope(
-                    ctx,
-                    state_id=guard.state_id,
-                    operation_id=None,
-                    node_id=node_id,
-                    token=None,
-                    contract=None,
-                    batch_token_ids=tuple(member.token_id for member in members),
-                    aggregation_batch=None,
+                with (
+                    plugin_context_scope(
+                        ctx,
+                        state_id=guard.state_id,
+                        operation_id=None,
+                        node_id=node_id,
+                        token=None,
+                        contract=None,
+                        batch_token_ids=tuple(member.token_id for member in members),
+                        aggregation_batch=None,
+                    ),
+                    payload_row_scope(ctx, members),
                 ):
                     permit.consume()
                     result = transform.process(pipeline_rows, ctx)

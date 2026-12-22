@@ -24,6 +24,7 @@ from elspeth.contracts.payload_identity import (
     PayloadBinding,
     PayloadHolderKind,
     PayloadLedgerError,
+    PayloadUnregisteredError,
 )
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
@@ -906,6 +907,30 @@ def _sqlite_work(conn: Connection) -> Iterator[_SQLiteWork]:
 
 class TestSQLiteAttempts(AttemptCases):
     """Run the same cases against a file-backed SQLite database."""
+
+    def test_lost_receipt_is_damage_and_not_a_missing_registration(self, ledger: _Ledger) -> None:
+        """Bytes that were verified once are registered. Losing their receipt contradicts the ledger."""
+        with pytest.raises(PayloadUnregisteredError) as absent:
+            ledger.claim(X, supplied=False)
+        assert absent.value.digests == {X}
+        ledger.seal(ledger.claim(X))
+        with ledger.db.write_connection() as conn:
+            conn.exec_driver_sql("DROP TRIGGER trg_payload_digests_update")
+            conn.execute(digests.update().values(byte_receipt=None))
+        with pytest.raises(PayloadAttemptError, match="requires a current receipt") as damaged:
+            ledger.claim(X, supplied=False)
+        assert type(damaged.value) is PayloadAttemptError
+
+    def test_digest_that_cleanup_removes_has_no_registration_to_adopt(self, ledger: _Ledger) -> None:
+        row = {"namespace": ledger.binding.namespace, "incarnation": 3, "protection_hint": 0}
+        with ledger.db.write_connection() as conn:
+            conn.execute(_EPOCH.values(namespace=ledger.binding.namespace))
+            conn.execute(digests.insert().values(sha256=X, state="DELETED", **row))
+            conn.execute(digests.insert().values(sha256=Z, state="DELETING", byte_receipt="verified", purge_epoch="epoch", **row))
+        for sha256 in (X, Z):
+            with pytest.raises(PayloadUnregisteredError) as absent:
+                ledger.claim(sha256, supplied=False)
+            assert absent.value.digests == {sha256}
 
     @pytest.mark.parametrize("operation", ["readback", "publication", "seal", "freeze"])
     def test_one_attempt_work_is_bounded_as_the_run_accumulates_claims(self, ledger: _Ledger, operation: str) -> None:

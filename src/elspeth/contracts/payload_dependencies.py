@@ -26,6 +26,11 @@ class DependencyKind(StrEnum):
     DYNAMIC = "dynamic"
 
 
+# References that a step reads from row data. The other kinds are evidence that
+# a plugin or the engine wrote, so a defect there is not a fact about the row.
+ROW_READ_KINDS = frozenset({DependencyKind.SCALAR, DependencyKind.MULTIPART, DependencyKind.IMAGE})
+
+
 class DependencyFailure(StrEnum):
     MISSING_FIELD = "missing_field"
     MISSING_BLOB_REF_FIELD = "missing_blob_ref_field"
@@ -39,6 +44,7 @@ class DependencyFailure(StrEnum):
     INVALID_MULTIPART = "invalid_multipart"
     BODY_TOO_LARGE = "body_too_large"
     SOURCE_MISMATCH = "source_mismatch"
+    UNREGISTERED_PAYLOAD = "unregistered_payload"
 
 
 def _validate_location(node_id: str, field: str, kind: DependencyKind, index: int | None) -> None:
@@ -126,6 +132,23 @@ class DependencyManifest:
         if self.rejections:
             raise PayloadDependencyError(self)
         return self
+
+    def require_row_reads(self) -> DependencyManifest:
+        """Allow a refusal only for a reference that a step reads from row data."""
+        if any(rejection.kind not in ROW_READ_KINDS for rejection in self.rejections):
+            raise PayloadDependencyError(self)
+        return self
+
+    def refuse_unregistered(self, digests: frozenset[str]) -> DependencyManifest:
+        """Turn the row's references to these digests into typed refusals."""
+        refused = tuple(entry for entry in self.entries if entry.sha256 in digests)
+        return DependencyManifest(
+            tuple(entry for entry in self.entries if entry.sha256 not in digests),
+            tuple(
+                DependencyRejection(entry.node_id, entry.field, entry.kind, DependencyFailure.UNREGISTERED_PAYLOAD, entry.index)
+                for entry in refused
+            ),
+        )
 
     def require_match(self, recorded: DependencyManifest) -> None:
         """Replay compares the full declaration, including refused locations."""

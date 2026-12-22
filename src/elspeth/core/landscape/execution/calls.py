@@ -62,9 +62,6 @@ from elspeth.core.landscape.schema import (
     node_states_table,
     nodes_table,
     operations_table,
-    payload_associations_table,
-    payload_obligations_table,
-    payload_publications_table,
     rows_table,
     runs_table,
     token_lineage_frames_table,
@@ -79,7 +76,7 @@ from elspeth.core.landscape.verification_reads import (
     iter_verification_decisions_for_run,
 )
 from elspeth.core.payload_ledger.member import for_claim
-from elspeth.core.payload_ledger.pins import published_members
+from elspeth.core.payload_ledger.published import published_incarnation_on
 from elspeth.core.payload_ledger.runtime import RunPayloadPublication, RunPayloadStore
 
 if TYPE_CHECKING:
@@ -1847,40 +1844,16 @@ class CallAuditRepository:
                 # A replay source requires its own independently verified inheritance.
                 # Never acquire a new hold here for another run's reference.
                 return
-            holder = store.authority.holder
-            members = published_members(store.binding, holder).subquery()
-            p, a, o = payload_publications_table.c, payload_associations_table.c, payload_obligations_table.c
-            matches = conn.execute(
-                select(o.incarnation)
-                .join_from(payload_obligations_table, payload_publications_table, o.publication_id == p.publication_id)
-                .join(payload_associations_table, (a.publication_id == o.publication_id) & (a.sha256 == o.sha256))
-                .join(
-                    members,
-                    (members.c.attempt_id == o.attempt_id) & (members.c.sha256 == o.sha256) & (members.c.incarnation == o.incarnation),
-                )
-                .where(
-                    p.namespace == store.binding.namespace,
-                    p.kind == holder.kind,
-                    p.holder_id == holder.holder_id,
-                    p.generation == holder.generation,
-                    p.owner_table == "calls",
-                    p.owner_key == call_id,
-                    or_(
-                        *(
-                            (p.operation_id == f"call:{phase}:{call_id}") & (p.publication_id == stable_hash(("calls", phase, call_id)))
-                            for phase in ("insert", "attach")
-                        )
-                    ),
-                    a.field_name == field,
-                    a.sha256 == ref,
-                    a.retirement_id.is_(None),
-                    o.retirement_id.is_(None),
-                )
-                .limit(2)
-            ).all()
-        if len(matches) != 1:
-            raise AuditIntegrityError(f"Expected one live {field} publication for call_id={call_id}")
-        store.require_current(ref, incarnation=matches[0].incarnation)
+            incarnation = published_incarnation_on(
+                conn,
+                store,
+                owner_table="calls",
+                owner_key=call_id,
+                field_name=field,
+                ref=ref,
+                identities=tuple((stable_hash(("calls", phase, call_id)), f"call:{phase}:{call_id}") for phase in ("insert", "attach")),
+            )
+        store.require_current(ref, incarnation=incarnation)
 
     def get_call_request_data(self, call_id: str) -> CallDataResult:
         """Retrieve an archived request object and prove it matches its hash."""

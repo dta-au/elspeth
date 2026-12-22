@@ -12,10 +12,10 @@ from collections.abc import Sequence
 from dataclasses import replace
 from datetime import datetime
 from itertools import batched
-from typing import TypedDict
+from typing import Any, TypedDict
 from uuid import uuid4
 
-from sqlalchemy import ColumnElement, Connection, RowMapping, Select, and_, case, func, literal, or_, select, tuple_
+from sqlalchemy import ColumnElement, Connection, Row, RowMapping, Select, and_, case, func, literal, or_, select, tuple_
 
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.payload_admission import AcquiredMember, ClaimRequest, PendingAttempt, SealedAttempt, VerifiedMember
@@ -25,6 +25,7 @@ from elspeth.contracts.payload_identity import (
     PayloadAuthority,
     PayloadBinding,
     PayloadHolderKind,
+    PayloadUnregisteredError,
     _check_id,
     _check_text,
 )
@@ -135,6 +136,24 @@ def _link_quarantines(conn: Connection, binding: PayloadBinding, attempt_id: str
     return quarantined
 
 
+def _registered_on(conn: Connection, binding: PayloadBinding, row: Row[Any] | None) -> bool:
+    """Whether a digest without supplied bytes can be adopted.
+
+    A digest that no writer has sealed yet, or that cleanup is removing, has
+    no registration to adopt. A sealed acquisition whose digest lost its
+    receipt is a contradiction, which the caller reports as such.
+    """
+    if row is None or row.state in (PayloadDigestState.DELETED, PayloadDigestState.DELETING):
+        return False
+    if row.byte_receipt is not None:
+        return True
+    a = acquisitions.c
+    sealed = select(a.attempt_id).where(
+        a.namespace == binding.namespace, a.sha256 == row.sha256, a.incarnation == row.incarnation, a.byte_receipt.is_not(None)
+    )
+    return conn.scalar(sealed.limit(1)) is not None
+
+
 def _acquire_page(
     conn: Connection,
     binding: PayloadBinding,
@@ -166,6 +185,9 @@ def _acquire_page(
         )
     ):
         raise PayloadAttemptError("Cannot install or revive a quarantined payload")
+    unregistered = tuple(m.sha256 for m in page if not m.supplied and not _registered_on(conn, binding, current.get(m.sha256)))
+    if unregistered:
+        raise PayloadUnregisteredError(unregistered)
 
     acquired: list[AcquiredMember] = []
     for member in page:
@@ -176,11 +198,6 @@ def _acquire_page(
             raise PayloadAttemptError("Cannot acquire a deleting payload")
         receipt = row.byte_receipt if row is not None else None
         if not member.supplied and receipt is None:
-            if prior is None or prior.state is PayloadDigestState.DELETED:
-                raise PayloadAttemptError(
-                    "This managed store has no registered payload with a current receipt for a referenced digest. "
-                    "Check the reference and stage the original bytes in this store before retrying."
-                )
             raise PayloadAttemptError("Payload adoption requires a current receipt")
         if row is None or prior is None or prior.state is PayloadDigestState.DELETED or row.protection_hint == 0:
             prior = transition_digest(

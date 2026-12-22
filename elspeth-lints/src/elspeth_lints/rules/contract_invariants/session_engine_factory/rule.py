@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from elspeth_lints.core.allowlist import Allowlist, FindingKey, load_allowlist
+from elspeth_lints.core.ast_dump import stable_ast_dump
 from elspeth_lints.core.protocols import Finding, RuleContext, RuleMetadata, RuleScope
 from elspeth_lints.rules.contract_invariants.session_engine_factory.metadata import RULE_ID, RULE_METADATA, SUGGESTION
 from elspeth_lints.rules.immutability.shared import allowlist_path_for_root
@@ -125,8 +126,7 @@ def _expression_mentions_session_db(expression: ast.expr) -> bool:
 
 def _finding(*, file_path: str, node: ast.Call, reason: str) -> Finding:
     fingerprint_payload = (
-        f"{RULE_ID}|{file_path}|{node.lineno}|{node.col_offset}|"
-        f"{ast.dump(node.func, include_attributes=False)}|{_url_fingerprint_part(node)}"
+        f"{RULE_ID}|{file_path}|{node.lineno}|{node.col_offset}|{stable_ast_dump(node.func)}|{_url_fingerprint_part(node)}"
     )
     return Finding(
         rule_id=RULE_ID,
@@ -142,10 +142,10 @@ def _finding(*, file_path: str, node: ast.Call, reason: str) -> Finding:
 
 def _url_fingerprint_part(node: ast.Call) -> str:
     if node.args:
-        return ast.dump(node.args[0], include_attributes=False)
+        return stable_ast_dump(node.args[0])
     for keyword in node.keywords:
         if keyword.arg == "url":
-            return ast.dump(keyword.value, include_attributes=False)
+            return stable_ast_dump(keyword.value)
     return "_no_url_"
 
 
