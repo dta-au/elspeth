@@ -21,6 +21,9 @@ from tests.integration.pipeline.test_sequential_holds_resume import DOCS, build,
 
 # Rows 2 and 4 of the five get a label the sink's ASCII encoding rejects.
 _REJECTED = 2
+# The row union releases both branch tokens of each row. The sink takes its columns from the first, so it also
+# rejects the five rows of the other branch: seven of ten.
+_REJECTED_AFTER_ROW_UNION = 7
 
 
 def _label(field: str, rejected: tuple[int, int]) -> str:
@@ -73,6 +76,8 @@ _SHAPES: dict[str, tuple[tuple[str, ...], bool, str, tuple[int, int]]] = {
     # a coalesce or a collector hands the sink a new token made from rows a passthrough aggregation released
     "passthrough-then-coalesce": (("passthrough", "coalesce"), True, "v", (20, 40)),
     "passthrough-then-collector": (("passthrough", "collector"), True, "mean", (52, 54)),
+    # a row union releases the token it held, here one that a passthrough aggregation held before
+    "passthrough-then-row-union": (("passthrough", "row_union"), True, "v", (20, 40)),
     "transform": (("transform",), True, "v", (20, 40)),
 }
 
@@ -95,15 +100,16 @@ def test_a_sink_rejects_some_rows_that_a_holding_step_released(tmp_path: Path, s
     finally:
         env["db"].close()
     written = (tmp_path / "out.csv").read_text().splitlines()[1:]
-    assert len(written) == (len(DOCS) - _REJECTED)
+    rejected_count = _REJECTED_AFTER_ROW_UNION if "row_union" in kinds else _REJECTED
+    assert len(written) == len(DOCS) - _REJECTED
     assert all("plain" in line for line in written)
     if on_write_failure == "discard":
         assert result.status is RunStatus.COMPLETED_WITH_FAILURES
-        assert outcomes[("failure", "sink_discarded")] == _REJECTED
-        assert result.rows_failed == _REJECTED
+        assert outcomes[("failure", "sink_discarded")] == rejected_count
+        assert result.rows_failed == rejected_count
     else:
         diverted = (tmp_path / "rejected.jsonl").read_text().splitlines()
-        assert len(diverted) == _REJECTED
-        assert all("caf" in line for line in diverted)
+        assert len(diverted) == rejected_count
+        assert sum("caf" in line for line in diverted) == (2 * _REJECTED if "row_union" in kinds else _REJECTED)
         assert outcomes[("failure", "sink_discarded")] == 0
-    assert result.rows_succeeded == (len(DOCS) - _REJECTED)
+    assert result.rows_succeeded == len(DOCS) - _REJECTED
