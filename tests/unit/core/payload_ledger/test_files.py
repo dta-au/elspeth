@@ -777,18 +777,21 @@ def test_competing_replacement_during_sync_requires_fresh_readback(root: _Root, 
     assert not os.path.samestat(synced[0], root.path.stat())
 
 
-@pytest.mark.parametrize("limit", ["within", "count", "clock"])
+@pytest.mark.parametrize("limit", ["within", "slow", "count", "clock"])
 def test_four_writers_reverify_each_replacement_within_runtime_budget(root: _Root, monkeypatch: pytest.MonkeyPatch, limit: str) -> None:
     """Every replacement is verified again, until the count or the clock of the budget ends it.
 
-    The clock is the test's own, so a loaded machine cannot end the budget early.
+    The clock is the test's own, so a loaded machine cannot end the budget early. It starts at the
+    first repeat: in the slow case the first verification alone takes ten budgets, and the one
+    identical install that follows is still verified again and accepted.
     """
     policy = RunPayloadPolicy().reopen_policy
     pending = root.claim()
     now = [1000.0]
     monkeypatch.setattr(files, "monotonic", lambda: now[0])
-    competing = {"within": 3, "count": policy.max_reopens + 1, "clock": 3}[limit]
-    # In the clock case each replacement costs 0.4 of the budget, so the third one ends it before the count does.
+    competing = {"within": 3, "slow": 1, "count": policy.max_reopens + 1, "clock": 4}[limit]
+    # In the clock case each replacement costs 0.4 of the budget, which starts at the first repeat:
+    # the fourth replacement ends it, long before the count does.
     step = policy.budget_seconds * 0.4 if limit == "clock" else 0.0
     assert competing <= policy.max_reopens or limit == "count"
     sync = os.fsync
@@ -798,6 +801,8 @@ def test_four_writers_reverify_each_replacement_within_runtime_budget(root: _Roo
         sync(fd)
         if root.path.exists() and os.path.samestat(os.fstat(fd), root.path.stat()):
             synced.append(os.fstat(fd))
+            if limit == "slow" and len(synced) == 1:
+                now[0] += policy.budget_seconds * 10
             if len(synced) <= competing:
                 other = root.path.with_name("peer")
                 other.write_bytes(DATA)
@@ -805,7 +810,7 @@ def test_four_writers_reverify_each_replacement_within_runtime_budget(root: _Roo
                 now[0] += step
 
     monkeypatch.setattr(os, "fsync", install_peer)
-    if limit == "within":
+    if limit in ("within", "slow"):
         proof = files.verify_member(root.binding, pending, pending.members[0], content=DATA, policy=policy)
         assert len(synced) == competing + 1
         assert os.path.samestat(synced[-1], root.path.stat())

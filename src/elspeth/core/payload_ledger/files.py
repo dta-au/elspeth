@@ -173,15 +173,21 @@ class _LookupMiss(Exception):
 
 
 class _ReopenBudget:
-    """Share one count and one deadline across both sides of a replace."""
+    """Share one count and one deadline across both sides of a replace.
+
+    The limits are for a name that keeps being replaced or stays invisible. The clock therefore
+    starts at the first repeat, so a slow first verification does not use it up.
+    """
 
     def __init__(self, policy: ReopenPolicy) -> None:
         self.policy = policy
-        self.deadline = monotonic() + policy.budget_seconds
+        self.deadline: float | None = None
         self.reopens = 0
         self.visibility = policy.shared
 
     def retry(self, failure: OSError | PayloadUnavailableError) -> None:
+        if self.deadline is None:
+            self.deadline = monotonic() + self.policy.budget_seconds
         remaining = self.deadline - monotonic()
         if remaining <= 0:
             raise _LookupMiss(MissKind.VISIBILITY) from failure

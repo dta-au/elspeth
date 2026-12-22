@@ -554,6 +554,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- A slow disk no longer fails a payload write that met another writer. The
+  one-second limit on checking a payload file again now starts at the first
+  repeat, not before the first check.
 - One unreadable Composer MCP session file no longer breaks `list_sessions`.
   `load_session` refuses the file and gives the reason.
 - A damaged stored Composer operation no longer counts toward
