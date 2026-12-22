@@ -404,5 +404,7 @@ def test_fresh_embedded_real_host_owner_and_missing_owner(tmp_path: Path, owned:
         assert evidence == {"preview_valid": True, "host_owner_preserved": True, "host_coordinator_open": True}
         assert (tmp_path / "completion").exists()
     else:
-        assert evidence == {"transport_error": "Tool error: AuditIntegrityError"}
+        assert evidence == {
+            "transport_error": "Audit integrity failure. Inspect the session and audit records before restarting the Composer server."
+        }
         assert not (tmp_path / "authenticated.json").exists()
