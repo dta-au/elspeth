@@ -47,6 +47,7 @@ from elspeth.core.landscape.execution.operation_payloads import SOURCE_SNAPSHOT_
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import RunSourceLifecycleState
 from elspeth.core.operations import track_operation
+from elspeth.core.payload_ledger.plugin_access import PluginPayloadStore
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.engine.admission import (
     AdmissionPermit,
@@ -623,10 +624,11 @@ class SourceIterationDriver:
 
         materialized_source = ctx.run_mode is RunMode.LIVE and active_source.config.get("snapshot_for_resume") is True
         if materialized_source:
-            snapshot_store = ctx.payload_store
-            if snapshot_store is None:
+            snapshot_store = factory.payload_store
+            plugin_store = ctx.payload_store
+            if snapshot_store is None or plugin_store is None:
                 raise OrchestrationInvariantError("Finite source snapshot requires a payload store")
-            if snapshot_store is not factory.payload_store:
+            if (plugin_store.run if isinstance(plugin_store, PluginPayloadStore) else plugin_store) is not snapshot_store:
                 raise OrchestrationInvariantError("Source snapshot and operation must use the same payload store")
             # Complete the finite source and seal its exact emissions before any
             # downstream transform can dispatch an effect. The completed

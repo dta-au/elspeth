@@ -1,5 +1,6 @@
 """Replay and verification require independent source ownership before hydration."""
 
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -171,6 +172,32 @@ def test_verify_current_policy_does_not_authorize_archived_operation_metadata(tm
         ):
             pytest.fail("Unpublished source operation was admitted")
         assert reads == [digest]
+
+
+@pytest.mark.parametrize("cold", [False, True])
+def test_current_operation_input_is_held_by_its_own_publication(tmp_path: Path, cold: bool) -> None:
+    """The process that began the operation and a resumed leader read the same evidence."""
+    metadata = {"source_plugin": "power_automate", "source_read_verification_policy": "power-automate-canonical-json-v1"}
+    _, factory, _, _ = _session_fixture()
+    with _run(f"sqlite:///{tmp_path / 'calls.db'}", tmp_path, journal=False) as run:
+        repository = run.factory.execution
+        operation = repository.begin_operation("source", "source_load", input_data=metadata, coordination_token=run.token)
+        store = run.store
+        if cold:
+            store = RunPayloadStore.resume(run.db, binding=run.store.binding, token=run.token, dependencies=run.store.dependencies)
+        session = AuditedCallModeSession(
+            factory, current_run_id=run.token.run_id, source_run_id="source", mode=RunMode.VERIFY, coordination_token=run.token
+        )
+        factory.payload_store = store
+        factory.execution.get_operation.side_effect = repository.get_operation
+        session._require_source_policy_operation(operation.operation_id, run_id=run.token.run_id, node_id="source")
+
+        # Equal bytes that another operation published give this one no authority.
+        unpublished = repository.begin_operation("source", "source_load", coordination_token=run.token)
+        claimed = replace(repository.get_operation(operation.operation_id), operation_id=unpublished.operation_id)
+        factory.execution.get_operation.side_effect = {unpublished.operation_id: claimed}.__getitem__
+        with pytest.raises(AuditIntegrityError, match="input_data_ref publication"):
+            session._require_source_policy_operation(unpublished.operation_id, run_id=run.token.run_id, node_id="source")
 
 
 @pytest.mark.parametrize("phases", [("pdf",), ("insert", "attach")])
