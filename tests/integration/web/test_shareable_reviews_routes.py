@@ -101,7 +101,7 @@ def test_lifespan_owns_share_ledger_and_provisions_parent_before_children(tmp_pa
 def test_populated_unregistered_parent_refuses_startup_before_creating_children(tmp_path: Path) -> None:
     app = _build_audit_readiness_app(tmp_path, authed_user_id=_TEST_AUTHED_USER_ID)
     root = app.state.settings.get_payload_store_path()
-    root.mkdir(parents=True, exist_ok=True)
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
     prior = root / "unregistered"
     prior.write_bytes(b"keep")
     with pytest.raises(PayloadRootPopulatedError), _lifespan_test_client(app):
