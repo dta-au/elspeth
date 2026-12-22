@@ -45,6 +45,7 @@ from elspeth.core.landscape.schema import (
     token_work_items_table,
     transform_errors_table,
 )
+from elspeth.core.payload_ledger.plugin_access import PluginPayloadStore
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.executors.aggregation import AggregationExecutor
 from elspeth.engine.orchestrator import Orchestrator
@@ -621,7 +622,8 @@ def test_a_recorded_verdict_whose_members_are_held_twice_in_the_journal_is_refus
     def duplicate_after_verdict(self: AggregationExecutor, *, ctx: PluginContext, **kwargs: Any) -> None:
         execute_flush(self, ctx=ctx, **kwargs)
         leader = ctx.require_coordination_token()
-        scheduler = RecorderFactory(env["db"], payload_store=ctx.payload_store).scheduler
+        assert isinstance(ctx.payload_store, PluginPayloadStore)
+        scheduler = RecorderFactory(env["db"], payload_store=ctx.payload_store.run).scheduler
         held = scheduler.list_blocked_barrier_items(run_id=leader.run_id)
         assert len(held) == 3, "precondition: the verdict's members are still BLOCKED behind it"
         original = held[1]
