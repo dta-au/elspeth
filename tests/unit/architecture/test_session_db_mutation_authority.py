@@ -10818,7 +10818,7 @@ class _ProductionWriterCollector(ast.NodeVisitor):
                 return (
                     peer.path == "src/elspeth/core/payload_ledger/durability.py"
                     and hashlib.sha256(stable_ast_dump(peer.tree).encode()).hexdigest()
-                    == "d1527b85d2153c15b24d7ea56a4fb7abf2ea867b8ddd18e59dc79f8cff04b28d"
+                    == "4fc552b4df13c537295521a9c73ed9928bb32df114b61a9f20d638a91277c23b"
                 )
             return (
                 peer.path == "src/elspeth/core/schema_shape.py"

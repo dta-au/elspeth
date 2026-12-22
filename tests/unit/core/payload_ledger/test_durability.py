@@ -126,6 +126,14 @@ class DurabilityCases:
         with ledger_db.connection() as conn:
             assert conn.exec_driver_sql("SELECT COUNT(*) FROM stable_cases").scalar_one() == 1
 
+    def test_a_refused_readback_names_its_reason(self, ledger_db: LandscapeDB) -> None:
+        def refused(conn: Connection) -> bool:
+            raise PayloadDurabilityError("synchronous_commit=off (required: on)")
+
+        with pytest.raises(PayloadCommitUnknown) as unknown, durable_transaction(ledger_db, confirm=refused) as conn:
+            conn.exec_driver_sql(_INSERT)
+        assert str(unknown.value) == "Payload authority confirmation unavailable: synchronous_commit=off (required: on)"
+
     def test_unknown_on_failed_readback(self, ledger_db: LandscapeDB) -> None:
         def unavailable(conn: Connection) -> bool:
             assert exact_readback(conn)
@@ -134,6 +142,7 @@ class DurabilityCases:
         with pytest.raises(PayloadCommitUnknown) as unknown, durable_transaction(ledger_db, confirm=unavailable) as conn:
             conn.exec_driver_sql(_INSERT)
         assert isinstance(unknown.value.__cause__, OSError)
+        assert str(unknown.value) == "Payload authority confirmation unavailable"
 
     def test_body_error_propagates_without_readback(self, ledger_db: LandscapeDB) -> None:
         def forbidden(conn: Connection) -> bool:

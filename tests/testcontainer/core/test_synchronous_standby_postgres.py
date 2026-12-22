@@ -16,7 +16,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import func, make_url, select
+from sqlalchemy import Connection, func, make_url, select
 from tests.fixtures.run_payload_admission import active_run_payload
 from tests.testcontainer.core.test_payload_authority_commit_postgres import _await, _Pair, disposable_pair
 from tests.unit.core.payload_ledger.test_arbitration import purge
@@ -225,6 +225,37 @@ def test_a_standby_named_between_reservation_and_permit_stops_the_removal(server
     servers.standby_required(False)
     assert _file(binding, key).read_bytes() == b"content"
     assert _execute(ledger_db, binding).physical_removals == 1
+
+
+def test_a_standby_named_after_the_permit_commit_reports_its_reason(servers: _Pair, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+    """The permit is stored, then its readback is refused. The operator reads why, and nothing stays held."""
+    binding, (key,) = _retired(ledger_db, tmp_path, b"content")
+    require = effects.require_removal_route
+    calls = 0
+
+    def named_before_readback(conn: Connection) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            _require(servers, ledger_db)
+            _await(lambda: conn.exec_driver_sql("SHOW synchronous_standby_names").scalar_one() == "*", "Readback missed the reload")
+        require(conn)
+
+    try:
+        with (
+            patch.object(os, "unlink", wraps=os.unlink) as unlink,
+            patch.object(effects, "require_removal_route", side_effect=named_before_readback),
+            pytest.raises(PayloadDurabilityError, match=_REFUSED) as refusal,
+        ):
+            _execute(ledger_db, binding)
+        unlink.assert_not_called()
+        assert str(refusal.value).endswith("No unfinished removal holds content that a run needs.")
+        with ledger_db.read_only_connection() as conn:
+            assert conn.scalars(select(permits.c.state)).all() == ["UNSENT"]
+        store = active_run_payload(ledger_db, tmp_path / "payload", "later")
+        assert store.store(b"content") == key
+    finally:
+        servers.standby_required(False)
 
 
 def test_permit_retry_and_dispatch_each_refuse(servers: _Pair, ledger_db: LandscapeDB, tmp_path: Path) -> None:

@@ -274,6 +274,9 @@ def _confirm(
                 matched = confirm(conn) is True and read
             finally:
                 event.remove(conn, "after_cursor_execute", observe)
+    except PayloadDurabilityError as exc:
+        # These messages print only known setting words, so an operator may read them.
+        raise PayloadCommitUnknown(f"Payload authority confirmation unavailable: {exc}") from exc
     except Exception as exc:
         raise PayloadCommitUnknown("Payload authority confirmation unavailable") from exc
     if not matched:
