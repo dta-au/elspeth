@@ -97,10 +97,24 @@ The web deployment checks of `elspeth doctor` report the same result as
 `landscape_commit_route`.
 
 **Standbys and failover.** On PostgreSQL a commit is durable on the primary.
-ELSPETH does not confirm that a standby has it. With a synchronous standby, a
-commit whose standby wait was cut short can be missing after a failover. With
-an asynchronous standby, the most recent commits can be missing. After a
-failover, check the last runs in the audit before you repeat their work.
+ELSPETH does not confirm that a standby has it, so work it already treated as
+confirmed can be missing after a standby takes over:
+
+- With an asynchronous standby, or with `synchronous_commit=local` even when
+  standby names are set, any of the most recent commits can be missing. They
+  never waited for a standby.
+- With `remote_write`, the standby has received the commit but may not have
+  stored it. It can lose the commit if it fails as well.
+- With `on` or `remote_apply` and a synchronous standby, a commit can be
+  missing only if its wait for the standby was cut short.
+
+The missing commits can hold run status and results, row, node and call
+records, payload ledger records and the receipts of change journal entries.
+A sink can already have delivered output whose audit record is lost, and a
+repeated run delivers it again. After a failover, compare the latest sink
+output and the change journal, if enabled, with the audit before you repeat
+any work. Do not use `local` where a standby may take over and this loss is
+not acceptable.
 
 **Payload removal.** On PostgreSQL, purge refuses to start while
 `synchronous_standby_names` is set, because a removed file cannot be restored

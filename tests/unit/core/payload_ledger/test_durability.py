@@ -348,9 +348,12 @@ def test_aurora_route_does_not_read_local_disk_or_standby_settings(fsync: str, p
         # Ordinary PostgreSQL keeps every requirement.
         (("off", "on", "on", "", False, False), "fsync=off (required: on)"),
         (("on", "off", "on", "", False, False), "full_page_writes=off (required: on)"),
-        (("on", "on", "off", "", False, False), "synchronous_commit=off (required: on)"),
-        (("on", "on", "surprise", "", False, False), "synchronous_commit=unrecognised (required: on)"),
-        (("on", "on", "off", "*", False, False), "synchronous_commit=off (required: on)"),
+        (("on", "on", "off", "", False, False), "synchronous_commit=off (required: on or local or remote_apply or remote_write)"),
+        (
+            ("on", "on", "surprise", "", False, False),
+            "synchronous_commit=unrecognised (required: on or local or remote_apply or remote_write)",
+        ),
+        (("on", "on", "off", "*", False, False), "synchronous_commit=off (required: on or local or remote_apply or remote_write)"),
         (("on", "on", "on", "", True, False), "in_recovery=true (required: false)"),
         (("on", "on", "on", None, False, False), "synchronous_standby_names=unrecognised (required: text)"),
     ],

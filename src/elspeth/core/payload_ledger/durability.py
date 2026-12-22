@@ -97,7 +97,7 @@ def _refused_settings(fsync: object, pages: object, sync: object, standbys: obje
             refused.append(f"full_page_writes={_shown(pages, _SWITCH)} (required: on)")
     accepted = ("on",) if aurora is True else ("on", "local", "remote_apply", "remote_write")
     if sync not in accepted:
-        refused.append(f"synchronous_commit={_shown(sync, _COMMIT_LEVELS)} (required: on)")
+        refused.append(f"synchronous_commit={_shown(sync, _COMMIT_LEVELS)} (required: {' or '.join(accepted)})")
     if type(standbys) is not str:
         refused.append("synchronous_standby_names=unrecognised (required: text)")
     if recovery is not False:
