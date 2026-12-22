@@ -18,14 +18,15 @@ from elspeth.contracts.enums import TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError, SchedulerLeaseLostError
 from elspeth.contracts.scheduler import FINISHED_IN_CLAIM_PAIRS, BarrierEmission, FollowerResultFact, TokenWorkItem
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
+from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import group_losses_table, scheduler_events_table, token_outcomes_table, token_work_items_table
 from elspeth.engine.scheduler_drain import follower_result_fact
 from tests.fixtures.landscape import RecorderSetup, expire_lease, leader_coordination_token, make_recorder_with_run, register_test_node
 from tests.unit.core.landscape.test_scheduler_repository_group_losses import _capture_sqlite_reads, _replay_sqlite_read
 
 
-def _claim(*, leader: bool = False) -> tuple[RecorderSetup, WorkerMembershipToken, TokenWorkItem, TokenInfo]:
-    setup = make_recorder_with_run()
+def _claim(*, leader: bool = False, db: LandscapeDB | None = None) -> tuple[RecorderSetup, WorkerMembershipToken, TokenWorkItem, TokenInfo]:
+    setup = make_recorder_with_run(db=db)
     register_test_node(setup.data_flow, setup.run_id, "normalize")
     run = setup.run_lifecycle.get_run(setup.run_id)
     assert run is not None
@@ -517,6 +518,85 @@ def test_a_reclaimed_item_whose_recovery_no_claim_followed_is_refused(defect: st
     with setup.db.write_connection() as conn:
         change = events.delete() if defect == "missing" else events.update().values(**_CLAIM_DAMAGE[defect])
         assert conn.execute(change.where(chosen)).rowcount == 1
+    with pytest.raises(AuditIntegrityError, match="Unproven follower retry"):
+        _read(setup)
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "first-claim-at-another-node",
+        "recovery-and-claim-at-another-node",
+        "recovery-of-another-kind",
+        "recovery-before-its-claim",
+        "claim-before-its-recovery",
+        "attempts-renumbered",
+        "next-claim-of-another-token",
+        "next-claim-of-another-kind",
+    ],
+)
+def test_a_reclaimed_item_whose_damaged_events_agree_with_each_other_is_refused(damage: str) -> None:
+    """Two changed events can hide each other from a count or from one comparison."""
+    setup, member, claim, _ = _claim()
+    _finish(setup, member, claim)
+    for _ in range(2):
+        claim = _reclaim(setup, member, claim)
+    _fail(setup, member, claim)
+    assert _read(setup) == (_DROPPED,)
+    _, other = setup.data_flow.create_row_with_token(
+        coordination_token=leader_coordination_token(setup.factory, setup.run_id),
+        source_node_id=setup.source_node_id,
+        row_index=1,
+        source_row_index=1,
+        ingest_sequence=1,
+        data={"id": 2},
+    )
+    events = scheduler_events_table
+    with setup.db.write_connection() as conn:
+        order = conn.execute(select(events.c.seq, events.c.event_type).order_by(events.c.seq)).tuples().all()
+        enqueued, first, recovered, middle, recovered_again, _last, _failed = [seq for seq, _kind in order]
+        assert [kind for _seq, kind in order] == [
+            "enqueue",
+            "claim_ready",
+            "recover_expired_lease",
+            "claim_ready",
+            "recover_expired_lease",
+            "claim_ready",
+            "mark_failed",
+        ]
+
+        def change(at: int, **values: object) -> None:
+            assert conn.execute(events.update().where(events.c.seq == at).values(**values)).rowcount == 1
+
+        def double(seq: int) -> None:
+            image = dict(conn.execute(select(events).where(events.c.seq == seq)).mappings().one())
+            del image["seq"]
+            conn.execute(events.insert().values(**image))
+
+        def swap(one: int, two: int) -> None:
+            change(one, seq=1_000)
+            change(two, seq=one)
+            change(1_000, seq=two)
+
+        if damage == "first-claim-at-another-node":
+            change(first, node_id=None)
+        elif damage == "recovery-and-claim-at-another-node":
+            change(middle, node_id=None)
+            change(recovered_again, node_id=None)
+        elif damage == "recovery-of-another-kind":
+            change(recovered, event_type="lease_lost")
+            double(recovered_again)
+        elif damage == "recovery-before-its-claim":
+            swap(enqueued, recovered)
+        elif damage == "claim-before-its-recovery":
+            swap(recovered, middle)
+        elif damage == "attempts-renumbered":
+            change(recovered, to_attempt=7)
+            change(middle, from_attempt=7, to_attempt=7)
+            change(recovered_again, from_attempt=7)
+        else:
+            double(first)
+            change(middle, **({"token_id": other.token_id} if damage == "next-claim-of-another-token" else {"event_type": "lease_lost"}))
     with pytest.raises(AuditIntegrityError, match="Unproven follower retry"):
         _read(setup)
 
