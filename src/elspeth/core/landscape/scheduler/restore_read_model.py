@@ -1118,7 +1118,8 @@ class BarrierRestoreReadModel:
 
         Each page takes the next group ids that carry failure evidence at one
         closer and then tests only those, so memory holds one page and no page
-        reads the settled history before its cursor again.
+        reads the settled history before its cursor again. Only the groups that
+        may owe a loss are fetched, and the last id of a full page.
         """
         nodes_by_collector: dict[str, list[str]] = {}
         for node_id, name in collector_by_node.items():
@@ -1143,6 +1144,7 @@ class BarrierRestoreReadModel:
                 )
                 for row in page:
                     if row.delivery_unproven is None:
+                        # The last id of a full page, of a group that owes nothing.
                         continue
                     group_id = str(row.group_id)
                     if row.delivery_unproven:
@@ -1151,7 +1153,7 @@ class BarrierRestoreReadModel:
                             f"SQL and Python member lineage checks disagree for group {group_id!r} in run {run_id!r}."
                         )
                     yield closer_name, group_id
-                if len(page) < _FAILURE_CANDIDATE_PAGE_SIZE:
+                if not page or page[-1].position != _FAILURE_CANDIDATE_PAGE_SIZE:
                     break
                 after = str(page[-1].group_id)
 
@@ -1169,11 +1171,14 @@ class BarrierRestoreReadModel:
         fork_branch_closers: Mapping[str, str],
         enclosing_fork_closers: Mapping[str, str] | None,
         best_effort_by_opener: Mapping[str, str] | None,
-    ) -> Select[tuple[str, bool | None]]:
-        """The next groups with failure evidence at one closer, each marked with whether it may owe an enclosing loss.
+    ) -> Select[tuple[str, int, bool | None]]:
+        """The groups that may owe an enclosing loss among the next ones with failure evidence at one closer.
 
-        ``delivery_unproven`` is NULL for a group that owes nothing, and true for one
-        whose enclosing loss is on record while its member lineage is not valid.
+        ``position`` counts the tested groups. The group at the page size is
+        returned in any case: it shows that the page is full, and the next page
+        starts after it. ``delivery_unproven`` is NULL if that group owes nothing,
+        and true for a group whose enclosing loss is on record while its member
+        lineage is not valid.
         """
         failures = collector_group_failures_table
         losses = group_losses_table.c
@@ -1209,7 +1214,11 @@ class BarrierRestoreReadModel:
         first, *rest = (select(arm.c.group_id) for arm in found)
         evidence = first.union(*rest).subquery() if rest else found[0]
         candidates = (
-            select(literal(closer_name).label("closer_name"), evidence.c.group_id)
+            select(
+                literal(closer_name).label("closer_name"),
+                evidence.c.group_id,
+                func.row_number().over(order_by=evidence.c.group_id).label("position"),
+            )
             .order_by(evidence.c.group_id)
             .limit(_FAILURE_CANDIDATE_PAGE_SIZE)
             .subquery()
@@ -1271,13 +1280,24 @@ class BarrierRestoreReadModel:
                 .correlate(candidates)
                 .exists()
             )
-        # Every row of the page returns, because the last one is the cursor of
-        # the next page. NULL marks a group that owes nothing.
         delivery_unproven = false() if delivered is None else func.coalesce(delivered, false())
-        return select(
-            candidates.c.group_id,
-            case((and_(true(), *survives), delivery_unproven)).label("delivery_unproven"),
-        ).order_by(candidates.c.group_id)
+        # The limit removes nothing. It keeps the database from merging this
+        # query into the outer one, which would test each group twice.
+        tested = (
+            select(
+                candidates.c.group_id,
+                candidates.c.position,
+                case((and_(true(), *survives), delivery_unproven)).label("delivery_unproven"),
+            )
+            .order_by(candidates.c.group_id)
+            .limit(_FAILURE_CANDIDATE_PAGE_SIZE)
+            .subquery()
+        )
+        return (
+            select(tested.c.group_id, tested.c.position, tested.c.delivery_unproven)
+            .where(or_(tested.c.delivery_unproven.is_not(None), tested.c.position == _FAILURE_CANDIDATE_PAGE_SIZE))
+            .order_by(tested.c.group_id)
+        )
 
     @staticmethod
     def _has_invalid_group_member_lineage(*, run_id: str, group_id: str | ColumnElement[str], dialect_name: str) -> ColumnElement[bool]:

@@ -1465,7 +1465,12 @@ def test_resume_runs_group_failure_page_once_per_caller(tmp_path: Path, monkeypa
         # The entry work decision scans once. The first intake disarms the
         # restore repark before it scans, so later intake passes cannot repeat
         # it. Advisory can_resume uses the per-member satisfiability gate.
-        assert calls == {"has_owed_group_failure": 1, "_repark_restored_group_failures": 1}
+        #
+        # A scan reads each closer of the graph separately, so its pages follow the closers
+        # and not the history. The decision stops at merge_inner, whose group owes the loss.
+        # The repark also reads stitch_b.
+        assert set(group_binding_view_from_graph(fresh["graph"]).escalation_candidate_closers()) == {"merge_inner", "stitch_b"}
+        assert calls == {"has_owed_group_failure": 1, "_repark_restored_group_failures": 2}
     finally:
         fresh["db"].close()
 

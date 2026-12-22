@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Callable, Iterator
-from contextlib import closing
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import closing, contextmanager
 from itertools import product
 from pathlib import Path
 from typing import Any
@@ -34,6 +34,7 @@ from tests.helpers.postgres_target import postgres_test_target
 
 _OTHER = "other-run"
 _BRANCHES = tuple(f"branch{i}" for i in range(8))
+_MERGE_BRANCHES = dict.fromkeys(_BRANCHES, "merge")
 # VM steps are deterministic. Reads that stay linear in the groups measure about 1.0 at 50 -> 500
 # groups; a read that scans the run's frames once per completed state measures about 9 to 10.
 _MAX_STEPS_PER_GROUP_RATIO = 2.0
@@ -251,15 +252,17 @@ def _adoption(reads: BarrierRestoreReadModel, run: str, nodes: frozenset[str], g
     ).settled_groups
 
 
-def _candidates(reads: BarrierRestoreReadModel, run: str, node: str) -> list[tuple[str, str]]:
+def _candidates(
+    reads: BarrierRestoreReadModel, run: str, node: str, *, branch_closers: Mapping[str, str] = _MERGE_BRANCHES
+) -> list[tuple[str, str]]:
     return list(
         reads.group_failure_candidates(
             run_id=run,
-            coalesce_closer_nodes={"merge": node},
+            coalesce_closer_nodes=dict.fromkeys(branch_closers.values(), node),
             collector_by_node={},
             empty_collector_by_opener={},
             scope_opener_nodes=(),
-            fork_branch_closers=dict.fromkeys(_BRANCHES, "merge"),
+            fork_branch_closers=branch_closers,
             enclosing_fork_closers=None,
             check_group_lineage=lambda group: pytest.fail(f"Unexpected delivery check for {group}"),
         )
@@ -433,6 +436,97 @@ def test_restore_frame_steps_per_group(
     assert not over, f"restore reads grow faster than the groups: {over=} {samples=}"
 
 
+def _fetched_per_page(groups: list[str], owing: set[str], page: int) -> list[int]:
+    """The rows of each page: the groups that owe a loss, and the last group of a full page."""
+    pages = [groups[start : start + page] for start in range(0, len(groups) + 1, page)]
+    return [len([group for number, group in enumerate(tested, 1) if group in owing or number == page]) for tested in pages]
+
+
+@contextmanager
+def _count_fetched(patch: pytest.MonkeyPatch) -> Iterator[list[int]]:
+    fetched: list[int] = []
+    fetch = DatabaseOps.execute_fetchall
+
+    def counting_fetch(self: DatabaseOps, query: Executable) -> list[Row[Any]]:
+        rows = fetch(self, query)
+        fetched.append(len(rows))
+        return rows
+
+    with patch.context() as counted:
+        counted.setattr(DatabaseOps, "execute_fetchall", counting_fetch)
+        yield fetched
+
+
+def _fail_at_the_closer(conn: Connection, indexes: Iterable[int]) -> None:
+    conn.execute(
+        update(node_states_table)
+        .where(node_states_table.c.node_id == COALESCE_NODE_ID, node_states_table.c.token_id == bindparam("token"))
+        .values(status=NodeStateStatus.FAILED.value),
+        [{"token": f"{RUN_ID}-{branch}-{index}"} for index in indexes for branch in _BRANCHES[1:]],
+    )
+
+
+_PAGE = 4
+_REAL_PAGE = restore_read_model._FAILURE_CANDIDATE_PAGE_SIZE
+# The groups of each closer in id order: "." is settled, and "x" owes its enclosing group a loss.
+_LAYOUTS: Mapping[str, tuple[int, Mapping[str, str]]] = {
+    "full-page-with-none-then-one": (_PAGE, {"merge": "....x"}),
+    "last-of-a-full-page": (_PAGE, {"merge": "...x.."}),
+    "exactly-one-full-page": (_PAGE, {"merge": ".x.."}),
+    "exactly-one-full-page-with-none": (_PAGE, {"merge": "...."}),
+    "two-closers": (_PAGE, {"merge": "....x", "union": "...x."}),
+    "real-page-size": (_REAL_PAGE, {"merge": "." * _REAL_PAGE + "x"}),
+}
+
+
+def _check_failure_pages(db: LandscapeDB, patch: pytest.MonkeyPatch, layout: str) -> None:
+    """Every page returns the groups that owe a loss, and one row more if it is full and its last group owes nothing."""
+    page, closers = _LAYOUTS[layout]
+    patch.setattr(restore_read_model, "_FAILURE_CANDIDATE_PAGE_SIZE", page)
+    size = sum(len(groups) for groups in closers.values())
+    _seed(db, size, all_released=True)
+    order = sorted(range(size), key=str)
+    branch_closers = dict(_MERGE_BRANCHES)
+    expected: list[tuple[str, str]] = []
+    fetched_per_page: list[int] = []
+    with db.engine.begin() as conn:
+        for closer, marks in sorted(closers.items()):
+            indexes, order = order[: len(marks)], order[len(marks) :]
+            if closer != "merge":
+                branch_closers.update({f"{closer}-{branch}": closer for branch in _BRANCHES})
+                for table in (token_lineage_frames_table, group_losses_table):
+                    conn.execute(
+                        update(table)
+                        .where(table.c.group_id.in_([f"inner-{index}" for index in indexes]))
+                        .values(member_key=closer + "-" + table.c.member_key)
+                    )
+                losses = group_losses_table.c
+                conn.execute(update(group_losses_table).where(losses.member_key.startswith(f"{closer}-")).values(closer_name=closer))
+            owing = [index for index, mark in zip(indexes, marks, strict=True) if mark == "x"]
+            if owing:
+                _fail_at_the_closer(conn, owing)
+            names = {f"inner-{index}" for index in owing}
+            expected.extend((closer, name) for name in sorted(names))
+            fetched_per_page.extend(_fetched_per_page([f"inner-{index}" for index in indexes], names, page))
+    with _count_fetched(patch) as fetched:
+        walked = _candidates(RecorderFactory(db).barrier_restore, RUN_ID, COALESCE_NODE_ID, branch_closers=branch_closers)
+    assert walked == expected
+    assert fetched == fetched_per_page
+
+
+@pytest.mark.parametrize("layout", _LAYOUTS)
+def test_failure_pages_return_only_the_groups_that_owe_a_loss(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout: str) -> None:
+    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'pages.db'}") as db:
+        _check_failure_pages(db, monkeypatch, layout)
+
+
+@pytest.mark.testcontainer
+@pytest.mark.parametrize("layout", _LAYOUTS)
+def test_postgres_failure_pages_return_only_the_groups_that_owe_a_loss(monkeypatch: pytest.MonkeyPatch, layout: str) -> None:
+    with postgres_test_target(driver="psycopg") as url, LandscapeDB.from_url(url) as db:
+        _check_failure_pages(db, monkeypatch, layout)
+
+
 @pytest.mark.parametrize("page_size", (16, restore_read_model._FAILURE_CANDIDATE_PAGE_SIZE))
 def test_surviving_failures_do_not_rescan_settled_history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, page_size: int) -> None:
     """The candidate walk reads bounded pages and stays linear when many failed groups survive the prune.
@@ -442,14 +536,6 @@ def test_surviving_failures_do_not_rescan_settled_history(tmp_path: Path, monkey
     """
     small, large = 100, 800
     steps_per_group: dict[int, float] = {}
-    fetched: list[int] = []
-    fetch = DatabaseOps.execute_fetchall
-
-    def counting_fetch(self: DatabaseOps, query: Executable) -> list[Row[Any]]:
-        rows = fetch(self, query)
-        fetched.append(len(rows))
-        return rows
-
     monkeypatch.setattr(restore_read_model, "_FAILURE_CANDIDATE_PAGE_SIZE", page_size)
     for size in (small, large):
         steps = 0
@@ -468,25 +554,15 @@ def test_surviving_failures_do_not_rescan_settled_history(tmp_path: Path, monkey
             _seed(db, size, all_released=True)
             failed = [f"inner-{index}" for index in range(1, size, 2)]
             with db.engine.begin() as conn:
-                conn.execute(
-                    update(node_states_table)
-                    .where(
-                        node_states_table.c.node_id == COALESCE_NODE_ID,
-                        node_states_table.c.token_id == bindparam("token"),
-                    )
-                    .values(status=NodeStateStatus.FAILED.value),
-                    [{"token": f"{RUN_ID}-{branch}-{index}"} for index in range(1, size, 2) for branch in _BRANCHES[1:]],
-                )
+                _fail_at_the_closer(conn, range(1, size, 2))
             reads = RecorderFactory(db).barrier_restore
             event.listen(db.engine, "before_cursor_execute", count_steps)
-            fetched.clear()
             try:
-                with monkeypatch.context() as counted:
-                    counted.setattr(DatabaseOps, "execute_fetchall", counting_fetch)
+                with _count_fetched(monkeypatch) as fetched:
                     walked = _candidates(reads, RUN_ID, COALESCE_NODE_ID)
             finally:
                 event.remove(db.engine, "before_cursor_execute", count_steps)
-        assert sum(fetched) == size and max(fetched) <= page_size
+        assert fetched == _fetched_per_page(sorted(f"inner-{index}" for index in range(size)), set(failed), page_size)
         assert walked == [("merge", group) for group in sorted(failed)]
         steps_per_group[size] = steps / size
 
