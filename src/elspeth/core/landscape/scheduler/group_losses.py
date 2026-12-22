@@ -217,24 +217,40 @@ def record_group_loss(
     return record_group_losses(conn, run_id=run_id, specs=(spec,), recorded_by=recorded_by, now=now) == 1
 
 
-def _adopt_committed_loss(conn: Connection, *, run_id: str, spec: GroupLossSpec, epoch: int) -> None:
-    """Record that no replay is owed for a loss whose closer this claim told. An earlier adoption stands."""
+def _adopt_committed_losses(conn: Connection, *, run_id: str, specs: Sequence[GroupLossSpec]) -> None:
+    """Record that no replay is owed for the losses whose closer this claim told. An earlier adoption stands."""
+    told = [spec for spec in specs if spec.committed_with_outcome and spec.applied_in_memory_epoch is not None]
+    if not told:
+        return
     ledger = group_losses_table.c
     adopted = conn.execute(
         update(group_losses_table)
         .where(
             ledger.run_id == run_id,
-            ledger.closer_name == spec.closer_name,
-            ledger.group_id == spec.group_id,
-            ledger.member_key == spec.member_key,
-            ledger.token_id == spec.token_id,
+            ledger.closer_name == bindparam("b_closer_name"),
+            ledger.group_id == bindparam("b_group_id"),
+            ledger.member_key == bindparam("b_member_key"),
+            ledger.token_id == bindparam("b_token_id"),
         )
-        .values(adopted_epoch=func.coalesce(ledger.adopted_epoch, epoch))
-    )
-    if adopted.rowcount != 1:
+        .values(adopted_epoch=func.coalesce(ledger.adopted_epoch, bindparam("b_epoch", type_=ledger.adopted_epoch.type))),
+        [
+            {
+                "b_closer_name": spec.closer_name,
+                "b_group_id": spec.group_id,
+                "b_member_key": spec.member_key,
+                "b_token_id": spec.token_id,
+                "b_epoch": spec.applied_in_memory_epoch,
+            }
+            for spec in told
+        ],
+    ).rowcount
+    # uq_group_losses_natural (run, closer, group, member) lets one parameter set
+    # match at most one row, so the summed count is short exactly when one is missing.
+    if adopted != len(told):
+        named = [(spec.closer_name, spec.group_id, spec.member_key, spec.token_id) for spec in told]
         raise AuditIntegrityError(
-            f"Group loss for run {run_id!r}, group {spec.group_id!r} member {spec.member_key!r} at closer {spec.closer_name!r} "
-            f"committed with the outcome of token {spec.token_id!r}, but the ledger does not hold it when its claim closes."
+            f"Run {run_id!r} closes a claim whose group losses committed with an outcome, but the ledger does not hold it "
+            f"for every (closer, group, member, token) of {named!r}: {adopted} of {len(told)} found."
         )
 
 
@@ -251,9 +267,7 @@ def record_group_losses(
     A loss that committed with its token's outcome is not written again. Only
     its adoption is, when this claim told the closer of it in memory.
     """
-    for spec in specs:
-        if spec.committed_with_outcome and spec.applied_in_memory_epoch is not None:
-            _adopt_committed_loss(conn, run_id=run_id, spec=spec, epoch=spec.applied_in_memory_epoch)
+    _adopt_committed_losses(conn, run_id=run_id, specs=specs)
     specs = tuple(spec for spec in specs if not spec.committed_with_outcome)
     if not specs:
         return 0

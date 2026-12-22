@@ -18,7 +18,7 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from itertools import pairwise, product
 from pathlib import Path
@@ -231,6 +231,22 @@ def test_a_loss_committed_with_its_outcome_is_only_adopted_when_its_claim_closes
     assert close() == [None]
     assert close(applied_in_memory_epoch=1) == [1]
     assert close(applied_in_memory_epoch=2) == [1]
+
+
+def test_the_close_of_a_claim_adopts_only_the_losses_it_names(seeded_run):
+    db, run_id = seeded_run
+    neighbours = {"closer": {"closer_name": "other"}, "group": {"group_id": "fg_002"}, "member": {"member_key": "path_b"}}
+    named = replace(_spec(), committed_with_outcome=True, applied_in_memory_epoch=1)
+    with db.engine.begin() as conn:
+        for fields in ({}, *neighbours.values()):
+            assert record_group_loss(conn, run_id=run_id, spec=_spec(**fields), recorded_by="w1", now=_NOW)
+        group_losses.record_group_losses(conn, run_id=run_id, specs=(named,), recorded_by="w1", now=_NOW)
+    adopted = [
+        (row.closer_name, row.group_id, row.member_key)
+        for row in GroupLossRepository(db.engine).list_group_losses(run_id=run_id)
+        if row.adopted_epoch is not None
+    ]
+    assert adopted == [(named.closer_name, named.group_id, named.member_key)]
 
 
 @pytest.mark.parametrize("held", [None, "tok_b"], ids=["absent", "another-token"])

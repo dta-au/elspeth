@@ -857,9 +857,9 @@ _EXPECTED_DML_COUNT = 257
 # Include each ledger writer and its callers' receipt-bound mutations.
 # Pending sink transitions in the journal and disposition writers persist
 # decision provenance together with the outcome. The write set is unchanged.
-# _adopt_committed_loss is the one new site. _transition_on also keeps the row of
+# _adopt_committed_losses is the one new site. _transition_on also keeps the row of
 # a failed item whose children still need their work; same fenced update.
-_EXPECTED_DML_INVENTORY_SHA256 = "23568ab0bf994bab03881b0d21f3ebb58482c0e437b7faea000744f8d7fc65ce"
+_EXPECTED_DML_INVENTORY_SHA256 = "02e3651afe033f23c73c99a0f3fba8e490ee546755329da2468e2640c036fe7e"
 _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
     {
         ("aggregation_result_members", "insert"),
@@ -1248,7 +1248,7 @@ _EXPECTED_PRODUCTION_CALLER_SHA256 = "82c405727bae2b3396a7492a7878390626a874244f
 # record_refused_references -> _insert_event_on. One arrival.
 # An item outcome writes its member losses inside its own fenced transaction:
 # record_token_outcome -> record_group_losses. The close of that claim marks such
-# a loss adopted: record_group_losses -> _adopt_committed_loss. Two arrivals.
+# a loss adopted: record_group_losses -> _adopt_committed_losses. Two arrivals.
 _EXPECTED_SUBORDINATE_EDGE_COUNT = 247
 # Export retry repair: 154 edges remain; _reserve_export -> _lock_stream moves
 # 30cdda6842ae896d -> 79fef0a1995bd81d because create excludes existing winners.
@@ -1273,7 +1273,7 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 247
 # verdict transaction.
 # Preserve the recorded reason at both aggregation writers, journal the
 # decision at both parking paths and bind the original quarantine reason.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "5f7346eff2635ef4f043e92c6df8ee5f56b3680245ba303c909ac141645090d3"
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "4cd17bd5ab20409731ae5cd7f882256d614c41b0af1bf5bf205dec7a0877723b"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -22263,7 +22263,10 @@ _NULL_DEADLINE_IMPORT_RECIPES = {
         "ImportFrom(module='elspeth.core.landscape.scheduler.payloads', names=[alias(name='SchedulerPayloads')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.scheduler.pending_decisions', names=[alias(name='validate_pending_decisions')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.scheduler.work_items', names=[alias(name='insert_work_items_idempotent'), alias(name='item_from_mapping'), alias(name='ready_work_item_values'), alias(name='validate_work_item_references')], level=0)",
-        "ImportFrom(module='elspeth.core.landscape.schema', names=[alias(name='pending_sink_bundle_clause'), alias(name='run_workers_table'), alias(name='token_outcomes_table'), alias(name='token_work_items_table'), alias(name='work_item_token_decided_clause')], level=0)",
+        # failed_work_finished_clause replaced work_item_token_decided_clause. Both only
+        # read; they differ only for a FAILED item, whose payload the close keeps or
+        # purges by it. No insert uses either, so the proof of the inserts is the same.
+        "ImportFrom(module='elspeth.core.landscape.schema', names=[alias(name='failed_work_finished_clause'), alias(name='pending_sink_bundle_clause'), alias(name='run_workers_table'), alias(name='token_outcomes_table'), alias(name='token_work_items_table')], level=0)",
     ),
     "src/elspeth/core/landscape/scheduler/barrier.py": (
         "ImportFrom(module='__future__', names=[alias(name='annotations')], level=0)",
