@@ -3109,13 +3109,15 @@ class TestLifespanShutdown:
 
         one_shot_calls: list[bool] = []
         periodic_calls: list[bool] = []
+        audit_engines: list[object] = []
         periodic_started = asyncio.Event()
 
         coordinator_type = app_module.RunRecoveryCoordinator
 
-        def coordinator(*args, create_tables: bool, **kwargs):
+        def coordinator(*args, create_tables: bool, audit_engine: object, **kwargs):
             one_shot_calls.append(create_tables)
-            return coordinator_type(*args, create_tables=create_tables, **kwargs)
+            audit_engines.append(audit_engine)
+            return coordinator_type(*args, create_tables=create_tables, audit_engine=audit_engine, **kwargs)
 
         async def periodic(*_args: object, create_tables: bool, **_kwargs: object) -> None:
             periodic_calls.append(create_tables)
@@ -3129,6 +3131,9 @@ class TestLifespanShutdown:
             async with lifespan(app):
                 await asyncio.wait_for(periodic_started.wait(), timeout=5.0)
                 assert app.state.share_grants.policy.reopen_policy.shared is (state_mode == "external-postgresql")
+                # The recovery pass judges a failed observation with the engine of
+                # the audit database this process keeps open.
+                assert audit_engines == [app.state.share_grants.db.engine]
 
         assert one_shot_calls == [expected_create_tables]
         assert periodic_calls == [expected_create_tables]

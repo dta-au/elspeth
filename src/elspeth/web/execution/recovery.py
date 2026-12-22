@@ -10,14 +10,15 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal, cast
 
 import structlog
-from sqlalchemy import select
-from sqlalchemy.exc import OperationalError, SQLAlchemyError
+from sqlalchemy import Engine, select
+from sqlalchemy.exc import DBAPIError, OperationalError, SQLAlchemyError
 
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, mint_worker_id
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.errors import AbandonRefusedError, AuditIntegrityError, WriteLockHeldError
 from elspeth.core.checkpoint.recovery import NonResumableRunError, check_source_lifecycle_resumable
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_coordination_repository import _REVIVING_ENTRY_POINTS, fenced_leader_transaction
 from elspeth.core.landscape.schema import run_coordination_events_table, run_start_admissions_table
@@ -40,7 +41,13 @@ from elspeth.web.execution.accounting import load_run_accounting_from_db
 from elspeth.web.execution.envelope import ExecutionEnvelopeRefused
 from elspeth.web.execution.schemas import CancelledData, CompletedData, FailedData, RunAccounting
 from elspeth.web.execution.service import _run_token_usage_entries, close_execute_lease_before_transfer
-from elspeth.web.execution.settlement import RecoverySettlement, select_recovery_settlement
+from elspeth.web.execution.settlement import (
+    RecoveryDeferralCause,
+    RecoverySettlement,
+    RunRecoveryDeferred,
+    select_recovery_settlement,
+)
+from elspeth.web.landscape_access import audit_store_did_not_answer
 from elspeth.web.sessions.protocol import (
     SESSION_TERMINAL_RUN_STATUS_VALUES,
     RecoverySettlementSupersededError,
@@ -446,6 +453,7 @@ class RunRecoveryCoordinator:
         landscape_url: str,
         create_tables: bool,
         landscape_passphrase: str | None = None,
+        audit_engine: Engine | None = None,
     ) -> None:
         self._sessions = session_service
         self._execution = execution_service
@@ -453,6 +461,11 @@ class RunRecoveryCoordinator:
         self._landscape_url = landscape_url
         self._create_tables = create_tables
         self._landscape_passphrase = landscape_passphrase
+        # An engine of the audit store, held by the process for its lifetime.
+        # Each observation opens and closes its own database, so a failed one
+        # leaves no engine behind to say which driver's error it was. Without
+        # this engine no failure is judged and every one stays an error.
+        self._audit_engine = audit_engine
 
     async def recover(self) -> None:
         """Visit every recoverable run, then re-raise one failure.
@@ -466,6 +479,10 @@ class RunRecoveryCoordinator:
         logged as it happens, so a later hang or kill cannot lose it; one
         event after the loop names the run whose failure is re-raised.
         Cancellation (a BaseException) still ends the pass at once.
+
+        A run that cannot be decided now (``RunRecoveryDeferred``) is not a
+        failure of the pass: nothing lasting was recorded for it, the pass
+        goes on, and the next pass looks at the run again.
         """
         candidates = await self._sessions.list_recoverable_run_records()
         failures: list[tuple[str, Exception]] = []
@@ -474,6 +491,13 @@ class RunRecoveryCoordinator:
                 continue
             try:
                 await self._recover_candidate(candidate)
+            except RunRecoveryDeferred as deferred:
+                slog.warning(
+                    "run_recovery_deferred",
+                    run_id=str(candidate.id),
+                    cause=deferred.cause.value,
+                    operator_action="none; the next recovery pass looks at this run again",
+                )
             except Exception as failure:
                 failures.append((str(candidate.id), failure))
                 slog.error(
@@ -493,6 +517,21 @@ class RunRecoveryCoordinator:
                 failed_runs=len(failures),
             )
             raise reraised
+
+    async def _observe(self, run_id: str) -> RecoveryObservation:
+        """Observe one run on its own connection; an audit store that gives no answer defers that run."""
+        try:
+            return await run_sync_in_worker(
+                observe_run,
+                self._landscape_url,
+                run_id,
+                create_tables=self._create_tables,
+                passphrase=self._landscape_passphrase,
+            )
+        except (DBAPIError, LandscapeRecordError) as failure:
+            if self._audit_engine is not None and audit_store_did_not_answer(failure, self._audit_engine):
+                raise RunRecoveryDeferred(RecoveryDeferralCause.AUDIT_STORE_UNANSWERED) from failure
+            raise
 
     async def _rebind(self, run: RunRecord, lease: SessionOperationLease) -> bool:
         try:
@@ -825,13 +864,7 @@ class RunRecoveryCoordinator:
                 )
                 return
             abandoned_here = True
-            observation = await run_sync_in_worker(
-                observe_run,
-                self._landscape_url,
-                str(run.id),
-                create_tables=self._create_tables,
-                passphrase=self._landscape_passphrase,
-            )
+            observation = await self._observe(str(run.id))
         try:
             # A FAILED run is never settled here: its own failure stands. It
             # takes the deferral below, and the next pass reconciles it to
@@ -966,13 +999,7 @@ class RunRecoveryCoordinator:
         try:
             obligation.assert_business_dispatch(lease.context)
             run = await self._sessions.get_run(candidate.id)
-            observation = await run_sync_in_worker(
-                observe_run,
-                self._landscape_url,
-                str(run.id),
-                create_tables=self._create_tables,
-                passphrase=self._landscape_passphrase,
-            )
+            observation = await self._observe(str(run.id))
             await run_sync_in_worker(lease.guard_external_effect)
             if observation.live_leader:
                 return
@@ -1034,13 +1061,7 @@ class RunRecoveryCoordinator:
                     await self._reconcile_token_usage(run, observation, lease)
                     transferred = await self._execution.recover_run(run, lease, resume_existing=observation.status is not None)
                     if not transferred:
-                        cancelled_observation = await run_sync_in_worker(
-                            observe_run,
-                            self._landscape_url,
-                            str(run.id),
-                            create_tables=self._create_tables,
-                            passphrase=self._landscape_passphrase,
-                        )
+                        cancelled_observation = await self._observe(str(run.id))
                         if cancelled_observation.status in {RunStatus.INTERRUPTED, RunStatus.FAILED}:
                             task = lease.create_task(
                                 asyncio.to_thread(

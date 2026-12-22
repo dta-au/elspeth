@@ -1,0 +1,363 @@
+"""A run whose audit store gives no answer is left for the next recovery pass.
+
+Every failure here is the driver's own: a SQLite file that another connection
+holds exclusively, a PostgreSQL address where nothing listens, a file that is
+not a database. None is constructed by hand.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import socket
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from uuid import UUID
+
+import pytest
+import structlog
+from sqlalchemy import Engine, create_engine, select
+from sqlalchemy.exc import DatabaseError, OperationalError
+from structlog.testing import capture_logs
+
+from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.session_operation import SessionOperationKind
+from elspeth.core.landscape._database_ops import ReadOnlyDatabaseOps
+from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.errors import LandscapeRecordError
+from elspeth.web import app as app_module
+from elspeth.web.blobs.service import BlobServiceImpl
+from elspeth.web.coordination.contracts import RecoveryRequiredReason, RunSagaState
+from elspeth.web.execution import recovery
+from elspeth.web.execution.recovery import RunRecoveryCoordinator
+from elspeth.web.landscape_access import audit_store_did_not_answer
+from elspeth.web.sessions.engine import create_session_engine
+from elspeth.web.sessions.models import run_events_table
+from elspeth.web.sessions.protocol import RunRecord
+from elspeth.web.sessions.schema import initialize_session_schema
+from elspeth.web.sessions.service import SessionServiceImpl
+from elspeth.web.sessions.telemetry import build_sessions_telemetry
+from tests.helpers import execution_custody
+from tests.helpers.execution_custody import ExecutionTestCustody
+from tests.helpers.session_fences import seed_live_operation_context
+from tests.unit.web.blobs.test_service import _seed_active_run
+from tests.unit.web.blobs.test_service_fencing import _insert_session
+from tests.unit.web.execution.test_session_operation_lease import _execution_service
+
+execution_fixture = execution_custody.execution_fixture
+
+
+def _sessions(tmp_path: Path) -> tuple[Engine, SessionServiceImpl]:
+    engine = create_session_engine(f"sqlite:///{tmp_path / 'sessions.db'}")
+    initialize_session_schema(engine)
+    return engine, SessionServiceImpl(engine, telemetry=build_sessions_telemetry(), log=structlog.get_logger("test"))
+
+
+async def _running_run_without_baseline(engine: Engine, sessions: SessionServiceImpl) -> RunRecord:
+    """A running run that recovery can take. It has no execution input, so a visit marks it MISSING_BASELINE."""
+    session_id = _insert_session(engine)
+    compose = seed_live_operation_context(engine, session_id, operation_kind=SessionOperationKind.COMPOSE)
+    run_id = UUID(
+        await _seed_active_run(
+            engine,
+            session_id,
+            session_operation_context=compose,
+            status="pending",
+            source={"plugin": "csv", "on_success": "rows", "options": {"path": "input.csv"}, "on_validation_failure": "discard"},
+        )
+    )
+    execute = seed_live_operation_context(engine, session_id, operation_kind=SessionOperationKind.EXECUTE)
+    await sessions.update_run_status(run_id, "running", session_operation_context=execute)
+    sessions.session_operation_authority.release(execute)
+    return await sessions.get_run(run_id)
+
+
+def _sqlite_audit_store(tmp_path: Path) -> tuple[Path, str, Engine]:
+    """A healthy SQLite audit store and an engine of it, with no connection left open."""
+    path = tmp_path / "landscape.db"
+    url = f"sqlite:///{path}"
+    with LandscapeDB.from_url(url) as db:
+        engine = db.engine
+    return path, url, engine
+
+
+@contextmanager
+def _held_exclusively(path: Path) -> Iterator[None]:
+    """Another connection holds the whole SQLite file, so a reader gets no answer within its busy wait."""
+    holder = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+    try:
+        holder.execute("PRAGMA locking_mode=EXCLUSIVE")
+        holder.execute("BEGIN EXCLUSIVE")
+        yield
+    finally:
+        holder.close()
+
+
+def _postgres_url_where_nothing_listens() -> str:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    return f"postgresql+psycopg://elspeth@127.0.0.1:{port}/landscape"
+
+
+def _order_candidates(monkeypatch: pytest.MonkeyPatch, sessions: SessionServiceImpl, order: list[RunRecord]) -> list[set[UUID]]:
+    """Present the real candidates in ``order``; returns the set each pass discovered."""
+    discover = sessions.list_recoverable_run_records
+    discovered: list[set[UUID]] = []
+
+    async def discover_in_order() -> tuple[RunRecord, ...]:
+        candidates = {run.id: run for run in await discover()}
+        discovered.append(set(candidates))
+        return tuple(candidates[run.id] for run in order if run.id in candidates)
+
+    monkeypatch.setattr(sessions, "list_recoverable_run_records", discover_in_order)
+    return discovered
+
+
+def _run_events(engine: Engine, run_id: UUID) -> list[str]:
+    with engine.connect() as connection:
+        return list(connection.execute(select(run_events_table.c.event_type).where(run_events_table.c.run_id == str(run_id))).scalars())
+
+
+@pytest.mark.asyncio
+async def test_unanswered_audit_store_leaves_that_run_for_the_next_pass_and_the_pass_goes_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execution_fixture: ExecutionTestCustody
+) -> None:
+    """Acceptance case 9: one run's unanswered audit store does not end the pass; the next run is handled."""
+    engine, sessions = _sessions(tmp_path)
+    unanswered = await _running_run_without_baseline(engine, sessions)
+    answered = await _running_run_without_baseline(engine, sessions)
+    discovered = _order_candidates(monkeypatch, sessions, [unanswered, answered])
+    landscape_path, landscape_url, audit_engine = _sqlite_audit_store(tmp_path)
+
+    observe = recovery.observe_run
+    hold_first = {"on": True}
+    held: list[str] = []
+
+    def observe_while_the_store_is_held_for_the_first_run(url, run_id, **options):
+        if run_id == str(unanswered.id) and hold_first["on"]:
+            held.append(run_id)
+            with _held_exclusively(landscape_path):
+                return observe(url, run_id, **options)
+        return observe(url, run_id, **options)
+
+    monkeypatch.setattr(recovery, "observe_run", observe_while_the_store_is_held_for_the_first_run)
+    execution, _, _ = _execution_service(asyncio.get_running_loop(), execution_fixture)
+    coordinator = RunRecoveryCoordinator(
+        sessions,
+        execution,
+        BlobServiceImpl(engine, tmp_path),
+        landscape_url=landscape_url,
+        create_tables=False,
+        audit_engine=audit_engine,
+    )
+    try:
+        with capture_logs() as logs:
+            await coordinator.recover()
+
+        assert held == [str(unanswered.id)]
+        # The pass went on to the next run and decided it.
+        decided = await sessions.get_run(answered.id)
+        assert decided.saga_state is RunSagaState.RECOVERY_REQUIRED
+        assert decided.recovery_required_reason is RecoveryRequiredReason.MISSING_BASELINE
+        # Nothing lasting was recorded for the run that got no answer.
+        left = await sessions.get_run(unanswered.id)
+        assert (left.status, left.saga_state, left.recovery_required_reason, left.error) == (
+            unanswered.status,
+            unanswered.saga_state,
+            None,
+            None,
+        )
+        assert left.status == "running"
+        assert _run_events(engine, unanswered.id) == []
+        deferred = [entry for entry in logs if entry["event"] == "run_recovery_deferred"]
+        assert [(entry["run_id"], entry["cause"]) for entry in deferred] == [(str(unanswered.id), "audit_store_unanswered")]
+        assert not [entry for entry in logs if entry["event"] in {"run_recovery_candidate_failed", "run_recovery_pass_reraising"}]
+
+        # The next pass, with the store answering again, takes the same run: its lease was given back.
+        hold_first["on"] = False
+        await coordinator.recover()
+        # The decided run left discovery; the run that got no answer stayed a candidate.
+        assert discovered == [{unanswered.id, answered.id}, {unanswered.id}]
+        retaken = await sessions.get_run(unanswered.id)
+        assert retaken.saga_state is RunSagaState.RECOVERY_REQUIRED
+        assert retaken.recovery_required_reason is RecoveryRequiredReason.MISSING_BASELINE
+    finally:
+        engine.dispose()
+
+
+async def _run_periodic_passes(
+    monkeypatch: pytest.MonkeyPatch, coordinator: RunRecoveryCoordinator, sessions: SessionServiceImpl, execution, *, passes: int
+):
+    """Run the real periodic task until ``passes`` recovery passes have returned, or until it ends by itself."""
+    returned = 0
+    enough = asyncio.Event()
+    recover = coordinator.recover
+
+    async def counted_recover() -> None:
+        nonlocal returned
+        await recover()
+        returned += 1
+        if returned >= passes:
+            enough.set()
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(coordinator, "recover", counted_recover)
+    task = asyncio.create_task(
+        app_module._periodic_orphan_cleanup(
+            sessions,
+            execution,
+            build_sessions_telemetry(),
+            interval_seconds=0,
+            max_age_seconds=900,
+            recovery_coordinator=coordinator,
+        )
+    )
+    waiter = asyncio.create_task(enough.wait())
+    try:
+        await asyncio.wait({task, waiter}, timeout=60, return_when=asyncio.FIRST_COMPLETED)
+        ended_with = task.exception() if task.done() and not task.cancelled() else None
+        return returned, task.done(), ended_with
+    finally:
+        for pending in (task, waiter):
+            pending.cancel()
+        await asyncio.gather(task, waiter, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_periodic_task_keeps_its_failure_budget_while_the_audit_store_gives_no_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execution_fixture: ExecutionTestCustody
+) -> None:
+    """More passes than the budget allows failures, every one against an absent audit store: the task lives."""
+    engine, sessions = _sessions(tmp_path)
+    run = await _running_run_without_baseline(engine, sessions)
+    landscape_url = _postgres_url_where_nothing_listens()
+    execution, _, _ = _execution_service(asyncio.get_running_loop(), execution_fixture)
+    coordinator = RunRecoveryCoordinator(
+        sessions,
+        execution,
+        BlobServiceImpl(engine, tmp_path),
+        landscape_url=landscape_url,
+        create_tables=False,
+        audit_engine=create_engine(landscape_url),
+    )
+    passes = app_module._ORPHAN_CLEANUP_MAX_CONSECUTIVE_FAILURES + 3
+    try:
+        with capture_logs() as logs:
+            returned, ended, ended_with = await _run_periodic_passes(monkeypatch, coordinator, sessions, execution, passes=passes)
+
+        assert (ended, type(ended_with).__name__) == (False, "NoneType")
+        assert returned == passes
+        deferred = [entry for entry in logs if entry["event"] == "run_recovery_deferred"]
+        assert len(deferred) >= passes
+        assert {(entry["run_id"], entry["cause"]) for entry in deferred} == {(str(run.id), "audit_store_unanswered")}
+        assert not [entry for entry in logs if entry["event"] in {"periodic_orphan_cleanup_failed", "periodic_orphan_cleanup_escalating"}]
+        left = await sessions.get_run(run.id)
+        assert (left.status, left.saga_state, left.recovery_required_reason) == ("running", run.saga_state, None)
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_store_that_answers_with_damage_still_ends_the_pass_and_the_periodic_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execution_fixture: ExecutionTestCustody
+) -> None:
+    """Negative control: a file that is not a database is an answer. The pass and the task end as before."""
+    engine, sessions = _sessions(tmp_path)
+    run = await _running_run_without_baseline(engine, sessions)
+    _, _, audit_engine = _sqlite_audit_store(tmp_path)
+    damaged = tmp_path / "damaged.db"
+    damaged.write_bytes(b"this is not a database file" * 400)
+    execution, _, _ = _execution_service(asyncio.get_running_loop(), execution_fixture)
+    coordinator = RunRecoveryCoordinator(
+        sessions,
+        execution,
+        BlobServiceImpl(engine, tmp_path),
+        landscape_url=f"sqlite:///{damaged}",
+        create_tables=False,
+        audit_engine=audit_engine,
+    )
+    try:
+        with capture_logs() as logs, pytest.raises(DatabaseError) as caught:
+            await coordinator.recover()
+        assert not isinstance(caught.value, OperationalError)
+        assert not [entry for entry in logs if entry["event"] == "run_recovery_deferred"]
+        assert [entry["run_id"] for entry in logs if entry["event"] == "run_recovery_pass_reraising"] == [str(run.id)]
+
+        returned, ended, ended_with = await _run_periodic_passes(monkeypatch, coordinator, sessions, execution, passes=2)
+        assert (returned, ended) == (0, True)
+        assert isinstance(ended_with, DatabaseError) and not isinstance(ended_with, OperationalError)
+    finally:
+        engine.dispose()
+
+
+class _ConnectsNowhere:
+    """A read connection provider whose database is a PostgreSQL address where nothing listens."""
+
+    def __init__(self, engine: Engine) -> None:
+        self._engine = engine
+
+    @property
+    def is_read_only(self) -> bool:
+        return True
+
+    @contextmanager
+    def read_only_connection(self):
+        with self._engine.connect() as connection:
+            yield connection
+
+
+def _refused_connect() -> tuple[OperationalError, Engine]:
+    engine = create_engine(_postgres_url_where_nothing_listens())
+    with pytest.raises(OperationalError) as caught, engine.connect():
+        pass
+    return caught.value, engine
+
+
+def _wrapped_by_a_repository_read() -> tuple[LandscapeRecordError, Engine]:
+    """The real wrapping site (``ReadOnlyDatabaseOps.execute_fetchone``) over a real refused connect."""
+    engine = create_engine(_postgres_url_where_nothing_listens())
+    with pytest.raises(LandscapeRecordError) as caught:
+        ReadOnlyDatabaseOps(_ConnectsNowhere(engine)).execute_fetchone(select(1))
+    return caught.value, engine
+
+
+def test_refused_connect_is_no_answer_as_raised_and_one_hop_down() -> None:
+    raw, engine = _refused_connect()
+    assert audit_store_did_not_answer(raw, engine) is True
+
+    wrapped, engine = _wrapped_by_a_repository_read()
+    assert isinstance(wrapped.__cause__, OperationalError)
+    assert audit_store_did_not_answer(wrapped, engine) is True
+
+
+def test_no_chain_longer_than_one_hop_is_walked() -> None:
+    wrapped, engine = _wrapped_by_a_repository_read()
+    try:
+        raise LandscapeRecordError("a second repository layer") from wrapped
+    except LandscapeRecordError as twice_wrapped:
+        assert audit_store_did_not_answer(twice_wrapped, engine) is False
+    try:
+        raise AuditIntegrityError("an integrity failure that happens to follow a refused connect") from wrapped.__cause__
+    except AuditIntegrityError as other_class:
+        assert audit_store_did_not_answer(other_class, engine) is False
+
+
+def test_an_answer_is_never_no_answer(tmp_path: Path) -> None:
+    _, _, engine = _sqlite_audit_store(tmp_path)
+    damaged = tmp_path / "damaged.db"
+    damaged.write_bytes(b"this is not a database file" * 400)
+    with pytest.raises(DatabaseError) as damage:
+        recovery.observe_run(f"sqlite:///{damaged}", "run-x", create_tables=False)
+    assert audit_store_did_not_answer(damage.value, engine) is False
+    assert audit_store_did_not_answer(RuntimeError("database is locked"), engine) is False
+    assert audit_store_did_not_answer(AuditIntegrityError("database is locked"), engine) is False
+    assert audit_store_did_not_answer(LandscapeRecordError("no cause at all"), engine) is False
+
+
+def test_a_driver_error_is_judged_only_by_an_engine_of_its_own_driver() -> None:
+    """A psycopg error handed to a psycopg2 engine is not recognised, so it stays an error."""
+    raw, _ = _refused_connect()
+    other_driver = create_engine("postgresql+psycopg2://elspeth@127.0.0.1:1/landscape")
+    assert audit_store_did_not_answer(raw, other_driver) is False

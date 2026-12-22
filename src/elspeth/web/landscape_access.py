@@ -1,10 +1,15 @@
-"""Fail-closed web-layer access to writable Landscape databases."""
+"""Fail-closed web-layer access to writable Landscape databases, and the judging of a read that failed."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Literal
 
+from sqlalchemy import Engine
+from sqlalchemy.exc import DBAPIError
+
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.errors import LandscapeRecordError
+from elspeth.core.payload_ledger.arbitration import transient_reason
 from elspeth.web.deployment_contract import resolve_deployment_state_mode
 from elspeth.web.schema_probe import postgres_engine_kwargs
 
@@ -39,3 +44,25 @@ def open_landscape_db(
         create_tables=create_tables,
         **postgres_engine_kwargs(url),
     )
+
+
+def audit_store_did_not_answer(failure: BaseException, engine: Engine) -> bool:
+    """Whether ``failure`` is the audit store giving no answer, as opposed to an answer that refuses.
+
+    No answer is a held lock, a connection that was lost, or a connect that
+    ended before a server judged a credential: a later read may succeed. A
+    damaged store, a refused credential and a schema that does not fit are
+    answers, and stay the errors they are.
+
+    ``engine`` is an engine of the audit store: it names the driver whose
+    errors are judged. The failure is judged as raised, or one hop down when a
+    repository wrapped it in ``LandscapeRecordError``; no longer chain is
+    walked. The statement-limit reason is not accepted: these reads set no
+    limit of their own, so that reason could only come from a limit an earlier
+    transaction of the same thread left behind.
+    """
+    cause = failure.__cause__ if isinstance(failure, LandscapeRecordError) else failure
+    if not isinstance(cause, DBAPIError):
+        return False
+    reason = transient_reason(cause, engine)
+    return reason is not None and reason != "statement_timeout"

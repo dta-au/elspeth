@@ -1226,6 +1226,9 @@ async def _service_lifespan(app: FastAPI) -> AsyncIterator[None]:
             landscape_url=landscape_url,
             create_tables=create_landscape_tables,
             landscape_passphrase=settings.landscape_passphrase,
+            # The audit database this process holds open for its lifetime:
+            # its engine names the driver for judging a failed observation.
+            audit_engine=share_grants.db.engine,
         )
         await recovery_coordinator.recover()
         await app.state.composer_async_worker.reap_once()

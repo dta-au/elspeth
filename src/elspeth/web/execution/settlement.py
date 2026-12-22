@@ -1,4 +1,4 @@
-"""Typed decisions for recovery refusals that have a final user outcome."""
+"""Typed decisions of a recovery pass: a final user outcome, or no decision yet."""
 
 from __future__ import annotations
 
@@ -9,6 +9,28 @@ from typing import Literal
 from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.web.coordination.contracts import RecoveryRequiredReason
 from elspeth.web.execution.envelope import EnvelopeRecoveryReason
+
+
+class RecoveryDeferralCause(StrEnum):
+    """Why a recovery pass could not decide a run. Logged only; never stored."""
+
+    AUDIT_STORE_UNANSWERED = "audit_store_unanswered"
+
+
+class RunRecoveryDeferred(Exception):
+    """This run cannot be decided now: the next pass looks at it again.
+
+    The one outcome of a recovery pass that records nothing lasting. Raise it
+    from the pass's own call stack for a run whose evidence cannot be read at
+    this moment; the pass releases the run, carries on with the other runs
+    and does not count the run as a failure of the pass. A condition that the
+    next pass cannot outlive is not this outcome: it needs a settlement or its
+    own error.
+    """
+
+    def __init__(self, cause: RecoveryDeferralCause) -> None:
+        self.cause = cause
+        super().__init__(f"Run recovery deferred to the next pass: {cause.value}")
 
 
 class RecoverySettlementKind(StrEnum):
