@@ -18218,7 +18218,7 @@ _REVIEWED_REGISTRY_MODULES = {
     # The payload guard classifies Aurora storage commits as their own route. The
     # rechecks at commit and confirmation and the last-statement exemption still apply.
     "src/elspeth/core/landscape/database.py": "ff5fa8ffb569dc23947f41929b6811ddc46f5659876c487db7ed91cefaf41100",
-    _PAYLOAD_DURABILITY_PATH: "9c549d1922c23c062fe27a7be77f17d42c888bb64549cdee4c87a66db7b2221c",
+    _PAYLOAD_DURABILITY_PATH: "acc39d7881667aeadeda6a29caaef9696edf1ae6b0fc9fcde182358a31848c5b",
     # Arbitration and purge preflight now share the same entry checks before checkout.
     _PAYLOAD_ARBITRATION_PATH: "ca7eeb79237ea0ab282a4d96a236c5b113d4dbc8662fd53f088a551e280eaa0b",
 }

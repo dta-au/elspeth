@@ -45,15 +45,24 @@ class _CommitRoute(Enum):
     UNQUALIFIED = auto()
 
 
-# The last column recognises Aurora PostgreSQL. Its version function counts only
+# The one definition of the commit profile, in the argument order of
+# require_postgres_route. A statement of its own may select the same columns.
+# The last one recognises Aurora PostgreSQL. Its version function counts only
 # in pg_catalog, where an ordinary role cannot create one. SQL cannot create a
 # setting without a dot in its name. Both forms return a value on every server.
-POSTGRES_DURABILITY_SQL = (
-    "SELECT current_setting('fsync'), current_setting('full_page_writes'), current_setting('synchronous_commit'), "
-    "current_setting('synchronous_standby_names'), pg_is_in_recovery(), "
-    "to_regprocedure('pg_catalog.aurora_version()') IS NOT NULL "
-    "OR current_setting('apg_enable_batch_mode_function_execution', true) IS NOT NULL"
+POSTGRES_DURABILITY_COLUMNS = (
+    ("fsync", "pg_catalog.current_setting('fsync')"),
+    ("pages", "pg_catalog.current_setting('full_page_writes')"),
+    ("sync", "pg_catalog.current_setting('synchronous_commit')"),
+    ("standbys", "pg_catalog.current_setting('synchronous_standby_names')"),
+    ("recovery", "pg_catalog.pg_is_in_recovery()"),
+    (
+        "aurora",
+        "(pg_catalog.to_regprocedure('pg_catalog.aurora_version()') IS NOT NULL "
+        "OR pg_catalog.current_setting('apg_enable_batch_mode_function_execution', true) IS NOT NULL)",
+    ),
 )
+POSTGRES_DURABILITY_SQL = "SELECT " + ", ".join(expression for _, expression in POSTGRES_DURABILITY_COLUMNS)
 _SWITCH = ("on", "off")
 _GUIDANCE = 'See docs/runbooks/database-maintenance.md, "Commit requirements".'
 _COMMIT_LEVELS = ("on", "off", "local", "remote_write", "remote_apply")

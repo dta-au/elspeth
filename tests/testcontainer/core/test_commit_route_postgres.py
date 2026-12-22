@@ -154,6 +154,28 @@ def test_ordinary_role_cannot_imitate_the_service(plain: str) -> None:
             durability.require_postgres_cursor(admin.cursor())
 
 
+def test_the_profile_is_read_from_the_server_catalog(plain: str) -> None:
+    """Each column is the server's own answer, whatever the role's search path finds first."""
+    shadows = (
+        "current_setting(text) RETURNS text LANGUAGE sql AS $$ SELECT 'other'::text $$",
+        "current_setting(text, boolean) RETURNS text LANGUAGE sql AS $$ SELECT 'other'::text $$",
+        "pg_is_in_recovery() RETURNS boolean LANGUAGE sql AS $$ SELECT true $$",
+        "to_regprocedure(text) RETURNS regprocedure LANGUAGE sql AS $$ SELECT 'pg_catalog.now()'::regprocedure $$",
+    )
+    with _admin(plain) as admin:
+        expected = admin.execute(durability.POSTGRES_DURABILITY_SQL).fetchone()
+        assert expected == ("on", "off", "on", "", False, False)
+        admin.execute("CREATE SCHEMA other")
+        for shadow in shadows:
+            admin.execute(f"CREATE FUNCTION other.{shadow}")
+        admin.execute("SET search_path = other, pg_catalog")
+        for (name, expression), value in zip(durability.POSTGRES_DURABILITY_COLUMNS, expected, strict=True):
+            assert admin.execute(f"SELECT {expression}").fetchone() == (value,)
+            # Control: without its schema the same expression finds the other function.
+            assert admin.execute(f"SELECT {expression.replace('pg_catalog.', '')}").fetchone() != (value,), name
+        assert admin.execute(durability.POSTGRES_DURABILITY_SQL).fetchone() == expected
+
+
 def test_setting_marker_alone_is_enough(plain: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """No SQL can add an undotted setting, so name one that this server has."""
     sql = durability.POSTGRES_DURABILITY_SQL

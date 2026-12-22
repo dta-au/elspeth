@@ -10818,7 +10818,7 @@ class _ProductionWriterCollector(ast.NodeVisitor):
                 return (
                     peer.path == "src/elspeth/core/payload_ledger/durability.py"
                     and hashlib.sha256(stable_ast_dump(peer.tree).encode()).hexdigest()
-                    == "5176c90af7dd6b77ad156fdd140ed9d3f9ef6a9aec259bcccf48be4c0f867fe2"
+                    == "d1527b85d2153c15b24d7ea56a4fb7abf2ea867b8ddd18e59dc79f8cff04b28d"
                 )
             return (
                 peer.path == "src/elspeth/core/schema_shape.py"
@@ -18036,7 +18036,7 @@ def test_enrollment_read_requires_both_reviewed_helpers(tmp_path: Path) -> None:
     assert live[0].authority is None and not live[0].connection_escape
 
     for path, marker, replacement in (
-        (durability, "SELECT current_setting('fsync')", "DELETE FROM sessions RETURNING current_setting('fsync')"),
+        (durability, 'POSTGRES_DURABILITY_SQL = "SELECT "', 'POSTGRES_DURABILITY_SQL = "DELETE FROM sessions RETURNING "'),
         (durability, "if driver.autocommit is not False:", "if store(driver):"),
         (schema, "return _connection_target_is_empty(bind)", "return store(bind)"),
         (schema, "SELECT 1 FROM pg_catalog.pg_namespace", "DELETE FROM sessions"),
