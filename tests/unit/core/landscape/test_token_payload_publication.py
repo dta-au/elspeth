@@ -16,6 +16,8 @@ from elspeth.contracts import Determinism, NodeType, RoutingMode, Row, Token
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.errors import AuditIntegrityError, RunLeadershipLostError, SchedulerLeaseLostError
+from elspeth.contracts.payload_dependencies import PayloadDependencyError
+from elspeth.contracts.payload_identity import PayloadUnregisteredError
 from elspeth.contracts.scheduler import SourceIngestSpec, TokenWorkItem
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
@@ -57,12 +59,12 @@ def ledger_db(tmp_path: Path) -> Iterator[LandscapeDB]:
 
 
 def _factory(
-    db: LandscapeDB, tmp_path: Path, *, determinism: Determinism = Determinism.IO_READ
+    db: LandscapeDB, tmp_path: Path, *, determinism: Determinism = Determinism.IO_READ, expand_plugin: str = "split"
 ) -> tuple[RecorderFactory, RunPayloadStore, CoordinationToken]:
     graph = ExecutionGraph()
     graph.add_node("source", node_type=NodeType.SOURCE, plugin_name="csv")
     graph.add_node("gate", node_type=NodeType.GATE, plugin_name="route")
-    graph.add_node("expand", node_type=NodeType.TRANSFORM, plugin_name="split")
+    graph.add_node("expand", node_type=NodeType.TRANSFORM, plugin_name=expand_plugin)
     graph.add_node("collect", node_type=NodeType.COLLECTOR, plugin_name="collect")
     graph.add_node("coalesce", node_type=NodeType.COALESCE, plugin_name="coalesce")
     graph.add_node("read", node_type=NodeType.TRANSFORM, plugin_name="blob_text_expand", config={"blob_ref_field": "blob_ref"})
@@ -298,6 +300,37 @@ class SourcePublicationCases:
             evidence = [json.loads(item.evidence_json) for item in conn.execute(_REFUSALS)]
         assert sorted(item["failure"] for item in evidence) == ["invalid_blob_ref", "unregistered_payload"]
         assert "wrong-format" not in str(evidence)
+
+    @pytest.mark.parametrize(
+        "ref,error",
+        [("wrong-format", PayloadDependencyError), (_REF, PayloadUnregisteredError)],
+        ids=["malformed", "unregistered"],
+    )
+    def test_reference_that_a_producer_wrote_is_never_a_row_refusal(
+        self, ledger_db: LandscapeDB, tmp_path: Path, ref: str, error: type[Exception]
+    ) -> None:
+        """A fetch step stored these bytes itself, so a bad reference in its output is damaged evidence."""
+        factory, _, leader = _factory(ledger_db, tmp_path, expand_plugin="blob_fetch")
+        _source(factory, leader, "n/a", scheduled=False)
+        with ledger_db.read_only_connection() as conn:
+            before = conn.execute(_REFUSALS).all()
+        with pytest.raises(error):
+            factory.data_flow.expand_token(
+                TokenRef(token_id="first", run_id=leader.run_id),
+                "row",
+                [{"blob_ref": ref}],
+                member_token=leader.membership,
+                node_id="expand",
+                output_contract=SchemaContract(mode="OBSERVED", fields=(), locked=True),
+                step_in_pipeline=2,
+            )
+        with ledger_db.read_only_connection() as conn:
+            assert conn.execute(_REFUSALS).all() == before
+            assert conn.execute(select(tokens_table.c.token_id)).scalar_one() == "first"
+            rejected = conn.execute(
+                select(payload_audit_events_table).where(payload_audit_events_table.c.operation_id.startswith("reject:"))
+            ).all()
+        assert len(rejected) == (error is PayloadDependencyError)
 
     def test_runnable_source_cannot_be_recorded_using_a_payload_free_repository(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         _, _, leader = _factory(ledger_db, tmp_path)

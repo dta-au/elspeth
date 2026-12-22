@@ -17,7 +17,13 @@ from sqlalchemy import select
 from elspeth.contracts import Determinism, NodeType
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken, mint_worker_id
 from elspeth.contracts.errors import AuditIntegrityError, RunLeadershipLostError
-from elspeth.contracts.payload_identity import PayloadAssociation, PayloadAuthorityError, PayloadPublicationError
+from elspeth.contracts.payload_identity import (
+    PayloadAssociation,
+    PayloadAttemptError,
+    PayloadAuthorityError,
+    PayloadPublicationError,
+    PayloadUnregisteredError,
+)
 from elspeth.contracts.scheduler import BarrierEmission, TokenWorkItem, TokenWorkStatus
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
@@ -33,6 +39,7 @@ from elspeth.core.landscape.schema import (
     payload_associations_table,
     payload_attempts_table,
     payload_audit_events_table,
+    payload_digests_table,
     payload_obligations_table,
     payload_publications_table,
     run_coordination_events_table,
@@ -40,6 +47,7 @@ from elspeth.core.landscape.schema import (
 )
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_ledger.publication import PayloadPublicationDiscrepancy
+from elspeth.core.payload_ledger.row_references import require_dependency_roles_on
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from tests.fixtures.landscape import expire_leader_seat, make_factory, member_token_for
 from tests.unit.core.payload_ledger.test_runtime import promoted, staged
@@ -199,6 +207,24 @@ def test_queued_item_keeps_its_refusal_after_the_bytes_are_registered(run: _Run)
     assert _records(run) == [(item.work_item_id, None, None, None, None)]
 
 
+def test_publication_may_lack_only_what_the_run_refused_and_never_carry_more(run: _Run) -> None:
+    refused = sha256(b"never registered").hexdigest()
+    _enqueue(run.scheduler, run.member, ref=refused)
+    declared, unknown, extra = (PayloadAssociation(_ROLE, ref, True) for ref in (_REF, "0" * 64, "1" * 64))
+
+    def matches(ref: str, *published: PayloadAssociation) -> bool:
+        manifest = run.store.dependencies.classify({"blob_ref": ref}, node_id="read")
+        with run.store.db.read_only_connection() as conn:
+            return require_dependency_roles_on(conn, run.store, row_id="row-0", manifest=manifest, published=published)
+
+    assert run.store.dependencies is not None
+    assert matches(_REF, declared)
+    assert matches(refused)
+    assert not matches(unknown.sha256)
+    assert not matches(_REF, declared, extra)
+    assert not matches(refused, extra)
+
+
 def test_unrelated_route_declares_no_reads_and_does_not_adopt_like_named_field(run: _Run) -> None:
     item = _enqueue(run.scheduler, run.member, ref="ordinary data", node="plain")
     assert _records(run) == [(item.work_item_id, None, None, None, None)]
@@ -238,16 +264,49 @@ def test_incomplete_prepared_manifest_cannot_publish_or_commit_an_enqueue(run: _
         assert conn.scalar(select(token_work_items_table.c.work_item_id)) is None
 
 
-def _block(run: _Run, barrier: str = "batch") -> TokenWorkItem:
+def _block(run: _Run, barrier: str = "batch", *, ref: str = _REF) -> TokenWorkItem:
     item = _enqueue(run.scheduler, run.member, claimed=True, node="plain", ref="ordinary data")
     return run.scheduler.mark_blocked(
         member_token=run.member,
         work_item_id=item.work_item_id,
         queue_key=None,
         barrier_key=barrier,
-        row_payload_json=_payload(),
+        row_payload_json=_payload(ref),
         expected_lease_owner=run.member.worker_id,
     )
+
+
+@pytest.mark.parametrize("lost", ["registration", "decision"])
+@pytest.mark.parametrize("step", ["claim", "hold", "rotate"])
+def test_published_item_whose_evidence_is_lost_is_damage(run: _Run, step: str, lost: str) -> None:
+    """The item's references were decided when it was published. Losing that evidence is never a new decision."""
+    ref = _REF if lost == "registration" else sha256(b"never registered").hexdigest()
+    item = _block(run, ref=ref) if step == "hold" else _enqueue(run.scheduler, run.member, claimed=step == "rotate", ref=ref)
+    if step == "rotate":
+        run.scheduler.mark_failed(member_token=run.member, work_item_id=item.work_item_id, expected_lease_owner=run.member.worker_id)
+    refused = payload_audit_events_table.c.operation_id.startswith("refuse:")
+    with run.store.db.write_connection() as conn:
+        if lost == "registration":
+            conn.exec_driver_sql("DROP TRIGGER trg_payload_digests_update")
+            digest = payload_digests_table.c.sha256 == _REF
+            conn.execute(payload_digests_table.update().where(digest).values(state="DELETED", byte_receipt=None))
+        else:
+            conn.exec_driver_sql("DROP TRIGGER trg_payload_audit_events_delete")
+            assert conn.execute(payload_audit_events_table.delete().where(refused)).rowcount == 1
+    scheduler = run.cold_scheduler()
+    with pytest.raises(PayloadAttemptError) as failure:
+        if step == "claim":
+            scheduler.claim_ready(member_token=run.member, lease_owner=run.member.worker_id, lease_seconds=60)
+        elif step == "rotate":
+            scheduler.leases.requeue_undecided_failed_work(coordination_token=run.leader)
+        else:
+            cold = RunPayloadStore.resume(run.store.db, binding=run.store.binding, token=run.leader, dependencies=run.store.dependencies)
+            SchedulerPayloads(cold).prepare_hold(
+                run_id=run.store.run_id, item_id=item.work_item_id, token_id=item.token_id, barrier_key="batch"
+            )
+    assert (type(failure.value) is PayloadUnregisteredError) == (lost == "decision")
+    with run.store.db.read_only_connection() as conn:
+        assert conn.execute(select(payload_audit_events_table).where(refused)).all() == []
 
 
 def test_blocked_hold_publishes_post_traversal_payload_at_actual_barrier(run: _Run) -> None:
