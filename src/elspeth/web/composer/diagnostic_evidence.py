@@ -581,9 +581,11 @@ def build_private_tool_evidence(
 
     Callers validate existing dispatch hashes before this boundary and stamp
     correlation from their session-operation authority, never caller JSON.
-    No input or credential-derived hashes are persisted by this builder.
-    ``admission`` keeps its arguments hash only when the complete arguments
-    are retained in the same record.
+
+    No hash derived from an input or a credential is persisted beside a value
+    that was redacted, summarised or left out. The arguments hash of
+    ``admission`` is kept only in a record that also holds the complete
+    arguments; every other record names the admission by its reference.
     """
     arguments = _canonical_payload(arguments_canonical, tool_name=tool_name, additional_fields=additional_credential_fields)
     if error_category in {"wire_json_invalid", "wire_json_bounds", "canonicalization"}:

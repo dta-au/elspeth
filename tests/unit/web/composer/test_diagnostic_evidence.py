@@ -8,9 +8,11 @@ import pytest
 from elspeth.contracts.composer_admission import AdmissionEvidence, AdmissionScope, AdmittedOperation
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json, stable_hash
+from elspeth.web.composer import diagnostic_evidence
 from elspeth.web.composer.diagnostic_evidence import (
     DIAGNOSTIC_EVIDENCE_KIND,
     ComposerDiagnosticEvidence,
+    DiagnosticPayload,
     build_private_tool_evidence,
     diagnostic_evidence_identity,
     is_diagnostic_evidence_envelope,
@@ -65,15 +67,53 @@ def test_private_admission_keeps_the_arguments_hash_beside_complete_arguments() 
     assert ComposerDiagnosticEvidence.from_envelope(evidence.to_envelope(), expected_session_id="session-a") == evidence
 
 
-def test_private_evidence_refuses_an_arguments_hash_that_does_not_match_what_it_keeps() -> None:
+def _incomplete_arguments(disposition: str) -> DiagnosticPayload:
+    if disposition == "filtered":
+        return build({"api_key": "private-value"}).arguments
+    return DiagnosticPayload(disposition, "json", None, None, ("not_recorded",) if disposition == "unavailable" else ())
+
+
+@pytest.mark.parametrize("disposition", sorted(diagnostic_evidence._DISPOSITIONS - {"retained"}))
+def test_no_record_keeps_an_arguments_hash_without_the_complete_arguments(disposition: str) -> None:
+    """Every writer constructs this record, and every reader restores it, so its own check covers them all."""
     operation = _operation()
-    complete = AdmissionEvidence(operation.reference, operation.arguments_hash, operation.scope)
-    for evidence, admission in (
-        (build({"api_key": "private-value"}, admission=operation), complete),
-        (build({"name": "kept"}, admission=operation), replace(complete, arguments_hash=None)),
-    ):
-        with pytest.raises(AuditIntegrityError, match="does not match the arguments"):
-            replace(evidence, admission=admission)
+    complete = build({"name": "kept"}, admission=operation)
+    assert complete.admission is not None and complete.admission.arguments_hash == operation.arguments_hash
+    incomplete = _incomplete_arguments(disposition)
+    assert incomplete.disposition == disposition
+    with pytest.raises(AuditIntegrityError, match="does not match the arguments"):
+        replace(complete, arguments=incomplete)
+    allowed = replace(complete, arguments=incomplete, admission=replace(complete.admission, arguments_hash=None))
+    envelope = allowed.to_envelope()
+    envelope["evidence"]["admission"]["arguments_hash"] = operation.arguments_hash
+    envelope["evidence_sha256"] = stable_hash(envelope["evidence"])
+    with pytest.raises(AuditIntegrityError, match="does not match the arguments"):
+        ComposerDiagnosticEvidence.from_envelope(envelope, expected_session_id="session-a")
+
+
+def test_a_record_with_the_complete_arguments_must_keep_their_hash() -> None:
+    evidence = build({"name": "kept"}, admission=_operation())
+    assert evidence.admission is not None
+    with pytest.raises(AuditIntegrityError, match="does not match the arguments"):
+        replace(evidence, admission=replace(evidence.admission, arguments_hash=None))
+
+
+@pytest.mark.parametrize("arguments", [None, '{"_canonicalization_error":"ValueError"}'], ids=["not-recorded", "sentinel"])
+def test_the_builder_drops_the_arguments_hash_when_it_cannot_keep_the_arguments(arguments: str | None) -> None:
+    operation = _operation()
+    evidence = build_private_tool_evidence(
+        session_id="session-a",
+        operation_id="operation-a",
+        operation_epoch=1,
+        tool_call_id="call-a",
+        tool_name="add_node",
+        status="success",
+        arguments_canonical=arguments,
+        result_canonical=None,
+        admission=operation,
+    )
+    assert evidence.arguments.disposition == "unavailable"
+    assert evidence.admission == AdmissionEvidence(operation.reference, None, operation.scope)
 
 
 @pytest.mark.parametrize("change", ["old", "missing", "malformed", "type"])

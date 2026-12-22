@@ -170,8 +170,8 @@ class AdmissionEvidenceRecord(TypedDict):
 class AdmissionEvidence:
     """What private evidence keeps of an admission.
 
-    ``arguments_hash`` is present only beside the complete arguments. Evidence
-    that filtered or could not keep them holds the reference and the scope.
+    The evidence record that holds it decides whether ``arguments_hash`` may be
+    present. The reference and the scope always are.
     """
 
     reference: str
