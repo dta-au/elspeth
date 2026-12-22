@@ -218,13 +218,17 @@ class SessionManager:
 
     def mark_damaged(self, session_id: str) -> None:
         """Refuse this session for the life of the manager, and keep its file as evidence."""
-        _validate_session_id(session_id)
-        self._damaged.setdefault(session_id, _damaged_data(session_id))
+        self._refuse(session_id, _damaged_data(session_id))
 
     def mark_events_unwritable(self, session_id: str) -> None:
         """Refuse a session whose event file no longer takes records."""
+        self._refuse(session_id, _unwritable_events(session_id))
+
+    def _refuse(self, session_id: str, reason: str) -> None:
         _validate_session_id(session_id)
-        self._damaged.setdefault(session_id, _unwritable_events(session_id))
+        # The first reason stands, so every refusal of a session reads the same.
+        if session_id not in self._damaged:
+            self._damaged[session_id] = reason
 
     def refusal(self, session_id: str) -> DamagedSessionError | None:
         """Return the refusal of a session marked damaged."""
