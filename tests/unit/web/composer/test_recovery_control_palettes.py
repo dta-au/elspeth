@@ -122,7 +122,9 @@ async def test_primary_recovery_probe_detects_protocol_regressions(defect: str) 
             return [tool for tool in original(dialect) if tool["function"]["name"] != "handoff_to_user"]
 
         mutation = patch.object(service_module, "composer_loop_tool_definitions", side_effect=without_handoff)
-        expected_message = "Provider palette omitted recovery controls"
+        # A control the request did not offer is not a control: the call goes
+        # to ordinary dispatch, which the probe reports first.
+        expected_message = "Recovery reached ordinary dispatch"
     else:
         mutation = patch.object(service_module.ComposerServiceImpl, "_terminal_recovery_result", return_value=None)
         expected_message = "Recovery reached ordinary dispatch"

@@ -62,6 +62,7 @@ from elspeth.web.composer.provider_quota import (
 )
 from elspeth.web.composer.reasoning import apply_reasoning_kwargs
 from elspeth.web.composer.state import CompositionState
+from elspeth.web.composer.tool_offer import ToolOffer
 from elspeth.web.composer.tools.wire_projection import wire_tool_definitions
 from elspeth.web.credential_guard import (
     CredentialMaterialRefused,
@@ -882,10 +883,15 @@ class ProviderGateway:
                 completion,
                 surface="composer_provider_response",
             )
+            # The offer is read from the list this request carried, the same
+            # list the call record below hashes. No dispatcher has another.
+            offer = ToolOffer.from_sent_tools(wire_tools)
+            completion = replace(completion, offer=offer)
             response_metadata = completion.provider_metadata
             from elspeth.web.composer.recovery_controls import RECOVERY_TOOL_NAMES, parse_recovery_tool_batch
 
-            if any(tool.function.name in RECOVERY_TOOL_NAMES for tool in completion.tool_batch.calls):
+            # A recovery control is one only when this request offered it.
+            if any(tool.function.name in RECOVERY_TOOL_NAMES and offer.admits(tool.function.name) for tool in completion.tool_batch.calls):
                 recovery_batch = completion.tool_batch
                 try:
                     completion = replace(completion, recovery_intent=parse_recovery_tool_batch(completion.tool_batch))
@@ -895,16 +901,16 @@ class ProviderGateway:
                         provider_metadata=completion.provider_metadata,
                         rerequest_reason=str(exc),
                     ) from exc
-            recovery_only = bool(wire_tools) and all(tool["function"]["name"] in RECOVERY_TOOL_NAMES for tool in wire_tools)
+            recovery_only = bool(offer.names) and all(name in RECOVERY_TOOL_NAMES for name in offer.names)
             if recovery_only and (
-                any(call.function.name not in RECOVERY_TOOL_NAMES for call in completion.tool_batch.calls)
+                any(not offer.admits(call.function.name) for call in completion.tool_batch.calls)
                 or (not completion.tool_batch.calls and not (completion.message.content or "").strip())
             ):
                 raise _MalformedLLMResponseError(
                     "Reply stage requires text or a terminal recovery control",
                     provider_metadata=completion.provider_metadata,
                 )
-            if not wire_tools and (completion.tool_batch.calls or not (completion.message.content or "").strip()):
+            if not offer.names and (completion.tool_batch.calls or not (completion.message.content or "").strip()):
                 raise _MalformedLLMResponseError(
                     "Reply-only completion must contain text and no tool calls",
                     provider_metadata=completion.provider_metadata,

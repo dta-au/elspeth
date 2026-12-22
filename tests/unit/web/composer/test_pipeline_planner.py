@@ -36,7 +36,7 @@ from litellm.exceptions import Timeout as LiteLLMTimeout
 from sqlalchemy import Connection, func, insert, select
 from sqlalchemy.pool import StaticPool
 
-from elspeth.contracts.composer_audit import ComposerToolInvocation, ToolArgumentErrorCategory
+from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, ToolArgumentErrorCategory
 from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus, ToolContractDialect
 from elspeth.contracts.composer_messages import ComposerMessage, ToolResultMessage, UserMessage, lower_for_provider
@@ -111,6 +111,7 @@ from elspeth.web.composer.state import (
     ValidationEntry,
     ValidationSummary,
 )
+from elspeth.web.composer.tool_offer import ToolOffer
 from elspeth.web.composer.tools._common import ToolContext, ToolResult
 from elspeth.web.composer.tools.generation import explain_validation_code
 from elspeth.web.composer.tools.schema_contract import canonical_set_pipeline_schema
@@ -4347,19 +4348,30 @@ def test_route_destination_feedback_rejects_missing_internal_fact(monkeypatch: p
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tool_name", ["set_pipeline", "hallucinated_tool"])
-async def test_mutation_or_unknown_tool_is_rejected_without_dispatch_or_retry(
+async def test_mutation_or_unknown_tool_is_refused_without_dispatch_and_planning_continues(
     tmp_path: Path,
     tool_context: ToolContext,
     tool_name: str,
 ) -> None:
-    completion = _ScriptedCompletion(_response((tool_name, {})))
+    completion = _ScriptedCompletion(_response((tool_name, {})), _text_response("I cannot propose a change."))
     recorder = BufferingRecorder()
 
-    with pytest.raises(PipelinePlannerError, match="read-only discovery"):
+    with (
+        patch.object(
+            pipeline_planner, "execute_discovery_tool_with_context", wraps=pipeline_planner.execute_discovery_tool_with_context
+        ) as dispatched,
+        pytest.raises(PipelinePlannerError) as caught,
+    ):
         await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder)
 
-    assert recorder.invocations == ()
-    assert len(completion.requests) == 1
+    # The request did not offer the tool: nothing was dispatched, the call is
+    # recorded as refused, and the next request let the model go on.
+    assert caught.value.planner_code is ComposerPlannerCode.DECLINED
+    assert dispatched.call_count == 0
+    (refused,) = recorder.invocations
+    assert refused.tool_name == tool_name and refused.status is ComposerToolStatus.ARG_ERROR
+    assert refused.error_category is ToolArgumentErrorCategory.TOOL_NOT_OFFERED
+    assert len(completion.requests) == 2
 
 
 @pytest.mark.asyncio
@@ -4954,7 +4966,12 @@ def test_planner_rejects_over_budget_tool_json_as_malformed_response(raw_argumen
     )
 
     with pytest.raises(PipelinePlannerError) as caught:
-        _parse_response_tool_calls(response, max_tool_calls=3, dialect=ToolContractDialect.NONE, sent_tool_names=frozenset())
+        _parse_response_tool_calls(
+            response,
+            max_tool_calls=3,
+            dialect=ToolContractDialect.NONE,
+            offer=ToolOffer(("list_sources", "list_sinks", "emit_pipeline_proposal")),
+        )
 
     assert caught.value.code == "malformed_response"
 
@@ -4967,7 +4984,12 @@ def test_planner_rejects_excessive_tool_call_container_before_argument_parsing()
     )
 
     with pytest.raises(PipelinePlannerError, match="tool call") as caught:
-        _parse_response_tool_calls(response, max_tool_calls=3, dialect=ToolContractDialect.NONE, sent_tool_names=frozenset())
+        _parse_response_tool_calls(
+            response,
+            max_tool_calls=3,
+            dialect=ToolContractDialect.NONE,
+            offer=ToolOffer(("list_sources", "list_sinks", "emit_pipeline_proposal")),
+        )
 
     # The cap is the per-turn tool-call budget, not a malformed response
     # (see test_pipeline_planner_protocol_rejections.py for the loop path).
@@ -4991,7 +5013,12 @@ def test_planner_rejects_duplicate_provider_tool_call_ids() -> None:
     )
 
     with pytest.raises(PipelinePlannerError, match="duplicate") as caught:
-        _parse_response_tool_calls(response, max_tool_calls=3, dialect=ToolContractDialect.NONE, sent_tool_names=frozenset())
+        _parse_response_tool_calls(
+            response,
+            max_tool_calls=3,
+            dialect=ToolContractDialect.NONE,
+            offer=ToolOffer(("list_sources", "list_sinks", "emit_pipeline_proposal")),
+        )
 
     assert caught.value.code == "malformed_response"
 
@@ -5007,7 +5034,12 @@ def test_planner_rejects_invalid_provider_tool_call_ids(call_id: str) -> None:
     response = _response_with_call_id(call_id, "list_sources", {})
 
     with pytest.raises(PipelinePlannerError, match="tool call metadata") as caught:
-        _parse_response_tool_calls(response, max_tool_calls=3, dialect=ToolContractDialect.NONE, sent_tool_names=frozenset())
+        _parse_response_tool_calls(
+            response,
+            max_tool_calls=3,
+            dialect=ToolContractDialect.NONE,
+            offer=ToolOffer(("list_sources", "list_sinks", "emit_pipeline_proposal")),
+        )
 
     assert caught.value.code == "malformed_response"
 
@@ -5024,7 +5056,7 @@ def test_planner_rejects_credential_shaped_tool_call_metadata_before_admission(f
             response,
             max_tool_calls=3,
             dialect=ToolContractDialect.NONE,
-            sent_tool_names=frozenset({"get_pipeline_state"}),
+            offer=ToolOffer(("get_pipeline_state",)),
         )
 
     assert caught.value.to_payload()["failure_code"] == "credential_material_rejected"
@@ -5041,7 +5073,12 @@ def test_planner_rejects_blank_provider_tool_names(name: str) -> None:
     )
 
     with pytest.raises(PipelinePlannerError, match="tool call metadata") as caught:
-        _parse_response_tool_calls(response, max_tool_calls=3, dialect=ToolContractDialect.NONE, sent_tool_names=frozenset())
+        _parse_response_tool_calls(
+            response,
+            max_tool_calls=3,
+            dialect=ToolContractDialect.NONE,
+            offer=ToolOffer(("list_sources", "list_sinks", "emit_pipeline_proposal")),
+        )
 
     assert caught.value.code == "malformed_response"
 
@@ -5063,7 +5100,12 @@ def test_planner_preserves_valid_distinct_provider_tool_call_order() -> None:
         usage=_planner_usage(),
     )
 
-    _message, calls = _parse_response_tool_calls(response, max_tool_calls=3, dialect=ToolContractDialect.NONE, sent_tool_names=frozenset())
+    _message, calls = _parse_response_tool_calls(
+        response,
+        max_tool_calls=3,
+        dialect=ToolContractDialect.NONE,
+        offer=ToolOffer(("list_sources", "list_sinks", "emit_pipeline_proposal")),
+    )
 
     assert len(signed_call_id) > 256
     assert [call.call_id for call in calls] == [signed_call_id, "second"]
@@ -8306,36 +8348,38 @@ async def test_escape_hatch_internal_finalizer_failure_records_internal_error_be
 
 
 @pytest.mark.asyncio
-async def test_escape_hatch_undeclared_tool_records_guard_classification_before_original_exhaustion(
+async def test_escape_hatch_refuses_an_undeclared_tool_and_the_senior_turn_continues(
     tmp_path: Path,
     tool_context: ToolContext,
 ) -> None:
     completion = _ScriptedCompletion(
         _response(("emit_pipeline_proposal", {"pipeline": _invalid_pipeline(tmp_path)})),
         _response(("invented_hatch_tool", {})),
+        _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})),
     )
     recorder = BufferingRecorder()
 
-    with pytest.raises(PipelinePlannerError) as caught:
-        await _plan(
-            tmp_path=tmp_path,
-            tool_context=tool_context,
-            completion=completion,
-            recorder=recorder,
-            repair_budget=0,
-            model_overrides={
-                "escape_hatch_model": "openrouter/advisor-under-test",
-                "escape_hatch_provider": "openrouter",
-            },
-        )
+    proposal = await _plan(
+        tmp_path=tmp_path,
+        tool_context=tool_context,
+        completion=completion,
+        recorder=recorder,
+        repair_budget=0,
+        model_overrides={
+            "escape_hatch_model": "openrouter/advisor-under-test",
+            "escape_hatch_provider": "openrouter",
+        },
+    )
 
-    assert caught.value.code == "repair_exhausted"
-    hatch_attempt = recorder.planner_attempts[-1]
-    assert hatch_attempt.phase is ComposerPlannerAttemptPhase.HATCH
-    assert hatch_attempt.outcome is ComposerPlannerAttemptOutcome.GUARD_FIRED
-    assert hatch_attempt.planner_code is ComposerPlannerCode.DISCOVERY_ONLY
-    assert hatch_attempt.selected_tools == ("undeclared_tool",)
-    assert hatch_attempt.led_to is ComposerPlannerAttemptLedTo.TERMINAL
+    assert deep_thaw(proposal.proposal.pipeline) == _pipeline(tmp_path)
+    assert [request["model"] for request in completion.requests[1:]] == ["openrouter/advisor-under-test"] * 2
+    (refused,) = recorder.invocations
+    assert refused.tool_name == "invented_hatch_tool" and refused.status is ComposerToolStatus.ARG_ERROR
+    assert refused.error_category is ToolArgumentErrorCategory.TOOL_NOT_OFFERED
+    refused_attempt = recorder.planner_attempts[1]
+    assert refused_attempt.selected_tools == ("undeclared_tool",)
+    assert refused_attempt.planner_code is None
+    assert refused_attempt.led_to is ComposerPlannerAttemptLedTo.CONTINUE
 
 
 @pytest.mark.asyncio

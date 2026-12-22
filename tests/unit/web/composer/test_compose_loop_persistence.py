@@ -3073,12 +3073,19 @@ async def test_step2_unknown_tool_display_is_redacted_and_visible_evidence_retai
 
     assert len(result.persisted_assistant_tool_calls) == 1
     persisted_call = result.persisted_assistant_tool_calls[0]
-    assert json.loads(persisted_call["function"]["arguments"]) == {"_redaction_status": "unknown_tool"}
+    # The request did not offer the name, so the call is stored as a refused
+    # argument error: its arguments are counted, never kept.
+    assert json.loads(persisted_call["function"]["arguments"]) == {
+        "_redaction_status": "invalid_tool_arguments",
+        "error_class": "ToolArgumentError",
+        "field_count": 1,
+    }
     persisted_content = json.loads(result.persisted_tool_row_content[0])
     assert persisted_content == {
-        "_redaction_status": "unknown_tool",
-        "success": False,
-        "data": {"error": "Unknown tool"},
+        "_redaction_status": "arg_error",
+        "error_category": "tool_not_offered",
+        "error_class": "ToolArgumentError",
+        "error_message": "<redacted-arg-error-message>",
     }
 
     sessions_service = composer_service_with_real_sessions._sessions_service  # type: ignore[attr-defined]
@@ -3116,7 +3123,7 @@ async def test_step2_unknown_tool_display_is_redacted_and_visible_evidence_retai
     assert canary_value not in durable_blob
     assert canary_key not in result_blob
     assert canary_value not in result_blob
-    assert "Unknown tool" in durable_blob
+    assert "tool_not_offered" in durable_blob
 
 
 @pytest.mark.asyncio

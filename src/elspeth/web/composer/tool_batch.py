@@ -152,6 +152,7 @@ from elspeth.web.composer.tool_error_payloads import (
 from elspeth.web.composer.tool_error_payloads import (
     arg_error_payload as _arg_error_payload,
 )
+from elspeth.web.composer.tool_offer import TOOL_NOT_OFFERED_ERROR
 from elspeth.web.composer.tools import (
     RuntimePreflight,
     ToolContext,
@@ -1057,11 +1058,12 @@ async def run_tool_batch(
     last_validation = acc.last_validation
     last_runtime_preflight = acc.last_runtime_preflight
     advisor_calls_used = acc.advisor_calls_used
-    from elspeth.web.composer.provider_gateway import composer_loop_tool_definitions
-
-    offered_tools = frozenset(tool["function"]["name"] for tool in composer_loop_tool_definitions(ctx.tool_contract_dialect))
-
     completion = call_model.completion
+    # The offer of the request this completion answers. It alone decides
+    # which of the calls below may run.
+    offer = completion.offer
+    if offer is None:
+        raise AuditIntegrityError("A tool batch cannot be dispatched without the offer of its provider request")
     assistant_message = completion.message
     raw_assistant_content = assistant_message.content
     assistant_tool_calls = completion.tool_batch.calls
@@ -1202,8 +1204,14 @@ async def run_tool_batch(
         private_authorings_by_call[tool_call.id] = PrivateToolAuthoring(tool_call.id, tool_name, None, None, private_raw_arguments)
         recorder.record_private_tool_authoring(private_authorings_by_call[tool_call.id])
         unknown_audit_arguments: dict[str, Any] | None = None
-        if tool_name not in MANIFEST:
-            if is_discovery_tool(tool_name) or is_mutation_tool(tool_name) or is_session_aware_tool(tool_name):
+        offer_refusal: ToolArgumentError | None = None
+        try:
+            offer.require(tool_name)
+        except ToolArgumentError as not_offered:
+            offer_refusal = not_offered
+        tool_offered = offer_refusal is None
+        if tool_name not in MANIFEST or not tool_offered:
+            if tool_offered and (is_discovery_tool(tool_name) or is_mutation_tool(tool_name) or is_session_aware_tool(tool_name)):
                 raise AuditIntegrityError(f"Registered composer tool {tool_name!r} is missing from the redaction manifest")
             unknown_audit_arguments = cast(
                 dict[str, Any],
@@ -1220,14 +1228,13 @@ async def run_tool_batch(
                 dialect=ctx.tool_contract_dialect,
                 semantic=False,
             )
-        # The loop always sends every tool of the dialect's W, so the sent set
-        # is exactly its keys. A name outside it (hallucinated or unknown) is
-        # never decoded (D17): its arguments flow on as today, with no facts.
-        sent_wire_tools = _WIRE_TOOL_DEFS[ctx.tool_contract_dialect]
-        tool_was_sent = tool_name in sent_wire_tools
+        # The request's offer decides. A name outside it is refused below,
+        # before its arguments are decoded (D17), and carries no wire facts.
+        wire_tools = _WIRE_TOOL_DEFS[ctx.tool_contract_dialect]
+        tool_was_sent = offer.admits(tool_name) and tool_name in wire_tools
         call_wire_facts = _CallWireFacts()
         if tool_was_sent and ctx.tool_contract_dialect is ToolContractDialect.OPENAI_STRICT:
-            call_wire_facts.strict_sent = sent_wire_tools[tool_name].strict_capable
+            call_wire_facts.strict_sent = wire_tools[tool_name].strict_capable
 
         def _append_tool_outcome(
             *,
@@ -1257,6 +1264,48 @@ async def run_tool_batch(
                     wire_conformant=_wire.wire_conformant,
                 )
             )
+
+        if offer_refusal is not None:
+            # Refused before decoding, schema, cache, preview or dispatch. The
+            # other calls of this response keep their own rules.
+            offer_payload = offer.refusal_payload()
+            audit = begin_dispatch(
+                tool_call.id,
+                tool_name,
+                cast(dict[str, Any], unknown_audit_arguments),
+                version_before=state.version,
+                actor=actor,
+                strict_sent=None,
+                wire_conformant=None,
+            )
+            recorder.record(
+                finish_arg_error(
+                    audit,
+                    error_class=type(offer_refusal).__name__,
+                    error_category=offer_refusal.category,
+                    error_message=TOOL_NOT_OFFERED_ERROR,
+                    error_payload=offer_payload,
+                )
+            )
+            _append_tool_outcome(
+                response=None,
+                error_class=type(offer_refusal).__name__,
+                error_category=offer_refusal.category,
+                error_message=TOOL_NOT_OFFERED_ERROR,
+                post_version=state.version,
+            )
+            tool_feedback_json = json.dumps(offer_payload)
+            llm_messages.append(
+                ToolResultMessage(
+                    tool_call.id,
+                    tool_feedback_json,
+                    json_content_parts(tool_feedback_json),
+                    ToolResultOrigin(tool_name, ToolResultVariant.ARGUMENT_ERROR),
+                )
+            )
+            turn_has_discovery = True
+            all_cache_hits = False
+            continue
 
         if mixed_abandonment_batch:
             detail = "cannot_complete must be the only tool call in its batch; every call in this batch was refused before effects."
@@ -1515,7 +1564,7 @@ async def run_tool_batch(
                     strict_sent=call_wire_facts.strict_sent,
                     wire_conformant=call_wire_facts.wire_conformant,
                 )
-                error_payload = _arg_error_payload(envelope_rejection, tool_name, wire_tool=sent_wire_tools[tool_name])
+                error_payload = _arg_error_payload(envelope_rejection, tool_name, wire_tool=wire_tools[tool_name])
                 envelope_error = error_payload["error"]
                 recorder.record(
                     finish_arg_error(
@@ -1765,7 +1814,7 @@ async def run_tool_batch(
                 # Reach the same audited error path as an uncached dispatch.
                 preproposal_exception = exc
             if capture.operation is not None and prepared_discovery is not None:
-                cache_key = _make_cache_key(capture.operation, offered_tools)
+                cache_key = _make_cache_key(capture.operation, offer.name_set)
             if cache_key is not None and cache_key in discovery_cache:
                 # Cache hit — return cached result, no budget charge.
                 # Audit-recorded with cache_hit=True so the trail

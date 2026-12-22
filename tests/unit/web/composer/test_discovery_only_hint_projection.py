@@ -50,6 +50,7 @@ from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.composer.stored_tool_invocation import EarlierReleaseStoredToolInvocationError
+from elspeth.web.composer.tool_offer import ToolOffer
 from elspeth.web.composer.tools._generation_schema_response import (
     PLUGIN_SCHEMA_RESPONSE_CONTRACT,
     SchemaSecretRequirement,
@@ -58,7 +59,7 @@ from elspeth.web.composer.tools._generation_schema_response import (
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.interpretation_state import EarlierReleaseStoredDataError
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
-from tests.unit.web.composer._helpers import _empty_state, _make_llm_response, _make_settings
+from tests.unit.web.composer._helpers import _empty_state, _make_llm_response, _make_settings, with_loop_offer
 
 
 def _origin(name: str, variant: ToolResultVariant = ToolResultVariant.COMPLETED) -> ToolResultOrigin:
@@ -275,7 +276,7 @@ async def tool_call_replays(tmp_path: Path) -> list[AssistantMessage]:
         response.choices[0].message.__dict__["thinking_blocks"] = blocks
         messages: list[ComposerMessage] = []
         await service._dispatch_tool_batch(
-            call_model=_CallModelOutcome(_admit_composer_llm_completion(response)),
+            call_model=_CallModelOutcome(with_loop_offer(_admit_composer_llm_completion(response))),
             state=state,
             last_validation=None,
             last_runtime_preflight=None,
@@ -311,7 +312,7 @@ async def tool_call_replays(tmp_path: Path) -> list[AssistantMessage]:
         response,
         max_tool_calls=2,
         dialect=ToolContractDialect.OPENAI_STRICT,
-        sent_tool_names=frozenset({"list_sources", "list_sinks"}),
+        offer=ToolOffer(("list_sources", "list_sinks")),
     )
     assert calls[0].wire_error is None
     assert calls[1].wire_error is not None

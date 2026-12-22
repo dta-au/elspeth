@@ -24,6 +24,7 @@ from elspeth.web.composer.tools.sessions import _SESSION_AWARE_TOOL_HANDLERS
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from tests.helpers.tool_calls import admit_stand_in
+from tests.unit.web.composer._helpers import with_loop_offer
 from tests.unit.web.execution.test_validation_complaint_triage import complaint_settings, complaint_triage_state
 
 from .conftest import _fake_llm_response
@@ -149,7 +150,7 @@ async def test_mutation_feedback_checks_real_graph_while_reviews_pending(
     )
     messages: list[ComposerMessage] = []
     dispatch, _ = await service._dispatch_tool_batch(
-        call_model=_CallModelOutcome(completion=completion),
+        call_model=_CallModelOutcome(completion=with_loop_offer(completion)),
         state=state,
         last_validation=None,
         last_runtime_preflight=None,

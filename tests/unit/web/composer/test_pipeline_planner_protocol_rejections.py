@@ -50,6 +50,7 @@ from elspeth.web.composer.pipeline_planner import (
 )
 from elspeth.web.composer.prompt_guard import PromptGuardMount, PromptGuardRefused
 from elspeth.web.composer.protocol import ComposerAdmissionRefused
+from elspeth.web.composer.tool_offer import ToolOffer
 from elspeth.web.composer.tools._common import ToolContext
 from elspeth.web.composer.turn_effects import TurnEvidence
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
@@ -124,7 +125,12 @@ def test_parser_classifies_over_cap_batch_as_tool_calls_exhausted() -> None:
     response = _four_discovery_calls()
 
     with pytest.raises(PipelinePlannerError, match="per-turn tool call limit") as caught:
-        _parse_response_tool_calls(response, max_tool_calls=3, dialect=ToolContractDialect.NONE, sent_tool_names=frozenset())
+        _parse_response_tool_calls(
+            response,
+            max_tool_calls=3,
+            dialect=ToolContractDialect.NONE,
+            offer=ToolOffer(("list_sources", "list_sinks", "emit_pipeline_proposal")),
+        )
 
     assert caught.value.code == "tool_calls_exhausted"
 
@@ -665,7 +671,10 @@ def _tool_turn_with_content(content: object) -> _Response:
 @pytest.mark.parametrize("content", [None, "Inspect inputs.", ("Inspect inputs.", "Then inspect outputs.")])
 def test_planner_accepts_replayable_tool_turn_content(content: str | tuple[str, ...] | None) -> None:
     message, calls = _parse_response_tool_calls(
-        _tool_turn_with_content(content), max_tool_calls=1, dialect=ToolContractDialect.NONE, sent_tool_names=frozenset()
+        _tool_turn_with_content(content),
+        max_tool_calls=1,
+        dialect=ToolContractDialect.NONE,
+        offer=ToolOffer(("list_sources", "list_sinks", "emit_pipeline_proposal")),
     )
     replay = pipeline_planner._assistant_tool_calls_message(message, calls)
     assert lower_for_provider([replay]).messages[0]["content"] == content
@@ -828,14 +837,17 @@ def test_malformed_tool_turn_content_is_rejected_at_parse_time() -> None:
             _tool_turn_with_content((_UNADMITTED_MODEL_TEXT, 1)),
             max_tool_calls=1,
             dialect=ToolContractDialect.NONE,
-            sent_tool_names=frozenset(),
+            offer=ToolOffer(("list_sources", "list_sinks", "emit_pipeline_proposal")),
         )
     assert caught.value.planner_code is ComposerPlannerCode.MALFORMED_RESPONSE
 
 
 def test_planner_replay_snapshots_native_thinking_in_provider_order() -> None:
     message, calls = _parse_response_tool_calls(
-        _response(("list_sources", {})), max_tool_calls=1, dialect=ToolContractDialect.NONE, sent_tool_names=frozenset()
+        _response(("list_sources", {})),
+        max_tool_calls=1,
+        dialect=ToolContractDialect.NONE,
+        offer=ToolOffer(("list_sources", "list_sinks", "emit_pipeline_proposal")),
     )
     blocks = [
         {"signature": "opaque-signature", "type": "thinking", "thinking": "First check inputs."},
@@ -857,7 +869,7 @@ def test_planner_replay_keeps_valid_sibling_arguments_at_original_index() -> Non
         response,
         max_tool_calls=2,
         dialect=ToolContractDialect.OPENAI_STRICT,
-        sent_tool_names=frozenset({"list_sources", "list_sinks"}),
+        offer=ToolOffer(("list_sources", "list_sinks")),
     )
     replay = pipeline_planner._assistant_tool_calls_message(message, calls, thinking_blocks=[])
 

@@ -232,6 +232,7 @@ from elspeth.web.composer.state import (
 )
 from elspeth.web.composer.tool_admission import AdmissionCapture, admit_intercepted
 from elspeth.web.composer.tool_error_payloads import INVALID_TOOL_ARGUMENTS_REDACTION_STATUS, argument_refusal_body
+from elspeth.web.composer.tool_offer import TOOL_NOT_OFFERED_CODE, ToolOffer
 from elspeth.web.composer.tools._common import (
     _FULL_STATE_COMPONENT_ALIAS_SET,
     COMPONENTS_WITHHELD_KEY,
@@ -1734,6 +1735,8 @@ class _PlannerModelReply:
     message: AssistantMessage
     calls: tuple[_ParsedToolCall, ...]
     audit: ComposerLLMCall
+    # The tool list of the request that produced ``calls``.
+    offer: ToolOffer
     delivery: BlobDeliveryAttempt | None
     recovery_intent: GraphRecoveryIntent | None
     protocol_refusal: PipelinePlannerError | None
@@ -1987,20 +1990,20 @@ def _parse_response_tool_calls(
     max_tool_calls: int,
     allow_text: bool = False,
     dialect: ToolContractDialect,
-    sent_tool_names: frozenset[str],
+    offer: ToolOffer,
 ) -> tuple[AssistantMessage, tuple[_ParsedToolCall, ...]]:
     """Parse one planner response into its tool calls.
 
-    Each non-terminal call whose name is in ``sent_tool_names`` (the tools
-    sent on this call, stamped for ``dialect``) is decoded with
+    ``offer`` is the tool list of the request this response answers, stamped
+    for ``dialect``. Each non-terminal call it admits is decoded with
     :func:`~elspeth.web.composer.tools.wire_projection.decode_wire_arguments`
     before :class:`_ParsedToolCall` is built, so attempted-request telemetry
     and dispatch see the decoded arguments. Disclosure credit uses the
     handler's bound projection. Decoder rejections retain a ``wire_error`` instead:
-    they supply no information and never reach tool execution. Any other name
-    keeps its arguments unchanged with no
-    wire facts (D17): the palette is not enforced at dispatch, so decode
-    must not touch a W that was never sent. Both keywords are required
+    they supply no information and never reach tool execution. A call the
+    offer does not admit retains the offer's refusal as its ``wire_error`` in
+    the same way: its arguments are not decoded (D17), it has no wire facts,
+    and it never reaches tool execution. Both keywords are required
     (D10): a defaulted form would be a second path that decodes nothing.
     """
     choices = _provider_field(response, "choices")
@@ -2056,7 +2059,9 @@ def _parse_response_tool_calls(
         strict_sent: bool | None = None
         wire_conformant: bool | None = None
         wire_error: ToolArgumentError | None = None
-        if name != _TERMINAL_TOOL_NAME and name not in PLANNER_RECOVERY_TOOL_NAMES and name in sent_tool_names:
+        if not offer.admits(name):
+            wire_error = offer.refusal()
+        elif name != _TERMINAL_TOOL_NAME and name not in PLANNER_RECOVERY_TOOL_NAMES:
             if dialect == ToolContractDialect.OPENAI_STRICT:
                 strict_sent = _WIRE_TOOL_DEFS[dialect][name].strict_capable
             try:
@@ -3986,6 +3991,11 @@ async def _plan_pipeline_inner(
             raise AuditIntegrityError("planner call input snapshot must be an exact object")
         marked_messages = cast(list[dict[str, Any]], call_input_snapshot["messages"])
         marked_tools = cast(list[dict[str, Any]], call_input_snapshot["tools"])
+        # The offer is read from the list this request carries. It decides
+        # which calls of the answer may run.
+        offer = ToolOffer.from_sent_tools(marked_tools)
+        if not all(offer.admits(name) for name in (_TERMINAL_TOOL_NAME, *PLANNER_RECOVERY_TOOL_NAMES)):
+            raise AuditIntegrityError("planner tool list lacks its proposal or recovery tools")
         transport_messages = guard_evidence.for_transport(marked_messages)
         advisor_content = (
             tuple(
@@ -4536,7 +4546,7 @@ async def _plan_pipeline_inner(
                     allow_text=allow_text_reply
                     and (call.finish_reason is not None or call.completion_tokens < budget_policy.max_completion_tokens),
                     dialect=effective_dialect,
-                    sent_tool_names=frozenset(tool["function"]["name"] for tool in active_tools),
+                    offer=offer,
                 )
             except CredentialMaterialRefused as exc:
                 refused_call = replace(
@@ -4617,6 +4627,7 @@ async def _plan_pipeline_inner(
                 message=message,
                 calls=calls,
                 audit=call,
+                offer=offer,
                 delivery=delivery,
                 recovery_intent=recovery_intent,
                 protocol_refusal=protocol_refusal,
@@ -5407,7 +5418,9 @@ async def _plan_pipeline_inner(
             )
             return accepted_plan
 
-        if any(call.name not in _PLANNER_DISCOVERY_TOOL_NAME_SET for call in calls):
+        # A call outside the offer is refused on its own below. An offered
+        # tool that is not read-only discovery still ends planning.
+        if any(reply.offer.admits(call.name) and call.name not in _PLANNER_DISCOVERY_TOOL_NAME_SET for call in calls):
             trail.finish_attempt(
                 ComposerPlannerAttemptPhase.HATCH if is_hatch_turn else ComposerPlannerAttemptPhase.DISCOVERY,
                 ComposerPlannerAttemptOutcome.GUARD_FIRED,
@@ -5461,6 +5474,7 @@ async def _plan_pipeline_inner(
             wire_dialect: ToolContractDialect = (
                 model_config.escape_hatch_tool_contract_dialect if is_hatch_turn else model_config.tool_contract_dialect
             ),
+            offer: ToolOffer = reply.offer,
         ) -> tuple[_ParsedToolCall, AdmittedDiscoveryResult | ArgumentErrorResponse, str, AdmittedArguments | None]:
             since_start = call.name == "get_pipeline_state" and "since_start" in call.arguments and call.arguments["since_start"] is True
             discovery_context = (
@@ -5526,6 +5540,9 @@ async def _plan_pipeline_inner(
 
             def capture_rejection(exc: ToolArgumentError) -> dict[str, JsonValue]:
                 nonlocal rejection
+                if exc.code == TOOL_NOT_OFFERED_CODE:
+                    rejection = ArgumentErrorResponse(offer.refusal_payload())
+                    return rejection.to_wire()
                 wire_tool = _WIRE_TOOL_DEFS[wire_dialect][call.name] if call.wire_error is not None else None
                 rejection = argument_error_response(exc, call.name, wire_tool=wire_tool)
                 return rejection.to_wire()

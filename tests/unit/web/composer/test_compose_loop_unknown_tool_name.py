@@ -1,8 +1,8 @@
 """Compose-loop unknown-tool-name routing and Phase 3 call-order pins.
 
 Spec §4.2.6 / §5.7.5: an LLM-hallucinated tool name is Tier-3 input.
-The dispatcher returns a refusal ToolResult. The compose loop records
-FAILED with the refusal result and continues.
+The request did not offer the name, so the compose loop refuses the call
+before dispatch, records the refusal as an argument error and continues.
 
 Closes plan-review M7 / W3 (Tier-3 quarantine, not Tier-1 crash) and
 rev-3 M2 (Phase 3 call-order precondition).
@@ -24,7 +24,7 @@ from uuid import UUID
 
 import pytest
 
-from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus
+from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, ToolArgumentErrorCategory
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.canonical import canonical_json
 from elspeth.web.catalog.protocol import CatalogService
@@ -218,7 +218,8 @@ class TestUnknownToolNameComposeLoopAuditShape:
     """Pin the exact audit shape produced when the LLM emits a hallucinated
     tool name through the full compose-loop production code path.
 
-    A completed refusal is FAILED, not ARG_ERROR, and retains its result.
+    The refusal is an ARG_ERROR in the ``tool_not_offered`` category. Its
+    answer lists the tools of the request and never repeats the received name.
     """
 
     @pytest.mark.asyncio
@@ -226,12 +227,11 @@ class TestUnknownToolNameComposeLoopAuditShape:
         """Drive the compose loop with a hallucinated tool name; pin the audit shape.
 
         Asserts:
-        1. The invocation records FAILED, not an argument error.
-        2. The invocation does not carry an exception class.
+        1. The invocation records ARG_ERROR in the ``tool_not_offered`` category.
+        2. The dispatcher is never reached.
         3. The retained result has ``success=False``.
-        4. ``payload["data"]["error"]`` contains the literal substring
-           ``"Unknown tool: this_tool_does_not_exist"`` — the error message
-           produced by ``_failure_result`` at ``tools.py:5731``.
+        4. The answer carries the closed code and the offered names, and
+           does not repeat the received name.
         5. The compose loop continues after the unknown-tool-call turn,
             then its concrete clarification question passes the real independent
             END review without inventing a composition-mutation retry.
@@ -356,7 +356,12 @@ class TestUnknownToolNameComposeLoopAuditShape:
             assert len(provider_messages) <= 2, "Only the unknown tool and its concrete clarification are supplied"
             return next(responses)
 
-        with patch("litellm.acompletion", side_effect=scripted_provider) as sdk:
+        from elspeth.web.composer import tool_batch
+
+        with (
+            patch("litellm.acompletion", side_effect=scripted_provider) as sdk,
+            patch.object(tool_batch, "execute_tool", wraps=tool_batch.execute_tool) as dispatched,
+        ):
             result = await service.compose("Build a pipeline", [], state, session_id=session_id)
 
         # Assert 5: the failed dispatch reaches the next provider call, whose
@@ -378,19 +383,19 @@ class TestUnknownToolNameComposeLoopAuditShape:
         )
         invocation = unknown_invocations[0]
 
-        assert invocation.status is ComposerToolStatus.FAILED
-        assert invocation.error_class is None
+        assert invocation.status is ComposerToolStatus.ARG_ERROR
+        assert invocation.error_category is ToolArgumentErrorCategory.TOOL_NOT_OFFERED
+        assert invocation.version_after is None
+        assert dispatched.call_count == 0
 
-        # Assert 3 + 4: parse result_canonical and check the semantic-failure payload.
+        # Assert 3 + 4: parse result_canonical and check the refusal answer.
         assert invocation.result_canonical is not None
         payload = json.loads(invocation.result_canonical)
-        assert payload["success"] is False, (
-            f"Expected payload['success'] to be False (semantic failure recorded in the payload), got {payload['success']!r}."
-        )
-        assert "data" not in payload
-        rejection = payload["validation"]["errors"][0]
-        assert rejection["component"] == "rejected_mutation"
-        assert "Unknown tool: this_tool_does_not_exist" in rejection["message"]
+        assert set(payload) == {"success", "error_code", "error", "repair_instruction"}
+        assert payload["success"] is False and payload["error_code"] == "tool_not_offered"
+        assert "set_pipeline" in payload["repair_instruction"]
+        assert "this_tool_does_not_exist" not in invocation.result_canonical
+        assert json.loads(invocation.arguments_canonical) == {"_redaction_status": "unknown_tool"}
         stored = await service._require_sessions_service().get_messages(UUID(session_id), limit=None)
         passes = [
             row.tool_calls[0]["pass"]

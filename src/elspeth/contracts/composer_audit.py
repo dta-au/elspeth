@@ -248,6 +248,11 @@ class ToolArgumentErrorCategory(StrEnum):
                             grammar expresses (length, ``not``, ...).
     MODEL_VALIDATION      — the pydantic arguments model rejected them.
 
+    Call stage — the call itself was refused before its arguments were read:
+
+    TOOL_NOT_OFFERED   — the tool was not in the list sent with the request
+                         that this call answers.
+
     Value stage — the arguments were well-formed but not acceptable:
 
     PROMPT_BUDGET                      — advisor prompt-size cap.
@@ -276,6 +281,7 @@ class ToolArgumentErrorCategory(StrEnum):
     RATE_CAP_PER_TERM = "rate_cap_per_term"
     SEMANTIC_RULE = "semantic_rule"
     CREDENTIAL_MATERIAL = "credential_material"
+    TOOL_NOT_OFFERED = "tool_not_offered"
 
 
 @dataclass(frozen=True, slots=True)

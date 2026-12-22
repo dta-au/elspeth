@@ -1,0 +1,399 @@
+"""A tool call runs only when its tool was in the list sent with its provider request."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+
+from elspeth.contracts.composer_audit import ComposerToolStatus, ToolArgumentErrorCategory
+from elspeth.contracts.composer_llm_audit import ToolContractDialect
+from elspeth.contracts.composer_messages import UserMessage
+from elspeth.contracts.composer_planner_audit import ComposerPlannerCode
+from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.web.composer import pipeline_planner, tool_batch
+from elspeth.web.composer import service as service_module
+from elspeth.web.composer.audit import BufferingRecorder
+from elspeth.web.composer.capability_skill import PLANNER_DISCOVERY_TOOL_NAMES
+from elspeth.web.composer.provider_gateway import (
+    _admit_composer_llm_completion,
+    _MalformedLLMResponseError,
+    composer_loop_tool_definitions,
+)
+from elspeth.web.composer.recovery_controls import recovery_tool_definitions
+from elspeth.web.composer.tool_offer import TOOL_NOT_OFFERED_CODE, TOOL_NOT_OFFERED_ERROR, ToolOffer
+from elspeth.web.composer.tools import ToolContext
+from elspeth.web.dependencies import create_catalog_service
+from tests.unit.web.composer import _helpers as composer_helpers
+from tests.unit.web.composer.test_compose_loop_persistence import _text_response, _tool_batch_response
+from tests.unit.web.composer.test_pipeline_planner import _plan, _response, _response_with_call_id, _ScriptedCompletion
+from tests.unit.web.composer.test_pipeline_planner import _text_response as _planner_text_response
+from tests.unit.web.composer.test_tools import _empty_state
+
+_stub_advisor_end_gate_clean = composer_helpers._stub_advisor_end_gate_clean
+
+_NONE = ToolContractDialect.NONE
+_INVENTED = "this_tool_does_not_exist"
+
+
+def _loop_tools(*, without: frozenset[str] = frozenset()) -> list[dict[str, Any]]:
+    return [tool for tool in composer_loop_tool_definitions(_NONE) if tool["function"]["name"] not in without]
+
+
+def _names(tools: list[dict[str, Any]]) -> tuple[str, ...]:
+    return tuple(tool["function"]["name"] for tool in tools)
+
+
+def _refusal_of(offer: tuple[str, ...]) -> dict[str, object]:
+    return {
+        "success": False,
+        "error_code": TOOL_NOT_OFFERED_CODE,
+        "error": TOOL_NOT_OFFERED_ERROR,
+        "repair_instruction": "Call only a tool offered in this request: " + ", ".join(offer) + ".",
+    }
+
+
+# ---------------------------------------------------------------------------
+# The offer itself
+# ---------------------------------------------------------------------------
+
+
+def test_offer_admits_exactly_the_names_that_were_sent() -> None:
+    offer = ToolOffer.from_sent_tools(_loop_tools(without=frozenset({"list_sources"})))
+
+    assert offer.admits("list_sinks")
+    assert not offer.admits("list_sources")
+    # Exact comparison: no trimming, re-casing or prefix handling.
+    assert not offer.admits("List_Sinks") and not offer.admits(" list_sinks") and not offer.admits("functions.list_sinks")
+    assert not offer.admits(_INVENTED)
+    assert ToolOffer.from_sent_tools(None).names == () == ToolOffer.from_sent_tools([]).names
+
+
+@pytest.mark.parametrize(
+    "tools",
+    [["list_sources"], [{"name": "list_sources"}], [{"function": "list_sources"}], [{"function": {"name": 7}}], [{"function": {}}]],
+)
+def test_a_sent_list_that_cannot_be_read_yields_no_offer(tools: list[object]) -> None:
+    with pytest.raises(AuditIntegrityError, match="does not name its function"):
+        ToolOffer.from_sent_tools(tools)
+
+
+def test_refusal_names_the_offered_tools_and_never_the_name_received() -> None:
+    offer = ToolOffer(("list_sinks", "handoff_to_user"))
+
+    assert offer.refusal_payload() == _refusal_of(("list_sinks", "handoff_to_user"))
+    assert offer.refusal().code == TOOL_NOT_OFFERED_CODE
+    assert offer.refusal().category is ToolArgumentErrorCategory.TOOL_NOT_OFFERED
+    assert ToolOffer(()).refusal_payload()["repair_instruction"] == "No tools are offered in this request. Reply in text."
+
+
+def test_refusal_size_does_not_depend_on_anything_but_the_offer() -> None:
+    names = _names(_loop_tools())
+    payload = ToolOffer(names).refusal_payload()
+
+    assert set(payload) == {"success", "error_code", "error", "repair_instruction"}
+    assert len(json.dumps(payload)) == len(json.dumps(_refusal_of(names))) < 2048
+
+
+def test_offer_refuses_a_malformed_name_list() -> None:
+    with pytest.raises(AuditIntegrityError):
+        ToolOffer(("list_sinks", "list_sinks"))
+    with pytest.raises(AuditIntegrityError):
+        ToolOffer(("",))
+
+
+# ---------------------------------------------------------------------------
+# Freeform loop
+# ---------------------------------------------------------------------------
+
+
+async def _run_loop(
+    calls: list[tuple[str, str, dict[str, Any]]],
+    *,
+    sent: list[dict[str, Any]] | None = None,
+) -> tuple[Any, list[str], list[dict[str, Any]]]:
+    service, session_id = composer_helpers._composer_service_with_session(create_catalog_service(), composer_helpers._make_settings())
+    requests: list[dict[str, Any]] = []
+
+    async def completion(messages: Any, tools: Any, **kwargs: Any) -> Any:
+        requests.append({"messages": messages, "tools": tools})
+        if len(requests) > 1:
+            return _text_response("Which data source should the pipeline use?")
+        return _admit_composer_llm_completion(_tool_batch_response(*calls))
+
+    with (
+        patch.object(service._provider_gateway, "_call_llm", new=completion),
+        patch.object(service_module, "composer_loop_tool_definitions", return_value=sent if sent is not None else _loop_tools()),
+        patch.object(tool_batch, "execute_tool", wraps=tool_batch.execute_tool) as handlers,
+        patch.object(tool_batch, "prepare_cacheable_discovery", wraps=tool_batch.prepare_cacheable_discovery) as cached,
+    ):
+        result = await service._run_one_turn_for_test(session_id=session_id, initial_state=_empty_state())
+    ran = [call.args[0] for call in handlers.call_args_list] + [call.args[0] for call in cached.call_args_list]
+    return result, ran, requests
+
+
+def _tool_feedback(request: dict[str, Any], call_id: str) -> dict[str, object]:
+    rows = [message for message in request["messages"] if message["role"] == "tool" and message["tool_call_id"] == call_id]
+    assert len(rows) == 1
+    content = rows[0]["content"]
+    return json.loads(content if type(content) is str else "".join(part["text"] for part in content))
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_stub_advisor_end_gate_clean")
+async def test_loop_refuses_a_registered_tool_that_its_request_did_not_offer() -> None:
+    sent = _loop_tools(without=frozenset({"list_sources"}))
+    result, ran, requests = await _run_loop(
+        [("call_omitted", "list_sources", {}), ("call_offered", "get_pipeline_state", {})],
+        sent=sent,
+    )
+
+    assert _names(requests[0]["tools"]) == _names(sent) and "list_sources" not in _names(sent)
+    # Nothing of the refused call ran; the offered call beside it did.
+    assert "list_sources" not in ran and "get_pipeline_state" in ran
+    refused, offered = result.tool_outcomes_for_assertion
+    assert refused.response is None and refused.error_class == "ToolArgumentError"
+    assert refused.error_category is ToolArgumentErrorCategory.TOOL_NOT_OFFERED
+    assert refused.pre_version == refused.post_version
+    assert refused.strict_sent is None and refused.wire_conformant is None
+    assert offered.response.success
+    # The turn went on: the next request carries the answer, which names the offer.
+    assert len(requests) == 2
+    assert _tool_feedback(requests[1], "call_omitted") == _refusal_of(_names(sent))
+    invocation = next(item for item in result.tool_invocations if item.tool_call_id == "call_omitted")
+    assert invocation.status is ComposerToolStatus.ARG_ERROR
+    assert invocation.error_category is ToolArgumentErrorCategory.TOOL_NOT_OFFERED
+    assert invocation.version_before == 1 and invocation.version_after is None and invocation.admission is None
+    assert json.loads(invocation.arguments_canonical) == {"_redaction_status": "unknown_tool"}
+    assert json.loads(invocation.result_canonical) == _refusal_of(_names(sent))
+    stored = json.loads(result.persisted_tool_row_content[0])
+    assert stored["error_category"] == "tool_not_offered" and "list_sinks" not in json.dumps(stored)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_stub_advisor_end_gate_clean")
+async def test_loop_gives_a_name_that_does_not_exist_the_same_refusal() -> None:
+    result, ran, requests = await _run_loop([("call_unknown", _INVENTED, {"note": "canary-value"})])
+
+    assert ran == [] and len(requests) == 2
+    (refused,) = result.tool_outcomes_for_assertion
+    assert refused.error_category is ToolArgumentErrorCategory.TOOL_NOT_OFFERED
+    feedback = _tool_feedback(requests[1], "call_unknown")
+    assert feedback == _refusal_of(_names(_loop_tools()))
+    assert _INVENTED not in json.dumps(feedback)
+    (invocation,) = result.tool_invocations
+    assert invocation.status is ComposerToolStatus.ARG_ERROR
+    assert "canary-value" not in invocation.arguments_canonical
+    assert "canary-value" not in repr(result.persisted_assistant_tool_calls) + "".join(result.persisted_tool_row_content)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_stub_advisor_end_gate_clean")
+async def test_loop_runs_a_tool_its_request_offered() -> None:
+    """Control for the refusals above: the same call, offered, runs."""
+    result, ran, requests = await _run_loop([("call_offered", "list_sources", {})])
+
+    assert "list_sources" in ran and len(requests) == 2
+    (outcome,) = result.tool_outcomes_for_assertion
+    assert outcome.error_class is None and outcome.response.success
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_stub_advisor_end_gate_clean")
+async def test_loop_does_not_dispatch_a_completion_that_carries_no_offer() -> None:
+    service, session_id = composer_helpers._composer_service_with_session(create_catalog_service(), composer_helpers._make_settings())
+
+    async def without_offer(*args: Any, **kwargs: Any) -> Any:
+        return _admit_composer_llm_completion(_tool_batch_response(("call_1", "list_sources", {})))
+
+    with (
+        patch.object(service._provider_gateway, "_call_llm_with_audit", new=without_offer),
+        patch.object(tool_batch, "prepare_cacheable_discovery", wraps=tool_batch.prepare_cacheable_discovery) as cached,
+        pytest.raises(AuditIntegrityError, match="without the offer of its provider request"),
+    ):
+        await service._run_one_turn_for_test(session_id=session_id, initial_state=_empty_state())
+    assert cached.call_count == 0
+
+
+async def _gateway_completion(tools: list[dict[str, Any]], response: Any) -> Any:
+    service, _session_id = composer_helpers._composer_service_with_session(create_catalog_service(), composer_helpers._make_settings())
+
+    async def completion(messages: Any, sent_tools: Any, **kwargs: Any) -> Any:
+        return _text_response("Done.") if response is None else _admit_composer_llm_completion(response)
+
+    with patch.object(service._provider_gateway, "_call_llm", new=completion):
+        return await service._provider_gateway._call_llm_with_audit(
+            [UserMessage("Build a pipeline.")], tools, timeout=5.0, recorder=BufferingRecorder()
+        )
+
+
+@pytest.mark.asyncio
+async def test_gateway_binds_each_completion_to_the_list_its_request_sent() -> None:
+    narrowed = _loop_tools(without=frozenset({"list_sources", "handoff_to_user", "restore_parked_graph"}))
+
+    full = await _gateway_completion(_loop_tools(), None)
+    narrow = await _gateway_completion(narrowed, None)
+
+    assert full.offer == ToolOffer(_names(_loop_tools()))
+    assert narrow.offer == ToolOffer(_names(narrowed))
+
+
+@pytest.mark.asyncio
+async def test_gateway_does_not_honour_a_recovery_control_its_request_did_not_offer() -> None:
+    narrowed = _loop_tools(without=frozenset({"handoff_to_user", "restore_parked_graph"}))
+    handoff = _tool_batch_response(("call_handoff", "handoff_to_user", {"action": "park", "message": "Stopping here."}))
+
+    withheld = await _gateway_completion(narrowed, handoff)
+
+    # The call stays an ordinary call of the answer, which the dispatcher refuses by the same offer.
+    assert withheld.recovery_intent is None and not withheld.offer.admits("handoff_to_user")
+    assert [call.function.name for call in withheld.tool_batch.calls] == ["handoff_to_user"]
+
+
+@pytest.mark.asyncio
+async def test_reply_stage_offer_runs_no_other_tool() -> None:
+    with pytest.raises(_MalformedLLMResponseError, match="Reply stage requires text or a terminal recovery control"):
+        await _gateway_completion(recovery_tool_definitions(_NONE), _tool_batch_response(("call_1", "list_sources", {})))
+
+
+# ---------------------------------------------------------------------------
+# Planner (primary and senior turns share this dispatch)
+# ---------------------------------------------------------------------------
+
+
+def _narrowed_policy(without: str) -> pipeline_planner.PlannerDiscoveryPolicy:
+    return pipeline_planner.PlannerDiscoveryPolicy(
+        manifest=pipeline_planner.PlannerInformationManifest(supplied=frozenset()),
+        discovery_tool_names=tuple(name for name in PLANNER_DISCOVERY_TOOL_NAMES if name != without),
+        unresolved_classes=(),
+    )
+
+
+async def _run_planner(
+    tmp_path: Path,
+    tool_context: ToolContext,
+    *responses: Any,
+    without: str | None = None,
+) -> tuple[_ScriptedCompletion, BufferingRecorder, list[str], pipeline_planner.PipelinePlannerError]:
+    completion = _ScriptedCompletion(*responses, _planner_text_response("I cannot propose a change."))
+    recorder = BufferingRecorder()
+    ran: list[str] = []
+    execute = pipeline_planner.execute_discovery_tool_with_context
+
+    def observe(tool_name: str, *args: Any, **kwargs: Any) -> Any:
+        ran.append(tool_name)
+        return execute(tool_name, *args, **kwargs)
+
+    with (
+        patch.object(pipeline_planner, "execute_discovery_tool_with_context", new=observe),
+        patch.object(
+            pipeline_planner.PlannerDiscoveryPolicy,
+            "initial",
+            return_value=_narrowed_policy(without) if without is not None else _narrowed_policy(""),
+        ),
+        pytest.raises(pipeline_planner.PipelinePlannerError) as terminal,
+    ):
+        await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder, information_aware=True)
+    return completion, recorder, ran, terminal.value
+
+
+def _planner_feedback(request: dict[str, Any], call_id: str) -> dict[str, object]:
+    rows = [message for message in request["messages"] if message["role"] == "tool" and message["tool_call_id"] == call_id]
+    assert len(rows) == 1
+    content = rows[0]["content"]
+    return json.loads(content if type(content) is str else "".join(part["text"] for part in content))
+
+
+@pytest.mark.asyncio
+async def test_planner_refuses_a_discovery_tool_its_request_did_not_offer(tmp_path: Path, tool_context: ToolContext) -> None:
+    completion, recorder, ran, terminal = await _run_planner(
+        tmp_path, tool_context, _response(("list_sources", {}), ("list_sinks", {})), without="list_sources"
+    )
+
+    offered = _names(completion.requests[0]["tools"])
+    assert "list_sources" not in offered and "list_sinks" in offered
+    # The call outside the offer ran nothing; the offered call in the same answer ran.
+    assert ran == ["list_sinks"]
+    # Planning went on to a second request, which carries the refusal and ends by the model's own choice.
+    assert len(completion.requests) == 2 and terminal.planner_code is ComposerPlannerCode.DECLINED
+    assert _planner_feedback(completion.requests[1], "call-1") == _refusal_of(offered)
+    assert _planner_feedback(completion.requests[1], "call-2")["success"] is True
+    refused = next(item for item in recorder.invocations if item.tool_call_id == "call-1")
+    assert refused.status is ComposerToolStatus.ARG_ERROR
+    assert refused.error_category is ToolArgumentErrorCategory.TOOL_NOT_OFFERED
+    assert refused.version_after is None and refused.admission is None
+    assert refused.strict_sent is None and refused.wire_conformant is None
+    assert json.loads(refused.result_canonical) == _refusal_of(offered)
+    ran_record = next(item for item in recorder.invocations if item.tool_call_id == "call-2")
+    assert ran_record.status is ComposerToolStatus.SUCCESS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", [_INVENTED, "upsert_node"], ids=["nonexistent", "not_a_planner_tool"])
+async def test_planner_refuses_any_other_name_and_planning_continues(tmp_path: Path, tool_context: ToolContext, name: str) -> None:
+    completion, recorder, ran, terminal = await _run_planner(tmp_path, tool_context, _response((name, {"id": "node"})))
+
+    offered = _names(completion.requests[0]["tools"])
+    assert name not in offered and ran == []
+    assert len(completion.requests) == 2 and terminal.planner_code is ComposerPlannerCode.DECLINED
+    feedback = _planner_feedback(completion.requests[1], "call-1")
+    assert feedback == _refusal_of(offered) and _INVENTED not in json.dumps(feedback)
+    (refused,) = recorder.invocations
+    assert refused.status is ComposerToolStatus.ARG_ERROR
+    assert refused.error_category is ToolArgumentErrorCategory.TOOL_NOT_OFFERED
+
+
+@pytest.mark.asyncio
+async def test_planner_runs_a_discovery_tool_its_request_offered(tmp_path: Path, tool_context: ToolContext) -> None:
+    """Control for the refusals above."""
+    completion, recorder, ran, _terminal = await _run_planner(tmp_path, tool_context, _response(("list_sources", {})))
+
+    assert ran == ["list_sources"] and len(completion.requests) == 2
+    assert recorder.invocations[0].status is ComposerToolStatus.SUCCESS
+
+
+@pytest.mark.asyncio
+async def test_planner_judges_each_answer_by_the_list_of_its_own_request(tmp_path: Path, tool_context: ToolContext) -> None:
+    """The offer is rebuilt for every request; each answer is held to the one it was given."""
+    policies = iter(("list_sources", "list_sinks"))
+    build = pipeline_planner.planner_tool_definitions
+
+    def changing(policy: Any = None, *, dialect: ToolContractDialect) -> list[dict[str, Any]]:
+        return build(_narrowed_policy(next(policies, "")), dialect=dialect)
+
+    with patch.object(pipeline_planner, "planner_tool_definitions", new=changing):
+        completion, recorder, ran, _terminal = await _run_planner(
+            tmp_path,
+            tool_context,
+            _response_with_call_id("first", "list_sinks", {}),
+            _response(("list_sinks", {}), ("list_sources", {})),
+        )
+
+    first, second = _names(completion.requests[0]["tools"]), _names(completion.requests[1]["tools"])
+    assert "list_sources" not in first and "list_sinks" in first
+    assert "list_sinks" not in second and "list_sources" in second
+    assert ran == ["list_sinks", "list_sources"]
+    statuses = [(item.tool_name, item.status, item.error_category) for item in recorder.invocations]
+    assert statuses == [
+        ("list_sinks", ComposerToolStatus.SUCCESS, None),
+        ("list_sinks", ComposerToolStatus.ARG_ERROR, ToolArgumentErrorCategory.TOOL_NOT_OFFERED),
+        ("list_sources", ComposerToolStatus.SUCCESS, None),
+    ]
+    assert _planner_feedback(completion.requests[2], "call-1") == _refusal_of(second)
+
+
+# ---------------------------------------------------------------------------
+# Composer MCP: the advertised list and the names it runs
+# ---------------------------------------------------------------------------
+
+
+def test_mcp_runs_exactly_the_names_it_advertises() -> None:
+    from elspeth.composer_mcp import server
+
+    advertised = {definition["name"] for definition in server._build_tool_defs()}
+
+    assert advertised == server._SESSION_TOOL_NAMES | server._COMPOSER_TOOL_NAMES
+    assert "list_blobs" not in advertised and _INVENTED not in advertised

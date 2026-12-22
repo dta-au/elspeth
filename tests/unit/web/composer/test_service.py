@@ -149,6 +149,7 @@ from tests.unit.web.composer._helpers import (
     _make_settings,
     _mock_catalog,
     _stub_advisor_end_gate_clean,  # noqa: F401  (autouse end-gate CLEAN stub)
+    with_loop_offer,
 )
 from tests.unit.web.composer._helpers import (
     _make_llm_response as _make_raw_llm_response,
@@ -5403,14 +5404,16 @@ class TestComposeTimeout:
             )
 
         async def mutation_response(*_args: object, **_kwargs: object) -> Any:
-            return _make_llm_response(
-                tool_calls=[
-                    {
-                        "id": "source-1",
-                        "name": "set_source",
-                        "arguments": source_arguments,
-                    }
-                ]
+            return with_loop_offer(
+                _make_llm_response(
+                    tool_calls=[
+                        {
+                            "id": "source-1",
+                            "name": "set_source",
+                            "arguments": source_arguments,
+                        }
+                    ]
+                )
             )
 
         with (
@@ -5483,7 +5486,9 @@ class TestComposeTimeout:
                 service,
                 "_call_llm_before_deadline",
                 new_callable=AsyncMock,
-                return_value=_make_llm_response(tool_calls=[{"id": "source-1", "name": "set_source", "arguments": source_arguments}]),
+                return_value=with_loop_offer(
+                    _make_llm_response(tool_calls=[{"id": "source-1", "name": "set_source", "arguments": source_arguments}])
+                ),
             ),
             patch.object(service._advisor_checkpoint, "_call_advisor_with_audit", new_callable=AsyncMock, side_effect=failure) as advisor,
             patch("elspeth.web.composer.tool_batch.execute_tool", side_effect=mutate_source) as dispatch,

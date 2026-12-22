@@ -66,6 +66,7 @@ from tests.helpers.proposal_admission import admitted
 from tests.helpers.session_fences import acquire_compose_context
 from tests.helpers.tool_calls import execute_tool as production_execute_tool
 from tests.unit.web.composer import _fork_facts_graph as fork_graph
+from tests.unit.web.composer._helpers import with_loop_offer
 from tests.unit.web.composer.test_prompt_patch_reviews import _approved_state
 from tests.unit.web.composer.test_service import _make_llm_response, _make_settings
 from tests.unit.web.composer.test_tools import _mock_catalog, execute_tool
@@ -749,7 +750,9 @@ async def _stage_proposal(
     async with acquire_compose_context(sessions, session_id) as operation_context:
         outcome, _ = await composer._dispatch_tool_batch(
             call_model=_CallModelOutcome(
-                completion=_make_llm_response(tool_calls=[{"id": "rewire-1", "name": "upsert_node", "arguments": arguments}])
+                completion=with_loop_offer(
+                    _make_llm_response(tool_calls=[{"id": "rewire-1", "name": "upsert_node", "arguments": arguments}])
+                )
             ),
             state=state,
             last_validation=None,

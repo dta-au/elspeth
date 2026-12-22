@@ -9,6 +9,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
 from tests.helpers.session_fences import acquire_compose_context
+from tests.unit.web.composer._helpers import with_loop_offer
 from tests.unit.web.composer.test_prompt_patch_reviews import _approved_state
 from tests.unit.web.composer.test_service import _make_llm_response, _make_settings
 from tests.unit.web.composer.test_tools import _mock_catalog, execute_tool
@@ -47,7 +48,9 @@ async def _preview_proposal(
     async with acquire_compose_context(sessions, session_id) as operation_context:
         outcome, _ = await composer._dispatch_tool_batch(
             call_model=_CallModelOutcome(
-                completion=_make_llm_response(tool_calls=[{"id": call_id, "name": "change_substring", "arguments": arguments}])
+                completion=with_loop_offer(
+                    _make_llm_response(tool_calls=[{"id": call_id, "name": "change_substring", "arguments": arguments}])
+                )
             ),
             state=state,
             last_validation=None,

@@ -21,6 +21,7 @@ from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from tests.helpers.tool_calls import begin_dispatch
+from tests.unit.web.composer._helpers import with_loop_offer
 from tests.unit.web.execution.test_validation_complaint_triage import complaint_triage_state
 
 from .conftest import _fake_llm_response
@@ -87,7 +88,7 @@ async def test_review_preflight_failure_is_not_a_plugin_crash(
     deadline = asyncio.get_running_loop().time() + 60
     with pytest.raises(type(failure)) as raised:
         await service._dispatch_tool_batch(
-            call_model=_CallModelOutcome(completion=completion),
+            call_model=_CallModelOutcome(completion=with_loop_offer(completion)),
             state=state,
             last_validation=None,
             last_runtime_preflight=None,
