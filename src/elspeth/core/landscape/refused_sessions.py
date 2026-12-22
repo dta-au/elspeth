@@ -2,10 +2,12 @@
 
 That is a host that does not answer or resolve, a refused connection, and a
 server that is starting, stopping or recovering: a new session may succeed
-later. An answer to the password (a wrong password, an unknown database, no
-free connection slot) is definite. Neither driver gives a connect error a
-SQLSTATE, so the state of the connection that failed decides, never the
-message.
+later. An answer that follows the password exchange (a wrong password, an
+unknown database, a connection limit of the role or the database) is
+definite. A server that has no free connection slot at all says so before
+it asks for a password: that is a wait. Neither driver gives a connect
+error a SQLSTATE, so the state of the connection that failed decides, never
+the message.
 """
 
 from __future__ import annotations

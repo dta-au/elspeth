@@ -645,8 +645,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   PostgreSQL, a new session) until the operation's 30-second budget (was 10)
   ends. A PostgreSQL server that refuses the new session while it restarts,
   a host that does not answer the connect in time and a host name that does
-  not resolve count as such a wait; a refused password, role or database
-  does not. A connect that may not fit in what is left of the budget is not
+  not resolve count as such a wait; a refusal that follows the password
+  exchange does not. A connect that may not fit in what is left of the budget is not
   started. A failure at the commit itself is decided by
   a confirmation read, as before, and is never repeated. Once a claim has
   committed, its seal or abort has 5 seconds of its own, so a claim that
@@ -681,9 +681,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   refuses new sessions, a connect that times out or a host name that does not
   resolve, now count as a busy heartbeat, as other lock waits did. A connect
   times out after the `connect_timeout` of the database URL; without one,
-  `psycopg` waits 130 seconds. The run's seat still lapses 80 seconds after its
-  last saved heartbeat, and a replaced worker is still refused every write. A
-  broken store or a refused credential still ends the run.
+  `psycopg` waits 130 seconds and `psycopg2` as long as the operating system
+  does. The run's seat still lapses 80 seconds after its last saved heartbeat,
+  and a replaced worker is still refused every write. A broken store still
+  ends the run. A refusal that follows the password exchange still ends the
+  run.
 - Three smaller changes to the heartbeat: a serialization failure, or a session
   that PostgreSQL ended for being idle in a transaction, now counts as busy; a
   statement cancelled by a user ends the run only in the first 5 seconds of the

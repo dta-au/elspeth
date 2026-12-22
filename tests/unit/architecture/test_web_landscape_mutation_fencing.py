@@ -18293,6 +18293,11 @@ _REVIEWED_REGISTRY_MODULES = {
     # after a failed connect must fit in what is left of the budget. The openers, the SET LOCAL
     # statements, the binding recheck and "never repeat after COMMIT was sent" are unchanged.
     _PAYLOAD_ARBITRATION_PATH: "5c91c713119eaaac38d148edac80b34aa22c79e0ec191ee93d59bf1232341820",
+    # The rule for a session that no server judged, which the arbitration digest held until it moved
+    # here. Reviewed: a connect error with no statement counts only when the failed connection reports
+    # no backend, no password used and none asked for; psycopg2 reads that at connect, psycopg from
+    # the error. A change to the rule needs a new review of what the heartbeat and a ledger step repeat.
+    "src/elspeth/core/landscape/refused_sessions.py": "843b9fac0321a1f4e18c4ce49f99442daf299bf34ebfc8d901a457e71187a9ad",
 }
 
 
@@ -27626,6 +27631,9 @@ def test_target_lock_refuses_connection_callable_alias_escape(action):
             "_INSTALL_LOCK = Lock()",
             "_INSTALL_LOCK = Lock()\nread_landscape_decision_time = lambda conn: datetime.now(UTC)",
         ),
+        ("refused_sessions", "link.backend_pid == 0 and not link.used_password", "not link.used_password"),
+        ("refused_sessions", "isinstance(cause.__cause__, SessionNotOpened)", "True"),
+        ("refused_sessions", "cause.sqlstate is None and (", "("),
     ],
 )
 def test_issued_deadline_registry_dependency_binding_rejects_semantic_mutations(module, before, after):
