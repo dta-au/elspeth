@@ -71,6 +71,7 @@ def _modules_inserting_into(table_attr: str) -> set[str]:
       insert aliases from SQLAlchemy or its PostgreSQL/SQLite dialects.
       Table operands may be bare names or qualified attributes.
     - Simple aliases: _frames = token_lineage_frames_table; _frames.insert()
+    - Import aliases: from ...schema import token_lineage_frames_table as frames
 
     Bindings are module-wide, like the existing table aliases. Bare insert
     remains a conservative fallback even without an import. Raw SQL, dynamic
@@ -89,6 +90,8 @@ def _modules_inserting_into(table_attr: str) -> set[str]:
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 sqlalchemy_modules.update(alias.asname or alias.name for alias in node.names if alias.name == "sqlalchemy")
+            elif isinstance(node, ast.ImportFrom) and any(alias.name == table_attr for alias in node.names):
+                aliases_to_table.update(alias.asname or alias.name for alias in node.names if alias.name == table_attr)
             elif (
                 isinstance(node, ast.ImportFrom)
                 and node.level == 0
@@ -161,6 +164,21 @@ def test_token_lineage_frames_has_one_write_path() -> None:
             "frames = token_lineage_frames_table\nframes.insert()",
             True,
             id="existing-table-alias",
+        ),
+        pytest.param(
+            "from elspeth.core.landscape.schema import token_lineage_frames_table as frames\nframes.insert()",
+            True,
+            id="import-alias-table-method",
+        ),
+        pytest.param(
+            "from sqlalchemy import insert\nfrom ..schema import token_lineage_frames_table as frames\ninsert(frames)",
+            True,
+            id="import-alias-functional-insert",
+        ),
+        pytest.param(
+            "from elspeth.core.landscape.schema import runs_table as frames\nframes.insert()",
+            False,
+            id="import-alias-of-another-table",
         ),
         pytest.param(
             "from sqlalchemy import insert\ninsert(token_lineage_frames_table)",
