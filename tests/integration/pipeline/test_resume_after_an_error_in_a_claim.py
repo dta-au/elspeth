@@ -250,7 +250,10 @@ def _in_control_order(seen: tuple[Any, ...]) -> tuple[Any, ...]:
     """
     *record, causes = seen
     sibling_first, loss_first = ("branch_lost:outer_a", ("outer_b",)), ("scope_group_failed", ())
-    return (*record, tuple(sorted((loss_first if cause == sibling_first else cause, count) for cause, count in causes)))
+    tally: Counter[Any] = Counter()
+    for cause, count in causes:
+        tally[loss_first if cause == sibling_first else cause] += count
+    return (*record, tuple(sorted(tally.items())))
 
 
 @pytest.mark.timeout(1800)
