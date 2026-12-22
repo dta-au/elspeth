@@ -1469,8 +1469,9 @@ def test_resume_runs_group_failure_page_once_per_caller(tmp_path: Path, monkeypa
         # A scan reads each closer of the graph separately, so its pages follow the closers
         # and not the history. The decision stops at merge_inner, whose group owes the loss.
         # The repark also reads stitch_b.
-        assert set(group_binding_view_from_graph(fresh["graph"]).escalation_candidate_closers()) == {"merge_inner", "stitch_b"}
-        assert calls == {"has_owed_group_failure": 1, "_repark_restored_group_failures": 2}
+        closers = group_binding_view_from_graph(fresh["graph"]).escalation_candidate_closers()
+        assert set(closers) == {"merge_inner", "stitch_b"}
+        assert calls == {"has_owed_group_failure": 1, "_repark_restored_group_failures": len(closers)}
     finally:
         fresh["db"].close()
 
@@ -1582,7 +1583,10 @@ def test_whole_resume_vm_steps_scale_with_settled_carrier_frames(
                 assert _undecided_tokens(fresh) == []
             finally:
                 fresh["db"].close()
-            assert sum("AS failure_witness" in sql and "AS member_path" in sql for sql, _ in reads) == 1
+            # One read for each closer that can owe a loss, whatever the number of settled rows.
+            closers = group_binding_view_from_graph(fresh["graph"]).escalation_candidate_closers()
+            assert set(closers) == {"merge_inner", "stitch_b"}
+            assert sum("AS failure_witness" in sql and "AS member_path" in sql for sql, _ in reads) == len(closers)
             assert sum("barrier_blocked_at IS NOT NULL" in sql and "token_lineage_frames" in sql for sql, _ in reads) >= rows
             record_property(
                 f"pending_sibling_reads_at_{rows}",
