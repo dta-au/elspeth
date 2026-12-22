@@ -1368,7 +1368,7 @@ class CollectorExecutor:
                     # Only the opener's flush carries plugin evidence. The
                     # member holds retain the group verdict used by resume.
                     flush_error=ExecutionError.from_recorded(
-                        record_transform_reason(result.reason, complete_fields=result.complete_fields),
+                        record_transform_reason(result.reason),
                         exception=f"Collector transform {transform.name!r} returned an error",
                         phase="collector_flush",
                     ),

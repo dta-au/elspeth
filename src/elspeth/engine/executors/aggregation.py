@@ -665,7 +665,6 @@ class AggregationExecutor:
             trigger_type=trigger_type,
             members=tuple((TokenRef(token_id=token.token_id, run_id=self._run_id), token.row_data) for token in buffered_tokens),
             reason=result.reason,
-            complete_fields=result.complete_fields,
             destination=on_error,
             divert_edge_id=divert_edge_id,
             duration_ms=duration_ms,

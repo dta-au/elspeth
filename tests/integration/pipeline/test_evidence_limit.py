@@ -12,7 +12,6 @@ from sqlalchemy import select
 from elspeth.contracts import Determinism, PipelineRow, RunStatus
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
 from elspeth.contracts.evidence_excerpt import MAX_EVIDENCE_BYTES
-from elspeth.contracts.evidence_fields_complete import CompleteFields
 from elspeth.core.checkpoint import CheckpointManager
 from elspeth.core.config import CheckpointSettings
 from elspeth.core.landscape.database import LandscapeDB
@@ -45,7 +44,6 @@ from tests.integration.pipeline.test_row_type_violation_routing import (
 
 _ROWS = [{"value": 10}, {"value": 20}, {"value": 30}]
 _SENTINEL = "sentinel-value"
-_WIDE_NAMES = tuple(f"column_{i:04d}" for i in range(600))
 _OVERSIZED = _SENTINEL * (MAX_EVIDENCE_BYTES // len(_SENTINEL) + 1)
 
 
@@ -179,41 +177,6 @@ def test_a_complete_history_past_the_limit_survives_resume(tmp_path: Path, monke
     assert stored() == {before}
     assert len(before.encode()) > MAX_EVIDENCE_BYTES
     assert [entry["call_id"] for entry in json.loads(before)["rejected_attempts"]] == [f"{i:036d}" for i in range(20_000)]
-
-
-def _missing_result(names: tuple[str, ...]) -> TransformResult:
-    proof = CompleteFields.missing(declared=names, available=frozenset())
-    return TransformResult.error({"reason": "missing_field", "fields": list(names)}, complete_fields=proof)
-
-
-class _MissingBatch(_SumBatchTransform):
-    name = "missing_batch"
-    determinism = Determinism.DETERMINISTIC
-
-    def process(self, row: PipelineRow | list[PipelineRow], ctx: Any) -> TransformResult:
-        return _missing_result(_WIDE_NAMES)
-
-
-def test_a_batch_error_keeps_its_complete_field_list(tmp_path: Path) -> None:
-    env = _pipeline(tmp_path, _MissingBatch(), error_sink=CollectSink("quarantine"))
-    env["orchestrator"].run(env["config"], graph=env["graph"], payload_store=env["payload_store"])
-    with env["db"].connection() as conn:
-        details = conn.execute(select(transform_errors_table.c.error_details_json)).scalars().all()
-    assert [json.loads(text)["fields"] for text in details] == [list(_WIDE_NAMES)] * 3
-
-
-def test_a_collector_error_keeps_its_complete_field_list(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(BatchStats, "process", lambda self, rows, ctx: _missing_result(_WIDE_NAMES))
-    settings = _summing_collector_settings(tmp_path)
-    _write_jsonl(tmp_path / "docs.jsonl", ({"doc_id": "DOC-1", "pages": [1, 2]},))
-    _run_cli(tmp_path, settings)
-    db = LandscapeDB(f"sqlite:///{tmp_path / 'audit.db'}")
-    try:
-        with db.connection() as conn:
-            errors = [json.loads(text) for text in conn.execute(select(node_states_table.c.error_json)).scalars() if text is not None]
-    finally:
-        db.close()
-    assert [error["context"]["fields"] for error in errors if "fields" in (error["context"] or {})] == [list(_WIDE_NAMES)]
 
 
 def test_an_oversized_collector_success_fails_only_its_group(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

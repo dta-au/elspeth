@@ -36,6 +36,7 @@ class CompleteFields:
     and the record, before sampling anything. The recorder then keeps every
     name, outside the ordinary diagnostic limits. Both return None when nothing
     is missing or colliding, so callers can use the result as the check itself.
+    Row transforms only: a batch or collector error keeps the ordinary limits.
     """
 
     category: Literal["missing_field", "field_collision"]
