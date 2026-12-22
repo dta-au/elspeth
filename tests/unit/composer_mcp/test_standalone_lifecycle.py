@@ -135,6 +135,38 @@ async def test_public_executable_real_preview_paths_and_eof(tmp_path: Path) -> N
     assert receipt["private"]["outputs"][0]["options"]["path"] == "patched.csv"
 
 
+@pytest.mark.parametrize("arguments", [["--help"], []], ids=["help", "serve-until-eof"])
+def test_runner_leaves_no_loaded_application_for_the_exit_collections(tmp_path: Path, arguments) -> None:
+    """The exit is limited to two seconds; collecting the loaded application takes most of one.
+
+    The runner is executed as the supervisor's child and an exit handler, which
+    runs after its last statement, records what the final collections would visit.
+    """
+    code = """
+import atexit, gc, json, pathlib, runpy, sys
+marker, runner = sys.argv[1:3]
+sys.argv = [runner, *sys.argv[3:]]
+def record():
+    pathlib.Path(marker).write_text(json.dumps({'excluded': gc.get_freeze_count(), 'visited': len(gc.get_objects())}))
+atexit.register(record)
+runpy.run_path(runner, run_name='__main__')
+"""
+    marker = tmp_path / "exit.json"
+    options = arguments or ["--scratch-dir", str(tmp_path / "scratch"), "--data-dir", str(tmp_path)]
+    runner = str(ROOT / "src/elspeth/composer_mcp/runner.py")
+    result = subprocess.run(
+        [sys.executable, str(SUPERVISOR), sys.executable, "-c", code, str(marker), runner, *options],
+        input=b"",
+        capture_output=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr.decode()
+    assert (b"--data-dir" in result.stdout) is bool(arguments)
+    objects = json.loads(marker.read_text())
+    assert objects["excluded"] > 100_000, objects  # The application was loaded.
+    assert objects["visited"] < 10_000, objects
+
+
 @pytest.mark.parametrize("arguments,status,text", [(["--help"], 0, "--data-dir"), (["--unknown"], 2, "unrecognized arguments")])
 def test_public_help_and_parse_status(arguments, status, text) -> None:
     result = subprocess.run([str(Path(sys.executable).parent / "elspeth-composer"), *arguments], capture_output=True, timeout=12)

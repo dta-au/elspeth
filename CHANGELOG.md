@@ -539,6 +539,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- On a slow or busy machine the Composer MCP server is no longer killed while it exits or while it starts. A server that
+  does not start within 30 seconds is ended with one line on stderr that says so.
 - One unreadable Composer MCP session file no longer breaks `list_sessions`.
   `load_session` refuses the file and gives the reason.
 - A damaged stored Composer operation no longer counts toward

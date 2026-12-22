@@ -15,6 +15,8 @@ from elspeth.web.process_watchdog_codec import FrameReader, encode_frame
 
 ROOT = Path(__file__).resolve().parents[3]
 PROBE = ROOT / "tests/helpers/portable_supervisor_probe.py"
+SUPERVISOR = ROOT / "src/elspeth/composer_mcp/portable_supervisor.py"
+START_LIMIT_MESSAGE = b"Composer MCP server ended: it did not start within 30 seconds (the machine may be slow or busy)\n"
 
 
 def read_proc_stat(pid):
@@ -70,7 +72,7 @@ def launch(directory, mode, *, speed=1, ignored_chld=False):
     )
 
 
-def finish(process, directory, *, timeout=15):
+def finish(process, directory, *, timeout=15, stderr=b""):
     # At speed > 1 the probe's 12 s alarm unwinds the real production owner (which
     # kills/reaps its own Popen child) before this 15 s timeout; at speed 1 the probe's
     # alarm is 45 s, so a timeout here fires first and the cleanup below applies.
@@ -126,7 +128,7 @@ def finish(process, directory, *, timeout=15):
     (directory / "stdout").write_bytes(out)
     (directory / "stderr").write_bytes(err)
     (directory / "exit").write_text(str(process.returncode))
-    assert not err, f"{probe_evidence(directory)}\nstderr:\n{err.decode(errors='replace')}"
+    assert err == stderr, f"{probe_evidence(directory)}\nstderr:\n{err.decode(errors='replace')}"
     return out, json.loads((directory / "supervisor.json").read_text())
 
 
@@ -387,7 +389,7 @@ def test_real_owned_completion_and_status(tmp_path, mode):
 )
 def test_authentication_and_partial_startup_fail_closed(tmp_path, mode):
     process = launch(tmp_path, mode)
-    out, receipt = finish(process, tmp_path)
+    out, receipt = finish(process, tmp_path, stderr=START_LIMIT_MESSAGE)
     assert process.returncode != 0 and out == b""
     assert receipt["returncode"] == -signal.SIGKILL
     assert receipt["failed"] and receipt["reaped"] and not receipt["completed"]
@@ -399,6 +401,160 @@ def test_authentication_and_partial_startup_fail_closed(tmp_path, mode):
         # because each loop checks the deadline before it selects: an accept still queued at the
         # deadline would never run, and a slow host would kill the child before its checks.
         assert (tmp_path / "peer-limit-refused").exists()
+
+
+def test_child_ready_after_twenty_seconds_is_kept(tmp_path):
+    process = launch(tmp_path, "slow-start")
+    out, receipt = finish(process, tmp_path)
+    assert out == b"" and process.returncode == 0
+    assert receipt["completed"] and receipt["reaped"] and not receipt["failed"]
+    order = [json.loads(line)["event"] for line in (tmp_path / "timeline.jsonl").read_text().splitlines()]
+    assert order.index("slow-start-kept") < order.index("connected") < order.index("completed")
+
+
+class _StartingChild:
+    """A child that never connects; it exits on its own only when a status is set.
+
+    The owner polls it once per loop, and each poll moves the owner's clock on by a second.
+    """
+
+    def __init__(self):
+        self.pid = os.getpid()
+        self.returncode = None
+        self.killed_at = None
+        self.seconds = 0
+        self.read_at = None
+
+    def poll(self):
+        self.seconds += 1
+        return self.returncode
+
+    def kill(self):
+        assert self.killed_at is None
+        self.killed_at = self.read_at
+        self.returncode = -signal.SIGKILL
+
+    def wait(self, *, timeout):
+        return self.returncode
+
+
+def _run_start_phase(monkeypatch, *, on_second=lambda owner, child, second: None):
+    """Run the real owner loop on the child's clock, from launch at second 0."""
+    from elspeth.composer_mcp import portable_supervisor as production
+
+    child = _StartingChild()
+    launches = []
+
+    def launch_child(command, environment, *, windows):
+        launches.append(command)
+        return child
+
+    def clock():
+        assert child.seconds <= 60, "the owner never ended the child"
+        if child.read_at != child.seconds:
+            child.read_at = child.seconds
+            on_second(owner, child, child.seconds)
+        return child.seconds * 1_000_000_000
+
+    monkeypatch.setattr(production, "_launch_child", launch_child)
+    owner = production._Supervisor(["unused"], _clock_ns=clock)
+    status = owner.run()
+    assert launches == [["unused"]]
+    return status, child
+
+
+def test_child_that_never_becomes_ready_is_ended_at_the_limit_with_one_line(monkeypatch, capsys):
+    status, child = _run_start_phase(monkeypatch)
+    assert status == -signal.SIGKILL and child.killed_at == 30
+    assert capsys.readouterr() == ("", START_LIMIT_MESSAGE.decode())
+
+
+def test_child_that_dies_while_starting_is_reported_at_once(monkeypatch, capsys):
+    def die(owner, child, second):
+        if second == 3:
+            child.returncode = 7
+
+    status, child = _run_start_phase(monkeypatch, on_second=die)
+    assert status == 7 and child.read_at == 3 and child.killed_at is None
+    assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize(("stop_at", "ended_at"), [(0, 2), (1, 2), (10, 10), (29, 29)])
+def test_stop_during_start_ends_the_child_without_waiting_for_the_start_limit(monkeypatch, capsys, stop_at, ended_at):
+    def stop(owner, child, second):
+        if second == stop_at:
+            signal.raise_signal(signal.SIGTERM)
+
+    status, child = _run_start_phase(monkeypatch, on_second=stop)
+    assert status == -signal.SIGKILL and child.killed_at == ended_at
+    # A stop is not a start that took too long.
+    assert capsys.readouterr() == ("", "")
+
+
+# Runs the shipped supervisor file as its own process, with only its clock (and
+# where a test says so, its platform name) replaced before the file is executed.
+OWNER_ON_TEST_CLOCK = """
+import pathlib, runpy, selectors, socket, subprocess, sys, time
+supervisor, platform, speed, late, *command = sys.argv[1:]
+real = time.monotonic_ns
+began = real()
+def clock():
+    offset = 10_000_000_000 if late and pathlib.Path(late).exists() else 0
+    return began + (real() - began) * int(speed) + offset
+time.monotonic_ns = clock
+sys.platform = platform
+sys.argv = [supervisor, *command]
+runpy.run_path(supervisor, run_name="__main__")
+"""
+
+
+def test_public_owner_names_the_start_limit_on_stderr_only():
+    hung = [sys.executable, "-c", "import time; time.sleep(60)"]
+    command = [sys.executable, "-c", OWNER_ON_TEST_CLOCK, str(SUPERVISOR), sys.platform, "30", "", *hung]
+    result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+    assert result.returncode == -signal.SIGKILL
+    assert result.stdout == b"" and result.stderr == START_LIMIT_MESSAGE
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads Linux proc")
+@pytest.mark.parametrize("platform", ["linux", "freebsd14"], ids=["death-signal", "parent-check"])
+def test_owner_gone_during_slow_start_leaves_no_child(tmp_path, platform):
+    marker = tmp_path / "starting"
+    starting = (
+        "import os, sys, time; open(sys.argv[1] + '.pending', 'w').write(f'{os.getppid()} {os.getpid()}'); "
+        "os.replace(sys.argv[1] + '.pending', sys.argv[1]); time.sleep(60)"
+    )
+    owner = [sys.executable, "-c", OWNER_ON_TEST_CLOCK, str(SUPERVISOR), platform, "1", str(marker), sys.executable, "-c", starting]
+    controller = subprocess.Popen(
+        [sys.executable, "-c", "import subprocess, sys, time; subprocess.Popen(sys.argv[1:]); time.sleep(60)", *owner, str(marker)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    def running(pid):
+        return (fields := read_proc_stat(pid)) is not None and fields[2] != "Z"
+
+    pids = []
+    try:
+        wait_event(controller, tmp_path, marker.name)
+        pids = [int(pid) for pid in marker.read_text().split()]
+        time.sleep(0.3)  # Many owner polls: ten seconds into its start the child is still kept.
+        assert all(running(pid) for pid in pids)
+        controller.kill()
+        controller.wait(timeout=5)
+        deadline = time.monotonic() + 5
+        while any(running(pid) for pid in pids):
+            assert time.monotonic() < deadline, "a starting child outlived its owner"
+            time.sleep(0.01)
+        pids = []
+    finally:
+        if controller.poll() is None:
+            controller.kill()
+            controller.wait(timeout=5)
+        for pid in pids:
+            if running(pid):
+                os.kill(pid, signal.SIGKILL)
 
 
 @pytest.mark.parametrize(
