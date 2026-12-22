@@ -31,9 +31,12 @@ or an image.
   The server used to refuse every call after one session's stored data
   proved damaged. It now refuses that session alone, with the code
   `session_damaged` and a message that names it. Other sessions keep
-  working. Alert on that code if you relied on the server stopping. Damage
-  that the server cannot tie to one session, or cannot record, still stops
-  it. See the [lifecycle guide](docs/guides/composer-mcp-lifecycle.md#tool-call-records).
+  working. Unsaved work that proves damaged is refused in the same way, with
+  a null `session_id`. So is a session whose event file refuses a record. The
+  server then keeps that session's records in
+  `<session_id>.events.recovered.jsonl`. Alert on the code if you relied on
+  the server stopping. Damage that the server cannot tie to one session, or
+  cannot record, still stops it. See the [lifecycle guide](docs/guides/composer-mcp-lifecycle.md#tool-call-records).
 - **Supply deployment values for connection options.** Saved pipelines with
   unfilled example values fail validation, including the marked table name
   in the database sink example. Replace them before starting a run. Finish

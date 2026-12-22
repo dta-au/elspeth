@@ -72,17 +72,40 @@ class CorruptSessionFileError(ValueError):
         self.reason = reason
 
 
-class DamagedSessionError(Exception):
-    """Raised when a call would use a session whose stored data proved damaged on this server."""
+def _damaged_data(session_id: str) -> str:
+    return (
+        f"Session {session_id} holds damaged stored data, so this server refuses to use it. "
+        "Other sessions still work: call load_session or new_session to continue. "
+        f"Inspect {session_id}.json and {session_id}.events.jsonl before you restart the Composer server "
+        "and load this session again."
+    )
 
-    def __init__(self, session_id: str) -> None:
-        super().__init__(
-            f"Session {session_id} holds damaged stored data, so this server refuses to use it. "
-            "Other sessions still work: call load_session or new_session to continue. "
-            f"Inspect {session_id}.json and {session_id}.events.jsonl before you restart the Composer server "
-            "and load this session again."
-        )
+
+def _unwritable_events(session_id: str) -> str:
+    return (
+        f"The event file of session {session_id} cannot be written, so this server refuses to use the session. "
+        "Other sessions still work: call load_session or new_session to continue. "
+        f"The records it refused are in {session_id}.events.recovered.jsonl. Inspect both files "
+        "before you restart the Composer server and load this session again."
+    )
+
+
+_DAMAGED_UNSAVED_WORK = (
+    "The unsaved work holds damaged data, so this server refuses to use it. "
+    "Saved sessions still work: call load_session or new_session to continue."
+)
+
+
+class DamagedSessionError(Exception):
+    """Raised when a call would use a session, or unsaved work, that this server refuses as damaged."""
+
+    def __init__(self, session_id: str | None, reason: str) -> None:
+        super().__init__(reason)
         self.session_id = session_id
+
+    @classmethod
+    def for_unsaved_work(cls) -> DamagedSessionError:
+        return cls(None, _DAMAGED_UNSAVED_WORK)
 
 
 class StaleSessionVersionError(ValueError):
@@ -190,21 +213,28 @@ class SessionManager:
 
     def __init__(self, scratch_dir: Path) -> None:
         self._dir = scratch_dir
-        self._damaged: set[str] = set()
+        # Each refused session with the reason that its refusals give.
+        self._damaged: dict[str, str] = {}
 
     def mark_damaged(self, session_id: str) -> None:
         """Refuse this session for the life of the manager, and keep its file as evidence."""
         _validate_session_id(session_id)
-        self._damaged.add(session_id)
+        self._damaged.setdefault(session_id, _damaged_data(session_id))
 
-    def is_damaged(self, session_id: str) -> bool:
-        """Report whether this manager refuses the session as damaged."""
-        return session_id in self._damaged
+    def mark_events_unwritable(self, session_id: str) -> None:
+        """Refuse a session whose event file no longer takes records."""
+        _validate_session_id(session_id)
+        self._damaged.setdefault(session_id, _unwritable_events(session_id))
+
+    def refusal(self, session_id: str) -> DamagedSessionError | None:
+        """Return the refusal of a session marked damaged."""
+        return DamagedSessionError(session_id, self._damaged[session_id]) if session_id in self._damaged else None
 
     def require_undamaged(self, session_id: str) -> None:
         """Raise when a session was marked damaged."""
-        if self.is_damaged(session_id):
-            raise DamagedSessionError(session_id)
+        refusal = self.refusal(session_id)
+        if refusal is not None:
+            raise refusal
 
     def new_session(self, *, name: str = "Untitled Pipeline") -> tuple[str, CompositionState]:
         """Create a new empty session. Does not persist until save() is called."""

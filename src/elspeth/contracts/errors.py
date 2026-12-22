@@ -1093,10 +1093,11 @@ class AuditIntegrityError(Exception):
     Recovery: These errors are NOT recoverable. The pipeline must stop
     and the database must be investigated for corruption or tampering.
 
-    ``damaged_session_state`` is set only where the damaged value was read
-    from one Composer session's stored composition. A server that holds many
-    sessions can then refuse that session alone. Leave it unset when the
-    damage could belong to anything else.
+    ``damaged_session_state`` is set only where the damaged value belongs to
+    one Composer session: its stored composition, or the interpretation
+    events and drafts that the web reads with the same parsers. A server that
+    holds many sessions can then refuse that session alone. Leave it unset
+    when the damage could belong to anything else.
     """
 
     def __init__(
@@ -1118,7 +1119,7 @@ def carries_audit_integrity_failure(error: BaseException) -> bool:
 
 
 def is_confined_to_session_state(error: BaseException) -> bool:
-    """Report whether every audit fault in ``error`` is damage to one session's stored composition."""
+    """Report whether every audit fault in ``error`` is damage to one session's stored data."""
     if isinstance(error, AuditIntegrityError):
         return error.damaged_session_state
     if not isinstance(error, BaseExceptionGroup):

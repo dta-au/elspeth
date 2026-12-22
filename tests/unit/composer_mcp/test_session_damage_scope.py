@@ -14,7 +14,7 @@ from mcp.server import Server
 from mcp.types import CallToolRequest, CallToolRequestParams, CallToolResult, TextContent
 
 from elspeth.composer_mcp import server as composer
-from elspeth.composer_mcp.audit import events_sidecar_path, verify_events_sidecar_integrity
+from elspeth.composer_mcp.audit import events_sidecar_path, recovery_sidecar_path, verify_events_sidecar_integrity
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.composer.source_demand import (
     SOURCE_DATA_CONTRACT_DRAFT_VERSION,
@@ -37,6 +37,17 @@ def _refusal(session_id: str) -> str:
         f"call load_session or new_session to continue. Inspect {session_id}.json and {session_id}.events.jsonl "
         "before you restart the Composer server and load this session again."
     )
+
+
+_UNSAVED_REFUSAL = {
+    "success": False,
+    "error": (
+        "The unsaved work holds damaged data, so this server refuses to use it. "
+        "Saved sessions still work: call load_session or new_session to continue."
+    ),
+    "code": "session_damaged",
+    "session_id": None,
+}
 
 
 def _stored(requirements: object) -> dict[str, Any]:
@@ -110,7 +121,7 @@ def _assert_refused(result: CallToolResult, session_id: str = _DAMAGED) -> None:
 async def _find_damage(server: Server) -> None:
     await _ok(server, "load_session", session_id=_DAMAGED)
     found = await _call(server, "patch_node_options", node_id="n1", patch={"interpretation_requirements": _ROWS})
-    assert found.isError and _text(found) == _refusal(_DAMAGED)
+    _assert_refused(found)
 
 
 def _rows(scratch: Path, session_id: str) -> list[dict[str, Any]]:
@@ -175,13 +186,15 @@ async def test_damage_and_each_refusal_are_recorded_with_the_damaged_session(tmp
     refused = await _call(server, "get_pipeline_state")
     _assert_refused(refused)
 
-    loaded, crash, refusal = _rows(tmp_path, _DAMAGED)
+    loaded, finding, refusal = _rows(tmp_path, _DAMAGED)
     assert (loaded["tool_name"], loaded["status"]) == ("load_session", "success")
-    assert (crash["tool_name"], crash["status"], crash["error_class"]) == ("patch_node_options", "plugin_crash", "AuditIntegrityError")
-    assert crash["version_after"] is crash["result_canonical"] is None
-    assert (refusal["tool_name"], refusal["status"]) == ("get_pipeline_state", "failed")
-    assert json.loads(refusal["result_canonical"]) == json.loads(_text(refused))
-    assert refusal["version_before"] == refusal["version_after"] == 3
+    # The call that finds the damage is refused and recorded like the later ones, and names the cause.
+    assert (finding["tool_name"], finding["error_class"]) == ("patch_node_options", "AuditIntegrityError")
+    assert (refusal["tool_name"], refusal["error_class"]) == ("get_pipeline_state", None)
+    for row in (finding, refusal):
+        assert row["status"] == "failed"
+        assert json.loads(row["result_canonical"]) == json.loads(_text(refused))
+        assert row["version_before"] == row["version_after"] == 3
 
 
 @pytest.mark.asyncio
@@ -242,8 +255,7 @@ async def test_damaged_acknowledgement_found_by_preview_blocks_only_its_session(
     damaged.write_text(json.dumps(state), encoding="utf-8")
     server = _server(tmp_path)
     await _ok(server, "load_session", session_id=_DAMAGED)
-    found = await _call(server, "preview_pipeline")
-    assert found.isError and _text(found) == _refusal(_DAMAGED)
+    _assert_refused(await _call(server, "preview_pipeline"))
     await _ok(server, "load_session", session_id=_HEALTHY)
     await _ok(server, "preview_pipeline")
 
@@ -303,24 +315,50 @@ async def test_only_damage_attributed_to_session_state_is_scoped(
     await _ok(server, "load_session", session_id=_HEALTHY)
     with patch.object(composer, target, side_effect=wrap(_session_damage())):
         failed = await _call(server, name)
-    assert failed.isError and _text(failed) == (_refusal(_HEALTHY) if scoped else _SERVER_STOP)
     other = await _call(server, "new_session")
     if scoped:
+        _assert_refused(failed, _HEALTHY)
         assert not other.isError
     else:
+        assert failed.isError and _text(failed) == _SERVER_STOP
         assert other.isError and _text(other) == _SERVER_STOP
 
 
+def _assert_unsaved_work_refused(result: CallToolResult) -> None:
+    assert result.isError
+    assert json.loads(_text(result)) == _UNSAVED_REFUSAL
+
+
 @pytest.mark.asyncio
-async def test_damage_without_a_bound_session_stops_the_server(tmp_path: Path) -> None:
-    _write_sessions(tmp_path)
+@pytest.mark.parametrize("way_on", ["load_session", "new_session"])
+async def test_damage_left_as_unsaved_work_blocks_only_that_work(tmp_path: Path, way_on: str) -> None:
+    damaged, _healthy = _write_sessions(tmp_path)
     server = _server(tmp_path)
-    with patch.object(composer, "execute_tool", side_effect=_session_damage()):
-        failed = await _call(server, "get_pipeline_state")
-    assert failed.isError and _text(failed) == _SERVER_STOP
-    for name, arguments in (("load_session", {"session_id": _HEALTHY}), ("new_session", {}), ("list_sessions", {})):
-        refused = await _call(server, name, **arguments)
-        assert refused.isError and _text(refused) == _SERVER_STOP
+    await _ok(server, "load_session", session_id=_DAMAGED)
+    # Deleting the current session leaves its composition as unsaved work.
+    await _ok(server, "delete_session", session_id=_DAMAGED)
+    assert not damaged.exists()
+    _assert_unsaved_work_refused(await _call(server, "patch_node_options", node_id="n1", patch={"interpretation_requirements": _ROWS}))
+    for name, arguments in (("get_pipeline_state", {}), ("save_session", {"session_id": "cccccccccccc"}), ("preview_pipeline", {})):
+        _assert_unsaved_work_refused(await _call(server, name, **arguments))
+    assert "state" not in await _ok(server, "list_sessions")
+
+    entered = await _ok(server, way_on, **({"session_id": _HEALTHY} if way_on == "load_session" else {}))
+    session_id = entered["data"]["session_id"]
+    # The refused calls are kept with the next session, like every call on unsaved work.
+    assert [(row["tool_name"], row["status"]) for row in _rows(tmp_path, session_id)] == [
+        ("patch_node_options", "failed"),
+        ("get_pipeline_state", "failed"),
+        ("save_session", "failed"),
+        ("preview_pipeline", "failed"),
+        ("list_sessions", "success"),
+        (way_on, "success"),
+    ]
+    await _ok(server, "set_metadata", patch={"name": "sound"})
+    await _ok(server, "save_session", session_id=session_id)
+    # Sound unsaved work is not refused for the damage of the work before it.
+    await _ok(server, "delete_session", session_id=session_id)
+    await _ok(server, "get_pipeline_state")
 
 
 @pytest.mark.asyncio
@@ -391,7 +429,7 @@ async def test_waiting_preview_of_the_damaged_session_is_refused(tmp_path: Path)
     preview = asyncio.create_task(_call(server, "preview_pipeline"))
     await asyncio.wait_for(preflight.started.wait(), timeout=30)
     found = await _call(server, "patch_node_options", node_id="n1", patch={"interpretation_requirements": _ROWS})
-    assert _text(found) == _refusal(_DAMAGED)
+    _assert_refused(found)
     await _ok(server, "load_session", session_id=_HEALTHY)
     with patch.object(composer, "_dispatch_tool") as dispatch:
         preflight.release.set()
@@ -430,12 +468,13 @@ async def test_preview_damage_is_attributed_to_the_session_it_started_in(tmp_pat
     preflight.release.set()
     failed = await preview
     after = await _call(server, "get_pipeline_state")
+    assert not after.isError
     if unsaved:
-        # The unsaved composition belongs to no session, so no session can be blamed.
-        assert _text(failed) == _text(after) == _SERVER_STOP
+        _assert_unsaved_work_refused(failed)
+        await _ok(server, "delete_session", session_id=_HEALTHY)
+        await _ok(server, "get_pipeline_state")
     else:
-        assert _text(failed) == _refusal(_DAMAGED)
-        assert not after.isError
+        _assert_refused(failed)
         _assert_refused(await _call(server, "load_session", session_id=_DAMAGED))
 
 
@@ -471,3 +510,66 @@ async def test_unreadable_session_file_blocks_only_itself(tmp_path: Path, conten
 
     await _ok(server, "load_session", session_id=_HEALTHY)
     assert damaged.read_text(encoding="utf-8") == content
+
+
+def _events_refusal(session_id: str) -> str:
+    return (
+        f"The event file of session {session_id} cannot be written, so this server refuses to use the session. Other sessions "
+        f"still work: call load_session or new_session to continue. The records it refused are in {session_id}.events.recovered.jsonl. "
+        "Inspect both files before you restart the Composer server and load this session again."
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("found_by", ["load_session", "set_metadata", "preview_pipeline"])
+async def test_event_file_that_refuses_a_record_blocks_only_its_session(tmp_path: Path, found_by: str) -> None:
+    # The stored compositions are sound; only one event file is bad.
+    damaged, _healthy = _write_sessions(tmp_path, None)
+    server = _server(tmp_path)
+    if found_by != "load_session":
+        await _ok(server, "load_session", session_id=_DAMAGED)
+        events_sidecar_path(tmp_path, _DAMAGED).unlink()
+    events_sidecar_path(tmp_path, _DAMAGED).mkdir()
+    stored = damaged.read_bytes()
+
+    arguments: dict[str, dict[str, object]] = {"load_session": {"session_id": _DAMAGED}, "set_metadata": {"patch": {"name": "x"}}}
+    found = await _call(server, found_by, **arguments.get(found_by, {}))
+    # The call ran and is on record, so its own result stands.
+    assert json.loads(_text(found))["success"] is True
+    for name, refused_arguments in (
+        ("get_pipeline_state", {}),
+        ("save_session", {"session_id": _DAMAGED}),
+        ("load_session", {"session_id": _DAMAGED}),
+    ):
+        refused = await _call(server, name, **refused_arguments)
+        assert refused.isError and str(tmp_path) not in _text(refused)
+        body = json.loads(_text(refused))
+        assert (body["code"], body["session_id"], body["error"]) == ("session_damaged", _DAMAGED, _events_refusal(_DAMAGED))
+    assert damaged.read_bytes() == stored
+
+    await _ok(server, "load_session", session_id=_HEALTHY)
+    await _ok(server, "set_metadata", patch={"name": "healthy edit"})
+    await _ok(server, "save_session", session_id=_HEALTHY)
+
+    recovered = recovery_sidecar_path(tmp_path, _DAMAGED)
+    verify_events_sidecar_integrity(recovered)
+    assert [json.loads(line)["tool_name"] for line in recovered.read_text(encoding="utf-8").splitlines()] == [
+        found_by,
+        "get_pipeline_state",
+        "save_session",
+        "load_session",
+    ]
+    assert [row["tool_name"] for row in _rows(tmp_path, _HEALTHY)] == ["load_session", "set_metadata", "save_session"]
+
+
+@pytest.mark.asyncio
+async def test_a_store_that_takes_no_record_stops_the_server_without_naming_a_path(tmp_path: Path) -> None:
+    _write_sessions(tmp_path)
+    server = _server(tmp_path)
+    await _ok(server, "load_session", session_id=_DAMAGED)
+    events_sidecar_path(tmp_path, _DAMAGED).unlink()
+    events_sidecar_path(tmp_path, _DAMAGED).mkdir()
+    recovery_sidecar_path(tmp_path, _DAMAGED).mkdir()
+    for name, arguments in (("get_pipeline_state", {}), ("load_session", {"session_id": _HEALTHY})):
+        refused = await _call(server, name, **arguments)
+        assert refused.isError and _text(refused) == _SERVER_STOP
