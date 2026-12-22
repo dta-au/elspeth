@@ -2645,9 +2645,7 @@ class BarrierRestoreReadModel:
                 rows_by_token[str(row.token_id)].append((row.batch_id, row.aggregation_node_id, row.receipt_batch_id is not None))
             for token_id in chunk:
                 token_rows = rows_by_token[token_id]
-                per_node: dict[str | None, int] = {}
-                for _batch_id, node_id, _settled in token_rows:
-                    per_node[node_id] = per_node.get(node_id, 0) + 1
+                nodes = [node_id for _batch_id, node_id, _settled in token_rows]
                 open_rows = [
                     index
                     for index, (batch_id, node_id, settled) in enumerate(token_rows)
@@ -2660,7 +2658,7 @@ class BarrierRestoreReadModel:
                 ]
                 conflicting = set(open_rows) if len(open_rows) > 1 else set()
                 conflicting.update(index for index, (_batch_id, node_id, _settled) in enumerate(token_rows) if node_id is None)
-                conflicting.update(index for index, (_batch_id, node_id, _settled) in enumerate(token_rows) if per_node[node_id] > 1)
+                conflicting.update(index for index, (_batch_id, node_id, _settled) in enumerate(token_rows) if nodes.count(node_id) > 1)
                 if conflicting:
                     duplicates.append((token_id, len(conflicting)))
         return duplicates
