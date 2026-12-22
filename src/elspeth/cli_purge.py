@@ -106,10 +106,10 @@ class LeftoverReport:
         for temp in step.removed_temps:
             self._line(f"Removed temporary file {temp.sha256} {temp.temp_id}")
 
-    def finish(self, totals: LeftoverTotals) -> None:
+    def finish(self, totals: LeftoverTotals, *, delete: bool = False) -> None:
         if self._omitted:
             typer.echo(f"{self._omitted} further lines not shown. The counts below include them.")
-        lines, warning = leftover_summary(self._root_id, totals)
+        lines, warning = leftover_summary(self._root_id, totals, delete=delete)
         for line in lines:
             typer.echo(line)
         if warning is not None:

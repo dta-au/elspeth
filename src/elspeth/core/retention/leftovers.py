@@ -48,13 +48,17 @@ class LeftoverManager(PurgeManager):
         min_age_seconds: float,
         actor_id: str,
         confirm: Callable[[LeftoverTotals], None],
+        database_is_current: bool = False,
         observe: Callable[[LeftoverProgress], None],
         stop: Event | None = None,
     ) -> LeftoverTotals:
         """Count what would go, let the caller confirm it, then remove through the reconcile route.
 
         ``confirm`` receives the counts of a full read-only pass and raises to
-        decline. Each file is decided again under the namespace lock.
+        decline. Each file is decided again under the namespace lock. A file
+        later than every run on record is the sign of a database older than
+        the folder: nothing is removed then, unless the caller states that
+        this is the newest copy of the database.
         """
         if not isinstance(target, ActivationTarget):
             raise PayloadBindingError("Expected an enrolled deployment")
@@ -63,6 +67,9 @@ class LeftoverManager(PurgeManager):
             with LeftoverSweep(self._db, binding, min_age_seconds=min_age_seconds, policy=_POLICY, stop=stop) as survey:
                 found = run_sweep(survey, _unobserved)
             if not found.complete:
+                return found
+            if found.later and not database_is_current:
+                found.refused = True
                 return found
             confirm(found)
             qualification = PurgeQualification(
@@ -79,6 +86,7 @@ class LeftoverManager(PurgeManager):
                 policy=_POLICY,
                 actor_id=actor_id,
                 qualification=qualification,
+                database_is_current=database_is_current,
                 stop=stop,
             ) as sweep:
                 return run_sweep(sweep, observe)

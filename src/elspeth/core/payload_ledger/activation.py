@@ -64,7 +64,8 @@ def _require_local_mount(fd: int) -> None:
     except PayloadBindingError as exc:
         raise ActivationError("Cannot verify deployment mount") from exc
     if mount.filesystem not in {"ext4", "xfs", "btrfs"}:
-        raise ActivationError("Unqualified deployment mount. A managed store needs local ext4, XFS or Btrfs storage")
+        found = ascii(mount.filesystem)[1:-1][:32]
+        raise ActivationError(f"A managed store needs local ext4, XFS or Btrfs storage. The mount that was checked is {found}")
 
 
 def _require_local_destination(path: Path) -> None:

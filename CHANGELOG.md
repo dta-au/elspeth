@@ -460,7 +460,14 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   any file that a run still live in the store may have written, any file a
   run has recorded and any name it does not recognise. It never removes a
   file whose time falls outside every period in which a run recorded in the
-  database was executing; it counts and explains such files. The
+  database was executing; it counts and explains such files. When any
+  unrecorded file is newer than every run recorded in the database, which is
+  how a folder looks to an older copy of its database, `--delete` removes
+  nothing and exits 1 unless `--database-is-current` is also given, and
+  `--yes` does not imply it. Known limit: on a restored or copied database,
+  payloads recorded by the newer copy in about the first 380 seconds after
+  the copy was made cannot be told from leftovers, so do not use `--delete`
+  there until the newer copy is given up. The
   database and the payload folder must come from the same backup moment:
   after a point-in-time recovery of the database alone, files recorded since
   that point look unrecorded. Known limit: on shared network storage (Amazon

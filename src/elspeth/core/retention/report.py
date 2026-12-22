@@ -97,8 +97,25 @@ def purge_summary(root_id: str, result: PurgePass) -> tuple[tuple[str, ...], str
     return tuple(lines), warning
 
 
-def leftover_summary(root_id: str, totals: LeftoverTotals) -> tuple[tuple[str, ...], str | None]:
-    """Counts only. A removal names the audit operation that recorded its temporary files."""
+LEFTOVER_CURRENT_OPTION = "--database-is-current"
+
+
+def _later_files(totals: LeftoverTotals) -> str | None:
+    """The sign of a database older than the folder, with its count and newest time."""
+    if not totals.later or totals.later_newest is None:
+        return None
+    return (
+        f"{totals.later} unrecorded files are newer than every run recorded in this database; the newest changed at "
+        f"{_file_time(totals.later_newest)}. That is what a payload folder looks like to an older copy of its database, "
+        "for example one restored from a backup."
+    )
+
+
+def leftover_summary(root_id: str, totals: LeftoverTotals, *, delete: bool = False) -> tuple[tuple[str, ...], str | None]:
+    """Counts only. A removal names the audit operation that recorded its temporary files.
+
+    ``delete`` says that a removal was asked for, also when it ended in the counting pass.
+    """
     lines = [
         f"Root {_audit_id(root_id)}. Entries listed {totals.listed}, with a ledger record {totals.registered}, "
         f"gone during the scan {totals.vanished}.",
@@ -116,10 +133,24 @@ def leftover_summary(root_id: str, totals: LeftoverTotals) -> tuple[tuple[str, .
         if totals.unexplained
         else None
     )
+    later = _later_files(totals)
+    if later is not None:
+        lines.append(later)
+    if totals.refused:
+        later = (
+            f"Nothing was removed, because {totals.later} unrecorded files are newer than every run recorded in this database. "
+            f"Files that a newer copy of this database has recorded would be lost. If this is the newest copy, repeat with "
+            f"{LEFTOVER_CURRENT_OPTION}."
+        )
+    else:
+        later = None
     if not totals.removing:
-        lines.append("Report only. No changes made. Repeat with --delete to remove the leftover files.")
+        if not delete:
+            lines.append("Report only. No changes made. Repeat with --delete to remove the leftover files.")
+        elif not totals.refused:
+            lines.append("Nothing was removed: the count of the folder did not finish.")
         warning = None if totals.complete else "The scan stopped before the end of the folder. Counts are partial."
-        return tuple(lines), " ".join(text for text in (warning, unexplained) if text is not None) or None
+        return tuple(lines), " ".join(text for text in (warning, later, unexplained) if text is not None) or None
     lines.append(
         f"Removed files {totals.removed}, bytes {totals.removed_bytes}, already absent {totals.already_absent}. "
         f"Removed temporary files {totals.removed_temps}, kept {totals.retained_temps}, failed {totals.failed_temps}, "
@@ -142,7 +173,7 @@ def leftover_summary(root_id: str, totals: LeftoverTotals) -> tuple[tuple[str, .
             action = "Check the quarantine records in the audit before continuing."
         else:
             action = "Run the command again to continue."
-        warning = f"Partial progress. {action}"
+        warning = later if totals.refused else f"Partial progress. {action}"
     return tuple(lines), " ".join(text for text in (warning, unexplained) if text is not None) or None
 
 
@@ -155,5 +186,10 @@ def leftover_removal_line(database: str, folder: str, found: LeftoverTotals) -> 
     count = found.leftovers + found.temps
     text = f"Database {database}, payload folder {folder}: {count} files in no ledger record can be removed"
     if found.oldest is None or found.newest is None:
-        return text + "."
-    return text + f", {found.leftover_bytes} bytes, changed between {_file_time(found.oldest)} and {_file_time(found.newest)}."
+        text += "."
+    else:
+        text += f", {found.leftover_bytes} bytes, changed between {_file_time(found.oldest)} and {_file_time(found.newest)}."
+    return (
+        f"{text} {found.unexplained} further files that no recorded run explains are left. Continue only if this is the newest "
+        "copy of this database: files that a newer copy has recorded would be lost."
+    )

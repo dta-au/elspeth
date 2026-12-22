@@ -37,7 +37,7 @@ from types import TracebackType
 from typing import Self
 from uuid import uuid4
 
-from sqlalchemy import Connection, and_, func, or_, select
+from sqlalchemy import ColumnElement, Connection, FromClause, and_, func, or_, select
 
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.payload_identity import PayloadBinding, PayloadHolderKind, PayloadLedgerError
@@ -131,6 +131,34 @@ def _aware(value: datetime, like: datetime) -> datetime:
     return value if value.tzinfo is not None else value.replace(tzinfo=like.tzinfo)
 
 
+def _executing_workers(namespace: str) -> tuple[FromClause, tuple[ColumnElement[bool], ...]]:
+    """The workers of this store's runs that execute rows, each with the leader seat while the seat still names it."""
+    h, r, seat, w = holders.c, runs.c, seats.c, workers.c
+    held = (
+        select(h.holder_id)
+        .where(h.namespace == namespace, h.kind == PayloadHolderKind.RUN, h.holder_id == r.run_id, h.kind == r.payload_holder_kind)
+        .exists()
+    )
+    source = workers.join(runs, r.run_id == w.run_id).outerjoin(seats, (seat.run_id == w.run_id) & (seat.leader_worker_id == w.worker_id))
+    return source, (held, w.entry_point.in_(EXECUTING_ENTRY_POINTS))
+
+
+def _last_span_end_on(conn: Connection, namespace: str, like: datetime) -> datetime | None:
+    """The latest end of any span that ``_worker_spans_on`` can give. None when no worker on record executed a run.
+
+    A file later than this is later than everything this database knows
+    about a writer, which is how a folder looks to a database older than it.
+    """
+    seat, w = seats.c, workers.c
+    source, executing = _executing_workers(namespace)
+    ends = conn.execute(
+        select(func.max(w.heartbeat_expires_at), func.max(seat.leader_heartbeat_expires_at)).select_from(source).where(*executing)
+    ).one()
+    if any(end is not None and type(end) is not datetime for end in ends):
+        raise PayloadLedgerError("Expected worker times")
+    return max((_aware(end, like) for end in ends if end is not None), default=None)
+
+
 def _worker_spans_on(conn: Connection, namespace: str, earliest: datetime, latest: datetime) -> tuple[tuple[datetime, datetime], ...]:
     """When a worker that can write a payload was on record, for the workers whose span can contain a time in the range.
 
@@ -143,20 +171,13 @@ def _worker_spans_on(conn: Connection, namespace: str, earliest: datetime, lates
     stretch a worker over a time in which it was not there. A deadline that
     is too early only leaves a true leftover in place.
     """
-    h, r, seat, w = holders.c, runs.c, seats.c, workers.c
-    held = (
-        select(h.holder_id)
-        .where(h.namespace == namespace, h.kind == PayloadHolderKind.RUN, h.holder_id == r.run_id, h.kind == r.payload_holder_kind)
-        .exists()
-    )
+    seat, w = seats.c, workers.c
+    source, executing = _executing_workers(namespace)
     found = conn.execute(
         select(w.registered_at, w.heartbeat_expires_at, seat.leader_heartbeat_expires_at)
-        .select_from(
-            workers.join(runs, r.run_id == w.run_id).outerjoin(seats, (seat.run_id == w.run_id) & (seat.leader_worker_id == w.worker_id))
-        )
+        .select_from(source)
         .where(
-            held,
-            w.entry_point.in_(EXECUTING_ENTRY_POINTS),
+            *executing,
             w.registered_at <= latest,
             or_(w.heartbeat_expires_at >= earliest, seat.leader_heartbeat_expires_at >= earliest),
         )
@@ -193,6 +214,9 @@ class LeftoverProgress:
 
     ``leftovers`` and ``temps`` are the names found old enough and unaccounted
     for at listing time. Only ``removed`` and ``removed_temps`` were deleted.
+    ``later`` counts the unrecorded files of any age whose time is after
+    everything this database knows of a writer, and ``refused`` says that a
+    removal stopped for them.
     """
 
     more: bool
@@ -213,6 +237,9 @@ class LeftoverProgress:
     oldest: float | None = None
     newest: float | None = None
     held_since: datetime | None = None
+    later: int = 0
+    later_newest: float | None = None
+    refused: bool = False
     attributed_temps: int = 0
     unknown: tuple[effects.UnattributedName, ...] = ()
     vanished: int = 0
@@ -235,7 +262,11 @@ class LeftoverProgress:
     def halted(self) -> bool:
         """The caller must not continue this sweep. A later invocation may."""
         return bool(
-            self.stopped or self.contention or self.stalled or (self.ledger is not None and self.ledger.close not in _SETTLED_CLOSE)
+            self.stopped
+            or self.refused
+            or self.contention
+            or self.stalled
+            or (self.ledger is not None and self.ledger.close not in _SETTLED_CLOSE)
         )
 
 
@@ -255,6 +286,8 @@ class _Page:
     oldest: float | None = None
     newest: float | None = None
     held_since: datetime | None = None
+    later: int = 0
+    later_newest: float | None = None
     attributed_temps: int = 0
     unknown: tuple[effects.UnattributedName, ...] = ()
     vanished: int = 0
@@ -285,6 +318,7 @@ class LeftoverSweep:
         policy: executor.PurgePolicy,
         actor_id: str | None = None,
         qualification: executor.PurgeQualification | None = None,
+        database_is_current: bool = False,
         stop: Event | None = None,
     ) -> None:
         require_no_active_transaction(db.engine)
@@ -294,9 +328,11 @@ class LeftoverSweep:
             raise PayloadLedgerError("Expected a bounded sweep policy and cooperative stop event")
         if type(min_age_seconds) not in (float, int) or not MIN_AGE_FLOOR_SECONDS <= min_age_seconds < 2**31:
             raise PayloadLedgerError("Expected a minimum file age of at least one hour")
+        if type(database_is_current) is not bool:
+            raise PayloadLedgerError("Expected a yes or no on whether this is the newest copy of the database")
         if qualification is None:
-            if actor_id is not None:
-                raise PayloadLedgerError("A report has no actor")
+            if actor_id is not None or database_is_current:
+                raise PayloadLedgerError("A report has no actor and takes no statement about the database")
         else:
             if type(qualification) is not executor.PurgeQualification:
                 raise PayloadBindingError("Missing explicit removal qualification")
@@ -309,6 +345,7 @@ class LeftoverSweep:
         self._policy = policy
         self._actor_id = actor_id
         self._min_age = min_age_seconds
+        self._current = database_is_current
         self._stop = stop
         self.operation_id = uuid4().hex
         self._cursor = PurgeCursor()
@@ -375,6 +412,11 @@ class LeftoverSweep:
             spans = _worker_spans_on(conn, self._binding.namespace, at(min(times)) - margin, at(max(times)) + margin)
         return lambda when: any(start - margin <= at(when) <= end + margin for start, end in spans)
 
+    def _covered_on(self, conn: Connection, limits: _Limits) -> float:
+        """The host time up to which this database knows of a worker that could have written a file, with the clock margin."""
+        last = _last_span_end_on(conn, self._binding.namespace, _database_clock(conn))
+        return -math.inf if last is None else last.timestamp() - limits.ahead + CLOCK_MARGIN_SECONDS
+
     def _limits(self) -> _Limits:
         with self._db.read_only_connection() as conn:
             return self._limits_on(conn)
@@ -419,6 +461,7 @@ class LeftoverSweep:
         attributed: set[str] = set()
         with self._db.read_only_connection() as conn:
             limits = self._limits_on(conn)
+            covered = self._covered_on(conn, limits)
             if canonical:
                 found = select(digests.c.sha256).where(digests.c.namespace == namespace, digests.c.sha256.in_(canonical))
                 registered = set(conn.scalars(found))
@@ -451,10 +494,17 @@ class LeftoverSweep:
             info = stats[shard, name]
             if info is None:
                 page.vanished += 1
-            elif not effects._regular(info):
+                return
+            if not effects._regular(info):
                 # A link, a folder or a second name is not a payload file, whatever it is called.
                 unknown.append(effects.UnattributedName(shard, name))
-            elif (when := effects.file_age_anchor(info)) > limits.aged:
+                return
+            when = effects.file_age_anchor(info)
+            if when > covered:
+                # Later than every worker on record, whatever its age: the sign of a database older than the folder.
+                page.later += 1
+                page.later_newest = when if page.later_newest is None else max(page.later_newest, when)
+            if when > limits.aged:
                 young.append(item)
             elif not placed(when):
                 # No run on record was executing at this file's time, so nothing this database knows wrote it.
@@ -550,6 +600,9 @@ class LeftoverSweep:
         page = _Page()
         if not self._ledger_due and not self._canonical and not self._temps and not self._exhausted:
             page = self._read_page()
+            if removing and page.later and not self._current:
+                # Nothing of this page is queued, and the caller must not continue.
+                return self._progress(page, refused=True)
             if removing:
                 self._canonical = page.leftovers
                 self._temps.extend(page.temps)
@@ -575,9 +628,23 @@ class LeftoverSweep:
                 stopped = True
             except PayloadContentionError:
                 contention = True
+        return self._progress(page, stopped=stopped, contention=contention, stalled=stalled, ledger=ledger, results=tuple(results))
+
+    def _progress(
+        self,
+        page: _Page,
+        *,
+        stopped: bool = False,
+        refused: bool = False,
+        contention: bool = False,
+        stalled: bool = False,
+        ledger: executor.PurgeProgress | None = None,
+        results: tuple[tuple[effects.OrphanTemp, effects.TempResult], ...] = (),
+    ) -> LeftoverProgress:
         return LeftoverProgress(
             more=self._more(),
             stopped=stopped,
+            refused=refused,
             contention=contention,
             stalled=stalled,
             listed=page.listed,
@@ -594,11 +661,13 @@ class LeftoverSweep:
             oldest=page.oldest,
             newest=page.newest,
             held_since=page.held_since,
+            later=page.later,
+            later_newest=page.later_newest,
             attributed_temps=page.attributed_temps,
             unknown=page.unknown,
             vanished=page.vanished,
             ledger=ledger,
-            temp_results=tuple(results),
+            temp_results=results,
         )
 
 
@@ -622,6 +691,9 @@ class LeftoverTotals:
     oldest: float | None = None
     newest: float | None = None
     held_since: datetime | None = None
+    later: int = 0
+    later_newest: float | None = None
+    refused: bool = False
     attributed_temps: int = 0
     unknown: int = 0
     vanished: int = 0
@@ -658,6 +730,10 @@ class LeftoverTotals:
         if step.oldest is not None and step.newest is not None:
             self.oldest = step.oldest if self.oldest is None else min(self.oldest, step.oldest)
             self.newest = step.newest if self.newest is None else max(self.newest, step.newest)
+        self.later += step.later
+        if step.later_newest is not None:
+            self.later_newest = step.later_newest if self.later_newest is None else max(self.later_newest, step.later_newest)
+        self.refused |= step.refused
         self.attributed_temps += step.attributed_temps
         self.unknown += len(step.unknown)
         self.vanished += step.vanished
@@ -705,7 +781,7 @@ class LeftoverTotals:
 
     @property
     def exit_code(self) -> int:
-        return 0 if self.complete else 1
+        return 0 if self.complete and not self.refused else 1
 
 
 def open_shards(binding: PayloadBinding) -> tuple[str, ...]:

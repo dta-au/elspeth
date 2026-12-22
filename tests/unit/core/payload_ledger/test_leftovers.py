@@ -51,6 +51,7 @@ from elspeth.core.payload_ledger.liveness import LockMode
 from elspeth.core.payload_ledger.protection import has_live_sources_on
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.payload_ledger.store import LedgerStore
+from elspeth.core.retention.report import leftover_removal_line, leftover_summary
 from tests.fixtures.landscape import make_factory
 from tests.fixtures.run_payload_admission import active_run_payload
 from tests.unit.core.payload_ledger.test_executor import _approval, _file, _orphan, _policy
@@ -173,7 +174,13 @@ _LEDGER_WORK = ("payload_work", "payload_members", "payload_reservations", "payl
 
 
 def _sweep(
-    db: LandscapeDB, binding: PayloadBinding, *, remove: bool, policy: executor.PurgePolicy | None = None, stop: Event | None = None
+    db: LandscapeDB,
+    binding: PayloadBinding,
+    *,
+    remove: bool,
+    policy: executor.PurgePolicy | None = None,
+    stop: Event | None = None,
+    current: bool = False,
 ) -> leftovers.LeftoverSweep:
     return leftovers.LeftoverSweep(
         db,
@@ -182,15 +189,22 @@ def _sweep(
         policy=_policy() if policy is None else policy,
         actor_id="operator" if remove else None,
         qualification=_approval(db, binding) if remove else None,
+        database_is_current=current,
         stop=stop,
     )
 
 
 def _run(
-    db: LandscapeDB, binding: PayloadBinding, *, remove: bool, policy: executor.PurgePolicy | None = None, stop: Event | None = None
+    db: LandscapeDB,
+    binding: PayloadBinding,
+    *,
+    remove: bool,
+    policy: executor.PurgePolicy | None = None,
+    stop: Event | None = None,
+    current: bool = False,
 ) -> tuple[leftovers.LeftoverTotals, list[leftovers.LeftoverProgress]]:
     steps: list[leftovers.LeftoverProgress] = []
-    with _sweep(db, binding, remove=remove, policy=policy, stop=stop) as sweep:
+    with _sweep(db, binding, remove=remove, policy=policy, stop=stop, current=current) as sweep:
         totals = leftovers.run_sweep(sweep, steps.append)
     return totals, steps
 
@@ -756,11 +770,15 @@ class LeftoverCases:
             patch.object(os, "unlink", side_effect=checked_unlink),
         ):
             report, _ = _run(restored, root.binding, remove=False)
-            removal, steps = _run(restored, root.binding, remove=True)
+            # They are later than everything the restored database records, so a removal stops before the first file.
+            refusal, _ = _run(restored, root.binding, remove=True)
+            assert (refusal.refused, refusal.removed, refusal.exit_code) == (True, 0, 1) and _file(root.binding, earlier).exists()
+            removal, steps = _run(restored, root.binding, remove=True, current=True)
         for totals in (report, removal):
             assert (totals.registered, totals.unplaced, totals.unplaced_temps) == (0, 5, 1), "the restored database knows none of them"
             assert totals.unexplained == 6 and totals.held == 0 and totals.young == 0
-            assert totals.complete
+            assert totals.complete and totals.later == 6 and not totals.refused
+            assert totals.later_newest == effects.file_age_anchor(later_temp.lstat())
         # The file from before the backup moment is a leftover and goes. The exit code still says to look.
         assert (report.leftovers, removal.leftovers, removal.removed) == (1, 1, 1)
         assert sorted(key for step in steps for key in step.unplaced) == sorted(recorded)
@@ -769,6 +787,69 @@ class LeftoverCases:
         for key in recorded:
             assert _file(root.binding, key).exists() and _digest(root.db, key) == ("ACTIVE", 1)
         assert later_temp.exists() and not _file(root.binding, earlier).exists()
+
+    @pytest.mark.parametrize("written", ["inside the covered time", "beyond it", "both"])
+    def test_restored_database_and_the_time_that_its_last_runs_cover(self, root: _Root, tmp_path: Path, written: str) -> None:
+        """With the real margins: runs that execute at the backup moment cover their last deadline and the clock margin after it.
+
+        Files recorded in that time cannot be told from leftovers, which is
+        why the question before a removal names the danger. One file beyond
+        it is the sign of an older database and stops the whole removal.
+        """
+        for name in ("first-run", "second-run"):
+            active_run_payload(root.db, root.binding.root, name)
+        earlier = [_orphan(root.binding, f"a true leftover from before the backup {index}".encode()) for index in range(2)]
+        # The last heartbeats that the backup holds, with the real liveness window.
+        for run_id in (EARLIER_RUN, "first-run", "second-run"):
+            _heartbeat(root.db, run_id, seconds=80)
+        with root.db.read_only_connection() as conn:
+            deadline = conn.scalar(select(func.max(run_workers.c.heartbeat_expires_at)))
+            assert type(deadline) is datetime
+            covered = leftovers._aware(deadline, read_landscape_decision_time(conn)).timestamp() + leftovers.CLOCK_MARGIN_SECONDS
+        restored_url = _database_copy(root.db, tmp_path)
+        times: dict[int, float] = {}
+
+        def recorded_at(seconds: float, label: str, count: int) -> list[str]:
+            """The newer database records these. Their file time is set against the covered time."""
+            keys = [_orphan(root.binding, f"recorded {label} {index}".encode()) for index in range(count)]
+            for index, key in enumerate(keys):
+                info = _file(root.binding, key).lstat()
+                assert _register_as_a_run_would(root.db, root, key, info)
+                times[info.st_ino] = covered + seconds + index / 10
+            return keys
+
+        inside = recorded_at(-5, "inside", 3) if written != "beyond it" else []
+        beyond = recorded_at(5, "beyond", 4) if written != "inside the covered time" else []
+        anchor = effects.file_age_anchor
+        with (
+            LandscapeDB.from_url(restored_url, create_tables=False) as restored,
+            patch.object(effects, "file_age_anchor", lambda info: times.get(info.st_ino, anchor(info))),
+            _aged(30),
+        ):
+            report, _ = _run(restored, root.binding, remove=False)
+            assert (report.leftovers, report.later, report.unexplained) == (2 + len(inside), len(beyond), len(beyond))
+            assert report.exit_code == 0 and not report.refused
+            question = leftover_removal_line("database", "folder", report)
+            assert f"{2 + len(inside)} files in no ledger record can be removed" in question
+            assert f"{len(beyond)} further files that no recorded run explains are left." in question
+            assert (
+                "Continue only if this is the newest copy of this database: files that a newer copy has recorded would be lost." in question
+            )
+            if not beyond:
+                # Nothing shows that the database is older. Only the question stands between these files and a removal.
+                return
+            assert report.later_newest == covered + 5 + (len(beyond) - 1) / 10
+            with patch.object(os, "unlink", side_effect=AssertionError("refused")):
+                refusal, steps = _run(restored, root.binding, remove=True)
+            assert (refusal.refused, refusal.later, refusal.removed, refusal.exit_code) == (True, len(beyond), 0, 1)
+            assert not any(step.removed or step.temp_results or (step.ledger is not None and step.ledger.nominated) for step in steps)
+            if written == "beyond it":
+                # The operator states that this is the newest copy: the leftovers go, the unexplained files never do.
+                removal, _ = _run(restored, root.binding, remove=True, current=True)
+                assert (removal.refused, removal.removed, removal.exit_code) == (False, 2, 0)
+        for key in inside + beyond:
+            assert _file(root.binding, key).exists() and _digest(root.db, key) == ("ACTIVE", 1)
+        assert [_file(root.binding, key).exists() for key in earlier] == [written == "both"] * 2
 
     @pytest.mark.parametrize("later_use", ["the run is resumed and ends", "the run is resumed and still runs", "the run is exported again"])
     def test_run_used_again_on_a_restored_database_does_not_cover_the_time_between(
@@ -820,8 +901,15 @@ class LeftoverCases:
             if later_use != "the run is resumed and still runs":
                 assert coordination.release_seat(token=again) is SeatReleaseOutcome.RELEASED
             # Otherwise the seat names the resumed worker, whose deadline says nothing about the first worker.
+            exported = later_use == "the run is exported again"
+            if exported:
+                # With no later worker that executes, the files of the lost period are later than everything on record.
+                with _aged(30), patch.object(os, "unlink", side_effect=AssertionError("refused")):
+                    refusal, _ = _run(restored, root.binding, remove=True)
+                assert (refusal.refused, refusal.later, refusal.removed, refusal.exit_code) == (True, len(recorded), 0, 1)
+            # A later worker that executes ends after those files, so they are not the sign and only the span rule keeps them.
             with _aged(30), patch.object(os, "unlink", side_effect=checked_unlink):
-                removal, steps = _run(restored, root.binding, remove=True)
+                removal, steps = _run(restored, root.binding, remove=True, current=exported)
         assert sorted(key for step in steps for key in step.unplaced) == sorted(recorded)
         assert (removal.removed, removal.exit_code) == (len(allowed), 0)
         for key in recorded:
@@ -881,7 +969,10 @@ class LeftoverCases:
         temp = _orphan_temp(store.binding, key)
         with _aged(), patch.object(os, "unlink", side_effect=AssertionError("unexplained file")):
             report, _ = _run(ledger_db, store.binding, remove=False)
-            removal, _ = _run(ledger_db, store.binding, remove=True)
+            refusal, _ = _run(ledger_db, store.binding, remove=True)
+            removal, _ = _run(ledger_db, store.binding, remove=True, current=True)
+        # With no run on record every unrecorded file is later than all of them.
+        assert (refusal.refused, refusal.later, refusal.exit_code) == (True, 2, 1) and not report.refused
         for totals in (report, removal):
             assert (totals.leftovers, totals.temps, totals.unplaced, totals.unplaced_temps) == (0, 0, 1, 1) and totals.complete
             assert (totals.leftover_bytes, totals.oldest, totals.newest) == (0, None, None)
@@ -1147,6 +1238,18 @@ class LeftoverCases:
             stop.clear()
             totals, _ = _run(root.db, root.binding, remove=True, stop=stop)
         assert totals.complete and (totals.removed, totals.removed_temps) == (1, 1)
+
+    def test_removal_that_stops_while_counting_does_not_call_itself_a_report(self, root: _Root) -> None:
+        _orphan(root.binding, b"left")
+        stop = Event()
+        stop.set()
+        with _aged():
+            counted, _ = _run(root.db, root.binding, remove=False, stop=stop)
+        assert not counted.complete and not counted.removing
+        lines, warning = leftover_summary(root.binding.root_id, counted, delete=True)
+        assert not any("Report only" in line for line in lines) and "Nothing was removed: the count of the folder did not finish." in lines
+        assert warning is not None and "Counts are partial" in warning
+        assert any("Report only" in line for line in leftover_summary(root.binding.root_id, counted)[0])
 
     def test_inputs_are_checked_before_the_folder_is_listed(self, root: _Root) -> None:
         with patch.object(effects, "nominate") as listing:

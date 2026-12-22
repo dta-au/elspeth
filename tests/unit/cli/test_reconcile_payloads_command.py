@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
@@ -16,6 +17,7 @@ from typer.testing import CliRunner
 from elspeth.cli import app
 from elspeth.contracts import ReproducibilityGrade
 from elspeth.core.landscape import LandscapeDB
+from elspeth.core.payload_ledger import effects
 from elspeth.core.payload_ledger.closure import PayloadClosureError
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
 from elspeth.core.payload_ledger.issuance import PayloadIssuanceError
@@ -120,6 +122,9 @@ def assert_managed_reconcile(tmp_path: Path, landscape_url: str) -> None:
             # The question comes after the count and says what the answer removes, and where.
             asked = " ".join(cancelled.output.split())
             assert f"payload folder {root}: 2 files in no ledger record can be removed, {len(_LEFT) + 9} bytes, changed between 20" in asked
+            assert (
+                "0 further files that no recorded run explains are left. Continue only if this is the newest copy of this database" in asked
+            )
             assert f"Database {_database_name(landscape_url)}, payload folder" in asked
             assert asked.index("can be removed") < asked.index("Remove these files, each older than 24 hours")
             assert "Removed file" not in cancelled.output
@@ -170,14 +175,77 @@ def test_file_from_a_time_with_no_run_on_record_is_reported_and_never_removed(tm
         )
         with _aged(30):
             report = runner.invoke(app, _command(case), env=case.env)
-            removal = runner.invoke(app, _command(case, "--delete", "--yes"), env=case.env)
-        for result in (report, removal):
-            assert result.exit_code == 0, (result.output, result.exception)
+            refusal = runner.invoke(app, _command(case, "--delete", "--yes"), env=case.env)
+            removal = runner.invoke(app, _command(case, "--delete", "--yes", "--database-is-current"), env=case.env)
+        for result in (report, refusal, removal):
+            assert result.exit_code == (1 if result is refusal else 0), (result.output, result.exception)
             text = " ".join(result.output.split())
-            assert f"No run on record at its time, left {left}" in text and sentence in text
+            # A refused removal ends after the count, which prints totals and no line per file.
+            assert (f"No run on record at its time, left {left}" in text) is (result is not refusal) and sentence in text
+            assert "1 unrecorded files are newer than every run recorded in this database; the newest changed at 20" in text
             assert "by hand" not in text
-        assert "0 files in no ledger record can be removed." in " ".join(removal.output.split())
+        # With no run on record, every unrecorded file is newer than all of them: --yes alone removes nothing.
+        refused = " ".join(refusal.output.split())
+        assert "Nothing was removed, because 1 unrecorded files are newer than every run recorded in this database." in refused
+        assert "If this is the newest copy, repeat with --database-is-current." in refused
+        assert "can be removed" not in refused and "Report only" not in refused
+        assert "0 files in no ledger record can be removed. 1 further files that no recorded run explains are left." in " ".join(
+            removal.output.split()
+        )
         assert leftover.read_bytes() == _LEFT
+
+
+def test_file_newer_than_every_run_on_record_stops_a_removal_until_the_database_is_stated_current(tmp_path: Path) -> None:
+    """Two runs and several files: leftovers of the runs, and files later than both runs, as an older database sees a folder."""
+    with ExitStack() as clients:
+        case = clients.enter_context(enrolled_deployment(f"sqlite:///{tmp_path / 'landscape.db'}", tmp_path))
+        for name in ("first", "second"):
+            case.published_run(
+                name, f"recorded by {name}".encode(), grade=ReproducibilityGrade.REPLAY_REPRODUCIBLE, critical=True, age_days=None
+            )
+        root = case.binding.root
+
+        def unrecorded(label: str, count: int) -> list[Path]:
+            paths = []
+            for index in range(count):
+                content = f"{label} {index}".encode()
+                key = hashlib.sha256(content).hexdigest()
+                path = root / key[:2] / key
+                path.parent.mkdir(mode=0o700, exist_ok=True)
+                path.write_bytes(content)
+                paths.append(path)
+            return paths
+
+        left, newer = unrecorded("left by a run that stopped", 3), unrecorded("recorded by a newer copy of the database", 2)
+        clients.close()
+        late = {path.lstat().st_ino for path in newer}
+        anchor = effects.file_age_anchor
+        question = (
+            "2 further files that no recorded run explains are left. Continue only if this is the newest "
+            "copy of this database: files that a newer copy has recorded would be lost."
+        )
+        with patch.object(effects, "file_age_anchor", lambda info: anchor(info) + (3600 if info.st_ino in late else 0)), _aged(30):
+            report = runner.invoke(app, _command(case), env=case.env)
+            assert report.exit_code == 0, (report.output, report.exception)
+            assert "2 unrecorded files are newer than every run recorded in this database" in " ".join(report.output.split())
+            misuse = runner.invoke(app, _command(case, "--database-is-current"), env=case.env)
+            assert misuse.exit_code == 2, misuse.output
+            for args in (("--delete", "--yes"), ("--delete",)):
+                refusal = runner.invoke(app, _command(case, *args), env=case.env, input="y\n")
+                text = " ".join(refusal.output.split())
+                assert refusal.exit_code == 1 and isinstance(refusal.exception, SystemExit), (refusal.output, refusal.exception)
+                assert "Nothing was removed, because 2 unrecorded files are newer than every run recorded in this database." in text
+                assert "repeat with --database-is-current" in text and "Removed file" not in text and "can be removed" not in text
+                assert all(path.exists() for path in left + newer)
+            declined = runner.invoke(app, _command(case, "--delete", "--database-is-current"), env=case.env, input="n\n")
+            text = " ".join(declined.output.split())
+            assert declined.exit_code == 1 and "Aborted" in declined.output, (declined.output, declined.exception)
+            assert "3 files in no ledger record can be removed" in text and question in text
+            assert text.index(question) < text.index("Remove these files") and all(path.exists() for path in left + newer)
+            removal = runner.invoke(app, _command(case, "--delete", "--yes", "--database-is-current"), env=case.env)
+            assert removal.exit_code == 0, (removal.output, removal.exception)
+            assert question in " ".join(removal.output.split()), "--yes still states it"
+        assert not any(path.exists() for path in left) and all(path.exists() for path in newer)
 
 
 def test_folder_and_concurrency_errors_say_what_to_do(tmp_path: Path) -> None:
@@ -212,10 +280,10 @@ def test_reconcile_help_states_the_default_and_the_options() -> None:
     result = runner.invoke(app, ["--managed", "reconcile-payloads", "--help"])
 
     assert result.exit_code == 0, result.output
-    for option in ("--settings", "--min-age-hours", "--delete", "--yes"):
+    for option in ("--settings", "--min-age-hours", "--delete", "--yes", "--database-is-current"):
         assert option in result.output
-    for retired_option in ("--payload-dir", "--database"):
-        assert retired_option not in result.output
+    assert "--payload-dir" not in result.output and re.search(r"--database(?!-is-current)", result.output) is None
     text = " ".join(result.output.replace("│", " ").split())
+    assert "State that this is the newest copy of the database" in text and "--yes does not imply it." in text
     assert "Remove the reported files. Without it nothing changes." in text
     assert "Requires --managed before reconcile-payloads." in text

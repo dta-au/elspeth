@@ -200,6 +200,30 @@ resume or start runs on a restored database, be sure that you will not go
 back to the newer one: from then on the restored database is the one in use,
 and files of the lost period count as leftovers for it.
 
+After you restore a database from a backup, do not run this command with
+`--delete` until you have decided never to go back to the newer copy. The
+same holds for a copy of a database that points at the payload folder still
+in use by the original. An older copy cannot know the payloads that the
+newer one has recorded, and the command protects them in two ways only:
+
+- If any unrecorded file is newer than every run recorded in the database,
+  `--delete` removes nothing, prints the number of such files and the newest
+  file time, and exits 1. This is how a payload folder looks to an older copy
+  of its database. If you are sure that this is the newest copy, repeat the
+  command with `--database-is-current`. `--yes` does not imply that option.
+- The line before the question always gives the number of files that no
+  recorded run explains and says to continue only if this is the newest copy
+  of the database.
+
+Known limit: a run that was executing when the backup was taken covers the
+time up to its last heartbeat deadline plus five minutes, about 380 seconds
+after the backup moment with the default settings. A payload that the newer
+copy recorded in that time, or that a run wrote before the backup and
+recorded after it, cannot be told from a leftover in the older copy. If no
+later file shows that the copy is older, `--delete` on the older copy removes
+such a file after the confirmation. The period is not shortened, because a
+run that stops unexpectedly leaves its files in the same period.
+
 Known limit in 0.8.21: neither the report nor `--delete` is available for a
 payload folder on shared network storage such as Amazon EFS or Azure Files,
 and neither is the managed purge. The command stops with a message that it
@@ -245,7 +269,9 @@ are printed; the counts cover every entry.
   the command never removes it. It counts such files, says so in every
   output, and does not treat them as a failure. Check that the database and
   the payload folder come from the same backup moment. The same line appears for every file after the folder
-  alone is restored or copied, because that sets new file times.
+  alone is restored or copied, because that sets new file times. Such files
+  are then also newer than every run on record, so `--delete` needs
+  `--database-is-current` there.
 - `Not recognised, left`: any other name, including links, files with more
   than one name, and folders such as `shares/` and `library/`. These are
   never opened, followed or removed. The command covers the registered
@@ -262,9 +288,13 @@ elspeth --managed reconcile-payloads --settings settings.yaml --delete
 
 The command first counts the folder and then prints one line with the
 database, the payload folder, the number of files that can be removed, their
-total size and their oldest and newest file time. Check that line, then
-confirm at the prompt or add `--yes` (the line is printed either way).
-`--yes` needs `--delete`. Removal can run with other clients connected. File
+total size and their oldest and newest file time, and the number of files
+that no recorded run explains. The line says to continue only if this is the
+newest copy of the database, because files that a newer copy has recorded
+would be lost. Check that line, then confirm at the prompt or add `--yes`
+(the line is printed either way). `--yes` and `--database-is-current` need
+`--delete`. A removal that stops while it is still counting the folder says
+that nothing was removed. Removal can run with other clients connected. File
 times come from this host's clock and run times from the database clock. If
 the two differ by more than five minutes, the command stops and changes
 nothing: correct the clocks and run it again. Each file is decided again in

@@ -3180,6 +3180,12 @@ def reconcile_payloads(
     ),
     delete: bool = typer.Option(False, "--delete", help="Remove the reported files. Without it nothing changes."),
     yes: bool = typer.Option(False, "--yes", help="Confirm removal without prompting. Needs --delete."),
+    database_is_current: bool = typer.Option(
+        False,
+        "--database-is-current",
+        help="State that this is the newest copy of the database, when files are newer than every run it records. "
+        "Needs --delete. --yes does not imply it.",
+    ),
 ) -> None:
     """Report payload files that no ledger record accounts for. Requires --managed before reconcile-payloads.
 
@@ -3196,7 +3202,12 @@ def reconcile_payloads(
     The database and the payload folder must come from the same backup moment.
     After a database is restored to an earlier point, files recorded since
     then look unrecorded. A file written when no run recorded in the database
-    was active is counted, explained and never removed.
+    was active is counted, explained and never removed. When any unrecorded
+    file is newer than every run on record, --delete removes nothing and
+    exits 1 unless --database-is-current is given. Do not use --delete on a
+    restored or copied database while a newer copy may still be used: files
+    recorded in the first minutes after the copy was made cannot be told from
+    leftovers.
 
     The report and --delete need the enrolled local ext4, XFS or Btrfs store.
     Neither is available for a payload folder on network storage. Unrecorded
@@ -3225,6 +3236,8 @@ def reconcile_payloads(
         raise click.ClickException("Use elspeth --managed reconcile-payloads on the enrolled host.")
     if yes and not delete:
         raise click.UsageError("--yes needs --delete.")
+    if database_is_current and not delete:
+        raise click.UsageError("--database-is-current needs --delete.")
     try:
         target = activation_target()
         with target.launch(inspect_only=not delete) as active:
@@ -3277,6 +3290,7 @@ def reconcile_payloads(
                                 min_age_seconds=min_age_hours * 3600,
                                 actor_id="reconcile-" + generate_id(),
                                 confirm=confirm,
+                                database_is_current=database_is_current,
                                 observe=report.step,
                                 stop=stop,
                             )
@@ -3289,7 +3303,7 @@ def reconcile_payloads(
                             )
                         except PayloadFolderError as exc:
                             raise _leftover_folder_error(exc, open_shards(binding)) from None
-                report.finish(totals)
+                report.finish(totals, delete=delete)
                 if totals.exit_code:
                     raise typer.Exit(totals.exit_code)
     except (PayloadClosureError, PayloadCommitUnknown, PayloadIssuanceError) as exc:
