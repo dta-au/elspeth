@@ -6205,8 +6205,10 @@ def _refusal_opener_is_proven(units: tuple[SourceUnit, ...]) -> bool:
     definition = index.get((_RUN_COORDINATION_PATH, "_record_best_effort_event"))
     # The plain opener asks for the SQLite write lock once, with the connection's standing
     # wait: a best-effort event never waits as long as an ordinary write. Same engine.
+    # Its handler also takes SQLiteBeginBusy, a refused BEGIN on SQLCipher, as the declared
+    # lost result. The transaction and the event it writes are unchanged.
     if definition is None or hashlib.sha256(_finalization_recipe_dump(definition).encode()).hexdigest() != (
-        "ddb711dbcf511c97e70c99ff83197ada577a8ceaa6909ac43848e60f0aac5341"
+        "774b84eb59bca751896f4fc25720ff74d0aa99c64fca51de331322ee50be0b1d"
     ):
         return False
     resolver = _resolver_for_unit(owner)
