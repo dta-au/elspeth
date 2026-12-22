@@ -140,7 +140,10 @@ async def test_managed_boundary_username_can_sign_in_and_list_accounts(closed_we
         assert settings.data_dir == closed_web.data_dir
         assert settings.registration_mode == "closed" and settings.dev_admin_user is None
         web = create_app()
-        async with LifespanManager(web), AsyncClient(transport=ASGITransport(app=web), base_url="http://test") as client:
+        async with (
+            LifespanManager(web, startup_timeout=60, shutdown_timeout=60),
+            AsyncClient(transport=ASGITransport(app=web), base_url="http://test") as client,
+        ):
             login = await client.post("/api/auth/login", json={"username": username, "password": "password123"})
             assert login.status_code == 200
             users = await client.get("/api/auth/admin/users", headers={"Authorization": f"Bearer {login.json()['access_token']}"})

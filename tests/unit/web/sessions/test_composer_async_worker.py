@@ -10,6 +10,7 @@ from itertools import pairwise
 from uuid import uuid4
 
 import pytest
+from sqlalchemy import Engine
 from sqlalchemy.exc import OperationalError
 from structlog.testing import capture_logs
 
@@ -752,6 +753,19 @@ async def test_poll_loop_loss_during_drain_is_reported(tmp_path, monkeypatch, en
         engine.dispose()
 
 
+async def _stop_poll_loop(worker: ComposerAsyncWorker, engine: Engine) -> None:
+    """Stop the worker and join its tasks before the engine goes away.
+
+    ``stop`` waits only the configured drain. A scan or claim still running in
+    its worker thread after that stays owned by the loop or job task, by design.
+    """
+    await worker.stop()
+    assert worker._loop_task is not None
+    await asyncio.wait({worker._loop_task, *worker._jobs.values()}, timeout=30.0)
+    worker.assert_shutdown_complete()
+    engine.dispose()
+
+
 async def _poll_loop_with_claim_failures(
     tmp_path,
     monkeypatch,
@@ -825,8 +839,7 @@ async def test_poll_loop_survives_one_transient_claim_error(tmp_path, monkeypatc
         assert len(scans) >= 2
         assert watchdog.reasons == [] and watchdog.signals == []
     finally:
-        await worker.stop()
-        engine.dispose()
+        await _stop_poll_loop(worker, engine)
 
 
 async def _assert_poll_loop_escalates(tmp_path, monkeypatch, failures: list[BaseException]) -> int:
@@ -838,8 +851,7 @@ async def _assert_poll_loop_escalates(tmp_path, monkeypatch, failures: list[Base
         assert watchdog.reasons == [RecoveryReason.REQUIRED_WORKER_LOST]
         return len(scans)
     finally:
-        await worker.stop()
-        engine.dispose()
+        await _stop_poll_loop(worker, engine)
 
 
 @pytest.mark.asyncio
@@ -874,8 +886,7 @@ async def test_poll_loop_bound_counts_only_consecutive_transient_errors(tmp_path
         assert await _until(completed), "the admitted job must still run"
         assert watchdog.reasons == [] and watchdog.signals == []
     finally:
-        await worker.stop()
-        engine.dispose()
+        await _stop_poll_loop(worker, engine)
 
 
 @pytest.mark.asyncio
@@ -895,8 +906,7 @@ async def test_poll_loop_waits_a_full_interval_after_a_failed_scan_despite_new_w
         gaps = [later - earlier for earlier, later in pairwise(scans[:3])]
         assert all(gap >= 0.9 * interval for gap in gaps), gaps
     finally:
-        await worker.stop()
-        engine.dispose()
+        await _stop_poll_loop(worker, engine)
 
 
 async def _poll_loop_reaping_one_lease(tmp_path, monkeypatch, *, fault: str):
@@ -986,8 +996,7 @@ async def test_poll_loop_escalates_on_a_transient_error_inside_a_reap_lease(tmp_
             assert await _until(lambda: bool(watchdog.signals))
             assert watchdog.reasons == [RecoveryReason.REQUIRED_WORKER_LOST]
         finally:
-            await worker.stop()
-            engine.dispose()
+            await _stop_poll_loop(worker, engine)
     lost = [entry for entry in logs if entry["event"] == "composer_operation.worker_loop_lost"]
     assert [(entry["exc_class"], entry["cause_class"]) for entry in lost] == [("ComposerReapCustodyUnknown", "OperationalError")], (
         "the loop-lost log names the original driver class"
@@ -1013,8 +1022,7 @@ async def test_poll_loop_escalates_on_a_transient_error_from_an_own_lapsed_reap_
         expected_status = "failed" if fault == "own_lapsed_committed" else "queued"
         assert current is not None and current.status == expected_status, "the committed case's write landed; the other wrote nothing"
     finally:
-        await worker.stop()
-        engine.dispose()
+        await _stop_poll_loop(worker, engine)
 
 
 @pytest.mark.asyncio
@@ -1037,5 +1045,4 @@ async def test_poll_loop_retries_a_transient_error_from_a_custody_free_reap_stat
         assert scans, "the job was claimed by a later scan"
         assert watchdog.reasons == [] and watchdog.signals == []
     finally:
-        await worker.stop()
-        engine.dispose()
+        await _stop_poll_loop(worker, engine)
