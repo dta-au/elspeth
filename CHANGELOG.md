@@ -567,6 +567,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   instead of running the row again. Resume previously refused such a run, or failed on a second outcome for the row.
   This adds one database statement per lost collector member and two per lost fork branch, which read the time and mark
   the loss as applied. Rows that complete need no extra statement.
+- A run that ended because a transform broke its declared contract on a grouped row can now be resumed; resume
+  previously refused it.
 - When a run or resume ends with failures or is interrupted, the command line counts the rows whose transform failed
   by step and reason, and lists at most five of them with source position, step and reason in plain words. JSON output
   has the counts in `rows_not_completed_by_reason`, the list in `rows_not_completed` and the total in

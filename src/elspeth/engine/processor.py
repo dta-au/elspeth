@@ -696,6 +696,7 @@ class RowProcessor:
             data_flow=data_flow,
             before_terminal_audit=self._heartbeat_active_claim,
             declared_input_proof=traversal.declared_input_proof,
+            member_loss_specs=self.member_loss_specs,
         )
         self._gate_executor = GateExecutor(
             execution,
