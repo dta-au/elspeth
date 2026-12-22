@@ -488,7 +488,7 @@ async def test_invocation_only_writers_reload_with_result_variant(visible_writer
             (receipt,) = (item for group in calls for item in group or () if item["_kind"] == "audit")
     finally:
         reader.dispose()
-    assert StoredToolInvocation.from_envelope(receipt).admission == invocation.admission
+    assert StoredToolInvocation.from_envelope(receipt).admission_reference == invocation.admission.reference
     await _assert_retained_invocation_reaches_hatch(service, session, context, name, success=name == "list_sources")
 
 

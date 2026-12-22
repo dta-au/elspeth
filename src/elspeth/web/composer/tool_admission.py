@@ -45,13 +45,21 @@ class AdmissionCapture:
 
     __slots__ = ("_admitted_arguments", "_bound", "_expected", "_operation", "_scope", "_snapshot_hash", "_state", "_tool_name")
 
-    def __init__(self, tool_name: str, scope: AdmissionScope, snapshot_hash: str | None, expected: AdmittedOperation | None = None) -> None:
+    def __init__(
+        self,
+        tool_name: str,
+        scope: AdmissionScope,
+        snapshot_hash: str | None,
+        *,
+        expected: AdmittedOperation | None = None,
+        state: CompositionState | None = None,
+    ) -> None:
         self._tool_name = tool_name
         self._scope = scope
         self._snapshot_hash = snapshot_hash
         self._expected = expected
         # The state ``scope`` was computed from, so that the same object is not hashed again.
-        self._state: CompositionState | None = None
+        self._state = state
         self._bound = False
         self._operation: AdmittedOperation | None = None
         self._admitted_arguments: AdmittedArguments | None = None
@@ -104,8 +112,7 @@ class AdmissionCapture:
             policy_hash=policy,
             baseline_hash=None,
         )
-        capture = cls(tool_name, scope, snapshot_hash, expected)
-        capture._state = state
+        capture = cls(tool_name, scope, snapshot_hash, expected=expected, state=state)
         if tool_name in {"diff_pipeline", "get_pipeline_state"} and baseline is not None:
             capture.bind_comparison(baseline, baseline_kind)
         return capture
@@ -117,9 +124,7 @@ class AdmissionCapture:
         """
         if self._operation is None:
             raise FrameworkBugError("Only an admitted call can apply prepared arguments")
-        prepared = AdmissionCapture(self._tool_name, self._scope, self._snapshot_hash)
-        prepared._state = self._state
-        return prepared
+        return AdmissionCapture(self._tool_name, self._scope, self._snapshot_hash, state=self._state)
 
     @property
     def operation(self) -> AdmittedOperation | None:

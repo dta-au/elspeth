@@ -63,7 +63,9 @@ def test_readme_operational_cutover_states_the_live_schema_epochs() -> None:
     assert "Payload purge requires an enrolled single-host Linux deployment" in text
     assert "docs/runbooks/database-maintenance.md#payload-retention" in text
     assert "Before upgrading, use the earlier application to finish interrupted runs and export what you need" in text
-    assert f"Sessions epoch {SESSION_SCHEMA_EPOCH} records the identity of each admitted Composer operation" in text
+    assert (
+        f"Sessions epoch {SESSION_SCHEMA_EPOCH} records the operation that every completed web Composer tool call was admitted as" in text
+    )
     assert "Epoch 83 records the tools required by each post-call hint" in text
     assert "Epoch 82 records shared pipeline imports, their files and publication attempts" in text
     assert "two indexed keys for replaying private Composer evidence introduced in epoch 81" in text
