@@ -1477,22 +1477,7 @@ def run(
         _emit_payload_error(e, output_format)
         raise typer.Exit(1) from None
     except GracefulShutdownError as e:
-        if output_format == "json":
-            import json as json_mod
-
-            machine_document().write(
-                json_mod.dumps(
-                    {
-                        "event": "interrupted",
-                        "run_id": e.run_id,
-                        "rows_processed": e.rows_processed,
-                        "message": str(e),
-                    }
-                )
-            )
-        else:
-            typer.echo(f"\nPipeline interrupted after {e.rows_processed} rows.")
-            _emit_interrupted_resume_guidance_from_url(config.landscape.url, passphrase, e.run_id)
+        _emit_interrupted_from_url(config.landscape.url, passphrase, e, output_format)
         raise typer.Exit(3)  # noqa: B904 -- distinct exit code: 0=success, 1=error, 3=interrupted
     except RunWorkerEvictedError as e:
         _emit_worker_evicted_event(e, output_format)
@@ -2083,6 +2068,7 @@ def _open_recovery_landscape(config: ElspethSettings, *, db_url: str, passphrase
 
 class _FailureFields(TypedDict):
     rows_not_completed_total: int
+    rows_not_completed_by_reason: list[dict[str, str | int]]
     rows_not_completed: list[dict[str, str | int]]
     rows_not_completed_error: NotRequired[dict[str, str]]
 
@@ -2092,7 +2078,7 @@ class _RunCompletion(ExecutionResult, _FailureFields):
 
 
 def _completion_failures(db: LandscapeDB, run_id: str, status: RunStatus) -> TransformFailureSummary:
-    if status not in (RunStatus.COMPLETED_WITH_FAILURES, RunStatus.FAILED):
+    if status not in (RunStatus.COMPLETED_WITH_FAILURES, RunStatus.FAILED, RunStatus.INTERRUPTED):
         return TransformFailureSummary(0, {}, ())
     with db.read_only_connection() as conn:
         return read_transform_failures(conn, (run_id,), include_routed=True)[run_id]
@@ -2109,7 +2095,13 @@ def _failure_fields(summary: TransformFailureSummary) -> _FailureFields:
         }
         for row in summary.rows
     ]
-    fields: _FailureFields = {"rows_not_completed_total": summary.total, "rows_not_completed": rows}
+    fields: _FailureFields = {
+        "rows_not_completed_total": summary.total,
+        "rows_not_completed_by_reason": [
+            {"node_id": node_id, "reason": reason, "count": count} for (node_id, reason), count in sorted(summary.counts.items())
+        ],
+        "rows_not_completed": rows,
+    }
     if summary.error is not None:
         fields["rows_not_completed_error"] = {"error_type": summary.error.error_type, "message": summary.error.message}
     return fields
@@ -2123,8 +2115,82 @@ def _echo_incomplete_rows(summary: TransformFailureSummary) -> None:
         return
     unit = "transform failure" if summary.total == 1 else "transform failures"
     typer.echo(f"\nRows not completed (showing {len(summary.rows)} of {summary.total} {unit})")
+    for (node_id, reason), count in sorted(summary.counts.items()):
+        typer.echo(f"  {count} at {node_id} — {TRANSFORM_REASON_TEXT[reason]}")
+    typer.echo("  First rows:")
     for row in summary.rows:
-        typer.echo(f"  Source row index {row.source_row_index} ({row.row_id}) at {row.node_id} — {TRANSFORM_REASON_TEXT[row.reason]}")
+        typer.echo(f"    Source row index {row.source_row_index} ({row.row_id}) at {row.node_id} — {TRANSFORM_REASON_TEXT[row.reason]}")
+
+
+def _emit_interrupted(
+    db: LandscapeDB,
+    exc: GracefulShutdownError,
+    output_format: Literal["console", "json"],
+    *,
+    command: Literal["Pipeline", "Resume"],
+) -> None:
+    """Report an interrupted run, with the rows whose transform failed or was cancelled by the stop.
+
+    Never raises: exit code 3 must survive a report that cannot be read, so
+    the output says that instead.
+    """
+    try:
+        failures = _completion_failures(db, exc.run_id, RunStatus.INTERRUPTED)
+    except Exception as read_error:  # the report must not mask the interrupted exit
+        _write_interrupted(exc, output_format, read_error, command=command)
+    else:
+        _write_interrupted(exc, output_format, failures, command=command)
+    if output_format == "console":
+        _emit_interrupted_resume_guidance(db, exc.run_id)
+
+
+def _emit_interrupted_from_url(
+    db_url: str, passphrase: str | None, exc: GracefulShutdownError, output_format: Literal["console", "json"]
+) -> None:
+    """Report an interrupted ``run``, whose shutdown handler has no open audit database. Never raises."""
+    from elspeth.core.landscape import LandscapeDB
+
+    try:
+        db = LandscapeDB.from_url(db_url, passphrase=passphrase, create_tables=False)
+    except Exception as open_error:  # the report must not mask the interrupted exit
+        _write_interrupted(exc, output_format, open_error, command="Pipeline")
+        if output_format == "console":
+            typer.echo(f"Resumability check failed ({type(open_error).__name__}: {open_error}); probe with: elspeth resume {exc.run_id}")
+        return
+    try:
+        _emit_interrupted(db, exc, output_format, command="Pipeline")
+    finally:
+        _close_landscape_db(db, pending_exc=None)
+
+
+def _write_interrupted(
+    exc: GracefulShutdownError,
+    output_format: Literal["console", "json"],
+    failures: TransformFailureSummary | Exception,
+    *,
+    command: Literal["Pipeline", "Resume"],
+) -> None:
+    unreadable = "The failure report could not be read from the audit database."
+    if output_format == "json":
+        import json
+
+        event: dict[str, object] = {
+            "event": "interrupted",
+            "run_id": exc.run_id,
+            "rows_processed": exc.rows_processed,
+            "message": str(exc),
+        }
+        if isinstance(failures, Exception):
+            event["rows_not_completed_error"] = {"error_type": type(failures).__name__, "message": unreadable}
+        else:
+            event.update(_failure_fields(failures))
+        machine_document().write(json.dumps(event))
+        return
+    typer.echo(f"\n{command} interrupted after {exc.rows_processed} rows.")
+    if isinstance(failures, Exception):
+        typer.echo(f"\nRows not completed: cannot be listed — {unreadable}")
+    else:
+        _echo_incomplete_rows(failures)
 
 
 def _execute_pipeline_with_instances(
@@ -3368,26 +3434,6 @@ def _emit_interrupted_resume_guidance(db: LandscapeDB, run_id: str) -> None:
     typer.echo(f"Resume with: elspeth resume {run_id} --execute")
 
 
-def _emit_interrupted_resume_guidance_from_url(db_url: str, passphrase: str | None, run_id: str) -> None:
-    """Open the audit DB and emit interrupted-resume guidance, never raising.
-
-    Used by the ``run`` command's shutdown handler, which has no open
-    LandscapeDB in scope; the ``resume`` command passes its open handle to
-    :func:`_emit_interrupted_resume_guidance` directly.
-    """
-    from elspeth.core.landscape import LandscapeDB
-
-    try:
-        guidance_db = LandscapeDB.from_url(db_url, passphrase=passphrase, create_tables=False)
-    except Exception as exc:  # guidance must not mask the interrupted exit
-        typer.echo(f"Resumability check failed ({type(exc).__name__}: {exc}); probe with: elspeth resume {run_id}")
-        return
-    try:
-        _emit_interrupted_resume_guidance(guidance_db, run_id)
-    finally:
-        _close_landscape_db(guidance_db, pending_exc=None)
-
-
 def _leaderless_abandon_hint(db: LandscapeDB, run_id: str) -> str | None:
     """The ``elspeth abandon`` hint, or ``None`` when the run is not leaderless.
 
@@ -3917,22 +3963,7 @@ def resume(
         except PayloadLedgerError:
             raise
         except GracefulShutdownError as e:
-            if output_format == "json":
-                import json as json_mod
-
-                machine_document().write(
-                    json_mod.dumps(
-                        {
-                            "event": "interrupted",
-                            "run_id": e.run_id,
-                            "rows_processed": e.rows_processed,
-                            "message": str(e),
-                        }
-                    )
-                )
-            else:
-                typer.echo(f"\nResume interrupted after {e.rows_processed} rows.")
-                _emit_interrupted_resume_guidance(db, e.run_id)
+            _emit_interrupted(db, e, output_format, command="Resume")
             raise typer.Exit(3)  # noqa: B904 -- distinct exit code: 0=success, 1=error, 3=interrupted
         except (EmptyResumeStateError, IncompleteSourceResumeError, NonResumableRunError) as e:
             # ADR-025 §3: this catch MUST precede the TIER_1_ERRORS

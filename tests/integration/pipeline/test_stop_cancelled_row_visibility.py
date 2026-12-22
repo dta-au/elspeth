@@ -6,8 +6,10 @@ import json
 import logging
 import sys
 import threading
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from types import FrameType
+from typing import Any
 
 import pytest
 import yaml
@@ -24,6 +26,7 @@ from elspeth.core.landscape.schema import (
     tokens_table,
     transform_errors_table,
 )
+from elspeth.plugins.transforms.type_coerce import TypeCoerce
 from elspeth.plugins.transforms.value_transform import ValueTransform
 from elspeth.web.execution.discard_summary import load_discard_summaries_from_db
 from tests.fixtures.passthrough_batch_plugins import passthrough_batch_plugins
@@ -198,13 +201,13 @@ def _invoke(args: list[str], window: _Window, expected_exit: int) -> str:
     return result.stdout
 
 
-def _settings(root: Path) -> tuple[str, list[str]]:
+def _settings(root: Path, template: str = _SETTINGS, docs: Sequence[Mapping[str, object]] = _DOCS) -> tuple[str, list[str]]:
     root.mkdir()
     source = root / "docs.jsonl"
-    source.write_text("".join(json.dumps(doc) + "\n" for doc in _DOCS))
+    source.write_text("".join(json.dumps(doc) + "\n" for doc in docs))
     url = f"sqlite:///{root / 'audit.db'}"
     settings = root / "settings.yaml"
-    config = yaml.safe_load(_SETTINGS.replace("@INPUT@", str(source)).replace("@OUTPUT@", str(root / "out.jsonl")))
+    config = yaml.safe_load(template.replace("@INPUT@", str(source)).replace("@OUTPUT@", str(root / "out.jsonl")))
     config["landscape"] = {"url": url}
     config["checkpoint"] = {"enabled": True, "frequency": "every_row"}
     config["payload_store"] = {"backend": "filesystem", "base_path": str(root / "payloads")}
@@ -318,3 +321,103 @@ def test_stop_cancelled_row_is_visible_after_resume(tmp_path: Path, mode: str, c
     assert "Stopped during shutdown after an earlier step ran" in stage["reason_text"]
     assert stage["rows"] == [{"row_id": row_id, "source_row_index": position, "token_id": token_id}]
     assert "shutdown requested before transform admission" not in summary.model_dump_json()
+
+
+_COERCE_SETTINGS = """
+sources:
+  docs:
+    plugin: json
+    on_success: batch_in
+    options: {path: @INPUT@, format: jsonl, schema: {mode: observed}, on_validation_failure: discard}
+aggregations:
+  - name: exhaust_source
+    plugin: test_passthrough_identity_batch
+    input: batch_in
+    on_success: coerce_in
+    on_error: discard
+    trigger: {count: 100}
+    output_mode: passthrough
+    options:
+      schema: {mode: observed}
+transforms:
+  - name: coerce
+    plugin: type_coerce
+    input: coerce_in
+    on_success: mark_in
+    on_error: discard
+    options:
+      schema: {mode: observed}
+      conversions: [{field: score, to: int}]
+  - name: mark
+    plugin: value_transform
+    input: mark_in
+    on_success: out
+    on_error: discard
+    options:
+      schema: {mode: observed}
+      operations: [{target: marked, expression: "row['score'] + 1"}]
+sinks:
+  out:
+    plugin: json
+    on_write_failure: discard
+    options: {path: @OUTPUT@, format: jsonl, schema: {mode: observed}}
+"""
+
+
+@pytest.mark.parametrize("mode", ["console", "json"])
+def test_a_row_cut_after_the_listed_rows_is_counted_by_its_reason(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    """Five earlier failures fill the list; the counts still name the rows a stop cut, in every ending."""
+    stop_after = {5, 6}
+    process = TypeCoerce.process
+
+    def stopping_process(self: TypeCoerce, row: Any, ctx: Any) -> Any:
+        result = process(self, row, ctx)
+        if row["id"] in stop_after:
+            stop_after.remove(row["id"])
+            ctx.shutdown_event.set()
+        return result
+
+    monkeypatch.setattr(TypeCoerce, "process", stopping_process)
+    url, args = _settings(tmp_path / "run", _COERCE_SETTINGS, [{"id": i, "score": "bad" if i < 5 else "1"} for i in range(8)])
+    args.extend(["--format", mode, "--execute"])
+
+    def report(command: list[str], exit_code: int) -> tuple[str, dict[str, Any]]:
+        result = CliRunner().invoke(app, command)
+        assert result.exit_code == exit_code, (result.output, result.exception)
+        if mode == "console":
+            return result.stdout, {}
+        lines = result.stdout.splitlines()
+        if exit_code == 3:
+            event = json.loads(lines[-1])
+            assert event["event"] == "interrupted"
+            return result.stdout, event
+        return result.stdout, json.loads("\n".join(lines[lines.index("{") :]))["result"]
+
+    def assert_counts(ending: str, stdout: str, fields: dict[str, Any], cut_rows: int) -> None:
+        with LandscapeDB.from_url(url, create_tables=False) as db:
+            [summary] = load_discard_summaries_from_db(db, [run_id_in(db)]).values()
+        stages = [stage for stage in summary.model_dump(mode="json")["stages"] if stage["stage"] == "transform_validation"]
+        assert sorted((stage["reason"], stage["count"]) for stage in stages) == [(_REASON, cut_rows), ("type_mismatch", 5)]
+        if mode == "json":
+            assert fields["rows_not_completed_total"] == 5 + cut_rows
+            assert [row["source_row_index"] for row in fields["rows_not_completed"]] == [0, 1, 2, 3, 4]
+            assert fields["rows_not_completed_by_reason"] == [
+                {"node_id": stage["node_id"], "reason": stage["reason"], "count": stage["count"]} for stage in stages
+            ]
+            return
+        block = stdout.split(ending)[1]
+        assert f"showing 5 of {5 + cut_rows} transform failures" in block
+        for stage in stages:
+            assert f"  {stage['count']} at {stage['node_id']} — {stage['reason_text']}\n" in block
+
+    def run_id_in(db: LandscapeDB) -> str:
+        with db.read_only_connection() as conn:
+            return str(conn.execute(select(runs_table.c.run_id)).scalar_one())
+
+    with passthrough_batch_plugins():
+        assert_counts("Pipeline interrupted after", *report(["run", *args], 3), cut_rows=1)
+        with LandscapeDB.from_url(url, create_tables=False) as db:
+            run_id = run_id_in(db)
+        assert_counts("Resume interrupted after", *report(["resume", run_id, *args], 3), cut_rows=2)
+        assert_counts("Resume complete:", *report(["resume", run_id, *args], 1), cut_rows=2)
+    assert len((tmp_path / "run" / "out.jsonl").read_text().splitlines()) == 1

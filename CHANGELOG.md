@@ -565,9 +565,10 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - A run whose process ended after a row's final outcome was recorded, but before the row's work item closed, can now be
   resumed. A member's loss is recorded together with its outcome, and resume closes the item with the recorded outcome
   instead of running the row again. Resume previously refused such a run, or failed on a second outcome for the row.
-- When a run or resume ends with failures, the command line lists rows whose transform failed: source position, step
-  and reason in plain words, at most five rows with the full total. JSON output has the same list in
-  `rows_not_completed` and the total in `rows_not_completed_total`. The web run results show the same for discarded
+- When a run or resume ends with failures or is interrupted, the command line counts the rows whose transform failed
+  by step and reason, and lists at most five of them with source position, step and reason in plain words. JSON output
+  has the counts in `rows_not_completed_by_reason`, the list in `rows_not_completed` and the total in
+  `rows_not_completed_total`. The web run results show the same for discarded
   rows, including a row that a stop ended after an earlier step had run. If a failure record cannot be read, the
   output says so and the command exits 4.
 - Resume with many surviving failed groups no longer reads the run's settled groups again for every 64 failures.
