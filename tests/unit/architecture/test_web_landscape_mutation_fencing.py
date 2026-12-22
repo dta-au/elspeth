@@ -713,7 +713,8 @@ def _verb_authority_scope(path: str, method: str) -> str:
 # The ledger's remaining writes, cancellation seat and paired renewal add
 # 85 net sites. The two operation completion paths share a single CAS.
 # Both empty and nonempty releases use the same group_records insert.
-_EXPECTED_DML_COUNT = 256
+# record_group_losses marks a loss adopted once its claim has told the closer.
+_EXPECTED_DML_COUNT = 257
 # D8.1 (P4-D8 elspeth-43ddb79074): 6ca139a7… → 504d39e2…. Count 139 and the write set
 # unchanged; twelve construction FINGERPRINTS moved because the constructions
 # themselves were rewritten to fence first / execute once: the eleven
@@ -855,7 +856,7 @@ _EXPECTED_DML_COUNT = 256
 # Include each ledger writer and its callers' receipt-bound mutations.
 # Pending sink transitions in the journal and disposition writers persist
 # decision provenance together with the outcome. The write set is unchanged.
-_EXPECTED_DML_INVENTORY_SHA256 = "c8e3c17585addb4e1b97d930246a83beca78d0358069c9c4b49fc4c7a2f9e082"
+_EXPECTED_DML_INVENTORY_SHA256 = "bd53116e637336f66787777030648003efc305b4690760d7b258defc95dfed80"
 _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
     {
         ("aggregation_result_members", "insert"),
@@ -1238,7 +1239,8 @@ _EXPECTED_PRODUCTION_CALLER_SHA256 = "6921fa64a4f6f8441e0947b73f5ccfb2f891956411
 # registration move 19 edges out and 101 in, counted with multiplicity.
 # Staging expiry and invalidated-attempt cleanup add two more.
 # The release uses its locked connection for holds, flush and quarantines. The scheduler event carries the follower result.
-_EXPECTED_SUBORDINATE_EDGE_COUNT = 244
+# An item outcome writes its member losses inside its own fenced transaction.
+_EXPECTED_SUBORDINATE_EDGE_COUNT = 245
 # Export retry repair: 154 edges remain; _reserve_export -> _lock_stream moves
 # 30cdda6842ae896d -> 79fef0a1995bd81d because create excludes existing winners.
 # Measured by the gate's scanner against 49c184508: one moved, no arrivals/departures.
@@ -1262,7 +1264,7 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 244
 # verdict transaction.
 # Preserve the recorded reason at both aggregation writers, journal the
 # decision at both parking paths and bind the original quarantine reason.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "060d012d862996619cace0233f8ef789046eaf46e8dbfd009aae6218e886b963"
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "bd93f424d73e29a06d57edfe95369a450e6d9d0455ef05a8a00598884eee8f81"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
