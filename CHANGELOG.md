@@ -583,6 +583,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   installed package carries none, at `/usr/share/doc/elspeth/third-party/tokenizers-0.22.2/LICENSE` (root-owned,
   read-only). A test binds the shipped text to its recorded version and digest, and the release workflow checks the
   text, its owner and mode in the application images.
+- A process started with `elspeth join` reads payload references as the run's leader does. When the run had refused a
+  row's reference and the payload was registered later, the joined process ended with an error. The row now gets its
+  recorded row error.
 - The application and gateway images include a native dependency index and
   bundled notices under `/usr/share/doc/elspeth/compiled`. The index lists
   the installed files, references visible in the binaries and additional
