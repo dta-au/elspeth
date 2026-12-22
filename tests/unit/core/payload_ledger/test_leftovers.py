@@ -26,8 +26,9 @@ from sqlalchemy import Connection, create_engine, func, select, update
 from elspeth.contracts import ReproducibilityGrade
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import RunStatus
-from elspeth.contracts.payload_admission import ClaimRequest
-from elspeth.contracts.payload_identity import PayloadBinding, PayloadHolderKind, PayloadLedgerError
+from elspeth.contracts.hashing import CANONICAL_VERSION
+from elspeth.contracts.payload_admission import ClaimRequest, RunPayloadAdmission
+from elspeth.contracts.payload_identity import PayloadBinding, PayloadHolderKind, PayloadLedgerError, PayloadRunMode
 from elspeth.contracts.payload_store import IntegrityError as PayloadFolderError
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
@@ -36,6 +37,7 @@ from elspeth.core.landscape.schema import FROZEN_MEMBER_STATES, PayloadPermitSta
 from elspeth.core.landscape.schema import payload_acquisitions_table as acquisitions
 from elspeth.core.landscape.schema import payload_audit_events_table as events
 from elspeth.core.landscape.schema import payload_digests_table as digests
+from elspeth.core.landscape.schema import payload_holders_table as holders
 from elspeth.core.landscape.schema import payload_members_table as members
 from elspeth.core.landscape.schema import payload_permits_table as permits
 from elspeth.core.landscape.schema import payload_reservations_table as reservations
@@ -49,7 +51,9 @@ from elspeth.core.payload_ledger.authority import reserve_holder_on
 from elspeth.core.payload_ledger.binding import recheck_payload_binding
 from elspeth.core.payload_ledger.liveness import LockMode
 from elspeth.core.payload_ledger.protection import has_live_sources_on
+from elspeth.core.payload_ledger.provisioning import provision_share_root
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
+from elspeth.core.payload_ledger.semantics import PayloadEvidenceError
 from elspeth.core.payload_ledger.store import LedgerStore
 from elspeth.core.retention.report import leftover_removal_line, leftover_summary
 from tests.fixtures.landscape import make_factory
@@ -978,6 +982,56 @@ class LeftoverCases:
             assert (totals.leftover_bytes, totals.oldest, totals.newest) == (0, None, None)
         assert (report.exit_code, removal.exit_code) == (0, 0) and report.unexplained == removal.unexplained == 2
         assert _file(store.binding, key).exists() and temp.exists()
+
+    def test_worker_of_another_store_in_the_same_database_explains_no_file(self, root: _Root) -> None:
+        """Two stores in one database whose runs executed at different times. A file answers to the runs of its own store only."""
+        other = provision_share_root(root.db, root.binding)
+        assert other.namespace != root.binding.namespace
+        with root.db.write_connection() as conn:
+            stage = reserve_holder_on(
+                conn,
+                other,
+                kind=PayloadHolderKind.RUN,
+                holder_id="other-run",
+                owner_id="stager",
+                request_id="request",
+                expires_at=read_landscape_decision_time(conn) + timedelta(minutes=10),
+            )
+        make_factory(root.db).run_lifecycle.begin_run(
+            {},
+            CANONICAL_VERSION,
+            run_id="other-run",
+            payload_admission=RunPayloadAdmission(other, stage, "request", (), PayloadRunMode.RUNNABLE),
+            openrouter_catalog_sha256="0" * 64,
+            openrouter_catalog_source="bundled",
+        )
+        with root.db.read_only_connection() as conn:
+            held = conn.execute(select(holders.c.namespace, holders.c.state).where(holders.c.holder_id == "other-run")).one()
+            executing = conn.scalar(select(run_workers.c.entry_point).where(run_workers.c.run_id == "other-run"))
+        assert (held.namespace, held.state, executing) == (other.namespace, "ACTIVE", "run")
+        # This store's own run executed hours ago. Only the other store's run was executing when the files below were written.
+        with root.db.engine.begin() as conn:
+            now = read_landscape_decision_time(conn)
+            began, ended = now - timedelta(hours=3), now - timedelta(hours=2)
+            conn.execute(
+                update(run_workers).where(run_workers.c.run_id == EARLIER_RUN).values(registered_at=began, heartbeat_expires_at=ended)
+            )
+            conn.execute(update(seats).where(seats.c.run_id == EARLIER_RUN).values(leader_heartbeat_expires_at=ended))
+        key = _orphan(root.binding, b"written at a time of the other store's run")
+        temp = _orphan_temp(root.binding, key)
+        with _aged(), patch.object(os, "unlink", side_effect=AssertionError("a file that no run of its own store explains")):
+            report, _ = _run(root.db, root.binding, remove=False)
+            assert (report.leftovers, report.temps, report.unplaced, report.unplaced_temps, report.later) == (0, 0, 1, 1, 2)
+            # The ledger itself accepts a run only in the store this database is bound to, so a removal stops at its first read.
+            for current in (False, True):
+                with pytest.raises(PayloadEvidenceError, match="lacks a bound payload generation"):
+                    _run(root.db, root.binding, remove=True, current=current)
+        assert _file(root.binding, key).exists() and temp.exists()
+        # A run of this store at that time: the same files are its leftovers.
+        active_run_payload(root.db, root.binding.root, "own-run")
+        with _aged():
+            explained, _ = _run(root.db, root.binding, remove=False)
+        assert (explained.leftovers, explained.temps, explained.unexplained, explained.later) == (1, 1, 0, 0)
 
     def test_counts_bytes_and_times_of_what_a_removal_would_take(self, root: _Root) -> None:
         first = _orphan(root.binding, b"one")
