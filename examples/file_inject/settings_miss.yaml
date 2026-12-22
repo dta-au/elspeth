@@ -5,7 +5,8 @@
 #
 # on_miss defaults to `fail`, so that row becomes a per-row error and is
 # routed by on_error to the `unmatched` sink, exactly as it arrived. The
-# alternative, on_miss: null, writes the ticket with `guidance: null`. Choose
+# alternative, on_miss: "null" (quoted; a bare null means unset, which is
+# `fail`), writes the ticket with `guidance: null`. Choose
 # it only when a row without guidance is a legitimate outcome that something
 # downstream checks for: a prompt rendered from a null would otherwise look
 # like any other prompt.

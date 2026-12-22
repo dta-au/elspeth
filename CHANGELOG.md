@@ -610,6 +610,27 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - When the audit database, sessions database, rate-limit store or local account store fails to start, ELSPETH now closes the database connections and files it had opened before reporting the original error.
 - Switching chat sessions opens the new transcript at the right place: an empty one at the top and a loaded one at its latest message, reached without an animated scroll. The jump-to-latest button no longer stays visible or flashes after a switch or when the transcript is cleared.
 - Composer: validation repair guidance now describes each fix as an edit to the pipeline proposal, names only tools the planner can use, and states the conditions a repair must meet, so following it no longer leads to a further refusal in the covered cases. A connection named like a pipeline output is now repaired by renaming both its producer and its readers, and a pipeline cycle has its own repair naming the routes that can close it. A step's suggested destinations no longer include its own input. The shared fork-branch message names two barriers and counts the rest.
+- Composer: following a validation repair as written now clears its error in more cases. The guidance tells a planner to
+  trace a missing field to the step that creates it, to update readers of a nested merge when branches move, to compare
+  a numeric gate condition with a value, to use a query's own variable names, and to resend a rejected new component
+  instead of patching it. Guidance that a pipeline proposal can receive names a tool outside the planner's palette only
+  where it says so, and the LLM step's own option refusals no longer show an edit-tool call.
+- `file_inject`: the option help, refusals and documentation now write the null miss policy as `on_miss: "null"`. A bare
+  YAML or JSON `null` means unset, which fails the row. The policy itself is unchanged.
+- Composer: rebinding a source to another file keeps its configured options when the call omits them and the source
+  plugin is unchanged, and the result names the kept options. Options sent with the call replace all of them. When the
+  new file differs, `set_source_from_blob` checks the kept options against its header and refuses, naming the settings
+  that do not fit (`source_options_file_mismatch`). When the start of the file does not show whether they fit, the
+  options stay and the result says they were not checked. A change that waits for approval says so on its card.
+- Composer: the repairs for an invalid source, node, output, scope, connection or branch name state the exact length
+  limit, characters and reserved names. The repair for two producers of one connection now also names a queue. A coalesce with fewer than two different branches now gets a repair.
+- Composer: a pipeline proposal with an unknown node type, a reserved or invalid name, or a name shared between
+  components now receives its specific error code and repair.
+- Composer: adding, patching or inserting a step whose term review is not wired into the prompt now reports
+  `vague_term_unwired`, as a whole-pipeline proposal already did.
+- Composer: the planner instructions and tool descriptions now match the tools on review status in edit results, named
+  sources, oversized state reads, proposals made before the pipeline changed, model-choice reviews, gate-route
+  reviews and files the assistant wrote.
 - Scripts: during a merge, the trust-tier ratchet pre-commit hook compares the merged tree against every parent, so a merge is no longer refused for findings a merged branch already carries. A malformed merge record stops the hook without a verdict.
 - Scripts: the full-suite release gate quotes the interpreter, checkout and run-directory paths in its stage commands,
   so a checkout whose path holds spaces or shell pattern characters runs every stage with its own interpreter instead

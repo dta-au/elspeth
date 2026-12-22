@@ -842,7 +842,7 @@ class TestClosedCodeCatalogueInvariants:
         assert guidance is not None
         explanation, fix = guidance
         assert "own template" in explanation
-        assert "Remove the per-query template(s)" in fix
+        assert "Keep per-query templates off this node: remove any it has" in fix
         assert "queries all use the node-level template" in fix
         assert "the repair is wiring" not in fix
 

@@ -1816,7 +1816,7 @@ def _reject_file_inject_content_not_uploaded(state: CompositionState) -> None:
         return
     refusal = refusals[0]
     if refusal.cause == "default_content":
-        action = "Remove default_content from the YAML and use on_miss: null or on_miss: fail, then import again."
+        action = 'Remove default_content from the YAML and use on_miss: "null" (that string) or on_miss: "fail", then import again.'
     elif refusal.cause == "unaddressable_entry":
         action = f"Rename the entry in the YAML to a name of that form and import again. {FILE_INJECT_ENTRY_RENAME_CONSEQUENCE}"
     else:

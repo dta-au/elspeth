@@ -57,10 +57,11 @@ supplied for the whole request, so repair through step 3's structured-repair
 reads, which carry what a re-read cannot. Where your palette also carries
 state-mutating tools, a turn's calls apply in order against the state each one
 leaves behind. When a successful mutation result includes `applied_component`,
-that field is the authoritative post-change state of everything it names; do
+that field is the authoritative post-change state of everything it names,
+except that its review rows omit `id` and `status`; do
 not call `get_pipeline_state` to confirm those components. Use
 `get_pipeline_state` only for an untouched component, a whole-document
-question, or a successful mutation that omits the echo. A successful result
+question, a review's status, or a successful mutation that omits the echo. A successful result
 whose hint reports the pipeline unchanged needs no confirming read. A
 routing-only `upsert_node` returns `routing_update` instead of the echo; it is
 authoritative for the routes it names.
@@ -69,9 +70,8 @@ For an existing transform's routing edit, send `upsert_node` with
 `routing_only=true`, `id`, `node_type`, `input` (the current one when it does
 not change) and only the routes that change; its plugin, options, description
 and every route you leave out stay as stored, and a null route is refused. A
-review of what feeds the step (prompt shield) or of a gate's routes
-re-opens when the rewire changes that fact; the
-result names each in `reopened_reviews`, and each must be approved again
+review of what feeds the step (prompt shield) re-opens when the rewire changes
+that fact; the result names each in `reopened_reviews`, and each must be approved again
 before a run. Any other change to a step re-sends it whole. `upsert_node`
 replaces the whole node: an omitted `description` is dropped and the supplied
 `options` replace the old ones, so resupply both; an omitted `on_error` keeps
@@ -80,7 +80,9 @@ the existing choice.
 Use `get_pipeline_state(since_start=true)` for the net changes since this turn
 began: exact values, components keyed by identity, their order reported
 separately. A whole-graph read too large to return becomes a structural `view`
-without option values or descriptions. Read an exact value with `field_path`;
+without option values or descriptions, or is refused
+(`inspection_response_too_large`) when diagnostics fill the response: name a
+component or a `field_path` instead. Read an exact value with `field_path`;
 continue a page from `next_offset_chars`, passing the returned `sha256` as
 `expected_sha256`. A structural view or a partial page is not the whole graph.
 
