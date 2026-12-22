@@ -504,6 +504,7 @@ DIAGNOSTIC_CASES = (
         "lease_owner",
         "run_id",
     ),
+    *_text_cases(errors.HeartbeatUnansweredError, {"reason": "lock"}, "reason"),
     *_text_cases(
         errors.RunLeadershipLostError,
         {"run_id": "fixed-run", "worker_id": "fixed-worker", "leader_epoch": 7, "verb": "fixed-verb"},
