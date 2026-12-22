@@ -1,4 +1,13 @@
-"""Typed dependency roles for the concrete family contracts, not effect proof."""
+"""Typed dependency roles for the concrete family contracts, not effect proof.
+
+Annotation rule for every reserve helper: an interpreter floor of 3.14 defers
+SIGNATURE annotations only. A class-body annotation of a class whose decorator
+or metaclass reads ``__annotations__`` (a dataclass, a pydantic model) still
+executes when the class is defined, unless the module has
+``from __future__ import annotations``. So ``annotations_deferred`` answers for
+signatures and must not decide a class-body or module variable annotation; the
+helpers that require the future import keep it as a proof precondition.
+"""
 
 import ast
 import builtins

@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from functools import cached_property
 from typing import Any, cast, get_args
 
 import rfc8785
@@ -228,20 +229,15 @@ def checked_verdict(recorded: RecordedReason) -> _RecordedObject:
     return read_transform_verdict(recorded.text)
 
 
-@dataclass(frozen=True, slots=True, eq=False, repr=False)
+@dataclass(frozen=True, eq=False, repr=False)
 class ReasonView(Mapping[str, _FrozenValue]):
     """Lazy, detached projection. Writers can bind the text without decoding twice."""
 
     text: str
-    _cache: Mapping[str, _FrozenValue] | None = field(init=False, default=None)
 
-    @property
+    @cached_property
     def _fields(self) -> Mapping[str, _FrozenValue]:
-        fields = self._cache
-        if fields is None:
-            fields = cast(Mapping[str, _FrozenValue], deep_freeze(read_transform_verdict(self.text)))
-            object.__setattr__(self, "_cache", fields)
-        return fields
+        return cast(Mapping[str, _FrozenValue], deep_freeze(read_transform_verdict(self.text)))
 
     def __getitem__(self, key: str) -> _FrozenValue:
         return self._fields[key]
