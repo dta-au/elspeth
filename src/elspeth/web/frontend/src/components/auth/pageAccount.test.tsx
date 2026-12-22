@@ -6,6 +6,9 @@ import { createSecret, createSession, executePipeline, fetchCurrentUser, resolve
 import { activateIdentity } from "@/api/identityAdmin";
 import { purgeComposerCustody } from "@/stores/composerOperationCustody";
 import { SESSION_EXPIRED_MESSAGE, useAuthStore } from "@/stores/authStore";
+// Loaded before the first sign-in. The auth store imports it on demand, and the
+// test runner can hand over a module that another import is still evaluating.
+import "@/stores/sessionStore";
 import { resetStore } from "@/test/store-helpers";
 
 /** The accounts of one deployment, by the token that signs each of them in. */
