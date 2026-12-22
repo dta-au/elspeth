@@ -777,6 +777,9 @@ class InlineCases:
 
         with patch.object(inline, "_outside", before_the_commit):
             store._ledger._check_hold(seal)
+        # That read saw no claim. It must not be taken for the outcome: the attempt stays undecided, not staged again.
+        undecided = store._ledger.staging.find(seal.attempt_id)
+        assert undecided is not None and undecided.undecided and not undecided.registered
         attempts = _attempts(ledger_db)
         assert seal.attempt_id in attempts
         # The next read began after the commit and finds the registration.

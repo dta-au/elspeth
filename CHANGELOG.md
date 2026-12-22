@@ -512,7 +512,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   payload files yet, so expired and unrecorded files stay there. This is
   planned for the next release. A run that stores the bytes of a file under
   removal waits for the removal, for up to 30 seconds, and then stores them
-  again; one attempt of the command is limited to 20 seconds. If the
+  again; one attempt of the command works under the limits of a purge and
+  normally ends well inside that time. If the
   wait ends first, the run stops with an error. Resume it if it had finished
   reading its source (as with `snapshot_for_resume: true`); otherwise start
   it again. The

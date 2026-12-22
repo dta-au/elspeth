@@ -320,9 +320,10 @@ that purge uses. A file that a run has recorded since the listing is kept and co
 under `Kept because a run recorded them`; this is not a failure. A run that
 stores the same bytes while their removal is in progress waits for it, for up
 to 30 seconds, and then stores the bytes again. One removal normally takes
-a tenth of a second, and one attempt of this command is limited to 20
-seconds, the limits of a purge: ten for the removal and ten to record its
-result. If the wait still ends, the run stops with an error that
+a tenth of a second. One attempt of this command works under the limits of
+a purge: ten seconds for the removal and ten to record its result, and the
+read that confirms each of the two can take five seconds more while the
+database stays busy. If the wait still ends, the run stops with an error that
 names the payload under removal (it is the run that stops, not one row), and
 nothing false is recorded. When the command has ended, resume the run if it
 had finished reading its source when it stopped, which a source with

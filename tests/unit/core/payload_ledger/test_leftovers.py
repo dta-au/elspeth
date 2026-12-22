@@ -1308,7 +1308,10 @@ class LeftoverCases:
         ):
             started = monotonic()
             totals, _ = _run(root.db, root.binding, remove=True)
-            assert 0.9 <= monotonic() - started < 20
+            # The read that confirms the recorded request repeats until the window's budget ends, then the
+            # finishing attempts take their second. Measured 21.1 s with the 20 s window of this policy.
+            policy = _policy()
+            assert 0.9 <= monotonic() - started < policy.batch_seconds + policy.disposition_seconds + 1.0
         # One file was begun. Every later attempt goes on with it and takes no new file.
         assert sum(nominated) == 1 and len(nominated) > nominated.index(1) + 2, nominated
         if _digest(root.db, key) == ("DELETING", 1):
