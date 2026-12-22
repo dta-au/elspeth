@@ -55,6 +55,7 @@ from elspeth.plugins.sources.json_source import JSONSource
 from elspeth.plugins.transforms.batch_stats import BatchStats
 from elspeth.plugins.transforms.json_explode import JSONExplode
 from elspeth.plugins.transforms.value_transform import ValueTransform
+from tests.helpers.group_loss_facts import group_loss_facts
 
 _SETTINGS_YAML = """
 sources:
@@ -405,12 +406,15 @@ def test_cold_public_resume_preserves_nearest_cursor_before_any_collector_call(t
                 else:
                     result = _run(env)
             rows = _assert_completed(env, result)
+            with env["db"].connection() as conn:
+                losses = group_loss_facts(conn)
             assert len(states) == len(set(states)), "a completed transform state was executed twice"
             return {
                 "result": {k: v for k, v in result.to_dict().items() if k != "run_id"},
                 "rows": rows,
                 "calls": Counter(calls),
                 "batches": batches,
+                "losses": losses,
             }
         finally:
             env["db"].close()
