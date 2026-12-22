@@ -14,6 +14,7 @@ from dataclasses import dataclass
 
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.plugins.infrastructure.config_base import declared_source_schema_field_names
+from elspeth.plugins.infrastructure.text_decoding import BYTE_ESCAPE_ERRORS, contains_escaped_bytes
 from elspeth.plugins.sources.csv_source import CSVSourceConfig
 from elspeth.plugins.sources.field_normalization import FieldMappingCollisionError, resolve_field_names
 from elspeth.plugins.sources.json_source import JSONSourceConfig
@@ -78,9 +79,9 @@ def _encoding_shown(encoding: str, sample: FileSample) -> bool:
     A single-byte encoding reads any file, so its reading proves something only
     while the text is ASCII. UTF-8 refuses the text of other encodings.
     """
-    try:
-        text = decode_leading_text(sample.content, encoding, complete=len(sample.content) == sample.size_bytes)
-    except UnicodeDecodeError:
+    complete = len(sample.content) == sample.size_bytes
+    text = decode_leading_text(sample.content, encoding, complete=complete, errors=BYTE_ESCAPE_ERRORS)
+    if contains_escaped_bytes(text):
         return False
     return text.isascii() or codecs.lookup(encoding).name in ("utf-8", "utf-8-sig")
 

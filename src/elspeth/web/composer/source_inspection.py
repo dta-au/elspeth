@@ -241,11 +241,11 @@ class ConfiguredJsonInspection:
     all_rows_inspected: bool
 
 
-def decode_leading_text(sample: bytes, encoding: str, *, complete: bool) -> str:
-    """Decode strictly, as a source reads the file, a sample that may end inside a character."""
+def decode_leading_text(sample: bytes, encoding: str, *, complete: bool, errors: str = "strict") -> str:
+    """Decode, as a source reads the file, a sample that may end inside a character."""
     codec = decoding_codec(encoding)
     b"".decode(codec)  # refuses a codec that is not a text encoding
-    return codecs.getincrementaldecoder(codec)("strict").decode(sample, final=complete)
+    return codecs.getincrementaldecoder(codec)(errors).decode(sample, final=complete)
 
 
 _JSON_SPACE: Final[re.Pattern[str]] = re.compile(r"[ \t\n\r]*")
@@ -293,7 +293,7 @@ def _leading_json_records(text: str, data_key: str | None) -> list[Any]:
         while len(records) < _MAX_ROWS:
             record, position = value(position + 1)
             separator = text[position : position + 1]
-            if not separator and not isinstance(record, dict | list):
+            if not separator and type(record) not in (dict, list):
                 break  # the sample may have cut this value short
             records.append(record)
             if separator != ",":
