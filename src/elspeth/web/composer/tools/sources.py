@@ -43,7 +43,7 @@ from elspeth.web.composer.source_inspection import (
     inspect_blob_content,
     inspect_csv_source_content,
 )
-from elspeth.web.composer.source_rebind_fit import UNCHECKED, FileSample, RebindFit, csv_rebind_fit, json_rebind_fit
+from elspeth.web.composer.source_rebind_fit import FileSample, csv_rebind_fit, json_rebind_fit
 from elspeth.web.composer.state import (
     CompositionState,
     SourceSpec,
@@ -1260,21 +1260,25 @@ def _rebind_reads_another_file(stored: SourceSpec, resolved: _ResolvedSourceBlob
     return earlier is None or earlier["content_hash"] != resolved.payload["content_hash"]
 
 
-def _kept_options_fit(
+def _check_kept_options(
     resolved: _ResolvedSourceBlob,
     *,
     on_validation_failure: str,
     source_name: str,
     state: CompositionState,
     context: ToolContext,
-) -> RebindFit | ToolResult:
-    """Read the new file's header as the kept options would. A refusal means the stored file could not be read."""
+) -> tuple[ToolResult | None, bool]:
+    """Read the new file's header as the kept options would.
 
-    def refuse(message: str, error_code: str) -> ToolResult:
-        return _saved_graph_rejection_result(state, message, error_code=error_code, rejected_component=_source_component_id(source_name))
+    Returns the refusal, if any, and whether a header was there to check.
+    """
+
+    def refuse(message: str, error_code: str) -> tuple[ToolResult, bool]:
+        rejected = _source_component_id(source_name)
+        return _saved_graph_rejection_result(state, message, error_code=error_code, rejected_component=rejected), False
 
     if resolved.plugin not in ("csv", "json"):
-        return UNCHECKED
+        return None, False
     if context.session_engine is None or context.session_id is None:
         raise AuditIntegrityError("A resolved source blob requires the session context it was resolved in")
     blob_id = resolved.payload["blob_id"]
@@ -1296,8 +1300,16 @@ def _kept_options_fit(
     )
     config = {**deep_thaw(_source_options_for_prevalidation(resolved.options)), "on_validation_failure": on_validation_failure}
     if resolved.plugin == "csv":
-        return csv_rebind_fit(CSVSourceConfig.from_dict(config), sample)
-    return json_rebind_fit(JSONSourceConfig.from_dict(config), sample)
+        fit = csv_rebind_fit(CSVSourceConfig.from_dict(config), sample)
+    else:
+        fit = json_rebind_fit(JSONSourceConfig.from_dict(config), sample)
+    if fit.misfits:
+        return refuse(
+            f"Source '{source_name}' was not rebound: its kept settings ({', '.join(fit.misfits)}) do not fit the new file. "
+            "Nothing was changed. Look at the new file, then call again and send options for it.",
+            "source_options_file_mismatch",
+        )
+    return None, fit.checked
 
 
 def _dropped_guarantee(stored: SourceSpec | None, source: SourceSpec) -> bool:
@@ -1444,18 +1456,9 @@ def _execute_set_source_from_blob(
 
     checked = True
     if kept is not None and _rebind_reads_another_file(state.sources[source_name], resolved, context=context):
-        fit = _kept_options_fit(resolved, on_validation_failure=on_vf, source_name=source_name, state=state, context=context)
-        if isinstance(fit, ToolResult):
-            return fit
-        if fit.misfits:
-            return _saved_graph_rejection_result(
-                state,
-                f"Source '{source_name}' was not rebound: its kept settings ({', '.join(fit.misfits)}) do not fit the new file. "
-                "Nothing was changed. Look at the new file, then call again and send options for it.",
-                error_code="source_options_file_mismatch",
-                rejected_component=_source_component_id(source_name),
-            )
-        checked = fit.checked
+        refusal, checked = _check_kept_options(resolved, on_validation_failure=on_vf, source_name=source_name, state=state, context=context)
+        if refusal is not None:
+            return refusal
 
     # The tool takes no description, so a rebind keeps the stored one.
     source = SourceSpec(

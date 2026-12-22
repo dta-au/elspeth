@@ -43,7 +43,7 @@ class FileSample:
     size_bytes: int
 
 
-UNCHECKED = RebindFit(checked=False)
+_UNCHECKED = RebindFit(checked=False)
 _FITS = RebindFit(checked=True)
 
 
@@ -87,11 +87,11 @@ def csv_rebind_fit(config: CSVSourceConfig, sample: FileSample) -> RebindFit:
     if kept.observed_headers is None:
         # Nothing is left to read. Only a kept skip_rows can hide a header that is there.
         hidden = config.skip_rows > 0 and read(config.delimiter, skip_rows=0).runtime_headers is not None
-        return RebindFit(checked=True, misfits=("skip_rows",)) if hidden else UNCHECKED
+        return RebindFit(checked=True, misfits=("skip_rows",)) if hidden else _UNCHECKED
     if config.columns is not None:
         columns = tuple(config.columns)
         if read(config.delimiter, columns=columns).sample_row_count == 0:
-            return UNCHECKED
+            return _UNCHECKED
         return _headerless_fit(columns, kept=kept, usual=usual)
 
     def fits(names: Sequence[str]) -> bool:
@@ -106,7 +106,7 @@ def csv_rebind_fit(config: CSVSourceConfig, sample: FileSample) -> RebindFit:
             misfits.append("delimiter")
             names = usual.runtime_headers
     if names is None:
-        return UNCHECKED
+        return _UNCHECKED
     if not fits(names) and config.skip_rows:
         first = read(usual_delimiter if misfits else config.delimiter, skip_rows=0).runtime_headers
         if first is not None and fits(first):
@@ -158,7 +158,7 @@ def json_rebind_fit(config: JSONSourceConfig, sample: FileSample) -> RebindFit:
         records = rows(read(config))
         if not records:
             hidden = config.data_key is not None and bool(rows(read(config.model_copy(update={"data_key": None}))))
-            return RebindFit(checked=True, misfits=("data_key",)) if hidden else UNCHECKED
+            return RebindFit(checked=True, misfits=("data_key",)) if hidden else _UNCHECKED
     except FieldMappingCollisionError:
         return RebindFit(checked=True, misfits=("field_mapping",))
     return _FITS if _schema_fits(config.schema_config, records) else RebindFit(checked=True, misfits=("schema",))
