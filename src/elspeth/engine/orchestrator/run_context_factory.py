@@ -197,6 +197,7 @@ class RunContextFactory:
                 source_refs=refs.input_refs,
                 output_refs=refs.output_refs,
                 existence_refs=refs.existence_refs,
+                refused_refs=refs.refused_refs,
             )
             if self._call_mode_session_factory is None:
                 if coordination_token is None:

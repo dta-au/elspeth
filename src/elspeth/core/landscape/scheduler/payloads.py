@@ -12,7 +12,7 @@ from sqlalchemy import Connection, RowMapping, select
 from elspeth.contracts.errors import AuditIntegrityError, SchedulerLeaseLostError
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.payload_dependencies import DependencyManifest
-from elspeth.contracts.payload_identity import PayloadAssociation, PayloadRunMode
+from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.contracts.payload_store import EphemeralPayloadStore
 from elspeth.contracts.scheduler import BarrierEmission, TokenWorkStatus
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
@@ -22,6 +22,7 @@ from elspeth.core.landscape.scheduler.work_items import item_from_mapping, work_
 from elspeth.core.landscape.schema import payload_publications_table, runs_table, token_work_items_table, undecided_failed_work_clause
 from elspeth.core.payload_ledger.member import for_claim, for_member
 from elspeth.core.payload_ledger.publication import PayloadPublicationDiscrepancy, PublicationReceipt, require_prior_publication_on
+from elspeth.core.payload_ledger.row_references import RowReferences, require_dependency_roles_on
 from elspeth.core.payload_ledger.runtime import RunPayloadPublication, RunPayloadStore
 
 if TYPE_CHECKING:
@@ -128,28 +129,18 @@ class _Envelope:
             return plan.classify(row, node_id=self.node_id)
         return DependencyManifest()
 
-    @staticmethod
-    def associations(manifest: DependencyManifest) -> tuple[PayloadAssociation, ...]:
-        return tuple(PayloadAssociation(dep.location, dep.sha256, True) for dep in manifest.entries)
-
-    def prepare(self, store: RunPayloadStore) -> RunPayloadPublication:
-        manifest = self.manifest(store)
-        if manifest.rejections:
-            store.require_runnable(
-                manifest,
-                owner_table="token_work_items",
-                owner_key=self.item_id,
-                envelope_sha256=sha256(self.row_payload_json.encode("utf-8")).hexdigest(),
-            )
-        return store.prepare(
-            self.associations(manifest),
+    def prepare(self, store: RunPayloadStore, *, settled: bool = False) -> RunPayloadPublication:
+        """``settled`` marks an envelope whose references were decided when it was published."""
+        return RowReferences(store, row_id=self.row_id, settled=settled).prepare(
+            self.manifest(store),
             operation_id=self.operation_id,
             publication_id=self.publication_id,
             owner_table="token_work_items",
             owner_key=self.item_id,
+            refused=lambda: (self.item_id, sha256(self.row_payload_json.encode("utf-8")).hexdigest()),
         )
 
-    def check(self, receipt: PublicationReceipt, store: RunPayloadStore) -> None:
+    def check(self, conn: Connection, receipt: PublicationReceipt, store: RunPayloadStore) -> None:
         """Compare the persisted row's own projection, without acquiring inside the fence."""
         if (
             receipt.owner_table != token_work_items_table.name
@@ -157,7 +148,9 @@ class _Envelope:
             or receipt.holder.holder_id != self.run_id
             or receipt.operation_id != self.operation_id
             or receipt.publication_id != self.publication_id
-            or set(receipt.associations) != set(self.associations(self.manifest(store).require_runnable()))
+            or not require_dependency_roles_on(
+                conn, store, row_id=self.row_id, manifest=self.manifest(store), published=receipt.associations
+            )
         ):
             raise AuditIntegrityError("Prepared scheduler payload differs from the persisted work item")
 
@@ -353,13 +346,13 @@ class SchedulerPayloads:
             if row is None:
                 return None
             (image,) = self.existing_on(conn, (row,))
-        return image.prepare(self.store)
+        return image.prepare(self.store, settled=True)
 
     def verify_holds(self, images: Sequence[_Envelope]) -> None:
         """Reacquire under the new seat before restoring a barrier, without rewriting its history."""
         if not isinstance(self.store, RunPayloadStore) or not images:
             return
-        proofs = [image.prepare(self.store) for image in images]
+        proofs = [image.prepare(self.store, settled=True) for image in images]
         with self.store.db.read_only_connection() as conn:
             self.store.require_read_authority_on(conn)
             for proof in proofs:
@@ -394,7 +387,7 @@ class SchedulerPayloads:
         rotations = {}
         for image in candidates:
             rotations[image.item_id] = PreparedRotation(
-                image.prepare(self.store), replace(image, attempt=image.attempt + 1).prepare(self.store)
+                image.prepare(self.store, settled=True), replace(image, attempt=image.attempt + 1).prepare(self.store, settled=True)
             )
         return rotations
 
@@ -441,7 +434,7 @@ class SchedulerPayloads:
             return
         if not isinstance(self.store, RunPayloadStore):
             raise AuditIntegrityError("A prepared scheduler payload requires a bound RUN")
-        _Envelope.from_row(work_item).check(prepared.receipt, self.store)
+        _Envelope.from_row(work_item).check(conn, prepared.receipt, self.store)
 
     def publish_on(self, conn: Connection, prepared: RunPayloadPublication | None, *, work_item: RowMapping, replay: bool = False) -> None:
         self.check_on(conn, prepared, work_item=work_item)

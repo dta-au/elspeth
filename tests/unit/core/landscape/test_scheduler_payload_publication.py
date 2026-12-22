@@ -17,7 +17,6 @@ from sqlalchemy import select
 from elspeth.contracts import Determinism, NodeType
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken, mint_worker_id
 from elspeth.contracts.errors import AuditIntegrityError, RunLeadershipLostError
-from elspeth.contracts.payload_dependencies import DependencyFailure, PayloadDependencyError
 from elspeth.contracts.payload_identity import PayloadAssociation, PayloadAuthorityError, PayloadPublicationError
 from elspeth.contracts.scheduler import BarrierEmission, TokenWorkItem, TokenWorkStatus
 from elspeth.contracts.schema import SchemaConfig
@@ -172,25 +171,32 @@ def test_enqueued_image_binds_exact_dependency_even_after_cold_retry(run: _Run, 
     assert _records(run) == original
 
 
-def test_rejected_required_dependency_never_becomes_ready(run: _Run) -> None:
-    for _ in range(2):
-        with pytest.raises(PayloadDependencyError) as caught:
-            _enqueue(run.scheduler, run.member, ref="bad-ref")
-        assert caught.value.manifest.rejections[0].failure is DependencyFailure.INVALID_BLOB_REF
-    assert _records(run) == []
+def test_unusable_reference_becomes_ready_without_its_association(run: _Run) -> None:
+    item = _enqueue(run.scheduler, run.member, ref="bad-ref")
+    assert _enqueue(run.cold_scheduler(), run.member, ref="bad-ref") == item
+    assert _records(run) == [(item.work_item_id, None, None, None, None)]
     with run.store.db.read_only_connection() as conn:
-        assert conn.scalar(select(token_work_items_table.c.work_item_id)) is None
         decision = conn.execute(
-            select(payload_audit_events_table).where(payload_audit_events_table.c.operation_id.startswith("reject:"))
+            select(payload_audit_events_table).where(payload_audit_events_table.c.operation_id.startswith("refuse:"))
         ).one()
     assert decision.event_kind == PayloadAuditEventKind.DECISION
     assert decision.sha256 == sha256(_payload("bad-ref").encode()).hexdigest()
     assert decision.actor_id == run.member.worker_id
     assert "bad-ref" not in decision.evidence_json
     evidence = json.loads(decision.evidence_json)
-    assert evidence["owner_table"] == "token_work_items"
-    assert evidence["owner_key"] == work_item_id(run.member.run_id, "token-0", "read", 1)
-    assert evidence["rejections"][0]["failure"] == "invalid_blob_ref"
+    assert (evidence["owner_table"], evidence["owner_key"]) == ("token_work_items", work_item_id(run.member.run_id, "token-0", "read", 1))
+    assert (evidence["row_id"], evidence["failure"]) == ("row-0", "invalid_blob_ref")
+
+
+def test_queued_item_keeps_its_refusal_after_the_bytes_are_registered(run: _Run) -> None:
+    late = b"registered after the item was queued"
+    digest = sha256(late).hexdigest()
+    item = _enqueue(run.scheduler, run.member, ref=digest)
+    assert run.store.store(late) == digest
+    assert _enqueue(run.cold_scheduler(), run.member, ref=digest) == item
+    claimed = run.cold_scheduler().claim_ready(member_token=run.member, lease_owner=run.member.worker_id, lease_seconds=60)
+    assert claimed is not None and claimed.work_item_id == item.work_item_id
+    assert _records(run) == [(item.work_item_id, None, None, None, None)]
 
 
 def test_unrelated_route_declares_no_reads_and_does_not_adopt_like_named_field(run: _Run) -> None:

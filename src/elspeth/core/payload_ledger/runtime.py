@@ -8,6 +8,7 @@ on its own connection and can match that same receipt after a lost reply.
 from __future__ import annotations
 
 from bisect import bisect_left
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from functools import partial
@@ -21,7 +22,7 @@ from sqlalchemy import Connection, select
 
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.payload_admission import PayloadAdmissionError, RunPayloadAdmission, SealedAttempt
-from elspeth.contracts.payload_dependencies import DependencyManifest
+from elspeth.contracts.payload_dependencies import ROW_READ_KINDS, DependencyManifest
 from elspeth.contracts.payload_identity import (
     PayloadAssociation,
     PayloadAuthority,
@@ -458,19 +459,21 @@ class RunPayloadStore:
         if conn.engine is not self.db.engine or not self._ledger._current_on(conn):
             raise PayloadAuthorityError("Expected the current RUN authority for payload readback")
 
-    def require_runnable(
-        self, manifest: DependencyManifest, *, owner_table: str, owner_key: str, envelope_sha256: str
-    ) -> DependencyManifest:
-        """Refuse malformed dependencies after committing the typed decision."""
+    def require_row_reads(self, manifest: DependencyManifest, *, owner_table: str, refused: Callable[[], tuple[str, str]]) -> None:
+        """Refuse damaged producer evidence after committing the typed decision. A row's own reference cannot end the run.
+
+        ``refused`` gives the envelope's key and digest. Only a refusal needs them.
+        """
         from elspeth.core.payload_ledger.rejections import record_rejection
 
         self._active_only()
         if type(manifest) is not DependencyManifest:
             raise TypeError("Expected an exact dependency manifest")
-        if manifest.rejections:
+        if any(rejection.kind not in ROW_READ_KINDS for rejection in manifest.rejections):
             require_no_active_transaction(self.db.engine)
+            owner_key, envelope_sha256 = refused()
             record_rejection(self._ledger, manifest, owner_table=owner_table, owner_key=owner_key, envelope_sha256=envelope_sha256)
-        return manifest.require_runnable()
+        manifest.require_row_reads()
 
     def for_operation(self, operation_id: str) -> RunPayloadStore:
         """Require an open operation at each claim, sharing only this seat's receipts."""

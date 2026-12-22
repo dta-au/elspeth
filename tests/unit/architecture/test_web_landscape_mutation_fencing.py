@@ -22448,7 +22448,7 @@ _PREPARATION_TRANSACTIONS = {
     # the rest of each function, including callbacks and returns after exit.
     (f"{_LANDSCAPE_PREFIX}scheduler/leases.py", "SchedulerLeaseRepository._prepare_candidate"): (
         "read_only_connection",
-        "06b9725a99c3f4d3262b1a90712b086bd0a6c676895a5e70fb331d7f59de8b3a",
+        "d1e870bf8c01c4979266df893d98249ca3ed3695aa1ccf5553d367a69e5f0f97",
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore._check_hold"): (
         "read_only_connection",
@@ -22481,6 +22481,10 @@ _PREPARATION_TRANSACTIONS = {
     (f"{_PAYLOAD_LEDGER_PREFIX}rejections.py", "record_rejection"): (
         "durable_transaction",
         "ab474e7ea03f50bbf8c2144cb0a8ea3a84991e70d2a549f8cb75933e0abae748",
+    ),
+    (f"{_PAYLOAD_LEDGER_PREFIX}rejections.py", "record_refused_references"): (
+        "durable_transaction",
+        "7bbab401146b352411fd31450edf494f9b9f76eae49e78553dfa17a317426111",
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}runtime.py", "RunPayloadContext.stage"): (
         "durable_transaction",
@@ -22591,7 +22595,13 @@ def test_arbitration_transaction_callback_requires_exact_local_partial_and_consu
                 name,
                 before,
             )
-    assert measured == {"record_rejection", "LedgerStore._record_miss", "RunPayloadContext.stage", "RunPayloadContext.retire_staging"}
+    assert measured == {
+        "record_rejection",
+        "record_refused_references",
+        "LedgerStore._record_miss",
+        "RunPayloadContext.stage",
+        "RunPayloadContext.retire_staging",
+    }
 
 
 def _pre_admission_helper_effect_violations(units: tuple[SourceUnit, ...]) -> tuple[str, ...]:

@@ -4,17 +4,20 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import canonical_json, stable_hash
 from elspeth.contracts.payload_identity import HolderKey, PayloadAssociation, PayloadHolderKind, PayloadRunMode
+from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.execution.node_payloads import node_writer
 from elspeth.core.landscape.reproducibility import _REPLAY_ONLY_DETERMINISM, _validate_node_determinism_values
 from elspeth.core.landscape.schema import (
+    aggregation_result_members_table,
     aggregation_result_outputs_table,
     aggregation_results_table,
     batches_table,
@@ -37,6 +40,7 @@ from elspeth.core.payload_ledger.publication import (
     PublicationReceipt,
     matches_publication_page_on,
 )
+from elspeth.core.payload_ledger.row_references import RowReferences, require_dependency_roles_on
 from elspeth.core.payload_ledger.runtime import RunPayloadPublication, RunPayloadStore
 
 if TYPE_CHECKING:
@@ -57,6 +61,23 @@ def _writer(db: LandscapeDB, store: PayloadStore | None, token: CoordinationToke
     return node_writer(db, store, run_id=token.run_id, mode=mode, coordination_token=token)
 
 
+def _token_rows_on(conn: Connection, run_id: str, token_ids: tuple[str | None, ...]) -> tuple[str, ...]:
+    """Resolve the source row of each token, in order."""
+    t = tokens_table.c
+    found: dict[str, str] = {}
+    for chunk in bind_budget_chunks(tuple({token_id for token_id in token_ids if token_id is not None})):
+        for token_id, row_id in conn.execute(select(t.token_id, t.row_id).where(t.run_id == run_id, t.token_id.in_(chunk))):
+            found[token_id] = row_id
+    rows = tuple(found[token_id] for token_id in token_ids if token_id in found)
+    if len(rows) != len(token_ids):
+        raise AuditIntegrityError("Aggregation output has no recorded member token")
+    return rows
+
+
+def _refused_output(key: str, digest: str) -> tuple[str, str]:
+    return key, digest
+
+
 def prepare_aggregation(
     db: LandscapeDB,
     store: PayloadStore | None,
@@ -64,11 +85,18 @@ def prepare_aggregation(
     *,
     batch_id: str,
     node_id: str,
+    token_ids: tuple[str | None, ...],
+    batch_token_ids: tuple[str, ...],
     rows: tuple[PipelineRow, ...],
     payloads: tuple[bytes, ...],
     refs: tuple[str, ...],
 ) -> tuple[RunPayloadPublication, ...]:
-    """Acquire before the owner fence. A retry may adopt but never replace its original bytes."""
+    """Acquire before the owner fence. A retry may adopt but never replace its original bytes.
+
+    ``token_ids`` names the member that each output continues or expands. The
+    output's later tokens carry that member's row ID. ``batch_token_ids`` names
+    every member when the outputs are made from the whole batch.
+    """
     if not rows:
         return ()
     if store is None:
@@ -93,26 +121,24 @@ def prepare_aggregation(
             )
             if tuple((ordinal, ref) for ordinal, ref in prior) != tuple(enumerate(refs)):
                 raise AuditIntegrityError(f"aggregation result receipt retry diverges for batch_id={batch_id}")
+        row_ids = _token_rows_on(conn, token.run_id, token_ids)
+        batch_rows = _token_rows_on(conn, token.run_id, batch_token_ids)
 
+    references = {row_id: RowReferences(writer, row_id=row_id, settled=replay, batch_rows=batch_rows) for row_id in row_ids}
     prepared = []
-    for ordinal, (row, content, ref) in enumerate(zip(rows, payloads, refs, strict=True)):
+    for ordinal, (row_id, row, content, ref) in enumerate(zip(row_ids, rows, payloads, refs, strict=True)):
         key = canonical_json((batch_id, ordinal))
         identity = stable_hash((token.run_id, "aggregation_result_outputs", key))
-        manifest = writer.require_runnable(
-            writer.dependencies.classify(row, node_id=node_id, after_node=True),
-            owner_table="aggregation_result_outputs",
-            owner_key=key,
-            envelope_sha256=ref,
-        )
+        manifest = writer.dependencies.classify(row, node_id=node_id, after_node=True)
+        refused = partial(_refused_output, key, ref)
+        writer.require_row_reads(manifest, owner_table="aggregation_result_outputs", refused=refused)
         if not replay and writer.store(content) != ref:
             raise AuditIntegrityError("aggregation result payload store violated its SHA-256 content-address contract")
-        roles = (
-            PayloadAssociation("token_data_ref", ref, False),
-            *(PayloadAssociation(m.location, m.sha256, True) for m in manifest.entries),
-        )
         prepared.append(
-            writer.prepare(
-                roles,
+            references[row_id].prepare(
+                manifest,
+                fields=(PayloadAssociation("token_data_ref", ref, False),),
+                refused=refused,
                 owner_table="aggregation_result_outputs",
                 owner_key=key,
                 publication_id=identity,
@@ -303,6 +329,7 @@ class BarrierRead:
     """Re-derive downstream dependencies from the decoded envelope before any continuation."""
 
     store: RunPayloadStore
+    row_id: str
     node_id: str
     fields: tuple[PayloadAssociation, ...]
     dependencies: tuple[PayloadObligation, ...]
@@ -311,9 +338,10 @@ class BarrierRead:
         plan = self.store.dependencies
         if plan is None:
             raise AuditIntegrityError("Barrier recovery requires a compiled payload dependency plan")
-        manifest = plan.classify(row, node_id=self.node_id, after_node=True).require_runnable()
-        expected = {PayloadAssociation(entry.location, entry.sha256, True) for entry in manifest.entries}
-        if set(self.fields) != expected:
+        manifest = plan.classify(row, node_id=self.node_id, after_node=True)
+        with self.store.db.read_only_connection() as conn:
+            matches = require_dependency_roles_on(conn, self.store, row_id=self.row_id, manifest=manifest, published=self.fields)
+        if not matches:
             raise PayloadPublicationDiscrepancy("Recovered barrier dependencies differ from their original publication")
         for member in self.dependencies:
             self.store.require_current(member.sha256, incarnation=member.incarnation)
@@ -371,30 +399,36 @@ def hold_barrier_output(
     with store.db.read_only_connection() as conn:
         if token_id is not None and aggregation_slot is None:
             table, key = "tokens", token_id
+            member_token_id = token_id
             critical = _barrier_token_on(
                 conn, store, node_id=node_id, token_id=token_id, digest=digest, coalesce_effect_id=coalesce_effect_id
             )
         elif aggregation_slot is not None and token_id is None and coalesce_effect_id is None:
             batch_id, ordinal = aggregation_slot
             output, batch = aggregation_result_outputs_table.c, batches_table.c
-            actual = conn.scalar(
-                select(output.token_data_ref)
+            header, member = aggregation_results_table.c, aggregation_result_members_table.c
+            actual = conn.execute(
+                select(output.token_data_ref, func.coalesce(header.expansion_parent_token_id, member.token_id).label("token_id"))
                 .join_from(
                     aggregation_result_outputs_table, batches_table, (output.batch_id == batch.batch_id) & (output.run_id == batch.run_id)
                 )
+                .join(aggregation_results_table, (output.batch_id == header.batch_id) & (output.run_id == header.run_id))
+                .outerjoin(aggregation_result_members_table, (output.batch_id == member.batch_id) & (output.ordinal == member.ordinal))
                 .where(
                     output.batch_id == batch_id,
                     output.ordinal == ordinal,
                     output.run_id == store.run_id,
                     batch.aggregation_node_id == node_id,
                 )
-            )
-            if actual != digest:
+            ).one_or_none()
+            if actual is None or actual.token_data_ref != digest:
                 raise PayloadPublicationDiscrepancy("Aggregation output differs from its committed slot")
+            member_token_id = actual.token_id
             table, key = "aggregation_result_outputs", canonical_json(aggregation_slot)
             critical = False
         else:
             raise PayloadPublicationDiscrepancy("Expected one exact barrier result owner")
+        (row_id,) = _token_rows_on(conn, store.run_id, (member_token_id,))
         identity = stable_hash((store.run_id, table, key))
         a = payload_associations_table.c
         routed = select(a.field_name, a.sha256).where(a.publication_id == identity, a.field_name != "token_data_ref")
@@ -405,4 +439,4 @@ def hold_barrier_output(
         )
     envelope = next(member for member in members if member.sha256 == digest)
     store.require_current(digest, incarnation=envelope.incarnation)
-    return BarrierRead(store, node_id, fields, tuple(member for member in members if member.sha256 != digest))
+    return BarrierRead(store, row_id, node_id, fields, tuple(member for member in members if member.sha256 != digest))

@@ -144,7 +144,7 @@ class SchedulerLeaseRepository:
             if row is None:
                 return None, None
             (image,) = payloads.existing_on(conn, (row,))
-        return row, image.prepare(payloads.store)
+        return row, image.prepare(payloads.store, settled=True)
 
     def claim_ready(
         self,

@@ -21,8 +21,8 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.payload_dependencies import DependencyKind, DependencyManifest
-from elspeth.contracts.payload_identity import PayloadHolderKind, PayloadRunMode
-from elspeth.contracts.payload_store import IntegrityError, PayloadStore
+from elspeth.contracts.payload_identity import HolderKey, PayloadHolderKind, PayloadRunMode
+from elspeth.contracts.payload_store import IntegrityError, PayloadNotFoundError, PayloadStore
 from elspeth.contracts.pdf_render import PDF_RENDER_FORMAT, PDF_RENDER_RETIRED_FORMATS
 from elspeth.contracts.row_data import CallDataState, RowDataState
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
@@ -32,6 +32,7 @@ from elspeth.core.landscape.schema import payload_obligations_table as obligatio
 from elspeth.core.landscape.schema import payload_publications_table as publications
 from elspeth.core.landscape.schema import runs_table as runs
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+from elspeth.core.payload_ledger.rejections import refused_references_on
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 
 if TYPE_CHECKING:
@@ -49,6 +50,7 @@ class SourcePayloadRefs:
     input_refs: frozenset[str]
     output_refs: frozenset[str]
     existence_refs: frozenset[str]
+    refused_refs: frozenset[str]
 
 
 def _audited_ref(value: object, *, location: str) -> str:
@@ -134,18 +136,52 @@ def require_call_payload(store: RunPayloadStore, source_run_id: str, call: Call,
 
 
 def _require_declaration(
-    store: PayloadStore, source_run_id: str, table: str, key: str, manifest: DependencyManifest, *, direct: frozenset[str]
-) -> None:
-    """Match every semantic coordinate and digest to this specific original publication."""
+    store: PayloadStore,
+    source_run_id: str,
+    table: str,
+    key: str,
+    manifest: DependencyManifest,
+    *,
+    direct: frozenset[str],
+    row_id: str | None = None,
+) -> frozenset[str]:
+    """Match every semantic coordinate and digest to this specific original publication.
+
+    Return the digests that the source run refused for this row. Only a row or
+    token envelope, which names its ``row_id``, can have refused references.
+    """
     if not isinstance(store, RunPayloadStore):
-        return
+        return frozenset()
     fields = _source_fields(store, source_run_id, table, key)
     recorded = {(name, digest) for name, digest in fields if name not in direct}
     expected = {(entry.location, entry.sha256) for entry in manifest.entries}
-    if manifest.rejections or recorded != expected:
+    refused = frozenset(digest for _, digest in expected - recorded)
+    if row_id is None:
+        consistent = not manifest.rejections and not refused
+    else:
+        manifest.require_row_reads()
+        consistent = not refused or _source_refusals(store, source_run_id, row_id, refused) == refused
+    if not consistent or not recorded <= expected:
         raise AuditIntegrityError(f"Source payload dependencies disagree with {table} publication {key}")
     for entry in manifest.entries:
-        store.require_inherited(entry.sha256, source_run_id=source_run_id, field_name=entry.location)
+        if entry.sha256 not in refused:
+            store.require_inherited(entry.sha256, source_run_id=source_run_id, field_name=entry.location)
+    return refused
+
+
+def _source_refusals(store: RunPayloadStore, source_run_id: str, row_id: str, refs: frozenset[str]) -> frozenset[str]:
+    """Read the source RUN's own recorded decisions for this row."""
+    with store.db.read_only_connection() as conn:
+        generation = conn.scalar(select(runs.c.payload_generation).where(runs.c.run_id == source_run_id))
+        if generation is None:
+            raise AuditIntegrityError(f"Source run {source_run_id} has no payload generation")
+        found = refused_references_on(
+            conn,
+            namespace=store.binding.namespace,
+            holder=HolderKey(PayloadHolderKind.RUN, source_run_id, generation),
+            references=[(row_id, ref) for ref in sorted(refs)],
+        )
+    return frozenset(ref for _, ref in found)
 
 
 def _pdf_outputs(
@@ -234,10 +270,14 @@ def collect_source_payload_refs(
     inputs: set[str] = set()
     multipart: set[str] = set()
     outputs: set[str] = set()
+    refused: set[str] = set()
 
-    def record_inputs(table: str, key: str, direct: str, manifest: DependencyManifest) -> None:
-        _require_declaration(source_store, source_run_id, table, key, manifest, direct=frozenset({direct}))
+    def record_inputs(table: str, key: str, direct: str, row_id: str, manifest: DependencyManifest) -> None:
+        absent = _require_declaration(source_store, source_run_id, table, key, manifest, direct=frozenset({direct}), row_id=row_id)
+        refused.update(absent)
         for entry in manifest.entries:
+            if entry.sha256 in absent:
+                continue
             # Multipart content is read lazily under the request byte bound.
             if entry.kind is DependencyKind.MULTIPART:
                 multipart.add(entry.sha256)
@@ -263,7 +303,7 @@ def collect_source_payload_refs(
                 if (row.source_node_id, row.source_row_index) in quarantined_rows
                 else plan.classify(data.data, node_id=row.source_node_id, after_node=True)
             )
-            record_inputs("rows", row.row_id, "source_data_ref", manifest)
+            record_inputs("rows", row.row_id, "source_data_ref", row.row_id, manifest)
 
     steps: dict[int, list[str]] = {}
     for node_id, step in graph.get_node_step_map().items():
@@ -299,7 +339,7 @@ def collect_source_payload_refs(
             raise AuditIntegrityError(f"Source run {source_run_id}: token {token.token_id} has no data/contract envelope")
         envelope = PipelineRow(decoded["data"], SchemaContract.from_checkpoint(decoded["contract"]))
         manifest = plan.classify(envelope, node_id=steps[step_index][0], after_node=True)
-        record_inputs("tokens", token.token_id, "token_data_ref", manifest)
+        record_inputs("tokens", token.token_id, "token_data_ref", token.row_id, manifest)
 
     pdf_nodes = {node.node_id for node in factory.data_flow.get_nodes(source_run_id) if node.plugin_name == "pdf_rasterize"}
     pdf_states: dict[str, NodeStateCompleted | NodeStateFailed] = {}
@@ -325,7 +365,12 @@ def collect_source_payload_refs(
         content = source_store.retrieve(ref)
         if hashlib.sha256(content).hexdigest() != ref:
             raise AuditIntegrityError(f"Source run {source_run_id}: blob {ref} failed integrity check")
-    return SourcePayloadRefs(input_refs=frozenset(inputs | multipart), output_refs=frozenset(outputs), existence_refs=existence_refs)
+    return SourcePayloadRefs(
+        input_refs=frozenset(inputs | multipart),
+        output_refs=frozenset(outputs),
+        existence_refs=existence_refs,
+        refused_refs=frozenset(refused),
+    )
 
 
 class SourceBoundPayloadStore:
@@ -340,10 +385,11 @@ class SourceBoundPayloadStore:
         source_refs: Collection[str],
         output_refs: Collection[str] = (),
         existence_refs: Collection[str] = (),
+        refused_refs: Collection[str] = (),
     ) -> None:
         if mode not in (RunMode.REPLAY, RunMode.VERIFY):
             raise ValueError("SourceBoundPayloadStore requires replay or verify mode")
-        for ref in (*source_refs, *output_refs, *existence_refs):
+        for ref in (*source_refs, *output_refs, *existence_refs, *refused_refs):
             if type(ref) is not str or _HASH.fullmatch(ref) is None:
                 raise ValueError("Source-run payload reference is not a SHA-256 hash")
         self._mode = mode
@@ -352,10 +398,18 @@ class SourceBoundPayloadStore:
         self._source_refs = frozenset(source_refs)
         self._output_refs = frozenset(output_refs)
         self._existence_refs = frozenset(existence_refs)
+        self._refused_refs = frozenset(refused_refs)
+
+    def _require_source_ref(self, content_hash: str) -> None:
+        """A reference that the source run could not read is the same miss again, not foreign evidence."""
+        if content_hash in self._source_refs:
+            return
+        if content_hash in self._refused_refs or _HASH.fullmatch(content_hash) is None:
+            raise PayloadNotFoundError(content_hash or "(empty reference)")
+        raise IntegrityError("Payload reference is absent from source-run audit evidence")
 
     def retrieve(self, content_hash: str) -> bytes:
-        if content_hash not in self._source_refs:
-            raise IntegrityError("Payload reference is absent from source-run audit evidence")
+        self._require_source_ref(content_hash)
         original = self._source_store.retrieve(content_hash)
         self._check_hash(content_hash, original)
         if self._mode is RunMode.REPLAY:
@@ -367,8 +421,7 @@ class SourceBoundPayloadStore:
         return current
 
     def retrieve_bounded(self, content_hash: str, *, max_bytes: int) -> bytes | None:
-        if content_hash not in self._source_refs:
-            raise IntegrityError("Payload reference is absent from source-run audit evidence")
+        self._require_source_ref(content_hash)
         original = self._source_store.retrieve_bounded(content_hash, max_bytes=max_bytes)
         if original is None:
             return None
