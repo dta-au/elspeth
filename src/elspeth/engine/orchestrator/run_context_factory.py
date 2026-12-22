@@ -30,6 +30,8 @@ from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.types import NodeID
+from elspeth.core.payload_ledger.plugin_access import PluginPayloadStore
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.replay_payload_store import SourceBoundPayloadStore, collect_source_payload_refs
 from elspeth.engine.orchestrator.call_mode_session import AuditedCallModeSession
 from elspeth.engine.orchestrator.cleanup import cleanup_plugins, plugin_node_scope
@@ -163,7 +165,9 @@ class RunContextFactory:
 
         # Create context with the PluginAuditWriter
         call_mode_session: CallModeSession | None = None
-        plugin_payload_store = payload_store
+        plugin_payload_store: PayloadStore = (
+            PluginPayloadStore(payload_store) if isinstance(payload_store, RunPayloadStore) else payload_store
+        )
         if runtime_mode.mode is not RunMode.LIVE:
             source_run_id = runtime_mode.replay_from
             if source_run_id is None:

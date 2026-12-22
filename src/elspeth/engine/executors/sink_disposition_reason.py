@@ -13,8 +13,10 @@ from elspeth.contracts.secret_scrub import REDACTED_SECRET_TEXT, scrub_text_for_
 from elspeth.contracts.sink_effects import SinkEffectErrorReason, SinkEffectGateRouteReason
 from elspeth.core.canonical import stable_hash as pipeline_stable_hash
 from elspeth.core.landscape.errors import LandscapeRecordError
+from elspeth.core.landscape.execution.node_payloads import hold_routing_reason
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.scheduler.payload_codec import deserialize_row_payload, scrubbed_row_payload_json
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.engine.executors.sink_error_reason import resolve_sink_error_reason
 
 
@@ -139,6 +141,10 @@ def resolve_sink_disposition_reason(
     reason_bytes = canonical_json(reason).encode("utf-8")
     if event.reason_hash != stable_hash(reason) or event.reason_ref != event.reason_hash or factory.payload_store is None:
         raise LandscapeRecordError("Readable CSV gate retention lacks its exact durable routing reason")
+    if isinstance(factory.payload_store, RunPayloadStore):
+        # The gate's claimed item, a follower or an earlier process acquired
+        # this reason. The sink's leader needs its own hold before the read.
+        hold_routing_reason(factory.payload_store, event)
     if factory.payload_store.retrieve(event.reason_ref) != reason_bytes:
         raise LandscapeRecordError("Readable CSV gate retention routing reason payload is divergent")
     gate_name = node.plugin_name.removeprefix("config_gate:")

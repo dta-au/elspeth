@@ -31,6 +31,7 @@ from elspeth.contracts.payload_identity import (
     PayloadLedgerError,
     PayloadPublicationError,
     PayloadRunMode,
+    PayloadUnregisteredError,
     UsePin,
     _check_digest,
     _check_version,
@@ -487,6 +488,19 @@ class RunPayloadStore:
         sealed = self._ledger.adopt(content_hash, deadline=self._policy.deadline())
         self._receipts.remember(sealed)
         return sealed
+
+    def hold_registered(self, content_hash: str) -> None:
+        """Hold a digest that row data names. An unregistered digest is a miss, not a missing hold."""
+        require_no_active_transaction(self.db.engine)
+        self._active_only()
+        _check_digest(content_hash)
+        with self._receipts.lock:
+            if content_hash in self._receipts.by_digest:
+                return
+            try:
+                self.adopt(content_hash)
+            except PayloadUnregisteredError as exc:
+                raise PayloadNotFoundError(content_hash) from exc
 
     def journal_hold(self, *, refs: tuple[str, ...], supplied: tuple[bytes, ...] = ()) -> JournalHold:
         """Bind a call's complete ref set to one current, verified attempt."""

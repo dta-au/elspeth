@@ -316,14 +316,16 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("CallAuditRepository._require_call_role", "store value", "isinstance(store, RunPayloadStore)"),
         ("CallAuditRepository._require_call_role", "construct value", "isinstance(store, RunPayloadStore)"),
         ("CallAuditRepository._require_call_role", "store value", "store.authority"),
-        ("CallAuditRepository._require_call_role", "store value", "store.authority"),
         ("CallAuditRepository._require_call_role", "store value", "store.db"),
         ("CallAuditRepository._require_call_role", "store value", "store.run_id"),
-        ("CallAuditRepository._require_call_role", "store value", "store.binding"),
-        ("CallAuditRepository._require_call_role", "store value", "store.binding"),
         ("CallAuditRepository._require_call_role", "store value", "store.require_current"),
         ("CallAuditRepository.get_call_request_data", "store", "self._payload_store.retrieve(row.request_ref)"),
         ("CallAuditRepository.get_call_response_data", "store", "self._payload_store.retrieve(row.response_ref)"),
+        (
+            "CallAuditRepository._require_call_role",
+            "store value",
+            "published_incarnation_on(conn, store, owner_table='calls', owner_key=call_id, field_name=field, ref=ref, identities=tuple(((stable_hash(('calls', phase, call_id)), f'call:{phase}:{call_id}') for phase in ('insert', 'attach'))))",
+        ),
     ),
     "core/landscape/execution/node_states.py": (
         ("", "import", "elspeth.core.payload_ledger.runtime.RunPayloadStore"),
@@ -389,6 +391,7 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("check_route", "store value", "payload.store.run_id"),
         ("FetchPublication.prepare", "construct value", "writer: RunPayloadStore"),
         ("publish_fetch_on", "route", "prepared.publication.publish_on(conn)"),
+        ("hold_routing_reason", "construct value", "store: RunPayloadStore"),
     ),
     "core/landscape/execution/operation_payloads.py": (
         ("", "import", "elspeth.core.payload_ledger.runtime.RunPayloadStore"),
@@ -398,6 +401,7 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("prepare_operation_payload", "construct value", "isinstance(store, RunPayloadStore)"),
         ("prepare_operation_payload", "construct value", "isinstance(store, RunPayloadStore)"),
         ("prepare_operation_payload", "store", "store.store(content)"),
+        ("hold_operation_input", "construct value", "store: RunPayloadStore"),
     ),
     "core/landscape/execution/result_payloads.py": (
         ("", "import", "elspeth.core.payload_ledger.runtime.RunPayloadStore"),
@@ -937,6 +941,15 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
             "publish_on(conn, binding, authority, publication_id=publication_id, operation_id=operation_id, owner_table=owner_table, owner_key=owner_key, seals=seals, associations=associations, source_load=None)",
         ),
     ),
+    "core/payload_ledger/plugin_access.py": (
+        ("", "import", "elspeth.core.payload_ledger.runtime.RunPayloadStore"),
+        ("PluginPayloadStore.__init__", "construct value", "run: RunPayloadStore"),
+        ("PluginPayloadStore.__init__", "construct value", "isinstance(run, RunPayloadStore)"),
+        ("PluginPayloadStore.run", "returns", "RunPayloadStore"),
+        ("PluginPayloadStore.store", "store", "self._run.store(content)"),
+        ("PluginPayloadStore.retrieve", "store", "self._run.retrieve(content_hash)"),
+        ("PluginPayloadStore.retrieve_bounded", "store", "self._run.retrieve_bounded(content_hash, max_bytes=max_bytes)"),
+    ),
     # Root, identity, lock and their exact provisioning temporary file.
     "core/payload_ledger/provisioning.py": (
         ("preflight_payload_root", "route", "_verify_bound_files(path, record, pending=False)"),
@@ -998,6 +1011,11 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
             "os.open(temp_name, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=root_fd)",
         ),
         ("_remove_regular_temp", "route", "_unlink_owned_temp(root_fd, temp_name, temp_fd)"),
+    ),
+    "core/payload_ledger/published.py": (
+        ("", "import", "elspeth.core.payload_ledger.runtime.RunPayloadStore"),
+        ("published_incarnation_on", "construct value", "store: RunPayloadStore"),
+        ("hold_published", "construct value", "store: RunPayloadStore"),
     ),
     "core/payload_ledger/runtime.py": (
         ("", "import", "elspeth.core.payload_ledger.provisioning._open_root"),
@@ -1199,6 +1217,10 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
     ),
     "engine/executors/sink_disposition_reason.py": (
         ("resolve_sink_disposition_reason", "store", "factory.payload_store.retrieve(event.reason_ref)"),
+        ("", "import", "elspeth.core.payload_ledger.runtime.RunPayloadStore"),
+        ("resolve_sink_disposition_reason", "argument", "isinstance[0] = factory.payload_store"),
+        ("resolve_sink_disposition_reason", "construct value", "isinstance(factory.payload_store, RunPayloadStore)"),
+        ("resolve_sink_disposition_reason", "argument", "hold_routing_reason[0] = factory.payload_store"),
     ),
     "engine/executors/sink_effects.py": (
         ("", "import", "elspeth.core.payload_ledger.runtime.RunPayloadStore"),
@@ -1219,17 +1241,12 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("AuditedCallModeSession._archived_request", "construct value", "isinstance(store, RunPayloadStore)"),
         ("AuditedCallModeSession._archived_response", "alias", "store = self._factory.payload_store"),
         ("AuditedCallModeSession._archived_response", "construct value", "isinstance(store, RunPayloadStore)"),
-        ("AuditedCallModeSession._require_source_policy_operation", "argument", "isinstance[0] = self._factory.payload_store"),
-        (
-            "AuditedCallModeSession._require_source_policy_operation",
-            "construct value",
-            "isinstance(self._factory.payload_store, RunPayloadStore)",
-        ),
-        ("AuditedCallModeSession._require_source_policy_operation", "argument", "require_published_ref[0] = self._factory.payload_store"),
+        ("AuditedCallModeSession._require_source_policy_operation", "alias", "store = self._factory.payload_store"),
+        ("AuditedCallModeSession._require_source_policy_operation", "construct value", "isinstance(store, RunPayloadStore)"),
         (
             "AuditedCallModeSession._require_source_policy_operation",
             "store",
-            "self._factory.payload_store.retrieve_bounded(operation.input_data_ref, max_bytes=4096)",
+            "store.retrieve_bounded(operation.input_data_ref, max_bytes=4096)",
         ),
     ),
     "engine/orchestrator/cleanup.py": (("_trusted_source_codes", "filesystem", "path.open('rb')"),),
@@ -1319,7 +1336,6 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("", "import", "elspeth.core.replay_payload_store.SourceBoundPayloadStore"),
         ("", "import", "elspeth.core.replay_payload_store.collect_source_payload_refs"),
         ("RunContextFactory.initialize_run_context", "capability", "PayloadStore"),
-        ("RunContextFactory.initialize_run_context", "bind", "plugin_payload_store = payload_store"),
         (
             "RunContextFactory.initialize_run_context",
             "route",
@@ -1340,6 +1356,15 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("RunContextFactory.initialize_run_context", "pass", "SourceBoundPayloadStore(current_store=payload_store)"),
         ("RunContextFactory.initialize_run_context", "pass", "PluginContext(payload_store=plugin_payload_store)"),
         ("RunContextFactory.initialize_run_context", "pass", "self._processor_factory.build_processor(payload_store=payload_store)"),
+        ("", "import", "elspeth.core.payload_ledger.runtime.RunPayloadStore"),
+        (
+            "RunContextFactory.initialize_run_context",
+            "bind",
+            "plugin_payload_store: PayloadStore = PluginPayloadStore(payload_store) if isinstance(payload_store, RunPayloadStore) else payload_store",
+        ),
+        ("RunContextFactory.initialize_run_context", "argument", "isinstance[0] = payload_store"),
+        ("RunContextFactory.initialize_run_context", "construct value", "isinstance(payload_store, RunPayloadStore)"),
+        ("RunContextFactory.initialize_run_context", "argument", "PluginPayloadStore[0] = payload_store"),
     ),
     "engine/orchestrator/run_lifecycle.py": (
         ("", "import", "elspeth.core.payload_ledger.runtime.RunPayloadContext"),
@@ -1436,7 +1461,6 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("", "import", "elspeth.engine.orchestrator.source_snapshot.encode_source_snapshot"),
         ("SourceIterationDriver._idle_timeout_context", "pass", "PluginContext(payload_store=source_ctx.payload_store)"),
         ("SourceIterationDriver.run_main_processing_loop", "route", "replay_source_rows(audited_source, ctx)"),
-        ("SourceIterationDriver.run_main_processing_loop", "alias", "snapshot_store = ctx.payload_store"),
         (
             "SourceIterationDriver.run_main_processing_loop",
             "route",
@@ -1444,6 +1468,8 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ),
         ("SourceIterationDriver.run_main_processing_loop", "construct value", "isinstance(snapshot_store, RunPayloadStore)"),
         ("SourceIterationDriver.run_main_processing_loop", "store", "snapshot_store.store(content)"),
+        ("SourceIterationDriver.run_main_processing_loop", "alias", "snapshot_store = factory.payload_store"),
+        ("SourceIterationDriver.run_main_processing_loop", "alias", "plugin_store = ctx.payload_store"),
     ),
     "engine/orchestrator/source_replay.py": (
         ("", "import", "elspeth.core.payload_ledger.runtime.RunPayloadStore"),
