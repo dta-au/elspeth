@@ -507,6 +507,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- When a full replacement gives one name to two components, or repeats a node,
+  output or edge ID, the refusal now names the component and the kinds that
+  share the name. It reports every clash and unknown edge endpoint at once.
 - Verification matches repeated LLM requests to the recorded attempts in
   order. The original request must still match before transport starts.
 - Web scrape validates the record source before address resolution or replay
