@@ -8,6 +8,7 @@ import os
 import sqlite3
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -20,9 +21,10 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import Connection, create_engine, select, update
+from sqlalchemy import Connection, create_engine, func, select, update
 
 from elspeth.contracts import ReproducibilityGrade
+from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.payload_admission import ClaimRequest
 from elspeth.contracts.payload_identity import PayloadBinding, PayloadHolderKind, PayloadLedgerError
@@ -31,6 +33,7 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository, SeatReleaseOutcome
 from elspeth.core.landscape.schema import FROZEN_MEMBER_STATES, PayloadPermitState, metadata
+from elspeth.core.landscape.schema import payload_acquisitions_table as acquisitions
 from elspeth.core.landscape.schema import payload_audit_events_table as events
 from elspeth.core.landscape.schema import payload_digests_table as digests
 from elspeth.core.landscape.schema import payload_members_table as members
@@ -40,17 +43,20 @@ from elspeth.core.landscape.schema import payload_work_table as work
 from elspeth.core.landscape.schema import run_coordination_table as seats
 from elspeth.core.landscape.schema import run_workers_table as run_workers
 from elspeth.core.landscape.schema import runs_table as runs
-from elspeth.core.payload_ledger import arbitration, effects, executor, leftovers
+from elspeth.core.payload_ledger import arbitration, effects, executor, inline, leftovers
 from elspeth.core.payload_ledger.attempts import claim_on, seal_on
 from elspeth.core.payload_ledger.authority import reserve_holder_on
 from elspeth.core.payload_ledger.binding import recheck_payload_binding
 from elspeth.core.payload_ledger.liveness import LockMode
 from elspeth.core.payload_ledger.protection import has_live_sources_on
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.payload_ledger.store import LedgerStore
 from tests.fixtures.landscape import make_factory
 from tests.fixtures.run_payload_admission import active_run_payload
 from tests.unit.core.payload_ledger.test_executor import _approval, _file, _orphan, _policy
 from tests.unit.core.payload_ledger.test_files import DATA, KEY, _Root, _temp, _verify
+from tests.unit.core.payload_ledger.test_inline import _leader, _publish
+from tests.unit.core.payload_ledger.test_runtime import staged
 from tests.unit.core.payload_ledger.test_store import _store
 
 HOUR = leftovers.MIN_AGE_FLOOR_SECONDS
@@ -147,6 +153,20 @@ def _reserve_holder(root: _Root, name: str, *, hours: float) -> None:
             request_id=f"request-{name}",
             expires_at=read_landscape_decision_time(conn) + timedelta(hours=hours),
         )
+
+
+def _registers(writer: RunPayloadStore, token: CoordinationToken, key: str, name: str) -> bool:
+    """A run publishes a row that needs this payload, from another thread as another worker thread would. False when refused."""
+
+    def publish() -> bool:
+        try:
+            _publish(writer, token, key, name)
+        except PayloadLedgerError:
+            return False
+        return True
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(publish).result()
 
 
 _LEDGER_WORK = ("payload_work", "payload_members", "payload_reservations", "payload_permits", "payload_digests")
@@ -330,40 +350,34 @@ class LeftoverCases:
         assert totals.complete and totals.exit_code == 0
         assert _rows(root.db) == rows and _tree(root.binding.root) == tree
 
-    def test_registration_at_every_point_of_a_removal_keeps_the_file_or_is_refused(
-        self, root: _Root, store: LedgerStore, second: LandscapeDB
-    ) -> None:
-        """Step a second connection between every two commits of the sweep, in both orders.
+    def test_registration_at_every_point_of_a_removal_keeps_the_file_or_is_refused(self, root: _Root, tmp_path: Path) -> None:
+        """Let a real run register its staged file between every two commits of the sweep, in both orders.
 
         Whenever the registration commits, the file must survive. Whenever the
         sweep goes on to unlink, the registration must already have been refused.
         """
+        writer, token = _leader(root.db, tmp_path, run_id="writer-run")
         outcomes: dict[bool, int] = {True: 0, False: 0}
         index = 0
         while True:
             data = b"in flight %d" % index
-            key = _orphan(root.binding, data)
+            # The run has written the file and holds its seal. No ledger row names the file yet.
+            key = writer.store(data)
             path = _file(root.binding, key)
-            staged = path.lstat()
+            assert path.read_bytes() == data and _digest(root.db, key) is None
             registered: list[bool] = []
             unlink = os.unlink
 
-            def register(key: str = key, staged: os.stat_result = staged, registered: list[bool] = registered) -> None:
-                registered.append(_register_as_a_run_would(second, root, key, staged))
+            def register(key: str = key, registered: list[bool] = registered, index: int = index) -> None:
+                registered.append(_registers(writer, token, key, f"boundary-{index}"))
 
-            def checked_unlink(
-                name: str,
-                *,
-                dir_fd: int,
-                key: str = key,
-                staged: os.stat_result = staged,
-                unlink: Callable[..., None] = unlink,
-            ) -> None:
+            def checked_unlink(name: str, *, dir_fd: int, key: str = key, unlink: Callable[..., None] = unlink, index: int = index) -> None:
                 if name == key:
                     # At the unlink itself a registration cannot pass.
-                    assert _register_as_a_run_would(second, root, key, staged, commit=False) is False
+                    assert _registers(writer, token, key, f"unlink-{index}") is False
                 unlink(name, dir_fd=dir_fd)
 
+            # Two hours on, the run's seat has lapsed for the sweep, so its file is nominated. The run itself goes on.
             with _aged(), _at_boundary(index, register) as opened, patch.object(os, "unlink", side_effect=checked_unlink):
                 totals, _ = _run(root.db, root.binding, remove=True)
             if not registered:
@@ -377,17 +391,144 @@ class LeftoverCases:
                 assert _digest(root.db, key) == ("ACTIVE", 1)
                 with root.db.connection() as conn:
                     assert has_live_sources_on(conn, root.binding, (key,))
-                assert totals.removed == 0
+                assert totals.removed == 0 and writer.retrieve(key) == data
             else:
                 assert not path.exists() and _digest(root.db, key) == ("DELETED", 1)
                 assert totals.removed == 1
-                assert _register_as_a_run_would(second, root, key, staged, commit=False) is False
+                assert _registers(writer, token, key, f"late-{index}") is False
                 if outcomes[False] == 1:
-                    # The refused writer writes again through the full protocol and gets a new incarnation.
-                    assert store.acquire(data, deadline=monotonic() + 10).members[0].incarnation == 2
+                    # The run brings the bytes again, and the full protocol gives the digest a new incarnation.
+                    assert writer.store(data) == key and _registers(writer, token, key, f"again-{index}")
                     assert path.read_bytes() == data and _digest(root.db, key) == ("ACTIVE", 2)
             index += 1
         assert outcomes[True] >= 2 and outcomes[False] >= 2, outcomes
+
+    def test_live_runs_that_adopt_old_leftovers_keep_them(self, root: _Root, tmp_path: Path) -> None:
+        """Runs that start later find files of a stopped run, use them, and wait for hours before they record them."""
+        _, stopped_token = _leader(root.db, tmp_path, run_id="stopped-run")
+        contents = [f"left by the stopped run {index}".encode() for index in range(4)]
+        keys = [sha256(content).hexdigest() for content in contents]
+        url = root.db.engine.url.render_as_string(hide_password=False)
+        child = os.fork()
+        if child == 0:
+            # The stopped run's own process: it writes its files and is killed before it records one of them.
+            code = 99
+            try:
+                with LandscapeDB.from_url(url, create_tables=False) as db:
+                    writer = RunPayloadStore.resume(db, binding=root.binding, token=stopped_token)
+                    code = 70 if [writer.store(content) for content in contents] == keys else 98
+            finally:
+                os._exit(code)
+        assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == 70
+        assert all(_file(root.binding, key).exists() and _digest(root.db, key) is None for key in keys)
+        refresh = 1.0
+        with patch.object(inline, "STAGING_REFRESH_SECONDS", refresh), patch.object(leftovers, "CLOCK_MARGIN_SECONDS", 0.25):
+            assert leftovers._held_margin() == refresh + 0.25, "the margin follows the writer's own limit"
+            time.sleep(refresh + 1.5)
+            first, first_token = _leader(root.db, tmp_path, run_id="live-one")
+            second_run, second_token = _leader(root.db, tmp_path, run_id="live-two")
+            before = [_file(root.binding, key).stat().st_mtime for key in keys]
+            assert [first.store(contents[0]), first.store(contents[1]), second_run.store(contents[2])] == keys[:3]
+            after = [_file(root.binding, key).stat().st_mtime for key in keys]
+            assert all(new > old for new, old in zip(after[:3], before[:3], strict=True)), "adoption gives the file the time of its use"
+            assert after[3] == before[3]
+            for run_id in ("live-one", "live-two"):
+                _heartbeat(root.db, run_id, seconds=3 * HOUR)
+            with _aged():
+                totals, steps = _run(root.db, root.binding, remove=True)
+        assert sorted(key for step in steps for key in step.held) == sorted(keys[:3])
+        assert [key for step in steps for key in step.removed] == [keys[3]], "the file nobody adopted is a leftover"
+        assert totals.exit_code == 0
+        # Hours later the live runs record what they staged.
+        assert _registers(first, first_token, keys[0], "one") and _registers(first, first_token, keys[1], "two")
+        assert _registers(second_run, second_token, keys[2], "three")
+        for key, content in zip(keys[:3], contents[:3], strict=True):
+            assert _file(root.binding, key).read_bytes() == content and _digest(root.db, key) == ("ACTIVE", 1)
+
+    def test_files_of_runs_in_progress_stay_and_go_after_the_runs_are_dead(self, root: _Root, tmp_path: Path) -> None:
+        """Two runs with staged files, recorded files and a writer killed inside an install each."""
+        url = root.db.engine.url.render_as_string(hide_password=False)
+        runs_ = {run_id: _leader(root.db, tmp_path, run_id=run_id) for run_id in ("run-a", "run-b")}
+        staged_keys: list[str] = []
+        recorded: list[str] = []
+        for run_id, (writer, token) in runs_.items():
+            staged_keys += [writer.store(f"staged by {run_id} {index}".encode()) for index in range(2)]
+            key = writer.store(f"recorded by {run_id}".encode())
+            assert _registers(writer, token, key, f"recorded-{run_id}")
+            recorded.append(key)
+            child = os.fork()
+            if child == 0:
+                # A second process of the same run, killed between writing its temporary file and renaming it.
+                code = 99
+                try:
+                    with LandscapeDB.from_url(url, create_tables=False) as db, patch.object(os, "replace", lambda *a, **k: os._exit(70)):
+                        RunPayloadStore.resume(db, binding=root.binding, token=token).store(f"killed in {run_id}".encode())
+                    code = 0
+                finally:
+                    os._exit(code)
+            assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == 70
+        temps = sorted(root.binding.root.glob("*/.*.tmp"))
+        assert len(temps) == 2 and len(staged_keys) == 4
+        with root.db.read_only_connection() as conn:
+            assert conn.scalar(select(func.count()).select_from(acquisitions)) == conn.scalar(
+                select(func.count())
+                .select_from(acquisitions)
+                .where(acquisitions.c.temp_id.not_in([temp.name.split(".")[2] for temp in temps]))
+            ), "no record names a killed writer's temporary file"
+
+        for run_id in runs_:
+            _heartbeat(root.db, run_id, seconds=3 * HOUR)
+        with _aged(), patch.object(os, "unlink", side_effect=AssertionError("a file of a run in progress")):
+            live, steps = _run(root.db, root.binding, remove=True)
+        assert sorted(key for step in steps for key in step.held) == sorted(staged_keys)
+        assert (live.held, live.held_temps, live.registered, live.removed, live.removed_temps) == (4, 2, 2, 0, 0)
+        # One run records a staged file after the sweep has passed. The other never does.
+        writer, token = runs_["run-a"]
+        assert _registers(writer, token, staged_keys[0], "late")
+
+        for run_id in runs_:
+            _heartbeat(root.db, run_id, seconds=0)
+        time.sleep(0.5)
+        with patch.object(leftovers, "CLOCK_MARGIN_SECONDS", 0.25), _aged():
+            dead, steps = _run(root.db, root.binding, remove=True)
+        assert sorted(key for step in steps for key in step.removed) == sorted(staged_keys[1:])
+        assert (dead.removed, dead.removed_temps, dead.held, dead.unexplained, dead.exit_code) == (3, 2, 0, 0, 0)
+        assert not any(temp.exists() for temp in temps)
+        for key in [*recorded, staged_keys[0]]:
+            assert _file(root.binding, key).exists() and _digest(root.db, key) == ("ACTIVE", 1)
+        # A worker that was only stalled and comes back cannot record a file that is gone.
+        assert _registers(writer, token, staged_keys[1], "too-late") is False
+
+    def test_only_a_run_that_executes_writes_a_file_before_its_record(self, root: _Root, store: LedgerStore, tmp_path: Path) -> None:
+        """The span rule rests on this: a staging holder, and a run that is not executing, record first.
+
+        If another kind of holder starts to write a file with no record, this
+        fails, and the spans in ``_worker_spans_on`` must then cover it.
+        """
+        cases: dict[str, Callable[[bytes], object]] = {"staging holder": lambda data: store.acquire(data, deadline=monotonic() + 10)}
+        unadmitted = staged(root.db, tmp_path, run_id="not-admitted")
+        cases["run before admission"] = unadmitted.store.store
+        ended, ended_token = _leader(root.db, tmp_path, run_id="ended-run")
+        factory = make_factory(root.db, payload_store=ended)
+        factory.run_lifecycle.complete_run(
+            RunStatus.COMPLETED, coordination_token=ended_token, reproducibility_grade=ReproducibilityGrade.FULL_REPRODUCIBLE
+        )
+        cases["run that has ended"] = ended.store
+        for name, write in cases.items():
+            data = f"written by a {name}".encode()
+            key = sha256(data).hexdigest()
+            try:
+                write(data)
+            except PayloadLedgerError:
+                assert not _file(root.binding, key).exists(), name
+                continue
+            assert _digest(root.db, key) is not None, f"a {name} left a file with no record"
+        executing, _ = _leader(root.db, tmp_path, run_id="executing-run")
+        key = executing.store(b"written by an executing run")
+        assert _file(root.binding, key).exists() and _digest(root.db, key) is None
+        with root.db.read_only_connection() as conn:
+            entry = conn.scalar(select(run_workers.c.entry_point).where(run_workers.c.run_id == "executing-run"))
+        assert entry in leftovers.EXECUTING_ENTRY_POINTS
 
     def test_sweep_waits_for_a_registration_that_holds_the_namespace_lock(self, root: _Root, second: LandscapeDB) -> None:
         key = _orphan(root.binding, b"being registered")
@@ -523,7 +664,7 @@ class LeftoverCases:
         time.sleep(1.1)
         active_run_payload(root.db, root.binding.root, "batch-run")
         _heartbeat(root.db, "batch-run", seconds=4 * HOUR)
-        assert leftovers.HELD_MARGIN_SECONDS == leftovers._held_margin() >= leftovers.CLOCK_MARGIN_SECONDS + 60
+        assert leftovers._held_margin() == leftovers.CLOCK_MARGIN_SECONDS + inline.STAGING_REFRESH_SECONDS
         # With no allowance for clocks, the reuse limit alone still covers the file.
         with (
             patch.object(leftovers, "CLOCK_MARGIN_SECONDS", 0.25),
@@ -539,7 +680,7 @@ class LeftoverCases:
         before = _orphan(root.binding, b"older than every live holder")
         # The margin exists for clocks that differ. Here one host has both, and a second separates the times.
         time.sleep(1.1)
-        with patch.object(leftovers, "CLOCK_MARGIN_SECONDS", 0.25), patch.object(leftovers, "STAGED_REUSE_SECONDS", 0):
+        with patch.object(leftovers, "CLOCK_MARGIN_SECONDS", 0.25), patch.object(inline, "STAGING_REFRESH_SECONDS", 0):
             _reserve_holder(root, "waiting", hours=5)
             after = _orphan(root.binding, b"written after the holder started")
             with _aged():

@@ -51,7 +51,7 @@ from elspeth.core.landscape.schema import run_coordination_table as seats
 from elspeth.core.landscape.schema import run_workers_table as workers
 from elspeth.core.landscape.schema import runs_table as runs
 from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
-from elspeth.core.payload_ledger import arbitration, effects, executor
+from elspeth.core.payload_ledger import arbitration, effects, executor, inline
 from elspeth.core.payload_ledger.arbitration import PayloadContentionError, PayloadDeadlineError
 from elspeth.core.payload_ledger.binding import PayloadBindingError
 from elspeth.core.payload_ledger.discovery import PurgeCursor
@@ -62,10 +62,9 @@ MIN_AGE_FLOOR_SECONDS = 3600
 # applied, a file within this margin of a live holder's start is left, and a larger difference is refused.
 # A seat or worker whose heartbeat lapsed less than this long ago still counts as live.
 CLOCK_MARGIN_SECONDS = 300
-# A run that stages a payload reuses an unrecorded file that is already there, and sets the file's time to
-# now only when the file is more than this old. So a live run can hold a file whose time is up to this long
-# before the run's start. This copies the staging rule's limit until both can name one constant.
-STAGED_REUSE_SECONDS = 60
+# A file is left for a live holder unless its time is earlier than the holder's start by more than the
+# sum of two allowances: the age up to which staging reuses an unrecorded file without giving it a new time
+# (so a live run can hold a file whose time is that long before its start), and the clock margin.
 # The entry points under which a worker executes rows and so can write a payload file before its record:
 # a run's first leader, a leader that resumes or restarts it, and a follower. A worker that only exports,
 # reconciles, cancels or finalizes a run is registered under another name and explains no file.
@@ -75,8 +74,6 @@ EXECUTING_ENTRY_POINTS = ("run", "resume", "prepared-restart", "join")
 # starts or reuses a file goes unseen to one removal. Measured on SQLite: about 70 ms a file against 60 ms
 # with ten files per window.
 NOMINATIONS_PER_WINDOW = 1
-# A file is left for a live holder unless its time is earlier than the holder's start by more than this.
-HELD_MARGIN_SECONDS = STAGED_REUSE_SECONDS + CLOCK_MARGIN_SECONDS
 _STALL_LIMIT = 3
 _SETTLED_CLOSE = (executor.CloseState.NO_EPOCH, executor.CloseState.CLOSED)
 
@@ -127,7 +124,7 @@ def _oldest_live_start_on(conn: Connection, namespace: str, now: datetime) -> da
 
 
 def _held_margin() -> float:
-    return STAGED_REUSE_SECONDS + CLOCK_MARGIN_SECONDS
+    return inline.STAGING_REFRESH_SECONDS + CLOCK_MARGIN_SECONDS
 
 
 def _aware(value: datetime, like: datetime) -> datetime:
