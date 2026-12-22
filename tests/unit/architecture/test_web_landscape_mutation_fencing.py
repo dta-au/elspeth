@@ -16137,7 +16137,9 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     # Required pending decision columns and their CHECK leave locked empty-store stamping unchanged.
     # A SQLite writer without a budget of its own asks again for a busy write lock before
     # its transaction begins. Locked EMPTY admission, occupancy and stamping are unchanged.
-    "src/elspeth/core/landscape/database.py": "aaf10607f0993c0be005d3f11b9907479ee4c1c031933670627ec413f3590827",
+    # Engines report the state of a refused psycopg2 connect, and an SQLite error without a result
+    # code is read as such. Locked EMPTY admission, occupancy and stamping are unchanged.
+    "src/elspeth/core/landscape/database.py": "988b26e29ecb9b25a04330db27c8554a74ba41b06633430adbf12db208cd44d6",
     "src/elspeth/core/schema_shape.py": "5b32f7faf09a03a7c482b48a092eb0f7cf5811eb927302ad72820fde81ceccb0",
 }
 
@@ -18250,7 +18252,10 @@ _REVIEWED_REGISTRY_MODULES = {
     # Pending decision schema admission leaves deadline guard installation and clock issuance unchanged.
     # begin_write asks again for a busy SQLite write lock, up to the run liveness window,
     # before the transaction begins. Guard installation, write intent and clock issuance are unchanged.
-    "src/elspeth/core/landscape/database.py": "694fbc0f04c3b31b3e71ddb4b6069a1af8c0d1d29c804e04cea008713c567c9b",
+    # Both writable constructors call report_refused_sessions right after the ownership guard: it
+    # listens on a psycopg2 connect only. sqlite_result_code reads an error that carries no code.
+    # Guard installation and order, write intent and clock issuance are unchanged.
+    "src/elspeth/core/landscape/database.py": "ab81531c40596206858621b3ae9a81fdb33a02b93922952cbe6127f1f05a09e5",
     # ed3327b4… -> the value below: a confirmation read that has an arbitration budget of
     # its own is repeated in a loop inside the confirmation. The guard, the commit route
     # checks, the independent transaction and the required lookup are unchanged, and the
@@ -18276,7 +18281,11 @@ _REVIEWED_REGISTRY_MODULES = {
     # fbe7e167… -> the value below: the classification takes the engine and not the whole
     # LandscapeDB, and is public with the note of the statement limit, so that the run
     # heartbeat uses the same rules. No rule, opener or SET LOCAL statement changed.
-    _PAYLOAD_ARBITRATION_PATH: "117a1b469233dd61baa44316386ca34bde7fba8583c4dfbee9321247c9f06738",
+    # 117a1b46… -> the value below: the rule for a refused session moves to refused_sessions.py
+    # and also takes a connect that timed out, a name that did not resolve and psycopg2. A repeat
+    # after a failed connect must fit in what is left of the budget. The openers, the SET LOCAL
+    # statements, the binding recheck and "never repeat after COMMIT was sent" are unchanged.
+    _PAYLOAD_ARBITRATION_PATH: "5c91c713119eaaac38d148edac80b34aa22c79e0ec191ee93d59bf1232341820",
 }
 
 

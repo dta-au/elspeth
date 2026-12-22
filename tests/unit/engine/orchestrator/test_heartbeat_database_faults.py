@@ -1,8 +1,10 @@
 """What a beat makes of a database that does not answer, and of one that is broken.
 
 The beat runs for real, through the real repository. The PostgreSQL engine has
-no server behind it: its port is closed, so a new session is really refused,
-and a test that needs an open session gives the repository a stand-in for one.
+no database behind it: its port is closed, so a new session is really refused,
+or a loopback server answers the start-up exchange, so that both drivers raise
+errors of their own. A test that needs an open session gives the repository a
+stand-in for one.
 The rules that tell the two kinds apart belong to the payload ledger.
 """
 
@@ -15,13 +17,14 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import Connection, Dialect, create_engine, event, select
-from sqlalchemy.exc import DBAPIError, OperationalError
+from sqlalchemy import Connection, Dialect, Engine, create_engine, event, select
+from sqlalchemy.exc import DBAPIError, OperationalError, ProgrammingError
 
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken, mint_worker_id
 from elspeth.contracts.errors import AuditIntegrityError, RunLeadershipLostError, RunMembershipLostError, RunWorkerEvictedError
 from elspeth.core.landscape import run_coordination_repository
 from elspeth.core.landscape.database import LandscapeDB, Tier1Engine
+from elspeth.core.landscape.refused_sessions import report_refused_sessions
 from elspeth.core.landscape.run_coordination_repository import (
     RunCoordinationRepository,
     fenced_leader_transaction,
@@ -30,6 +33,7 @@ from elspeth.core.landscape.run_coordination_repository import (
 from elspeth.core.landscape.schema import run_coordination_events_table, run_coordination_table, run_workers_table, runs_table
 from elspeth.core.payload_ledger import arbitration
 from elspeth.engine.orchestrator.heartbeat import RunHeartbeatThread
+from tests.helpers.postgres_startup import startup_server
 from tests.helpers.run_coordination import register_run_leader
 from tests.unit.core.landscape.test_run_coordination_liveness import RUN_ID, _seed_run
 
@@ -39,10 +43,26 @@ _DRIVERS = ("psycopg", "psycopg2")
 
 @pytest.fixture(params=_DRIVERS)
 def postgres(request: pytest.FixtureRequest) -> Iterator[Tier1Engine]:
-    pytest.importorskip(request.param)
-    engine = create_engine(f"postgresql+{request.param}://user:secret@127.0.0.1:1/landscape", connect_args={"connect_timeout": 3})
+    engine = _engine(request.param)
     yield Tier1Engine(engine)
     engine.dispose()
+
+
+def _engine(driver: str, *, host: str = "127.0.0.1", port: int = 1) -> Engine:
+    pytest.importorskip(driver)
+    engine = create_engine(f"postgresql+{driver}://user:secret@{host}:{port}/landscape", connect_args={"connect_timeout": 2})
+    report_refused_sessions(engine)
+    return engine
+
+
+def _beat_on_a_new_session(driver: str, *, host: str = "127.0.0.1", port: int = 1) -> RunHeartbeatThread:
+    engine = _engine(driver, host=host, port=port)
+    thread = RunHeartbeatThread(RunCoordinationRepository(Tier1Engine(engine)), member_token=_MEMBER, degraded_threshold=2)
+    try:
+        thread._step_beat()
+    finally:
+        engine.dispose()
+    return thread
 
 
 class _Session:
@@ -137,14 +157,47 @@ def test_a_lost_connection_is_unanswered(postgres: Tier1Engine, monkeypatch: pyt
     _assert_unanswered(_beat_on_a_session(postgres, monkeypatch, lambda: lost), caplog)
 
 
-def test_a_refused_reconnect_is_unanswered_where_the_driver_proves_it(postgres: Tier1Engine, caplog: pytest.LogCaptureFixture) -> None:
-    """Only psycopg says that no credential was judged. psycopg2 cannot, and stays fatal, as in the ledger."""
+def test_a_refused_tcp_connect_is_unanswered(postgres: Tier1Engine, caplog: pytest.LogCaptureFixture) -> None:
     thread = RunHeartbeatThread(RunCoordinationRepository(postgres), member_token=_MEMBER, degraded_threshold=2)
     thread._step_beat()
-    if postgres.dialect.driver == "psycopg":
-        _assert_unanswered(thread, caplog)
-    else:
-        _assert_fatal(thread, OperationalError)
+    _assert_unanswered(thread, caplog)
+
+
+def _assert_busy(thread: RunHeartbeatThread) -> None:
+    assert (thread._consecutive_busy, thread._fatal_exc) == (1, None)
+    thread.check_and_raise()
+
+
+@pytest.mark.parametrize("driver", _DRIVERS)
+def test_a_host_that_does_not_answer_is_unanswered(driver: str) -> None:
+    with startup_server(None) as port:
+        _assert_busy(_beat_on_a_new_session(driver, port=port))
+
+
+@pytest.mark.parametrize("driver", _DRIVERS)
+def test_a_host_name_that_does_not_resolve_is_unanswered(driver: str) -> None:
+    _assert_busy(_beat_on_a_new_session(driver, host="no-such-host.invalid"))
+
+
+@pytest.mark.parametrize("driver", _DRIVERS)
+def test_a_server_that_takes_no_sessions_yet_is_unanswered(driver: str) -> None:
+    """It is starting, stopping or recovering (57P03), and says so before it asks for a password."""
+    with startup_server("57P03") as port:
+        _assert_busy(_beat_on_a_new_session(driver, port=port))
+
+
+@pytest.mark.parametrize("sqlstate", ["28P01", "3D000", "42501"], ids=["password", "database", "privilege"])
+@pytest.mark.parametrize("driver", _DRIVERS)
+def test_a_servers_answer_to_the_password_ends_the_run(driver: str, sqlstate: str) -> None:
+    """Another session would get the same answer."""
+    with startup_server(sqlstate, after_password=True) as port:
+        _assert_fatal(_beat_on_a_new_session(driver, port=port), OperationalError)
+
+
+def test_an_answer_at_commit_is_not_a_refused_session(postgres: Tier1Engine, monkeypatch: pytest.MonkeyPatch) -> None:
+    """COMMIT has no statement text either, and the driver attaches no connection to the server's answer."""
+    full = OperationalError(None, None, postgres.dialect.loaded_dbapi.errors.DiskFull("could not extend file"))
+    _assert_fatal(_beat_on_a_session(postgres, monkeypatch, lambda: full, after_seconds=6.0), OperationalError)
 
 
 def test_a_cancellation_by_a_user_ends_the_run(postgres: Tier1Engine, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -180,21 +233,6 @@ def test_a_broken_postgresql_store_ends_the_run(postgres: Tier1Engine, monkeypat
 )
 def test_any_other_failure_ends_the_run(postgres: Tier1Engine, monkeypatch: pytest.MonkeyPatch, failure: Exception) -> None:
     _assert_fatal(_beat_on_a_session(postgres, monkeypatch, lambda: failure, after_seconds=6.0), type(failure))
-
-
-def test_wrong_credentials_end_the_run(postgres: Tier1Engine, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The server judged the password, so another session would be refused as well."""
-    driver = postgres.dialect.loaded_dbapi
-    link = SimpleNamespace(backend_pid=0, used_password=True, needs_password=False)
-    refused = type("Refused", (driver.OperationalError,), {"pgconn": link})("password authentication failed")
-
-    def refuse(*_args: object, **_options: object) -> None:
-        raise refused
-
-    monkeypatch.setattr(postgres.dialect, "connect", refuse)
-    thread = RunHeartbeatThread(RunCoordinationRepository(postgres), member_token=_MEMBER)
-    thread._step_beat()
-    _assert_fatal(thread, OperationalError)
 
 
 @pytest.fixture
@@ -246,6 +284,24 @@ def test_only_a_held_lock_is_unanswered_on_sqlite(sqlite_db: LandscapeDB, code: 
         thread.check_and_raise()
     else:
         _assert_fatal(thread, OperationalError)
+
+
+def test_an_error_without_a_result_code_is_reported_itself(sqlite_db: LandscapeDB) -> None:
+    """Python's own checks raise a sqlite3 error that carries no SQLite result code."""
+    thread = RunHeartbeatThread(RunCoordinationRepository(sqlite_db.engine), member_token=_leader(sqlite_db, 80.0).membership)
+
+    def close_the_session(conn: Connection) -> None:
+        driver = conn.connection.driver_connection
+        assert isinstance(driver, sqlite3.Connection)
+        driver.close()
+        conn.exec_driver_sql("SELECT 1")
+
+    event.listen(sqlite_db.engine, "begin", close_the_session, insert=True)
+    try:
+        thread._step_beat()
+    finally:
+        event.remove(sqlite_db.engine, "begin", close_the_session)
+    _assert_fatal(thread, ProgrammingError)
 
 
 def test_a_leader_replaced_after_unanswered_beats_writes_nothing_more_and_stops(tmp_path: Path, sqlite_db: LandscapeDB) -> None:

@@ -566,9 +566,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   payload ledger transaction that meets a lock wait, a time limit or a lost
   connection before its commit is repeated in a new transaction (on
   PostgreSQL, a new session) until the operation's 30-second budget (was 10)
-  ends. A PostgreSQL server that refuses the new session while it restarts
-  counts as such a wait; a refused password, role or database and a host
-  that does not resolve do not. A failure at the commit itself is decided by
+  ends. A PostgreSQL server that refuses the new session while it restarts,
+  a host that does not answer the connect in time and a host name that does
+  not resolve count as such a wait; a refused password, role or database
+  does not. A connect that may not fit in what is left of the budget is not
+  started. A failure at the commit itself is decided by
   a confirmation read, as before, and is never repeated. Once a claim has
   committed, its seal or abort has 5 seconds of its own, so a claim that
   succeeded late is still settled. If the web service is stopped while the
@@ -598,12 +600,19 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   wait. These writes are unchanged on PostgreSQL.
 - A run no longer ends because one heartbeat got no answer from the Landscape
   database. A held lock on an encrypted SQLite database, and on PostgreSQL the
-  heartbeat's own 5-second statement limit, a lost connection or (with the
-  `psycopg` driver) a server that refuses new sessions, now count as a busy
-  heartbeat, as other lock waits did. The run's seat still lapses 80 seconds
-  after its last saved heartbeat, and a replaced worker is still refused every
-  write. A broken store, a refused credential or a statement cancelled by a
-  user still ends the run.
+  heartbeat's own 5-second statement limit, a lost connection, a server that
+  refuses new sessions, a connect that times out or a host name that does not
+  resolve, now count as a busy heartbeat, as other lock waits did. A connect
+  times out after the `connect_timeout` of the database URL; without one,
+  `psycopg` waits 130 seconds. The run's seat still lapses 80 seconds after its
+  last saved heartbeat, and a replaced worker is still refused every write. A
+  broken store or a refused credential still ends the run.
+- Three smaller changes to the heartbeat: a serialization failure, or a session
+  that PostgreSQL ended for being idle in a transaction, now counts as busy; a
+  statement cancelled by a user ends the run only in the first 5 seconds of the
+  heartbeat's transaction, and later counts as the statement limit; and
+  SQLite's `database table is locked` during a statement, a conflict inside
+  one connection, now ends the run.
 
 - Resolving an interpretation for a plugin with composer hints no longer fails with a server error.
 - In an admitted Sessions store, the YAML export action on a refused conversation's banner now opens the YAML view and uses the session name for the file.
