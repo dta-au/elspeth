@@ -2,7 +2,7 @@
 
 POST /login is only available when auth_provider is "local".
 POST /register is only available when auth_provider is "local" and registration is open.
-POST /verify-email consumes a local-auth email verification token.
+POST /verify-email verifies the address of a local account from an emailed token; it signs nobody in.
 POST /token re-issues a JWT from a valid existing token (local only).
 GET /config returns auth configuration for frontend discovery (unauthenticated).
 GET /me returns the full UserProfile for any auth provider.
@@ -11,11 +11,11 @@ POST /logout records the end of a session for any auth provider; the client disc
 
 from __future__ import annotations
 
-from typing import cast
+from typing import Literal, cast
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from elspeth.contracts.auth import AuthProviderType
@@ -140,6 +140,12 @@ class RegistrationPendingResponse(_StrictResponse):
 
     status: str = "verification_required"
     email: str
+
+
+class EmailVerifiedResponse(_StrictResponse):
+    """Response for a verified address: a fact about the account, never a credential."""
+
+    status: Literal["verified"] = "verified"
 
 
 class UserProfileResponse(_StrictResponse):
@@ -318,7 +324,7 @@ def create_auth_router() -> APIRouter:
         request: Request,
         response: Response,
         _rate_limit: None = Depends(check_auth_rate_limit),
-    ) -> TokenResponse:
+    ) -> TokenResponse | JSONResponse:
         """Authenticate with username/password (local auth only).
 
         login() is synchronous (bcrypt is intentionally slow ~200ms),
@@ -336,6 +342,7 @@ def create_auth_router() -> APIRouter:
         try:
             token = await provider.login(body.username, body.password)
         except AuthenticationError as exc:
+            category = classify_authentication_failure(exc)
             recorder = _auth_audit_recorder(request)
             recorder.record_login_failure(
                 request,
@@ -346,9 +353,11 @@ def create_auth_router() -> APIRouter:
                 # approval, or one that has been disabled — and recording
                 # those as invalid_credentials would hide an approval queue
                 # inside the trail that is supposed to surface brute force.
-                failure_category=classify_authentication_failure(exc),
+                failure_category=category,
             )
-            raise HTTPException(status_code=401, detail=exc.detail) from exc
+            # The page tells "wrong password" from "right password, account
+            # not admitted" by the category; ``detail`` is only for reading.
+            return JSONResponse(status_code=401, content={"detail": exc.detail, "error_type": category})
 
         recorder = _auth_audit_recorder(request)
         recorder.record_login_success_and_token_issued(
@@ -445,37 +454,24 @@ def create_auth_router() -> APIRouter:
         _mark_sensitive_auth_response_uncacheable(response)
         return TokenResponse(access_token=token)
 
-    @router.post("/verify-email", response_model=TokenResponse)
+    @router.post("/verify-email", response_model=EmailVerifiedResponse)
     async def verify_email(
         body: VerifyEmailRequest,
         request: Request,
-        response: Response,
         _rate_limit: None = Depends(check_auth_rate_limit),
-    ) -> TokenResponse:
-        """Verify a pending local-auth registration and issue a bearer token."""
+    ) -> EmailVerifiedResponse:
+        """Verify the address of a pending local-auth registration.
+
+        The answer carries no token: the person then signs in with their
+        password, in whichever browser they like.
+        """
         settings: WebSettings = request.app.state.settings
         if settings.auth_provider != "local":
             raise HTTPException(status_code=404, detail="Not found")
 
         provider: LocalAuthProvider = request.app.state.auth_provider
-        recorder = _auth_audit_recorder(request)
-
-        def record_verification_token(identity: UserIdentity, access_token: str) -> None:
-            recorder.record_token_issued(
-                request,
-                provider=settings.auth_provider,
-                user_id=identity.username,
-                username=identity.username,
-                access_token=access_token,
-                issuance_path="email_verification",
-            )
-
         try:
-            token = await run_sync_in_worker(
-                provider.verify_email_and_issue_token,
-                body.token,
-                record_token_issued=record_verification_token,
-            )
+            await run_sync_in_worker(provider.verify_email, body.token)
         except AuthenticationError as exc:
             raise _route_auth_failure(
                 request,
@@ -484,8 +480,7 @@ def create_auth_router() -> APIRouter:
                 failure_stage="verify_email",
                 exc=exc,
             ) from exc
-        _mark_sensitive_auth_response_uncacheable(response)
-        return TokenResponse(access_token=token)
+        return EmailVerifiedResponse()
 
     @router.post("/token", response_model=TokenResponse, dependencies=[Depends(user_bearer)])
     async def refresh_token(

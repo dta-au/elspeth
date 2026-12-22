@@ -13,7 +13,6 @@ vi.mock("../../api/client", () => ({
   fetchAuthConfig: vi.fn(),
   login: vi.fn(),
   register: vi.fn(),
-  verifyEmail: vi.fn(),
   completeSsoLogin: vi.fn(),
   logoutSession: vi.fn(),
   fetchCurrentUser: vi.fn(),

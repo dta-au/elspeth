@@ -12,6 +12,14 @@ const TOKEN_KEY = "auth_token";
 /** Shown on the sign-in page when the server rejected the credential in use.
  *  A message only: no draft or prompt text is kept for after sign-in. */
 export const SESSION_EXPIRED_MESSAGE = "Your sign-in has expired. Sign in again to continue.";
+/** The password was right, but the account cannot sign in yet or any more.
+ *  Keyed by the `error_type` of the server's 401; any other 401 is a wrong
+ *  username or password. */
+const ACCOUNT_NOT_ADMITTED = new Map([
+  ["access_pending", "Your account is awaiting approval by an administrator."],
+  ["identity_disabled", "This account has been disabled. Contact an administrator."],
+  ["email_unverified", "Verify your email address first: open the link in the email. If the link has expired, create the account again with the same details to get a new one."],
+]);
 let pendingLogoutCleanup: Promise<void> | null = null;
 /** Counts sign-in attempts. A sign-out's notice compares it, not the auth
  *  generation: a check of the stored sign-in advances that. */
@@ -119,7 +127,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       const apiErr = err as ApiError;
       const message =
         apiErr.status === 401
-          ? "Invalid username or password."
+          ? ACCOUNT_NOT_ADMITTED.get(apiErr.error_type ?? "") ?? "Invalid username or password."
           : apiErr.detail ?? "Login failed. Please try again.";
       forgetStoredToken();
       set({ token: null, user: null, loginError: message, isLoading: false, signInUnconfirmed: false });

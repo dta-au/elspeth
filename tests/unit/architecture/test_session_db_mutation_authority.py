@@ -22654,14 +22654,6 @@ _KNOWN_SESSIONS_WRITER_DRIFT: tuple[KnownDrift, ...] = (
     KnownDrift(
         "unexpected_writer",
         "src/elspeth/web/auth/local.py",
-        "LocalAuthProvider._restore_retryable_verification",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        3,
-    ),
-    KnownDrift(
-        "unexpected_writer",
-        "src/elspeth/web/auth/local.py",
         "LocalAuthProvider.create_email_verification_token",
         "<unresolved-session-write>",
         "unknown_execute",
@@ -22710,10 +22702,10 @@ _KNOWN_SESSIONS_WRITER_DRIFT: tuple[KnownDrift, ...] = (
     KnownDrift(
         "unexpected_writer",
         "src/elspeth/web/auth/local.py",
-        "LocalAuthProvider.verify_email_and_issue_token",
+        "LocalAuthProvider.verify_email",
         "<unresolved-session-write>",
         "unknown_execute",
-        3,
+        2,
     ),
     KnownDrift(
         "unexpected_writer",
@@ -23055,14 +23047,6 @@ _KNOWN_SESSIONS_WRITER_DRIFT: tuple[KnownDrift, ...] = (
     KnownDrift(
         "unresolved_write",
         "src/elspeth/web/auth/local.py",
-        "LocalAuthProvider._restore_retryable_verification",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        3,
-    ),
-    KnownDrift(
-        "unresolved_write",
-        "src/elspeth/web/auth/local.py",
         "LocalAuthProvider.create_email_verification_token",
         "<unresolved-session-write>",
         "unknown_execute",
@@ -23111,10 +23095,10 @@ _KNOWN_SESSIONS_WRITER_DRIFT: tuple[KnownDrift, ...] = (
     KnownDrift(
         "unresolved_write",
         "src/elspeth/web/auth/local.py",
-        "LocalAuthProvider.verify_email_and_issue_token",
+        "LocalAuthProvider.verify_email",
         "<unresolved-session-write>",
         "unknown_execute",
-        3,
+        2,
     ),
     KnownDrift(
         "writer_under_wrong_authority",

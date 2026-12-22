@@ -2132,15 +2132,16 @@ export async function register(
 }
 
 /**
- * Consume an email-verification token and return a normal local-auth JWT.
+ * Verify an address with the token of an emailed link. This signs nobody in,
+ * and a refusal (401) concerns the link, not whoever is signed in here.
  */
-export async function verifyEmail(token: string): Promise<AuthTokenResponse> {
+export async function verifyEmail(token: string): Promise<{ status: "verified" }> {
   const response = await authFetch("/api/auth/verify-email", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ token }),
   });
-  return parseResponse<AuthTokenResponse>(response, { logoutOnUnauthorized: false });
+  return parseResponse<{ status: "verified" }>(response, { logoutOnUnauthorized: false });
 }
 
 /**
