@@ -28,6 +28,7 @@ if importlib.util.find_spec("fcntl") is None:  # pragma: no cover - Windows fall
 else:
     import fcntl as fcntl_module
 
+from elspeth.core.canonical import canonical_json
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
 
 # Tier-3 boundary: session_id arrives as an LLM-controlled MCP argument.
@@ -361,8 +362,18 @@ class SessionManager:
             data = json.loads(decoded)
         except json.JSONDecodeError as exc:
             raise CorruptSessionFileError(session_id, f"invalid JSON: {exc.msg}") from exc
+        except RecursionError as exc:
+            raise CorruptSessionFileError(session_id, "invalid JSON: nested too deeply") from exc
+        except ValueError as exc:
+            raise CorruptSessionFileError(session_id, "invalid JSON: a number is too long") from exc
         if type(data) is not dict:
             raise CorruptSessionFileError(session_id, "top-level JSON value must be an object")
+        # Every tool result is recorded as canonical JSON, so a value outside
+        # that form would fail the call that returns it, including a listing.
+        try:
+            canonical_json(data)
+        except (RecursionError, TypeError, ValueError) as exc:
+            raise CorruptSessionFileError(session_id, "not canonical JSON") from exc
         try:
             state = CompositionState.from_dict(data)
         except (KeyError, TypeError, ValueError) as exc:

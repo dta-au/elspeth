@@ -59,6 +59,10 @@ preflight cannot run its tool after the failure. Inspect the session
 and audit records before restarting the server. Embedded hosts must
 create a new server instance to resume tool calls.
 
+A session file that cannot be read as canonical JSON or as a saved
+composition is refused by `load_session` with the reason, and
+`list_sessions` leaves it out. The file is not changed.
+
 Every record carries `display_result_variant`. When the server retains a
 canonical result, the record also carries `result_variant`. A completed
 call can contain a refusal. Read `status` to distinguish success from a

@@ -507,6 +507,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- One unreadable Composer MCP session file no longer breaks `list_sessions`.
+  `load_session` refuses the file and gives the reason.
 - A damaged stored Composer operation no longer counts toward
   `composer_async_max_queued_operations`, so it blocks only its own session.
   This holds after a restart, across processes and for any number of damaged
