@@ -261,6 +261,14 @@ or an image.
   identity cannot be used. Restore matching components together from a
   verified backup. Old share links stop working at upgrade and library
   entries do not carry over.
+- **Plan space for payloads on shared network storage.** On Amazon EFS and
+  Azure Files neither `elspeth --managed purge` nor
+  `elspeth --managed reconcile-payloads` removes a payload file in 0.8.21.
+  Each stops with exit code 1 and the message `A managed store needs local
+  ext4, XFS or Btrfs storage`, and changes nothing. The payload folder there
+  keeps growing: plan space for it and watch its use. Removal on shared
+  network storage is planned for 0.8.22. Local ext4, XFS and Btrfs stores
+  are not affected.
 - **Upgrading from 0.8.19 or earlier: apply the 0.8.20 and 0.8.19 upgrade
   notes first.**
 - **Finish or abandon interrupted runs before upgrading.** Resuming a run across
@@ -503,8 +511,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   EFS, Azure Files) neither the managed purge nor this command removes
   payload files yet, so expired and unrecorded files stay there. This is
   planned for the next release. A run that stores the bytes of a file under
-  removal waits for the removal, for up to ten seconds, and then stores them
-  again; one attempt of the command is limited to less than that. If the
+  removal waits for the removal, for up to 30 seconds, and then stores them
+  again; one attempt of the command is limited to 20 seconds. If the
   wait ends first, the run stops with an error. Resume it if it had finished
   reading its source (as with `snapshot_for_resume: true`); otherwise start
   it again. The

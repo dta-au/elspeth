@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from tests.unit.cli.test_reconcile_payloads_run import ROWS, _cli, _deploy, _files, _output, _sql
+from tests.unit.cli.test_reconcile_payloads_run import BEING_REMOVED, ROWS, _cli, _deploy, _files, _output, _sql
 
 CASES = ("stopped at the first row", "stopped after rows were written", "command killed at the unlink")
 
@@ -56,7 +56,7 @@ def assert_stopped_run_can_go_on(tmp_path: Path, url: str, donor_url: str, case:
     stopped = _cli(base, env, "run", *run_args, str(settings))
     release.write_text("go")
     cleanup.wait()
-    assert stopped.returncode == 1 and "Cannot acquire a deleting payload" in _output(base, "run"), _output(base, "run")
+    assert stopped.returncode == 1 and BEING_REMOVED in _output(base, "run"), _output(base, "run")
     run_id = str(_sql(url, "SELECT run_id FROM runs ORDER BY started_at")[-1][0])
     output = base / "output.jsonl"
 
@@ -77,7 +77,7 @@ def assert_stopped_run_can_go_on(tmp_path: Path, url: str, donor_url: str, case:
         assert state() == before
         again = _cli(base, env, "again", *run_args, str(settings))
         if killed:
-            assert again.returncode == 1 and "Cannot acquire a deleting payload" in _output(base, "again")
+            assert again.returncode == 1 and BEING_REMOVED in _output(base, "again")
             assert not output.exists()
         else:
             assert again.returncode == 0, _output(base, "again")
@@ -88,7 +88,7 @@ def assert_stopped_run_can_go_on(tmp_path: Path, url: str, donor_url: str, case:
         for name in ("resume", "resume-2"):
             if name != "resume":
                 result = _cli(base, env, name, *resume)
-            assert result.returncode == 1 and "Cannot acquire a deleting payload" in _output(base, name), _output(base, name)
+            assert result.returncode == 1 and BEING_REMOVED in _output(base, name), _output(base, name)
             assert state() == before
         return
     assert result.returncode == 0, said

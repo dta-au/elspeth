@@ -176,8 +176,9 @@ _OWNERS: dict[str, tuple[str, tuple[str, ...]]] = {
     "grants.ShareGrants.close": ("60e9e3aadfdf5ab13c8b4295", ("pins.expire_grant_on", "pins.close_grant_on")),
     "grants.ShareGrants.create": ("08ce8244a5a03d616f160033", ("authority.reserve_holder_on", "pins.activate_share_on")),
     "grants.ShareGrants.hold": ("37be7b5f33f36d2c2d0fe2dd", ("pins.issue_share_pin_on",)),
-    # A staged attempt that must gain its claim before the owner publishes it registers alone, under its own authority.
-    "inline.settle": ("a3f84eff91af66f7d38dae19", ("inline._register_on",)),
+    # A staged attempt that must gain its claim before the owner publishes it registers alone, under its own
+    # authority, as one bounded repeat: the phase form of the store's three, proven by ``_phase_owner``.
+    "inline._settle": ("8b8c2713fab038a0a990a7a6", ("inline._register_on",)),
     "inheritance.prepare_source_pin": ("1092cdd822720b50a3311e05", ("pins.issue_source_pin_on",)),
     "inheritance.release_source_pin": ("71c2f8a032dcbc825c58162f", ("pins.release_pin_on",)),
     "rejections.record_rejection": ("0ee2b45127dec52b2c55adbc", ("discrepancy._insert_event_on",)),
@@ -503,8 +504,8 @@ def _within_owner(symbol: str, function: _Function, call: ast.Call, resolver: fe
     if symbol in _FORWARD or symbol in _OPERATIONS:
         return True
     if _phase_owner(call, resolver) is function:
-        # Only an acquisition of the store repeats its phases.
-        return symbol.startswith("store.")
+        # Only an acquisition of the store and the registration of a staged attempt repeat their phases.
+        return symbol.startswith("store.") or symbol == "inline._settle"
     owners = [
         item.context_expr
         for ancestor in fence._ancestors(call)

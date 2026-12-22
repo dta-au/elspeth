@@ -38,7 +38,7 @@ def test_ledger_ownership_covers_writers_and_relays_only(graph: _Graph) -> None:
     assert (_P + "closure.py", "_discover") in proven
     assert (_P + "publication.py", "publish_staging_on") in proven
     assert (_P + "inline.py", "_register_on") in proven
-    assert (_P + "inline.py", "settle") not in proven
+    assert (_P + "inline.py", "_settle") not in proven
     assert (_P + "retirement.py", "_mark") not in proven
     assert (_P + "store.py", "LedgerStore._claim") not in proven
     assert not proven & gate._PAYLOAD_PROVISIONING_WRITERS

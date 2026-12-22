@@ -13,12 +13,15 @@ import pytest
 import yaml
 from sqlalchemy import create_engine, text
 
+from elspeth.contracts.payload_identity import PAYLOAD_BEING_REMOVED
 from elspeth.core.payload_ledger.activation import ActivationTarget
 from elspeth.enroll import enroll
 from tests.fixtures.public_purge import _write_settings
 
 DRIVER = Path(__file__).with_name("reconcile_fault_driver.py")
 ROWS = 6
+# What a run says when it stores content whose removal has begun: the whole sentence, as one line of words.
+BEING_REMOVED = " ".join(PAYLOAD_BEING_REMOVED.split())
 MODES = ("no removal", "removal held for 3 seconds", "removal held until the run ends", "removal process killed")
 
 
@@ -121,7 +124,7 @@ def assert_run_meets_removal(tmp_path: Path, url: str, donor_url: str, mode: str
         # The request is recorded and its result is not. A run that needs the bytes stops, and says why.
         code, written = run("run")
         assert (code, written) == (1, 0), _output(base, "run")
-        assert "Cannot acquire a deleting payload" in _output(base, "run")
+        assert BEING_REMOVED in _output(base, "run")
         again = _cli(base, env, "cleanup-again", *clean, RECONCILE_AGE_HOURS="30")
         said = _output(base, "cleanup-again")
         assert again.returncode == 1 and "unresolved 1" in said and f"Files: {key}." in said, said
@@ -151,7 +154,7 @@ def assert_run_meets_removal(tmp_path: Path, url: str, donor_url: str, mode: str
         return
     # The removal outlasts the time a run waits: the run stops and names the cause. Nothing false is recorded.
     assert (proc.returncode, written) == (1, 0), _output(base, "run")
-    assert "Cannot acquire a deleting payload" in _output(base, "run")
+    assert BEING_REMOVED in _output(base, "run")
     # The command finishes the file it began before it returns, so nothing is left under removal.
     said = _output(base, "cleanup")
     assert digest() == [("DELETED", 1)] and not target.exists(), said

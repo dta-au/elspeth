@@ -19566,7 +19566,9 @@ _DEADLINE_REGISTRY_NAMESPACES = frozenset(
 
 
 _PAYLOAD_CONTRACTS = {
-    "src/elspeth/contracts/payload_identity.py": "89b40a5308fc25376f70e0baa08cd384e3bb44dc05d88a261fe8a1f9078367d1",
+    # 89b40a53… -> the value below: one new string constant, PAYLOAD_BEING_REMOVED, the text of the
+    # refusal a run gets while retention removes the content it stores. No class, field or check changed.
+    "src/elspeth/contracts/payload_identity.py": "82e4f51ba07524a8b87daeed674d335be77a09ba09bea7f6ad440c1603efde4d",
     "src/elspeth/contracts/payload_admission.py": "8550b50cae7381369fecd312479f7a513bc07c299ce9f8191cbba90c4a161fff",
     # 506712bb… -> the value below: ArbitrationLimits gains confirmation_timeout_ms and the
     # shipped lock, statement, idle and operation limits are longer. No field that names
@@ -23152,10 +23154,10 @@ _PREPARATION_TRANSACTIONS = {
         "durable_transaction",
         "a65f2b2d28ee47186181143613508070a057bac8aeee42c75ab8ca2676fdf6f7",
     ),
-    # Registers one staged attempt in its own transaction, under the caller's deadline.
-    (f"{_PAYLOAD_LEDGER_PREFIX}inline.py", "settle"): (
-        "durable_transaction",
-        "0390326c973beddbd109e3a515a3fad81f3eb69a78ef93cead02257eaa067295",
+    # Registers one staged attempt in its own transaction, under the caller's deadline, as a bounded repeat.
+    (f"{_PAYLOAD_LEDGER_PREFIX}inline.py", "_settle"): (
+        "durable_phase",
+        "8b8c2713fab038a0a990a7a6a2ecafe8480c82a7d26cec14fc869ef06bcf1b73",
     ),
 }
 
@@ -23308,8 +23310,33 @@ def _preparation_callback(node: ast.Call, argument: ast.expr, resolver: _Resolve
     if not node.args or node.args[0] is not argument or resolver.qualified_name(node.func, use=node) != "functools.partial":
         return False
     owner = _owner_function(node)
-    return owner is not None and any(
-        isinstance(block, ast.With) and _owned_preparation_block(block, resolver) for block in _walk_same_scope(owner)
+    if owner is None:
+        return False
+    if any(isinstance(block, ast.With) and _owned_preparation_block(block, resolver) for block in _walk_same_scope(owner)):
+        return True
+    # A reviewed phase opens its transaction itself. The partial is then the opener of the one
+    # ``durable_phase`` call that runs the owner's reviewed body, and nothing else in the owner.
+    parents = _ancestors(node)
+    keyword = next(parents, None)
+    phase = next(parents, None)
+    if (
+        not isinstance(keyword, ast.keyword)
+        or keyword.arg != "transaction"
+        or not isinstance(phase, ast.Call)
+        or resolver.qualified_name(phase.func, use=phase) != _DURABLE_PHASE
+    ):
+        return False
+    bodies = [item.value for item in phase.keywords if item.arg == "body"]
+    return (
+        len(bodies) == 1
+        and isinstance(bodies[0], ast.Name)
+        and any(
+            isinstance(local, ast.FunctionDef)
+            and local.name == bodies[0].id
+            and _durable_phase_owner(local, resolver) is owner
+            and _owned_preparation_phase(local, resolver)
+            for local in owner.body
+        )
     )
 
 
@@ -23368,10 +23395,12 @@ def test_arbitration_transaction_callback_requires_exact_local_partial_and_consu
         assert callbacks, name
         assert not _deadline_dependency_mutation_violations((*owners, unit), _DEADLINE_REGISTRY_NAMESPACES)
         measured.update(_symbol(node) for node in callbacks)
+        # The registration of a staged attempt hands its opener to the bounded repeat, which opens the transaction.
+        consumer = "durable_phase(" if name == "inline" else "durable_transaction("
         for before, after in (
             ("partial(_transaction,", "partial(_transaction, other,"),
             ("from functools import", "from foreign import"),
-            ("durable_transaction(", "other("),
+            (consumer, "other("),
         ):
             assert before in source
             changed = _parse_source(path, source.replace(before, after))
@@ -23386,7 +23415,7 @@ def test_arbitration_transaction_callback_requires_exact_local_partial_and_consu
         "LedgerStore._record_miss",
         "RunPayloadContext.stage",
         "RunPayloadContext.retire_staging",
-        "settle",
+        "_settle",
     }
 
 

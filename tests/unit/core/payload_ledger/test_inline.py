@@ -32,6 +32,7 @@ from elspeth.contracts.payload_identity import (
     PayloadLedgerError,
     PayloadUnregisteredError,
 )
+from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.payload_store import IntegrityError
 from elspeth.core.landscape.database import LandscapeDB, begin_write
 from elspeth.core.landscape.fenced_proofs import PROVEN_TABLES
@@ -1038,7 +1039,6 @@ class InlineCases:
             assert conn.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
 
     @pytest.mark.timing_sensitive
-    @pytest.mark.xfail(strict=True, reason="settle makes one bounded lock wait until the ledger's phase retry covers it")
     def test_a_registration_of_its_own_outlasts_a_short_database_stall(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         leader, writer, _ = _writers(ledger_db, tmp_path)
         ref = leader.store(b"shared between writers")
@@ -1048,14 +1048,19 @@ class InlineCases:
             with _another_process(ledger_db) as other, other.write_connection() as conn:
                 conn.execute(select(payload_namespaces_table).with_for_update())
                 ready.set()
-                sleep(2.5)
+                # Longer than one lock wait, so the registration must ask again, and well inside its budget.
+                sleep(stalled)
 
+        policy = RunPayloadPolicy()
+        stalled = policy.limits.lock_timeout_ms / 1000 + 1.5
+        assert stalled < policy.operation_seconds / 2
         with ThreadPoolExecutor(1) as pool:
             stall = pool.submit(hold)
             assert ready.wait(30)
             # The second writer registers the first one's staged attempt before it stages the same digest.
             assert writer.store(b"shared between writers") == ref
             stall.result()
+        assert _seal(leader, ref).attempt_id in _attempts(ledger_db)
 
     def test_a_hold_check_in_one_thread_and_a_commit_in_another_agree(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         store, token = _leader(ledger_db, tmp_path)

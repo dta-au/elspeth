@@ -79,6 +79,17 @@ only the registered Landscape parent store, including expired staging work.
 It excludes separate share grants and library storage. Never delete files by
 hand or target the `shares/` or `library/` directories separately.
 
+**Shared network storage in 0.8.21.** When the payload folder is on shared
+network storage such as Amazon EFS or Azure Files, neither
+`elspeth --managed purge` nor `elspeth --managed reconcile-payloads` removes
+a payload file. Each command, with or without `--dry-run` or `--delete`,
+stops with exit code 1 and the message `A managed store needs local ext4,
+XFS or Btrfs storage. The mount that was checked is <type>` (for example
+`nfs4`), and changes no file and no record. The payload folder there keeps
+every file it receives and grows with each run, so plan its space and watch
+its use. Runs and their results are not affected. Removal on shared network
+storage is planned for 0.8.22.
+
 ### Enroll before first use
 
 Use one Linux host with persistent local ext4, XFS or Btrfs storage.
@@ -308,9 +319,10 @@ the database when it is removed, with the lock, the recount and the records
 that purge uses. A file that a run has recorded since the listing is kept and counted
 under `Kept because a run recorded them`; this is not a failure. A run that
 stores the same bytes while their removal is in progress waits for it, for up
-to ten seconds, and then stores the bytes again. One removal normally takes
-a tenth of a second, and one attempt of this command is limited to less than
-those ten seconds. If the wait still ends, the run stops with an error that
+to 30 seconds, and then stores the bytes again. One removal normally takes
+a tenth of a second, and one attempt of this command is limited to 20
+seconds, the limits of a purge: ten for the removal and ten to record its
+result. If the wait still ends, the run stops with an error that
 names the payload under removal (it is the run that stops, not one row), and
 nothing false is recorded. When the command has ended, resume the run if it
 had finished reading its source when it stopped, which a source with

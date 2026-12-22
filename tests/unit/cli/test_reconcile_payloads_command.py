@@ -23,6 +23,7 @@ from elspeth.core.payload_ledger.closure import PayloadClosureError
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
 from elspeth.core.payload_ledger.issuance import PayloadIssuanceError
 from elspeth.core.retention import leftovers as retention_leftovers
+from elspeth.core.retention import purge as retention_purge
 from elspeth.core.retention.leftovers import LeftoverManager
 from tests.fixtures.public_purge import PublicPurgeDeployment, enrolled_deployment
 from tests.unit.cli.test_purge_command import _database_rows, tree_listing
@@ -292,6 +293,11 @@ def test_reconcile_help_states_the_default_and_the_options() -> None:
 
 
 def test_one_window_of_the_command_is_shorter_than_the_wait_of_a_run() -> None:
-    """A run that stores the bytes of a file under removal waits longer than one window, with every attempt to record the result."""
-    policy = retention_leftovers._LEFTOVER_POLICY
-    assert policy.batch_seconds + policy.disposition_attempts * policy.disposition_seconds < RunPayloadPolicy().operation_seconds
+    """A run that stores the bytes of a file under removal waits longer than one window with the recording of its result.
+
+    The command has no limits of its own: it works under the purge policy. The attempts to record a
+    result share one disposition budget, so the two budgets together bound one window.
+    """
+    policy = retention_leftovers._POLICY
+    assert policy is retention_purge._POLICY
+    assert policy.batch_seconds + policy.disposition_seconds < RunPayloadPolicy().operation_seconds

@@ -7,7 +7,6 @@ no retention cutoff: the minimum age and the ledger decide.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import replace
 from threading import Event
 
 from elspeth.core.payload_ledger import effects
@@ -17,10 +16,9 @@ from elspeth.core.payload_ledger.executor import PurgeQualification
 from elspeth.core.payload_ledger.leftovers import LeftoverProgress, LeftoverSweep, LeftoverTotals, run_sweep
 from elspeth.core.retention.purge import _POLICY, PurgeManager
 
-# One window of this command is shorter than the time a run waits for a payload (RunPayloadPolicy.operation_seconds),
-# also with every attempt to record the result: 3 + 3 x 2 seconds against 10. A run that stores the bytes of a
-# file under removal then normally outlasts the removal.
-_LEFTOVER_POLICY = replace(_POLICY, batch_seconds=3, disposition_seconds=2)
+# The command works under the purge policy and has none of its own. One window of it, with the time to record
+# the result, is shorter than the time a run waits for a payload (RunPayloadPolicy.operation_seconds), so a run
+# that stores the bytes of a file under removal normally outlasts the removal.
 
 
 def _unobserved(step: LeftoverProgress) -> None:
@@ -44,7 +42,7 @@ class LeftoverManager(PurgeManager):
         active.require_inspection()
         # The admission of a preview. Its cutoff is not used.
         binding, _ = self._admit(active, 1)
-        with LeftoverSweep(self._db, binding, min_age_seconds=min_age_seconds, policy=_LEFTOVER_POLICY, stop=stop) as sweep:
+        with LeftoverSweep(self._db, binding, min_age_seconds=min_age_seconds, policy=_POLICY, stop=stop) as sweep:
             return run_sweep(sweep, observe)
 
     def remove_leftovers(
@@ -70,7 +68,7 @@ class LeftoverManager(PurgeManager):
             raise PayloadBindingError("Expected an enrolled deployment")
         with target.launch() as active:
             binding, _ = self._admit(active, 1)
-            with LeftoverSweep(self._db, binding, min_age_seconds=min_age_seconds, policy=_LEFTOVER_POLICY, stop=stop) as survey:
+            with LeftoverSweep(self._db, binding, min_age_seconds=min_age_seconds, policy=_POLICY, stop=stop) as survey:
                 found = run_sweep(survey, _unobserved)
             if not found.complete:
                 return found
@@ -89,7 +87,7 @@ class LeftoverManager(PurgeManager):
                 self._db,
                 binding,
                 min_age_seconds=min_age_seconds,
-                policy=_LEFTOVER_POLICY,
+                policy=_POLICY,
                 actor_id=actor_id,
                 qualification=qualification,
                 database_is_current=database_is_current,

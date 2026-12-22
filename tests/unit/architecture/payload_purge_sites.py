@@ -789,6 +789,8 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("stage", "construct value", "store: LedgerStore"),
         ("stage", "route", "_install(root_fd, key, content, temp_id, staging.shards)"),
         ("settle", "construct value", "store: LedgerStore"),
+        ("_settle", "construct value", "store: LedgerStore"),
+        ("_settle", "construct value", "owner: LedgerStore"),
         ("settle_held", "construct value", "store: LedgerStore"),
         ("settle_naming", "construct value", "store: LedgerStore"),
         ("_decide_page", "construct value", "store: LedgerStore"),

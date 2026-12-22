@@ -96,7 +96,7 @@ from elspeth.core.landscape.schema import runs_table as runs
 from elspeth.core.landscape.schema import token_work_items_table as work_items
 from elspeth.core.payload_ledger import files
 from elspeth.core.payload_ledger.arbitration import _transaction
-from elspeth.core.payload_ledger.durability import _require_local, durable_transaction, require_postgres_local
+from elspeth.core.payload_ledger.durability import _require_local, durable_phase, require_postgres_local
 from elspeth.core.payload_ledger.protection import PayloadProtectionError
 from elspeth.core.payload_ledger.provisioning import _owned_fd
 from elspeth.core.payload_ledger.publication import PublicationReceipt, write_publication_on
@@ -871,39 +871,13 @@ def settle(store: LedgerStore, entry: Staged, *, deadline: float) -> bool:
 
     False means the attempt can no longer register and was forgotten: its seal then matches nothing.
     Lost authority is the owner's own refusal to meet. Changed bytes are raised to this caller.
+    A wait for the database that comes before the commit is sent repeats the registration within the deadline.
     """
-    sealed = entry.sealed
-    owner = replace(store, authority=sealed.authority, open_operation_id=None, prepared_permit=None)
-    binding = owner.binding
-    keys = [member.sha256 for member in sealed.members]
-    values = _values(binding, sealed.authority) | {"keys": keys, "held": [sealed.attempt_id], "operation_id": "", "publication_id": ""}
-
-    def confirmed(conn: Connection) -> bool:
-        # The attempt id is this entry's alone, so its sealed claims exist only if this registration committed.
-        found = conn.scalar(
-            select(func.count())
-            .select_from(claims)
-            .where(
-                claims.c.namespace == binding.namespace,
-                claims.c.attempt_id == sealed.attempt_id,
-                claims.c.sha256.in_(keys),
-                claims.c.state == PayloadClaimState.SEALED.value,
-            )
-        )
-        return found == len(keys)
-
-    # The journal is delivered after the transaction block has ended, so the block alone can be run again.
+    owner = replace(store, authority=entry.sealed.authority, open_operation_id=None, prepared_permit=None)
+    # The journal is delivered after the phase has ended, so that a repeat runs the transaction alone again.
     with defer_journal_delivery(store.db.engine):
         try:
-            with durable_transaction(
-                store.db, transaction=partial(_transaction, store.db, store.limits, deadline), confirm=confirmed
-            ) as conn:
-                owner._authorize(conn)
-                view = _View.of(conn.execute(_inside_view(conn.dialect.name), values).all())
-                _decide(entry, view)
-                if not entry.registered:
-                    view.refuse_changed(owner, entry, deadline=deadline)
-                    _register_on(conn, binding, entry, _clock(view), frozenset(view.rows), view.open_installs())
+            _settle(store, owner, entry, deadline)
         except PayloadRegistrationRace:
             store.staging.discard(entry)
             raise
@@ -913,6 +887,48 @@ def settle(store: LedgerStore, entry: Staged, *, deadline: float) -> bool:
     entry.registered = True
     entry.pending = None
     return True
+
+
+def _settle(store: LedgerStore, owner: LedgerStore, entry: Staged, deadline: float) -> None:
+    def register(conn: Connection) -> None:
+        sealed = entry.sealed
+        named = {
+            "keys": [member.sha256 for member in sealed.members],
+            "held": [sealed.attempt_id],
+            "operation_id": "",
+            "publication_id": "",
+        }
+        owner._authorize(conn)
+        view = _View.of(conn.execute(_inside_view(conn.dialect.name), _values(owner.binding, sealed.authority) | named).all())
+        # Each attempt reads the claims again under the lock, so a repeat never rests on what an earlier attempt saw.
+        _decide(entry, view)
+        if not entry.registered:
+            view.refuse_changed(owner, entry, deadline=deadline)
+            _register_on(conn, owner.binding, entry, _clock(view), frozenset(view.rows), view.open_installs())
+
+    def confirmed(conn: Connection, _: None) -> bool:
+        # The attempt id is this entry's alone, so its sealed claims exist only if this registration committed.
+        keys = [member.sha256 for member in entry.sealed.members]
+        found = conn.scalar(
+            select(func.count())
+            .select_from(claims)
+            .where(
+                claims.c.namespace == owner.binding.namespace,
+                claims.c.attempt_id == entry.sealed.attempt_id,
+                claims.c.sha256.in_(keys),
+                claims.c.state == PayloadClaimState.SEALED.value,
+            )
+        )
+        return found == len(keys)
+
+    durable_phase(
+        store.db,
+        deadline,
+        "settle",
+        transaction=partial(_transaction, store.db, store.limits, deadline),
+        body=register,
+        confirm=confirmed,
+    )
 
 
 def settle_naming(store: LedgerStore, keys: Iterable[str], *, deadline: float) -> None:

@@ -261,9 +261,7 @@ def _check_leftovers(tree: ast.Module) -> None:
     assert len(report) == 4
     _guard(report[0], "type(active) is not ActiveDeployment")
     assert [ast.unparse(statement) for statement in report[1:3]] == ["active.require_inspection()", "binding, _ = self._admit(active, 1)"]
-    listed = _with(
-        report[3], "LeftoverSweep(self._db, binding, min_age_seconds=min_age_seconds, policy=_LEFTOVER_POLICY, stop=stop) as sweep"
-    )
+    listed = _with(report[3], "LeftoverSweep(self._db, binding, min_age_seconds=min_age_seconds, policy=_POLICY, stop=stop) as sweep")
     assert _single(listed) == "return run_sweep(sweep, observe)"
 
     remove = _body(_function(manager, "remove_leftovers"))
@@ -273,9 +271,7 @@ def _check_leftovers(tree: ast.Module) -> None:
     assert len(launched) == 7
     assert ast.unparse(launched[0]) == "binding, _ = self._admit(active, 1)"
     # A full pass with no qualification changes nothing. The caller confirms its counts before any removal.
-    counted = _with(
-        launched[1], "LeftoverSweep(self._db, binding, min_age_seconds=min_age_seconds, policy=_LEFTOVER_POLICY, stop=stop) as survey"
-    )
+    counted = _with(launched[1], "LeftoverSweep(self._db, binding, min_age_seconds=min_age_seconds, policy=_POLICY, stop=stop) as survey")
     assert _single(counted) == "found = run_sweep(survey, _unobserved)"
     assert ast.unparse(launched[2]) == "if not found.complete:\n    return found"
     # Files later than every run on record stop the removal before the question, unless the caller states the database is current.
@@ -287,7 +283,7 @@ def _check_leftovers(tree: ast.Module) -> None:
     )
     removed = _with(
         launched[6],
-        "LeftoverSweep(self._db, binding, min_age_seconds=min_age_seconds, policy=_LEFTOVER_POLICY, actor_id=actor_id, "
+        "LeftoverSweep(self._db, binding, min_age_seconds=min_age_seconds, policy=_POLICY, actor_id=actor_id, "
         "qualification=qualification, database_is_current=database_is_current, stop=stop) as sweep",
     )
     assert _single(removed) == "return run_sweep(sweep, observe)"
@@ -314,7 +310,7 @@ def test_leftover_manager_uses_the_purge_admission() -> None:
         ("            if found.later and not database_is_current:\n", "            if found.later and not other:\n"),
         ("                found.refused = True\n                return found\n", "                found.refused = True\n"),
         ("                database_is_current=database_is_current,\n", ""),
-        ("policy=_LEFTOVER_POLICY, stop=stop) as survey:", "policy=_LEFTOVER_POLICY, stop=stop, qualification=other) as survey:"),
+        ("policy=_POLICY, stop=stop) as survey:", "policy=_POLICY, stop=stop, qualification=other) as survey:"),
         ("    def remove_leftovers(", "    def _admit(self, active, days):\n        return other\n\n    def remove_leftovers("),
     ],
 )
