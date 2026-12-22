@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter, defaultdict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -261,11 +261,18 @@ class _Run:
         return worker_id
 
 
-def _build(root: Path, purpose: SinkEffectExecutionPurpose, *, pipeline: str = _FOUR_LEAVES) -> _Run:
+def _build(
+    root: Path,
+    purpose: SinkEffectExecutionPurpose,
+    *,
+    pipeline: str = _FOUR_LEAVES,
+    docs: Sequence[Mapping[str, Any]] = (_DOC,),
+    db_url: str | None = None,
+) -> _Run:
     root.mkdir(parents=True, exist_ok=True)
     input_path = root / "docs.jsonl"
     if purpose is SinkEffectExecutionPurpose.FRESH:
-        input_path.write_text(json.dumps(_DOC) + "\n")
+        input_path.write_text("".join(json.dumps(doc) + "\n" for doc in docs))
     settings = load_settings_from_yaml_string(pipeline.format(input_path=input_path, out_path=root / "out.jsonl"))
     with passthrough_batch_plugins():
         bundle = instantiate_plugins_from_config(settings, preflight_mode=True, sink_effect_purpose=purpose)
@@ -304,7 +311,7 @@ def _build(root: Path, purpose: SinkEffectExecutionPurpose, *, pipeline: str = _
         sink_effect_modes=modes,
         sink_effect_admission=admission,
     )
-    db = LandscapeDB.from_url(f"sqlite:///{root / 'audit.db'}")
+    db = LandscapeDB.from_url(db_url or f"sqlite:///{root / 'audit.db'}")
     checkpoints = CheckpointManager(db)
     orchestrator = Orchestrator(
         db,

@@ -2971,7 +2971,9 @@ def failed_work_finished_clause() -> ColumnElement[bool]:
         .where(token_outcomes_table.c.run_id == token_work_items_table.c.run_id)
         .where(token_outcomes_table.c.token_id == token_work_items_table.c.token_id)
         .where(token_outcomes_table.c.completed == 1)
-        .where(token_outcomes_table.c.path.not_in(sorted(path.value for _outcome, path in CHILDREN_OWED_PAIRS)))
+        # One bound value per path, not an IN list: SQLAlchemy cannot expand a
+        # list in the executemany that rotates several items at once.
+        .where(and_(*(token_outcomes_table.c.path != path for path in sorted(path.value for _outcome, path in CHILDREN_OWED_PAIRS))))
         .exists()
     )
 
