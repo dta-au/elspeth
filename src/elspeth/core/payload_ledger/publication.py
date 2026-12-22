@@ -613,6 +613,11 @@ def _write_on(conn: Connection, receipt: PublicationReceipt, now: datetime) -> N
             raise PayloadPublicationError("Incomplete payload edge evidence")
 
 
+def write_publication_on(conn: Connection, receipt: PublicationReceipt, now: datetime) -> None:
+    """Insert one publication whose authority and seals the caller has already proven in this transaction."""
+    _write_on(conn, receipt, now)
+
+
 def _require_active_on(conn: Connection, receipt: PublicationReceipt, now: datetime) -> None:
     holder = receipt.holder
     owner = holders.c

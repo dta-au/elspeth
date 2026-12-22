@@ -1088,10 +1088,11 @@ class ExecutionRepository:
                 exact_header and exact_completion and output_rows == tuple(enumerate(expected_refs)) and member_rows == expected_member_rows
             ):
                 raise AuditIntegrityError(f"aggregation result receipt retry diverges for batch_id={batch_id}")
+            if locked:
+                # The fenced caller validates each publication on its own transaction.
+                return True
             for publication in publications:
-                if locked:
-                    publication.require_prior_on(conn)
-                elif wrote_publications:
+                if wrote_publications:
                     if not publication.matches_on(conn):
                         raise PayloadPublicationDiscrepancy("Unconfirmed aggregation result payload publication")
                 else:
@@ -1158,7 +1159,11 @@ class ExecutionRepository:
                 member_ids = tuple(str(row.token_id) for row in batch_member_rows)
                 if member_ids != member_token_ids:
                     raise AuditIntegrityError("aggregation result receipt members do not match exact ordered batch membership")
-                if not existing_receipt_is_exact(conn, state=state, batch=batch, locked=True):
+                exact = existing_receipt_is_exact(conn, state=state, batch=batch, locked=True)
+                if exact:
+                    for publication in publications:
+                        publication.require_prior_on(conn)
+                if not exact:
                     if (
                         state.status != NodeStateStatus.OPEN.value
                         or batch.status != BatchStatus.EXECUTING.value

@@ -30,6 +30,8 @@ def test_ledger_ownership_covers_writers_and_relays_only(graph: _Graph) -> None:
     assert writers and writers <= proven, ledger_ownership_problems(units, dml)
     assert (_P + "closure.py", "_discover") in proven
     assert (_P + "publication.py", "publish_staging_on") in proven
+    assert (_P + "inline.py", "_register_on") in proven
+    assert (_P + "inline.py", "settle") not in proven
     assert (_P + "retirement.py", "_mark") not in proven
     assert (_P + "store.py", "LedgerStore._claim") not in proven
     assert not proven & gate._PAYLOAD_PROVISIONING_WRITERS
@@ -109,6 +111,27 @@ def _change(units: Sequence[gate.SourceUnit], path: str, before: str, after: str
         ),
         ("effects", "issuance.issue_on(conn,", "issuance.issue_on(other,"),
         ("runtime", "return publish_on(\n            conn,", "return publish_on(\n            other,"),
+        ("runtime", "inline.record_on(conn, decision, None if", "inline.record_on(other, decision, None if"),
+        ("runtime", "inline.record_on(conn, decision, None)", "inline.record_on(other, decision, None)"),
+        ("landscape/data_flow/tokens", "rebound.require_prior_on(conn)", "rebound.require_prior_on(other)"),
+        ("landscape/data_flow/tokens", "_require_prior_on(conn, effect_publication,", "_require_prior_on(other, effect_publication,"),
+        ("landscape/execution_repository", "publication.require_prior_on(conn)", "publication.require_prior_on(other)"),
+        ("landscape/scheduler/payloads", "prepared.require_prior_on(conn)", "prepared.require_prior_on(other)"),
+        ("inline", "_register_on(conn, binding, entry, _clock(view))", "_register_on(other, binding, entry, _clock(view))"),
+        ("inline", "owner._authorize(conn)", "owner._authorize(other)"),
+        (
+            "inline",
+            "_register_on(conn, decision.binding, entry, decision.now)",
+            "_register_on(other, decision.binding, entry, decision.now)",
+        ),
+        ("inline", "write_publication_on(conn, receipt, decision.now)", "write_publication_on(other, receipt, decision.now)"),
+        (
+            "inline",
+            "with conn.begin_nested():\n        _record_on(conn, decision, receipt)",
+            "with other.begin_nested():\n        _record_on(conn, decision, receipt)",
+        ),
+        ("inline", "conn.execute(\n        attempts.insert(),", "other.execute(\n        attempts.insert(),"),
+        ("inline", "durability import _require_local, durable_transaction,", "foreign import _require_local, durable_transaction,"),
         ("landscape/run_lifecycle_repository", "with admit_run_on(conn,", "with admit_run_on(other,"),
         ("landscape/data_flow/tokens", "self.publication.publish_on(conn)", "self.publication.publish_on(other)"),
         ("landscape/scheduler/payloads", "prepared.publish_on(conn)", "prepared.publish_on(other)"),
@@ -137,6 +160,8 @@ def test_ledger_owner_requires_exact_connection_and_opener(graph: _Graph, module
         "from elspeth.core.payload_ledger.closure import admit_closure_on as exported\n__all__ = ['exported']",
         "from elspeth.core.payload_ledger.attempts import *\ndef unexpected(conn): reap_on(conn, binding, attempt_id=attempt)",
         "def unexpected(conn): prepared.publish_on(conn)",
+        "def unexpected(conn): prepared.require_prior_on(conn)",
+        "from elspeth.core.payload_ledger import inline\ndef unexpected(conn): inline.record_on(conn, decision, None)",
     ],
 )
 def test_unknown_caller_or_callable_escape_requires_review(graph: _Graph, source: str) -> None:
