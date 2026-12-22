@@ -1,4 +1,10 @@
-"""Fast prerequisites and adversarial controls for the expensive reserve proof."""
+"""Fast prerequisites and adversarial controls for the expensive reserve proof.
+
+Scope. The selected-origin pass follows imports, assignments and import calls
+with a constant module name; names built at run time and starred argument lists
+are outside it. The cancellation inventory lists each token use by function and
+consumer; the condition a use runs under is left to the file digest.
+"""
 
 import ast
 from pathlib import Path

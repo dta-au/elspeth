@@ -1,4 +1,9 @@
-"""Tests for the portable SQLite insert-builder contract rule."""
+"""Tests for the portable SQLite insert-builder contract rule.
+
+Scope. Builders are paired by reference within a function, not by whether each
+one is called. In a module without a PostgreSQL builder the rule reports builder
+imports and direct calls.
+"""
 
 from __future__ import annotations
 

@@ -1,4 +1,9 @@
-"""Static assertion-shape fixtures; specimen bodies are parsed, not executed."""
+"""Static assertion-shape fixtures; specimen bodies are parsed, not executed.
+
+Scope. The rule associates an expected exception with the subject call by the
+block that holds both. Reachability and handlers inside that block are not
+modelled.
+"""
 
 import json
 from pathlib import Path
