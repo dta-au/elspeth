@@ -100,7 +100,7 @@ _PINS: dict[str, dict[str, dict[str, object]]] = {
     "sqlite": {
         "linear": {
             "counters": {
-                "statements": (985, 497),
+                "statements": (986, 497),
                 "commits": (90, 34),
                 "core.canonical.canonical_json": (20, 14),
                 "core.canonical.stable_hash": (17, 15),
@@ -156,7 +156,7 @@ SELECT artifacts 1 0
 SELECT calls 3 0
 SELECT checkpoints 1 1
 SELECT collector_group_failures 1 0
-SELECT group_losses 1 0
+SELECT group_losses 2 0
 SELECT node_states 8 7
 SELECT nodes 5 3
 SELECT operations 15 0
@@ -216,7 +216,7 @@ WITH <expression> 2 1
         },
         "fork": {
             "counters": {
-                "statements": (1022, 1173),
+                "statements": (1023, 1173),
                 "commits": (93, 85),
                 "core.canonical.canonical_json": (24, 36),
                 "core.canonical.stable_hash": (21, 27),
@@ -279,7 +279,7 @@ SELECT checkpoints 1 1
 SELECT coalesce_effect_members 0 1
 SELECT coalesce_effects 0 3
 SELECT collector_group_failures 1 0
-SELECT group_losses 1 0
+SELECT group_losses 2 0
 SELECT group_records 0 2
 SELECT node_states 8 14
 SELECT nodes 5 8
@@ -343,7 +343,7 @@ WITH <expression> 2 2
     "postgres": {
         "linear": {
             "counters": {
-                "statements": (896, 509),
+                "statements": (897, 509),
                 "commits": (90, 34),
                 "core.canonical.canonical_json": (20, 14),
                 "core.canonical.stable_hash": (17, 15),
@@ -394,7 +394,7 @@ WITH <expression> 2 2
                 "SELECT calls": (3, 0),
                 "SELECT checkpoints": (1, 1),
                 "SELECT collector_group_failures": (1, 0),
-                "SELECT group_losses": (1, 0),
+                "SELECT group_losses": (2, 0),
                 "SELECT node_states": (9, 7),
                 "SELECT nodes": (5, 3),
                 "SELECT operations": (15, 0),
@@ -456,7 +456,7 @@ WITH <expression> 2 2
         },
         "fork": {
             "counters": {
-                "statements": (924, 1114),
+                "statements": (925, 1114),
                 "commits": (93, 85),
                 "core.canonical.canonical_json": (24, 36),
                 "core.canonical.stable_hash": (21, 27),
@@ -514,7 +514,7 @@ WITH <expression> 2 2
                 "SELECT coalesce_effect_members": (0, 1),
                 "SELECT coalesce_effects": (0, 3),
                 "SELECT collector_group_failures": (1, 0),
-                "SELECT group_losses": (1, 0),
+                "SELECT group_losses": (2, 0),
                 "SELECT group_records": (0, 2),
                 "SELECT node_states": (9, 15),
                 "SELECT nodes": (5, 8),
