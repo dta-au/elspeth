@@ -12,8 +12,8 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import Connection, Engine, create_engine, event, make_url, text
-from sqlalchemy.exc import DBAPIError
-from tests.helpers.postgres_target import postgres_test_target
+from sqlalchemy.exc import DBAPIError, OperationalError
+from tests.helpers.postgres_target import postgres_test_target, provisioned_postgres_url
 from tests.unit.core.payload_ledger.test_arbitration import limits
 from tests.unit.core.payload_ledger.test_phase_retry import (
     Counts,
@@ -132,6 +132,61 @@ class TestPostgresPhaseRetry(PhaseRetryCases):
         assert store.read_held(sealed, _KEY) == _DATA
         assert counts.waits.added == counts.retries.added == [{"phase": "confirmation", "reason": "disconnect"}]
 
+    def test_a_refused_reconnect_after_a_lost_session_is_outlived(
+        self, ledger_db: LandscapeDB, tmp_path: Path, counts: Counts, admin: Engine
+    ) -> None:
+        """A server that restarts ends the session and refuses the next one for a while."""
+        store = _store(ledger_db, tmp_path)
+        pids: list[int] = []
+        refusals: list[BaseException] = []
+
+        def lose_session(conn: Connection) -> None:
+            pids.append(_pid(conn))
+            _terminate(admin, pids[0])
+            conn.exec_driver_sql("SELECT 1")
+
+        def refuse_once(dialect: Any, record: Any, cargs: Any, cparams: Any) -> None:
+            if pids and not refusals:
+                import psycopg
+
+                try:
+                    # Nothing listens here, so the driver reports a refusal of its own making.
+                    psycopg.connect(host="127.0.0.1", port=1, dbname="ledger", user="user", connect_timeout=3)
+                except psycopg.OperationalError as refusal:
+                    refusals.append(refusal)
+                    raise
+
+        claim, claims = first_call_fails(module.claim_on, lose_session)
+        event.listen(ledger_db.engine, "do_connect", refuse_once)
+        try:
+            with patch.object(module, "claim_on", side_effect=claim):
+                sealed = store.acquire(_DATA, deadline=monotonic() + 20)
+        finally:
+            event.remove(ledger_db.engine, "do_connect", refuse_once)
+        assert len(refusals) == 1 and len(claims) == 2
+        assert attempt_states(ledger_db) == [PayloadAttemptState.SEALED]
+        assert store.read_held(sealed, _KEY) == _DATA
+        assert (
+            counts.waits.added
+            == counts.retries.added
+            == [
+                {"phase": "claim", "reason": "disconnect"},
+                {"phase": "claim", "reason": "connect"},
+            ]
+        )
+
+    @pytest.mark.parametrize("wrong", ["password", "database", "username"])
+    def test_a_refused_credential_or_database_is_not_a_wait(self, ledger_db: LandscapeDB, postgres_url: str, wrong: str) -> None:
+        url = make_url(postgres_url).set(**{wrong: f"no_such_{uuid4().hex}"})
+        engine = create_engine(url)
+        try:
+            with pytest.raises(OperationalError) as failure:
+                engine.connect()
+        finally:
+            engine.dispose()
+        assert failure.value.orig.pgconn.used_password is True
+        assert arbitration._transient(failure.value, ledger_db) is None
+
     def test_idle_session_ended_by_the_server_repeats_the_phase(self, ledger_db: LandscapeDB, tmp_path: Path, counts: Counts) -> None:
         store = replace(_store(ledger_db, tmp_path), limits=replace(limits(), idle_timeout_ms=200))
 
@@ -232,3 +287,47 @@ class TestPostgresShippedLimits:
             sealed = store.acquire(_DATA, deadline=policy.deadline())
         assert len(claims) == 1
         assert store.read_held(sealed, _KEY) == _DATA
+
+
+class TestPostgresServerRestart:
+    def test_a_claim_outlives_a_server_that_restarts_under_it(
+        self, ledger_db: LandscapeDB, tmp_path: Path, counts: Counts, admin: Engine
+    ) -> None:
+        """A real restart: the server ends every session, recovers and refuses new sessions meanwhile."""
+        if provisioned_postgres_url() is not None:
+            pytest.skip("restarts the server through COPY TO PROGRAM, which a provisioned server does not grant")
+        store = _store(ledger_db, tmp_path)
+        refusals: list[BaseException] = []
+
+        def crash_the_server(conn: Connection) -> None:
+            # A backend that dies by SIGKILL makes the server end all sessions and restart through recovery.
+            with admin.connect() as other:
+                other.exec_driver_sql(f"COPY (SELECT 1) TO PROGRAM 'kill -9 {_pid(conn)}'")
+            # The next statement on the dead session fails and ends this attempt.
+            for _ in range(2000):
+                conn.exec_driver_sql("SELECT 1")
+                sleep(0.01)
+            pytest.fail("the session survived the crash")
+
+        claim, claims = first_call_fails(module.claim_on, crash_the_server)
+        connect = ledger_db.engine.dialect.connect
+
+        def counted_connect(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return connect(*args, **kwargs)
+            except BaseException as refusal:
+                refusals.append(refusal)
+                raise
+
+        with patch.object(module, "claim_on", side_effect=claim), patch.object(ledger_db.engine.dialect, "connect", counted_connect):
+            sealed = store.acquire(_DATA, deadline=monotonic() + 30)
+        admin.dispose()
+        assert len(claims) == 2
+        assert attempt_states(ledger_db) == [PayloadAttemptState.SEALED]
+        assert store.read_held(sealed, _KEY) == _DATA
+        reasons = [item["reason"] for item in counts.waits.added]
+        assert reasons[0] == "disconnect" and set(reasons) <= {"disconnect", "connect"}
+        # Each refused new session was counted as a wait, and none ended the acquisition.
+        assert reasons.count("connect") == len(refusals)
+        assert counts.exhausted.added == []
+        print(f"refused sessions during the restart: {len(refusals)}")

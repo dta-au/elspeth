@@ -44,10 +44,10 @@ from elspeth.core.landscape.schema import runs_table as runs
 from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
 from elspeth.core.payload_ledger import discrepancy, files, liveness
 from elspeth.core.payload_ledger.admission import resolve_run_authority_on
-from elspeth.core.payload_ledger.arbitration import ArbitrationScope, PayloadDeadlineError, _transaction, arbitrate, retry_phase
+from elspeth.core.payload_ledger.arbitration import ArbitrationScope, PayloadContentionError, PayloadDeadlineError, _transaction, arbitrate
 from elspeth.core.payload_ledger.attempts import abort_on, claim_on, matches_attempt_on, seal_on
 from elspeth.core.payload_ledger.authority import member_current_on, require_authority_on
-from elspeth.core.payload_ledger.durability import durable_transaction
+from elspeth.core.payload_ledger.durability import durable_phase, durable_transaction
 from elspeth.core.payload_ledger.liveness import LockMode, NestedAcquisitionError
 
 
@@ -202,12 +202,15 @@ class LedgerStore:
         requests = tuple(ClaimRequest(key, content is not None) for key, content in contents.items())
         with arbitrate(self.db, self.binding, LockMode.SHARED, limits=self.limits, deadline=deadline) as scope:
             observations: dict[str, files.PayloadObservation] = {}
-            # Each phase is one transaction keyed by its attempt. A lock wait,
-            # time limit or lost connection before its COMMIT repeats only
-            # that phase. A failure at COMMIT is decided by the confirmation
-            # read inside the phase and is never repeated here.
+            # Each phase is one durable transaction keyed by its attempt. A
+            # lock wait, time limit or lost connection before its COMMIT
+            # repeats only that phase. A failure at COMMIT is decided by the
+            # confirmation read inside the phase and is never repeated.
             while True:
-                pending = retry_phase(self.db, deadline, "claim", partial(self._claim, scope, requests))
+                pending = self._claim(scope, requests, deadline)
+                # The claim is committed. Only its seal or abort can settle
+                # it, so these do not inherit what the claim left of the budget.
+                completing = scope.completion_deadline()
                 verified: list[VerifiedMember] = []
                 repairs: list[files.VerifiedRepair] = []
                 misses: dict[str, files.PayloadObservation] = {}
@@ -216,7 +219,7 @@ class LedgerStore:
                     for member in pending.members:
                         key = member.sha256
                         data = contents[key]
-                        policy = self._reopen(deadline)
+                        policy = self._reopen(completing)
                         if key in observations:
                             if data is None:
                                 raise PayloadAttemptError("Cannot repair a borrowed payload")
@@ -241,14 +244,20 @@ class LedgerStore:
                             misses[key] = exc.observation
                             if first_miss is None:
                                 first_miss = exc
-                except (PayloadLedgerError, IntegrityError):
-                    retry_phase(self.db, deadline, "abort", partial(self._abort, scope, pending, tuple(misses.values())))
+                except (PayloadLedgerError, IntegrityError) as failure:
+                    try:
+                        self._abort(scope, pending, tuple(misses.values()), completing)
+                    except (PayloadDeadlineError, PayloadContentionError) as late:
+                        # The failure that ended the acquisition is the one to report.
+                        failure.add_note(
+                            f"The pending attempt could not be invalidated in time ({type(late).__name__}). "
+                            "It stays pending and a later acquisition claims anew."
+                        )
+                        raise failure from late
                     raise
                 if first_miss is None:
-                    return retry_phase(
-                        self.db, deadline, "seal", partial(self._seal, scope, pending, tuple(verified), observations, repairs)
-                    )
-                retry_phase(self.db, deadline, "abort", partial(self._abort, scope, pending, tuple(misses.values())))
+                    return self._seal(scope, pending, tuple(verified), observations, repairs, completing)
+                self._abort(scope, pending, tuple(misses.values()), completing)
                 # At most one fresh attempt. A second miss or an unsupplied
                 # member cannot authorize a further installation.
                 if observations or any(contents[key] is None for key in misses):
@@ -261,15 +270,18 @@ class LedgerStore:
             raise PayloadDeadlineError("Payload acquisition budget exhausted before verification")
         return replace(self.reopen_policy, budget_seconds=min(remaining, self.reopen_policy.budget_seconds))
 
-    def _claim(self, scope: ArbitrationScope, requests: tuple[ClaimRequest, ...]) -> PendingAttempt:
-        def committed(conn: Connection) -> bool:
-            return self._matches(conn, pending)
+    def _claim(self, scope: ArbitrationScope, requests: tuple[ClaimRequest, ...], deadline: float) -> PendingAttempt:
+        def claim(conn: Connection) -> PendingAttempt:
+            return claim_on(conn, self.binding, self.authority, attempt_id=uuid4().hex, members=requests)
 
-        with durable_transaction(
-            self.db, transaction=partial(scope.transaction, before_binding=partial(self._authorize, admitting=True)), confirm=committed
-        ) as conn:
-            pending = claim_on(conn, self.binding, self.authority, attempt_id=uuid4().hex, members=requests)
-        return pending
+        return durable_phase(
+            self.db,
+            deadline,
+            "claim",
+            transaction=partial(scope.transaction, before_binding=partial(self._authorize, admitting=True)),
+            body=claim,
+            confirm=self._matches,
+        )
 
     def _seal(
         self,
@@ -278,25 +290,41 @@ class LedgerStore:
         verified: tuple[VerifiedMember, ...],
         observations: dict[str, files.PayloadObservation],
         repairs: list[files.VerifiedRepair],
+        completing: float,
     ) -> SealedAttempt:
-        def committed(conn: Connection) -> bool:
+        def seal(conn: Connection) -> SealedAttempt:
+            sealed = seal_on(conn, self.binding, pending, verified=verified)
+            for proof in repairs:
+                discrepancy.record_repair_on(conn, self.binding, observations[proof.verified.sha256], sealed, proof=proof)
+            return sealed
+
+        def committed(conn: Connection, sealed: SealedAttempt) -> bool:
             return self._matches(conn, sealed) and all(
                 discrepancy.matches_repair_on(conn, self.binding, observations[proof.verified.sha256], sealed, proof=proof)
                 for proof in repairs
             )
 
-        with durable_transaction(
-            self.db, transaction=partial(scope.transaction, before_binding=self._authorize), confirm=committed
-        ) as conn:
-            sealed = seal_on(conn, self.binding, pending, verified=verified)
-            for proof in repairs:
-                discrepancy.record_repair_on(conn, self.binding, observations[proof.verified.sha256], sealed, proof=proof)
-        return sealed
+        return durable_phase(
+            self.db,
+            completing,
+            "seal",
+            transaction=partial(scope.transaction, before_binding=self._authorize, completing=completing),
+            body=seal,
+            confirm=committed,
+        )
 
-    def _abort(self, scope: ArbitrationScope, pending: PendingAttempt, observations: tuple[files.PayloadObservation, ...]) -> None:
-        disposition = uuid4().hex
+    def _abort(
+        self, scope: ArbitrationScope, pending: PendingAttempt, observations: tuple[files.PayloadObservation, ...], completing: float
+    ) -> None:
+        def abort(conn: Connection) -> str:
+            # Each attempt at the abort is named anew, so a confirmation can match only its own.
+            disposition = uuid4().hex
+            for item in observations:
+                discrepancy.observe_on(conn, self.binding, pending, item)
+            abort_on(conn, self.binding, pending, disposition_id=disposition)
+            return disposition
 
-        def committed(conn: Connection) -> bool:
+        def committed(conn: Connection, disposition: str) -> bool:
             a, h, n = attempts.c, holders.c, namespaces.c
             key = self.authority.holder
             aborted = conn.scalar(
@@ -323,12 +351,14 @@ class LedgerStore:
             )
             return aborted == disposition and all(discrepancy.matches_observation_on(conn, self.binding, item) for item in observations)
 
-        with durable_transaction(
-            self.db, transaction=partial(scope.transaction, before_binding=self._authorize), confirm=committed
-        ) as conn:
-            for item in observations:
-                discrepancy.observe_on(conn, self.binding, pending, item)
-            abort_on(conn, self.binding, pending, disposition_id=disposition)
+        durable_phase(
+            self.db,
+            completing,
+            "abort",
+            transaction=partial(scope.transaction, before_binding=self._authorize, completing=completing),
+            body=abort,
+            confirm=committed,
+        )
 
     def _check_hold(self, sealed: SealedAttempt) -> None:
         with self.db.read_only_connection() as conn:

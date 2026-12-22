@@ -17629,8 +17629,8 @@ _REVIEWED_REGISTRY_MODULES = {
     # Journal override validation leaves the engine constructors and deadline guard order unchanged.
     # Pending decision schema admission leaves deadline guard installation and clock issuance unchanged.
     "src/elspeth/core/landscape/database.py": "ff5fa8ffb569dc23947f41929b6811ddc46f5659876c487db7ed91cefaf41100",
-    # ed3327b4… -> the value below: the confirmation read moves into a local function so that
-    # a read with its own arbitration budget can be repeated. The guard, the commit route
+    # ed3327b4… -> the value below: a confirmation read that has an arbitration budget of
+    # its own is repeated in a loop inside the confirmation. The guard, the commit route
     # checks, the independent transaction and the required lookup are unchanged, and the
     # write is still never repeated here.
     _PAYLOAD_DURABILITY_PATH: "fdf443ad1dff9e7d8ee061f2651fe1f35d6374254e09b46658cc6962e33d21b7",

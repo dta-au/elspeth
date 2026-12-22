@@ -7,6 +7,7 @@ operation budget ends. A failure at COMMIT is never repeated.
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -16,11 +17,12 @@ from datetime import timedelta
 from pathlib import Path
 from threading import Event
 from time import monotonic, sleep
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, get_args
 from unittest.mock import patch
 
 import pytest
-from sqlalchemy import Connection, select
+from sqlalchemy import Connection, create_engine, select
 from sqlalchemy.exc import DBAPIError, OperationalError
 
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
@@ -29,14 +31,36 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import PayloadAttemptState, payload_attempts_table, payload_namespaces_table
 from elspeth.core.payload_ledger import arbitration
 from elspeth.core.payload_ledger import store as module
-from elspeth.core.payload_ledger.arbitration import PayloadContentionError, PayloadDeadlineError, retry_phase
-from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
+from elspeth.core.payload_ledger.arbitration import PayloadContentionError, PayloadDeadlineError, Phase
+from elspeth.core.payload_ledger.attempts import PayloadAttemptError
+from elspeth.core.payload_ledger.durability import PayloadCommitUnknown, durable_phase
 from elspeth.core.payload_ledger.store import LedgerStore
 from elspeth.core.retention import purge as retention_purge
 from tests.unit.core.payload_ledger.test_store import _DATA, _KEY, _store
 
-PHASES = frozenset({"claim", "seal", "abort", "confirmation"})
-REASONS = frozenset({"lock", "deadlock", "serialization", "statement_timeout", "idle_timeout", "disconnect"})
+PHASES = frozenset({"claim", "seal", "abort", "settle", "confirmation"})
+REASONS = frozenset({"lock", "deadlock", "serialization", "statement_timeout", "idle_timeout", "disconnect", "connect"})
+
+
+def test_the_closed_sets_are_the_ones_the_code_declares() -> None:
+    assert frozenset(get_args(arbitration.Phase.__value__)) == PHASES
+    assert frozenset(get_args(arbitration._Reason.__value__)) == REASONS
+
+
+def run_phase[T](db: LandscapeDB, deadline: float, phase: Phase, attempt: Callable[[], T]) -> T:
+    """Run a phase whose transaction opens only when ``attempt`` returns. What it raises is met before anything is sent."""
+    returned: list[T] = []
+
+    @contextmanager
+    def opening() -> Iterator[Connection]:
+        returned.append(attempt())
+        with db.write_connection() as conn:
+            yield conn
+
+    def read_back(conn: Connection, value: T) -> bool:
+        return conn.execute(select(1)).scalar_one() == 1 and value is returned[-1]
+
+    return durable_phase(db, deadline, phase, transaction=opening, body=lambda conn: returned[-1], confirm=read_back)
 
 
 @pytest.fixture(name="ledger_db")
@@ -266,7 +290,7 @@ class PhaseRetryCases:
         assert len(counts.waits.added) == len(counts.retries.added) + 1
         assert attempt_states(ledger_db) == []
 
-    def test_a_sent_commit_is_confirmed_after_the_operation_budget(self, ledger_db: LandscapeDB, tmp_path: Path, counts: Counts) -> None:
+    def test_a_claim_that_commits_late_is_still_sealed(self, ledger_db: LandscapeDB, tmp_path: Path, counts: Counts) -> None:
         store = _store(ledger_db, tmp_path)
         deadline = monotonic() + 1.5
 
@@ -275,12 +299,76 @@ class PhaseRetryCases:
                 sleep(0.02)
 
         claim, claims = first_call_fails(module.claim_on, outlast_the_budget)
-        # The claim is known to be committed. The next phase then finds no time left.
-        with patch.object(module, "claim_on", side_effect=claim), pytest.raises(PayloadDeadlineError):
-            store.acquire(_DATA, deadline=deadline)
+        # The claim's commit was sent and is confirmed after the budget. Its seal has a budget of its own.
+        with patch.object(module, "claim_on", side_effect=claim):
+            sealed = store.acquire(_DATA, deadline=deadline)
+        assert monotonic() > deadline
         assert len(claims) == 1
-        assert attempt_states(ledger_db) == [PayloadAttemptState.PENDING]
+        assert attempt_states(ledger_db) == [PayloadAttemptState.SEALED]
+        assert store.read_held(sealed, _KEY) == _DATA
         assert counts.nothing()
+
+    def test_a_late_claim_that_cannot_be_verified_is_still_aborted(self, ledger_db: LandscapeDB, tmp_path: Path, counts: Counts) -> None:
+        store = _store(ledger_db, tmp_path)
+        deadline = monotonic() + 1.5
+
+        def outlast_the_budget(conn: Connection) -> None:
+            while monotonic() <= deadline:
+                sleep(0.02)
+
+        claim, _ = first_call_fails(module.claim_on, outlast_the_budget)
+        refused = PayloadAttemptError("the member was refused")
+        with (
+            patch.object(module, "claim_on", side_effect=claim),
+            patch.object(module.files, "verify_member", side_effect=refused),
+            pytest.raises(PayloadAttemptError) as failure,
+        ):
+            store.acquire(_DATA, deadline=deadline)
+        assert failure.value is refused
+        assert attempt_states(ledger_db) == [PayloadAttemptState.INVALIDATED]
+
+    def test_an_abort_that_finds_no_time_does_not_hide_the_failure(self, ledger_db: LandscapeDB, tmp_path: Path, counts: Counts) -> None:
+        store = _store(ledger_db, tmp_path)
+        refused = PayloadAttemptError("the member was refused")
+        late = PayloadDeadlineError("no time to invalidate")
+        with (
+            patch.object(module.files, "verify_member", side_effect=refused),
+            patch.object(module, "abort_on", side_effect=late),
+            pytest.raises(PayloadAttemptError) as failure,
+        ):
+            store.acquire(_DATA, deadline=monotonic() + 20)
+        assert failure.value is refused and failure.value.__cause__ is late
+        (note,) = refused.__notes__
+        assert "could not be invalidated in time" in note and "PayloadDeadlineError" in note
+        assert attempt_states(ledger_db) == [PayloadAttemptState.PENDING]
+
+    def test_a_failure_in_the_body_repeats_the_whole_transaction_with_a_new_identity(
+        self, ledger_db: LandscapeDB, tmp_path: Path, counts: Counts
+    ) -> None:
+        store = _store(ledger_db, tmp_path)
+        minted: list[str] = []
+        confirmed: list[str] = []
+        abort = module.abort_on
+
+        def aborting(conn: Connection, *args: Any, disposition_id: str, **kwargs: Any) -> None:
+            abort(conn, *args, disposition_id=disposition_id, **kwargs)
+            minted.append(disposition_id)
+            if len(minted) == 1:
+                raise PayloadContentionError("injected lock wait after the work was done")
+
+        refused = PayloadAttemptError("the member was refused")
+        with (
+            patch.object(module.files, "verify_member", side_effect=refused),
+            patch.object(module, "abort_on", side_effect=aborting),
+            pytest.raises(PayloadAttemptError),
+        ):
+            store.acquire(_DATA, deadline=monotonic() + 20)
+        with ledger_db.connection() as conn:
+            confirmed = list(conn.execute(select(payload_attempts_table.c.disposition_id)).scalars())
+        # The first transaction rolled back whole. The record carries the second attempt's own identifier.
+        assert len(minted) == 2 and minted[0] != minted[1]
+        assert confirmed == [minted[1]]
+        assert counts.waits.added == counts.retries.added == [{"phase": "abort", "reason": "lock"}]
 
 
 class TestSQLitePhaseRetry(PhaseRetryCases):
@@ -321,7 +409,9 @@ class _Clock:
         self.now += seconds
 
 
-def test_repeats_stop_at_the_budget_with_the_last_wait(ledger_db: LandscapeDB, counts: Counts, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_repeats_stop_at_the_budget_with_the_last_wait(
+    ledger_db: LandscapeDB, counts: Counts, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     clock = _Clock(monkeypatch)
     deadline = clock.now + 6
     attempts: list[float] = []
@@ -332,9 +422,19 @@ def test_repeats_stop_at_the_budget_with_the_last_wait(ledger_db: LandscapeDB, c
         clock.now += 0.1
         raise PayloadContentionError(f"wait {len(attempts)}")
 
-    with pytest.raises(PayloadContentionError) as failure:
-        retry_phase(ledger_db, deadline, "seal", attempt)
+    with caplog.at_level(logging.WARNING, logger=arbitration.__name__), pytest.raises(PayloadContentionError) as failure:
+        run_phase(ledger_db, deadline, "seal", attempt)
     assert str(failure.value) == f"wait {len(attempts)}"
+    # The error that ends the phase says how long, how often, where and what to do.
+    (note,) = failure.value.__notes__
+    assert f"waited 6 s over {len(attempts)} attempts" in note
+    assert f"sqlite local {ledger_db.engine.url.database}" in note
+    assert "seal step" in note and "last wait was: lock" in note and "committed nothing" in note
+    assert "long-held locks or heavy load" in note and "`elspeth resume`" in note
+    # One sign for the whole stall, not one per attempt.
+    (sign,) = [record for record in caplog.records if record.name == arbitration.__name__]
+    assert sign.levelno == logging.WARNING
+    assert "is waiting for the Landscape database" in sign.getMessage() and "seal step: lock" in sign.getMessage()
     # Raised at the budget and not before it.
     assert clock.now >= deadline
     assert len(attempts) > 5
@@ -357,8 +457,9 @@ def test_deadline_met_by_a_repeat_names_the_wait_that_used_the_budget(
         raise outcomes.pop(0)
 
     with pytest.raises(PayloadDeadlineError, match="no time") as failure:
-        retry_phase(ledger_db, 200.0, "claim", attempt)
+        run_phase(ledger_db, 200.0, "claim", attempt)
     assert isinstance(failure.value.__cause__, PayloadContentionError)
+    assert "over 1 attempts" in failure.value.__notes__[0]
     assert outcomes == []
     assert counts.exhausted.added == [{"phase": "claim", "reason": "lock"}]
 
@@ -375,7 +476,7 @@ def test_other_failures_end_the_phase_at_once(
         raise error
 
     with pytest.raises(type(error)) as failure:
-        retry_phase(ledger_db, 200.0, "claim", attempt)
+        run_phase(ledger_db, 200.0, "claim", attempt)
     assert failure.value is error
     assert attempts == [True] and clock.pauses == []
     assert counts.nothing()
@@ -387,8 +488,10 @@ def test_shipped_limits_are_nested_and_fit_inside_every_lease() -> None:
     # A statement contains its lock wait. An idle session outlives one statement.
     assert limits.lock_timeout_ms < limits.statement_timeout_ms <= limits.idle_timeout_ms
     assert limits.statement_timeout_ms / 1000 < policy.operation_seconds
-    # The leader seat and a staging reservation outlast a whole operation and its last confirmation.
-    longest = policy.operation_seconds + limits.confirmation_timeout_ms / 1000
+    # The leader seat and a staging reservation outlast a whole operation, the
+    # completion of a late claim and the last confirmation.
+    longest = policy.operation_seconds + (limits.completion_timeout_ms + limits.confirmation_timeout_ms) / 1000
+    assert limits.lock_timeout_ms <= limits.completion_timeout_ms
     assert longest < policy.window_seconds == DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
     assert timedelta(seconds=longest) < policy.staging_duration
     # A purge batch stays inside the preference ticket that announces it.
@@ -426,9 +529,9 @@ def test_counts_reach_a_meter_with_only_the_closed_attributes(ledger_db: Landsca
         raise PayloadContentionError("wait")
 
     try:
-        assert retry_phase(ledger_db, 200.0, "seal", once_busy) == "sealed"
+        assert run_phase(ledger_db, 200.0, "seal", once_busy) == "sealed"
         with pytest.raises(PayloadContentionError):
-            retry_phase(ledger_db, 101.0, "claim", always_busy)
+            run_phase(ledger_db, 101.0, "claim", always_busy)
         points = {
             (metric.name, tuple(sorted(dict(point.attributes).items()))): point.value
             for resource in reader.get_metrics_data().resource_metrics
@@ -443,3 +546,70 @@ def test_counts_reach_a_meter_with_only_the_closed_attributes(ledger_db: Landsca
     assert points[names["_PHASE_EXHAUSTED"], claim] == 1
     assert points[names["_PHASE_WAITS"], claim] == points[names["_PHASE_RETRIES"], claim] + 1
     assert {attributes for _, attributes in points} == {seal, claim}
+
+
+def _sqlite_refusal(code: int) -> OperationalError:
+    cause = sqlite3.OperationalError("refused")
+    cause.sqlite_errorcode = code
+    return OperationalError("INSERT", None, cause)
+
+
+@pytest.mark.parametrize(
+    ("code", "reason"),
+    [
+        (sqlite3.SQLITE_BUSY, "lock"),
+        (sqlite3.SQLITE_BUSY_SNAPSHOT, "lock"),
+        (sqlite3.SQLITE_LOCKED_SHAREDCACHE, "lock"),
+        # The WAL lock protocol gave up after its own retries.
+        (sqlite3.SQLITE_PROTOCOL, "lock"),
+        # A conflict inside one connection. No wait resolves it.
+        (sqlite3.SQLITE_LOCKED, None),
+        (sqlite3.SQLITE_IOERR, None),
+        (sqlite3.SQLITE_FULL, None),
+        (sqlite3.SQLITE_CORRUPT, None),
+    ],
+)
+def test_sqlite_waits_are_told_from_permanent_refusals(ledger_db: LandscapeDB, code: int, reason: str | None) -> None:
+    assert arbitration._transient(_sqlite_refusal(code), ledger_db) == reason
+
+
+@pytest.mark.parametrize(
+    ("url", "reason"),
+    [
+        # Nothing listens on this port: a server that is down or restarting.
+        ("postgresql+psycopg://user:secret@127.0.0.1:1/ledger", "connect"),
+        # The host does not resolve: a wrong address, not a wait.
+        ("postgresql+psycopg://user:secret@no-such-host.invalid:5432/ledger", None),
+    ],
+)
+def test_a_refused_new_session_is_a_wait_and_an_unknown_host_is_not(url: str, reason: str | None) -> None:
+    pytest.importorskip("psycopg")
+    engine = create_engine(url, connect_args={"connect_timeout": 3})
+    try:
+        with pytest.raises(OperationalError) as failure:
+            engine.connect()
+        assert arbitration._transient(failure.value, SimpleNamespace(engine=engine)) == reason
+    finally:
+        engine.dispose()
+
+
+def test_a_completion_deadline_belongs_to_its_arbitration(ledger_db: LandscapeDB, tmp_path: Path) -> None:
+    store = _store(ledger_db, tmp_path)
+    budget = store.limits.completion_timeout_ms / 1000
+    deadline = monotonic() + 0.3
+    with arbitration.arbitrate(ledger_db, store.binding, arbitration.LockMode.SHARED, limits=store.limits, deadline=deadline) as scope:
+        early = scope.completion_deadline()
+        # With time left, the larger of the two: the rest of the operation or a completion budget from now.
+        assert deadline <= early <= deadline + budget
+        sleep(0.4)
+        late = scope.completion_deadline()
+        assert monotonic() < late <= deadline + budget
+        with scope.transaction(completing=late) as conn:
+            assert conn.execute(select(1)).scalar_one() == 1
+        with (
+            pytest.raises(arbitration.PayloadLedgerError, match="completion deadline"),
+            scope.transaction(completing=deadline + budget + 1),
+        ):
+            pytest.fail("opened past the completion budget")
+        with pytest.raises(PayloadDeadlineError), scope.transaction():
+            pytest.fail("the operation budget itself has ended")

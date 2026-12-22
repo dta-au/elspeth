@@ -297,6 +297,37 @@ the dry run reports `Resumable: yes`, use `elspeth resume` instead.
 
 ---
 
+### The database was slow or stuck
+
+A payload ledger step that meets a lock wait, a time limit or a lost
+connection before its commit is repeated in a new transaction, for up to 30
+seconds per operation. The first wait of a step is logged once as a warning:
+
+```text
+The payload ledger is waiting for the Landscape database (<dialect> <host> <database>) in its <step> step: <reason>. It repeats the step within its time budget.
+```
+
+If the budget runs out, the run fails with the last database error, and a
+note on that error says how long and how often the ledger waited, on which
+database, and in which step. Nothing of that step was committed.
+
+1. Check the database for a long-held lock, a long transaction or heavy load
+   (PostgreSQL: `pg_stat_activity` and `pg_locks`; SQLite: another process
+   that holds the file's write lock, or storage that is slow to complete a
+   commit).
+2. When the database answers again, resume the run with `elspeth resume`.
+
+Where a metrics exporter is installed, the counters
+`payload_ledger_phase_waits_total`, `payload_ledger_phase_retries_total` and
+`payload_ledger_phase_budget_exhausted_total` show such waits by step and
+reason before a run fails.
+
+If the web service is stopped while the database has been stuck for more
+than about 30 seconds, the service is ended hard, because it gets 30 seconds
+to stop. A ledger step that was waiting had committed nothing. The run
+continues by takeover or resume, as after any other process death, and the
+rules above for a run whose source was not read to its end apply.
+
 ## Prevention
 
 To reduce resume scenarios:

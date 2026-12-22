@@ -28,6 +28,8 @@ from elspeth.core.payload_ledger.arbitration import (
     ConfirmationReader,
     PayloadContentionError,
     PayloadDeadlineError,
+    Phase,
+    PhaseWaits,
     confirmation_reader,
 )
 
@@ -229,6 +231,50 @@ def durable_transaction(
     opener = db.write_connection if transaction is None else transaction
     with _stable_write(db.engine, opener, db.read_only_connection, confirm, pair_budget=True) as conn:
         yield conn
+
+
+def durable_phase[T](
+    db: LandscapeDB,
+    deadline: float,
+    phase: Phase,
+    *,
+    transaction: Callable[[], AbstractContextManager[Connection]],
+    body: Callable[[Connection], T],
+    confirm: Callable[[Connection, T], bool],
+) -> T:
+    """Run one durable transaction, and again in a new one after a wait that came before its COMMIT.
+
+    The transaction is opened here, so what is repeated is always one whole
+    durable transaction: a failure at or after COMMIT is decided by
+    ``confirm`` in a fresh read and is never repeated. ``body`` runs once per
+    attempt on that attempt's connection, so an identifier that names the
+    attempt is made inside it and returned; ``confirm`` receives what the
+    body of the same attempt returned. Work that follows the commit, such as
+    journal delivery, belongs after this call.
+    """
+    waits = PhaseWaits(db, deadline, phase)
+    while True:
+        try:
+            return _attempt(db, transaction, body, confirm)
+        except (PayloadDeadlineError, PayloadContentionError, DBAPIError) as exc:
+            waits.absorb(exc)
+
+
+def _attempt[T](
+    db: LandscapeDB,
+    transaction: Callable[[], AbstractContextManager[Connection]],
+    body: Callable[[Connection], T],
+    confirm: Callable[[Connection, T], bool],
+) -> T:
+    done: list[T] = []
+
+    def committed(conn: Connection) -> bool:
+        # A commit is sent only after the body returned.
+        return confirm(conn, done[0])
+
+    with durable_transaction(db, transaction=transaction, confirm=committed) as conn:
+        done.append(body(conn))
+    return done[0]
 
 
 @contextmanager

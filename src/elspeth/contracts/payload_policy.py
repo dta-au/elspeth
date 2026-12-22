@@ -28,6 +28,7 @@ class ArbitrationLimits:
     statement_timeout_ms: int
     idle_timeout_ms: int
     confirmation_timeout_ms: int
+    completion_timeout_ms: int
     batch_limit: int
     fallback_batch_limit: int
 
@@ -41,6 +42,7 @@ class ArbitrationLimits:
             self.statement_timeout_ms,
             self.idle_timeout_ms,
             self.confirmation_timeout_ms,
+            self.completion_timeout_ms,
             self.batch_limit,
             self.fallback_batch_limit,
         ):
@@ -86,6 +88,9 @@ _LIMITS = ArbitrationLimits(
     # A confirmation read holds no lock. It may outlast the operation budget
     # by this much, because only it can decide a commit that was sent.
     confirmation_timeout_ms=5000,
+    # The seal or abort of a claim that committed late may outlast the
+    # operation budget by this much: one full lock wait.
+    completion_timeout_ms=5000,
     batch_limit=10,
     fallback_batch_limit=2,
 )
@@ -103,7 +108,11 @@ class RunPayloadPolicy:
     max_members: int = 4
     staging_duration: timedelta = timedelta(minutes=10)
     # Provisional until measured. All attempts of one ledger operation share
-    # this budget. It must stay shorter than the run liveness window.
+    # this budget. With the completion of a late claim and the last
+    # confirmation read it must stay shorter than the run liveness window.
+    # It is longer than the grace of a serving process that is asked to
+    # stop: a stop during a longer stall ends that process hard, and the run
+    # continues by takeover or resume.
     operation_seconds: float = 30
     window_seconds: float = DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
 

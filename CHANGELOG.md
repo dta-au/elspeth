@@ -518,15 +518,24 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   payload ledger transaction that meets a lock wait, a time limit or a lost
   connection before its commit is repeated in a new transaction (on
   PostgreSQL, a new session) until the operation's 30-second budget (was 10)
-  ends. A
-  failure at the commit itself is decided by a confirmation read, as before,
-  and is never repeated. The ledger now waits 5 seconds for a lock, as other
-  Landscape writes do (was 1), allows a statement 6 seconds (was 2) and an
-  idle transaction 10 seconds (was 3). These values are provisional. The
-  counters `payload_ledger_phase_waits_total`,
+  ends. A PostgreSQL server that refuses the new session while it restarts
+  counts as such a wait; a refused password, role or database and a host
+  that does not resolve do not. A failure at the commit itself is decided by
+  a confirmation read, as before, and is never repeated. Once a claim has
+  committed, its seal or abort has 5 seconds of its own, so a claim that
+  succeeded late is still settled. If the web service is stopped while the
+  database has been stuck for more than about 30 seconds, the service is
+  ended hard and the run continues by takeover or resume. The ledger now waits 5
+  seconds for a lock, as other Landscape writes do (was 1), allows a
+  statement 6 seconds (was 2) and an idle transaction 10 seconds (was 3).
+  These values are provisional. The first wait of a step is logged once as a
+  warning, and the error that ends a step whose budget ran out says how long
+  and how often it waited, on which database, and what to check before
+  `elspeth resume`. The counters `payload_ledger_phase_waits_total`,
   `payload_ledger_phase_retries_total` and
   `payload_ledger_phase_budget_exhausted_total` report waits by phase and
-  reason. A purge batch keeps its 10-second budget.
+  reason where a metrics exporter is installed. A purge batch keeps its
+  10-second budget.
 
 - Resolving an interpretation for a plugin with composer hints no longer fails with a server error.
 - In an admitted Sessions store, the YAML export action on a refused conversation's banner now opens the YAML view and uses the session name for the file.
