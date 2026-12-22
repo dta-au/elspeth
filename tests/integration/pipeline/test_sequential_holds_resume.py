@@ -503,9 +503,9 @@ def record(env: dict[str, Any], root: Path) -> dict[str, Any]:
     }
 
 
-def counters(result: RunResult) -> dict[str, Any]:
-    """Every counter of the run's result; only its generated run id is left out."""
-    return {item.name: getattr(result, item.name) for item in dataclasses.fields(result) if item.name != "run_id"}
+def counters(result: RunResult) -> RunResult:
+    """The run's result with every counter; only its generated run id is made equal."""
+    return dataclasses.replace(result, run_id="any")
 
 
 def control_run(root: Path, body: str, names: tuple[str, ...], *, database_url: str | None = None) -> dict[str, Any]:
@@ -544,7 +544,7 @@ def cut_and_resume(
     fault: bool,
     database_url: str | None = None,
     second_cut_when: Callable[[Held], bool] | None = None,
-) -> tuple[dict[str, Any], dict[str, Any]]:
+) -> tuple[dict[str, Any], RunResult]:
     """Cut a run at a stop-signal read and resume it, optionally cutting the resumed run and resuming again."""
     env = build(root, body, database_url=database_url)
     try:
