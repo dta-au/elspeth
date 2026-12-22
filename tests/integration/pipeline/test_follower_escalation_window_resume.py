@@ -5,12 +5,13 @@ from __future__ import annotations
 import json
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import pytest
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.engine import Connection
 
 from elspeth.config_loading import load_settings_from_yaml_string
@@ -19,6 +20,7 @@ from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig, RuntimeRetryConfig
 from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.enums import FrameKind, NodeStateStatus, RunStatus
+from elspeth.contracts.errors import OrchestrationInvariantError
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.scheduler import GroupLossSpec, TokenWorkStatus
 from elspeth.contracts.sink_effects import SinkEffectExecutionPurpose, SinkEffectInputKind
@@ -30,6 +32,7 @@ from elspeth.core.dag import ExecutionGraph
 from elspeth.core.dag.group_bindings import GroupBinding
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import (
     collector_group_failures_table,
     group_losses_table,
@@ -62,6 +65,7 @@ from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.infrastructure.runtime_factory import instantiate_plugins_from_config
 from elspeth.plugins.transforms.llm.model_catalog import read_openrouter_catalog_snapshot_id
 from elspeth.plugins.transforms.value_transform import ValueTransform
+from tests.fixtures.landscape import expire_lease
 from tests.fixtures.passthrough_batch_plugins import passthrough_batch_plugins
 from tests.helpers.group_loss_facts import group_loss_facts
 
@@ -173,6 +177,9 @@ coalesce:
 """
 )
 
+# A row routed to a sink has no outcome yet when its member's loss is staged.
+_FOUR_ROUTED_LEAVES = _FOUR_LEAVES.replace("on_error: discard\n    options:\n      schema", "on_error: out\n    options:\n      schema")
+
 TransformProcess = Callable[[ValueTransform, PipelineRow, TransformContext], TransformResult]
 
 
@@ -207,7 +214,7 @@ class _Run:
             openrouter_catalog_source=catalog_source,
         )
 
-    def drain_follower(self, run_id: str) -> str:
+    def drain_follower(self, run_id: str, *, once: bool = False) -> str:
         binding = require_ready_payload_root(self.db, self.payload_store.base_path)
         admission = RecorderFactory(self.db)
         run = admission.run_lifecycle.get_run(run_id)
@@ -241,6 +248,8 @@ class _Run:
             ready = _ready_work_ids(self.db, run_id)
             while ready:
                 follower._processor.drain_follower_ready_work(ctx)
+                if once:
+                    break
                 remaining = _ready_work_ids(self.db, run_id)
                 assert remaining < ready, (ready, remaining)
                 ready = remaining
@@ -249,12 +258,12 @@ class _Run:
         return worker_id
 
 
-def _build(root: Path, purpose: SinkEffectExecutionPurpose) -> _Run:
+def _build(root: Path, purpose: SinkEffectExecutionPurpose, *, pipeline: str = _FOUR_LEAVES) -> _Run:
     root.mkdir(parents=True, exist_ok=True)
     input_path = root / "docs.jsonl"
     if purpose is SinkEffectExecutionPurpose.FRESH:
         input_path.write_text(json.dumps(_DOC) + "\n")
-    settings = load_settings_from_yaml_string(_FOUR_LEAVES.format(input_path=input_path, out_path=root / "out.jsonl"))
+    settings = load_settings_from_yaml_string(pipeline.format(input_path=input_path, out_path=root / "out.jsonl"))
     with passthrough_batch_plugins():
         bundle = instantiate_plugins_from_config(settings, preflight_mode=True, sink_effect_purpose=purpose)
     sinks = execution_sinks_for_runtime(settings, bundle.sinks)
@@ -691,3 +700,82 @@ def test_follower_consumed_members_preserve_record(tmp_path: Path, monkeypatch: 
             _assert_preserved(before, tampered, control_rows, outer_node_id=outer_node_id)
     finally:
         resumed.db.close()
+
+
+@pytest.mark.parametrize("taken_over", [False, True], ids=["keeps-its-claim", "loses-its-claim"])
+def test_a_follower_that_fails_with_a_staged_loss_leaves_no_loss_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, taken_over: bool
+) -> None:
+    """The follower stops on an error after it staged a member's loss, and the row is run again elsewhere.
+
+    The failed claim keeps the row undecided, so the run fails and a resume runs it. With ``taken_over`` the
+    leader reaps the claim while the follower is failing, and drives the row itself in the same run.
+    """
+    monkeypatch.setattr(ValueTransform, "process", _lose(_ALL_LOST, ValueTransform.process))
+    control = _build(tmp_path / "control", SinkEffectExecutionPurpose.FRESH, pipeline=_FOUR_ROUTED_LEAVES)
+    try:
+        control.run()
+        expected = _record(control)
+    finally:
+        control.db.close()
+
+    run = _build(tmp_path / "failing", SinkEffectExecutionPurpose.FRESH, pipeline=_FOUR_ROUTED_LEAVES)
+    intake = RowProcessor._run_barrier_intake_pass
+    settle = RowProcessor._settle_member_losses
+    mark_failed = TokenSchedulerRepository.mark_failed
+    dispositions: list[tuple[str, tuple[GroupLossSpec, ...]]] = []
+    handed_off = False
+
+    def interleave(processor: RowProcessor, ctx: PluginContext) -> tuple[list[RowResult], list[WorkItem]]:
+        nonlocal handed_off
+        with run.db.connection() as conn:
+            ready = _ready_leaves(conn, ctx.run_id)
+        if handed_off or ready.keys() != _LEAVES:
+            return intake(processor, ctx)
+
+        # The class-wide patch is also entered by the follower's own drain.
+        handed_off = True
+
+        def stage_then_fail(*args: Any, **kwargs: Any) -> list[RowResult]:
+            settle(*args, **kwargs)
+            raise _Cut("after the loss was staged")
+
+        def fail_the_claim(scheduler: TokenSchedulerRepository, **kwargs: Any) -> Any:
+            dispositions.append((kwargs["work_item_id"], kwargs["group_losses"]))
+            if taken_over:
+                expire_lease(run.db.engine, kwargs["work_item_id"])
+                assert processor._scheduler.recover_expired_leases(coordination_token=leader, stall_budget_seconds=0) == 1
+            return mark_failed(scheduler, **kwargs)
+
+        leader = processor._coordination_token
+        with monkeypatch.context() as patch:
+            patch.setattr(RowProcessor, "_settle_member_losses", stage_then_fail)
+            patch.setattr(TokenSchedulerRepository, "mark_failed", fail_the_claim)
+            with nullcontext() if taken_over else pytest.raises(_Cut):
+                run.drain_follower(ctx.run_id, once=True)
+        return intake(processor, ctx)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(RowProcessor, "_run_barrier_intake_pass", interleave)
+            with nullcontext() if taken_over else pytest.raises(OrchestrationInvariantError):
+                run.run()
+        [(work_item_id, losses)] = dispositions
+        assert losses == ()
+        with run.db.connection() as conn:
+            run_id = str(conn.execute(select(runs_table.c.run_id)).scalar_one())
+            kept = conn.execute(select(_work.c.status).where(_work.c.work_item_id == work_item_id)).scalar_one_or_none()
+        assert kept == (None if taken_over else TokenWorkStatus.FAILED.value)
+    finally:
+        run.db.close()
+
+    ended = _build(run.root, SinkEffectExecutionPurpose.RESUME, pipeline=_FOUR_ROUTED_LEAVES)
+    try:
+        if not taken_over:
+            assert _resume(ended, run_id) == (True, None)
+        assert _record(ended) == expected
+        with ended.db.connection() as conn:
+            unadopted = conn.execute(select(func.count()).where(group_losses_table.c.adopted_epoch.is_(None))).scalar_one()
+        assert unadopted == 0
+    finally:
+        ended.db.close()

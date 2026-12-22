@@ -569,6 +569,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   the loss as applied. Rows that complete need no extra statement.
 - A run that ended because a transform broke its declared contract on a grouped row can now be resumed; resume
   previously refused it.
+- A run that ended on an error while a failed branch was failing its enclosing groups can now be resumed; resume could
+  refuse it with "already marked lost". Only losses that were committed before the error are kept, as after a process
+  that died at that point. 0.8.20 could not resume some runs stopped at this point either.
 - When a run or resume ends with failures or is interrupted, the command line counts the rows whose transform failed
   by step and reason, and lists at most five of them with source position, step and reason in plain words. JSON output
   has the counts in `rows_not_completed_by_reason`, the list in `rows_not_completed` and the total in
