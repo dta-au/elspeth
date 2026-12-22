@@ -3,7 +3,7 @@ import { detachComposerObservers } from "@/api/composerOperationObserver";
 import { create } from "zustand";
 import type { UserProfile, ApiError } from "../types/index";
 import * as api from "../api/client";
-import { advanceAuthGeneration, isCurrentAuthGeneration } from "../api/authSession";
+import { advanceAuthGeneration, isCurrentAuthGeneration, setPageToken } from "../api/authSession";
 import { usePreferencesStore } from "./preferencesStore";
 import { purgeExecutionKeys } from "@/utils/executionKeys";
 import { usePluginCatalogStore } from "./pluginCatalogStore";
@@ -14,7 +14,7 @@ const TOKEN_KEY = "auth_token";
 export const SESSION_EXPIRED_MESSAGE = "Your sign-in has expired. Sign in again to continue.";
 let pendingLogoutCleanup: Promise<void> | null = null;
 /** Counts sign-in attempts. A sign-out's notice compares it, not the auth
- *  generation: the sign-in page's own start-up check advances that. */
+ *  generation: a check of the stored sign-in advances that. */
 let signInAttempts = 0;
 
 /** Only a 401 says that the server rejected the credential. A network error, a
@@ -36,7 +36,16 @@ interface AuthState {
   loginWithToken: (token: string) => Promise<void>;
   /** `expired`: the server rejected the credential; the sign-in page says so. */
   logout: (options?: { revoke?: boolean; expired?: boolean }) => Promise<void>;
+  /** Take over the browser's latest sign-in: at page load, and when the user
+   *  tries again. A page that shows an account does not read the storage. */
   loadFromStorage: () => Promise<void>;
+}
+
+/** End the custody of this page's token, just before the state drops it. All
+ *  pages share the storage: a sign-in that another page put there stays. */
+function forgetStoredToken(): void {
+  const { token } = useAuthStore.getState();
+  if (token !== null && localStorage.getItem(TOKEN_KEY) === token) localStorage.removeItem(TOKEN_KEY);
 }
 
 /** Keep the stored token after a check that the server did not answer. The
@@ -47,7 +56,7 @@ function keepUnconfirmedSignIn(): void {
   useAuthStore.setState({ user: null, loginError: null, isLoading: false, signInUnconfirmed: true });
 }
 
-export const useAuthStore = create<AuthState>((set) => ({
+export const useAuthStore = create<AuthState>((set, get) => ({
   token: null,
   user: null,
   loginError: null,
@@ -112,9 +121,9 @@ export const useAuthStore = create<AuthState>((set) => ({
         apiErr.status === 401
           ? "Invalid username or password."
           : apiErr.detail ?? "Login failed. Please try again.";
+      forgetStoredToken();
       set({ token: null, user: null, loginError: message, isLoading: false, signInUnconfirmed: false });
       usePluginCatalogStore.getState().clear();
-      localStorage.removeItem(TOKEN_KEY);
       return false;
     }
   },
@@ -155,20 +164,20 @@ export const useAuthStore = create<AuthState>((set) => ({
         keepUnconfirmedSignIn();
         return;
       }
+      forgetStoredToken();
       set({
         token: null,
         user: null,
         loginError: "Authentication failed. Please try signing in again.",
         isLoading: false,
       });
-      localStorage.removeItem(TOKEN_KEY);
     }
   },
 
   async logout(options) {
     if (!options?.expired) purgeExecutionKeys();
     if (pendingLogoutCleanup) return pendingLogoutCleanup;
-    const token = localStorage.getItem(TOKEN_KEY);
+    const { token } = get();
     advanceAuthGeneration();
     const attemptsAtLogout = signInAttempts;
     const revocation = options?.revoke !== false && token !== null
@@ -213,7 +222,7 @@ export const useAuthStore = create<AuthState>((set) => ({
     });
     const cleanup = Promise.all([storeCleanup, revocation]).then(() => undefined);
     pendingLogoutCleanup = cleanup;
-    localStorage.removeItem(TOKEN_KEY);
+    forgetStoredToken();
     usePluginCatalogStore.getState().clear();
     set({ token: null, user: null, loginError: options?.expired === true ? SESSION_EXPIRED_MESSAGE : null, isLoading: false, signInUnconfirmed: false });
     await cleanup;
@@ -263,12 +272,16 @@ export const useAuthStore = create<AuthState>((set) => ({
         return;
       }
       // Token invalid or expired -- clear it
-      localStorage.removeItem(TOKEN_KEY);
+      forgetStoredToken();
       usePreferencesStore.getState().reset();
       set({ token: null, user: null, isLoading: false, loginError: SESSION_EXPIRED_MESSAGE, signInUnconfirmed: false });
     }
   },
 }));
+
+// Subscribed here, before any other listener, so that whatever reacts to a new
+// sign-in already sends its requests with it.
+useAuthStore.subscribe((state) => setPageToken(state.token));
 
 /**
  * Selector: true when the user is authenticated.

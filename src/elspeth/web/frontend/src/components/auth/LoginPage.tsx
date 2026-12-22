@@ -1,5 +1,5 @@
 import { useState, useEffect, type FormEvent } from "react";
-import { useAuth } from "../../hooks/useAuth";
+import { useAuthStore } from "../../stores/authStore";
 import * as api from "../../api/client";
 import type { ApiError, AuthConfig } from "../../types/index";
 import { Button, Input, AlertBanner, WordMark } from "../ui";
@@ -92,7 +92,11 @@ const NO_REGISTER_TARGETS: RegisterErrorTargets = {
 
 export function LoginPage() {
   const [callbackCapture] = useState(captureCallback);
-  const { login, loginWithToken, loginError } = useAuth();
+  // From the store, not `useAuth`: that takes over the browser's latest sign-in
+  // on mount. AuthGuard did so at page load; after a sign-out the user stays here.
+  const login = useAuthStore((s) => s.login);
+  const loginWithToken = useAuthStore((s) => s.loginWithToken);
+  const loginError = useAuthStore((s) => s.loginError);
   const [username, setUsername] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");

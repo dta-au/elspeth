@@ -1,12 +1,13 @@
 import { canonicalUuid, operationKind, validateComposerRecoveryBody, decodeComposerOperationAck, decodeComposerOperationSnapshot, decodeComposerOperationFailurePage } from "./composerOperationDecoder";
 import { keyedRunId } from "@/utils/executionKeys";
-import { authFetch, currentAuthGeneration, isCurrentAuthGeneration, responseOwnsCredential } from "./authSession";
+import { authFetch, currentAuthGeneration, getPageToken, isCurrentAuthGeneration, responseOwnsCredential } from "./authSession";
 import { BLOB_LIST_MAX_FILES, BLOB_LIST_PAGE_SIZE, BlobListTruncatedError } from "./blobListing";
 // ============================================================================
 // ELSPETH API Client
 //
-// Typed fetch wrappers for all backend endpoints. Auth token injection via
-// localStorage. Global 401 interceptor triggers authStore logout.
+// Typed fetch wrappers for all backend endpoints. Every request carries the
+// token of the sign-in this page shows (authSession.ts). Global 401
+// interceptor triggers authStore logout.
 // All fetch calls use relative paths -- Vite proxy forwards to FastAPI
 // in development; same-origin serving works in production.
 // ============================================================================
@@ -82,19 +83,14 @@ import type {
 
 // ── Token Management ────────────────────────────────────────────────────────
 
-const TOKEN_KEY = "auth_token";
-
-function getToken(): string | null {
-  return localStorage.getItem(TOKEN_KEY);
-}
-
 /**
  * Build headers with auth token injection and optional content type.
- * Every authenticated request includes Authorization: Bearer {token}.
+ * Every authenticated request includes Authorization: Bearer {token}, with the
+ * token of the sign-in that this page shows.
  */
 export function authHeaders(contentType?: string): HeadersInit {
   const headers: Record<string, string> = {};
-  const token = getToken();
+  const token = getPageToken();
   if (token) {
     headers["Authorization"] = `Bearer ${token}`;
   }
@@ -132,11 +128,11 @@ function serializeReviewMutation<T>(
   externalSignal?: AbortSignal,
 ): Promise<T> {
   const authGeneration = currentAuthGeneration();
-  const token = getToken();
+  const token = getPageToken();
   const key = `${authGeneration}:${sessionId}`;
   const previous = reviewMutationTails.get(key) ?? Promise.resolve();
   const result = previous.then(async () => {
-    if (!isCurrentAuthGeneration(authGeneration) || getToken() !== token) {
+    if (!isCurrentAuthGeneration(authGeneration) || getPageToken() !== token) {
       throw { status: 0, detail: "Authentication changed before request dispatch" } satisfies ApiError;
     }
     if (ambiguousReviewMutations.has(key)) {
@@ -1678,7 +1674,7 @@ export async function uploadBlob(
   const formData = new FormData();
   formData.append("file", file);
 
-  const token = getToken();
+  const token = getPageToken();
   const headers: Record<string, string> = {};
   if (token) {
     headers["Authorization"] = `Bearer ${token}`;
