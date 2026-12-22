@@ -93,7 +93,8 @@ def _held() -> VerifiedMember:
 def test_claim_install_seal_dedup_and_adopt(root: _Root) -> None:
     first, competing = root.claim(), root.claim()
     proof = _verify(root, first)
-    assert proof.byte_receipt == first.members[0].temp_id
+    # The first install of a digest carries the digest as its receipt, whichever writer installs it.
+    assert proof.byte_receipt == KEY != first.members[0].temp_id
     assert proof.incarnation == 1 and proof.attempt_id == first.attempt_id
     with root.db.write_connection() as conn:
         sealed = seal_on(conn, root.binding, first, verified=(proof,))

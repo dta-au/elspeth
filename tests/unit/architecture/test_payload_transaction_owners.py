@@ -119,14 +119,14 @@ def _change(units: Sequence[gate.SourceUnit], path: str, before: str, after: str
         ("landscape/scheduler/payloads", "prepared.require_prior_on(conn)", "prepared.require_prior_on(other)"),
         (
             "inline",
-            "_register_on(conn, binding, entry, _clock(view), frozenset(view.rows))",
-            "_register_on(other, binding, entry, _clock(view), frozenset(view.rows))",
+            "_register_on(conn, binding, entry, _clock(view), frozenset(view.rows), view.open_installs())",
+            "_register_on(other, binding, entry, _clock(view), frozenset(view.rows), view.open_installs())",
         ),
         ("inline", "owner._authorize(conn)", "owner._authorize(other)"),
         (
             "inline",
-            "_register_on(conn, decision.binding, entry, decision.now, decision.present)",
-            "_register_on(other, decision.binding, entry, decision.now, decision.present)",
+            "_register_on(conn, decision.binding, entry, decision.now, decision.present, decision.open_installs)",
+            "_register_on(other, decision.binding, entry, decision.now, decision.present, decision.open_installs)",
         ),
         ("inline", "write_publication_on(conn, receipt, decision.now)", "write_publication_on(other, receipt, decision.now)"),
         (

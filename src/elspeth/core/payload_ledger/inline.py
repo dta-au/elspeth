@@ -98,6 +98,7 @@ from elspeth.core.payload_ledger.durability import _require_local, durable_trans
 from elspeth.core.payload_ledger.protection import PayloadProtectionError
 from elspeth.core.payload_ledger.provisioning import _owned_fd
 from elspeth.core.payload_ledger.publication import PublicationReceipt, write_publication_on
+from elspeth.core.payload_ledger.transitions import DigestVersion, transition_digest
 
 if TYPE_CHECKING:
     from elspeth.core.payload_ledger.store import LedgerStore
@@ -535,6 +536,30 @@ class _View:
             and row.protection_hint == 1
         )
 
+    def joins(self, proven: VerifiedMember) -> bool:
+        """The row is the first install this seal names, which no writer has sealed yet or which lost its last claim.
+
+        The two-phase protocol leaves such a row between its claim and its seal, and after an abort.
+        Both routes give a first install the digest as its receipt, so completing the row here
+        writes what that protocol's own seal would write.
+        """
+        row = self.row(proven.sha256)
+        return (
+            row is not None
+            and row.state == PayloadDigestState.ACTIVE
+            and row.incarnation == 1
+            and proven.byte_receipt == _first_receipt(proven.sha256)
+            and (row.byte_receipt is None or row.byte_receipt == proven.byte_receipt)
+        )
+
+    def open_installs(self) -> frozenset[str]:
+        """The digests whose first install has a row without a receipt or without protection."""
+        return frozenset(
+            key
+            for key, row in self.rows.items()
+            if row.state == PayloadDigestState.ACTIVE and row.incarnation == 1 and (row.byte_receipt is None or row.protection_hint != 1)
+        )
+
     def refuse_changed(self, store: LedgerStore, entry: Staged, *, deadline: float) -> None:
         """The digest rows are what staging saw or the same first install, and the names still hold the verified bytes."""
         if self.first.frozen or self.first.issuing:
@@ -545,7 +570,7 @@ class _View:
             if member.fresh and member.sha256 not in self.rows:
                 continue
             # A row that appeared after staging is accepted only as the same first install this seal names.
-            if not self.backs(proven):
+            if not (self.backs(proven) or (member.fresh and self.joins(proven))):
                 raise PayloadRegistrationRace("Payload digest changed after staging")
         if not _current(store, entry, deadline=deadline):
             raise PayloadRegistrationRace("Payload file changed after staging")
@@ -865,7 +890,7 @@ def settle(store: LedgerStore, entry: Staged, *, deadline: float) -> bool:
                 _decide(entry, view)
                 if not entry.registered:
                     view.refuse_changed(owner, entry, deadline=deadline)
-                    _register_on(conn, binding, entry, _clock(view), frozenset(view.rows))
+                    _register_on(conn, binding, entry, _clock(view), frozenset(view.rows), view.open_installs())
         except PayloadRegistrationRace:
             store.staging.discard(entry)
             raise
@@ -1013,6 +1038,8 @@ class Decision:
     staged: list[Staged]
     # The digests that had a row when the decision was read. Registration inserts only the others.
     present: frozenset[str]
+    # Those of them whose first install is not sealed or not protected. Registration completes each once.
+    open_installs: frozenset[str]
 
 
 def decide_on(
@@ -1069,12 +1096,12 @@ def decide_on(
         raise PayloadProtectionError("Payload is frozen for retention")
     if view.first.quarantined:
         raise PayloadAttemptError("No complete current payload attempt")
-    return Decision(binding, _clock(view), int(view.first.prior) > 0, staged, frozenset(view.rows)), unknown
+    return Decision(binding, _clock(view), int(view.first.prior) > 0, staged, frozenset(view.rows), view.open_installs()), unknown
 
 
 def _record_on(conn: Connection, decision: Decision, receipt: PublicationReceipt | None) -> None:
     for entry in decision.staged:
-        _register_on(conn, decision.binding, entry, decision.now, decision.present)
+        _register_on(conn, decision.binding, entry, decision.now, decision.present, decision.open_installs)
     if receipt is not None:
         write_publication_on(conn, receipt, decision.now)
 
@@ -1092,11 +1119,16 @@ def record_on(conn: Connection, decision: Decision, receipt: PublicationReceipt 
         _record_on(conn, decision, receipt)
 
 
-def _register_on(conn: Connection, binding: PayloadBinding, entry: Staged, now: datetime, present: frozenset[str]) -> None:
+def _register_on(
+    conn: Connection, binding: PayloadBinding, entry: Staged, now: datetime, present: frozenset[str], open_installs: frozenset[str]
+) -> None:
     """Insert one attempt already sealed. The caller compared the digest rows and files under the namespace lock.
 
     ``present`` names the digests that already had a row in that comparison: another writer
-    registered the same first install, and this attempt adds its claim to that row.
+    registered or claimed the same first install, and this attempt adds its claim to that row.
+    ``open_installs`` names those of them that still lack the receipt or the protection mark;
+    each is completed here. Staging registers an earlier attempt on a digest before it stages
+    another, so one transaction completes a digest once.
     """
     sealed = entry.sealed
     authority = sealed.authority
@@ -1104,6 +1136,18 @@ def _register_on(conn: Connection, binding: PayloadBinding, entry: Staged, now: 
     created: list[_DigestRow] = []
     decisions: list[_DecisionRow] = []
     for member, proven in zip(entry.members, sealed.members, strict=True):
+        if member.fresh and member.sha256 in open_installs:
+            transition_digest(
+                conn,
+                binding,
+                sha256=member.sha256,
+                expected=DigestVersion(PayloadDigestState.ACTIVE, 1),
+                state=PayloadDigestState.ACTIVE,
+                byte_receipt=proven.byte_receipt,
+                protection_hint=1,
+                operation_id=sealed.attempt_id,
+                actor_id=authority.worker_id,
+            )
         if not member.fresh or member.sha256 in present:
             continue
         created.append(

@@ -96,7 +96,7 @@ _OPERATIONS: dict[str, tuple[str, ...]] = {
     "discrepancy.record_discrepancy_on": ("discrepancy._original_on",),
     "discrepancy.record_repair_on": ("discrepancy._link_on",),
     "inline._record_on": ("inline._register_on", "publication.write_publication_on"),
-    "inline._register_on": (),
+    "inline._register_on": ("transitions.transition_digest",),
     "inline.record_on": ("inline._record_on", "inline._record_on"),
     "issuance._decision": (),
     "issuance._dispose": ("issuance._decision",),
@@ -175,7 +175,7 @@ _OWNERS: dict[str, tuple[str, tuple[str, ...]]] = {
     "grants.ShareGrants.create": ("08ce8244a5a03d616f160033", ("authority.reserve_holder_on", "pins.activate_share_on")),
     "grants.ShareGrants.hold": ("37be7b5f33f36d2c2d0fe2dd", ("pins.issue_share_pin_on",)),
     # A staged attempt that must gain its claim before the owner publishes it registers alone, under its own authority.
-    "inline.settle": ("6a3525e825e57fa08a8f061c", ("inline._register_on",)),
+    "inline.settle": ("a3f84eff91af66f7d38dae19", ("inline._register_on",)),
     "inheritance.prepare_source_pin": ("1092cdd822720b50a3311e05", ("pins.issue_source_pin_on",)),
     "inheritance.release_source_pin": ("71c2f8a032dcbc825c58162f", ("pins.release_pin_on",)),
     "rejections.record_rejection": ("0ee2b45127dec52b2c55adbc", ("discrepancy._insert_event_on",)),
@@ -203,6 +203,7 @@ _PAGED = {
     "attempts.seal_on": "b9dc517b119460059aa7fab6",
     "authority.reserve_holder_on": "780b75dcc5afd679a442fc8b",
     "closure._discover": "ed98a65f629b50ea84b5b050",
+    "inline._register_on": "474629eaeae8b2e4021612ae",
     "closure._release": "b5058d31bbba5d0489ed8271",
     "closure._settle_edge": "374588c95ad89409cb1f1fb1",
     "closure._settle_edges": "fc0c291223e7ff7fb4c6ef3f",
@@ -212,7 +213,7 @@ _PAGED = {
     "closure.advance_closure_on": "217bc0d5b323d5cc9efd9f00",
     "closure.finish_closure_on": "ccfbb3e91abc02af51d4cdbb",
     # One attempt per seal of the publication, each registered once.
-    "inline._record_on": "4851fa58d78dd2639019f1d4",
+    "inline._record_on": "dae4752cfeb25701e0aa1dab",
     "issuance.close_epoch_on": "66be4e91744f59b8a6c6644e",
     "pins._issue": "c989bf818f25ed6d05d74358",
     "pins._release": "97216101c3ff263ccf7cc17e",
@@ -253,7 +254,7 @@ _CALLBACKS = {
     "grants.ShareGrants._decision": "354c3e3641b4093f4db1501e",
     "grants.ShareGrants._transaction": "3b0471cb674c6d924071f9aa",
     # The locked authority proof and the one read that decides every staged seal of a publication.
-    "inline.decide_on": "1e76717c236bd794b8a34125",
+    "inline.decide_on": "434c117a25a21a601d60c738",
     "inline.prove_on": "7f3fadbb877a598593066b06",
     "runtime.RunPayloadPublication._decide_on": "b910950a7563b85ca14b660e",
     "runtime.RunPayloadPublication._validated_on": "6dcee519d2079aea9571d130",

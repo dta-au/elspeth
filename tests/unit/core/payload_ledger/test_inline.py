@@ -7,14 +7,14 @@ import multiprocessing
 import os
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from hashlib import sha256
 from pathlib import Path
-from threading import Barrier, Event, get_ident
+from threading import Barrier, Event, current_thread, get_ident
 from time import monotonic, sleep, time
 from typing import Any
 from unittest.mock import patch
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import Table, event, false, select
@@ -198,6 +198,84 @@ def _stage_and_publish(url: str, parent: Path, run_id: str, data: bytes, gate: A
         with _leading(store, token) as conn:
             publication.publish_on(conn)
         assert store.retrieve(ref) == data
+
+
+class _Killed(BaseException):
+    """Ends a protocol writer where a killed process would end: no abort, nothing after."""
+
+
+_STOPS = ("claimed", "written", "sealed", "aborted", "killed_claimed", "killed_written")
+
+
+@contextmanager
+def _protocol(ledger: LedgerStore, payloads: tuple[bytes, ...], stop: str) -> Iterator[Any]:
+    """Run the two-phase protocol for ``payloads`` in another thread, as far as ``stop``.
+
+    ``claimed`` waits after the claim committed, ``written`` after the files were installed.
+    The yielded call lets the writer go on and returns its seal, or None when it did not seal.
+    """
+    reached, go = Event(), Event()
+    verify, seal = files.verify_member, LedgerStore._seal
+    halted: list[str] = []
+    name = f"protocol-{uuid4().hex}"
+
+    def halt() -> None:
+        if halted:
+            return
+        halted.append(stop)
+        reached.set()
+        if stop.startswith("killed"):
+            raise _Killed
+        assert go.wait(120)
+
+    def verifying(*args: Any, **kwargs: Any) -> Any:
+        if current_thread().name.startswith(name):
+            if stop in ("claimed", "killed_claimed"):
+                halt()
+            if stop == "aborted":
+                raise files.PayloadUnavailableError("injected failure before installation")
+        return verify(*args, **kwargs)
+
+    def sealing(self: LedgerStore, *args: Any, **kwargs: Any) -> Any:
+        if current_thread().name.startswith(name) and stop in ("written", "killed_written"):
+            halt()
+        return seal(self, *args, **kwargs)
+
+    def finish() -> SealedAttempt | None:
+        go.set()
+        try:
+            return writer.result(120)
+        except (_Killed, files.PayloadUnavailableError):
+            return None
+
+    with (
+        patch.object(files, "verify_member", verifying),
+        patch.object(LedgerStore, "_seal", sealing),
+        ThreadPoolExecutor(1, thread_name_prefix=name) as pool,
+    ):
+        writer = pool.submit(ledger.acquire_many, supplied=payloads, adopt=(), deadline=monotonic() + 120, deferred=False)
+        try:
+            while not reached.wait(0.01) and not writer.done():
+                pass
+            yield finish
+        finally:
+            go.set()
+
+
+def _digest_rows(db: LandscapeDB, keys: list[str]) -> dict[str, tuple[Any, ...]]:
+    return {
+        row.sha256: (row.state, row.incarnation, row.byte_receipt, row.protection_hint)
+        for row in _all(db, payload_digests_table)
+        if row.sha256 in keys
+    }
+
+
+def _holders(db: LandscapeDB, key: str) -> set[str]:
+    return {
+        row.holder_id
+        for row in _all(db, payload_claims_table)
+        if row.sha256 == key and row.state == "SEALED" and row.protection_ended_by is None and row.retirement_id is None
+    }
 
 
 @contextmanager
@@ -993,7 +1071,146 @@ class InlineCases:
         _publish(store, token, ref)
         assert store.retrieve(ref) == _DATA
 
-    def test_a_digest_that_the_protocol_registers_after_staging_is_refused_whole_and_the_retry_completes(
+    @pytest.mark.parametrize("stop", _STOPS)
+    @pytest.mark.parametrize("staged_first", [True, False])
+    def test_an_inline_writer_and_a_protocol_writer_of_the_same_new_payloads_both_register(
+        self, ledger_db: LandscapeDB, tmp_path: Path, stop: str, staged_first: bool
+    ) -> None:
+        store, token = _leader(ledger_db, tmp_path)
+        payloads = (b"mixed one", b"mixed two", b"mixed three")
+        keys = [sha256(payload).hexdigest() for payload in payloads]
+        with _another_process(ledger_db) as other:
+            context = staged(other, tmp_path, run_id="second")
+            second = context.activate(token=promoted(context))
+            refs = [store.store(payload) for payload in payloads] if staged_first else []
+            # The protocol writer takes the first two digests; the third stays this writer's alone.
+            with _protocol(second._ledger, payloads[:2], stop) as finish:
+                if not staged_first:
+                    refs = [store.store(payload) for payload in payloads]
+                publications = [_prepare(store, ref, f"mixed-{index}") for index, ref in enumerate(refs)]
+                with _leading(store, token) as conn:
+                    for publication in publications:
+                        publication.publish_on(conn)
+                sealed = finish()
+            assert (sealed is not None) == (stop in ("claimed", "written", "sealed"))
+            assert refs == keys
+            # One record per digest, each with its own digest as the first-install receipt.
+            assert _digest_rows(ledger_db, keys) == {key: ("ACTIVE", 1, key, 1) for key in keys}
+            if sealed is not None:
+                assert sorted((member.sha256, member.byte_receipt) for member in sealed.members) == sorted((key, key) for key in keys[:2])
+            for index, key in enumerate(keys):
+                assert _holders(ledger_db, key) == ({_RUN, "second"} if sealed is not None and index < 2 else {_RUN})
+            receipts = [(row.sha256, row.byte_receipt) for row in _all(ledger_db, payload_acquisitions_table) if row.sha256 in keys]
+            assert all(receipt in (None, key) for key, receipt in receipts)
+            assert list(store.binding.root.rglob(".*.tmp")) == []
+            for ref, payload in zip(refs, payloads, strict=True):
+                assert store.retrieve(ref) == payload
+                if sealed is not None and payload in payloads[:2]:
+                    assert second._ledger.read_held(sealed, ref) == payload
+
+    def test_more_payloads_than_one_bind_page_join_what_protocol_writers_left_in_every_state(
+        self, ledger_db: LandscapeDB, tmp_path: Path
+    ) -> None:
+        store, token = _leader(ledger_db, tmp_path)
+        payloads = tuple(f"paged {index}".encode() for index in range(126))
+        keys = [sha256(payload).hexdigest() for payload in payloads]
+        with _another_process(ledger_db) as other:
+            context = staged(other, tmp_path, run_id="second")
+            second = context.activate(token=promoted(context))
+            refs = [store.store(payload) for payload in payloads]
+            # Three payloads per protocol attempt, the stops in turn; every seventh trio is left to this writer alone.
+            outcome: dict[str, bool] = {}
+            waiting: list[tuple[int, Any]] = []
+            with ExitStack() as paused:
+                for index in range(0, len(payloads), 3):
+                    stop = (*_STOPS, None)[(index // 3) % 7]
+                    if stop is None:
+                        continue
+                    finish = paused.enter_context(_protocol(second._ledger, payloads[index : index + 3], stop))
+                    if stop in ("claimed", "written"):
+                        # These writers stay where they are until this writer has published.
+                        waiting.append((index, finish))
+                        continue
+                    sealed = finish()
+                    outcome.update(dict.fromkeys(keys[index : index + 3], sealed is not None))
+                publications = [_prepare(store, ref, f"paged-{index}") for index, ref in enumerate(refs)]
+                with _leading(store, token) as conn:
+                    for publication in publications:
+                        publication.publish_on(conn)
+                for index, finish in waiting:
+                    outcome.update(dict.fromkeys(keys[index : index + 3], finish() is not None))
+            assert sorted(outcome.values()).count(True) == 54 and len(outcome) == 108
+            assert _digest_rows(ledger_db, keys) == {key: ("ACTIVE", 1, key, 1) for key in keys}
+            claims = _all(ledger_db, payload_claims_table)
+            for key in keys:
+                held = {row.holder_id for row in claims if row.sha256 == key and row.state == "SEALED" and row.protection_ended_by is None}
+                assert held == ({_RUN, "second"} if key in outcome and outcome[key] else {_RUN}), key
+            for ref, payload in zip(refs, payloads, strict=True):
+                assert store.retrieve(ref) == payload
+
+    def test_one_publication_of_more_payloads_than_one_bind_page_joins_what_protocol_writers_left(
+        self, ledger_db: LandscapeDB, tmp_path: Path
+    ) -> None:
+        store, token = _leader(ledger_db, tmp_path)
+        payloads = tuple(f"one publication {index}".encode() for index in range(126))
+        keys = [sha256(payload).hexdigest() for payload in payloads]
+        with _another_process(ledger_db) as other:
+            context = staged(other, tmp_path, run_id="second")
+            second = context.activate(token=promoted(context))
+            refs = [store.store(payload) for payload in payloads]
+            outcome: dict[str, bool] = {}
+            waiting: list[tuple[int, Any]] = []
+            with ExitStack() as paused:
+                for index in range(0, len(payloads), 3):
+                    stop = (*_STOPS, None)[(index // 3) % 7]
+                    if stop is None:
+                        continue
+                    finish = paused.enter_context(_protocol(second._ledger, payloads[index : index + 3], stop))
+                    if stop in ("claimed", "written"):
+                        waiting.append((index, finish))
+                        continue
+                    outcome.update(dict.fromkeys(keys[index : index + 3], finish() is not None))
+                # One publication names all 126, so one read and one registration carry them together.
+                roles = tuple(PayloadAssociation(f"field-{index}", ref, True) for index, ref in enumerate(refs))
+                publication = store.prepare(roles, operation_id="op-all", publication_id="pub-all", owner_table="rows", owner_key="all")
+                with _leading(store, token) as conn:
+                    publication.publish_on(conn)
+                for index, finish in waiting:
+                    outcome.update(dict.fromkeys(keys[index : index + 3], finish() is not None))
+            assert sorted(outcome.values()).count(True) == 54 and len(outcome) == 108
+            assert _digest_rows(ledger_db, keys) == {key: ("ACTIVE", 1, key, 1) for key in keys}
+            for key in keys:
+                assert _holders(ledger_db, key) == ({_RUN, "second"} if outcome.get(key) else {_RUN}), key
+            for ref, payload in zip(refs, payloads, strict=True):
+                assert store.retrieve(ref) == payload
+
+    def test_first_installs_that_lost_their_protection_after_staging_are_protected_again(
+        self, ledger_db: LandscapeDB, tmp_path: Path
+    ) -> None:
+        store, token = _leader(ledger_db, tmp_path)
+        payloads = (b"kept by another writer", b"left by another writer", b"left by another writer too", b"this writer alone")
+        keys = [sha256(payload).hexdigest() for payload in payloads]
+        with _another_process(ledger_db) as other:
+            context = staged(other, tmp_path, run_id="second")
+            second = context.activate(token=promoted(context))
+            refs = [store.store(payload) for payload in payloads]
+            for payload in payloads[:3]:
+                second._ledger.acquire(payload, deadline=monotonic() + 30, deferred=False)
+            _drop_triggers(ledger_db, payload_digests_table)
+            # Test-only: two of the three rows as they stand once their last protecting claim has ended.
+            with ledger_db.write_connection() as conn:
+                conn.execute(payload_digests_table.update().where(payload_digests_table.c.sha256.in_(keys[1:3])).values(protection_hint=0))
+            roles = tuple(PayloadAssociation(f"field-{index}", ref, True) for index, ref in enumerate(refs))
+            publication = store.prepare(roles, operation_id="op-all", publication_id="pub-all", owner_table="rows", owner_key="all")
+            with _leading(store, token) as conn:
+                publication.publish_on(conn)
+            assert _digest_rows(ledger_db, keys) == {key: ("ACTIVE", 1, key, 1) for key in keys}
+            for key in keys:
+                assert _RUN in _holders(ledger_db, key)
+            for ref, payload in zip(refs, payloads, strict=True):
+                assert store.retrieve(ref) == payload
+
+    def test_a_digest_that_is_not_the_first_install_after_staging_is_refused_whole_and_the_retry_completes(
         self, ledger_db: LandscapeDB, tmp_path: Path
     ) -> None:
         store, token = _leader(ledger_db, tmp_path)
@@ -1001,8 +1218,13 @@ class InlineCases:
             context = staged(other, tmp_path, run_id="second")
             second = context.activate(token=promoted(context))
             ref = store.store(_DATA)
-            # The two-phase protocol records its own install of this digest, which is not the one the seal names.
             second._ledger.acquire(_DATA, deadline=monotonic() + 30, deferred=False)
+            _drop_triggers(ledger_db, payload_digests_table)
+            _drop_triggers(ledger_db, payload_acquisitions_table)
+            # Test-only: another receipt stands for an install that is not the first one.
+            with ledger_db.write_connection() as conn:
+                conn.execute(payload_digests_table.update().values(byte_receipt="f" * 32))
+                conn.execute(payload_acquisitions_table.update().values(byte_receipt="f" * 32))
             before = _attempts(ledger_db)
             publication = _prepare(store, ref)
             with pytest.raises(inline.PayloadRegistrationRace, match="digest changed"), _leading(store, token) as conn:
@@ -1012,8 +1234,7 @@ class InlineCases:
             # Acquire again: the digest is registered now, so this RUN adds its own claim on the same bytes.
             assert store.store(_DATA) == ref
             _publish(store, token, ref)
-            claims = [row for row in _all(ledger_db, payload_claims_table) if row.sha256 == ref and row.state == "SEALED"]
-            assert {row.holder_id for row in claims} == {_RUN, "second"}
+            assert _holders(ledger_db, ref) == {_RUN, "second"}
             assert store.retrieve(ref) == _DATA
 
     @pytest.mark.parametrize("fault", ["write", "sync"])

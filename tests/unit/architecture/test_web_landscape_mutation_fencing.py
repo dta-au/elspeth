@@ -1243,8 +1243,9 @@ _EXPECTED_PRODUCTION_CALLER_SHA256 = "6921fa64a4f6f8441e0947b73f5ccfb2f891956411
 # The release uses its locked connection for holds, flush and quarantines. The scheduler event carries the follower result.
 # A refused payload reference records its decision under the caller's worker fence:
 # record_refused_references -> _insert_event_on. One arrival.
-# Inline payload registration: inline._register_on is called from settle and from _record_on.
-_EXPECTED_SUBORDINATE_EDGE_COUNT = 248
+# Inline payload registration: inline._register_on is called from settle and from _record_on,
+# and completes an open first install through transitions.transition_digest.
+_EXPECTED_SUBORDINATE_EDGE_COUNT = 249
 # Export retry repair: 154 edges remain; _reserve_export -> _lock_stream moves
 # 30cdda6842ae896d -> 79fef0a1995bd81d because create excludes existing winners.
 # Measured by the gate's scanner against 49c184508: one moved, no arrivals/departures.
@@ -1268,7 +1269,7 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 248
 # verdict transaction.
 # Preserve the recorded reason at both aggregation writers, journal the
 # decision at both parking paths and bind the original quarantine reason.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "05460a835644f808235c8faa4add338a676eabe9e12c77241c91b3f0b2254280"
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "4736452fec77366763d5918f24f09b53914bd03a6055ac1b20730d9400bf8b3a"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -23081,7 +23082,7 @@ _PREPARATION_TRANSACTIONS = {
     # Registers one staged attempt in its own transaction, under the caller's deadline.
     (f"{_PAYLOAD_LEDGER_PREFIX}inline.py", "settle"): (
         "durable_transaction",
-        "f3985a07b7364e7b47b6729d1646da61367226e002763dfb8112db76c72781c6",
+        "0390326c973beddbd109e3a515a3fad81f3eb69a78ef93cead02257eaa067295",
     ),
 }
 

@@ -359,7 +359,8 @@ def verify_member(
             if content is None or member.temp_id is None:
                 raise PayloadAttemptError("Payload installation requires an exact temporary file and bytes")
             _install(root_fd, binding, member, content, policy)
-            receipt = member.temp_id
+            # A first install is named by its digest on every route, so that writers of the same new bytes agree.
+            receipt = member.sha256 if member.incarnation == 1 else member.temp_id
         else:
             _read_receipted(root_fd, binding, member, attempt_id=pending.attempt_id, policy=policy)
     return VerifiedMember.for_attempt(pending, member, byte_receipt=receipt)
