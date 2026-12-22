@@ -82,11 +82,14 @@ controls are:
 - **Handoff:** a sign-in completes in the browser that started it. The
   callback returns a one-time code in the URL fragment and a secret for that
   sign-in in a second `__Host-` cookie, which is `Secure`, `HttpOnly`,
-  `SameSite=Strict` and valid for 900 seconds. The exchange needs both. Each
+  `SameSite=Lax` and valid for 900 seconds. The exchange needs both. Each
   has 256 bits of entropy. Only an HMAC-SHA256 hash of the code, keyed with
   the cookie's secret, is stored. The code expires after 900 seconds, and
-  single use is enforced in the database. Every handoff that does not
-  complete gets the same answer, and the cookie is removed with the answer.
+  single use is enforced in the database. A handoff that is unknown, used,
+  expired or sent without its cookie gets one answer, and the cookie is
+  removed with the answer. A browser keeps the four latest unfinished
+  sign-ins beside a new one, and any younger than 60 seconds; the callback
+  removes older ones. Both sign-in cookies are read under their exact name.
 - **Admission:** a token is issued only to an identity in the `active`
   state (§ 2.1). A first SSO sign-in creates a `pending` identity and is
   refused until an administrator activates it (§ 4).
@@ -165,7 +168,7 @@ token (`src/elspeth/web/auth/session_token.py`) [EV-102].
 | Refresh | `POST /api/auth/token`, local accounts only. A refreshed token keeps the original `iat`, and refresh is refused once that is more than 168 hours old. SSO users sign in again when the token expires |
 | Checked on every request | Signature, required claims, issuer and audience; `provider` must equal the deployment's provider, so a token survives neither a change of IdP nor use against another deployment; the identity must still be `active`. For local accounts, a verified credential row must also still exist |
 | Transport | `Authorization: Bearer` header. No session cookie, so the API has no cross-site request forgery surface. The single-page application keeps the token in browser local storage. A page takes it from there when it loads and then sends the token of the account it shows; a sign-in or sign-out in another tab does not change which account a page acts with |
-| Sign-out | `POST /api/auth/logout` records a `logout` event; the client discards the token |
+| Sign-out | `POST /api/auth/logout` records a `logout` event; the client discards the token. When the browser still holds another account's sign-in, the sign-in page names that account and offers to end that sign-in as well |
 
 Because the `active` check runs on every request against the identity
 store, disabling an identity in ELSPETH takes effect on its next request,

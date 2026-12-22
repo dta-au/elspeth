@@ -37,12 +37,12 @@ or an image.
   `<session_id>.events.recovered.jsonl`. Alert on the code if you relied on
   the server stopping. Damage that the server cannot tie to one session, or
   cannot record, still stops it. See the [lifecycle guide](docs/guides/composer-mcp-lifecycle.md#tool-call-records).
-- **Start single sign-on again if an upgrade interrupts it.** A single
-  sign-on sign-in now completes in the browser that started it. A sign-in
+- **Start single sign-on again if an upgrade interrupts it.** A sign-in
   that is under way while servers are replaced can be refused. Starting it
-  again is enough. People who are already signed in are not affected. An API
-  client must send `POST /api/auth/sso/complete` from the browser session
-  that started the sign-in, [with its cookies](docs/reference/remote-desktop-api/0.8.21.md#complete-single-sign-on-in-the-browser-that-started-it).
+  again is enough. People who are already signed in are not affected. A
+  single sign-on sign-in completes in the browser that started it. An API
+  client sends `POST /api/auth/sso/complete` from that browser session,
+  [with its cookies](docs/reference/remote-desktop-api/0.8.21.md#complete-single-sign-on-in-the-browser-that-started-it).
 - **Sign in after verifying an email address.** With
   `registration_mode: email_verified`, the emailed link verifies the address,
   and the person then signs in with their password. The link works on any
@@ -657,7 +657,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - When you sign out and the server cannot confirm it, the sign-in page now says so until you next sign in.
 - A page acts with the account it shows. A page takes the browser's latest sign-in when it loads and keeps it, also when
   you sign in to another account in a second tab. Signing out ends the sign-in of that page, and of the other tabs that
-  opened with it. A tab whose sign-in has ended returns to the sign-in page at its next request.
+  opened with it. A tab whose sign-in has ended returns to the sign-in page at its next request. If the browser still
+  holds another account's sign-in after you sign out, the sign-in page names that account and offers to sign it out too.
 - Verifying an email address works for an account that waits for approval, and the address stays verified. The sign-in
   page now says when an account waits for approval, is disabled or still needs its address verified.
 - When the audit database, sessions database, rate-limit store or local account store fails to start, ELSPETH now closes the database connections and files it had opened before reporting the original error.
