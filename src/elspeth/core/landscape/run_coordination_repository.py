@@ -66,7 +66,7 @@ from typing import Literal, Never, TypeIs, get_args
 
 from sqlalchemy import ColumnElement, and_, case, insert, select, update
 from sqlalchemy.engine import Connection
-from sqlalchemy.exc import OperationalError, SQLAlchemyError
+from sqlalchemy.exc import DBAPIError, OperationalError, SQLAlchemyError
 
 from elspeth.contracts.checkpoint import ResumeRefusalCause, check_stored_rate_limit_policy
 from elspeth.contracts.coordination import (
@@ -82,6 +82,7 @@ from elspeth.contracts.coordination import (
 from elspeth.contracts.enums import CallStatus, CallType, RunStatus
 from elspeth.contracts.errors import (
     AuditIntegrityError,
+    HeartbeatUnansweredError,
     JoinRefusedError,
     RunLeadershipLostError,
     RunMembershipLostError,
@@ -116,7 +117,13 @@ from elspeth.core.landscape.schema import (
     run_workers_table,
     runs_table,
 )
-from elspeth.core.payload_ledger.arbitration import ArbitrationScope, PayloadContentionError, PayloadDeadlineError
+from elspeth.core.payload_ledger.arbitration import (
+    ArbitrationScope,
+    PayloadContentionError,
+    PayloadDeadlineError,
+    start_statement_limit,
+    transient_reason,
+)
 from elspeth.core.payload_ledger.authority import require_joinable_run_on
 from elspeth.core.payload_ledger.binding import PayloadBindingError
 from elspeth.core.payload_ledger.durability import durable_engine_transaction
@@ -146,6 +153,7 @@ def _bound_heartbeat_statement_waits(conn: Connection) -> None:
     if conn.dialect.name == "postgresql":
         # A lock timeout must precede the whole-statement limit, otherwise
         # PostgreSQL reports generic cancellation instead of lock contention.
+        start_statement_limit(5.0)
         conn.exec_driver_sql("SET LOCAL lock_timeout = '4000ms'")
         conn.exec_driver_sql("SET LOCAL statement_timeout = '5000ms'")
 
@@ -1885,6 +1893,11 @@ class RunCoordinationRepository:
         A token for a row that does not exist at all is not a coordination
         outcome: registration precedes the heartbeat thread by construction,
         so a vanished row is audit corruption (``AuditIntegrityError``).
+
+        A database that does not answer raises ``HeartbeatUnansweredError``,
+        by the payload ledger's rules for a wait. A broken store raises its
+        own error. A beat whose COMMIT was lost may have been saved; the next
+        one renews the same deadlines, so nothing depends on which.
         """
         if not isinstance(member_token, WorkerMembershipToken):
             raise TypeError("worker heartbeat requires a WorkerMembershipToken")
@@ -1957,6 +1970,13 @@ class RunCoordinationRepository:
                 context={"verb": "worker_heartbeat", "fence": "membership"},
             )
             return WorkerMembershipLost(member_token=member_token)
+        except SQLiteBeginBusy as exc:
+            raise HeartbeatUnansweredError("lock") from exc
+        except DBAPIError as exc:
+            reason = transient_reason(exc, self._engine)
+            if reason is None:
+                raise
+            raise HeartbeatUnansweredError(reason) from exc
         return CoordinationSnapshot(
             leader_worker_id=seat.leader_worker_id,
             leader_epoch=int(seat.leader_epoch),

@@ -595,7 +595,15 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   and the error at the end of the window says how long the write waited and
   what to check before a resume. The heartbeat of a run, best-effort
   coordination events and the web sign-in audit keep the single 5-second
-  wait. PostgreSQL is unchanged.
+  wait. These writes are unchanged on PostgreSQL.
+- A run no longer ends because one heartbeat got no answer from the Landscape
+  database. A held lock on an encrypted SQLite database, and on PostgreSQL the
+  heartbeat's own 5-second statement limit, a lost connection or (with the
+  `psycopg` driver) a server that refuses new sessions, now count as a busy
+  heartbeat, as other lock waits did. The run's seat still lapses 80 seconds
+  after its last saved heartbeat, and a replaced worker is still refused every
+  write. A broken store, a refused credential or a statement cancelled by a
+  user still ends the run.
 
 - Resolving an interpretation for a plugin with composer hints no longer fails with a server error.
 - In an admitted Sessions store, the YAML export action on a refused conversation's banner now opens the YAML view and uses the session name for the file.

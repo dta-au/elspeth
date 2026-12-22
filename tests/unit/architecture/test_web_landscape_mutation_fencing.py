@@ -18273,7 +18273,10 @@ _REVIEWED_REGISTRY_MODULES = {
     # the three SET LOCAL statements are unchanged.
     # 32a6891b… -> the value below: the note on an exhausted budget takes its statement of
     # what was saved from a table by step. No executable path of a transaction changed.
-    _PAYLOAD_ARBITRATION_PATH: "fbe7e1671936c3b02f30be80a09e6c34e84970f28bccc0ec6d2f7a62db7cba41",
+    # fbe7e167… -> the value below: the classification takes the engine and not the whole
+    # LandscapeDB, and is public with the note of the statement limit, so that the run
+    # heartbeat uses the same rules. No rule, opener or SET LOCAL statement changed.
+    _PAYLOAD_ARBITRATION_PATH: "117a1b469233dd61baa44316386ca34bde7fba8583c4dfbee9321247c9f06738",
 }
 
 
@@ -20732,6 +20735,7 @@ _COORDINATION_FINALIZATION_DEPENDENCIES[
 _COORDINATION_FINALIZATION_RECIPES[(_RUN_COORDINATION_PATH, "_bound_heartbeat_statement_waits")] = """
 def _bound_heartbeat_statement_waits(conn: Connection) -> None:
     if conn.dialect.name == 'postgresql':
+        start_statement_limit(5.0)
         conn.exec_driver_sql("SET LOCAL lock_timeout = '4000ms'")
         conn.exec_driver_sql("SET LOCAL statement_timeout = '5000ms'")
 """
@@ -20761,6 +20765,7 @@ _COORDINATION_FINALIZATION_RECIPES[(_RUN_COORDINATION_PATH, "RunCoordinationRepo
 
 _COORDINATION_FINALIZATION_DEPENDENCIES[(_RUN_COORDINATION_PATH, "_bound_heartbeat_statement_waits")] = {
     "Connection": "sqlalchemy.engine.Connection",
+    "start_statement_limit": "elspeth.core.payload_ledger.arbitration.start_statement_limit",
 }
 _COORDINATION_FINALIZATION_DEPENDENCIES[(_RUN_COORDINATION_PATH, "_refuse_purged_run")] = {
     "NonResumableRunError": "elspeth.core.checkpoint.recovery.NonResumableRunError",

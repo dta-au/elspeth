@@ -5017,6 +5017,13 @@ def worker_heartbeat(self, *, member_token, window_seconds):
         _record_best_effort_event(self._engine, run_id=member_token.run_id, event_type="fence_refusal", worker_id=member_token.worker_id,
                                   leader_epoch=None, recorded_at=datetime.now(UTC), context={"verb": "worker_heartbeat", "fence": "membership"})
         return WorkerMembershipLost(member_token=member_token)
+    except SQLiteBeginBusy as exc:
+        raise HeartbeatUnansweredError("lock") from exc
+    except DBAPIError as exc:
+        reason = transient_reason(exc, self._engine)
+        if reason is None:
+            raise
+        raise HeartbeatUnansweredError(reason) from exc
     return CoordinationSnapshot(leader_worker_id=seat.leader_worker_id, leader_epoch=int(seat.leader_epoch),
                                 seat_live=seat.leader_worker_id is not None and bool(seat.seat_live), worker_active=True, worker_role=role)
 """
@@ -5040,6 +5047,10 @@ def _worker_heartbeat_contract_violations(source: str) -> tuple[str, ...]:
         "WorkerMembershipLost": "elspeth.contracts.coordination.WorkerMembershipLost",
         "CoordinationSnapshot": "elspeth.contracts.coordination.CoordinationSnapshot",
         "RunMembershipLostError": "elspeth.contracts.errors.RunMembershipLostError",
+        "HeartbeatUnansweredError": "elspeth.contracts.errors.HeartbeatUnansweredError",
+        "SQLiteBeginBusy": "elspeth.core.landscape.database.SQLiteBeginBusy",
+        "transient_reason": "elspeth.core.payload_ledger.arbitration.transient_reason",
+        "DBAPIError": "sqlalchemy.exc.DBAPIError",
         "select": "sqlalchemy.select",
         "datetime": "datetime.datetime",
         "UTC": "datetime.UTC",
@@ -5471,7 +5482,10 @@ def _worker_heartbeat_source() -> str:
     source = (
         "from datetime import datetime\n"
         "from elspeth.contracts.coordination import WorkerMembershipToken, WorkerMembershipLost, CoordinationSnapshot\n"
-        "from elspeth.contracts.errors import RunMembershipLostError\n"
+        "from elspeth.contracts.errors import HeartbeatUnansweredError, RunMembershipLostError\n"
+        "from elspeth.core.landscape.database import SQLiteBeginBusy\n"
+        "from elspeth.core.payload_ledger.arbitration import transient_reason\n"
+        "from sqlalchemy.exc import DBAPIError\n"
     ) + _split_fence_source()
     source += "\n" + "\n".join("    " + line for line in _WORKER_HEARTBEAT_RECIPE.strip().splitlines()) + "\n"
     return source
@@ -5498,6 +5512,10 @@ def test_worker_heartbeat_paired_issuance_positive_control() -> None:
         ("if seat is None:", "if False:"),
         ("return WorkerMembershipLost(member_token=member_token)", "return WorkerMembershipLost(member_token=other)"),
         ("worker_active=True", "worker_active=False"),
+        ("if reason is None:", "if False:"),
+        ("transient_reason(exc, self._engine)", "'lock'"),
+        ("raise HeartbeatUnansweredError(reason) from exc", "return WorkerMembershipLost(member_token=member_token)"),
+        ("arbitration import transient_reason", "foreign import transient_reason"),
     ],
 )
 def test_worker_heartbeat_refuses_paired_deadline_or_registration_drift(old: str, new: str) -> None:

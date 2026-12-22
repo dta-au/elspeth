@@ -10,12 +10,13 @@ Tests cover:
    with the correct ``worker_id``, ``now``, and ``window_seconds`` (the
    underlying repo verb handles the single-transaction guarantee; this test
    verifies the thread calls the verb correctly).
-2. **BUSY tolerated** — a write-lock-contention ``OperationalError`` from
-   ``worker_heartbeat`` (SQLITE_BUSY / SQLITE_LOCKED, read off the DBAPI
-   cause) is NOT fatal, does NOT set the latch, and does NOT terminate the
-   thread; ``check_and_raise()`` must not raise after a busy tick. Any OTHER
-   ``OperationalError`` is an audit-store fault carrying no liveness evidence
-   and latches for the drain boundary.
+2. **BUSY tolerated** — ``HeartbeatUnansweredError`` from
+   ``worker_heartbeat`` (the database did not answer) is NOT fatal, does NOT
+   set the latch, and does NOT terminate the thread; ``check_and_raise()``
+   must not raise after a busy tick. A database error that the repository
+   passes on as itself is an audit-store fault carrying no liveness evidence
+   and latches for the drain boundary. Which is which is the repository's
+   decision: ``test_heartbeat_database_faults.py``.
 3. **heartbeat_degraded fires past threshold** — after ``k`` consecutive busy
    failures ``record_heartbeat_degraded`` is called exactly once with the
    correct ``failures`` count; does NOT re-fire on the (k+1)-th miss (the
@@ -49,21 +50,13 @@ from elspeth.contracts.coordination import (
     WorkerMembershipLost,
     WorkerMembershipToken,
 )
-from elspeth.contracts.errors import RunWorkerEvictedError
+from elspeth.contracts.errors import HeartbeatUnansweredError, RunWorkerEvictedError
 from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
 from elspeth.engine.orchestrator.heartbeat import RunHeartbeatThread
 
 # ---------------------------------------------------------------------------
 # Stub repo — avoids MagicMock() to keep the unspecced-mock baseline clean
 # ---------------------------------------------------------------------------
-
-
-class _Psycopg2Error(Exception):
-    """Model pgcode populated by a server response, not a bare constructor."""
-
-    def __init__(self, pgcode: str) -> None:
-        super().__init__("driver diagnostic")
-        self.pgcode = pgcode
 
 
 class _StubRepo:
@@ -142,15 +135,9 @@ _DEPOSED_REASON = f"seat taken by {_DEPOSED_SNAPSHOT.leader_worker_id!r} (our wo
 _MEMBERSHIP_LOST_REASON = "heartbeat refused by the membership fence: our run_workers row is no longer 'active' (no seat state observed)"
 
 
-def _busy_error(statement: str = "UPDATE run_workers SET heartbeat_expires_at=?") -> OperationalError:
-    """A realistic SQLITE_BUSY: ``begin_write``'s busy_timeout poll surfaces the DBAPI error.
-
-    ``heartbeat._is_lock_contention`` reads the message off ``exc.orig``, not
-    off ``str(exc)`` (whose rendering appends the statement text), so a
-    contention fixture MUST carry a DBAPI exception. An ``OperationalError``
-    without one is deliberately not contention.
-    """
-    return OperationalError(statement, None, sqlite3.OperationalError("database is locked"))
+def _busy_error() -> HeartbeatUnansweredError:
+    """What the repository raises when the database did not answer a beat."""
+    return HeartbeatUnansweredError("lock")
 
 
 def test_snapshot_rejects_inactive_membership() -> None:
@@ -239,7 +226,7 @@ class TestBeatsCorrectly:
 
 
 # ---------------------------------------------------------------------------
-# 2. BUSY tolerated (OperationalError = liveness-unknown, not eviction)
+# 2. BUSY tolerated (an unanswered beat = liveness-unknown, not eviction)
 # ---------------------------------------------------------------------------
 
 
@@ -374,8 +361,8 @@ class TestBusyTolerated:
             thread.check_and_raise()
         assert raised.value is failure
 
-    def test_operational_error_does_not_set_latch(self) -> None:
-        """SQLITE_BUSY does NOT set the coordination-lost latch."""
+    def test_unanswered_beat_does_not_set_latch(self) -> None:
+        """An unanswered beat does NOT set the coordination-lost latch."""
         repo = _StubRepo()
         repo.side_effect = _busy_error()
 
@@ -385,57 +372,21 @@ class TestBusyTolerated:
         assert not thread._coordination_lost_event.is_set()
         thread.check_and_raise()  # must not raise
 
-    def test_postgresql_lock_timeout_records_degradation(self) -> None:
-        postgres = pytest.importorskip("psycopg")
-        failure = OperationalError(
-            "SELECT run_coordination FOR UPDATE",
-            None,
-            postgres.errors.LockNotAvailable(
-                'canceling statement due to lock timeout\nCONTEXT:  while locking tuple (0,1) in relation "run_coordination"'
-            ),
-        )
-        repo = _StubRepo()
-        repo.side_effect = failure
-        thread = _make_thread(repo, degraded_threshold=1)
-
-        thread._step_beat()
-
-        assert thread._consecutive_busy == 1
-        assert len(repo.record_heartbeat_degraded_calls) == 1
-        assert not thread.coordination_lost
-        thread.check_and_raise()
-
-    @pytest.mark.parametrize("driver", ["psycopg", "psycopg2"])
-    @pytest.mark.parametrize("reason", ["statement timeout", "user request"])
-    def test_postgresql_non_lock_cancellation_remains_fatal(self, driver: str, reason: str) -> None:
-        postgres = pytest.importorskip(driver)
-        failure = OperationalError(
-            "SELECT run_coordination FOR UPDATE", None, postgres.errors.QueryCanceled(f"canceling statement due to {reason}")
-        )
-        repo = _StubRepo()
-        repo.side_effect = failure
-        thread = _make_thread(repo, degraded_threshold=1)
-
-        thread._step_beat()
-
-        assert thread._consecutive_busy == 0
-        assert repo.record_heartbeat_degraded_calls == []
-        with pytest.raises(OperationalError) as raised:
-            thread.check_and_raise()
-        assert raised.value is failure
-
     @pytest.mark.parametrize(
         "driver_message",
-        ["unable to open database file", "disk I/O error", "attempt to write a readonly database"],
+        ["unable to open database file", "disk I/O error", "attempt to write a readonly database", "database is locked"],
     )
-    def test_non_contention_operational_error_latches_fatal(self, driver_message: str, caplog: pytest.LogCaptureFixture) -> None:
-        """Only write-lock contention is liveness-unknown; other DB faults fail closed.
+    def test_a_database_error_passed_on_by_the_repository_latches_fatal(
+        self, driver_message: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Only an unanswered beat is liveness-unknown; other DB faults fail closed.
 
-        SQLITE_BUSY says nothing about this worker, which is what licenses the
-        swallow-and-continue arm. An audit store that cannot be opened, read or
-        written is a different fact: counting it as a busy tick would let the
-        run keep traversing while its beat never lands, so it is latched for
-        ``check_and_raise`` and the busy counter never advances.
+        A database that did not answer says nothing about this worker, which
+        is what licenses the swallow-and-continue arm. An audit store that
+        cannot be opened, read or written is a different fact: it is latched
+        for ``check_and_raise`` and the busy counter never advances. The
+        thread reads no driver text of its own, so even a lock message is
+        fatal when the repository did not recognise it.
         """
         repo = _StubRepo()
         failure = OperationalError("UPDATE run_workers", None, sqlite3.OperationalError(driver_message))
@@ -450,28 +401,7 @@ class TestBusyTolerated:
         with pytest.raises(OperationalError) as raised:
             thread.check_and_raise()
         assert raised.value is failure
-        assert any("non-contention operational failure" in record.getMessage() and record.exc_info for record in caplog.records)
-
-    def test_operational_error_without_a_dbapi_cause_is_not_contention(self) -> None:
-        """No DBAPI exception means no evidence of contention: fail closed.
-
-        ``str(exc)`` on a SQLAlchemy error appends ``[SQL: <statement>]``, so
-        reading contention off the rendered string would let a statement that
-        merely mentions a lock pass as SQLITE_BUSY. The predicate reads
-        ``exc.orig``; with nothing there the unknown case must latch, not
-        continue.
-        """
-        repo = _StubRepo()
-        failure = OperationalError("database is locked", None, None)
-        repo.side_effect = failure
-
-        thread = _make_thread(repo, degraded_threshold=1)
-        thread._step_beat()
-
-        assert thread._consecutive_busy == 0
-        with pytest.raises(OperationalError) as raised:
-            thread.check_and_raise()
-        assert raised.value is failure
+        assert any("unexpected error" in record.getMessage() and record.exc_info for record in caplog.records)
 
     def test_any_exception_does_not_set_latch(self) -> None:
         """Any DB error is treated as liveness-unknown, never eviction."""
@@ -1195,27 +1125,3 @@ def test_stop_before_start_is_safe() -> None:
 def test_stop_timeout_requires_finite_positive_budget(timeout: float) -> None:
     with pytest.raises(ValueError, match="finite and positive"):
         RunHeartbeatThread(_StubRepo(), member_token=_TOKEN, stop_timeout_seconds=timeout)
-
-
-@pytest.mark.parametrize("sqlstate", ["55P03", "40P01", "57014"])
-@pytest.mark.parametrize("driver", ["psycopg", "psycopg2"])
-def test_postgresql_sqlstate_distinguishes_contention_from_statement_cancellation(sqlstate: str, driver: str) -> None:
-    """Both driver fields classify by server SQLSTATE independently of text."""
-    from psycopg.errors import lookup
-
-    repo = _StubRepo()
-    origin = lookup(sqlstate)("driver diagnostic") if driver == "psycopg" else _Psycopg2Error(sqlstate)
-    failure = OperationalError("UPDATE run_workers", None, origin)
-    repo.side_effect = failure
-    thread = _make_thread(repo, degraded_threshold=1)
-    thread._step_beat()
-    if sqlstate in {"55P03", "40P01"}:
-        assert thread._consecutive_busy == 1
-        assert len(repo.record_heartbeat_degraded_calls) == 1
-        thread.check_and_raise()
-    else:
-        assert thread._consecutive_busy == 0
-        assert repo.record_heartbeat_degraded_calls == []
-        with pytest.raises(OperationalError) as raised:
-            thread.check_and_raise()
-        assert raised.value is failure

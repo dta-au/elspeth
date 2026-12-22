@@ -17,7 +17,6 @@ from datetime import timedelta
 from pathlib import Path
 from threading import Event
 from time import monotonic, sleep
-from types import SimpleNamespace
 from typing import Any, get_args
 from unittest.mock import patch
 
@@ -174,7 +173,7 @@ def retryable_before_commit(db: LandscapeDB) -> OperationalError:
     else:
         cause = ConnectionResetError("reply lost")
     error = OperationalError("COMMIT", None, cause, connection_invalidated=True)
-    assert arbitration._transient(error, db) is not None
+    assert arbitration.transient_reason(error, db.engine) is not None
     return error
 
 
@@ -259,7 +258,7 @@ class PhaseRetryCases:
         claim, claims = first_call_fails(module.claim_on, break_statement)
         with patch.object(module, "claim_on", side_effect=claim), pytest.raises(DBAPIError) as failure:
             store.acquire(_DATA, deadline=monotonic() + 20)
-        assert arbitration._transient(failure.value, ledger_db) is None
+        assert arbitration.transient_reason(failure.value, ledger_db.engine) is None
         assert len(claims) == 1
         assert attempt_states(ledger_db) == []
         assert counts.nothing()
@@ -628,7 +627,7 @@ def _sqlite_refusal(code: int) -> OperationalError:
     ],
 )
 def test_sqlite_waits_are_told_from_permanent_refusals(ledger_db: LandscapeDB, code: int, reason: str | None) -> None:
-    assert arbitration._transient(_sqlite_refusal(code), ledger_db) == reason
+    assert arbitration.transient_reason(_sqlite_refusal(code), ledger_db.engine) == reason
 
 
 @pytest.mark.parametrize(
@@ -646,7 +645,7 @@ def test_a_refused_new_session_is_a_wait_and_an_unknown_host_is_not(url: str, re
     try:
         with pytest.raises(OperationalError) as failure:
             engine.connect()
-        assert arbitration._transient(failure.value, SimpleNamespace(engine=engine)) == reason
+        assert arbitration.transient_reason(failure.value, engine) == reason
     finally:
         engine.dispose()
 

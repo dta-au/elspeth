@@ -52,6 +52,13 @@ class _StatementLimit(local):
 
 
 _statement_limit = _StatementLimit()
+
+
+def start_statement_limit(seconds: float) -> None:
+    """Note the statement limit that this thread's transaction is about to set. Call it just before the SET."""
+    _statement_limit.seconds, _statement_limit.since = seconds, monotonic()
+
+
 # The server's timer and this clock are read at different moments.
 _LIMIT_TOLERANCE_SECONDS = 0.05
 
@@ -96,7 +103,7 @@ def _set_local(conn: Connection, limits: ArbitrationLimits, deadline: float) -> 
     gap = _LOCK_MARGIN_MS if statement > 2 * _LOCK_MARGIN_MS else 1
     lock = min(limits.lock_timeout_ms, statement - gap)
     idle = limits.idle_timeout_ms
-    _statement_limit.seconds, _statement_limit.since = statement / 1000, monotonic()
+    start_statement_limit(statement / 1000)
     conn.exec_driver_sql(f"SET LOCAL lock_timeout = '{lock}ms'")
     conn.exec_driver_sql(f"SET LOCAL statement_timeout = '{statement}ms'")
     conn.exec_driver_sql(f"SET LOCAL idle_in_transaction_session_timeout = '{idle}ms'")
@@ -116,8 +123,8 @@ def _set_local(conn: Connection, limits: ArbitrationLimits, deadline: float) -> 
         raise PayloadLedgerError("PostgreSQL arbitration budgets did not take effect")
 
 
-def _contention(exc: DBAPIError, db: LandscapeDB) -> bool:
-    if db.engine.dialect.name == "sqlite":
+def _contention(exc: DBAPIError, engine: Engine) -> bool:
+    if engine.dialect.name == "sqlite":
         if isinstance(exc.orig, sqlite3.Error):
             # Another connection holds the lock. A plain SQLITE_LOCKED is a
             # conflict inside one connection, which no wait resolves.
@@ -125,7 +132,7 @@ def _contention(exc: DBAPIError, db: LandscapeDB) -> bool:
             return code & 0xFF == sqlite3.SQLITE_BUSY or code == sqlite3.SQLITE_LOCKED_SHAREDCACHE
         return False
     # Both supported PostgreSQL dialects expose these driver exception types.
-    errors = db.engine.dialect.loaded_dbapi.errors
+    errors = engine.dialect.loaded_dbapi.errors
     if isinstance(exc.orig, (errors.LockNotAvailable, errors.DeadlockDetected)):
         return True
     if not isinstance(exc.orig, errors.QueryCanceled):
@@ -185,16 +192,19 @@ _PHASE_EXHAUSTED: metrics.Counter = _meter.create_counter(
 )
 
 
-def _transient(exc: DBAPIError, db: LandscapeDB) -> _Reason | None:
-    """Name a failure that a new transaction can outlive. The caller must know that COMMIT was not sent."""
+def transient_reason(exc: DBAPIError, engine: Engine) -> _Reason | None:
+    """Name a failure that a new transaction can outlive.
+
+    A caller that repeats its transaction must know that COMMIT was not sent.
+    """
     cause = exc.orig
-    if db.engine.dialect.name == "sqlite":
-        if _contention(exc, db):
+    if engine.dialect.name == "sqlite":
+        if _contention(exc, engine):
             return "lock"
         # The WAL lock protocol gave up after its own retries. Nothing was written.
         protocol = isinstance(cause, sqlite3.Error) and cause.sqlite_errorcode & 0xFF == sqlite3.SQLITE_PROTOCOL
         return "lock" if protocol else None
-    errors = db.engine.dialect.loaded_dbapi.errors
+    errors = engine.dialect.loaded_dbapi.errors
     if isinstance(cause, errors.LockNotAvailable):
         return "lock"
     if isinstance(cause, errors.DeadlockDetected):
@@ -212,10 +222,10 @@ def _transient(exc: DBAPIError, db: LandscapeDB) -> _Reason | None:
         return "statement_timeout" if cause.diag.sqlstate == "57014" and ran_out else None
     if exc.connection_invalidated:
         return "disconnect"
-    return "connect" if _session_refused(exc, db) else None
+    return "connect" if _session_refused(exc, engine) else None
 
 
-def _session_refused(exc: DBAPIError, db: LandscapeDB) -> bool:
+def _session_refused(exc: DBAPIError, engine: Engine) -> bool:
     """Whether a server that was reached opened no session, before it judged a credential.
 
     That is a server that is down, restarting or not yet accepting sessions.
@@ -224,7 +234,7 @@ def _session_refused(exc: DBAPIError, db: LandscapeDB) -> bool:
     role, password or database comes after the password was used; neither is
     a wait.
     """
-    dialect = db.engine.dialect
+    dialect = engine.dialect
     cause = exc.orig
     if dialect.driver != "psycopg" or exc.statement is not None or not isinstance(cause, dialect.loaded_dbapi.OperationalError):
         return False
@@ -239,12 +249,12 @@ def _database_label(db: LandscapeDB) -> str:
 
 
 @contextmanager
-def _discard_after_transient(conn: Connection, db: LandscapeDB) -> Iterator[None]:
+def _discard_after_transient(conn: Connection) -> Iterator[None]:
     """Close the PostgreSQL session of a failed attempt, so that a repeat starts on a new one."""
     try:
         yield
     except DBAPIError as exc:
-        if conn.dialect.name == "postgresql" and not conn.invalidated and _transient(exc, db) is not None:
+        if conn.dialect.name == "postgresql" and not conn.invalidated and transient_reason(exc, conn.engine) is not None:
             conn.invalidate(exc)
         raise
 
@@ -283,7 +293,7 @@ class PhaseWaits:
             self._exhausted(exc)
             raise exc from self._failure
         if isinstance(exc, DBAPIError):
-            found = _transient(exc, self.db)
+            found = transient_reason(exc, self.db.engine)
             if found is None:
                 raise exc
             self._reason = found
@@ -377,7 +387,7 @@ def _transaction(db: LandscapeDB, limits: ArbitrationLimits, deadline: float, *,
             context = db.write_connection()
         with (
             context as conn,
-            _discard_after_transient(conn, db),
+            _discard_after_transient(conn),
             sqlite_busy_timeout(conn, lambda: min(limits.lock_timeout_ms, _remaining_ms(deadline)))
             if read_only and conn.dialect.name == "sqlite"
             else nullcontext(),
@@ -395,7 +405,7 @@ def _transaction(db: LandscapeDB, limits: ArbitrationLimits, deadline: float, *,
         raise PayloadContentionError("payload SQLite lock contention") from exc
     except OperationalError as exc:
         # Never turn an error at COMMIT into a retryable refusal.
-        if body_done or not _contention(exc, db):
+        if body_done or not _contention(exc, db.engine):
             raise
         raise PayloadContentionError("payload database lock contention") from exc
     finally:

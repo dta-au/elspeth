@@ -185,7 +185,7 @@ class TestPostgresPhaseRetry(PhaseRetryCases):
         finally:
             engine.dispose()
         assert failure.value.orig.pgconn.used_password is True
-        assert arbitration._transient(failure.value, ledger_db) is None
+        assert arbitration.transient_reason(failure.value, ledger_db.engine) is None
 
     def test_idle_session_ended_by_the_server_repeats_the_phase(self, ledger_db: LandscapeDB, tmp_path: Path, counts: Counts) -> None:
         store = replace(_store(ledger_db, tmp_path), limits=replace(limits(), idle_timeout_ms=200))
@@ -241,7 +241,7 @@ class TestPostgresPhaseRetry(PhaseRetryCases):
         with patch.object(module, "claim_on", side_effect=claim), pytest.raises(DBAPIError) as failure:
             store.acquire(_DATA, deadline=monotonic() + 20)
         assert failure.value.orig.diag.sqlstate == "57014"
-        assert arbitration._transient(failure.value, ledger_db) is None
+        assert arbitration.transient_reason(failure.value, ledger_db.engine) is None
         assert len(claims) == 1
         assert attempt_states(ledger_db) == []
         assert counts.nothing()
