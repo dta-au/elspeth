@@ -21,7 +21,7 @@ from uuid import UUID, uuid4
 import pytest
 from sqlalchemy import select, update
 
-from elspeth.contracts.composer_admission import AdmittedOperation
+from elspeth.contracts.composer_admission import AdmissionEvidence, AdmittedOperation
 from elspeth.contracts.composer_audit import ComposerToolStatus
 from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.errors import AuditIntegrityError
@@ -29,12 +29,18 @@ from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.composer import pipeline_commit
-from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence, is_diagnostic_evidence_envelope
+from elspeth.web.composer.authority_hashing import canonical_json_and_hash
+from elspeth.web.composer.diagnostic_evidence import (
+    DIAGNOSTIC_EVIDENCE_KIND,
+    ComposerDiagnosticEvidence,
+    is_diagnostic_evidence_envelope,
+)
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
 from elspeth.web.composer.protocol import ComposerConvergenceError, ComposerPluginCrashError
 from elspeth.web.composer.redaction import SetPipelineArgumentsModel, UpdateBlobArgumentsModel
 from elspeth.web.composer.service import ComposerAvailability, ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
+from elspeth.web.composer.tools import admitted_arguments
 from elspeth.web.composer.tools.admitted_arguments import project_admitted_arguments
 from elspeth.web.composer.tools.blobs import BlobIdArgumentsModel
 from elspeth.web.composer.tools.transforms import _SetMetadataArgumentsModel
@@ -45,6 +51,7 @@ from elspeth.web.sessions.models import (
     chat_messages_table,
     composition_proposals_table,
     composition_states_table,
+    metadata,
     proposal_events_table,
     session_operation_fences_table,
 )
@@ -261,20 +268,45 @@ def _meaning(model: Any) -> str:
     return stable_hash(project_admitted_arguments(model).to_dict())
 
 
-async def _private_admission(ws: SimpleNamespace, call_id: str) -> str | None:
-    """Reload the operation's digest from the durable private evidence for one call."""
-    with ws.sessions._engine.connect() as conn:
-        rows = conn.execute(
-            select(chat_messages_table.c.tool_calls).where(chat_messages_table.c.session_id == str(ws.session.id))
-        ).scalars()
+def _authoring_evidence(engine: Any, session_id: Any, call_id: str) -> list[ComposerDiagnosticEvidence]:
+    """Reload the durable private evidence for one call."""
+    with engine.connect() as conn:
+        rows = conn.execute(select(chat_messages_table.c.tool_calls).where(chat_messages_table.c.session_id == str(session_id))).scalars()
         evidence = [
-            ComposerDiagnosticEvidence.from_envelope(envelope, expected_session_id=str(ws.session.id))
+            ComposerDiagnosticEvidence.from_envelope(envelope, expected_session_id=str(session_id))
             for calls in rows
             for envelope in calls or ()
             if is_diagnostic_evidence_envelope(envelope)
         ]
-    (matching,) = [item for item in evidence if item.tool_call_id == call_id and item.evidence_id.startswith("tool-authoring")]
-    return matching.admission_hash
+    return [item for item in evidence if item.tool_call_id == call_id and item.evidence_id.startswith("tool-authoring")]
+
+
+def _private_admission(ws: SimpleNamespace, call_id: str) -> AdmissionEvidence | None:
+    (matching,) = _authoring_evidence(ws.sessions._engine, ws.session.id, call_id)
+    return matching.admission
+
+
+def _kept(operation: AdmittedOperation) -> AdmissionEvidence:
+    """What private evidence keeps of an operation when it has the complete arguments."""
+    return AdmissionEvidence(operation.reference, operation.arguments_hash, operation.scope)
+
+
+def _derived_from_the_arguments(engine: Any, session_id: Any, operation: AdmittedOperation) -> list[str]:
+    """Name every stored record that holds something computed from the arguments the call was admitted with."""
+    found = []
+    with engine.connect() as conn:
+        for table in metadata.sorted_tables:
+            if "session_id" not in table.c:
+                continue
+            for row in conn.execute(select(table).where(table.c.session_id == str(session_id))).mappings():
+                for column, value in row.items():
+                    if column == "tool_calls" and value:
+                        for envelope in value:
+                            if operation.arguments_hash in json.dumps(envelope) or operation.digest in json.dumps(envelope):
+                                found.append(envelope["_kind"])
+                    elif operation.arguments_hash in str(value) or operation.digest in str(value):
+                        found.append(f"{table.name}.{column}")
+    return sorted(found)
 
 
 @pytest.mark.asyncio
@@ -301,7 +333,7 @@ async def test_an_approval_preview_records_the_operation_it_admitted(
             assert admission.arguments_hash == _meaning(_SetMetadataArgumentsModel.model_validate({"patch": patch_fields}))
             assert admission.scope.version == ws.state.version
             assert admission.scope.content_hash == composition_content_hash(ws.state)
-        assert await _private_admission(ws, "call_metadata") == (admission.digest if admission is not None else None)
+        assert _private_admission(ws, "call_metadata") == (_kept(admission) if admission is not None else None)
 
 
 @pytest.mark.asyncio
@@ -324,7 +356,7 @@ async def test_a_preview_that_fails_after_admission_keeps_its_operation(tmp_path
     async with _workspace(tmp_path, monkeypatch) as ws:
         with pytest.raises(ComposerPluginCrashError):
             await _compose(ws, _raw_tool_turn("call_metadata", "set_metadata", {"patch": {"name": "Renamed"}}))
-        assert await _private_admission(ws, "call_metadata") is not None
+        assert _private_admission(ws, "call_metadata") is not None
 
 
 @pytest.mark.asyncio
@@ -364,7 +396,7 @@ async def test_pipeline_admission_keeps_the_authored_arguments_through_preparati
         assert admission is not None
         assert admission.arguments_hash == _meaning(SetPipelineArgumentsModel.model_validate(arguments))
         assert admission.scope.content_hash == composition_content_hash(ws.state)
-        assert await _private_admission(ws, "call_pipeline") == admission.digest
+        assert _private_admission(ws, "call_pipeline") == _kept(admission)
 
 
 @pytest.mark.asyncio
@@ -386,12 +418,12 @@ async def test_an_inline_pipeline_proposal_keeps_the_authored_admission(tmp_path
     _responses, (evidence,), _kinds = read_tool_audit(harness.engine, harness.session_id, "call_inline", expected_fence=context.fence)
     with harness.engine.connect() as conn:
         created = conn.execute(select(proposal_events_table.c.payload)).scalar_one()
-    admission = AdmittedOperation.from_session_record(created["admission"], tool_name="set_pipeline", session_id=harness.session_id)
-    assert evidence.admission_hash == admission.digest
+    admission = evidence.admission
+    assert admission is not None and created["admission_reference"] == admission.reference
     assert admission.arguments_hash == _meaning(SetPipelineArgumentsModel.model_validate(arguments))
     # The file's receipt names the same operation, though its own arguments are the prepared ones.
     (finding,) = await harness.sessions.read_composer_effect_receipts(UUID(harness.session_id))
-    assert (finding.outcome, finding.receipt.admission_hash) == ("proposal_backed", admission.digest)
+    assert (finding.outcome, finding.receipt.admission_reference) == ("proposal_backed", admission.reference)
     assert finding.receipt.arguments_hash != admission.arguments_hash
 
 
@@ -419,7 +451,9 @@ def _rewrite_creation(ws: SimpleNamespace, proposal: Any, change: Callable[[dict
 
 def _stored(payload: dict[str, Any]) -> AdmittedOperation:
     stored = payload["admission"]
-    return AdmittedOperation.from_record(stored["canonical"], stored["hash"], tool_name=json.loads(stored["canonical"])["tool_name"])
+    return AdmittedOperation.from_record(
+        stored["canonical"], stored["hash"], tool_name=json.loads(stored["canonical"])["tool_name"], reference=stored["reference"]
+    )
 
 
 def _substitute(payload: dict[str, Any], operation: AdmittedOperation) -> None:
@@ -458,19 +492,26 @@ async def test_a_proposal_is_created_with_the_admission_of_its_call(
     async with _workspace(tmp_path, monkeypatch) as ws:
         result, proposal = await _staged(ws, tool_name)
         _actor, payload = _event(ws, proposal, "proposal.created")
-        assert _stored(payload) == _admission(result, "call_staged")
+        admission = _admission(result, "call_staged")
+        assert admission is not None
+        if tool_name == "set_pipeline":
+            # The row holds the prepared pipeline, so the event only refers to what the model sent.
+            assert "admission" not in payload
+            assert payload["admission_reference"] == admission.reference
+        else:
+            assert (_stored(payload), payload["admission"]["reference"]) == (admission, admission.reference)
+        assert _private_admission(ws, "call_staged") == _kept(admission)
         listed = ws.client.get(f"/api/sessions/{ws.session.id}/proposal-events")
         assert listed.status_code == 200, listed.text
         created = [event for event in listed.json() if event["event_type"] == "proposal.created"]
         assert [event["payload"]["tool_name"] for event in created] == [tool_name]
-        assert "admission" not in created[0]["payload"]
+        assert created[0]["payload"].keys().isdisjoint({"admission", "admission_reference"})
 
 
 _CREATION_CHANGES: dict[str, Callable[[AdmittedOperation], AdmittedOperation]] = {
     "another-session": lambda op: replace(op, scope=replace(op.scope, subject_hash=stable_hash({"session_scope": f"session:{uuid4()}"}))),
     "another-base": lambda op: replace(op, scope=replace(op.scope, content_hash="0" * 64)),
     "another-tool": lambda op: replace(op, tool_name="remove_node"),
-    "other-arguments": lambda op: replace(op, arguments_hash="0" * 64),
 }
 
 
@@ -481,9 +522,6 @@ _CREATION_CHANGES: dict[str, Callable[[AdmittedOperation], AdmittedOperation]] =
         *(("set_metadata", change) for change in _CREATION_CHANGES),
         # A file change never reads the graph, so a later graph state is not a different change.
         *(("update_blob", change) for change in _CREATION_CHANGES if change != "another-base"),
-        # A pipeline is stored after preparation, so its bytes are bound by the private
-        # arguments hash and not by the digest of what the model first sent.
-        *(("set_pipeline", change) for change in _CREATION_CHANGES if change != "other-arguments"),
     ],
 )
 async def test_acceptance_refuses_a_substituted_admission_before_any_effect(
@@ -498,6 +536,97 @@ async def test_acceptance_refuses_a_substituted_admission_before_any_effect(
         assert _graph(ws) == before
 
 
+def _install_later_build(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give every argument model one more supplied path, as a later build with changed arguments would."""
+    supplied = admitted_arguments._supplied_paths
+
+    def changed(value: Any, prefix: Any = ()) -> Any:
+        yield from supplied(value, prefix)
+        if prefix == ():
+            yield ("later_field",)
+
+    monkeypatch.setattr(admitted_arguments, "_supplied_paths", changed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["set_metadata", "update_blob"])
+async def test_a_proposal_from_an_earlier_version_is_refused_and_can_be_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool_name: str
+) -> None:
+    async with _workspace(tmp_path, monkeypatch) as ws:
+        _result, proposal = await _staged(ws, tool_name)
+        before = _graph(ws)
+        _install_later_build(monkeypatch)
+        for _attempt in range(2):
+            refused = _accept(ws, proposal)
+            assert refused.status_code == 409, refused.text
+            detail = refused.json()["detail"]
+            assert (detail["error_type"], detail["tool_name"]) == ("proposal_from_earlier_version", tool_name)
+            assert "earlier version" in detail["detail"]
+            assert "again" in detail["detail"]
+        assert _graph(ws) == before
+        (listed,) = await ws.sessions.list_composition_proposals(ws.session.id)
+        assert listed.status == "pending"
+        rejected = ws.client.post(f"/api/sessions/{ws.session.id}/proposals/{proposal.id}/reject", json={})
+        assert rejected.status_code == 200, rejected.text
+        assert rejected.json()["status"] == "rejected"
+        assert _graph(ws) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", list(_CREATION_CHANGES))
+async def test_an_earlier_version_does_not_excuse_any_other_difference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    async with _workspace(tmp_path, monkeypatch) as ws:
+        _result, proposal = await _staged(ws, "set_metadata")
+        _rewrite_creation(ws, proposal, lambda payload: _substitute(payload, _CREATION_CHANGES[change](_stored(payload))))
+        before = _graph(ws)
+        _install_later_build(monkeypatch)
+        with pytest.raises(AuditIntegrityError):
+            _accept(ws, proposal)
+        assert _graph(ws) == before
+
+
+@pytest.mark.asyncio
+async def test_a_later_version_finishes_a_file_change_that_already_happened(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The earlier version ran the recorded change, so only its settlement is left to do."""
+    async with _workspace(tmp_path, monkeypatch) as ws:
+        _result, proposal = await _staged(ws, "update_blob")
+
+        async def interrupted(**_kwargs: Any) -> Any:
+            raise RuntimeError("interrupted before settlement")
+
+        with monkeypatch.context() as stop:
+            stop.setattr(ws.sessions, "accept_composition_proposal", interrupted)
+            assert _accept(ws, proposal, client=ws.quiet_client).status_code == 500
+        changed = _graph(ws)[1]
+        _install_later_build(monkeypatch)
+        monkeypatch.setattr("elspeth.web.sessions.routes.composer.proposals.execute_tool", None)
+        accepted = _accept(ws, proposal)
+        assert accepted.status_code == 200, accepted.text
+        assert _graph(ws)[1] == changed
+
+
+@pytest.mark.asyncio
+async def test_a_later_version_accepts_a_staged_pipeline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A pipeline is stored whole after preparation, and the stored pipeline is what binds its acceptance."""
+    async with _workspace(tmp_path, monkeypatch) as ws:
+        _result, proposal = await _staged(ws, "set_pipeline")
+        _install_later_build(monkeypatch)
+        accepted = _accept(ws, proposal)
+        assert accepted.status_code == 200, accepted.text
+
+
+@pytest.mark.asyncio
+async def test_a_later_version_recovers_an_interrupted_pipeline_settlement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async with _workspace(tmp_path, monkeypatch) as ws, _interrupted_settlement(ws, monkeypatch) as (proposal, executions):
+        _install_later_build(monkeypatch)
+        recovered = _accept(ws, proposal)
+        assert recovered.status_code == 200, recovered.text
+        assert executions == ["set_pipeline"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tool_name", ["set_metadata", "update_blob", "set_pipeline"])
 @pytest.mark.parametrize("change", ["admission-absent", "arguments", "base"])
@@ -507,7 +636,9 @@ async def test_acceptance_refuses_a_proposal_detached_from_its_creation(
     async with _workspace(tmp_path, monkeypatch) as ws:
         _result, proposal = await _staged(ws, tool_name)
         if change == "admission-absent":
-            _rewrite_creation(ws, proposal, lambda payload: payload.pop("admission"))
+            _rewrite_creation(
+                ws, proposal, lambda payload: payload.pop("admission_reference" if tool_name == "set_pipeline" else "admission")
+            )
         else:
             values: dict[str, Any] = {"base_state_id": None}
             if change == "arguments":
@@ -548,6 +679,23 @@ async def test_acceptance_records_the_operation_it_ran(tmp_path: Path, monkeypat
         assert accepted.scope.policy_hash != created.scope.policy_hash
         listed = ws.client.get(f"/api/sessions/{ws.session.id}/proposal-events").json()
         assert all("admission" not in event["payload"] for event in listed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["set_metadata", "update_blob", "set_pipeline"])
+async def test_only_a_record_with_the_complete_arguments_keeps_their_hash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool_name: str
+) -> None:
+    """The ordinary records of a call refer to its operation; an ordinary proposal's row stores the arguments themselves."""
+    async with _workspace(tmp_path, monkeypatch) as ws:
+        result, proposal = await _staged(ws, tool_name)
+        admission = _admission(result, "call_staged")
+        assert admission is not None
+        assert _accept(ws, proposal).status_code == 200
+        ordinary = [] if tool_name == "set_pipeline" else ["proposal_events.payload"] * 2
+        # A pipeline named by path needs no preparation, so its acceptance admits the same arguments again.
+        private = [DIAGNOSTIC_EVIDENCE_KIND] * (2 if tool_name == "set_pipeline" else 1)
+        assert _derived_from_the_arguments(ws.sessions._engine, ws.session.id, admission) == [*private, *ordinary]
 
 
 @pytest.mark.asyncio
@@ -614,17 +762,18 @@ async def test_pipeline_acceptance_binds_the_operation_it_ran(tmp_path: Path, mo
         _actor, payload = _event(ws, proposal, "proposal.accepted")
         _message_id, envelope = _executed_dispatch(ws, proposal)
         invocation = envelope["invocation"]
-        assert invocation["admission_hash"] is not None
-        assert payload["dispatch"]["admission_hash"] == invocation["admission_hash"]
-        executed = AdmittedOperation.from_record(
-            invocation["admission_canonical"],
-            invocation["admission_hash"],
-            tool_name="set_pipeline",
-        )
-        # The executor admits the prepared pipeline, so only the owner and the base must agree with the staging call.
-        created = _stored(_event(ws, proposal, "proposal.created")[1])
-        assert executed.scope.subject_hash == created.scope.subject_hash
-        assert executed.scope.content_hash == created.scope.content_hash
+        assert payload["dispatch"]["admission_reference"] == invocation["admission_reference"]
+        # The acceptance is its own admitted attempt. The executor admits the prepared pipeline.
+        created = _event(ws, proposal, "proposal.created")[1]["admission_reference"]
+        assert invocation["admission_reference"] != created
+        recorded = {
+            item.admission.reference: item.admission.scope
+            for item in _authoring_evidence(ws.sessions._engine, ws.session.id, proposal.tool_call_id)
+            if item.admission is not None
+        }
+        assert recorded.keys() == {created, invocation["admission_reference"]}
+        staged, executed = recorded[created], recorded[invocation["admission_reference"]]
+        assert (executed.subject_hash, executed.content_hash) == (staged.subject_hash, staged.content_hash)
 
 
 @pytest.mark.asyncio
@@ -637,24 +786,24 @@ async def test_interrupted_pipeline_settlement_recovers_without_running_again(tm
         assert replayed.status_code == 200, replayed.text
         assert executions == ["set_pipeline"]
         _actor, payload = _event(ws, proposal, "proposal.accepted")
-        assert payload["dispatch"]["admission_hash"] == envelope["invocation"]["admission_hash"]
+        assert payload["dispatch"]["admission_reference"] == envelope["invocation"]["admission_reference"]
         assert _executed_dispatch(ws, proposal)[1] == envelope
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["absent", "another-session", "another-base", "other-arguments"])
+@pytest.mark.parametrize("change", ["no-operation", "another-base", "another-result"])
 async def test_recovery_refuses_a_substituted_execution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str) -> None:
     async with _workspace(tmp_path, monkeypatch) as ws, _interrupted_settlement(ws, monkeypatch) as (proposal, executions):
         message_id, envelope = _executed_dispatch(ws, proposal)
         invocation = envelope["invocation"]
-        operation = AdmittedOperation.from_record(
-            invocation["admission_canonical"],
-            invocation["admission_hash"],
-            tool_name="set_pipeline",
-        )
-        substitute = None if change == "absent" else _CREATION_CHANGES[change](operation)
-        invocation["admission_canonical"] = substitute.canonical if substitute is not None else None
-        invocation["admission_hash"] = substitute.digest if substitute is not None else None
+        if change == "no-operation":
+            invocation["admission_reference"] = None
+        elif change == "another-base":
+            invocation["version_before"] += 1
+        else:
+            invocation["result_canonical"], invocation["result_hash"] = canonical_json_and_hash(
+                {**json.loads(invocation["result_canonical"]), "pipeline_content_hash": "0" * 64}
+            )
         with ws.sessions._engine.begin() as conn:
             conn.execute(update(chat_messages_table).where(chat_messages_table.c.id == message_id).values(tool_calls=[envelope]))
         before = _graph(ws)

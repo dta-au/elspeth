@@ -473,7 +473,7 @@ async def test_create_composition_proposal_writes_created_event(service) -> None
         "base_state_id": None,
     }
     assert is_lower_sha256_hex(payload["private_arguments_hash"])
-    assert set(payload["admission"]) == {"canonical", "hash"}
+    assert set(payload["admission"]) == {"reference", "canonical", "hash"}
 
 
 @pytest.mark.asyncio
@@ -572,7 +572,7 @@ async def test_create_pipeline_proposal_writes_closed_bound_creation_event_and_r
         "provenance_hash",
         "audit_payload_hash",
         "composer_operation",
-        "admission",
+        "admission_reference",
         "candidate_evidence_id",
     }
     assert events[0].payload["schema"] == "pipeline_proposal_created.v4"
@@ -899,7 +899,7 @@ async def test_authoritative_pipeline_reload_admits_only_current_owned_state_sha
         )
         row.update(id=str(proposal_id), session_id=str(session_id), audit_event_id=str(event_id))
         event.update(id=str(event_id), session_id=str(session_id), proposal_id=str(proposal_id))
-        event["payload"]["admission"] = staged_admission("set_pipeline", pipeline, session_id=session_id).to_record()
+        event["payload"]["admission_reference"] = staged_admission("set_pipeline", pipeline, session_id=session_id).reference
         if stored_shape == "missing-edge-label":
             # Keep the fixture's bindings consistent so reload exercises shape admission.
             stored = row["arguments_json"]

@@ -10,7 +10,7 @@ from uuid import UUID
 
 from pydantic import JsonValue, ValidationError
 
-from elspeth.contracts.composer_admission import AdmissionRecord, AdmittedOperation
+from elspeth.contracts.composer_admission import AdmissionRecord, AdmittedOperation, require_admission_reference, session_admission_subject
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
@@ -47,7 +47,7 @@ _PIPELINE_CREATED_FIELDS = frozenset(
         "provenance_hash",
         "audit_payload_hash",
         "composer_operation",
-        "admission",
+        "admission_reference",
         "candidate_evidence_id",
     }
 )
@@ -81,23 +81,23 @@ def _tool_proposal_created_payload(
     }
 
 
-def _pipeline_creation_admission(
-    record: JsonValue | AdmissionRecord, *, session_id: UUID, candidate_evidence_id: str | None, base: AbsentBase | PresentBase
-) -> AdmittedOperation:
-    """Verify the admission a pipeline proposal was created with, on write and on every read.
+def _pipeline_creation_reference(
+    operation: AdmittedOperation, *, session_id: UUID, candidate_evidence_id: str | None, base: AbsentBase | PresentBase
+) -> str:
+    """Verify the admission a pipeline proposal is created with, and return the name its event stores.
 
     The planner admits its terminal call and names the candidate it judged;
-    a freeform call admits ``set_pipeline``. Both hash what the model sent.
-    The stored pipeline follows preparation, so it has its own binding.
+    a freeform call admits ``set_pipeline``. Both cover what the model sent,
+    which the row does not hold: the stored pipeline follows preparation and
+    has its own binding.
     """
-    operation = AdmittedOperation.from_session_record(
-        record,
-        tool_name="set_pipeline" if candidate_evidence_id is None else "emit_pipeline_proposal",
-        session_id=str(session_id),
-    )
+    if operation.tool_name != ("set_pipeline" if candidate_evidence_id is None else "emit_pipeline_proposal"):
+        raise AuditIntegrityError("pipeline proposal admission names another tool")
+    if operation.scope.subject_hash != session_admission_subject(str(session_id)):
+        raise AuditIntegrityError("pipeline proposal admission names another session")
     if type(base) is PresentBase and operation.scope.content_hash != base.composition_content_hash:
         raise AuditIntegrityError("pipeline proposal admission names another base")
-    return operation
+    return operation.reference
 
 
 def _pipeline_private_arguments_hash(arguments: Mapping[str, Any]) -> str:
@@ -298,9 +298,7 @@ def _restore_authoritative_pipeline_proposal(
         proposal=proposal,
         creation_event_id=creation_event.id,
         custody_result=payload["custody_result"],
-        admission=_pipeline_creation_admission(
-            payload["admission"], session_id=row.session_id, candidate_evidence_id=payload["candidate_evidence_id"], base=base
-        ),
+        admission_reference=require_admission_reference(payload["admission_reference"]),
         candidate_evidence_id=payload["candidate_evidence_id"],
         composer_operation=binding,
         creation_actor=creation_event.actor,
@@ -346,7 +344,7 @@ def _classify_authoritative_composition_proposal(
         row=row,
         creation_event=creation_event,
     )
-    return AuthoritativeCompositionProposal(row=pipeline.row, pipeline=pipeline, admission=pipeline.admission)
+    return AuthoritativeCompositionProposal(row=pipeline.row, pipeline=pipeline, admission=None)
 
 
 def _pipeline_public_metadata(

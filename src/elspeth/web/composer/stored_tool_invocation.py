@@ -11,7 +11,7 @@ from uuid import UUID
 
 from pydantic import JsonValue
 
-from elspeth.contracts.composer_admission import AdmittedOperation
+from elspeth.contracts.composer_admission import require_admission_reference
 from elspeth.contracts.composer_audit import (
     ComposerToolInvocation,
     ComposerToolStatus,
@@ -34,8 +34,7 @@ class EarlierReleaseStoredToolInvocationError(EarlierReleaseStoredDataError):
 
 
 class _StoredToolInvocationWire(TypedDict):
-    admission_canonical: str | None
-    admission_hash: str | None
+    admission_reference: str | None
     tool_call_id: str
     tool_name: str
     arguments_canonical: str
@@ -133,24 +132,18 @@ def require_readable_stored_tool_invocations(messages: Iterable[ChatMessageRecor
                 StoredToolInvocation.from_envelope(envelope)
 
 
-def _verified_admission(
-    canonical: str | None, digest: str | None, *, tool_name: str, version_before: int, status: ComposerToolStatus
-) -> AdmittedOperation | None:
-    """Check the stored operation against the call that carries it.
+def _verified_reference(reference: str | None, status: ComposerToolStatus) -> str | None:
+    """Require the name of the admitted operation on every call that was admitted.
 
     A call that succeeded was admitted. Only a call refused before its
     arguments were bound, or one that never completed, has no operation.
+    The private evidence of the call describes the operation this names.
     """
-    if canonical is None and digest is None:
-        if status is ComposerToolStatus.SUCCESS:
-            raise AuditIntegrityError("A successful tool call has no admitted operation")
-        return None
-    if canonical is None or digest is None:
-        raise AuditIntegrityError("Tool admission evidence is incomplete")
-    operation = AdmittedOperation.from_record(canonical, digest, tool_name=tool_name)
-    if operation.scope.version != version_before:
-        raise AuditIntegrityError("Tool admission names another input revision")
-    return operation
+    if reference is not None:
+        return require_admission_reference(reference)
+    if status is ComposerToolStatus.SUCCESS:
+        raise AuditIntegrityError("A successful tool call has no admitted operation")
+    return None
 
 
 @final
@@ -181,7 +174,7 @@ class StoredToolInvocation:
     wire_conformant: bool | None
     session_id: str | None
     variants: PublicResultVariants
-    admission: AdmittedOperation | None
+    admission_reference: str | None
     staged_proposal_id: str | None
 
     @property
@@ -208,13 +201,7 @@ class StoredToolInvocation:
         arguments_hash = _hash(arguments_canonical)
         authority_hash = _hash(authority_arguments_canonical) if authority_arguments_canonical is not None else None
         return cls(
-            admission=_verified_admission(
-                operation.canonical if operation is not None else None,
-                operation.digest if operation is not None else None,
-                tool_name=invocation.tool_name,
-                version_before=invocation.version_before,
-                status=invocation.status,
-            ),
+            admission_reference=_verified_reference(operation.reference if operation is not None else None, invocation.status),
             staged_proposal_id=invocation.staged_proposal_id,
             tool_call_id=invocation.tool_call_id,
             tool_name=invocation.tool_name,
@@ -243,14 +230,13 @@ class StoredToolInvocation:
 
     @classmethod
     def from_envelope(cls, envelope: object) -> StoredToolInvocation:
-        """Verify the receipt. A fork keeps the original session's receipts, so the subject is not compared here."""
+        """Verify the receipt. A fork keeps the original session's receipts and the references in them."""
         return _parse_fields(_invocation_fields(envelope), source="stored")
 
     def to_envelope(self) -> StoredToolInvocationEnvelope:
         """Serialize the current public wire shape for chat storage."""
         payload: _StoredToolInvocationWire = {
-            "admission_canonical": self.admission.canonical if self.admission is not None else None,
-            "admission_hash": self.admission.digest if self.admission is not None else None,
+            "admission_reference": self.admission_reference,
             "tool_call_id": self.tool_call_id,
             "tool_name": self.tool_name,
             "arguments_canonical": self.arguments_canonical,
@@ -288,7 +274,7 @@ def project_tool_invocation_listing(envelope: dict[str, JsonValue], rendered_res
     """Serialize the listing's detached, admitted invocation with stored hash references."""
     payload = envelope["invocation"]
     assert type(payload) is dict
-    del payload["admission_canonical"], payload["admission_hash"]
+    del payload["admission_reference"]
     if "staged_proposal_id" in payload:
         del payload["staged_proposal_id"]
     payload["result_canonical"] = rendered_result
@@ -368,8 +354,7 @@ def _parse_fields(payload: Mapping[str, JsonValue], *, source: Literal["stored",
             "arguments_hash",
             "result_hash",
             "authority_arguments_hash",
-            "admission_canonical",
-            "admission_hash",
+            "admission_reference",
             "staged_proposal_id",
         )
     else:
@@ -424,24 +409,16 @@ def _parse_fields(payload: Mapping[str, JsonValue], *, source: Literal["stored",
             finished_at=required("finished_at", str),
             latency_ms=required("latency_ms", int),
         )
-    if "admission_canonical" not in payload and "admission_hash" not in payload:
+    if "admission_reference" not in payload:
         raise EarlierReleaseStoredToolInvocationError
-    tool_name = required("tool_name", str)
-    version_before = required("version_before", int)
-    admission = _verified_admission(
-        nullable("admission_canonical", str),
-        nullable("admission_hash", str),
-        tool_name=tool_name,
-        version_before=version_before,
-        status=status,
-    )
+    admission_reference = _verified_reference(nullable("admission_reference", str), status)
     staged_proposal_id = required("staged_proposal_id", str) if "staged_proposal_id" in payload else None
     require_staged_proposal(staged_proposal_id, status)
     return StoredToolInvocation(
-        admission=admission,
+        admission_reference=admission_reference,
         staged_proposal_id=staged_proposal_id,
         tool_call_id=required("tool_call_id", str),
-        tool_name=tool_name,
+        tool_name=required("tool_name", str),
         arguments_canonical=arguments,
         arguments_hash=arguments_hash,
         result_canonical=result,
@@ -449,7 +426,7 @@ def _parse_fields(payload: Mapping[str, JsonValue], *, source: Literal["stored",
         status=status,
         error_class=error_class,
         error_message=error_message,
-        version_before=version_before,
+        version_before=required("version_before", int),
         version_after=nullable("version_after", int),
         started_at=required("started_at", str),
         finished_at=required("finished_at", str),

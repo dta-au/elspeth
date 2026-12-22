@@ -1,11 +1,11 @@
 """Private evidence retains authored meaning without credential/raw fallback."""
 
 import json
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 import pytest
 
-from elspeth.contracts.composer_admission import AdmissionScope, AdmittedOperation
+from elspeth.contracts.composer_admission import AdmissionEvidence, AdmissionScope, AdmittedOperation
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json, stable_hash
 from elspeth.web.composer.diagnostic_evidence import (
@@ -40,7 +40,7 @@ def _operation(tool: str = "add_node") -> AdmittedOperation:
 
 
 @pytest.mark.parametrize("admitted", [True, False])
-def test_private_admission_does_not_depend_on_retaining_original_bytes(admitted: bool) -> None:
+def test_private_admission_keeps_no_arguments_hash_beside_filtered_arguments(admitted: bool) -> None:
     operation = _operation() if admitted else None
     evidence = build({"api_key": "private-value"}, wire='{"api_key":"private-value"}', admission=operation)
     envelope = evidence.to_envelope()
@@ -49,8 +49,31 @@ def test_private_admission_does_not_depend_on_retaining_original_bytes(admitted:
     assert evidence.wire_arguments.disposition == "unavailable"
     payload = envelope["evidence"]
     assert payload["schema_version"] == "composer.private-tool-evidence.v2"
-    assert payload["admission_hash"] == (operation.digest if admitted else None)
+    if operation is None:
+        assert payload["admission"] is None
+    else:
+        assert payload["admission"] == {"reference": operation.reference, "arguments_hash": None, "scope": asdict(operation.scope)}
+        assert operation.arguments_hash not in json.dumps(envelope) and operation.digest not in json.dumps(envelope)
     assert ComposerDiagnosticEvidence.from_envelope(envelope, expected_session_id="session-a") == evidence
+
+
+def test_private_admission_keeps_the_arguments_hash_beside_complete_arguments() -> None:
+    operation = _operation()
+    evidence = build({"name": "kept"}, admission=operation)
+    assert evidence.arguments.disposition == "retained"
+    assert evidence.admission == AdmissionEvidence(operation.reference, operation.arguments_hash, operation.scope)
+    assert ComposerDiagnosticEvidence.from_envelope(evidence.to_envelope(), expected_session_id="session-a") == evidence
+
+
+def test_private_evidence_refuses_an_arguments_hash_that_does_not_match_what_it_keeps() -> None:
+    operation = _operation()
+    complete = AdmissionEvidence(operation.reference, operation.arguments_hash, operation.scope)
+    for evidence, admission in (
+        (build({"api_key": "private-value"}, admission=operation), complete),
+        (build({"name": "kept"}, admission=operation), replace(complete, arguments_hash=None)),
+    ):
+        with pytest.raises(AuditIntegrityError, match="does not match the arguments"):
+            replace(evidence, admission=admission)
 
 
 @pytest.mark.parametrize("change", ["old", "missing", "malformed", "type"])
@@ -59,13 +82,13 @@ def test_private_evidence_refuses_an_unreadable_admission_after_rehash(change: s
     payload = envelope["evidence"]
     if change == "old":
         payload["schema_version"] = "composer.private-tool-evidence.v1"
-        del payload["admission_hash"]
+        del payload["admission"]
     elif change == "missing":
-        del payload["admission_hash"]
+        del payload["admission"]
     elif change == "malformed":
-        payload["admission_hash"] = payload["admission_hash"].upper()
+        payload["admission"]["reference"] = payload["admission"]["reference"].upper()
     else:
-        payload["admission_hash"] = 1
+        payload["admission"] = 1
     envelope["evidence_sha256"] = stable_hash(payload)
     with pytest.raises(AuditIntegrityError):
         ComposerDiagnosticEvidence.from_envelope(envelope, expected_session_id="session-a")

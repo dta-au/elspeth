@@ -87,8 +87,8 @@ database contract. The 0.8.21 candidate expects `SESSION_SCHEMA_EPOCH=84`
 and `SQLITE_SCHEMA_EPOCH=54`. Confirm both against the deployed service's
 live schema constants before a fresh installation.
 
-Sessions epoch 84 records the identity of each admitted Composer operation
-separately from the arguments received. Epoch 83 records the tools required
+Sessions epoch 84 records the operation that every completed web Composer
+tool call was admitted as. Epoch 83 records the tools required
 by each post-call hint and omits hints from source and sink inventories.
 Epoch 82 records shared pipeline
 imports, their files and publication attempts. It retains the Composer tool

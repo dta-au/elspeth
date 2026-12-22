@@ -55,7 +55,7 @@ class PipelineDispatchAuditPayload(TypedDict):
     status: str
     arguments_hash: str
     result_hash: str
-    admission_hash: str
+    admission_reference: str
 
 
 CanonicalValidationCode = Literal[

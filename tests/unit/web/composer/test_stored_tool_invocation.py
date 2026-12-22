@@ -52,44 +52,37 @@ def test_admission_is_verified_and_never_displayed() -> None:
     content, stored = redacted_tool_invocation_content_and_record(invocation)
     envelope = json.loads(json.dumps(stored.to_envelope()))
     assert StoredToolInvocation.from_envelope(envelope) == stored
-    assert stored.admission == operation
+    assert stored.admission_reference == operation.reference
     project_tool_invocation_listing(envelope, content)
     assert ListedToolInvocation.from_envelope(envelope).tool_call_id == _CALL_ID
     assert "admission_" not in json.dumps(envelope)
-    assert operation.digest not in content and operation.scope.subject_hash not in content
-    object.__setattr__(operation, "digest", "0" * 64)
-    with pytest.raises(AuditIntegrityError):
-        redacted_tool_invocation_content_and_record(invocation)
+    assert operation.reference not in content
 
 
-@pytest.mark.parametrize("change", ["old", "partial", "mixed", "drop", "revision", "tool", "bytes"])
+def test_the_stored_call_refers_to_its_operation_without_describing_the_arguments() -> None:
+    operation = _operation(str(uuid4()))
+    content, envelope = redacted_tool_invocation_content_and_envelope(_admitted_dispatch(operation))
+    record = json.dumps([content, envelope])
+    assert operation.reference in record
+    for derived in (operation.arguments_hash, operation.digest, operation.scope.content_hash, operation.scope.subject_hash):
+        assert derived not in record
+
+
+@pytest.mark.parametrize("change", ["old", "drop", "type", "malformed"])
 def test_listing_rejects_changed_admission_evidence(change: str) -> None:
     operation = _operation(str(uuid4()))
     content, original = redacted_tool_invocation_content_and_envelope(_admitted_dispatch(operation))
     envelope = json.loads(json.dumps(original))
     payload = envelope["invocation"]
-    assert payload["admission_hash"] == operation.digest and payload["admission_canonical"] == operation.canonical
+    assert payload["admission_reference"] == operation.reference
     assert _listing(content, envelope) == ("applied", 2)
     if change == "old":
-        del payload["admission_hash"], payload["admission_canonical"]
+        del payload["admission_reference"]
         with pytest.raises(EarlierReleaseStoredToolInvocationError):
             _listing(content, envelope)
         return
-    if change == "partial":
-        del payload["admission_hash"]
-    elif change == "mixed":
-        payload["admission_canonical"] = None
-    elif change == "drop":
-        # A successful call always has an operation, so its absence is not a legitimate null.
-        payload.update(admission_canonical=None, admission_hash=None)
-    elif change == "revision":
-        other = replace(operation, scope=replace(operation.scope, version=2))
-        payload.update(admission_canonical=other.canonical, admission_hash=other.digest)
-    elif change == "tool":
-        other = replace(operation, tool_name="set_metadata")
-        payload.update(admission_canonical=other.canonical, admission_hash=other.digest)
-    else:
-        payload["admission_canonical"] += " "
+    # A successful call always has an operation, so its absence is not a legitimate null.
+    payload["admission_reference"] = {"drop": None, "type": 1, "malformed": operation.digest}[change]
     with pytest.raises(AuditIntegrityError):
         _listing(content, envelope)
 
@@ -121,9 +114,7 @@ def _binding(_content: str, envelope: dict[str, object]) -> object:
 
 
 def _recovery(_content: str, envelope: dict[str, object]) -> object:
-    recovered = _pipeline_dispatch_recovery_from_envelope(
-        json.loads(json.dumps(envelope)), session_id=str(uuid4()), expected_tool_call_id=_CALL_ID
-    )
+    recovered = _pipeline_dispatch_recovery_from_envelope(json.loads(json.dumps(envelope)), expected_tool_call_id=_CALL_ID)
     assert recovered is not None and recovered.binding.tool_call_id == _CALL_ID
     return recovered.executor_content_hash
 
@@ -214,11 +205,7 @@ _SUBSTITUTION_VARIANT = {"display_result_variant": "substitution"}
 
 def _bind_admission(payload: dict[str, object]) -> None:
     """Give a completed call its operation. Other calls may have none."""
-    payload.update(
-        stored_admission(str(payload["tool_name"]))
-        if payload["status"] == "success"
-        else {"admission_canonical": None, "admission_hash": None}
-    )
+    payload.update(stored_admission(str(payload["tool_name"])) if payload["status"] == "success" else {"admission_reference": None})
 
 
 EARLIER_RELEASE_INVOCATION_SHAPES = (
@@ -407,8 +394,7 @@ def test_storage_refuses_inconsistent_authority_or_listing_references(key: str, 
         ("latency_ms", None),
         ("finished_at", 5),
         ("actor", None),
-        ("admission_canonical", None),
-        ("admission_hash", None),
+        ("admission_reference", None),
     ],
 )
 def test_listed_invocation_keeps_stored_references_separate_from_rendered_bytes(key: str, replacement: object) -> None:

@@ -6,7 +6,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel
-from rfc8785 import CanonicalizationError
+from rfc8785 import CanonicalizationError, FloatDomainError, IntegerDomainError
 
 from elspeth.contracts.composer_admission import AdmissionScope, AdmittedOperation, require_same_change
 from elspeth.contracts.errors import FrameworkBugError
@@ -18,6 +18,10 @@ if TYPE_CHECKING:
     from elspeth.web.composer.tools.admitted_arguments import AdmittedArguments
     from elspeth.web.composer.tools.binding import BoundToolCall
     from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+
+
+class EarlierVersionOperationError(Exception):
+    """The recorded change is intact, but this version reads its stored arguments differently."""
 
 
 def require_accepted_change(expected: AdmittedOperation, actual: AdmittedOperation) -> None:
@@ -175,18 +179,27 @@ class AdmissionCapture:
         self._claim()
         try:
             arguments_hash = stable_hash(arguments.to_dict())
+        except (IntegerDomainError, FloatDomainError) as exc:
+            raise self._not_canonical("numbers that JSON can represent exactly", exc) from exc
         except CanonicalizationError as exc:
-            raise ToolArgumentError(
-                argument=f"{self.tool_name} arguments",
-                expected="valid UTF-8 text",
-                actual_type=type(exc).__name__,
-                code="argument_canonicalization_failed",
-            ) from exc
+            raise self._not_canonical("valid UTF-8 text", exc) from exc
         self._operation = AdmittedOperation(self.tool_name, arguments_hash, self.scope)
         self._admitted_arguments = arguments
         if self._expected is not None:
-            require_accepted_change(self._expected, self._operation)
+            # The owner verified the stored arguments. A different meaning alone comes from a
+            # changed argument model; any other difference is an integrity failure.
+            require_accepted_change(self._expected, replace(self._operation, arguments_hash=self._expected.arguments_hash))
+            if arguments_hash != self._expected.arguments_hash:
+                raise EarlierVersionOperationError
         return self._operation
+
+    def _not_canonical(self, expected: str, error: CanonicalizationError) -> ToolArgumentError:
+        return ToolArgumentError(
+            argument=f"{self.tool_name} arguments",
+            expected=expected,
+            actual_type=type(error).__name__,
+            code="argument_canonicalization_failed",
+        )
 
 
 def admit_intercepted(admission: AdmissionCapture, model: BaseModel) -> AdmittedOperation:

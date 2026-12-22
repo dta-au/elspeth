@@ -128,7 +128,7 @@ async def seed_planner_effect_receipts(
                         origin.binding,
                         tool_call_id=call_id,
                         tool_name=tool_name,
-                        admission_hash=admission.digest,
+                        admission_reference=admission.reference,
                         candidate_evidence_id=evidence_id,
                     )
                 ),
@@ -287,7 +287,7 @@ async def assert_effect_receipts(
         if candidate_evidence_id is not None:
             assert receipt["candidate_evidence_id"] == candidate_evidence_id
         assert len(receipt["arguments_hash"]) == 64
-        assert len(receipt["admission_hash"]) == 64
+        assert str(UUID(receipt["admission_reference"])) == receipt["admission_reference"]
         snapshot = {
             "blob_id": resource.blob_id,
             "content_hash": sha256(resource.content).hexdigest(),

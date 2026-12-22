@@ -302,7 +302,7 @@ class _SessionComposerMutations:
             proposal=proposal,
             creation_event_id=UUID(event_id),
             custody_result=plan.custody_result,
-            admission=plan.admission,
+            admission_reference=plan.admission.reference,
             candidate_evidence_id=plan.candidate_evidence_id,
         )
         return replace(record, pipeline_metadata=_pipeline_public_metadata(authority))
@@ -477,7 +477,7 @@ class _SessionComposerMutations:
             row=_proposal_record_from_row(proposal_row),
             creation_event=_proposal_event_record_from_row(creation_rows[0]),
         )
-        if authority.pipeline is not None:
+        if authority.admission is None:
             raise ValueError("Canonical pipeline proposals require the pipeline settlement authority")
         if authority.row.status != "pending":
             raise ProposalStateConflictError(f"Proposal {proposal_id} must be pending to commit; got {authority.row.status!r}")

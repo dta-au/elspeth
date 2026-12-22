@@ -8877,7 +8877,6 @@ class SessionServiceImpl:
             for envelope in row.tool_calls:
                 recovery = _pipeline_dispatch_recovery_from_envelope(
                     envelope,
-                    session_id=sid,
                     expected_tool_call_id=authority.row.tool_call_id,
                 )
                 if recovery is None:

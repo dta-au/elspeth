@@ -703,13 +703,13 @@ async def test_received_and_accepted_one_shot_candidates_settle_in_actual_planne
     assert len(received) == 3
     requests = [item for item in evidence if item.status == "provider_request"]
     assert len(requests) == len(recorder.llm_calls) == 2
-    assert all(item.admission_hash is None for item in (*requests, *received))
+    assert all(item.admission is None for item in (*requests, *received))
     for request, call in zip(requests, recorder.llm_calls, strict=True):
         assert request.arguments.content == call.private_request.canonical
     evidence = [item for item in evidence if item.status not in {"received_response", "provider_request"}]
     assert [item.status for item in evidence] == ["received_not_dispatched", "accepted"]
-    assert evidence[0].admission_hash is None
-    assert evidence[1].admission_hash == recorder.private_candidates[1].admission.digest
+    assert evidence[0].admission is None
+    assert evidence[1].admission.reference == recorder.private_candidates[1].admission.reference
     assert all(type(item.status) is str for item in evidence)
     assert all(item.authority_arguments is not None for item in evidence)
     assert all(item.wire_arguments.disposition == "retained" for item in evidence)
@@ -767,11 +767,11 @@ async def test_rejected_and_interrupted_one_shot_candidates_settle_in_actual_pla
     candidates = recorder.private_candidates
     stored = [by_identity[candidate.evidence_id] for candidate in candidates]
     assert [item.status for item in stored] == ["rejected", "rejected", "arg_error", "candidate_evaluation_started"]
-    assert [item.admission_hash for item in stored] == [
-        candidate.admission.digest if candidate.admission is not None else None for candidate in candidates
+    assert [item.admission.reference if item.admission is not None else None for item in stored] == [
+        candidate.admission.reference if candidate.admission is not None else None for candidate in candidates
     ]
-    assert stored[0].admission_hash is None
-    assert stored[1].admission_hash is not None and stored[3].admission_hash is not None
+    assert stored[0].admission is None
+    assert stored[1].admission is not None and stored[3].admission is not None
     assert all(type(item.status) is str for item in stored)
     assert [item.result.disposition for item in stored] == ["retained", "retained", "retained", "not_returned"]
     assert [item.result.content for item in stored] == [candidate.result_canonical for candidate in candidates]

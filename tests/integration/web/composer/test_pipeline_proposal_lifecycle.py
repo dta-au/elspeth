@@ -1104,8 +1104,7 @@ def test_pipeline_dispatch_binding_round_trips_reserved_mapping(
     authority_arguments_hash = hashlib.sha256(authority_arguments_canonical.encode("utf-8")).hexdigest()
     result_hash = hashlib.sha256(result_canonical.encode("utf-8")).hexdigest()
     invocation: dict[str, object] = {
-        "admission_canonical": admission.canonical,
-        "admission_hash": admission.digest,
+        "admission_reference": admission.reference,
         "tool_call_id": "reserved-mapping-call",
         "tool_name": "set_pipeline",
         "status": ComposerToolStatus.SUCCESS.value,
@@ -1134,7 +1133,7 @@ def test_pipeline_dispatch_binding_round_trips_reserved_mapping(
 
     binding = PipelineDispatchAuditBinding.from_persisted_envelope(envelope)
 
-    assert binding.admission_hash == admission.digest
+    assert binding.admission_reference == admission.reference
     assert binding.tool_call_id == "reserved-mapping-call"
     assert binding.tool_name == "set_pipeline"
     assert binding.status is ComposerToolStatus.SUCCESS
@@ -1202,7 +1201,7 @@ async def test_settlement_refuses_pre_upgrade_hash_for_reserved_mapping(service:
         status=ComposerToolStatus.SUCCESS,
         arguments_hash=pre_upgrade_hash,
         result_hash="a" * 64,
-        admission_hash="c" * 64,
+        admission_reference="00000000-0000-4000-8000-000000000000",
     )
 
     with pytest.raises(AuditIntegrityError, match="arguments do not match"):
@@ -1604,9 +1603,9 @@ def test_dispatch_binding_is_closed_and_success_only() -> None:
         status=ComposerToolStatus.SUCCESS,
         arguments_hash="a" * 64,
         result_hash="b" * 64,
-        admission_hash="c" * 64,
+        admission_reference="00000000-0000-4000-8000-000000000000",
     )
-    assert set(binding.to_dict()) == {"tool_call_id", "tool_name", "status", "arguments_hash", "result_hash", "admission_hash"}
+    assert set(binding.to_dict()) == {"tool_call_id", "tool_name", "status", "arguments_hash", "result_hash", "admission_reference"}
     with pytest.raises((TypeError, ValueError, AuditIntegrityError)):
         PipelineDispatchAuditBinding(
             tool_call_id="call",
@@ -1614,7 +1613,7 @@ def test_dispatch_binding_is_closed_and_success_only() -> None:
             status=ComposerToolStatus.PLUGIN_CRASH,
             arguments_hash="a" * 64,
             result_hash="b" * 64,
-            admission_hash="c" * 64,
+            admission_reference="00000000-0000-4000-8000-000000000000",
         )
 
 

@@ -12,7 +12,6 @@ from uuid import UUID
 from pydantic import JsonValue, ValidationError
 from sqlalchemy import Connection, func, select
 
-from elspeth.contracts.composer_admission import AdmissionRecord
 from elspeth.contracts.composer_audit import ComposerToolStatus, PipelineDispatchAuditPayload
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
@@ -20,7 +19,7 @@ from elspeth.contracts.hashing import canonical_json, is_lower_sha256_hex, stabl
 from elspeth.contracts.literal_values import literal_values
 from elspeth.web.compartments import is_compartment_id
 from elspeth.web.composer.authority_hashing import composer_authority_hash
-from elspeth.web.composer.pipeline_commit import PipelineDispatchAuditBinding, executed_admission
+from elspeth.web.composer.pipeline_commit import PipelineDispatchAuditBinding
 from elspeth.web.composer.pipeline_planner import PipelinePlanResult
 from elspeth.web.composer.pipeline_proposal import (
     composition_content_hash,
@@ -53,7 +52,7 @@ from elspeth.web.sessions.proposal_decoder import (
     _pipeline_audit_payload_hash as _pipeline_audit_payload_hash,
 )
 from elspeth.web.sessions.proposal_decoder import (
-    _pipeline_creation_admission as _pipeline_creation_admission,
+    _pipeline_creation_reference as _pipeline_creation_reference,
 )
 from elspeth.web.sessions.proposal_decoder import (
     _pipeline_private_arguments_hash as _pipeline_private_arguments_hash,
@@ -145,7 +144,7 @@ class _PipelineCreatedEventPayload(TypedDict):
     provenance_hash: str
     audit_payload_hash: str
     composer_operation: dict[str, str | int] | None
-    admission: AdmissionRecord
+    admission_reference: str
     candidate_evidence_id: str | None
 
 
@@ -190,13 +189,13 @@ def _pipeline_created_payload(
     tool_arguments_hash = composer_authority_hash(proposal.pipeline)
     if plan.admission is None:
         raise AuditIntegrityError("pipeline proposal creation requires the admission of its call")
-    admission = _pipeline_creation_admission(
-        plan.admission.to_record(), session_id=session_id, candidate_evidence_id=plan.candidate_evidence_id, base=proposal.base
+    reference = _pipeline_creation_reference(
+        plan.admission, session_id=session_id, candidate_evidence_id=plan.candidate_evidence_id, base=proposal.base
     )
     payload: _PipelineCreatedEventPayload = {
         "schema": _PIPELINE_CREATED_SCHEMA,
         "composer_operation": None,
-        "admission": admission.to_record(),
+        "admission_reference": reference,
         "candidate_evidence_id": plan.candidate_evidence_id,
         "tool_call_id": plan.tool_call_id,
         "tool_name": "set_pipeline",
@@ -405,7 +404,6 @@ def _persisted_pipeline_dispatch_content_hashes(
         try:
             recovery = _pipeline_dispatch_recovery_from_envelope(
                 envelope,
-                session_id=session_id,
                 expected_tool_call_id=dispatch.tool_call_id,
             )
         except AuditIntegrityError as exc:
@@ -421,7 +419,6 @@ def _persisted_pipeline_dispatch_content_hashes(
 def _pipeline_dispatch_recovery_from_envelope(
     envelope: JsonValue,
     *,
-    session_id: str,
     expected_tool_call_id: str,
 ) -> PipelineDispatchRecovery | None:
     """Restore one successful same-call dispatch; ignore unrelated, failed and staged attempts."""
@@ -448,7 +445,7 @@ def _pipeline_dispatch_recovery_from_envelope(
     content_hash = result_payload["pipeline_content_hash"] if "pipeline_content_hash" in result_payload else None
     if not is_lower_sha256_hex(content_hash):
         raise AuditIntegrityError("pipeline dispatch result content hash is malformed")
-    return PipelineDispatchRecovery(binding=binding, executor_content_hash=content_hash, admission=executed_admission(invocation))
+    return PipelineDispatchRecovery(binding=binding, executor_content_hash=content_hash, version_before=invocation.version_before)
 
 
 def _normalize_optional_provenance_text(value: str | None) -> str | None:

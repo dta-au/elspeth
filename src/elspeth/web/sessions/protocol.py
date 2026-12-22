@@ -858,7 +858,7 @@ class AuthoritativePipelineProposal:
     proposal: PipelineProposal
     creation_event_id: UUID
     custody_result: Literal["not_required", "ready"]
-    admission: AdmittedOperation
+    admission_reference: str
     candidate_evidence_id: str | None
     composer_operation: ComposerOperationBinding | None = None
     creation_actor: str | None = None
@@ -866,11 +866,20 @@ class AuthoritativePipelineProposal:
 
 @dataclass(frozen=True, slots=True)
 class AuthoritativeCompositionProposal:
-    """One exact creation-event classification used by generic routes."""
+    """One exact creation-event classification used by generic routes.
+
+    ``admission`` is the operation an ordinary proposal recorded beside the
+    arguments its row stores. A pipeline is stored after preparation, so its
+    own bindings identify it and it only refers to the admission of its call.
+    """
 
     row: CompositionProposalRecord
     pipeline: AuthoritativePipelineProposal | None
-    admission: AdmittedOperation
+    admission: AdmittedOperation | None
+
+    def __post_init__(self) -> None:
+        if (self.pipeline is None) != (type(self.admission) is AdmittedOperation):
+            raise AuditIntegrityError("Composition proposal has no operation to accept")
 
 
 @final
@@ -894,7 +903,7 @@ class PipelineDispatchRecovery:
 
     binding: PipelineDispatchAuditBinding
     executor_content_hash: str
-    admission: AdmittedOperation
+    version_before: int
 
 
 class PendingInterpretationPolicy(StrEnum):

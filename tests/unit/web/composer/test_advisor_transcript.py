@@ -48,7 +48,7 @@ _CURRENT_INVOCATION_FIELDS = {
 
 
 def _admission_fields(invocation: dict) -> dict:
-    return {**invocation, **stored_admission(invocation["tool_name"], version=invocation["version_before"])}
+    return {**invocation, **stored_admission(invocation["tool_name"])}
 
 
 def _row(session, role, content, *, writer="compose_loop", **kwargs):

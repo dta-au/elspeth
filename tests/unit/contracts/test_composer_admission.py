@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import FrozenInstanceError, replace
 
 import pytest
 
-from elspeth.contracts.composer_admission import AdmissionScope, AdmittedOperation
+from elspeth.contracts.composer_admission import AdmissionEvidence, AdmissionScope, AdmittedOperation, require_admission_reference
 from elspeth.contracts.errors import AuditIntegrityError
 
 _TOOL = "inspect_π"
@@ -16,6 +17,7 @@ _SUBJECT = "b" * 64
 _CONTENT = "c" * 64
 _POLICY = "d" * 64
 _BASELINE = "e" * 64
+_REFERENCE = "0d9f1c1e-7c1b-4b52-9d7e-2f0a5f0c8b11"
 _RECORD = (
     f'{{"arguments_hash":"{_ARGUMENTS}","schema":"composer.admitted-operation.v1",'
     f'"scope":{{"baseline_hash":null,"content_hash":"{_CONTENT}","policy_hash":"{_POLICY}",'
@@ -28,14 +30,48 @@ def _digest(record: str) -> str:
 
 
 def _operation() -> AdmittedOperation:
-    return AdmittedOperation(_TOOL, _ARGUMENTS, AdmissionScope(_SUBJECT, 7, _CONTENT, _POLICY, None))
+    return AdmittedOperation(_TOOL, _ARGUMENTS, AdmissionScope(_SUBJECT, 7, _CONTENT, _POLICY, None), reference=_REFERENCE)
+
+
+def test_a_reference_names_one_admission_and_is_no_part_of_its_meaning() -> None:
+    first, second = (AdmittedOperation(_TOOL, _ARGUMENTS, _operation().scope) for _ in range(2))
+    assert first.reference != second.reference
+    assert (first, first.canonical, first.digest) == (second, second.canonical, second.digest)
+    assert first.reference not in first.canonical
+    restored = AdmittedOperation.from_record(first.canonical, first.digest, tool_name=_TOOL, reference=first.reference)
+    assert restored.reference == first.reference
+
+
+@pytest.mark.parametrize("reference", ["", "canary", _REFERENCE.upper(), "{" + _REFERENCE + "}", _ARGUMENTS, None, 1])
+def test_a_malformed_reference_is_refused(reference: object) -> None:
+    with pytest.raises(AuditIntegrityError, match=r"^Invalid Composer admitted operation$"):
+        require_admission_reference(reference)
+    evidence = AdmissionEvidence(_REFERENCE, _ARGUMENTS, _operation().scope).to_dict()
+    with pytest.raises(AuditIntegrityError, match=r"^Invalid Composer admitted operation$"):
+        AdmissionEvidence.from_dict({**evidence, "reference": reference})
+
+
+@pytest.mark.parametrize("arguments_hash", [_ARGUMENTS, None])
+def test_private_admission_evidence_round_trips_with_and_without_its_arguments_hash(arguments_hash: str | None) -> None:
+    evidence = AdmissionEvidence(_REFERENCE, arguments_hash, _operation().scope)
+    assert AdmissionEvidence.from_dict(json.loads(json.dumps(evidence.to_dict()))) == evidence
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"arguments_hash": _ARGUMENTS.upper()}, {"arguments_hash": 1}, {"scope": None}, {"scope": {}}, {"digest": _CONTENT}],
+)
+def test_malformed_private_admission_evidence_is_refused(change: dict[str, object]) -> None:
+    record = {**AdmissionEvidence(_REFERENCE, _ARGUMENTS, _operation().scope).to_dict(), **change}
+    with pytest.raises(AuditIntegrityError, match=r"^Invalid Composer admitted operation$"):
+        AdmissionEvidence.from_dict(record)
 
 
 def test_exact_canonical_bytes_and_immutable_round_trip() -> None:
     operation = _operation()
     assert operation.canonical == _RECORD
     assert operation.digest == _digest(_RECORD)
-    assert AdmittedOperation.from_record(_RECORD, _digest(_RECORD), tool_name=_TOOL) == operation
+    assert AdmittedOperation.from_record(_RECORD, _digest(_RECORD), tool_name=_TOOL, reference=_REFERENCE) == operation
     with pytest.raises(FrozenInstanceError):
         del operation.digest
     with pytest.raises(FrozenInstanceError):
@@ -56,7 +92,7 @@ def test_each_semantic_component_affects_identity() -> None:
     )
     assert len({item.digest for item in variants}) == len(variants)
     for item in variants:
-        restored = AdmittedOperation.from_record(item.canonical, item.digest, tool_name=item.tool_name)
+        restored = AdmittedOperation.from_record(item.canonical, item.digest, tool_name=item.tool_name, reference=item.reference)
         assert restored == item
 
 
@@ -90,7 +126,7 @@ def test_even_rehashed_invalid_records_fail_without_exposing_values(old: str, ne
     record = _RECORD.replace(old, new)
     assert record != _RECORD
     with pytest.raises(AuditIntegrityError, match=r"^Invalid Composer admitted operation$") as caught:
-        AdmittedOperation.from_record(record, _digest(record), tool_name=_TOOL)
+        AdmittedOperation.from_record(record, _digest(record), tool_name=_TOOL, reference=_REFERENCE)
     assert caught.value.__cause__ is None
     assert caught.value.__context__ is None
 
@@ -101,7 +137,7 @@ def test_even_rehashed_invalid_records_fail_without_exposing_values(old: str, ne
 )
 def test_durable_pair_must_match_its_digest_and_tool(digest: str, tool: str) -> None:
     with pytest.raises(AuditIntegrityError, match=r"^Invalid Composer admitted operation$"):
-        AdmittedOperation.from_record(_RECORD, digest, tool_name=tool)
+        AdmittedOperation.from_record(_RECORD, digest, tool_name=tool, reference=_REFERENCE)
 
 
 @pytest.mark.parametrize("invalid", [0, -1, True, 1.0, 2**53])

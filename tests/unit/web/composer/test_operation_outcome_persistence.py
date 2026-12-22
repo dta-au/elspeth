@@ -578,7 +578,7 @@ async def test_turn_writer_refuses_a_selected_result_without_its_variant(
             (private,) = (record for record in reloaded if record.role == "audit")
             assert private.tool_calls is not None and invocation.admission is not None
             decoded = ComposerDiagnosticEvidence.from_envelope(private.tool_calls[0], expected_session_id=str(session.id))
-            assert decoded.admission_hash == invocation.admission.digest
+            assert decoded.admission is not None and decoded.admission.reference == invocation.admission.reference
     finally:
         engine.dispose()
 
@@ -629,17 +629,14 @@ async def test_failed_pipeline_dispatch_has_no_recovery_or_terminal_authority() 
     assert result.success is False
     assert invocation.status.value == "failed"
     _, envelope = redacted_tool_invocation_content_and_envelope(invocation)
-    assert (
-        _pipeline_dispatch_recovery_from_envelope(json.loads(json.dumps(envelope)), session_id=str(uuid4()), expected_tool_call_id="call-1")
-        is None
-    )
+    assert _pipeline_dispatch_recovery_from_envelope(json.loads(json.dumps(envelope)), expected_tool_call_id="call-1") is None
     with pytest.raises(AuditIntegrityError, match="requires a successful dispatch"):
         PipelineDispatchAuditBinding.from_invocation(invocation)
     with pytest.raises(AuditIntegrityError, match="requires a successful dispatch"):
         PipelineDispatchAuditBinding.from_persisted_envelope(envelope)
     envelope["invocation"]["status"] = "made_up"
     with pytest.raises(AuditIntegrityError, match="status is malformed"):
-        _pipeline_dispatch_recovery_from_envelope(json.loads(json.dumps(envelope)), session_id=str(uuid4()), expected_tool_call_id="call-1")
+        _pipeline_dispatch_recovery_from_envelope(json.loads(json.dumps(envelope)), expected_tool_call_id="call-1")
 
 
 @pytest.mark.asyncio

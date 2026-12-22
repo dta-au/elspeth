@@ -23,6 +23,7 @@ from elspeth.web.composer.audit import (
     rebind_dispatch_arguments,
 )
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
+from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.tool_admission import AdmissionCapture
 from tests.helpers.tool_calls import begin_dispatch, execute_discovery_tool_with_context, execute_tool
 from tests.unit.web.composer.test_admitted_arguments import _bind
@@ -59,6 +60,28 @@ def test_handler_admission_is_private_and_precedes_the_effect(monkeypatch: pytes
     assert operation.scope.baseline_hash is None
     assert "unpublished draft" not in operation.canonical
     assert "session:alpha" not in operation.canonical
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(2**60, "numbers that JSON can represent exactly"), ("\ud800", "valid UTF-8 text")],
+    ids=["integer-beyond-json", "lone-surrogate"],
+)
+def test_a_value_without_a_canonical_form_is_refused_with_its_own_reason(value: object, expected: str) -> None:
+    context = _context()
+    state = _empty_state()
+    capture = AdmissionCapture.for_call("patch_output_options", state, session_scope="session:a", plugin_snapshot=context.plugin_snapshot)
+    with pytest.raises(ToolArgumentError) as refused:
+        execute_tool(
+            "patch_output_options",
+            {"sink_name": "main", "patch": {"limit": value}},
+            state,
+            context.catalog,
+            plugin_snapshot=context.plugin_snapshot,
+            admission=capture,
+        )
+    assert refused.value.expected == expected
+    assert capture.refused
 
 
 def test_meaning_comes_from_the_bound_values_and_their_interpretation_scope() -> None:

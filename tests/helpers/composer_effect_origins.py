@@ -74,7 +74,7 @@ def composer_origin(
         )
     return ComposerToolCall(
         ToolEffectBinding(
-            context.fence, attempt.attempt_id, user_message_id, str(uuid4()), tool_name, stand_in_admission(tool_name, sid).digest
+            context.fence, attempt.attempt_id, user_message_id, str(uuid4()), tool_name, stand_in_admission(tool_name, sid).reference
         )
     )
 

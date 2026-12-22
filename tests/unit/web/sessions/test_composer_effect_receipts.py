@@ -197,7 +197,7 @@ async def test_effect_origin_decision_by_operation_kind(
 
         origins: dict[type[EffectOrigin], EffectOrigin] = {
             ComposerToolCall: ComposerToolCall(
-                ToolEffectBinding(lease.context.fence, attempt_id, user_message_id, "blob-call", "create_blob", "a" * 64)
+                ToolEffectBinding(lease.context.fence, attempt_id, user_message_id, "blob-call", "create_blob", str(uuid4()))
             ),
             UserRequest: UserRequest(),
             SnapshotImport: SnapshotImport(),
@@ -316,7 +316,7 @@ async def approval_receipt(operation_store):
             user_message_id=str(user.id),
             tool_call_id="set-pipeline-call",
             tool_name="set_pipeline",
-            admission_hash=stand_in_admission("set_pipeline", session_id).digest,
+            admission_reference=stand_in_admission("set_pipeline", session_id).reference,
             proposal_locator=uuid4(),
         )
         with engine.begin() as conn:
@@ -416,7 +416,7 @@ async def _bound_compose_turn(tmp_path: Path, *, files: list[BlobRecord] | None 
             str(ingress.message.id),
             "bound-call",
             "create_blob",
-            stand_in_admission("create_blob", session_id).digest,
+            stand_in_admission("create_blob", session_id).reference,
         )
         yield engine, service, session_id, context, binding, str(earlier.id)
     finally:
@@ -1223,7 +1223,7 @@ async def approval_files(tmp_path: Path):
         plan = replace(
             _pipeline_plan_result(tool_call_id=binding.tool_call_id, pipeline=pipeline), custody_result="ready", admission=admission
         )
-        approval = replace(binding, tool_name="set_pipeline", admission_hash=admission.digest, proposal_locator=uuid4())
+        approval = replace(binding, tool_name="set_pipeline", admission_reference=admission.reference, proposal_locator=uuid4())
 
         async def publish(resource: BlobRecord):
             with engine.begin() as conn:
@@ -1416,7 +1416,7 @@ async def test_receipt_readiness_decoding_does_not_grow_with_mixed_settled_histo
 def _name_another_operation(engine) -> None:
     receipts = composer_tool_effect_receipts_table
     with engine.begin() as conn:
-        assert conn.execute(update(receipts).values(admission_hash="0" * 64)).rowcount > 0
+        assert conn.execute(update(receipts).values(admission_reference=str(uuid4()))).rowcount > 0
 
 
 @pytest.mark.asyncio

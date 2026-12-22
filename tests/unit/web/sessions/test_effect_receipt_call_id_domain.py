@@ -48,7 +48,7 @@ async def planner_receipt(operation_store):
             user_message_id=str(user.id),
             tool_call_id=_PROJECTED,
             tool_name="emit_pipeline_proposal",
-            admission_hash="a" * 64,
+            admission_reference="00000000-0000-4000-8000-000000000000",
             candidate_evidence_id=diagnostic_evidence_identity("planner-candidate", f"planner-response:1:{_RAW}"),
         )
         with engine.begin() as conn:

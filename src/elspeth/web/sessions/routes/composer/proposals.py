@@ -16,7 +16,7 @@ from elspeth.web.composer.graph_recovery import qualify_editable_checkpoint
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
 from elspeth.web.composer.protocol import ComposerRuntimePreflightError, ToolArgumentError
 from elspeth.web.composer.required_controls import RequiredControlRefusal, required_control_refusal
-from elspeth.web.composer.tool_admission import AdmissionCapture
+from elspeth.web.composer.tool_admission import AdmissionCapture, EarlierVersionOperationError
 from elspeth.web.composer.tools import is_approval_required_blob_store_only_mutation_tool, is_blob_store_only_mutation_tool
 from elspeth.web.composer.tools._common import _candidate_rejection_result
 from elspeth.web.composer.tools.discovery import is_proposal_eligible_tool
@@ -620,6 +620,19 @@ async def accept_composition_proposal(
                     ),
                     state=legacy_cancellations,
                 )
+            except EarlierVersionOperationError as earlier_version:
+                legacy_cancellations.raise_if_requested()
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "error_type": "proposal_from_earlier_version",
+                        "detail": (
+                            "This proposal was made by an earlier version of ELSPETH, so nothing was applied. "
+                            "Ask ELSPETH to propose the change again, then reject this proposal."
+                        ),
+                        "tool_name": proposal.tool_name,
+                    },
+                ) from earlier_version
             except ToolArgumentError as argument_error:
                 durable_transition = await _reject_legacy_proposal_refusal(
                     service,

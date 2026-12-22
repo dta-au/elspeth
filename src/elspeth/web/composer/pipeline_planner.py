@@ -5216,7 +5216,7 @@ async def _plan_pipeline_inner(
                             user_message_id=originating_message.message_id,
                             tool_call_id=_project_candidate_tool_call_id(call.call_id),
                             tool_name=call.name,
-                            admission_hash=terminal_admission.digest,
+                            admission_reference=terminal_admission.reference,
                             candidate_evidence_id=candidate_evidence_id,
                         )
                     )

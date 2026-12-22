@@ -189,7 +189,7 @@ def insert_composer_effect_receipt(
         blob_id=snapshot.blob_id,
         effect_kind=effect_kind,
         arguments_hash=arguments.value,
-        admission_hash=binding.admission_hash,
+        admission_reference=binding.admission_reference,
         result_snapshot=snapshot,
         result_hash=stable_hash(snapshot_json),
         candidate_evidence_id=binding.candidate_evidence_id,
@@ -208,7 +208,7 @@ def insert_composer_effect_receipt(
             tool_name=receipt.tool_name,
             effect_kind=receipt.effect_kind.value,
             arguments_hash=receipt.arguments_hash,
-            admission_hash=receipt.admission_hash,
+            admission_reference=receipt.admission_reference,
             result_snapshot=snapshot_json,
             result_hash=receipt.result_hash,
             candidate_evidence_id=receipt.candidate_evidence_id,
@@ -250,7 +250,7 @@ def _decode_receipt(row: Row[tuple[object, ...]]) -> ComposerEffectReceipt:
         blob_id=row.blob_id,
         effect_kind=effect_kind,
         arguments_hash=row.arguments_hash,
-        admission_hash=row.admission_hash,
+        admission_reference=row.admission_reference,
         result_snapshot=snapshot,
         result_hash=row.result_hash,
         candidate_evidence_id=row.candidate_evidence_id,
@@ -384,7 +384,7 @@ def _proposal_evidence(conn: Connection, receipt: ComposerEffectReceipt) -> str 
         or proposal.tool_call_id != receipt.tool_call_id
         or proposal.tool_name != receipt.tool_name
         or proposal.tool_arguments_hash != receipt.arguments_hash
-        or pipeline.admission.digest != receipt.admission_hash
+        or pipeline.admission_reference != receipt.admission_reference
         or pipeline.custody_result != "ready"
     ):
         raise AuditIntegrityError("Composer effect proposal locator refers to different custody")
@@ -425,7 +425,7 @@ def _classify_receipt(
     if matching.status in (PrivateCandidateStatus.RECEIVED_NOT_DISPATCHED, PrivateCandidateStatus.CANDIDATE_EVALUATION_STARTED):
         return ComposerEffectReceiptFinding(receipt, "missing_evidence", None)
     # A generic failure fact describes the turn, not an admitted call.
-    if matching.status != "tool_failure" and matching.admission_hash != receipt.admission_hash:
+    if matching.status != "tool_failure" and (matching.admission is None or matching.admission.reference != receipt.admission_reference):
         raise AuditIntegrityError("Composer effect evidence names a different admitted operation")
     if matching.status == success_status and receipt.proposal_locator is None:
         return ComposerEffectReceiptFinding(receipt, "settled", matching.evidence_id)

@@ -379,7 +379,11 @@ def _composition_proposal_response(record: CompositionProposalRecord) -> Composi
 
 def _proposal_event_response(record: ProposalEventRecord) -> ProposalEventResponse:
     # The admission is private evidence for the audit record, not for the browser.
-    payload = {name: value for name, value in deep_thaw(record.payload).items() if name not in {"admission", "candidate_evidence_id"}}
+    payload = {
+        name: value
+        for name, value in deep_thaw(record.payload).items()
+        if name not in {"admission", "admission_reference", "candidate_evidence_id"}
+    }
     return ProposalEventResponse(
         id=str(record.id),
         session_id=str(record.session_id),

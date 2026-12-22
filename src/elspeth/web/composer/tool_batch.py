@@ -533,7 +533,7 @@ def _bind_composer_effect(
             user_message_id=user_message_id,
             tool_call_id=tool_call_id,
             tool_name=tool_name,
-            admission_hash=admission.operation.digest,
+            admission_reference=admission.operation.reference,
             proposal_locator=proposal_locator,
         )
     )

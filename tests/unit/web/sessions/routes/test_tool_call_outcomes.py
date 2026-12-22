@@ -234,7 +234,7 @@ class TestFallbackWriterRows:
         result = overrides.pop("result_canonical", json.dumps({"success": True}) if status == "success" else None)
         assert result is None or isinstance(result, str)
         invocation: dict[str, object] = {
-            **(stored_admission("set_pipeline") if status == "success" else {"admission_canonical": None, "admission_hash": None}),
+            **(stored_admission("set_pipeline") if status == "success" else {"admission_reference": None}),
             "tool_call_id": "call-1",
             "tool_name": "set_pipeline",
             "status": status,

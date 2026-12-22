@@ -6,7 +6,7 @@ import json
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
-from uuid import UUID
+from uuid import NAMESPACE_OID, UUID, uuid5
 
 from pydantic import JsonValue, ValidationError
 
@@ -40,7 +40,7 @@ def staged_admission(
 
 
 def _operation(tool_name: str, document: object, session_id: UUID, state: CompositionState) -> AdmittedOperation:
-    return AdmittedOperation(
+    operation = AdmittedOperation(
         tool_name,
         stable_hash(document),
         AdmissionScope(
@@ -51,6 +51,8 @@ def _operation(tool_name: str, document: object, session_id: UUID, state: Compos
             baseline_hash=None,
         ),
     )
+    # A real admission draws its reference at random. Fixtures that build a call's records separately need the same one.
+    return replace(operation, reference=str(uuid5(NAMESPACE_OID, operation.digest)))
 
 
 async def current_staged_admission(service: Any, tool_name: str, arguments: Mapping[str, Any], *, session_id: UUID) -> AdmittedOperation:
@@ -80,8 +82,6 @@ def admitted(invocation: ComposerToolInvocation, session_id: UUID | str = "00000
     )
 
 
-def stored_admission(tool_name: str, *, version: int = 1) -> dict[str, JsonValue]:
-    """The admission fields of a hand-built stored call that completed."""
-    operation = staged_admission(tool_name, {}, session_id=UUID(int=0))
-    operation = replace(operation, scope=replace(operation.scope, version=version))
-    return {"admission_canonical": operation.canonical, "admission_hash": operation.digest}
+def stored_admission(tool_name: str) -> dict[str, JsonValue]:
+    """The admission field of a hand-built stored call that completed."""
+    return {"admission_reference": stand_in_admission(tool_name, UUID(int=0)).reference}

@@ -74,6 +74,7 @@ def test_actual_audit_projection_preserves_null_while_dispatch_binding_agrees() 
     explicit["source"]["inline_blob"] = None
     bindings = []
     private_hashes = []
+    operations = []
     for arguments in (omitted, explicit):
         invocation = finish_success(
             begin_dispatch("same-call", "set_pipeline", arguments, version_before=1, actor="test"),
@@ -81,11 +82,14 @@ def test_actual_audit_projection_preserves_null_while_dispatch_binding_agrees() 
             version_after=2,
         )
         private_hashes.append(invocation.arguments_hash)
-        _content, envelope = redacted_tool_invocation_content_and_envelope(admitted(invocation))
+        invocation = admitted(invocation)
+        operations.append(invocation.admission)
+        _content, envelope = redacted_tool_invocation_content_and_envelope(invocation)
         displayed = json.loads(envelope["invocation"]["arguments_canonical"])
         assert ("inline_blob" in displayed["source"]) == (arguments is explicit)
         bindings.append(PipelineDispatchAuditBinding.from_persisted_envelope(envelope))
     # The pipeline is the same. The admitted operation still records that the model sent the null.
-    assert bindings[0].admission_hash != bindings[1].admission_hash
-    assert replace(bindings[1], admission_hash=bindings[0].admission_hash) == bindings[0]
+    assert operations[0].arguments_hash != operations[1].arguments_hash
+    assert [binding.admission_reference for binding in bindings] == [operation.reference for operation in operations]
+    assert replace(bindings[1], admission_reference=bindings[0].admission_reference) == bindings[0]
     assert private_hashes[0] != private_hashes[1]

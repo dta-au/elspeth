@@ -1139,11 +1139,13 @@ session_operation_receipt_events_table = Table(
 #   schema="pipeline_proposal_created.v4" metadata. It binds the exact
 #   private arguments, manifest-redacted audit projection, provenance,
 #   tagged base, draft/skill hashes, repair count, custody result, composer
-#   operation (or null) and admission. candidate_evidence_id names the
-#   private candidate when the planner made the call and is null otherwise.
-#   admission is {canonical, hash, version_before}: the operation the
-#   proposing call was admitted as. It holds digests only and is omitted
-#   from the HTTP projection of these events.
+#   operation (or null) and admission_reference. candidate_evidence_id names
+#   the private candidate when the planner made the call and is null otherwise.
+#   admission is {reference, canonical, hash}: the operation the proposing
+#   call was admitted as, beside the arguments the same proposal row stores.
+#   A pipeline row stores prepared arguments, so its event holds only
+#   admission_reference, which names the admission in the private evidence of
+#   the call. Both are omitted from the HTTP projection of these events.
 #   Readers must never reinterpret malformed metadata as another schema.
 #
 # Payload contract for event_type="proposal.accepted":
@@ -1271,7 +1273,7 @@ composer_tool_effect_receipts_table = Table(
     Column("tool_name", String, nullable=False),
     Column("effect_kind", String, nullable=False),
     Column("arguments_hash", String, nullable=False),
-    Column("admission_hash", String, nullable=False),
+    Column("admission_reference", String, nullable=False),
     Column("result_snapshot", JSON, nullable=False),
     Column("result_hash", String, nullable=False),
     Column("candidate_evidence_id", String),
@@ -1302,6 +1304,7 @@ composer_tool_effect_receipts_table = Table(
     *_non_blank_text_constraints("tool_call_id", name="ck_composer_effect_receipts_call_nonblank"),
     *_non_blank_text_constraints("blob_id", name="ck_composer_effect_receipts_blob_nonblank"),
     *_non_blank_text_constraints("operation_id", name="ck_composer_effect_receipts_operation_nonblank"),
+    *_non_blank_text_constraints("admission_reference", name="ck_composer_effect_receipts_admission_nonblank"),
     CheckConstraint("operation_epoch > 0", name="ck_composer_effect_receipts_epoch"),
     CheckConstraint(
         "(tool_name IN ('create_blob', 'report_composer_bug') AND effect_kind = 'create') OR "
@@ -1327,12 +1330,6 @@ composer_tool_effect_receipts_table = Table(
         dialect="sqlite"
     ),
     CheckConstraint(_lower_sha256_check("arguments_hash", dialect="postgresql"), name="ck_composer_effect_receipts_arguments_hash").ddl_if(
-        dialect="postgresql"
-    ),
-    CheckConstraint(_lower_sha256_check("admission_hash", dialect="sqlite"), name="ck_composer_effect_receipts_admission_hash").ddl_if(
-        dialect="sqlite"
-    ),
-    CheckConstraint(_lower_sha256_check("admission_hash", dialect="postgresql"), name="ck_composer_effect_receipts_admission_hash").ddl_if(
         dialect="postgresql"
     ),
     CheckConstraint(_lower_sha256_check("result_hash", dialect="sqlite"), name="ck_composer_effect_receipts_result_hash").ddl_if(

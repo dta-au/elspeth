@@ -277,7 +277,9 @@ class FencedSessionServiceHarness(SessionServiceImpl):
                 ).scalar()
             record = payload["admission"] if payload is not None and "admission" in payload else None
             kwargs["admission"] = (
-                AdmittedOperation.from_record(record["canonical"], record["hash"], tool_name=payload["tool_name"])
+                AdmittedOperation.from_record(
+                    record["canonical"], record["hash"], tool_name=payload["tool_name"], reference=record["reference"]
+                )
                 if record is not None and "candidate_evidence_id" not in payload
                 else None
             )

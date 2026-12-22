@@ -107,9 +107,9 @@ actions.
 
 Before upgrading, use the earlier application to finish interrupted runs and
 export what you need, including pipeline YAML. Sessions epoch 84 records
-the identity of each admitted Composer operation separately from the
-arguments received. Epoch 83 records the tools required by each post-call
-hint and omits hints from stored source and sink inventories.
+the operation that every completed web Composer tool call was admitted as.
+Epoch 83 records the tools required by each post-call hint and omits hints
+from stored source and sink inventories.
 Epoch 82 records shared pipeline imports,
 their files and publication attempts. The current schema retains the Composer
 tool effect receipt table introduced in epoch 80 and the two indexed keys

@@ -11,8 +11,8 @@ apply to the current candidate. They do not authorize a deployment or a reset.
 
 ## Current Cutover: 0.8.21 candidate (session epoch 84, Landscape epoch 54)
 
-Sessions epoch 84 records the identity of each admitted Composer operation
-separately from the arguments received. Epoch 83 records the tools required
+Sessions epoch 84 records the operation that every completed web Composer
+tool call was admitted as. Epoch 83 records the tools required
 by each post-call hint and omits hints from source and sink inventories.
 Epoch 82 records shared pipeline
 imports, their files and publication attempts. It retains the Composer tool

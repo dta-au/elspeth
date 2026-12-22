@@ -156,21 +156,25 @@ or an image.
   Pages exceeding the tree or conversion limits produce a row error. Request
   a smaller page, or choose text output for a Markdown conversion limit.
 - **Sessions epoch 84 and Landscape epoch 54.** Sessions epoch 84 records
-  the identity of each admitted Composer operation separately from the
-  arguments received. Stored tool records pair `admission_canonical` and
-  `admission_hash`. Every successful call has both. Both are null for a call
-  that was refused before its arguments were read, or that never completed.
+  the operation that every completed web Composer tool call was admitted as.
+  Private tool records use `composer.private-tool-evidence.v2` and describe
+  that operation in `admission`. Stored tool records, pipeline dispatch
+  records and `composer_tool_effect_receipts` name it with the new
+  `admission_reference`. Every successful call has a reference. It is null
+  for a call that was refused before its arguments were read, or that never
+  completed. A stored call that only staged a proposal carries
+  `staged_proposal_id`.
   A pending proposal keeps the admission of the call that made it
-  (`tool_proposal_created.v2`, `pipeline_proposal_created.v4`), and accepting
-  it runs only that same change. Accepted and automatically rejected
-  proposals record the operation the acceptance ran, pipeline dispatch
-  records carry `admission_hash`, and a stored call that only staged a
-  proposal carries `staged_proposal_id`. `composer_tool_effect_receipts`
-  gains the required `admission_hash` column. The proposal events API omits
-  this evidence. Accept or reject pending proposals before installing a
-  later build that changes a Composer tool's arguments. Such a build refuses
-  to accept them, and they can still be rejected. Private tool records use
-  `composer.private-tool-evidence.v2` and carry `admission_hash`. Keep earlier
+  (`tool_proposal_created.v2`) or its reference
+  (`pipeline_proposal_created.v4`). Accepting an ordinary proposal runs only
+  that same change, and its accepted or automatically rejected record keeps
+  the operation the acceptance ran. The proposal events API omits this
+  evidence.
+  Accept or reject pending proposals before installing a later build that
+  changes a Composer tool's arguments. Such a build answers 409 with
+  `proposal_from_earlier_version` when you accept one. Ask for the change
+  again and reject the old proposal. Pending pipeline proposals are not
+  refused for this reason, because the whole prepared pipeline is stored. Keep earlier
   private evidence with the application that recorded it for reinspection.
   Do not reconstruct admission from old arguments. Epoch 83 records
   the tools required by each post-call hint and omits hints from stored

@@ -16,7 +16,7 @@ from typing import Final, Literal, TypeIs, assert_never, cast
 from pydantic import JsonValue
 from rfc8785 import CanonicalizationError
 
-from elspeth.contracts.composer_admission import AdmittedOperation
+from elspeth.contracts.composer_admission import AdmissionEvidence, AdmittedOperation
 from elspeth.contracts.composer_audit import ComposerToolStatus
 from elspeth.contracts.credential_material import (
     CREDENTIAL_DETECTOR_VERSION,
@@ -27,6 +27,7 @@ from elspeth.contracts.credential_material import (
     is_secret_field,
 )
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json, canonical_json_loads, is_lower_sha256_hex
 from elspeth.contracts.literal_values import literal_values
 from elspeth.web.composer.audit import PrivateCandidateStatus
@@ -185,8 +186,8 @@ class ComposerDiagnosticEvidence:
     wire_arguments: DiagnosticPayload
     schema_version: str = DIAGNOSTIC_EVIDENCE_SCHEMA
     detector_version: str = CREDENTIAL_DETECTOR_VERSION
-    # Digest of the admitted operation. A Composer effect receipt names the same operation.
-    admission_hash: str | None = None
+    # The admitted operation, which the call's other records only refer to.
+    admission: AdmissionEvidence | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -219,9 +220,11 @@ class ComposerDiagnosticEvidence:
             raise AuditIntegrityError("Private evidence authority payload is invalid")
         if self.arguments.encoding != "json" or self.result.encoding != "json" or self.wire_arguments.encoding != "wire_text":
             raise AuditIntegrityError("Private evidence payload encoding does not match its role")
-        if self.admission_hash is not None:
-            if not is_lower_sha256_hex(self.admission_hash):
-                raise AuditIntegrityError("Private evidence admission digest is invalid")
+        if self.admission is not None:
+            if type(self.admission) is not AdmissionEvidence:
+                raise AuditIntegrityError("Private evidence admission is not an owned record")
+            if (self.admission.arguments_hash is not None) != (self.arguments.disposition == "retained"):
+                raise AuditIntegrityError("Private evidence admission does not match the arguments kept beside it")
             identity = DiagnosticEvidenceIdentity.parse(self.evidence_id)
             if identity.domain == "planner-candidate":
                 attests = (
@@ -238,7 +241,7 @@ class ComposerDiagnosticEvidence:
 
     def to_dict(self) -> dict[str, JsonValue]:
         return {
-            "admission_hash": self.admission_hash,
+            "admission": cast("dict[str, JsonValue]", self.admission.to_dict()) if self.admission is not None else None,
             "schema_version": self.schema_version,
             "detector_version": self.detector_version,
             "session_id": self.session_id,
@@ -273,7 +276,7 @@ class ComposerDiagnosticEvidence:
             value,
             {
                 "schema_version",
-                "admission_hash",
+                "admission",
                 "detector_version",
                 "session_id",
                 "operation_id",
@@ -294,7 +297,7 @@ class ComposerDiagnosticEvidence:
             raise AuditIntegrityError("Private evidence correlation metadata is invalid")
         return cls(
             session_id=cast(str, data["session_id"]),
-            admission_hash=cast(str | None, data["admission_hash"]),
+            admission=AdmissionEvidence.from_dict(deep_thaw(data["admission"])) if data["admission"] is not None else None,
             operation_id=cast(str, data["operation_id"]),
             operation_epoch=cast(int, data["operation_epoch"]),
             tool_call_id=cast(str, data["tool_call_id"]),
@@ -578,8 +581,9 @@ def build_private_tool_evidence(
 
     Callers validate existing dispatch hashes before this boundary and stamp
     correlation from their session-operation authority, never caller JSON.
-    No input or credential-derived hashes are persisted by this builder. The
-    admission digest covers the operation the call was admitted as.
+    No input or credential-derived hashes are persisted by this builder.
+    ``admission`` keeps its arguments hash only when the complete arguments
+    are retained in the same record.
     """
     arguments = _canonical_payload(arguments_canonical, tool_name=tool_name, additional_fields=additional_credential_fields)
     if error_category in {"wire_json_invalid", "wire_json_bounds", "canonicalization"}:
@@ -658,5 +662,11 @@ def build_private_tool_evidence(
         authority,
         result,
         wire,
-        admission_hash=admission.digest if admission is not None else None,
+        admission=AdmissionEvidence(
+            reference=admission.reference,
+            arguments_hash=admission.arguments_hash if arguments.disposition == "retained" else None,
+            scope=admission.scope,
+        )
+        if admission is not None
+        else None,
     )

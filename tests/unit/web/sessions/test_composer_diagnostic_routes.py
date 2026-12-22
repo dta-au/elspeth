@@ -58,7 +58,7 @@ async def test_audit_export_returns_owner_receipts_and_records_each_read(test_cl
             "tool_name",
             "blob_id",
             "effect_kind",
-            "admission_hash",
+            "admission_reference",
             "arguments_hash",
             "result_snapshot",
             "result_hash",
@@ -134,15 +134,15 @@ async def test_private_admission_follows_the_exact_planner_attempt(test_client: 
     response = await _get(test_client, path)
     assert response.status_code == 200
     rows = [ComposerDiagnosticEvidence.from_dict(record["evidence"]) for record in response.json()]
-    assert [(record.tool_call_id, record.admission_hash) for record in rows] == [
-        (discovery.tool_call_id, discovery.admission.digest),
+    assert [(record.tool_call_id, record.admission.reference if record.admission is not None else None) for record in rows] == [
+        (discovery.tool_call_id, discovery.admission.reference),
         ("shared", None),
-        ("shared", operation.digest),
+        ("shared", operation.reference),
     ]
     assert [row.evidence_id for row in rows[1:]] == [received.evidence_id, accepted.evidence_id]
     generic = await _get(test_client, f"/api/sessions/{session.id}/messages?include_tool_rows=true&include_raw_content=true")
     assert generic.status_code == 200
-    assert operation.digest not in generic.text and discovery.admission.digest not in generic.text
+    assert operation.reference not in generic.text and discovery.admission.reference not in generic.text
 
 
 async def _write_private_evidence(service, session_id: UUID, *, call_id: str = "call_private"):
