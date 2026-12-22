@@ -9,6 +9,7 @@ place, and the result says they were not checked.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -221,6 +222,76 @@ def test_json_records_are_checked_by_their_keys(
         return
     assert result.success is True, [error.message for error in result.validation.errors]
     assert ("not checked against the new file" in " ".join(_hints(result))) is (misfits is None)
+
+
+def _long(first: Mapping[str, Any], count: int = 600) -> str:
+    """A JSON array well over the 8 KiB sample whose records all look like ``first``."""
+    text = json.dumps([dict(first)] * count, ensure_ascii=False)
+    assert len(text.encode()) > 12_000
+    return text
+
+
+_ORDER = {"order_id": 1, "total": 2}
+
+
+def _cut_character() -> str:
+    """An array whose 8 KiB sample ends between the two bytes of a character."""
+    text = _long({**_ORDER, "note": "é" * 31})
+    with pytest.raises(UnicodeDecodeError):
+        text.encode()[:8192].decode()
+    return text
+
+
+_WRAPPED = {"data_key": "rows", **_JSON_ORDERS}
+
+
+@pytest.mark.parametrize(
+    ("options", "second", "expected"),
+    [
+        (_JSON_ORDERS, _long(_ORDER), "fits"),
+        (_JSON_ORDERS, _long({"name": "x", "email": "y"}), "schema"),
+        (_WRAPPED, '{"meta": {"rows": [1]}, "rows": ' + _long(_ORDER) + "}", "fits"),
+        (_WRAPPED, '{"meta": {"rows": [1]}, "rows": ' + _long({"name": "x", "email": "y"}) + "}", "schema"),
+        (_WRAPPED, _long(_ORDER), "data_key"),
+        (_JSON_ORDERS, _cut_character(), "fits"),
+        # A byte-order mark is not part of the first record.
+        (_JSON_ORDERS, "\ufeff" + _long(_ORDER), "fits"),
+        # The first record does not end inside the sample.
+        (_JSON_ORDERS, _long({**_ORDER, "note": "x" * 9000}, 2), "unchecked"),
+        (_WRAPPED, '{"meta": "' + "x" * 9000 + '", "rows": [{"order_id": 1, "total": 2}]}', "unchecked"),
+        # No record can be read, and no kept setting is to blame for it.
+        (_JSON_ORDERS, "[{order_id: 1}, " + _long(_ORDER)[1:], "unchecked"),
+        (_JSON_ORDERS, "[" * 9000, "unchecked"),
+    ],
+    ids=[
+        "same-keys",
+        "other-keys",
+        "selected-same-keys",
+        "selected-other-keys",
+        "selection-gone",
+        "sample-ends-inside-a-character",
+        "byte-order-mark",
+        "first-record-too-large",
+        "array-starts-too-late",
+        "malformed",
+        "too-deep",
+    ],
+)
+def test_a_json_array_longer_than_the_sample_is_checked_by_its_first_records(
+    blob_env: dict[str, Any], options: dict[str, Any], second: str, expected: str
+) -> None:
+    first = json.dumps({"rows": [_ORDER]} if "data_key" in options else [_ORDER])
+    state = _bound(blob_env, "a.json", first, options, plugin="json")
+    result = _call(blob_env, state, _upload_csv(blob_env, "b.json", second), plugin="json")
+
+    if expected not in ("fits", "unchecked"):
+        assert result.success is False
+        assert result.updated_state is state
+        (error,) = [error for error in result.validation.errors if error.error_code == _CODE]
+        assert f"kept settings ({expected})" in error.message
+        return
+    assert result.success is True, [error.message for error in result.validation.errors]
+    assert ("not checked against the new file" in " ".join(_hints(result))) is (expected == "unchecked")
 
 
 def test_a_new_file_that_is_gone_or_changed_is_refused(blob_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
