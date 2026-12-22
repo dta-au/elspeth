@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 from sqlalchemy import insert, select, update
 
+from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.enums import AggregationMemberAction, BatchStatus, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError, GracefulShutdownError
 from elspeth.contracts.scheduler import TokenWorkStatus
@@ -220,5 +221,21 @@ def test_a_double_write_beside_a_settled_hold_is_still_a_duplicate_acceptance(tm
                 settings=env["settings"],
                 payload_store=env["payload_store"],
             )
+    finally:
+        env["db"].close()
+
+
+def test_a_step_reads_only_its_own_acceptance_of_a_token_held_before(tmp_path: Path, new_database: NewDatabase) -> None:
+    env, run_id, held = _stopped_with_the_second_step_holding(tmp_path, THREE_PASSTHROUGH, new_database)
+    try:
+        reads = RecorderFactory(env["db"]).barrier_restore
+        for token_id in held:
+            buffer, first, second = _holds(env, token_id)
+            ref = TokenRef(token_id=token_id, run_id=run_id)
+            assert {row.batch_id for row in reads.list_live_buffered_outcomes(ref)} == {buffer.batch_id, first.batch_id, second.batch_id}
+            for hold in (buffer, first, second):
+                own = reads.list_live_buffered_outcomes(ref, aggregation_node_id=hold.aggregation_node_id)
+                assert [row.batch_id for row in own] == [hold.batch_id]
+            assert reads.list_live_buffered_outcomes(ref, aggregation_node_id=_node_id(env, "passthrough_3")) == []
     finally:
         env["db"].close()

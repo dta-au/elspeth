@@ -323,11 +323,15 @@ class BarrierRestoreReadModel:
                     f"journal={item.lineage_path!r} table={table_paths[item.token_id]!r}"
                 )
 
-    def list_live_buffered_outcomes(self, ref: TokenRef) -> list[TokenOutcome]:
-        """All live BUFFERED outcomes for one token.
+    def list_live_buffered_outcomes(self, ref: TokenRef, *, aggregation_node_id: str | None = None) -> list[TokenOutcome]:
+        """All live BUFFERED outcomes for one token, or only those of one aggregation node.
 
         "Live" means the token has no completed outcome; a flushed token's
-        BUFFERED row is dead history and exempt. Multiple live rows signal a
+        BUFFERED row is dead history and exempt. A passthrough aggregation
+        releases the token it held, so a live token carries one BUFFERED row
+        for every aggregation that has held it. ``aggregation_node_id`` keeps
+        the rows accepted into that node's batches, a retried batch included:
+        a token reaches a node once, so more than one of those rows signals a
         duplicate barrier acceptance that restore must refuse loudly.
         """
         terminal = token_outcomes_table.alias("terminal_outcomes")
@@ -347,6 +351,15 @@ class BarrierRestoreReadModel:
             .where(~terminal_witness)
             .order_by(token_outcomes_table.c.recorded_at, token_outcomes_table.c.outcome_id)
         )
+        if aggregation_node_id is not None:
+            query = query.where(
+                select(batches_table.c.batch_id)
+                .where(batches_table.c.batch_id == token_outcomes_table.c.batch_id)
+                .where(batches_table.c.run_id == ref.run_id)
+                .where(batches_table.c.aggregation_node_id == aggregation_node_id)
+                .correlate(token_outcomes_table)
+                .exists()
+            )
         return [self._token_outcome_loader.load(row) for row in self._ops.execute_fetchall(query)]
 
     def get_max_node_state_attempts(
@@ -2268,7 +2281,9 @@ class BarrierRestoreReadModel:
                 )
             )
             for member_id in member_ids:
-                live = self.list_live_buffered_outcomes(TokenRef(token_id=member_id, run_id=run_id))
+                live = self.list_live_buffered_outcomes(
+                    TokenRef(token_id=member_id, run_id=run_id), aggregation_node_id=aggregation_node_id
+                )
                 if len(live) != 1 or live[0].batch_id not in lineage_batch_ids:
                     raise AuditIntegrityError(
                         f"Aggregation result receipt {batch_id!r} lacks one live BUFFERED outcome per member within the batch retry lineage"
