@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import ast
 import textwrap
 from collections.abc import Sequence
 
 import pytest
 
+from tests.unit.architecture import _payload_transaction_owners as owners
 from tests.unit.architecture import test_web_landscape_mutation_fencing as gate
-from tests.unit.architecture._payload_transaction_owners import _unit_problems, ledger_ownership_problems, proven_ledger_writers
+from tests.unit.architecture._payload_transaction_owners import (
+    _phase_owner,
+    _unit_problems,
+    ledger_ownership_problems,
+    proven_ledger_writers,
+)
 
 _P = gate._PAYLOAD_LEDGER_PREFIX
 _L = gate._LANDSCAPE_PREFIX
@@ -64,8 +71,8 @@ def _change(units: Sequence[gate.SourceUnit], path: str, before: str, after: str
         ("store", "partial(self._authorize, admitting=True)", "partial(self._authorize, admitting=False)"),
         (
             "store",
-            "partial(scope.transaction, before_binding=self._authorize)",
-            "partial(other.transaction, before_binding=self._authorize)",
+            "partial(scope.transaction, before_binding=self._authorize,",
+            "partial(other.transaction, before_binding=self._authorize,",
         ),
         ("store", "from functools import partial", "from foreign import partial"),
         ("store", "from elspeth.core.landscape.run_coordination_repository import", "from foreign import"),
@@ -81,9 +88,15 @@ def _change(units: Sequence[gate.SourceUnit], path: str, before: str, after: str
             "from elspeth.core.payload_ledger.authority import require_authority_on",
             "from foreign import require_authority_on",
         ),
-        ("store", "from elspeth.core.payload_ledger.durability import durable_transaction", "from foreign import durable_transaction"),
-        ("store", "pending = claim_on(conn,", "pending = claim_on(other,"),
-        ("store", "pending = claim_on(conn,", "conn.commit()\n            pending = claim_on(conn,"),
+        (
+            "store",
+            "from elspeth.core.payload_ledger.durability import durable_phase, durable_transaction",
+            "from foreign import durable_phase, durable_transaction",
+        ),
+        ("store", "return claim_on(conn,", "return claim_on(other,"),
+        ("store", "return claim_on(conn,", "conn.commit()\n            return claim_on(conn,"),
+        ("store", "body=claim,", "body=other,"),
+        ("store", "def claim(conn: Connection)", "def claim(other: Connection)"),
         ("grants", "confirm=confirm, transaction=self._transaction", "confirm=confirm, transaction=other._transaction"),
         ("rejections", "partial(_transaction, ledger.db,", "partial(_transaction, other.db,"),
         ("rejections", "ledger._authorize(conn)", "ledger._authorize(other)"),
@@ -124,6 +137,113 @@ def test_ledger_owner_requires_exact_connection_and_opener(graph: _Graph, module
     path = (_L + module.removeprefix("landscape/") if module.startswith("landscape/") else _P + module) + ".py"
     unexpected = proven_ledger_writers(_change(units, path, before, after), dml)
     assert not unexpected
+
+
+_PHASE = """
+from sqlalchemy import Connection
+from elspeth.core.payload_ledger.durability import durable_phase
+
+def owner(db, deadline, opener, check):
+    def body(conn: Connection) -> int:
+        return write_on(conn)
+
+    return durable_phase(db, deadline, "claim", transaction=opener, body=body, confirm=check)
+"""
+
+
+def _phase_owner_name(source: str) -> str | None:
+    unit = gate._parse_source(_P + "example.py", source)
+    call = next(n for n in ast.walk(unit.tree) if isinstance(n, ast.Call) and gate._dotted_name(n.func) == "write_on")
+    found = _phase_owner(call, gate._resolver_for_unit(unit))
+    return None if found is None else found.name
+
+
+def test_a_phase_body_belongs_to_the_function_that_runs_the_phase() -> None:
+    assert _phase_owner_name(_PHASE) == "owner"
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("from elspeth.core.payload_ledger.durability import durable_phase", "from foreign import durable_phase"),
+        ("body=body,", "body=lambda conn: body(conn),"),
+        ("body=body,", "body=other,"),
+        ("transaction=opener, body=body,", "transaction=opener, confirm=body,"),
+        ('"claim", transaction=opener, body=body, confirm=check', '"claim", **{"transaction": opener, "body": body, "confirm": check}'),
+        ("def body(conn: Connection)", "def body(conn)"),
+        ("def body(conn: Connection)", "def body(other: Connection)"),
+        ("def body(conn: Connection)", "def body(conn: Connection, extra=None)"),
+        ("def body(conn: Connection)", "def body(conn: Connection, *more)"),
+        ("        return write_on(conn)", "        conn = db.engine.connect()\n        return write_on(conn)"),
+        ("    return durable_phase(", "    body(db.engine.connect())\n    return durable_phase("),
+        ("        return write_on(conn)", "        with db.write_connection() as other:\n            return write_on(other)"),
+        ("        return write_on(conn)", "        return (lambda: write_on(conn))()"),
+        ("    return durable_phase(", "    db.later = body\n    return durable_phase("),
+        ("    return durable_phase(", "    return body\n    durable_phase("),
+        ("    return durable_phase(", "    body = other\n    return durable_phase("),
+        (
+            "    return durable_phase(",
+            "    for _ in range(2):\n        durable_phase(db, deadline, 'claim', transaction=opener, body=body, confirm=check)\n    return other(",
+        ),
+        ("    return durable_phase(", "    return 0\n    durable_phase("),
+        ("    def body(conn: Connection)", "    @wrapped\n    def body(conn: Connection)"),
+        (
+            "    def body(conn: Connection) -> int:\n        return write_on(conn)",
+            "    if db:\n        def body(conn: Connection) -> int:\n            return write_on(conn)",
+        ),
+    ],
+)
+def test_a_phase_body_needs_its_exact_form(before: str, after: str) -> None:
+    assert before in _PHASE
+    assert _phase_owner_name(_PHASE.replace(before, after, 1)) is None
+
+
+_CLAIM = "return claim_on(conn, self.binding, self.authority, attempt_id=uuid4().hex, members=requests)"
+_PHASE_CALL = "        return durable_phase(\n            self.db,\n            deadline,"
+
+
+def _store_problems(graph: _Graph, monkeypatch: pytest.MonkeyPatch, before: str, after: str) -> tuple[str, ...]:
+    """Change the store and rebind its owners' fingerprints, so that only the rules on the form can object."""
+    units, _ = graph
+    (changed,) = (u for u in _change(units, _P + "store.py", before, after) if u.path == _P + "store.py")
+    for node in ast.walk(changed.tree):
+        if isinstance(node, ast.FunctionDef) and (symbol := "store." + gate._symbol(node)) in owners._SHAPES:
+            monkeypatch.setitem(owners._SHAPES, symbol, owners._fingerprint(node))
+    return _unit_problems(changed)
+
+
+def test_a_rebound_fingerprint_admits_a_change_that_keeps_the_form(graph: _Graph, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert not _store_problems(
+        graph, monkeypatch, "attempt_id=uuid4().hex, members=requests)", "attempt_id=uuid4().hex.lower(), members=requests)"
+    )
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        # A second connection from the closure, in place of the one handed in and beside it.
+        (_CLAIM, _CLAIM.replace("claim_on(conn,", "claim_on(scope.other,")),
+        (_CLAIM, "claim_on(scope.other, self.binding, self.authority, attempt_id=uuid4().hex, members=requests)\n            " + _CLAIM),
+        (_CLAIM, "with self.db.write_connection() as other:\n                " + _CLAIM.replace("claim_on(conn,", "claim_on(other,")),
+        # A body that is kept or handed out and can be called later, outside the phase.
+        (_PHASE_CALL, "        self._later = claim\n" + _PHASE_CALL),
+        (_PHASE_CALL, "        return claim\n" + _PHASE_CALL.replace("return ", "")),
+        ("            body=claim,", "            body=self._keep(claim),"),
+        ("            body=claim,", "            body=lambda conn: claim(conn),"),
+        ("            body=claim,\n            confirm=self._matches,", "            body=self._matches,\n            confirm=claim,"),
+        # A body that is not handed to the bounded phase of the ledger.
+        (_PHASE_CALL, _PHASE_CALL.replace("durable_phase", "other_phase")),
+        (
+            "        def claim(conn: Connection) -> PendingAttempt:",
+            "        def claim(conn: Connection, other: Connection = None) -> PendingAttempt:",
+        ),
+        (_CLAIM, "conn.commit()\n            " + _CLAIM),
+    ],
+)
+def test_a_phase_body_is_refused_by_its_form_when_its_fingerprint_is_rebound(
+    graph: _Graph, monkeypatch: pytest.MonkeyPatch, before: str, after: str
+) -> None:
+    assert _store_problems(graph, monkeypatch, before, after)
 
 
 @pytest.mark.parametrize(

@@ -18211,13 +18211,23 @@ _REVIEWED_REGISTRY_MODULES = {
     # its own is repeated in a loop inside the confirmation. The guard, the commit route
     # checks, the independent transaction and the required lookup are unchanged, and the
     # write is still never repeated here.
-    _PAYLOAD_DURABILITY_PATH: "fdf443ad1dff9e7d8ee061f2651fe1f35d6374254e09b46658cc6962e33d21b7",
+    # fdf443ad… -> the value below: adds durable_phase, the bounded repeat of one whole
+    # durable transaction that the store's three phases use. It calls durable_transaction
+    # and changes nothing in it: the guard, the commit route and the confirmation are as
+    # they were, and a failure at or after the commit is still never repeated.
+    _PAYLOAD_DURABILITY_PATH: "9225a14d4510862eb4ceec038c70da217b956a8cbd377d3da5823c3d17f847b9",
     # Arbitration and purge preflight now share the same entry checks before checkout.
     # ca7eeb79… -> the value below: adds the classification of failures that precede COMMIT,
     # the bounded repeat of one whole transaction, its three counters and the confirmation
     # reader. A failed PostgreSQL attempt closes its session. The openers, the SET LOCAL
     # budgets and their readback, and the binding recheck are unchanged.
-    _PAYLOAD_ARBITRATION_PATH: "45e16c5fb1063b35068038c61435a681e655a8b74d832b57f27f2c1a8608f925",
+    # 45e16c5f… -> the value below: the repeat moves to durability.durable_phase and this
+    # module keeps its bookkeeping (waits, counters, one warning, the final note). The
+    # classification gains a refused new session and the WAL protocol give-up, and a
+    # statement limit is recognised by the limit that _set_local recorded for the thread.
+    # A committed claim gets a completion deadline for its seal or abort. The openers and
+    # the three SET LOCAL statements are unchanged.
+    _PAYLOAD_ARBITRATION_PATH: "32a6891b446624ce90d5d67624a4c190f71f1b753165567bc586a243f44553fc",
 }
 
 
@@ -19510,7 +19520,9 @@ _PAYLOAD_CONTRACTS = {
     # 506712bb… -> the value below: ArbitrationLimits gains confirmation_timeout_ms and the
     # shipped lock, statement, idle and operation limits are longer. No field that names
     # an authority, a holder or a storage class changed.
-    "src/elspeth/contracts/payload_policy.py": "4c3d1cb28575a6db8ba0679b7f15bdc9e6a13f66198ee4ed046a46ca663f4067",
+    # 4c3d1cb2… -> the value below: ArbitrationLimits gains completion_timeout_ms, the time
+    # that a committed claim has for its seal or abort. Nothing else changed.
+    "src/elspeth/contracts/payload_policy.py": "3b644d4383ec395160b6cb17bf5a40b31d02c3c3d3333aa7066b161d0d449944",
     "src/elspeth/contracts/row_data.py": "d961f98aaea1a8c8cb8fd932addf0dafc3b35aa845e83d518537bf55ef5b3ea3",
 }
 
@@ -23055,16 +23067,16 @@ _PREPARATION_TRANSACTIONS = {
         "987be93c6ec05c21784d2d252d5f812f8e6076dcd81c2d4363455767163f91ae",
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore._claim"): (
-        "durable_transaction",
-        "ea7b20541dec6f2da29db3424a326f1ef329c44a1a10ac0b7715393a2397123c",
+        "durable_phase",
+        "f08d659ef047ed615eccd553865791039f761e225c7075efd415ba50e3a2ded7",
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore._abort"): (
-        "durable_transaction",
-        "50771541d9727e6ba52ecc1902f1d5ff7f4e1bb5b174c1b8d441dba13b480ce3",
+        "durable_phase",
+        "e810114645a616fce7b590bf7a059517926e049c5257a845f983e586d64a64cb",
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore._seal"): (
-        "durable_transaction",
-        "523fd27d88fe1b2a8a0502709650039c18c9825e996ece98f4b56a0269091d25",
+        "durable_phase",
+        "4a2d36b4f848d40e35d46b4d715a5aaf18de42bc2e8c9d47aa7dd5b16b4eecc1",
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore._record_miss"): (
         "durable_transaction",
@@ -23089,9 +23101,114 @@ _PREPARATION_TRANSACTIONS = {
 }
 
 
+_DURABLE_PHASE = "elspeth.core.payload_ledger.durability.durable_phase"
+# A phase body works on the connection it is handed. It opens, ends or hands on nothing of its own.
+_PHASE_BODY_CLOSED_CALLS = frozenset(
+    {
+        "begin",
+        "begin_write",
+        "close",
+        "commit",
+        "connect",
+        "dispose",
+        "durable_phase",
+        "durable_transaction",
+        "invalidate",
+        "read_only_connection",
+        "rollback",
+        "transaction",
+        "_transaction",
+        "write_connection",
+    }
+)
+
+
+def _durable_phase_owner(body: ast.AST, resolver: _Resolver) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+    """Name the function whose bounded durable phase runs this local body.
+
+    A repeated phase opens its transaction itself and hands the connection to
+    a body. The body is a plain function defined directly in the owner. It
+    takes only that connection, opens nothing, and is named once: as the
+    ``body`` of one unconditional ``durable_phase`` call of the owner, outside
+    any loop. No other form is used, so no other form is accepted.
+    """
+    if not isinstance(body, ast.FunctionDef) or body.decorator_list:
+        return None
+    owner = getattr(body, "_landscape_parent", None)
+    if not isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)) or body not in owner.body:
+        return None
+    arguments = body.args
+    if (
+        [arg.arg for arg in arguments.args] != ["conn"]
+        or arguments.posonlyargs
+        or arguments.kwonlyargs
+        or arguments.vararg
+        or arguments.kwarg
+        or arguments.defaults
+        or arguments.args[0].annotation is None
+        or resolver.qualified_name(arguments.args[0].annotation, use=arguments.args[0])
+        not in {"sqlalchemy.Connection", "sqlalchemy.engine.Connection"}
+        or _parameter_rebound(body, "conn")
+    ):
+        return None
+    if any(
+        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda, ast.With, ast.AsyncWith))
+        or (isinstance(node, ast.Call) and _call_name(node) in _PHASE_BODY_CLOSED_CALLS)
+        for node in ast.walk(body)
+        if node is not body
+    ):
+        return None
+    named = [node for node in ast.walk(owner) if isinstance(node, ast.Name) and node.id == body.name]
+    rebound = [
+        node
+        for node in ast.walk(owner)
+        if node is not body
+        and (
+            (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == body.name)
+            or (isinstance(node, ast.arg) and node.arg == body.name)
+        )
+    ]
+    if len(named) != 1 or rebound or not isinstance(named[0].ctx, ast.Load):
+        return None
+    keyword = getattr(named[0], "_landscape_parent", None)
+    phase = getattr(keyword, "_landscape_parent", None)
+    if (
+        not isinstance(keyword, ast.keyword)
+        or keyword.arg != "body"
+        or not isinstance(phase, ast.Call)
+        or resolver.qualified_name(phase.func, use=phase) != _DURABLE_PHASE
+        or _lexical_scope(phase) is not owner
+        or _has_repeating_ancestor(phase, stop=owner)
+        or _is_statically_dead(phase, stop=owner)
+        or any(item.arg is None for item in phase.keywords)
+        or any(isinstance(item, ast.Starred) for item in phase.args)
+    ):
+        return None
+    return owner
+
+
+def _owned_preparation_phase(body: ast.AST, resolver: _Resolver) -> bool:
+    """Whether ``body`` is the body of a reviewed independent phase of the ledger."""
+    owner = _durable_phase_owner(body, resolver)
+    if owner is None:
+        return False
+    recipe = _PREPARATION_TRANSACTIONS.get((resolver.unit.path, _symbol(owner)))
+    return (
+        recipe is not None
+        and recipe[0] == "durable_phase"
+        and hashlib.sha256(_finalization_recipe_dump(owner).encode()).hexdigest() == recipe[1]
+        and all(
+            resolver.qualified_name(node, use=node) == "functools.partial"
+            for node in _walk_same_scope(owner)
+            if isinstance(node, ast.Name) and node.id == "partial"
+        )
+    )
+
+
 def _owned_preparation_block(context: ast.With, resolver: _Resolver) -> bool:
     recipe = _PREPARATION_TRANSACTIONS.get((resolver.unit.path, _symbol(context)))
-    if recipe is None:
+    if recipe is None or recipe[0] == "durable_phase":
+        # A phase has no block of its own: ``_owned_preparation_phase`` proves its body.
         return False
     owner = _owner_function(context)
     method, digest = recipe
@@ -23141,6 +23258,15 @@ def test_payload_preparation_proves_only_the_reviewed_private_transactions() -> 
                 continue
             observed.add((key, symbol))
             resolver = _resolver_for_unit(unit)
+            if _PREPARATION_TRANSACTIONS[(key, symbol)][0] == "durable_phase":
+                assert [node for node in owner.body if _owned_preparation_phase(node, resolver)], symbol
+                changed = _parse_source(path, unit.source.replace("durable_phase(", "other("))
+                assert not any(
+                    _owned_preparation_phase(node, _resolver_for_unit(changed))
+                    for node in ast.walk(changed.tree)
+                    if isinstance(node, ast.FunctionDef)
+                ), symbol
+                continue
             contexts = [node for node in _walk_same_scope(owner) if isinstance(node, ast.With) and _owned_preparation_block(node, resolver)]
             assert contexts, symbol
             opener = contexts[0].items[-1].context_expr
@@ -23208,6 +23334,7 @@ def _pre_admission_helper_effect_violations(units: tuple[SourceUnit, ...]) -> tu
     memo: dict[int, bool] = {}
     established = _proven_coordination_deadline_writers(units)
     independent: dict[ast.With, bool] = {}
+    phases: dict[ast.FunctionDef, bool] = {}
 
     def executes_database(call, resolver, seen):
         if (resolver.unit.path, _symbol(call)) in _PREPARATION_TRANSACTIONS:
@@ -23219,6 +23346,12 @@ def _pre_admission_helper_effect_violations(units: tuple[SourceUnit, ...]) -> tu
                         independent[block] = _owned_preparation_block(block, resolver)
                     if independent[block]:
                         return False
+        body = _lexical_scope(call)
+        if isinstance(body, ast.FunctionDef):
+            if body not in phases:
+                phases[body] = _owned_preparation_phase(body, resolver)
+            if phases[body]:
+                return False
         if resolver.qualified_name(call.func, use=call) in {
             _FRESH_CLOCK,
             "elspeth.core.landscape.database_clock.read_landscape_transaction_time",

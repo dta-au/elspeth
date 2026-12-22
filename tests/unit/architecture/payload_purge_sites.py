@@ -1135,8 +1135,8 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
             "files.repair_member(self.binding, pending, member, content=data, observation=observation, event_id=observation.event_id, policy=policy)",
         ),
         ("LedgerStore.acquire_many", "route", "files.verify_member(self.binding, pending, member, content=data, policy=policy)"),
-        ("LedgerStore._claim", "route", "claim_on(conn, self.binding, self.authority, attempt_id=uuid4().hex, members=requests)"),
-        ("LedgerStore._seal", "route", "seal_on(conn, self.binding, pending, verified=verified)"),
+        ("LedgerStore._claim.claim", "route", "claim_on(conn, self.binding, self.authority, attempt_id=uuid4().hex, members=requests)"),
+        ("LedgerStore._seal.seal", "route", "seal_on(conn, self.binding, pending, verified=verified)"),
         ("LedgerStore.read_held", "store", "files.read_held(self.binding, member, policy=self.reopen_policy, max_bytes=max_bytes)"),
     ),
     # Raw store. Root and shard creation, temporary writes, install, cleanup and direct shard unlink.
