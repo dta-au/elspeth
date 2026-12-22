@@ -2,7 +2,7 @@
 
 from dataclasses import replace
 
-from elspeth.core.landscape.scheduler.read_model import RemainingWork
+from elspeth.contracts.scheduler import RemainingWork
 
 
 def test_rows_that_enter_the_queue_are_not_lost_progress() -> None:

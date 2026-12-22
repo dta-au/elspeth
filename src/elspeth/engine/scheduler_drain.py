@@ -51,7 +51,14 @@ from elspeth.contracts.errors import (
 from elspeth.contracts.pending_decision import PendingDecisionKind
 from elspeth.contracts.plugin_context import plugin_context_scope
 from elspeth.contracts.results import FailureInfo
-from elspeth.contracts.scheduler import BARRIER_EMISSION_ATTEMPT, FollowerResultFact, GroupLossSpec, TokenWorkItem, TokenWorkStatus
+from elspeth.contracts.scheduler import (
+    BARRIER_EMISSION_ATTEMPT,
+    FollowerResultFact,
+    GroupLossSpec,
+    RemainingWork,
+    TokenWorkItem,
+    TokenWorkStatus,
+)
 from elspeth.core.landscape.data_flow.serialization import restore_recorded_reason
 from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
 from elspeth.core.landscape.scheduler.work_items import work_item_id
@@ -70,7 +77,6 @@ if TYPE_CHECKING:
     from elspeth.core.landscape.execution_repository import ExecutionRepository
     from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
     from elspeth.core.landscape.scheduler import BarrierRestoreReadModel
-    from elspeth.core.landscape.scheduler.read_model import RemainingWork
     from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
     from elspeth.engine.barrier_coordination import _LiveBarrierHold
     from elspeth.engine.clock import Clock
