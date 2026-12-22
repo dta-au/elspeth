@@ -14,6 +14,7 @@ from urllib.parse import quote
 
 import pytest
 from sqlalchemy import Connection, create_engine
+from sqlalchemy.exc import OperationalError
 
 import elspeth.web.doctor as doctor
 from elspeth.contracts.database_url import parse_database_url
@@ -1357,6 +1358,21 @@ def test_landscape_inspection_keeps_the_commit_route_after_a_later_failure(failu
 
     assert inspection.schema.ok is False
     assert inspection.commit_route == _ROUTE_OK
+
+
+def test_an_unreadable_commit_profile_is_not_a_schema_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    engine, connection = _engine_with_connection()
+    connection.exec_driver_sql.side_effect = OperationalError("private statement", None, RuntimeError("private server text"))
+    probe = create_autospec(probe_landscape_schema, return_value=SchemaState.CURRENT)
+    monkeypatch.setattr(doctor, "create_engine", create_autospec(create_engine, return_value=engine))
+
+    inspection = _inspect_database(
+        "landscape_schema", "postgresql+psycopg://user:password@host/database", probe, require_authenticated_tls=False
+    )
+
+    assert inspection.commit_route == ContractCheck("landscape_commit_route", False, "commit settings could not be read (OperationalError)")
+    assert inspection.schema.ok is True
+    connection.rollback.assert_called_once_with()
 
 
 def test_landscape_commit_route_check_uses_the_rule_of_a_run_start() -> None:

@@ -18,6 +18,7 @@ from typing import Any, NamedTuple, cast
 
 from pydantic import ValidationError
 from sqlalchemy import Connection, Engine, create_engine, text
+from sqlalchemy.exc import SQLAlchemyError
 
 from elspeth.contracts.database_url import InvalidDatabaseURL, parse_database_url
 from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability
@@ -391,6 +392,11 @@ def landscape_commit_route_check(connection: Connection) -> ContractCheck:
     except PayloadDurabilityError as exc:
         # The refusal prints only known setting words, never server text.
         return ContractCheck("landscape_commit_route", False, str(exc))
+    except SQLAlchemyError as exc:
+        # The settings are unread, but the schema is not at fault. End the
+        # failed transaction so that the schema gets a result of its own.
+        connection.rollback()
+        return ContractCheck("landscape_commit_route", False, sanitize_error("commit settings could not be read", exc))
 
 
 class _Inspection(NamedTuple):

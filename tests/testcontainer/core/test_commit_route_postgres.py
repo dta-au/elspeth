@@ -176,6 +176,15 @@ def test_the_profile_is_read_from_the_server_catalog(plain: str) -> None:
         assert admin.execute(durability.POSTGRES_DURABILITY_SQL).fetchone() == expected
 
 
+def test_doctor_inspects_the_schema_after_the_profile_cannot_be_read(plain: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed statement ends the transaction. The schema probe then runs in another one."""
+    monkeypatch.setattr(durability, "POSTGRES_DURABILITY_SQL", "SELECT missing_function()")
+    inspection = _inspect_database("landscape_schema", plain, probe_landscape_schema, require_authenticated_tls=False)
+    assert inspection.commit_route is not None and inspection.commit_route.ok is False
+    assert inspection.commit_route.detail == "commit settings could not be read (ProgrammingError)"
+    assert inspection.state is SchemaState.MISSING
+
+
 def test_setting_marker_alone_is_enough(plain: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """No SQL can add an undotted setting, so name one that this server has."""
     sql = durability.POSTGRES_DURABILITY_SQL
