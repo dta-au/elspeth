@@ -333,9 +333,29 @@ Where a metrics exporter is installed, the counters
 `payload_ledger_phase_budget_exhausted_total` show such waits by step and
 reason before a run fails.
 
+On SQLite, every other write of a run to the Landscape database also waits
+when another connection holds the file's write lock: it asks for the lock
+again for up to the run liveness window (80 seconds). The first refusal is
+logged once as a warning:
+
+```text
+A Landscape write is waiting for the SQLite write lock. It asks again for up to 80 s.
+```
+
+A write that is still refused at the end of the window fails the run with
+`database is locked`, and a note on that error says how long it waited and
+that nothing was written. Check as in step 1, then resume the run. A run
+that failed this way while its source was still being read, or before it
+recorded any work, is refused by the resume check with the reason, as for
+any other failure at that point: start a fresh run. The
+heartbeat of a run, best-effort coordination events and the web sign-in
+audit do not wait this long: they ask once, with the 5-second timeout of the
+connection.
+
 If the web service is stopped while the database has been stuck for more
 than about 30 seconds, the service is ended hard, because it gets 30 seconds
-to stop. A ledger step that was waiting to be repeated had saved nothing;
+to stop. A Landscape write that was waiting for the lock had written
+nothing. A ledger step that was waiting to be repeated had saved nothing;
 a step that was waiting for its confirmation may or may not be saved, and
 the takeover or resume reads the ledger and decides. The run continues by
 takeover or resume, as after any other process death, and the rules above

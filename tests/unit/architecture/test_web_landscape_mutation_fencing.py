@@ -6194,13 +6194,16 @@ def _refusal_opener_is_proven(units: tuple[SourceUnit, ...]) -> bool:
     owner = owners[0]
     index = _function_index((owner,))
     definition = index.get((_RUN_COORDINATION_PATH, "_record_best_effort_event"))
+    # The plain opener asks for the SQLite write lock once, with the connection's standing
+    # wait: a best-effort event never waits as long as an ordinary write. Same engine.
     if definition is None or hashlib.sha256(_finalization_recipe_dump(definition).encode()).hexdigest() != (
-        "d7be729495c4fd388da0d5b5fb908dcf7427db1985fb52a53ffae2e08500a3c0"
+        "ddb711dbcf511c97e70c99ff83197ada577a8ceaa6909ac43848e60f0aac5341"
     ):
         return False
     resolver = _resolver_for_unit(owner)
     dependencies = {
         "begin_write": _BEGIN_WRITE_QUALIFIED,
+        "sqlite_standing_wait": "elspeth.core.landscape.database.sqlite_standing_wait",
         "ArbitrationScope": "elspeth.core.payload_ledger.arbitration.ArbitrationScope",
         "record_coordination_event": "elspeth.core.landscape.run_coordination_repository.record_coordination_event",
     }
@@ -16120,7 +16123,9 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     # Locked inspection changes read-only SQLite URIs only. Schema stamping still needs the empty-store proof.
     # Journal override validation compares file destinations before recovery and does not open the store.
     # Required pending decision columns and their CHECK leave locked empty-store stamping unchanged.
-    "src/elspeth/core/landscape/database.py": "097bb911672a40edcd250109941adf84eeb68b3da6988747ce34668589aaa47d",
+    # A SQLite writer without a budget of its own asks again for a busy write lock before
+    # its transaction begins. Locked EMPTY admission, occupancy and stamping are unchanged.
+    "src/elspeth/core/landscape/database.py": "aaf10607f0993c0be005d3f11b9907479ee4c1c031933670627ec413f3590827",
     "src/elspeth/core/schema_shape.py": "5b32f7faf09a03a7c482b48a092eb0f7cf5811eb927302ad72820fde81ceccb0",
 }
 
@@ -18044,7 +18049,7 @@ def _heartbeat_fence_implementation_violations(units: tuple[SourceUnit, ...]) ->
         textwrap.dedent("""\
         if not isinstance(member_token, WorkerMembershipToken):
             raise TypeError("worker heartbeat requires a WorkerMembershipToken")
-        with begin_write(engine) as conn:
+        with begin_write(engine, sqlite_busy_timeout_ms=sqlite_standing_wait(engine)) as conn:
             _bound_heartbeat_statement_waits(conn)
             locked_seat = conn.execute(
                 select(run_coordination_table.c.run_id).where(run_coordination_table.c.run_id == member_token.run_id).with_for_update()
@@ -18098,11 +18103,32 @@ def _non_run_writer_context(node: ast.FunctionDef | ast.AsyncFunctionDef) -> tup
         and _helper_receiver_owner(item.context_expr.func.value, resolver, item.context_expr)
         == "elspeth.core.landscape.database.LandscapeDB"
         and not item.context_expr.args
-        and not item.context_expr.keywords
+        and _only_the_standing_lock_wait(item.context_expr, resolver)
     ]
     if len(contexts) != 1 or not isinstance(contexts[0][1].optional_vars, ast.Name):
         return None
     return contexts[0][0], contexts[0][1].optional_vars.id
+
+
+def _only_the_standing_lock_wait(opener: ast.Call, resolver: _Resolver) -> bool:
+    """No argument, or only the standing SQLite lock wait of the same database's engine.
+
+    A non-run writer may ask for the write lock once instead of waiting as a
+    run's writes do. It may pass nothing else to its opener.
+    """
+    if not opener.keywords:
+        return True
+    if len(opener.keywords) != 1 or not isinstance(opener.func, ast.Attribute):
+        return False
+    wait = opener.keywords[0]
+    return (
+        wait.arg == "sqlite_busy_timeout_ms"
+        and isinstance(wait.value, ast.Call)
+        and resolver.qualified_name(wait.value.func, use=wait.value) == "elspeth.core.landscape.database.sqlite_standing_wait"
+        and not wait.value.keywords
+        and len(wait.value.args) == 1
+        and ast.unparse(wait.value.args[0]) == f"{ast.unparse(opener.func.value)}.engine"
+    )
 
 
 def _non_run_writer_violation(node: ast.FunctionDef | ast.AsyncFunctionDef, dml: Sequence[DmlIdentity]) -> str | None:
@@ -18210,7 +18236,9 @@ _REVIEWED_REGISTRY_MODULES = {
     # transaction, final durability check and PostgreSQL commit exemption.
     # Journal override validation leaves the engine constructors and deadline guard order unchanged.
     # Pending decision schema admission leaves deadline guard installation and clock issuance unchanged.
-    "src/elspeth/core/landscape/database.py": "ff5fa8ffb569dc23947f41929b6811ddc46f5659876c487db7ed91cefaf41100",
+    # begin_write asks again for a busy SQLite write lock, up to the run liveness window,
+    # before the transaction begins. Guard installation, write intent and clock issuance are unchanged.
+    "src/elspeth/core/landscape/database.py": "694fbc0f04c3b31b3e71ddb4b6069a1af8c0d1d29c804e04cea008713c567c9b",
     # ed3327b4… -> the value below: a confirmation read that has an arbitration budget of
     # its own is repeated in a loop inside the confirmation. The guard, the commit route
     # checks, the independent transaction and the required lookup are unchanged, and the
@@ -24994,7 +25022,7 @@ def _heartbeat_guard_source() -> str:
         from sqlalchemy import select
         from elspeth.contracts.coordination import WorkerMembershipToken
         from elspeth.contracts.errors import AuditIntegrityError
-        from elspeth.core.landscape.database import begin_write
+        from elspeth.core.landscape.database import begin_write, sqlite_standing_wait
         from elspeth.core.landscape.schema import run_coordination_table, runs_table
         from elspeth.core.landscape.run_coordination_repository import verify_membership_fence
 
@@ -25002,7 +25030,7 @@ def _heartbeat_guard_source() -> str:
         def fenced_heartbeat_transaction(engine, *, member_token: WorkerMembershipToken, verb: str):
             if not isinstance(member_token, WorkerMembershipToken):
                 raise TypeError("worker heartbeat requires a WorkerMembershipToken")
-            with begin_write(engine) as conn:
+            with begin_write(engine, sqlite_busy_timeout_ms=sqlite_standing_wait(engine)) as conn:
                 _bound_heartbeat_statement_waits(conn)
                 locked_seat = conn.execute(
                     select(run_coordination_table.c.run_id).where(run_coordination_table.c.run_id == member_token.run_id).with_for_update()
@@ -25033,8 +25061,20 @@ def test_heartbeat_guard_admits_the_exact_seat_then_member_implementation() -> N
         ("yield conn", "yield other_conn"),
         ("yield conn", "conn.execute(runs_table.delete())\n        yield conn"),
         ("_bound_heartbeat_statement_waits(conn)", "pass"),
+        ("begin_write(engine, sqlite_busy_timeout_ms=sqlite_standing_wait(engine))", "begin_write(engine)"),
+        ("sqlite_standing_wait(engine))", "sqlite_standing_wait(other))"),
     ],
-    ids=["removed-verifier", "removed-seat", "removed-seat-lock", "wrong-member", "wrong-yield", "extra-dml", "removed-wait-bound"],
+    ids=[
+        "removed-verifier",
+        "removed-seat",
+        "removed-seat-lock",
+        "wrong-member",
+        "wrong-yield",
+        "extra-dml",
+        "removed-wait-bound",
+        "long-lock-wait",
+        "wait-of-another-engine",
+    ],
 )
 def test_heartbeat_guard_rejects_implementation_drift(before: str, after: str) -> None:
     source = _heartbeat_guard_source()
@@ -25109,6 +25149,29 @@ def test_auth_event_guard_admits_the_exact_insert_on_its_database_connection() -
 def test_auth_event_guard_rejects_write_set_or_connection_drift(statement: str) -> None:
     unit = _auth_writer_guard_source(statement)
     assert _non_run_guard_reason(unit, "AuthAuditRepository._insert_auth_events") is not None
+
+
+@pytest.mark.parametrize(
+    ("opener", "admitted"),
+    [
+        ("self._db.write_connection(sqlite_busy_timeout_ms=sqlite_standing_wait(self._db.engine))", True),
+        ("self._db.write_connection(sqlite_busy_timeout_ms=sqlite_standing_wait(other.engine))", False),
+        ("self._db.write_connection(sqlite_busy_timeout_ms=lambda: 0)", False),
+        ("self._db.write_connection(sqlite_busy_timeout_ms=foreign_wait(self._db.engine))", False),
+        ("self._db.write_connection(sqlite_busy_timeout_ms=sqlite_standing_wait(self._db.engine), other=1)", False),
+        ("self._db.write_connection(other=sqlite_standing_wait(self._db.engine))", False),
+        ("self._db.write_connection(sqlite_standing_wait(self._db.engine))", False),
+    ],
+    ids=["standing-wait", "another-engine", "own-wait", "foreign-wait", "extra-argument", "other-keyword", "positional"],
+)
+def test_auth_event_guard_admits_only_the_standing_lock_wait_on_its_opener(opener: str, admitted: bool) -> None:
+    plain = _auth_writer_guard_source("conn.execute(auth_events_table.insert(), values)")
+    assert "self._db.write_connection()" in plain.source
+    source = plain.source.replace("self._db.write_connection()", opener).replace(
+        "import LandscapeDB\n", "import LandscapeDB, sqlite_standing_wait\n"
+    )
+    unit = _parse_source(plain.path, source)
+    assert (_non_run_guard_reason(unit, "AuthAuditRepository._insert_auth_events") is None) is admitted
 
 
 def test_auth_event_guard_rejects_payload_execution_outside_its_transaction() -> None:

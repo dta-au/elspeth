@@ -584,6 +584,16 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   `payload_ledger_phase_budget_exhausted_total` report waits by phase and
   reason where a metrics exporter is installed. A purge batch keeps its
   10-second budget.
+- A SQLite run no longer ends with `database is locked` after a short stall
+  of the Landscape database. A write that finds the file's write lock held
+  asks for it again for up to the run liveness window (80 seconds), where
+  it used to fail after one 5-second wait. Nothing of the write has run
+  while it waits, and a writer whose authority ended during the wait is
+  still refused by its fence. The first refusal is logged once as a warning,
+  and the error at the end of the window says how long the write waited and
+  what to check before a resume. The heartbeat of a run, best-effort
+  coordination events and the web sign-in audit keep the single 5-second
+  wait. PostgreSQL is unchanged.
 
 - Resolving an interpretation for a plugin with composer hints no longer fails with a server error.
 - In an admitted Sessions store, the YAML export action on a refused conversation's banner now opens the YAML view and uses the session name for the file.

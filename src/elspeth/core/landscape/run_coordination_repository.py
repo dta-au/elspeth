@@ -97,6 +97,7 @@ from elspeth.core.landscape.database import (
     Tier1Engine,
     _maybe_serialize_shared_connection,
     begin_write,
+    sqlite_standing_wait,
     verify_sqlite_tier1_pragmas,
 )
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
@@ -159,7 +160,7 @@ def fenced_heartbeat_transaction(engine: Tier1Engine, *, member_token: WorkerMem
     """
     if not isinstance(member_token, WorkerMembershipToken):
         raise TypeError("worker heartbeat requires a WorkerMembershipToken")
-    with begin_write(engine) as conn:
+    with begin_write(engine, sqlite_busy_timeout_ms=sqlite_standing_wait(engine)) as conn:
         _bound_heartbeat_statement_waits(conn)
         locked_seat = conn.execute(
             select(run_coordination_table.c.run_id).where(run_coordination_table.c.run_id == member_token.run_id).with_for_update()
@@ -550,7 +551,11 @@ def _record_best_effort_event(
     are not ``SQLAlchemyError`` and still surface as the programmer errors they are.
     """
     try:
-        with begin_write(engine) if arbitration is None else arbitration.coordination_transaction(engine) as conn:
+        # Best effort: keep the standing lock wait, never the patient default.
+        standing = sqlite_standing_wait(engine)
+        with (
+            begin_write(engine, sqlite_busy_timeout_ms=standing) if arbitration is None else arbitration.coordination_transaction(engine)
+        ) as conn:
             if arbitration is None:
                 _bound_heartbeat_statement_waits(conn)
             record_coordination_event(

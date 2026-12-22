@@ -13,7 +13,7 @@ from elspeth.core.canonical import canonical_json
 from elspeth.core.ids import generate_id
 from elspeth.core.landscape._database_ops import DatabaseOps, _safe_database_error_message
 from elspeth.core.landscape._helpers import now
-from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.database import LandscapeDB, sqlite_standing_wait
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.schema import auth_events_table
 
@@ -52,7 +52,8 @@ class AuthAuditRepository:
     def _insert_auth_events(self, values: list[dict[str, object]], *, context: str) -> None:
         """Own the transaction for the closed, non-run auth_events table."""
         try:
-            with self._db.write_connection() as conn:
+            # A web request keeps the standing lock wait, never the patient default.
+            with self._db.write_connection(sqlite_busy_timeout_ms=sqlite_standing_wait(self._db.engine)) as conn:
                 DatabaseOps.execute_insert_on(conn, auth_events_table.insert().values(values), context=context)
         except SQLAlchemyError as exc:
             raise LandscapeRecordError(
