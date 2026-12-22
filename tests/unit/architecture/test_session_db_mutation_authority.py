@@ -6572,35 +6572,39 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         # connection acquisition and read-only authority are unchanged.
     ),
     # Re-pinned: the read gains optional group, unadopted and lineage-frame
-    # predicates; same acquisition, same read-only SELECT, no event.
+    # predicates, then the run's bindings to prove each loss's closer; same
+    # acquisition, same read-only SELECT, no event.
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/group_losses.py",
         "GroupLossRepository.list_unadopted_group_losses",
         "<non-session-write-connection>",
         "write_connection",
-        "6bb7a56ecba2593d",
+        "ca40767912dd6f18",
         1,
         None,
     ),
     # Re-pinned: the read gains optional group, unadopted and lineage-frame
-    # predicates; same acquisition, same read-only SELECT, no event.
+    # predicates, then the run's bindings to prove each loss's closer; same
+    # acquisition, same read-only SELECT, no event.
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/group_losses.py",
         "GroupLossRepository.list_group_losses",
         "<non-session-write-connection>",
         "write_connection",
-        "5e2a108d8b1f69cc",
+        "bb303085e0fa99ef",
         1,
         None,
     ),
     # The three peer queries read the scheduler journal under the same
     # shared-connection lock as the status checks. None exposes a connection.
+    # follower_results re-pinned: it also reads whether the failed item recorded
+    # the outcome itself; same acquisition, still one read-only SELECT.
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/read_model.py",
         "SchedulerReadModel.follower_results",
         "<non-session-write-connection>",
         "write_connection",
-        "054bb80f4b33e8ee",
+        "b15780bddc813036",
         1,
         None,
     ),

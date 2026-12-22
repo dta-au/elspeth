@@ -1,6 +1,7 @@
 import { useEffect, type ReactNode } from "react";
 import { useAuth } from "../../hooks/useAuth";
 import { LoginPage } from "../auth/LoginPage";
+import { SignInUnconfirmed } from "../auth/SignInUnconfirmed";
 import { isAuthCallbackHash, isNavigationDestination, POST_LOGIN_REDIRECT_KEY } from "../../utils/hashRoutes";
 
 interface AuthGuardProps {
@@ -10,6 +11,7 @@ interface AuthGuardProps {
 /**
  * Auth gate component. Renders at the top of the component tree.
  * - Shows a loading spinner while checking stored credentials.
+ * - Says so, with a retry, if the server could not check a stored sign-in.
  * - Renders LoginPage if the user is not authenticated.
  * - Renders children if authenticated.
  *
@@ -33,7 +35,7 @@ interface AuthGuardProps {
  *   their normal ownership checks still decide whether access is allowed.
  */
 export function AuthGuard({ children }: AuthGuardProps) {
-  const { isAuthenticated, isLoading } = useAuth();
+  const { isAuthenticated, isLoading, signInUnconfirmed } = useAuth();
 
   // Preserve shared and private session destinations through authentication.
   // Restoring a private destination still goes through the owner's normal
@@ -101,6 +103,10 @@ export function AuthGuard({ children }: AuthGuardProps) {
         <span className="spinner spinner-page" aria-hidden="true" />
       </div>
     );
+  }
+
+  if (signInUnconfirmed) {
+    return <SignInUnconfirmed />;
   }
 
   if (!isAuthenticated) {

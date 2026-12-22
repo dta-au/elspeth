@@ -31,11 +31,11 @@ from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariant
 from elspeth.contracts.identity import LineageFrame, innermost_own_frame, pop_fork_frame, truncate_at_closer_frame
 from elspeth.contracts.payload_dependencies import DependencyManifest
 from elspeth.contracts.payload_identity import PayloadAssociation, PayloadRunMode
-from elspeth.contracts.payload_store import EphemeralPayloadStore
+from elspeth.contracts.payload_store import EphemeralPayloadStore, PayloadNotFoundError
 from elspeth.contracts.scheduler import TokenWorkItem, TokenWorkStatus
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.core.canonical import canonical_json, stable_hash
-from elspeth.core.checkpoint.serialization import checkpoint_dumps
+from elspeth.core.checkpoint.serialization import checkpoint_dumps, checkpoint_loads
 from elspeth.core.ids import generate_id
 from elspeth.core.landscape._database_ops import DatabaseOps
 from elspeth.core.landscape._helpers import now
@@ -77,6 +77,7 @@ from elspeth.core.landscape.schema import (
     token_work_items_table,
     tokens_table,
 )
+from elspeth.core.payload_ledger.published import hold_published
 from elspeth.core.payload_ledger.row_references import RowReferences
 from elspeth.core.payload_ledger.runtime import RunPayloadPublication, RunPayloadStore
 
@@ -111,6 +112,19 @@ class _TokenEnvelope:
         detached = dict(data)
         content = checkpoint_dumps({"data": detached, "contract": contract.to_checkpoint_format()}).encode("utf-8")
         return cls(PipelineRow(detached, contract), content, sha256(content).hexdigest())
+
+    @classmethod
+    def decode(cls, content: bytes, *, digest: str, token_id: str) -> _TokenEnvelope:
+        """Reopen the bytes that ``encode`` wrote for a committed token."""
+        if sha256(content).hexdigest() != digest:
+            raise AuditIntegrityError(f"Payload of token {token_id!r} does not match its content address")
+        stored = checkpoint_loads(content.decode("utf-8"))
+        if type(stored) is not dict or stored.keys() != {"data", "contract"}:
+            raise AuditIntegrityError(f"Payload of token {token_id!r} is not a {{data, contract}} envelope")
+        data, contract = stored["data"], stored["contract"]
+        if type(data) is not dict or type(contract) is not dict:
+            raise AuditIntegrityError(f"Payload of token {token_id!r} has an invalid data or contract field")
+        return cls(PipelineRow(data, SchemaContract.from_checkpoint(contract)), content, digest)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1047,6 +1061,52 @@ class RowTokenRepository:
             # Narrowing guard only — mypy cannot follow that through `exact`.
             raise AuditIntegrityError(f"fork_token: exact replay for parent token {parent_ref.token_id!r} lost its fork_group_id")
         return [child for child, _ordinal in children], fork_group_id
+
+    def read_committed_expansion(
+        self, parent_ref: TokenRef, *, member_token: WorkerMembershipToken, work_item: TokenWorkItem
+    ) -> tuple[list[PipelineRow], int]:
+        """The rows a lost claim's expansion committed, in order, and the step that expanded.
+
+        The claim passes them back to ``expand_token``, which checks them
+        against the committed children, so the transform is not called again.
+        """
+        if parent_ref.run_id != member_token.run_id or parent_ref.token_id != work_item.token_id:
+            raise AuditIntegrityError("read_committed_expansion: parent does not belong to the claimed work item")
+        if self._payload_store is None:
+            raise AuditIntegrityError("read_committed_expansion requires a payload store")
+        with self._db.read_only_connection() as conn:
+            children = [child for child, _ordinal in self._load_children_for_parent(conn, parent_ref=parent_ref)]
+        steps = {child.step_in_pipeline for child in children}
+        step = steps.pop() if len(steps) == 1 else None
+        if step is None:
+            raise AuditIntegrityError(f"Expansion of token {parent_ref.token_id!r} does not name one step for its children")
+        store = self._run_store(parent_ref.run_id)
+        reader: PayloadStore = self._payload_store
+        if store is not None:
+            from elspeth.core.payload_ledger.member import for_claim
+
+            reader = store = for_claim(store, member_token=member_token, work_item=work_item)
+        rows = []
+        for child in children:
+            ref = child.token_data_ref
+            if ref is None:
+                raise AuditIntegrityError(f"Expanded token {child.token_id!r} has no payload reference")
+            if store is not None:
+                publication_id = stable_hash((store.run_id, "tokens", child.token_id))
+                hold_published(
+                    store,
+                    owner_table="tokens",
+                    owner_key=child.token_id,
+                    field_name="token_data_ref",
+                    ref=ref,
+                    identities=((publication_id, f"tokens:{publication_id}"),),
+                )
+            try:
+                content = reader.retrieve(ref)
+            except PayloadNotFoundError as exc:
+                raise AuditIntegrityError(f"Payload {ref!r} of expanded token {child.token_id!r} is unavailable") from exc
+            rows.append(_TokenEnvelope.decode(content, digest=ref, token_id=child.token_id).row)
+        return rows, step
 
     def _load_children_for_parent(self, conn: Connection, *, parent_ref: TokenRef) -> list[tuple[Token, int]]:
         rows = (

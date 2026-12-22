@@ -411,6 +411,8 @@ or an image.
   with an audit integrity error that names the run and token. Run diagnostics for a run with one such frame now fail
   as a whole instead of showing the frame as stored. `can_resume` raises that error instead of returning a result.
   Minting a token from a parent whose stored lineage has a gap stops with the same error.
+- Resume refuses a stored group loss filed under a different coalesce or collector than the one that owns the group,
+  and a stored member key that is empty or not text. No release writes either.
 - A run interrupted after a nested group failed, which earlier releases refused to resume, now resumes and settles the
   enclosing member.
 - ELSPETH now requires Python 3.14: `requires-python` is `>=3.14,<3.15`, so an installer refuses Python 3.15 or later
@@ -640,7 +642,36 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - Resuming a run whose pipeline forks into many groups now reads the audit trail in time proportional to the number of
   groups. Restore previously probed every lineage frame in the run for each completed node state, so resume time grew
   with the square of the group count.
+- A run whose process ended after a row's final outcome was recorded, but before the row's work item closed, can now be
+  resumed. A member's loss is recorded together with its outcome, and resume closes the item with the recorded outcome
+  instead of running the row again. Resume previously refused such a run, or failed on a second outcome for the row.
+  This adds one database statement per lost collector member and two per lost fork branch, which read the time and mark
+  the loss as applied. Rows that complete need no extra statement.
+- A run that ended because a transform broke its declared contract on a grouped row can now be resumed; resume
+  previously refused it.
+- A run that ended on an error while a failed branch was failing its enclosing groups can now be resumed; resume could
+  refuse it with "already marked lost". Only losses that were committed before the error are kept, as after a process
+  that died at that point. 0.8.20 could not resume some runs stopped at this point either.
+- A run that stopped, on an error or a process death, after a row routed to a sink had failed its nested group but
+  before that row's work was closed can now be resumed; resume previously ended with "bound-group members that never
+  settled", as in 0.8.20.
+- A run that ended on an error after a row was split into several rows, but before the new rows were queued, can now be
+  resumed; 0.8.20 also refused it. Resume queues the recorded rows once. A transform that returned several rows is
+  not called again. For a fork, the gate and any transform before it in the same claim can run again, as after a process
+  that died at that point.
+- When a run or resume ends with failures or is interrupted, the command line counts the rows whose transform failed
+  by step and reason, and lists at most five of them with source position, step and reason in plain words. JSON output
+  has the counts in `rows_not_completed_by_reason`, the list in `rows_not_completed` and the total in
+  `rows_not_completed_total`. The web run results show the same for discarded
+  rows, including a row that a stop ended after an earlier step had run. If a failure record cannot be read, the
+  output says so and the command exits 4; an interrupted command keeps exit code 3.
+- Resume with many surviving failed groups no longer reads the run's settled groups again for every 64 failures, and
+  reads the surviving groups in pages.
+- Checking a group's stored lineage reads its descendants in pages instead of loading them all at once.
 - Opening a session no longer leaves a stale "Jump to latest" control showing.
+- Loading the page or signing in while the server is briefly away no longer signs you out. The page says that the server
+  could not be reached and offers "Try again" and "Sign out". Only a sign-in that the server rejects is removed.
+- When you sign out and the server cannot confirm it, the sign-in page now says so until you next sign in.
 - When the audit database, sessions database, rate-limit store or local account store fails to start, ELSPETH now closes the database connections and files it had opened before reporting the original error.
 - Switching chat sessions opens the new transcript at the right place: an empty one at the top and a loaded one at its latest message, reached without an animated scroll. The jump-to-latest button no longer stays visible or flashes after a switch or when the transcript is cleared.
 - Composer: validation repair guidance now describes each fix as an edit to the pipeline proposal, names only tools the planner can use, and states the conditions a repair must meet, so following it no longer leads to a further refusal in the covered cases. A connection named like a pipeline output is now repaired by renaming both its producer and its readers, and a pipeline cycle has its own repair naming the routes that can close it. A step's suggested destinations no longer include its own input. The shared fork-branch message names two barriers and counts the rest.

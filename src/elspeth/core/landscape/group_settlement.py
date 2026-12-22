@@ -549,19 +549,29 @@ class GroupSettlementReads:
             record = self._execution.get_group_record(run_id=run_id, group_id=group_id)
             if record is not None:
                 opener_token_id = record.opener_token_id
-        # Read the opener separately so the carrier batch contains exactly the carrier paths.
+        # Read the opener separately so each carrier page contains exactly the carrier paths.
         opener_path: tuple[LineageFrame, ...] = ()
         if opener_token_id is not None:
             try:
                 opener_path = self._data_flow.load_lineage_paths(run_id, [opener_token_id])[opener_token_id]
             except AuditIntegrityError as error:
                 # A group with no carriers has no prefix to check.
-                if self._data_flow.group_lineage_token_ids(run_id=run_id, group_id=group_id):
+                if next(self._data_flow.group_lineage_token_pages(run_id=run_id, group_id=group_id), ()):
                     raise AuditIntegrityError(f"Cannot verify member lineage of group {group_id!r} in run {run_id!r}: {error}") from error
                 return
-        members = self._data_flow.group_lineage_token_ids(run_id=run_id, group_id=group_id)
-        if not members:
-            return
+        # Hold one page of paths at a time: a group can have any number of descendants.
+        found = False
+        for members in self._data_flow.group_lineage_token_pages(run_id=run_id, group_id=group_id):
+            found = True
+            self._check_carrier_page(
+                run_id=run_id, group_id=group_id, opener_token_id=opener_token_id, opener_path=opener_path, members=members
+            )
+        if found and checked is not None:
+            checked.add(key)
+
+    def _check_carrier_page(
+        self, *, run_id: str, group_id: str, opener_token_id: str | None, opener_path: tuple[LineageFrame, ...], members: tuple[str, ...]
+    ) -> None:
         if opener_token_id is None:
             raise AuditIntegrityError(
                 f"Cannot verify member lineage of group {group_id!r} in run {run_id!r}: "
@@ -589,8 +599,6 @@ class GroupSettlementReads:
                     f"Group {group_id!r} in run {run_id!r}: token {token_id!r} lineage prefix disagrees with opener "
                     f"{opener_token_id!r} at group depth {depths[0]}."
                 )
-        if checked is not None:
-            checked.add(key)
 
     def _frame_closer(
         self, frame: LineageFrame, *, run_id: str, bindings: GroupBindingView, restore: BarrierRestoreReadModel

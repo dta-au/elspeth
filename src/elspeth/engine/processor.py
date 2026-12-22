@@ -153,6 +153,7 @@ from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecis
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.results import FailureInfo, failed_barrier_group_results
 from elspeth.contracts.scheduler import (
+    FINISHED_IN_CLAIM_PAIRS,
     GROUP_FAILED_REASON,
     BarrierEmission,
     BarrierTerminalOutcomeSpec,
@@ -695,6 +696,7 @@ class RowProcessor:
             data_flow=data_flow,
             before_terminal_audit=self._heartbeat_active_claim,
             declared_input_proof=traversal.declared_input_proof,
+            member_loss_specs=self.member_loss_specs,
         )
         self._gate_executor = GateExecutor(
             execution,
@@ -1694,6 +1696,7 @@ class RowProcessor:
         transform_name: str,
         node_id: NodeID,
         path_label: str,
+        loss_reason: str,
         ctx: PluginContext,
     ) -> None:
         """Record DROPPED_BY_FILTER or raise AuditIntegrityError on recorder failure."""
@@ -1704,6 +1707,7 @@ class RowProcessor:
                 ref=TokenRef(token_id=token.token_id, run_id=self._run_id),
                 outcome=TerminalOutcome.SUCCESS,
                 path=TerminalPath.FILTER_DROPPED,
+                group_losses=self.member_loss_specs(token, loss_reason),
             )
         except LandscapeRecordError as record_failure:
             raise AuditIntegrityError(
@@ -1720,6 +1724,7 @@ class RowProcessor:
         token: TokenInfo,
         gate_name: str,
         node_id: NodeID,
+        loss_reason: str,
         ctx: PluginContext,
     ) -> None:
         """Record terminal gate discard outcome or raise on audit failure."""
@@ -1730,6 +1735,7 @@ class RowProcessor:
                 ref=TokenRef(token_id=token.token_id, run_id=self._run_id),
                 outcome=TerminalOutcome.SUCCESS,
                 path=TerminalPath.GATE_DISCARDED,
+                group_losses=self.member_loss_specs(token, loss_reason),
             )
         except LandscapeRecordError as record_failure:
             raise AuditIntegrityError(
@@ -3356,6 +3362,28 @@ class RowProcessor:
             member_key=frame.member_key,
         )
 
+    def member_loss_specs(self, token: TokenInfo, reason: str) -> tuple[GroupLossSpec, ...]:
+        """The loss that ends with ``token``: its innermost bound member, or nothing.
+
+        A site that records a member's final outcome commits this loss in the
+        same transaction, then calls ``_settle_member_losses`` to tell the
+        closer. Read apart, a finished member with no recorded loss cannot be
+        told from a corrupt group, and resume refuses the run.
+        """
+        resolved = self._first_bound_frame(token)
+        if resolved is None:
+            return ()
+        frame, binding = resolved
+        return (
+            GroupLossSpec(
+                closer_name=binding.closer_name,
+                group_id=frame.group_id,
+                member_key=frame.member_key,
+                token_id=token.token_id,
+                reason=reason,
+            ),
+        )
+
     def _settle_member_losses(
         self,
         current_token: TokenInfo,
@@ -3364,8 +3392,13 @@ class RowProcessor:
         *,
         notify_in_memory: bool = True,
         escalated: bool = False,
+        committed_with_outcome: bool = False,
     ) -> list[RowResult]:
         """THE single settlement seam (spec §6.1) — now actually single.
+
+        ``committed_with_outcome`` is the caller's statement that this claim
+        already wrote ``member_loss_specs(current_token, reason)`` in the
+        transaction of the token's outcome.
 
         ``escalated`` (fix round 2, Ruling 42): the ONLY caller that passes
         `True` is `_record_group_member_terminals`'s escalation walk. There,
@@ -3461,6 +3494,7 @@ class RowProcessor:
                 member_key=frame.member_key,
                 token_id=member_token_id,
                 reason=effective_reason,
+                committed_with_outcome=committed_with_outcome,
             )
         )
         if not notify_in_memory:
@@ -3967,6 +4001,7 @@ class RowProcessor:
         self._mark_staged_loss_applied(frame, coordination_token.leader_epoch)
 
         if outcome is None:
+            self._barrier_intake.note_loss_at_coalesce(coalesce_name=str(coalesce_name), group_id=frame.group_id)
             return []
 
         if outcome.merged_token is not None:
@@ -5614,6 +5649,36 @@ class RowProcessor:
     # / _handle_transform_error_status directly. Every other handler in the family
     # is engine-internal.
 
+    def _result_recorded_by_lost_claim(
+        self,
+        token: TokenInfo,
+        ctx: PluginContext,
+        *,
+        coalesce_name: CoalesceName | None,
+        row_union_name: RowUnionName | None,
+    ) -> tuple[RowResult | tuple[RowResult, ...], list[WorkItem]] | None:
+        """The result and child work a lost claim recorded for this token, or None to run it.
+
+        A claim records a finished row's outcome, and any member loss with it,
+        before the claim itself closes. A worker that died in between leaves
+        the item to be reclaimed although nothing is left to run: the re-claim
+        closes the item with the recorded result. Its loss, if any, is already
+        in the ledger for the intake to replay. An expansion committed its
+        children's rows, so the re-claim queues those children and calls no
+        plugin. A fork committed no rows of its own, so the claim runs again
+        and matches the fork to its committed children.
+        """
+        if ctx.work_item is None or ctx.work_item.attempt <= 1:
+            return None
+        recorded = self._data_flow.get_token_outcome(token.token_id)
+        if recorded is None or not recorded.completed:
+            return None
+        if recorded.path is TerminalPath.EXPAND_PARENT:
+            return self._token_traversal.finish_committed_expansion(token, ctx, coalesce_name=coalesce_name, row_union_name=row_union_name)
+        if (recorded.outcome, recorded.path) not in FINISHED_IN_CLAIM_PAIRS:
+            return None
+        return RowResult(token=token, final_data=token.row_data, outcome=recorded.outcome, path=recorded.path), []
+
     def _process_single_token(
         self,
         token: TokenInfo,
@@ -5628,6 +5693,9 @@ class RowProcessor:
         *,
         attempt_offset: int,
     ) -> tuple[RowResult | tuple[RowResult, ...] | None, list[WorkItem]]:
+        recorded = self._result_recorded_by_lost_claim(token, ctx, coalesce_name=coalesce_name, row_union_name=row_union_name)
+        if recorded is not None:
+            return recorded
         return self._token_traversal.process_single_token(
             token,
             ctx,

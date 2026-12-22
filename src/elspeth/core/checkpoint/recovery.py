@@ -46,12 +46,14 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.group_settlement import GroupSettlementReads, assert_expand_member_count
+from elspeth.core.landscape.lineage_frames import load_member_keys, require_member_key
 from elspeth.core.landscape.model_loaders import RunLoader
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.scheduler import BarrierJournalRepository, SchedulerEventStore, SchedulerReadModel
 from elspeth.core.landscape.scheduler.group_losses import (
     group_loss_has_frame,
     group_member_loss_query,
+    raise_misplaced_group_loss,
     raise_unmatched_group_loss,
     validated_member_loss_reasons,
 )
@@ -566,6 +568,7 @@ def check_group_satisfiability_resumable(
     accepts on that ground.
     """
     unsatisfiable: list[UnsatisfiableGroupMember] = []
+    owners: dict[str, str] = {}
     with db.read_only_connection() as conn:
         # --- FORK groups: roster authority is the declared branch list. ---
         fork_rows = conn.execute(
@@ -580,7 +583,9 @@ def check_group_satisfiability_resumable(
         # group made this check quadratic in the group count (#187).
         fork_members_by_group: defaultdict[str, set[str]] = defaultdict(set)
         for row in fork_rows:
-            fork_members_by_group[str(row.group_id)].add(str(row.member_key))
+            fork_members_by_group[str(row.group_id)].add(
+                require_member_key(row.member_key, context=f"token_lineage_frames for group {row.group_id!r} (run {run_id!r})")
+            )
 
         for group_id in sorted(fork_members_by_group):
             seen = fork_members_by_group[group_id]
@@ -594,7 +599,7 @@ def check_group_satisfiability_resumable(
                     f"{sorted(bound)} bind a closer. Config/audit disagreement."
                 )
             sample = next(iter(bound))
-            closer_name = bindings.fork_branch_closers[sample]
+            closer_name = owners[group_id] = bindings.fork_branch_closers[sample]
             roster = bindings.fork_branch_rosters[sample]
             losses = validated_member_loss_reasons(
                 conn.execute(group_member_loss_query(run_id=run_id, closer_name=closer_name, group_id=group_id, kind=FrameKind.FORK))
@@ -631,10 +636,9 @@ def check_group_satisfiability_resumable(
             ).fetchall()
             for row in expand_rows:
                 group_id = str(row.group_id)
-                closer_name = bindings.scope_opener_closers[str(row.node_id)]
-                minted = {
-                    str(r.member_key)
-                    for r in conn.execute(
+                closer_name = owners[group_id] = bindings.scope_opener_closers[str(row.node_id)]
+                minted = load_member_keys(
+                    conn.execute(
                         select(token_lineage_frames_table.c.member_key)
                         .where(
                             token_lineage_frames_table.c.run_id == run_id,
@@ -642,8 +646,10 @@ def check_group_satisfiability_resumable(
                             token_lineage_frames_table.c.kind == FrameKind.EXPAND.value,
                         )
                         .distinct()
-                    )
-                }
+                    ),
+                    run_id=run_id,
+                    group_id=group_id,
+                )
                 assert_expand_member_count(run_id=run_id, group_id=group_id, declared=int(row.member_count), minted=len(minted))
                 losses = validated_member_loss_reasons(
                     conn.execute(group_member_loss_query(run_id=run_id, closer_name=closer_name, group_id=group_id, kind=FrameKind.EXPAND))
@@ -667,6 +673,14 @@ def check_group_satisfiability_resumable(
         ).first()
         if unmatched is not None:
             raise_unmatched_group_loss(unmatched._mapping)
+
+        # The frame proves the member, not the closer: two closers can bind the
+        # same kind. A loss filed under another one would leave its own group
+        # short of a loss and hand the other closer a group it never opened.
+        for row in conn.execute(select(ledger.c.closer_name, ledger.c.group_id).where(ledger.c.run_id == run_id).distinct()):
+            owner = owners[row.group_id] if row.group_id in owners else None
+            if owner != row.closer_name:
+                raise_misplaced_group_loss(run_id=run_id, group_id=row.group_id, closer_name=row.closer_name, owner=owner)
 
     if unsatisfiable and mode is GroupSatisfiabilityMode.ENTRY:
         unsatisfiable = _members_no_resume_can_settle(db, run_id, bindings, unsatisfiable)

@@ -45,9 +45,7 @@ def _build(root: Path, purpose: SinkEffectExecutionPurpose, all_lost: bool) -> I
     template += f"\npayload_store:\n  base_path: {root / 'payloads'}\n"
     for expression in window._ALL_LOST if all_lost else window._PARTIAL_LOST:
         template = template.replace(f'expression: "{expression}"', '''expression: "row['value'] / 0"''')
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(window, "_FOUR_LEAVES", template)
-        run = window._build(root, purpose)
+    run = window._build(root, purpose, pipeline=template)
     registry = RateLimitRegistry(RuntimeRateLimitConfig.from_settings(run.settings.rate_limit))
     try:
         run.orchestrator = Orchestrator(
