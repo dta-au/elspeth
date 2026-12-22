@@ -27,6 +27,7 @@ from tests.unit.core.payload_ledger.test_phase_retry import (
 from tests.unit.core.payload_ledger.test_store import _DATA, _KEY, _store
 
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.refused_sessions import report_refused_sessions
 from elspeth.core.landscape.schema import PayloadAttemptState
 from elspeth.core.payload_ledger import arbitration
 from elspeth.core.payload_ledger import store as module
@@ -175,17 +176,20 @@ class TestPostgresPhaseRetry(PhaseRetryCases):
             ]
         )
 
+    @pytest.mark.parametrize("driver", ["psycopg", "psycopg2"])
     @pytest.mark.parametrize("wrong", ["password", "database", "username"])
-    def test_a_refused_credential_or_database_is_not_a_wait(self, ledger_db: LandscapeDB, postgres_url: str, wrong: str) -> None:
-        url = make_url(postgres_url).set(**{wrong: f"no_such_{uuid4().hex}"})
+    def test_a_refused_credential_or_database_is_not_a_wait(self, postgres_url: str, wrong: str, driver: str) -> None:
+        url = make_url(postgres_url).set(drivername=f"postgresql+{driver}", **{wrong: f"no_such_{uuid4().hex}"})
         engine = create_engine(url)
+        report_refused_sessions(engine)
         try:
             with pytest.raises(OperationalError) as failure:
                 engine.connect()
         finally:
             engine.dispose()
-        assert failure.value.orig.pgconn.used_password is True
-        assert arbitration._transient(failure.value, ledger_db) is None
+        if driver == "psycopg":
+            assert failure.value.orig.pgconn.used_password is True
+        assert arbitration.transient_reason(failure.value, engine) is None
 
     def test_idle_session_ended_by_the_server_repeats_the_phase(self, ledger_db: LandscapeDB, tmp_path: Path, counts: Counts) -> None:
         store = replace(_store(ledger_db, tmp_path), limits=replace(limits(), idle_timeout_ms=200))
@@ -241,7 +245,7 @@ class TestPostgresPhaseRetry(PhaseRetryCases):
         with patch.object(module, "claim_on", side_effect=claim), pytest.raises(DBAPIError) as failure:
             store.acquire(_DATA, deadline=monotonic() + 20)
         assert failure.value.orig.diag.sqlstate == "57014"
-        assert arbitration._transient(failure.value, ledger_db) is None
+        assert arbitration.transient_reason(failure.value, ledger_db.engine) is None
         assert len(claims) == 1
         assert attempt_states(ledger_db) == []
         assert counts.nothing()

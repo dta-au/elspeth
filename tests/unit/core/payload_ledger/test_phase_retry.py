@@ -18,7 +18,7 @@ from pathlib import Path
 from threading import Event
 from time import monotonic, sleep
 from types import SimpleNamespace
-from typing import Any, get_args
+from typing import Any, cast, get_args
 from unittest.mock import patch
 
 import pytest
@@ -28,6 +28,7 @@ from sqlalchemy.exc import DBAPIError, OperationalError
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
 from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.refused_sessions import report_refused_sessions
 from elspeth.core.landscape.schema import (
     PayloadAttemptState,
     payload_attempts_table,
@@ -41,6 +42,7 @@ from elspeth.core.payload_ledger.attempts import PayloadAttemptError
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown, durable_phase
 from elspeth.core.payload_ledger.store import LedgerStore
 from elspeth.core.retention import purge as retention_purge
+from tests.helpers.postgres_startup import startup_server
 from tests.unit.core.payload_ledger.test_store import _DATA, _KEY, _store
 
 PHASES = frozenset({"claim", "seal", "abort", "settle", "confirmation"})
@@ -174,7 +176,7 @@ def retryable_before_commit(db: LandscapeDB) -> OperationalError:
     else:
         cause = ConnectionResetError("reply lost")
     error = OperationalError("COMMIT", None, cause, connection_invalidated=True)
-    assert arbitration._transient(error, db) is not None
+    assert arbitration.transient_reason(error, db.engine) is not None
     return error
 
 
@@ -259,7 +261,7 @@ class PhaseRetryCases:
         claim, claims = first_call_fails(module.claim_on, break_statement)
         with patch.object(module, "claim_on", side_effect=claim), pytest.raises(DBAPIError) as failure:
             store.acquire(_DATA, deadline=monotonic() + 20)
-        assert arbitration._transient(failure.value, ledger_db) is None
+        assert arbitration.transient_reason(failure.value, ledger_db.engine) is None
         assert len(claims) == 1
         assert attempt_states(ledger_db) == []
         assert counts.nothing()
@@ -628,7 +630,7 @@ def _sqlite_refusal(code: int) -> OperationalError:
     ],
 )
 def test_sqlite_waits_are_told_from_permanent_refusals(ledger_db: LandscapeDB, code: int, reason: str | None) -> None:
-    assert arbitration._transient(_sqlite_refusal(code), ledger_db) == reason
+    assert arbitration.transient_reason(_sqlite_refusal(code), ledger_db.engine) == reason
 
 
 @pytest.mark.parametrize(
@@ -636,19 +638,56 @@ def test_sqlite_waits_are_told_from_permanent_refusals(ledger_db: LandscapeDB, c
     [
         # Nothing listens on this port: a server that is down or restarting.
         ("postgresql+psycopg://user:secret@127.0.0.1:1/ledger", "connect"),
-        # The host does not resolve: a wrong address, not a wait.
-        ("postgresql+psycopg://user:secret@no-such-host.invalid:5432/ledger", None),
+        # A name service can fail for a moment while a database moves to another host.
+        ("postgresql+psycopg://user:secret@no-such-host.invalid:5432/ledger", "connect"),
     ],
 )
-def test_a_refused_new_session_is_a_wait_and_an_unknown_host_is_not(url: str, reason: str | None) -> None:
+def test_a_session_that_no_server_judged_is_a_wait(url: str, reason: str) -> None:
     pytest.importorskip("psycopg")
     engine = create_engine(url, connect_args={"connect_timeout": 3})
     try:
         with pytest.raises(OperationalError) as failure:
             engine.connect()
-        assert arbitration._transient(failure.value, SimpleNamespace(engine=engine)) == reason
+        assert arbitration.transient_reason(failure.value, engine) == reason
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize("driver", ["psycopg", "psycopg2"])
+def test_a_connect_that_may_not_fit_the_budget_is_not_started(counts: Counts, driver: str) -> None:
+    """The driver's connect limit (here 2 s, its shortest) is not cut to what is left of the budget."""
+    pytest.importorskip(driver)
+    with startup_server(None) as port:
+        engine = create_engine(f"postgresql+{driver}://user:secret@127.0.0.1:{port}/ledger", connect_args={"connect_timeout": 2})
+        report_refused_sessions(engine)
+        started = monotonic()
+        waits = arbitration.PhaseWaits(cast(LandscapeDB, SimpleNamespace(engine=engine)), started + 7.0, "claim")
+
+        def until_the_budget_ends() -> None:
+            while True:
+                try:
+                    engine.connect()
+                except OperationalError as exc:
+                    waits.absorb(exc)
+
+        with pytest.raises(OperationalError) as failure:
+            until_the_budget_ends()
+        elapsed = monotonic() - started
+        engine.dispose()
+    assert counts.waits.added == [{"phase": "claim", "reason": "connect"}] * 3
+    assert (len(counts.retries.added), len(counts.exhausted.added)) == (2, 1)
+    assert "This step saved nothing." in failure.value.__notes__[0]
+    assert 6.9 < elapsed < 7.5
+
+
+@pytest.mark.parametrize("driver", ["psycopg", "psycopg2"])
+@pytest.mark.parametrize("opened_by", [LandscapeDB, LandscapeDB.from_url], ids=["constructor", "from_url"])
+def test_every_writable_landscape_reports_a_refused_session(opened_by: Callable[[str], LandscapeDB], driver: str) -> None:
+    pytest.importorskip(driver)
+    url = f"postgresql+{driver}://user:secret@127.0.0.1:1/ledger"
+    with pytest.raises(OperationalError) as failure:
+        opened_by(url)
+    assert arbitration.transient_reason(failure.value, create_engine(url)) == "connect"
 
 
 def test_a_completion_deadline_belongs_to_its_arbitration(ledger_db: LandscapeDB, tmp_path: Path) -> None:

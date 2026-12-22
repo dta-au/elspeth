@@ -6212,8 +6212,10 @@ def _refusal_opener_is_proven(units: tuple[SourceUnit, ...]) -> bool:
     definition = index.get((_RUN_COORDINATION_PATH, "_record_best_effort_event"))
     # The plain opener asks for the SQLite write lock once, with the connection's standing
     # wait: a best-effort event never waits as long as an ordinary write. Same engine.
+    # Its handler also takes SQLiteBeginBusy, a refused BEGIN on SQLCipher, as the declared
+    # lost result. The transaction and the event it writes are unchanged.
     if definition is None or hashlib.sha256(_finalization_recipe_dump(definition).encode()).hexdigest() != (
-        "ddb711dbcf511c97e70c99ff83197ada577a8ceaa6909ac43848e60f0aac5341"
+        "774b84eb59bca751896f4fc25720ff74d0aa99c64fca51de331322ee50be0b1d"
     ):
         return False
     resolver = _resolver_for_unit(owner)
@@ -16142,7 +16144,9 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     # Required pending decision columns and their CHECK leave locked empty-store stamping unchanged.
     # A SQLite writer without a budget of its own asks again for a busy write lock before
     # its transaction begins. Locked EMPTY admission, occupancy and stamping are unchanged.
-    "src/elspeth/core/landscape/database.py": "aaf10607f0993c0be005d3f11b9907479ee4c1c031933670627ec413f3590827",
+    # Engines report the state of a refused psycopg2 connect, and an SQLite error without a result
+    # code is read as such. Locked EMPTY admission, occupancy and stamping are unchanged.
+    "src/elspeth/core/landscape/database.py": "988b26e29ecb9b25a04330db27c8554a74ba41b06633430adbf12db208cd44d6",
     "src/elspeth/core/schema_shape.py": "5b32f7faf09a03a7c482b48a092eb0f7cf5811eb927302ad72820fde81ceccb0",
 }
 
@@ -18255,7 +18259,10 @@ _REVIEWED_REGISTRY_MODULES = {
     # Pending decision schema admission leaves deadline guard installation and clock issuance unchanged.
     # begin_write asks again for a busy SQLite write lock, up to the run liveness window,
     # before the transaction begins. Guard installation, write intent and clock issuance are unchanged.
-    "src/elspeth/core/landscape/database.py": "694fbc0f04c3b31b3e71ddb4b6069a1af8c0d1d29c804e04cea008713c567c9b",
+    # Both writable constructors call report_refused_sessions right after the ownership guard: it
+    # listens on a psycopg2 connect only. sqlite_result_code reads an error that carries no code.
+    # Guard installation and order, write intent and clock issuance are unchanged.
+    "src/elspeth/core/landscape/database.py": "ab81531c40596206858621b3ae9a81fdb33a02b93922952cbe6127f1f05a09e5",
     # ed3327b4… -> the value below: a confirmation read that has an arbitration budget of
     # its own is repeated in a loop inside the confirmation. The guard, the commit route
     # checks, the independent transaction and the required lookup are unchanged, and the
@@ -18278,7 +18285,14 @@ _REVIEWED_REGISTRY_MODULES = {
     # the three SET LOCAL statements are unchanged.
     # 32a6891b… -> the value below: the note on an exhausted budget takes its statement of
     # what was saved from a table by step. No executable path of a transaction changed.
-    _PAYLOAD_ARBITRATION_PATH: "fbe7e1671936c3b02f30be80a09e6c34e84970f28bccc0ec6d2f7a62db7cba41",
+    # fbe7e167… -> the value below: the classification takes the engine and not the whole
+    # LandscapeDB, and is public with the note of the statement limit, so that the run
+    # heartbeat uses the same rules. No rule, opener or SET LOCAL statement changed.
+    # 117a1b46… -> the value below: the rule for a refused session moves to refused_sessions.py
+    # and also takes a connect that timed out, a name that did not resolve and psycopg2. A repeat
+    # after a failed connect must fit in what is left of the budget. The openers, the SET LOCAL
+    # statements, the binding recheck and "never repeat after COMMIT was sent" are unchanged.
+    _PAYLOAD_ARBITRATION_PATH: "5c91c713119eaaac38d148edac80b34aa22c79e0ec191ee93d59bf1232341820",
 }
 
 
@@ -20739,6 +20753,7 @@ _COORDINATION_FINALIZATION_DEPENDENCIES[
 _COORDINATION_FINALIZATION_RECIPES[(_RUN_COORDINATION_PATH, "_bound_heartbeat_statement_waits")] = """
 def _bound_heartbeat_statement_waits(conn: Connection) -> None:
     if conn.dialect.name == 'postgresql':
+        start_statement_limit(5.0)
         conn.exec_driver_sql("SET LOCAL lock_timeout = '4000ms'")
         conn.exec_driver_sql("SET LOCAL statement_timeout = '5000ms'")
 """
@@ -20768,6 +20783,7 @@ _COORDINATION_FINALIZATION_RECIPES[(_RUN_COORDINATION_PATH, "RunCoordinationRepo
 
 _COORDINATION_FINALIZATION_DEPENDENCIES[(_RUN_COORDINATION_PATH, "_bound_heartbeat_statement_waits")] = {
     "Connection": "sqlalchemy.engine.Connection",
+    "start_statement_limit": "elspeth.core.payload_ledger.arbitration.start_statement_limit",
 }
 _COORDINATION_FINALIZATION_DEPENDENCIES[(_RUN_COORDINATION_PATH, "_refuse_purged_run")] = {
     "NonResumableRunError": "elspeth.core.checkpoint.recovery.NonResumableRunError",
@@ -21398,7 +21414,10 @@ def test_optional_pin_page_is_inert_only_in_deferred_annotations(future: bool):
         ("arbitration.binding != payload_binding", "False"),
         ("self._engine, confirm=confirm, arbitration=arbitration", "self._engine, confirm=confirm"),
         ("                    arbitration.recheck_on(conn)", "                    arbitration.recheck_on(other)"),
-        ("from elspeth.core.payload_ledger.arbitration import ArbitrationScope", "from foreign import ArbitrationScope"),
+        (
+            "from elspeth.core.payload_ledger.arbitration import (\n    ArbitrationScope,",
+            "from foreign import ArbitrationScope\nfrom elspeth.core.payload_ledger.arbitration import (",
+        ),
         ("from elspeth.core.payload_ledger.seat import invalidate_displaced_on", "from foreign import invalidate_displaced_on"),
         ("invalidated.matches_on(conn)", "True"),
         ("invalidate_displaced_on(conn, token=token, binding=payload_binding)", "invalidate_displaced_on(conn, token=token, binding=None)"),

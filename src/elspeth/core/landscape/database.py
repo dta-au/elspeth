@@ -33,6 +33,7 @@ from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.contracts.url import SQLITE_CONNECT_PARAMS, SQLiteArguments, _scrub_database_query, require_sqlite_filename
 from elspeth.core.landscape.journal import LandscapeJournal
 from elspeth.core.landscape.lease_deadlines import install_deadline_guard
+from elspeth.core.landscape.refused_sessions import report_refused_sessions
 from elspeth.core.landscape.schema import SQLITE_SCHEMA_EPOCH, metadata, schema_identity_table
 from elspeth.core.landscape.transaction_ownership import install_transaction_ownership
 from elspeth.core.schema_identity import (
@@ -362,8 +363,14 @@ def _sqlite_write_lock_busy(exc: Exception) -> bool:
     if exc.statement != "BEGIN IMMEDIATE" or not isinstance(exc.orig, sqlite3.Error):
         return False
     # A plain SQLITE_LOCKED is a conflict inside one connection, which no wait resolves.
-    code = exc.orig.sqlite_errorcode
+    code = sqlite_result_code(exc.orig)
     return code & 0xFF == sqlite3.SQLITE_BUSY or code == sqlite3.SQLITE_LOCKED_SHAREDCACHE
+
+
+def sqlite_result_code(exc: sqlite3.Error) -> int:
+    """The SQLite result code, or SQLITE_OK for an error that Python's own checks raised without one."""
+    attributes = vars(exc)
+    return int(attributes["sqlite_errorcode"]) if "sqlite_errorcode" in attributes else sqlite3.SQLITE_OK
 
 
 def sqlite_standing_wait(engine: Engine) -> Callable[[], int] | None:
@@ -1776,6 +1783,7 @@ class LandscapeDB:
                 **engine_kwargs,
             )
         install_transaction_ownership(self._engine)
+        report_refused_sessions(self._engine)
         if self._passphrase is not None or self.connection_string.startswith("sqlite"):
             LandscapeDB._configure_sqlite(self._engine)
         if self._journal is not None:
@@ -2815,6 +2823,7 @@ class LandscapeDB:
 
         try:
             install_transaction_ownership(engine)
+            report_refused_sessions(engine)
             # SQLite-specific configuration
             if passphrase is not None or parsed.get_backend_name() == "sqlite":
                 cls._configure_sqlite(engine, read_only=read_only)
