@@ -207,6 +207,19 @@ are printed; the counts cover every entry.
   minimum age. The default is 24 hours; set `--min-age-hours N` (1 or more).
   The age is taken from the later of the file's content and status change
   times, so every file is recent for that long after a restore.
+- `Left for a live run`: the file is old enough, but a run or other holder
+  that is still live in this store started before the file's time, less a
+  six-minute margin (one minute because a run can reuse a file written up to
+  a minute before it started, five for clocks), and may have written it without recording it yet. A
+  provider batch job can hold such a file for hours. The file is listed and
+  left, and this is not a failure. Run the command again after the run ends.
+  A run counts as live while it is running and its leader or another of its
+  workers has renewed its heartbeat within the last five minutes; a staging
+  reservation or share counts until five minutes after its expiry. A run
+  whose worker stopped without closing it therefore stops holding files
+  about five minutes after its last heartbeat deadline, with no further
+  action. If that worker was only stalled and later continues, the rows
+  whose files were removed fail with an error and nothing false is recorded.
 - `Not recognised, left`: any other name, including links, files with more
   than one name, and folders such as `shares/` and `library/`. These are
   never opened, followed or removed.
@@ -218,7 +231,10 @@ elspeth --managed reconcile-payloads --settings settings.yaml --delete
 ```
 
 Confirm at the prompt or add `--yes`. `--yes` needs `--delete`. Removal can
-run with other clients connected. Each file is decided again in the database
+run with other clients connected. File times come from this host's clock and
+run times from the database clock. If the two differ by more than five
+minutes while a run or holder is live, the command stops and changes nothing:
+correct the clocks or wait for the run to end. Each file is decided again in the database
 when it is removed, with the lock, the recount and the records that purge
 uses. A file that a run has recorded since the listing is kept and counted
 under `Kept because a run recorded them`; this is not a failure. A run that

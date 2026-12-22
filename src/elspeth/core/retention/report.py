@@ -104,6 +104,7 @@ def leftover_summary(root_id: str, totals: LeftoverTotals) -> tuple[tuple[str, .
         f"Leftover files {totals.leftovers}, too recent {totals.young}. "
         f"Leftover temporary files {totals.temps}, too recent {totals.young_temps}, with a ledger record {totals.attributed_temps}. "
         f"Names not recognised {totals.unknown}.",
+        f"Left because a run that is still live started before them: files {totals.held}, temporary files {totals.held_temps}.",
     ]
     if not totals.removing:
         lines.append("Report only. No changes made. Repeat with --delete to remove the leftover files.")

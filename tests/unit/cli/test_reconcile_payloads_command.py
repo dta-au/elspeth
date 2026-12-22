@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import hashlib
-import time
 from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
 from uuid import uuid4
 
 import yaml
@@ -16,9 +14,9 @@ from typer.testing import CliRunner
 from elspeth.cli import app
 from elspeth.contracts import ReproducibilityGrade
 from elspeth.core.landscape import LandscapeDB
-from elspeth.core.payload_ledger import leftovers
 from tests.fixtures.public_purge import PublicPurgeDeployment, enrolled_deployment
 from tests.unit.cli.test_purge_command import _database_rows, tree_listing
+from tests.unit.core.payload_ledger.test_leftovers import _aged
 
 runner = CliRunner()
 _LEFT = b"written by a run that stopped before recording it"
@@ -65,8 +63,7 @@ def assert_managed_reconcile(tmp_path: Path, landscape_url: str) -> None:
             assert tree_listing(tmp_path) == tree
             assert _rows(case) == rows
 
-        aged = patch.object(leftovers, "_wall_clock", lambda: time.time() + 30 * 3600)
-        with aged:
+        with _aged(30):
             for args, managed in [
                 (("--delete", "--yes"), False),
                 (("--yes",), True),
@@ -98,12 +95,13 @@ def assert_managed_reconcile(tmp_path: Path, landscape_url: str) -> None:
             assert leftover.read_bytes() == _LEFT and temp.exists()
         rows, tree = _rows(case), tree_listing(tmp_path)
 
-        with aged:
+        with _aged(30):
             report = runner.invoke(app, _command(case), env=case.env)
             assert report.exit_code == 0, (report.output, report.exception)
             assert f"Leftover file {left}" in report.output and f"Leftover temporary file {left} {temp_id}" in report.output
             assert "Not recognised, left 'notes.txt'" in report.output
             assert "Entries listed 4, with a ledger record 1" in report.output
+            assert "Left because a run that is still live started before them: files 0, temporary files 0." in report.output
             assert "Report only. No changes made." in report.output
             assert kept not in report.output
             for content in (_LEFT, _KEPT, b"operator note"):

@@ -3187,6 +3187,7 @@ def reconcile_payloads(
     the file, or its temporary file, behind. Retention does not find these.
     This command lists them and, with --delete, removes them. Each removal is
     decided again in the database, so a file a run has since recorded is kept.
+    A file that a run still live in this store may have written is left too.
     Names it does not recognise are listed and left. Safe to stop and repeat.
     """
     import sqlite3

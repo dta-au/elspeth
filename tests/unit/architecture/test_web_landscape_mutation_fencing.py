@@ -1241,7 +1241,10 @@ _EXPECTED_PRODUCTION_CALLER_SHA256 = "6921fa64a4f6f8441e0947b73f5ccfb2f891956411
 # The release uses its locked connection for holds, flush and quarantines. The scheduler event carries the follower result.
 # A refused payload reference records its decision under the caller's worker fence:
 # record_refused_references -> _insert_event_on. One arrival.
-_EXPECTED_SUBORDINATE_EDGE_COUNT = 245
+# A temporary payload that no acquisition names records its decision and its outcome:
+# cleanup_orphan_temp -> _insert_event_on, twice. Measured by scripts/fencing_inventory.py
+# --baseline against 9f2e59b19d: one arrived edge of multiplicity two, none departed or moved.
+_EXPECTED_SUBORDINATE_EDGE_COUNT = 247
 # Export retry repair: 154 edges remain; _reserve_export -> _lock_stream moves
 # 30cdda6842ae896d -> 79fef0a1995bd81d because create excludes existing winners.
 # Measured by the gate's scanner against 49c184508: one moved, no arrivals/departures.
@@ -1265,7 +1268,7 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 245
 # verdict transaction.
 # Preserve the recorded reason at both aggregation writers, journal the
 # decision at both parking paths and bind the original quarantine reason.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "fd4a309e3443e7a131aaaa2beb1756984d9f3cc0a0098ea8645da813895898ec"
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "351f9095e6d7ee297ebf864d300d01f664ce1273975aa7b6183bf1a8b7ddfe86"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.

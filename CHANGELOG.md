@@ -457,7 +457,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   unexpectedly, and purge does not find them. The command changes nothing
   unless `--delete` is given; removal asks for confirmation unless `--yes`
   is added. It leaves any file changed within `--min-age-hours` (default 24),
-  any file a run has recorded and any name it does not recognise. Removals
+  any file that a run still live in the store may have written, any file a
+  run has recorded and any name it does not recognise. Removals
   are recorded in the audit as purge removals are. See
   [Remove files that no record accounts for](docs/runbooks/database-maintenance.md#remove-files-that-no-record-accounts-for).
 

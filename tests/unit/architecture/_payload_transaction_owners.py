@@ -143,7 +143,7 @@ _OWNERS: dict[str, tuple[str, tuple[str, ...]]] = {
     "effects.PayloadIssuer.__init__": ("059e0363736498e932c3a3d4", ("issuance.open_epoch_on",)),
     "effects.PayloadIssuer._record": ("640c3ee27ddcd03a0cdceb7a", ("issuance.issue_on", "issuance.retry_on")),
     # A temp that no acquisition names: the decision commits before the unlink and the outcome after it.
-    "effects.cleanup_orphan_temp": ("7237811ec6cd6ef94d2f323f", ("discrepancy._insert_event_on", "discrepancy._insert_event_on")),
+    "effects.cleanup_orphan_temp": ("a68578b4825e6def8cc7e974", ("discrepancy._insert_event_on", "discrepancy._insert_event_on")),
     # A page retains admitted members. Close confirms their bounded return
     # on the fresh reader or leaves the corresponding authority unresolved.
     "executor._Batch._close": ("34d0aa20784c1a43eb7bce72", ("issuance.close_epoch_on",)),

@@ -6,8 +6,9 @@ import json
 import os
 import time
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import contextmanager
 from dataclasses import replace
+from datetime import datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from threading import Event
@@ -17,11 +18,15 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import Connection, select
+from sqlalchemy import Connection, select, update
 
+from elspeth.contracts import ReproducibilityGrade
+from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.payload_admission import ClaimRequest
-from elspeth.contracts.payload_identity import PayloadBinding, PayloadLedgerError
+from elspeth.contracts.payload_identity import PayloadBinding, PayloadHolderKind, PayloadLedgerError
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.database_clock import read_landscape_decision_time, read_landscape_transaction_time
+from elspeth.core.landscape.run_coordination_repository import SeatReleaseOutcome
 from elspeth.core.landscape.schema import FROZEN_MEMBER_STATES, PayloadPermitState, metadata
 from elspeth.core.landscape.schema import payload_audit_events_table as events
 from elspeth.core.landscape.schema import payload_digests_table as digests
@@ -29,12 +34,17 @@ from elspeth.core.landscape.schema import payload_members_table as members
 from elspeth.core.landscape.schema import payload_permits_table as permits
 from elspeth.core.landscape.schema import payload_reservations_table as reservations
 from elspeth.core.landscape.schema import payload_work_table as work
+from elspeth.core.landscape.schema import run_coordination_table as seats
+from elspeth.core.landscape.schema import runs_table as runs
 from elspeth.core.payload_ledger import arbitration, effects, executor, leftovers
 from elspeth.core.payload_ledger.attempts import claim_on, seal_on
+from elspeth.core.payload_ledger.authority import reserve_holder_on
 from elspeth.core.payload_ledger.binding import recheck_payload_binding
 from elspeth.core.payload_ledger.liveness import LockMode
 from elspeth.core.payload_ledger.protection import has_live_sources_on
 from elspeth.core.payload_ledger.store import LedgerStore
+from tests.fixtures.landscape import make_factory
+from tests.fixtures.run_payload_admission import active_run_payload
 from tests.unit.core.payload_ledger.test_executor import _approval, _file, _orphan, _policy
 from tests.unit.core.payload_ledger.test_files import DATA, KEY, _Root, _temp, _verify
 from tests.unit.core.payload_ledger.test_store import _store
@@ -67,9 +77,41 @@ def second(ledger_db: LandscapeDB) -> Iterator[LandscapeDB]:
         yield db
 
 
-def _aged(hours: float = 2) -> AbstractContextManager[object]:
-    """Every file written so far is older than the minimum age."""
-    return patch.object(leftovers, "_wall_clock", lambda: time.time() + hours * 3600)
+@contextmanager
+def _aged(hours: float = 2) -> Iterator[None]:
+    """Time has passed on the host and in the database: files are older, and holders and seats nearer their expiry."""
+
+    def database_clock(conn: Connection) -> datetime:
+        return read_landscape_decision_time(conn) + timedelta(hours=hours)
+
+    with (
+        patch.object(leftovers, "_wall_clock", lambda: time.time() + hours * 3600),
+        patch.object(leftovers, "_database_clock", database_clock),
+    ):
+        yield
+
+
+def _heartbeat(db: LandscapeDB, run_id: str, *, seconds: float) -> None:
+    """Set the leader seat's deadline on the database clock, as a renewing or a stopped leader leaves it."""
+    with db.engine.begin() as conn:
+        deadline = read_landscape_transaction_time(conn) + timedelta(seconds=seconds)
+        conn.execute(update(seats).where(seats.c.run_id == run_id).values(leader_heartbeat_expires_at=deadline))
+
+
+def _reserve_holder(root: _Root, name: str, *, hours: float) -> None:
+    with root.db.write_connection() as conn:
+        reserve_holder_on(
+            conn,
+            root.binding,
+            kind=PayloadHolderKind.RUN,
+            holder_id=name,
+            owner_id=f"stager-{name}",
+            request_id=f"request-{name}",
+            expires_at=read_landscape_decision_time(conn) + timedelta(hours=hours),
+        )
+
+
+_LEDGER_WORK = ("payload_work", "payload_members", "payload_reservations", "payload_permits", "payload_digests")
 
 
 def _sweep(
@@ -350,7 +392,6 @@ class LeftoverCases:
         """A writer that installs the same bytes after the listing has a recent file and no ledger row yet."""
         root.plant()
         read_page = leftovers.LeftoverSweep._read_page
-        later = time.time() + 2 * HOUR
 
         def install_after_listing(sweep: leftovers.LeftoverSweep) -> leftovers._Page:
             page = read_page(sweep)
@@ -358,13 +399,14 @@ class LeftoverCases:
                 assert page.leftovers == (KEY,)
                 fresh = root.path.with_name(f".{KEY}.{'0' * 32}.tmp")
                 fresh.write_bytes(DATA)
+                later = leftovers._wall_clock()
                 os.utime(fresh, (later, later))
                 os.replace(fresh, root.path)
             return page
 
         rows = _rows(root.db)
         with (
-            patch.object(leftovers, "_wall_clock", lambda: later),
+            _aged(),
             patch.object(leftovers.LeftoverSweep, "_read_page", install_after_listing),
             patch.object(os, "unlink", side_effect=AssertionError("recent payload")),
         ):
@@ -374,6 +416,142 @@ class LeftoverCases:
         after = _rows(root.db)
         for table in ("payload_work", "payload_members", "payload_reservations", "payload_permits", "payload_digests"):
             assert after[table] == rows[table], f"a file that is too recent is not nominated: {table}"
+
+    def test_live_run_keeps_old_unrecorded_files_until_it_ends(self, root: _Root) -> None:
+        """A run may have staged a file hours ago and not recorded it yet. Its age says nothing while the run is live."""
+        run = active_run_payload(root.db, root.binding.root, "live-run")
+        token = run.authority.token
+        assert token is not None
+        key = _orphan(root.binding, b"staged by the live run")
+        path, temp = _file(root.binding, key), _orphan_temp(root.binding, key)
+        # The leader keeps renewing its seat while the host and the database move two hours on.
+        _heartbeat(root.db, "live-run", seconds=3 * HOUR)
+        rows = _rows(root.db)
+        with _aged(), patch.object(os, "unlink", side_effect=AssertionError("a live run's file")):
+            report, _ = _run(root.db, root.binding, remove=False)
+            kept, steps = _run(root.db, root.binding, remove=True)
+        for totals in (report, kept):
+            assert (totals.leftovers, totals.held, totals.young) == (0, 1, 0)
+            assert (totals.temps, totals.held_temps, totals.young_temps) == (0, 1, 0)
+            assert totals.complete and totals.exit_code == 0, "files left for a live run are not a failure"
+        assert [step.held for step in steps if step.held] == [(key,)]
+        assert kept.removed == 0 and kept.removed_temps == 0
+        assert path.read_bytes() == b"staged by the live run" and temp.exists()
+        after = _rows(root.db)
+        for table in _LEDGER_WORK:
+            assert after[table] == rows[table], table
+
+        factory = make_factory(root.db, payload_store=run)
+        factory.run_lifecycle.complete_run(
+            RunStatus.COMPLETED, coordination_token=token, reproducibility_grade=ReproducibilityGrade.FULL_REPRODUCIBLE
+        )
+        assert factory.run_coordination.release_seat(token=token) is SeatReleaseOutcome.RELEASED
+        with _aged():
+            ended, _ = _run(root.db, root.binding, remove=True)
+        assert (ended.leftovers, ended.held, ended.removed) == (1, 0, 1)
+        assert (ended.temps, ended.held_temps, ended.removed_temps) == (1, 0, 1) and ended.complete
+        assert not path.exists() and not temp.exists() and _digest(root.db, key) == ("DELETED", 1)
+
+    def test_run_whose_leader_stopped_holds_files_only_until_its_heartbeat_lapses(self, root: _Root) -> None:
+        """Nothing closes the run of a killed worker. Its seat's deadline is the rule a takeover uses, and the rule here."""
+        active_run_payload(root.db, root.binding.root, "stopped-run")
+        key = _orphan(root.binding, b"staged, then the worker stopped")
+        path = _file(root.binding, key)
+        two_hours = 2 * HOUR
+        # The deadline passed a minute ago: within the margin, the run still counts as live.
+        _heartbeat(root.db, "stopped-run", seconds=two_hours - 60)
+        with _aged():
+            recent, _ = _run(root.db, root.binding, remove=True)
+        assert (recent.held, recent.removed) == (1, 0) and path.exists()
+        _heartbeat(root.db, "stopped-run", seconds=two_hours - leftovers.CLOCK_MARGIN_SECONDS - 60)
+        with _aged():
+            lapsed, _ = _run(root.db, root.binding, remove=True)
+        assert (lapsed.held, lapsed.leftovers, lapsed.removed) == (0, 1, 1) and lapsed.complete
+        assert not path.exists()
+        with root.db.connection() as conn:
+            assert conn.execute(select(runs.c.status, runs.c.completed_at).where(runs.c.run_id == "stopped-run")).one() == (
+                RunStatus.RUNNING,
+                None,
+            ), "the run was never closed and no longer blocks the cleanup"
+
+    def test_file_reused_by_a_run_that_started_just_after_it_is_left(self, root: _Root) -> None:
+        """Written at T, the run starts shortly after and stages the same bytes, then waits for hours on a provider.
+
+        Staging reuses the file and sets its time only when the file is more
+        than a minute old, so the file's time stays before the run's start.
+        """
+        key = _orphan(root.binding, b"written before the run that reuses it")
+        path = _file(root.binding, key)
+        time.sleep(1.1)
+        active_run_payload(root.db, root.binding.root, "batch-run")
+        _heartbeat(root.db, "batch-run", seconds=4 * HOUR)
+        assert leftovers.HELD_MARGIN_SECONDS == leftovers._held_margin() >= leftovers.CLOCK_MARGIN_SECONDS + 60
+        # With no allowance for clocks, the reuse limit alone still covers the file.
+        with (
+            patch.object(leftovers, "CLOCK_MARGIN_SECONDS", 0.25),
+            _aged(3),
+            patch.object(os, "unlink", side_effect=AssertionError("a live run's file")),
+        ):
+            totals, _ = _run(root.db, root.binding, remove=True)
+        assert (totals.leftovers, totals.held, totals.young, totals.removed) == (0, 1, 0, 0) and totals.complete
+        assert path.read_bytes() == b"written before the run that reuses it"
+
+    def test_reserved_holder_holds_later_files_until_it_expires(self, root: _Root) -> None:
+        """Only files that are not older than the oldest live holder's start are left for it."""
+        before = _orphan(root.binding, b"older than every live holder")
+        # The margin exists for clocks that differ. Here one host has both, and a second separates the times.
+        time.sleep(1.1)
+        with patch.object(leftovers, "CLOCK_MARGIN_SECONDS", 0.25), patch.object(leftovers, "STAGED_REUSE_SECONDS", 0):
+            _reserve_holder(root, "waiting", hours=5)
+            after = _orphan(root.binding, b"written after the holder started")
+            with _aged():
+                first, _ = _run(root.db, root.binding, remove=True)
+            assert (first.leftovers, first.held, first.removed) == (1, 1, 1)
+            assert not _file(root.binding, before).exists() and _file(root.binding, after).exists()
+        with _aged():
+            within_margin, _ = _run(root.db, root.binding, remove=True)
+        assert (within_margin.held, within_margin.removed) == (1, 0)
+        with _aged(6):
+            expired, _ = _run(root.db, root.binding, remove=True)
+        assert (expired.held, expired.removed) == (0, 1) and not _file(root.binding, after).exists()
+
+    def test_holder_that_starts_after_the_listing_holds_the_file_at_nomination(self, root: _Root) -> None:
+        key = _orphan(root.binding, b"listed, then a run started")
+        read_page = leftovers.LeftoverSweep._read_page
+
+        def start_after_listing(sweep: leftovers.LeftoverSweep) -> leftovers._Page:
+            page = read_page(sweep)
+            if page.leftovers:
+                assert page.leftovers == (key,)
+                _reserve_holder(root, "late", hours=5)
+            return page
+
+        rows = _rows(root.db)
+        with (
+            _aged(),
+            patch.object(leftovers.LeftoverSweep, "_read_page", start_after_listing),
+            patch.object(os, "unlink", side_effect=AssertionError("a live holder's file")),
+        ):
+            totals, _ = _run(root.db, root.binding, remove=True)
+        assert (totals.leftovers, totals.removed) == (1, 0) and totals.complete
+        assert _file(root.binding, key).exists()
+        after = _rows(root.db)
+        for table in _LEDGER_WORK:
+            assert after[table] == rows[table], table
+
+    def test_clocks_that_differ_refuse_while_a_holder_is_live(self, root: _Root) -> None:
+        _reserve_holder(root, "waiting", hours=5)
+        key = _orphan(root.binding, b"cannot be compared")
+        rows, tree = _rows(root.db), _tree(root.binding.root)
+        # The host clock is two hours ahead of the database clock.
+        with patch.object(leftovers, "_wall_clock", lambda: time.time() + 2 * HOUR):
+            for remove in (False, True):
+                with pytest.raises(leftovers.LeftoverClockError, match="clock"):
+                    _run(root.db, root.binding, remove=remove)
+        assert _file(root.binding, key).exists() and _tree(root.binding.root) == tree
+        after = _rows(root.db)
+        for table in _LEDGER_WORK:
+            assert after[table] == rows[table], table
 
     def test_referenced_file_is_never_nominated(self, root: _Root) -> None:
         pending = root.claim()

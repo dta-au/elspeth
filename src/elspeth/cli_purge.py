@@ -89,6 +89,10 @@ class LeftoverReport:
             self._line(f"Too recent, left {key}")
         for temp in step.young_temps:
             self._line(f"Too recent, left temporary file {temp.sha256} {temp.temp_id}")
+        for key in step.held:
+            self._line(f"Left for a live run {key}")
+        for temp in step.held_temps:
+            self._line(f"Left for a live run, temporary file {temp.sha256} {temp.temp_id}")
         for name in step.unknown:
             # A name on disk is untrusted text. Print it escaped and bounded.
             shown = ascii(name.name if name.shard is None else f"{name.shard}/{name.name}")

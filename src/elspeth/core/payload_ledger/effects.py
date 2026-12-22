@@ -300,7 +300,7 @@ def cleanup_orphan_temp(
     installer that renames its temp in the same call, and no record can refer
     to a temp name. The absence of a row is read under the namespace lock. The
     age bound is a second guard: removing the temp of a live installer makes
-    its rename fail, and it writes the payload again.
+    its rename fail, and that acquisition fails with an error.
     """
     _require_exclusive(scope)
     if not isinstance(expected, OrphanTemp) or expected.namespace != scope.binding.namespace:
