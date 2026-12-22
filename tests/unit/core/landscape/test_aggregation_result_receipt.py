@@ -102,7 +102,7 @@ def test_completion_failure_rolls_back_node_batch_and_receipt(monkeypatch: pytes
             members=members,
             expansion_parent_token_id="tok-0",
             duration_ms=duration_ms,
-            success_reason=None,
+            success_reason_json=None,
             context_after=AggregationFlushContext(
                 trigger_type=TriggerType.END_OF_SOURCE.value,
                 buffer_size=2,
@@ -237,7 +237,7 @@ def test_completion_accepts_original_batch_acceptances_on_a_retry_batch() -> Non
         ),
         expansion_parent_token_id="tok-0",
         duration_ms=1.0,
-        success_reason=None,
+        success_reason_json=None,
         context_after=AggregationFlushContext(
             trigger_type=TriggerType.END_OF_SOURCE.value,
             buffer_size=2,
@@ -319,7 +319,7 @@ def test_completion_refuses_buffered_acceptance_outside_the_retry_lineage() -> N
             ),
             expansion_parent_token_id="tok-0",
             duration_ms=1.0,
-            success_reason=None,
+            success_reason_json=None,
             context_after=AggregationFlushContext(
                 trigger_type=TriggerType.END_OF_SOURCE.value,
                 buffer_size=1,
@@ -411,7 +411,7 @@ def test_completion_rejects_member_with_buffered_history_and_terminal_outcome() 
             ),
             expansion_parent_token_id="tok-0",
             duration_ms=1.0,
-            success_reason=None,
+            success_reason_json=None,
             context_after=AggregationFlushContext(
                 trigger_type=TriggerType.END_OF_SOURCE.value,
                 buffer_size=1,

@@ -1,4 +1,9 @@
-"""Tests for the portable SQLite insert-builder contract rule."""
+"""Tests for the portable SQLite insert-builder contract rule.
+
+Scope. Builders are paired by reference within a function, not by whether each
+one is called. In a module without a PostgreSQL builder the rule reports builder
+imports and direct calls.
+"""
 
 from __future__ import annotations
 
@@ -8,16 +13,12 @@ from pathlib import Path
 
 import pytest
 
+from elspeth_lints.core.ast_walker import ParsedPythonFile, walk_python_files
 from elspeth_lints.core.protocols import Finding
 from elspeth_lints.rules.contract_invariants.portable_sqlite_insert.rule import find_portable_sqlite_insert_findings
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-PORTABLE_DISPATCH_MODULES = (
-    "src/elspeth/core/landscape/scheduler/group_losses.py",
-    "src/elspeth/web/preferences/service.py",
-    "src/elspeth/web/secrets/user_store.py",
-    "src/elspeth/web/sessions/service.py",
-)
+PRODUCT_ROOT = REPO_ROOT / "src" / "elspeth"
 
 
 def test_sqlite_only_insert_import_is_rejected() -> None:
@@ -396,11 +397,142 @@ def test_unbound_attribute_insert_call_is_accepted() -> None:
     assert findings == []
 
 
-@pytest.mark.parametrize("relative_path", PORTABLE_DISPATCH_MODULES)
-def test_current_repository_dispatch_modules_are_accepted(relative_path: str) -> None:
-    source = (REPO_ROOT / relative_path).read_text(encoding="utf-8")
-    findings = find_portable_sqlite_insert_findings(ast.parse(source), relative_path)
+_COMPLETE_DISPATCH = """
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
+def complete(conn, table):
+    if conn.dialect.name == "sqlite":
+        return sqlite_insert(table)
+    elif conn.dialect.name == "postgresql":
+        return postgresql_insert(table)
+    raise NotImplementedError(conn.dialect.name)
+"""
+
+
+@pytest.mark.parametrize(
+    ("body", "lines", "message"),
+    [
+        pytest.param(
+            """
+def other(conn, table):
+    return sqlite_insert(table)
+""",
+            [13],
+            "outside a branch",
+            id="unguarded-call",
+        ),
+        pytest.param(
+            """
+def other(conn, table):
+    builder = sqlite_insert
+    return builder(table)
+""",
+            [13],
+            "outside a branch",
+            id="unguarded-uncalled-reference",
+        ),
+        pytest.param(
+            """
+def other(conn, table):
+    if conn.dialect.name == "sqlite":
+        return sqlite_insert(table)
+    raise NotImplementedError(conn.dialect.name)
+""",
+            [14],
+            "in the same function",
+            id="no-postgresql-branch",
+        ),
+        pytest.param(
+            """
+def other(conn, first, second):
+    if conn.dialect.name == "sqlite":
+        conn.execute(sqlite_insert(first))
+    elif conn.dialect.name == "postgresql":
+        conn.execute(postgresql_insert(first))
+    if conn.dialect.name == "sqlite":
+        conn.execute(sqlite_insert(second))
+""",
+            [14, 18],
+            "in the same function",
+            id="second-dispatch-in-one-function-incomplete",
+        ),
+        pytest.param(
+            """
+def other(conn, table):
+    return postgresql_insert(table) if conn.dialect.name == "sqlite" else sqlite_insert(table)
+""",
+            [13, 13],
+            "Dialect branch for",
+            id="swapped-conditional-expression",
+        ),
+        pytest.param(
+            """
+def other(conn, table):
+    if conn.dialect.name == "sqlite":
+        return sqlite_insert(table)
+    else:
+        return sqlite_insert(table)
+""",
+            [16],
+            "Dialect branch for 'postgresql'",
+            id="sqlite-builder-in-else-arm",
+        ),
+    ],
+)
+def test_complete_dispatch_elsewhere_in_the_module_does_not_cover_another_function(body: str, lines: list[int], message: str) -> None:
+    assert _analyze(_COMPLETE_DISPATCH) == []
+
+    findings = _analyze(_COMPLETE_DISPATCH + body)
+
+    assert [finding.line for finding in findings] == lines
+    assert all(message in finding.message for finding in findings)
+
+
+def test_conditional_expression_and_stored_dialect_dispatches_are_accepted() -> None:
+    findings = _analyze(
+        """
+        from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+        from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+        class Store:
+            def __init__(self, engine):
+                dialect = engine.dialect.name
+                self._dialect = dialect
+
+            def upsert(self, table):
+                if self._dialect == "sqlite":
+                    return sqlite_insert(table)
+                elif self._dialect == "postgresql":
+                    return postgresql_insert(table)
+
+        def forward(conn, table):
+            return sqlite_insert(table) if conn.dialect.name == "sqlite" else postgresql_insert(table)
+
+        def reversed_arms(conn, table):
+            return (postgresql_insert if conn.dialect.name == "postgresql" else sqlite_insert)(table)
+        """
+    )
+
+    assert findings == []
+
+
+def test_product_dispatches_are_accepted() -> None:
+    dispatching: list[str] = []
+    findings: list[Finding] = []
+    for parsed in walk_python_files(PRODUCT_ROOT):
+        assert isinstance(parsed, ParsedPythonFile)
+        if any(isinstance(node, ast.ImportFrom) and node.module == "sqlalchemy.dialects.sqlite" for node in ast.walk(parsed.tree)):
+            path = parsed.path.relative_to(REPO_ROOT).as_posix()
+            dispatching.append(path)
+            findings.extend(find_portable_sqlite_insert_findings(parsed.tree, path))
+
+    assert {
+        "src/elspeth/core/landscape/execution/sink_effect_reservation.py",
+        "src/elspeth/web/coordination/rate_limit_authority.py",
+        "src/elspeth/web/secrets/user_store.py",
+        "src/elspeth/web/sessions/shared_imports.py",
+    } <= set(dispatching)
     assert findings == []
 
 

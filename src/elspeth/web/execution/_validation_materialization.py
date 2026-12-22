@@ -500,7 +500,7 @@ class FileInjectContentRefusal:
     def repair(self) -> str:
         """The path that works for the planner, naming this node and entry."""
         if self.cause == "default_content":
-            return "Use on_miss: null or on_miss: fail and handle the miss downstream."
+            return 'Use on_miss: "null" (that string) or on_miss: "fail" and handle the miss downstream.'
         if self.cause == "unaddressable_entry":
             return (
                 "Give the entry a name of that form, then attach the user's upload to it. In mode select the entry "
@@ -519,7 +519,7 @@ class FileInjectContentRefusal:
     def repair_for_person(self) -> str:
         """The same path, worded for a person reading a refused run or import."""
         if self.cause == "default_content":
-            return "Remove default_content and use on_miss: null or on_miss: fail."
+            return 'Remove default_content and use on_miss: "null" (that string) or on_miss: "fail".'
         if self.cause == "unaddressable_entry":
             return f"Rename the entry to a name of that form, then attach the uploaded file to it. {FILE_INJECT_ENTRY_RENAME_CONSEQUENCE}"
         return f"Save the text as a file, upload it in this session, then attach the upload at '{self._content_path}'."

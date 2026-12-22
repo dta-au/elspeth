@@ -8,6 +8,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from elspeth_lints.core.ast_dump import stable_ast_dump
 from elspeth_lints.core.ast_walker import walk_function_own_scope
 from elspeth_lints.core.protocols import Finding, RuleContext, RuleMetadata, RuleScope
 from elspeth_lints.rules.contract_invariants.validation_theatre.metadata import RULE_ID, RULE_METADATA, SUGGESTION
@@ -96,7 +97,7 @@ class ValidationTheatreVisitor(ast.NodeVisitor):
 
     def _fingerprint(self, node: ast.Return) -> str:
         context = ":".join(self.symbol_stack) if self.symbol_stack else "_module_"
-        payload = f"{RULE_ID}|{self.file_path}|{context}|{node.lineno}|{ast.dump(node, include_attributes=False)}"
+        payload = f"{RULE_ID}|{self.file_path}|{context}|{node.lineno}|{stable_ast_dump(node)}"
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 

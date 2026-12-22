@@ -72,6 +72,7 @@ from tests.helpers import web_reserve_worker_six as _reserve_worker_six
 from tests.helpers import web_worker_whole_scope_origin as _reserve_worker_whole_scope_origin
 from tests.helpers.tree_gate import iter_gate_files
 from tests.helpers.web_recovery_producer_contract import recovery_cell_contract as _reserve_recovery_cell_contract_uncached
+from tests.helpers.web_reserve_reviewed_order import reviewed_order_failure
 from tests.unit.architecture.test_session_db_mutation_authority import _attach_parents as _attach_session_inventory_parents
 from tests.unit.architecture.test_session_db_mutation_authority import _ProductionWriterCollector
 from tests.unit.core.landscape.test_database_clock_authority import (
@@ -713,7 +714,9 @@ def _verb_authority_scope(path: str, method: str) -> str:
 # The ledger's remaining writes, cancellation seat and paired renewal add
 # 85 net sites. The two operation completion paths share a single CAS.
 # Both empty and nonempty releases use the same group_records insert.
-_EXPECTED_DML_COUNT = 256
+# Inline payload registration adds six inserts, all in inline._register_on: the same six
+# tables the two-phase claim and seal write. The write set is unchanged.
+_EXPECTED_DML_COUNT = 262
 # D8.1 (P4-D8 elspeth-43ddb79074): 6ca139a7… → 504d39e2…. Count 139 and the write set
 # unchanged; twelve construction FINGERPRINTS moved because the constructions
 # themselves were rewritten to fence first / execute once: the eleven
@@ -855,7 +858,7 @@ _EXPECTED_DML_COUNT = 256
 # Include each ledger writer and its callers' receipt-bound mutations.
 # Pending sink transitions in the journal and disposition writers persist
 # decision provenance together with the outcome. The write set is unchanged.
-_EXPECTED_DML_INVENTORY_SHA256 = "c8e3c17585addb4e1b97d930246a83beca78d0358069c9c4b49fc4c7a2f9e082"
+_EXPECTED_DML_INVENTORY_SHA256 = "924b635ab0f004513ae1cf603ef3eea4eb5643028107c6eaeb44e36fb988a6fa"
 _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
     {
         ("aggregation_result_members", "insert"),
@@ -1240,7 +1243,8 @@ _EXPECTED_PRODUCTION_CALLER_SHA256 = "6921fa64a4f6f8441e0947b73f5ccfb2f891956411
 # The release uses its locked connection for holds, flush and quarantines. The scheduler event carries the follower result.
 # A refused payload reference records its decision under the caller's worker fence:
 # record_refused_references -> _insert_event_on. One arrival.
-_EXPECTED_SUBORDINATE_EDGE_COUNT = 245
+# Inline payload registration: inline._register_on is called from settle and from _record_on.
+_EXPECTED_SUBORDINATE_EDGE_COUNT = 248
 # Export retry repair: 154 edges remain; _reserve_export -> _lock_stream moves
 # 30cdda6842ae896d -> 79fef0a1995bd81d because create excludes existing winners.
 # Measured by the gate's scanner against 49c184508: one moved, no arrivals/departures.
@@ -1264,7 +1268,7 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 245
 # verdict transaction.
 # Preserve the recorded reason at both aggregation writers, journal the
 # decision at both parking paths and bind the original quarantine reason.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "fd4a309e3443e7a131aaaa2beb1756984d9f3cc0a0098ea8645da813895898ec"
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "05460a835644f808235c8faa4add338a676eabe9e12c77241c91b3f0b2254280"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -1377,6 +1381,13 @@ def _lexical_scope(node: ast.AST) -> ast.AST:
 
 
 def _reserve_annotation_reference(node: ast.AST, *, deferred_annotations: bool) -> bool:
+    """Whether ``node`` is read only as an annotation its module never evaluates.
+
+    The interpreter floor alone defers a signature annotation. A variable
+    annotation in a module or class body still needs the future import: see
+    ``web_reserve_dependency_roles``.
+    """
+    deferred_signatures = deferred_annotations or _reserve_dependency_roles.declared_floor_defers_annotations()
     for ancestor in _ancestors(node):
         if isinstance(ancestor, ast.AnnAssign):
             if node not in ast.walk(ancestor.annotation):
@@ -1386,13 +1397,13 @@ def _reserve_annotation_reference(node: ast.AST, *, deferred_annotations: bool) 
                 isinstance(ancestor.target, ast.Attribute) and isinstance(_lexical_scope(ancestor), (ast.FunctionDef, ast.AsyncFunctionDef))
             )
         if isinstance(ancestor, ast.arg) and ancestor.annotation is not None and node in ast.walk(ancestor.annotation):
-            return deferred_annotations
+            return deferred_signatures
         if (
             isinstance(ancestor, (ast.FunctionDef, ast.AsyncFunctionDef))
             and ancestor.returns is not None
             and node in ast.walk(ancestor.returns)
         ):
-            return deferred_annotations
+            return deferred_signatures
         if isinstance(ancestor, ast.stmt):
             return False
     return False
@@ -6556,12 +6567,173 @@ _reserve_FULL_SOURCE_PATHS = (
 )
 
 _reserve_CANCEL_ROUTE_PATH = "src/elspeth/web/sessions/routes/composer/operations.py"
-_reserve_CANCEL_ROUTE_SHA256 = "04f8b27323e16ba9c21551911316e915158cd6ac7d4e662da17a81b18bf87187"
+_reserve_CANCEL_ROUTE_SHA256 = "d765fb0354e409b65dd6214f176c45b2015431ed11def9b3987d289b82a8524f"
 _reserve_CANCEL_CONSUMERS = {
     "src/elspeth/web/composer_watch_reads.py": "099b7e92f3617d5d9f39b479c1f21f229375e24e20208d294c822d7099cf6e3f",
     "src/elspeth/web/sessions/composer_turn.py": "ee051ff50c4d7f6d1f54bb22d28b162d04d4730b2a4cb89ea4016e701a01d468",
     "src/elspeth/web/sessions/composer_async_worker.py": "6f401e07f254066a90e0941356d6e4f7bf62748704ae67773f9323560bbd210f",
 }
+
+
+# Each reviewed attribute write whose target name is computed.
+_reserve_REFLECTIVE_WRITERS = {
+    "src/elspeth/contracts/blobs.py": (("_guard_frozen_attr", "Exception.__setattr__(instance, name, value)"),),
+    "src/elspeth/contracts/declaration_contracts.py": (
+        ("implements_dispatch_site.wrap", "setattr(method, _DISPATCH_SITE_MARKER_ATTR, site_name)"),
+    ),
+    "src/elspeth/contracts/freeze.py": (("freeze_fields", "object.__setattr__(instance, name, frozen)"),),
+    "src/elspeth/engine/executors/state_guard.py": (("stamp_node_state_id", "setattr(exc, _EXCEPTION_NODE_STATE_ID_ATTR, state_id)"),),
+    "src/elspeth/engine/orchestrator/counter_classification.py": (
+        ("apply_counter_increments", "setattr(counters, field_name, getattr(counters, field_name) + 1)"),
+    ),
+    "src/elspeth/engine/orchestrator/outcomes.py": (
+        ("reconcile_sink_write_diversions", "setattr(counters, field_name, getattr(counters, field_name) - diversion_count)"),
+    ),
+    "src/elspeth/plugins/infrastructure/discovery.py": (
+        ("_bind_canonical_module_to_parent", "setattr(parent, child_name, module)"),
+        ("create_dynamic_hookimpl", "setattr(DynamicHookImpl, hook_method_name, decorated_method)"),
+    ),
+    "src/elspeth/plugins/infrastructure/templates.py": (
+        ("_NoFoldCodeGenerator.visit_EvalContextModifier", "setattr(frame.eval_ctx, keyword.key, keyword.value.value)"),
+    ),
+    "src/elspeth/testing/__init__.py": (("make_execution_counters", "setattr(counters, key, value)"),),
+    "src/elspeth/web/composer/protocol.py": (
+        ("ComposerConvergenceError.__setattr__", "super().__setattr__(name, value)"),
+        ("ComposerPluginCrashError.__setattr__", "super().__setattr__(name, value)"),
+        ("ComposerRuntimePreflightError.__setattr__", "super().__setattr__(name, value)"),
+        ("ToolArgumentError.__setattr__", "super().__setattr__(name, value)"),
+    ),
+}
+
+
+def _reserve_reflected_field(call):
+    """Return the written field selector, or ``None`` where it is not the second argument."""
+    receiver = call.func.value if isinstance(call.func, ast.Attribute) else None
+    if isinstance(receiver, ast.Call) and isinstance(receiver.func, ast.Name) and receiver.func.id == "super":
+        return None
+    return call.args[1] if len(call.args) > 1 else None
+
+
+def _reserve_reflective_writers(unit):
+    return Counter(
+        (_symbol(node), ast.unparse(node))
+        for node in ast.walk(unit.tree)
+        if isinstance(node, ast.Call)
+        and (
+            (isinstance(node.func, ast.Name) and node.func.id in {"setattr", "delattr", "__setattr__", "__delattr__"})
+            or (isinstance(node.func, ast.Attribute) and node.func.attr in {"setattr", "delattr", "__setattr__", "__delattr__"})
+        )
+        and not isinstance(_reserve_reflected_field(node), ast.Constant)
+    )
+
+
+def _reserve_reflective_writer_failures(units):
+    failures = []
+    for unit in units:
+        actual, expected = _reserve_reflective_writers(unit), Counter(_reserve_REFLECTIVE_WRITERS.get(unit.path, ()))
+        if actual != expected:
+            changed = (actual - expected) + (expected - actual)
+            failures.extend(f"unknown reflective writer {unit.path}:{symbol}" for symbol in sorted({site[0] for site in changed}))
+    return failures
+
+
+_reserve_CANCEL_TOKENS = frozenset({"COMPOSER_CANCEL_REQUESTED", "COMPOSER_LEASE_LOST", "COMPOSER_SHUTDOWN", "COMPOSER_DEADLINE"})
+# Every reviewed use of a cancellation cause outside its owner: the enclosing
+# symbol and the call, comparison or statement that consumes it.
+_reserve_CANCEL_USES = {
+    "src/elspeth/web/composer_watch_reads.py": (
+        ("ComposerOperationWatchReader.check_cutoff", "asyncio.CancelledError(COMPOSER_LEASE_LOST)"),
+        ("ComposerOperationWatchReader.check_cutoff", "asyncio.CancelledError(COMPOSER_SHUTDOWN)"),
+    ),
+    "src/elspeth/web/sessions/composer_turn.py": (
+        ("<module>", "_COMPOSER_OPERATION_CANCEL_REQUESTED: Final = COMPOSER_CANCEL_REQUESTED"),
+        ("<module>", "_COMPOSER_OPERATION_LEASE_LOST: Final = COMPOSER_LEASE_LOST"),
+        ("<module>", "_COMPOSER_OPERATION_SHUTDOWN: Final = COMPOSER_SHUTDOWN"),
+    ),
+    "src/elspeth/web/sessions/composer_async_worker.py": (
+        ("ComposerAsyncWorker._run_started_under_lease", "asyncio.CancelledError(COMPOSER_SHUTDOWN)"),
+        ("ComposerAsyncWorker._watch", "cancellation.args[0] in (COMPOSER_LEASE_LOST, COMPOSER_SHUTDOWN)"),
+        ("ComposerAsyncWorker._watch", "cancellation.args[0] in (COMPOSER_LEASE_LOST, COMPOSER_SHUTDOWN)"),
+        ("ComposerAsyncWorker._watch", "owner.cancel(COMPOSER_CANCEL_REQUESTED)"),
+        ("ComposerAsyncWorker._watch", "owner.cancel(COMPOSER_LEASE_LOST)"),
+        ("ComposerAsyncWorker._watch", "owner.cancel(COMPOSER_LEASE_LOST)"),
+        ("ComposerAsyncWorker._watch", "owner.cancel(COMPOSER_LEASE_LOST)"),
+        ("ComposerAsyncWorker._watch", "owner.cancel(COMPOSER_SHUTDOWN)"),
+        ("ComposerAsyncWorker.stop", "self._loop_task.cancel(COMPOSER_SHUTDOWN)"),
+        ("ComposerAsyncWorker.stop", "task.cancel(COMPOSER_SHUTDOWN)"),
+    ),
+}
+_reserve_CANCEL_ROUTE_OUTLINES = {
+    "_authority": "return cast(ComposerAsyncOperationAuthority, request.app.state.composer_async_operation_authority)",
+    # It can only turn the damage error into a refusal: it never suppresses one.
+    "_damage_refuses_only_its_session": """
+        try:
+            yield
+        except ComposerOperationDamagedError as exc:
+            slog.error(...)
+            raise HTTPException(...) from exc
+    """,
+    "cancel_composer_operation": """
+        try:
+            await _verify_session_ownership(session_id, user, request)
+        except HTTPException as exc:
+            raise HTTPException(...) from exc
+        with _damage_refuses_only_its_session(session_id):
+            row = await run_sync_in_worker(_authority(request).get, session_id=session_id, operation_id=str(operation_id))
+        if row is None or row.actor_user_id != user.user_id:
+            raise HTTPException(status_code=404, detail=..., headers=...)
+        with _damage_refuses_only_its_session(session_id):
+            await run_sync_in_worker(
+                _authority(request).request_cancel,
+                session_id=session_id,
+                operation_id=str(operation_id),
+                cancelled_failure=request_cancelled_error,
+            )
+        ...
+        if result.status in ("queued", "running"):
+            request.app.state.composer_async_worker.signal_local_cancel(session_id=session_id, operation_id=str(operation_id))
+        return result
+    """,
+}
+
+
+def _reserve_cancel_use(node):
+    """Name the enclosing symbol and the expression that consumes ``node``."""
+    consumer = next(ancestor for ancestor in _ancestors(node) if isinstance(ancestor, (ast.Call, ast.Compare, ast.stmt)))
+    return _symbol(node), ast.unparse(consumer)
+
+
+def _reserve_cancel_use_failures(units):
+    indexed = {unit.path: unit for unit in units}
+    failures = []
+    for path, expected in _reserve_CANCEL_USES.items():
+        tree = indexed[path].tree
+        names = {
+            alias.asname or alias.name
+            for statement in ast.walk(tree)
+            if isinstance(statement, ast.ImportFrom)
+            for alias in statement.names
+            if alias.name in _reserve_CANCEL_TOKENS
+        }
+        actual = [
+            _reserve_cancel_use(node)
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.Name, ast.Attribute))
+            and isinstance(node.ctx, ast.Load)
+            and (node.id in names if isinstance(node, ast.Name) else node.attr in _reserve_CANCEL_TOKENS)
+        ]
+        failures.extend(
+            f"cancellation cause use changed {path}:{symbol}"
+            for symbol in sorted({use[0] for use in ((Counter(actual) - Counter(expected)) + (Counter(expected) - Counter(actual)))})
+        )
+    route = indexed[_reserve_CANCEL_ROUTE_PATH]
+    for name, outline in _reserve_CANCEL_ROUTE_OUTLINES.items():
+        function = _reserve_node_at(route, name)
+        if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            failures.append("cancellation route is missing " + name)
+        elif failure := reviewed_order_failure(function, outline):
+            failures.append("cancellation route: " + failure)
+    return failures
 
 
 def _reserve_cancel_route_failures(sources):
@@ -6630,6 +6802,9 @@ def _reserve_recipe_failures(units):
     cancel_consumer_failures = _reserve_cancel_consumer_failures(sources)
     if cancel_consumer_failures:
         return cancel_consumer_failures
+    cancel_use_failures = _reserve_cancel_use_failures(units)
+    if cancel_use_failures:
+        return cancel_use_failures
     if any(path not in sources for path in _reserve_recipes.SELECTION):
         return ["required transitive recipe source is missing"]
     actual = _reserve_recipes.snapshot({p: sources[p] for p in _reserve_recipes.SELECTION})
@@ -7326,6 +7501,67 @@ def _reserve_authority_receiver_contract(units):
     return []
 
 
+def _reserve_static_only_test(tree, test):
+    """Whether ``test`` is exactly the typing constant that is false at run time."""
+    if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
+        owner = [node for node in tree.body if isinstance(node, ast.ImportFrom) and node.module == "typing" and node.level == 0]
+        name = "TYPE_CHECKING"
+    elif isinstance(test, ast.Attribute) and ast.unparse(test) == "typing.TYPE_CHECKING":
+        owner = [node for node in tree.body if isinstance(node, ast.Import)]
+        name = "typing"
+    else:
+        return False
+    if not any(alias.name == name and alias.asname is None for node in owner for alias in node.names):
+        return False
+    bound = 0
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            bound += sum((alias.asname or alias.name) == name for alias in node.names)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound += node.name == name
+        elif isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            bound += (node.id if isinstance(node, ast.Name) else node.attr) in {name, "TYPE_CHECKING"}
+    return bound == 1
+
+
+def _reserve_scope_statements(body, tree):
+    """Yield the statements that execute in one scope, inside every compound statement."""
+    for statement in body:
+        yield statement
+        if isinstance(statement, ast.If) and _reserve_static_only_test(tree, statement.test):
+            yield from _reserve_scope_statements(statement.orelse, tree)
+        elif isinstance(statement, ast.Match):
+            for case in statement.cases:
+                yield from _reserve_scope_statements(case.body, tree)
+        elif isinstance(statement, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try, ast.TryStar)):
+            for field, value in ast.iter_fields(statement):
+                if field in {"body", "orelse", "finalbody"}:
+                    yield from _reserve_scope_statements(value, tree)
+                elif field == "handlers":
+                    for handler in value:
+                        yield from _reserve_scope_statements(handler.body, tree)
+
+
+def _reserve_bound_values(value):
+    """Yield the expressions whose objects a binding of ``value`` can store."""
+    if isinstance(value, (ast.Tuple, ast.List, ast.Set)):
+        for element in value.elts:
+            yield from _reserve_bound_values(element)
+    elif isinstance(value, ast.Dict):
+        for element in value.values:
+            yield from _reserve_bound_values(element)
+    elif isinstance(value, (ast.Starred, ast.NamedExpr)):
+        yield from _reserve_bound_values(value.value)
+    elif isinstance(value, ast.IfExp):
+        yield from _reserve_bound_values(value.body)
+        yield from _reserve_bound_values(value.orelse)
+    elif isinstance(value, ast.BoolOp):
+        for element in value.values:
+            yield from _reserve_bound_values(element)
+    else:
+        yield value
+
+
 def _reserve_selected_origin_effect_failures(
     units,
     extra_roots=frozenset(),
@@ -7452,7 +7688,9 @@ def _reserve_selected_origin_effect_failures(
                 return [alias.asname or alias.name for alias in statement.names]
             return []
 
-        definition = [statement for statement in owner_unit.tree.body if name in bound_names(statement)]
+        definition = [
+            statement for statement in _reserve_scope_statements(owner_unit.tree.body, owner_unit.tree) if name in bound_names(statement)
+        ]
         if len(definition) != 1:
             source_bindings.append("selected owned origin has no unique source producer " + qualified)
             continue
@@ -7525,9 +7763,33 @@ def _reserve_selected_origin_effect_failures(
     unresolved = source_bindings + _reserve_plugin_path_producer_failures(units) + _reserve_authority_receiver_contract(units)
 
     def selected_module_names():
-        return {q.rsplit(".", 1)[0] for q in selected} | {
+        names = {q.rsplit(".", 1)[0] for q in selected} | {
             origin_module for (origin_module, _), binding in bindings.items() if binding[0] == "object" and binding[1] in selected
         }
+        while True:
+            # A module that binds a selected module, or a package that holds
+            # one, exposes the selected names inside it.
+            grown = (
+                names
+                | {origin_module for (origin_module, _), binding in bindings.items() if binding[0] == "module" and binding[1] in names}
+                | {name.rpartition(".")[0] for name in names if name.rpartition(".")[0] in modules}
+            )
+            if grown == names:
+                return names
+            names = grown
+
+    def imported_module(callee, value):
+        """Resolve a constant import call to its module, or ``None``."""
+        if not value.args or not isinstance(value.args[0], ast.Constant) or type(value.args[0].value) is not str:
+            return None
+        target = value.args[0].value
+        if callee == "importlib.import_module":
+            return target if len(value.args) == 1 and not value.keywords else None
+        selectors = [*value.args[3:4], *(keyword.value for keyword in value.keywords if keyword.arg == "fromlist")]
+        if len(value.args) > 4 or any(keyword.arg not in {"globals", "locals", "fromlist"} for keyword in value.keywords):
+            return None
+        populated = [selector for selector in selectors if not isinstance(selector, (ast.Tuple, ast.List)) or selector.elts]
+        return target if populated else target.partition(".")[0]
 
     def expression(module, value):
         if isinstance(value, ast.Name):
@@ -7536,6 +7798,8 @@ def _reserve_selected_origin_effect_failures(
                 return existing
             if value.id in module_bound_names.get(module, set()):
                 return ("unknown", value.id)
+            if value.id == "__import__":
+                return ("loader", "builtins.__import__")
             builtin = "builtins." + value.id
             return ("object", builtin) if builtin in selected else None
         if isinstance(value, ast.Subscript):
@@ -7557,15 +7821,12 @@ def _reserve_selected_origin_effect_failures(
                 return ("object", target)
             if kind == "object":
                 return ("member", target)
-            return None
-        if isinstance(value, ast.Call) and expression(module, value.func) == ("loader", "importlib.import_module"):
-            if len(value.args) == 1 and not value.keywords and isinstance(value.args[0], ast.Constant):
-                target = value.args[0].value
-                if type(target) is str:
-                    return (
-                        ("module", target) if target in modules or target in selected_module_names() | {"builtins", "importlib"} else None
-                    )
-            return ("unknown-module", "importlib.import_module")
+            return bindings.get((qualified, value.attr)) if kind == "module" else None
+        if isinstance(value, ast.Call) and (loader := expression(module, value.func)) is not None and loader[0] == "loader":
+            target = imported_module(loader[1], value)
+            if target is not None:
+                return ("module", target) if target in modules or target in selected_module_names() | {"builtins", "importlib"} else None
+            return ("unknown-module", loader[1])
         captured = (
             value.elts
             if isinstance(value, (ast.Tuple, ast.List, ast.Set))
@@ -7587,10 +7848,70 @@ def _reserve_selected_origin_effect_failures(
 
     imports = []
     aliases = []
+    star_imports = []
+    # Module-scope bindings that the alias pass does not follow, with the
+    # expressions they can store and the imports of the scope that makes them.
+    indirect_bindings = []
     module_bound_names = {}
+
+    def import_origin(target, imported):
+        if imported is None:
+            return ("module", target)
+        return ("module", target + "." + imported) if target + "." + imported in modules else bindings.get((target, imported))
+
+    def scope_imports(module, unit, statements):
+        for statement in statements:
+            if isinstance(statement, ast.Import):
+                for alias in statement.names:
+                    target = alias.name if alias.asname else alias.name.split(".", 1)[0]
+                    yield alias.asname or target, target, None
+            elif isinstance(statement, ast.ImportFrom):
+                target = from_module(module, unit, statement.level, statement.module)
+                for alias in statement.names:
+                    if target is not None and alias.name != "*":
+                        yield alias.asname or alias.name, target, alias.name
+
     for module, unit in modules.items():
         local_bound = set()
-        for node in unit.tree.body:
+        for declared in ast.walk(unit.tree):
+            if isinstance(declared, ast.Global):
+                scope = next(ancestor for ancestor in _ancestors(declared) if isinstance(ancestor, (ast.FunctionDef, ast.AsyncFunctionDef)))
+                statements = tuple(_reserve_scope_statements(scope.body, unit.tree))
+                local_imports = tuple(scope_imports(module, unit, statements))
+                local_bound.update(declared.names)
+                for statement in statements:
+                    targets = (
+                        statement.targets
+                        if isinstance(statement, ast.Assign)
+                        else [statement.target]
+                        if isinstance(statement, (ast.AnnAssign, ast.For, ast.AsyncFor))
+                        else []
+                    )
+                    stored = {node.id for target in targets for node in ast.walk(target) if isinstance(node, ast.Name)}
+                    if stored & set(declared.names):
+                        value = statement.iter if isinstance(statement, (ast.For, ast.AsyncFor)) else statement.value
+                        if value is not None:
+                            indirect_bindings.append((module, unit, statement, value, local_imports, ()))
+                    exported = tuple(entry for entry in scope_imports(module, unit, (statement,)) if entry[0] in declared.names)
+                    if exported:
+                        indirect_bindings.append((module, unit, statement, None, (), exported))
+        for node in _reserve_scope_statements(unit.tree.body, unit.tree):
+            for walrus in ast.walk(node) if isinstance(node, (ast.Expr, ast.Assign, ast.AnnAssign)) else ():
+                if isinstance(walrus, ast.NamedExpr):
+                    local_bound.add(walrus.target.id)
+                    indirect_bindings.append((module, unit, node, walrus.value, (), ()))
+            if isinstance(node, (ast.For, ast.AsyncFor)):
+                local_bound.update(child.id for child in ast.walk(node.target) if isinstance(child, ast.Name))
+                indirect_bindings.append((module, unit, node, node.iter, (), ()))
+            if isinstance(node, (ast.If, ast.While)):
+                for walrus in ast.walk(node.test):
+                    if isinstance(walrus, ast.NamedExpr):
+                        local_bound.add(walrus.target.id)
+                        indirect_bindings.append((module, unit, node, walrus.value, (), ()))
+            if isinstance(node, ast.ClassDef):
+                exported = tuple(scope_imports(module, unit, _reserve_scope_statements(node.body, unit.tree)))
+                if exported:
+                    indirect_bindings.append((module, unit, node, None, (), exported))
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     target = alias.name if alias.asname else alias.name.split(".", 1)[0]
@@ -7604,14 +7925,18 @@ def _reserve_selected_origin_effect_failures(
                     continue
                 for alias in node.names:
                     if alias.name == "*":
-                        if target in modules or target in {"builtins", "importlib"}:
-                            unresolved.append("star import may reach protected origin " + unit.path + ":" + str(node.lineno))
+                        star_imports.append((target, unit, node))
                         continue
                     local_bound.add(alias.asname or alias.name)
                     imports.append((module, alias.asname or alias.name, target, alias.name))
-            elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-                local_bound.add(node.targets[0].id)
-                aliases.append((module, node.targets[0].id, node.value))
+            elif isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        local_bound.add(target.id)
+                        aliases.append((module, target.id, node.value))
+                    elif isinstance(target, (ast.Tuple, ast.List)):
+                        local_bound.update(child.id for child in ast.walk(target) if isinstance(child, ast.Name))
+                        indirect_bindings.append((module, unit, node, node.value, (), ()))
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 local_bound.add(node.name)
             elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
@@ -7622,13 +7947,7 @@ def _reserve_selected_origin_effect_failures(
     for _ in range(len(imports) + len(aliases) + 1):
         changed = False
         for module, bound, target, imported in imports:
-            found = (
-                ("module", target)
-                if imported is None
-                else ("module", target + "." + imported)
-                if target + "." + imported in modules
-                else bindings.get((target, imported))
-            )
+            found = import_origin(target, imported)
             if found is not None and bindings.get((module, bound)) != found:
                 bindings[module, bound] = found
                 changed = True
@@ -7641,6 +7960,31 @@ def _reserve_selected_origin_effect_failures(
             break
     else:
         unresolved.append("selected import/reexport origins did not converge")
+
+    reachable_modules = selected_module_names()
+
+    def exposes_selected(origin):
+        return origin is not None and (
+            (origin[0] == "module" and origin[1] in reachable_modules)
+            or (origin[0] in {"object", "instance"} and not origin[1].startswith("builtins."))
+            or origin[0] == "unknown-module"
+            or origin == ("unknown", "protected-carrier")
+        )
+
+    for target, unit, node in star_imports:
+        if target in modules or target in reachable_modules | {"builtins", "importlib"}:
+            unresolved.append("star import may reach protected origin " + unit.path + ":" + str(node.lineno))
+    for module, unit, node, value, local_imports, exported in indirect_bindings:
+        locally = {bound: import_origin(target, imported) for bound, target, imported in local_imports}
+        stored = [] if value is None else list(_reserve_bound_values(value))
+        if any(exposes_selected(import_origin(target, imported)) for _, target, imported in exported) or any(
+            (origin := locally[item.id] if isinstance(item, ast.Name) and item.id in locally else expression(module, item)) is not None
+            # What a call may keep of its arguments is decided at the call.
+            and not (isinstance(item, ast.Call) and origin == ("unknown", "protected-carrier"))
+            and exposes_selected(origin)
+            for item in stored
+        ):
+            unresolved.append("unsupported binding of a selected origin " + unit.path + ":" + str(node.lineno))
 
     singleton_module, singleton_name = singleton_binding.rsplit(".", 1)
     singleton_unit = modules.get(singleton_module)
@@ -7679,7 +8023,7 @@ def _reserve_selected_origin_effect_failures(
             continue
         events = [
             node
-            for node in owner_unit.tree.body
+            for node in _reserve_scope_statements(owner_unit.tree.body, owner_unit.tree)
             if (
                 (isinstance(node, ast.Import) and any((alias.asname or alias.name.partition(".")[0]) == bound for alias in node.names))
                 or (isinstance(node, ast.ImportFrom) and any((alias.asname or alias.name) == bound for alias in node.names))
@@ -7698,6 +8042,25 @@ def _reserve_selected_origin_effect_failures(
             )
         )
         if len(events) != 1 and not normal_package_imports:
+            # A guarded fallback between a builtin and an unselected import
+            # cannot make the name reach an owned origin.
+            guarded_builtin = (
+                origin[0] == "object"
+                and origin[1].startswith("builtins.")
+                and any(event not in owner_unit.tree.body for event in events)
+                and not any(
+                    exposes_selected(import_origin(target, imported))
+                    for name, target, imported in scope_imports(owner_module, owner_unit, events)
+                    if name == bound
+                )
+                and not any(
+                    exposes_selected(expression(owner_module, event.value))
+                    for event in events
+                    if isinstance(event, (ast.Assign, ast.AnnAssign)) and event.value is not None
+                )
+            )
+            if guarded_builtin:
+                continue
             unresolved.append("selected imported binding has no unique source producer " + owner_module + ":" + bound)
             continue
         canonical_stores = {
@@ -7763,38 +8126,37 @@ def _reserve_selected_origin_effect_failures(
 
     for module, unit in modules.items():
         parents = {id(child): node for node in ast.walk(unit.tree) for child in ast.iter_child_nodes(node)}
-        parent_fields = {
-            id(child): (node, field)
-            for node in ast.walk(unit.tree)
-            for field, value in ast.iter_fields(node)
-            for child in ([value] if isinstance(value, ast.AST) else value if isinstance(value, list) else [])
-            if isinstance(child, ast.AST)
-        }
-        postponed_annotations = any(
-            isinstance(statement, ast.ImportFrom)
-            and statement.level == 0
-            and statement.module == "__future__"
-            and any(alias.name == "annotations" for alias in statement.names)
-            for statement in unit.tree.body
-        )
-
-        def protected_load_role(value, *, parent_fields=parent_fields, postponed_annotations=postponed_annotations):
-            current = value
-            while id(current) in parent_fields:
-                parent, field = parent_fields[id(current)]
-                if isinstance(parent, ast.TypeAlias) and field in {"value", "type_params"}:
-                    return "lazy_alias"
-                if postponed_annotations and (
-                    (isinstance(parent, (ast.arg, ast.AnnAssign)) and field == "annotation")
-                    or (isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef)) and field == "returns")
-                ):
-                    return "postponed_annotation"
-                current = parent
-            return "runtime_or_definition"
-
         global_declared_names = {
             name for declaration in ast.walk(unit.tree) if isinstance(declaration, ast.Global) for name in declaration.names
         }
+
+        def lazy_export_store(node, *, unit=unit, parents=parents):
+            """Whether a store caches a missing export inside the module attribute hook.
+
+            Python calls the hook only for a name the module does not bind, so
+            the store adds that name and replaces nothing. A direct use of a
+            hook is refused where it is loaded.
+            """
+            function = next(
+                (
+                    statement
+                    for statement in unit.tree.body
+                    if isinstance(statement, ast.FunctionDef)
+                    and statement.name == "__getattr__"
+                    and any(child is node for child in ast.walk(statement))
+                ),
+                None,
+            )
+            return (
+                function is not None
+                and isinstance(node.ctx, ast.Store)
+                and isinstance(node.value, ast.Call)
+                and ast.unparse(node.value) == "globals()"
+                and isinstance(node.slice, ast.Name)
+                and _reserve_parameter_names(function) == {node.slice.id}
+                and not _reserve_named_stores(function, node.slice.id)
+                and next(ancestor for ancestor in _ancestors(node) if isinstance(ancestor, (ast.FunctionDef, ast.Lambda))) is function
+            )
 
         def plugin_namespace(value, *, unit=unit):
             if unit.path != "src/elspeth/plugins/infrastructure/discovery.py":
@@ -7875,7 +8237,7 @@ def _reserve_selected_origin_effect_failures(
             return False
 
         @cache
-        def scope_producers(scope):
+        def scope_producers(scope, tree=unit.tree):
             by_name = {}
             for statement in scope.body:
                 direct = {}
@@ -7893,6 +8255,11 @@ def _reserve_selected_origin_effect_failures(
                     direct[statement.name] = None
                 for name, producer in direct.items():
                     by_name.setdefault(name, []).append(producer)
+                for nested in _reserve_scope_statements([statement], tree):
+                    if nested is not statement and isinstance(nested, (ast.Import, ast.ImportFrom)):
+                        for alias in nested.names:
+                            name = alias.asname or (alias.name.split(".", 1)[0] if isinstance(nested, ast.Import) else alias.name)
+                            by_name.setdefault(name, []).append(nested)
                 direct_target_ids = (
                     {id(target) for target in statement.targets if isinstance(target, ast.Name)}
                     if isinstance(statement, ast.Assign)
@@ -7980,6 +8347,8 @@ def _reserve_selected_origin_effect_failures(
                     return ("member", target)
                 if kind in {"module", "object"} and value.attr == "__dict__":
                     return ("namespace", qualified)
+                if kind == "module":
+                    return bindings.get((qualified, value.attr))
                 return ("unknown", target) if kind == "unknown" else None
             if isinstance(value, ast.Call):
                 callable_origin = scoped_expression(value.func, use, seen)
@@ -8027,7 +8396,7 @@ def _reserve_selected_origin_effect_failures(
                     return None
                 if callable_origin == ("object", "elspeth.web.operator_telemetry_dispatch._owned_field"):
                     return None
-                if callable_origin == ("loader", "importlib.import_module"):
+                if callable_origin is not None and callable_origin[0] == "loader":
                     if (
                         len(value.args) == 1
                         and not value.keywords
@@ -8035,13 +8404,10 @@ def _reserve_selected_origin_effect_failures(
                         and value.args[0].id == "__name__"
                     ):
                         return ("module", module)
-                    if len(value.args) == 1 and not value.keywords and isinstance(value.args[0], ast.Constant):
-                        target = value.args[0].value
-                        if type(target) is str:
-                            return (
-                                ("module", target) if target in modules or target in selected_modules | {"builtins", "importlib"} else None
-                            )
-                    return ("unknown-module", "importlib.import_module")
+                    target = imported_module(callable_origin[1], value)
+                    if target is not None:
+                        return ("module", target) if target in modules or target in selected_modules | {"builtins", "importlib"} else None
+                    return ("unknown-module", callable_origin[1])
                 if callable_origin == ("object", "builtins.vars") and len(value.args) == 1 and not value.keywords:
                     target = scoped_expression(value.args[0], use, seen)
                     return ("namespace", target[1]) if target is not None and target[0] in {"module", "object"} else ("unknown", "vars")
@@ -8683,7 +9049,6 @@ def _reserve_selected_origin_effect_failures(
                             type(consumer).__name__ if consumer is not None else None,
                             id(consumer) if consumer is not None else None,
                             node.lineno,
-                            protected_load_role(node),
                         )
                     )
             if isinstance(node, (ast.Assign, ast.AnnAssign)):
@@ -8862,6 +9227,13 @@ def _reserve_selected_origin_effect_failures(
                     )
                 ) or lambda_capture:
                     unresolved.append("selected capability escaped by return/yield " + unit.path + ":" + str(node.lineno))
+            if (isinstance(node, ast.Name) and node.id == "__getattr__" and isinstance(node.ctx, ast.Load)) or (
+                isinstance(node, ast.Attribute)
+                and node.attr == "__getattr__"
+                and (hook_owner := scoped_expression(node.value, node)) is not None
+                and hook_owner[0] in {"module", "unknown-module"}
+            ):
+                unresolved.append("module attribute hook used directly " + unit.path + ":" + str(node.lineno))
             if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
                 base = scoped_expression(node.value, node)
                 if base is not None and base[0] == "unknown" and node.attr in protected_attribute_names | _reserve_RESERVE_FAMILY:
@@ -8869,6 +9241,7 @@ def _reserve_selected_origin_effect_failures(
                 elif base is not None and (
                     base[0] == "unknown-module"
                     or base[1] + "." + node.attr in selected
+                    or (base[0] == "module" and exposes_selected(bindings.get((base[1], node.attr))))
                     or (base[0] in {"object", "instance"} and base[1] in selected)
                     or (base[0] == "member" and protected_receiver_method(base[1]))
                 ):
@@ -8877,15 +9250,19 @@ def _reserve_selected_origin_effect_failures(
                 base = scoped_expression(node.value, node)
                 if plugin_namespace(node.value) and (not isinstance(node.slice, ast.Constant) or node.slice.value == "PLUGIN_SCAN_CONFIG"):
                     unresolved.append("selected plugin namespace configuration replaced " + unit.path + ":" + str(node.lineno))
-                if base is not None and (
-                    (base[0] in {"object", "unknown-module", "config-entry"} and base[1] in selected)
-                    or (
-                        base[0] == "namespace"
-                        and (base[1] in selected_modules or base[1] in selected or protected_receiver_method(base[1]))
-                        and (
-                            not isinstance(node.slice, ast.Constant)
-                            or base[1] + "." + str(node.slice.value) in selected
-                            or str(node.slice.value) in receiver_members.get(base[1], set())
+                if (
+                    base is not None
+                    and not lazy_export_store(node)
+                    and (
+                        (base[0] in {"object", "unknown-module", "config-entry"} and base[1] in selected)
+                        or (
+                            base[0] == "namespace"
+                            and (base[1] in selected_modules or base[1] in selected or protected_receiver_method(base[1]))
+                            and (
+                                not isinstance(node.slice, ast.Constant)
+                                or base[1] + "." + str(node.slice.value) in selected
+                                or str(node.slice.value) in receiver_members.get(base[1], set())
+                            )
                         )
                     )
                 ):
@@ -9990,6 +10367,44 @@ def __getattr__(name: str) -> Any:
     return [], (package_path, id(calls[0]))
 
 
+def _reserve_finite_export_reflections(units, protected):
+    """Return each lazy package export call that can only produce unprotected objects.
+
+    ``_lazy_owned_reexports`` proves the whole package module: its hook reads a
+    literal set of names from one constant owned module. The call is closed
+    when no name in its set ends at a protected origin.
+    """
+    lazy = _lazy_owned_reexports(units)
+    reexports = {**_owned_reexports(units), **lazy}
+
+    def unprotected(exported):
+        seen = set()
+        while exported in reexports and exported not in seen:
+            seen.add(exported)
+            exported = reexports[exported]
+        return exported not in seen and exported not in protected
+
+    closed = set()
+    for unit in units:
+        if not unit.path.startswith("src/elspeth/") or not unit.path.endswith("/__init__.py"):
+            continue
+        package = unit.path.removeprefix("src/").removesuffix("/__init__.py").replace("/", ".")
+        if not any(exported.rpartition(".")[0] == package for exported in lazy):
+            continue
+        names = {
+            statement.targets[0].id: {item.value for item in statement.value.elts}
+            for statement in unit.tree.body
+            if isinstance(statement, ast.Assign) and isinstance(statement.value, ast.Set)
+        }
+        for branch in ast.walk(_reserve_node_at(unit, "__getattr__")):
+            if not isinstance(branch, ast.If):
+                continue
+            exports = {package + "." + name for name in names[branch.test.comparators[0].id]}
+            if exports <= set(lazy) and all(unprotected(exported) for exported in exports):
+                closed.add((unit.path, id(branch.body[0].value)))
+    return frozenset(closed)
+
+
 def _reserve_repository_factory_reflection(units):
     """Qualify the class-body fork-lock factory as a direct reviewed call."""
     selected = [unit for unit in units if unit.path == "src/elspeth/web/coordination/repository.py"]
@@ -10562,6 +10977,205 @@ def _reserve_local_owner_call_receipts(units):
     return [], frozenset(receipts.values())
 
 
+_reserve_SINK_OWNER_DIGESTS = {
+    "RecorderFactory": "d352f6b584213b95e54b12b9648fad48d4d78ce3e1c11854a33691a1b6afabd9",
+    "ExecutionRepository": "dbf0b3c6d6325d0b3dfba874eb8ae4aaeb857e7cf2f63936cb2af337ab8cdba9",
+    "SinkEffectRepository": "40d004f6f34f0ee76106cdb65f93a84920eeb27a44c7b18a089c99ac2f0d4c7b",
+    "SinkEffectReservation": "23147e906e2d92b873262a1ed72e7fe34b4cda750865f4b028e19a633f4279f9",
+    "SinkEffectCoordinator": "e2fc36308cfdaff18cef0f7e40d36819ab54da0706a5e134303558fa9de2e396",
+}
+# Every member the coordinator keeps, with the value its constructor gives it.
+_reserve_SINK_COORDINATOR_MEMBERS = (
+    "self._factory = factory",
+    "self._effects = factory.execution.sink_effects",
+    "self._worker_id = worker_id",
+    "self._coordination_token = coordination_token",
+    "self._lease_ttl = lease_ttl",
+    "self._fault_hook = fault_hook",
+    "self._clock = clock",
+    "self._sleep = sleep if sleep is not None else clock.sleep",
+    "self._wait_on_shutdown_event = sleep is None and isinstance(clock, SystemClock)",
+    "self._poll_interval = float(poll_interval)",
+    "self._shutdown_event = shutdown_event",
+    "self._check_coordination_latch = check_coordination_latch",
+    "self._make_shutdown_error = make_shutdown_error",
+    "self._http_post_factory = http_post_factory",
+    "self._http_environment = http_environment",
+    "self._bind_original_headers = bind_original_headers",
+)
+# Every use the coordinator makes of its Landscape repositories and of the
+# sink, method by method; ``()`` marks a direct call and ``(sink)`` a call that
+# receives the sink. A new write, a callable taken aside for a later call, or a
+# replaced member changes this inventory.
+_reserve_SINK_COORDINATOR_USES = {
+    "execute": ("self._execute(sink)",),
+    "execute_with_lease_wait": ("self._execute(sink)",),
+    "_execute": ("self._effects.get_members()", "self._effects.reserve()", "self._execute_effect(sink)"),
+    "_wait_until_predecessor_finalized": ("self._effects.get_effect()",),
+    "_held_lease_remaining_seconds": ("self._effects.lease_validity_seconds()",),
+    "_member_attempt_context": ("self._factory.execution",),
+    "_execute_effect": (
+        "self._effects",
+        "self._execute_effect_under_lease(sink)",
+        "self._factory.data_flow.get_node_contracts()",
+        "self._prepare(sink)",
+    ),
+    "_execute_effect_under_lease": (
+        "cast('_RestagingSinkEffectAdapter', sink).restage_effect()",
+        "cast(sink)",
+        "cast(sink)",
+        "self._commit(sink)",
+        "self._effects.get_attempts()",
+        "self._is_member_effect_adapter(sink)",
+        "self._is_restaging_adapter(sink)",
+        "self._reconcile(sink)",
+    ),
+    "_is_restaging_adapter": ("isinstance(sink)",),
+    "_is_member_effect_adapter": ("isinstance(sink)",),
+    "_execute_member_effects": (
+        "self._commit_member(sink)",
+        "self._effects.complete_member_result()",
+        "self._effects.complete_member_result()",
+        "self._effects.complete_member_result()",
+        "self._effects.get_attempts()",
+        "self._effects.get_members()",
+        "self._effects.get_members()",
+        "self._reconcile_member(sink)",
+    ),
+    "_member_dispatch": ("self._effects.mark_response_lost()", "self._effects.record_attempt_result()"),
+    "_reconcile_member": (
+        "isinstance(sink)",
+        "self._effects.begin_attempt()",
+        "self._effects.record_attempt_result()",
+        "sink.effect_call_type",
+        "sink.reconcile_fresh_member_effect()",
+        "sink.reconcile_member_effect()",
+    ),
+    "_commit_member": (
+        "self._effects.begin_attempt()",
+        "self._effects.record_attempt_result()",
+        "sink.commit_member_effect()",
+        "sink.effect_call_type",
+    ),
+    "_latest_exact_member_result": ("self._effects.get_attempts()",),
+    "_request_for_effect": ("self._effects.get_members()",),
+    "_target_snapshot_members": ("self._effects.get_members()",),
+    "_restore_routing_context_members": (
+        "self._effects.get_effect()",
+        "self._effects.get_members()",
+        "self._factory",
+        "self._factory",
+        "self._factory.query.get_token_outcomes_for_tokens()",
+    ),
+    "_persist_pipeline_member_payloads": ("self._factory.payload_store",),
+    "_hydrate_member": ("self._factory.payload_store",),
+    "_prepare": (
+        "self._effects",
+        "self._effects.begin_attempt()",
+        "self._effects.claim_preparation()",
+        "self._effects.complete_plan()",
+        "self._effects.get_attempts()",
+        "self._effects.mark_response_lost()",
+        "self._effects.record_attempt_result()",
+        "sink.effect_call_type",
+        "sink.inspect_effect()",
+        "sink.prepare_effect()",
+    ),
+    "_lease": (
+        "self._effects.acquire_lease()",
+        "self._effects.acquire_lease()",
+        "self._effects.takeover_expired()",
+        "self._effects.takeover_expired()",
+    ),
+    "_reconcile": (
+        "self._effects.begin_attempt()",
+        "self._effects.get_attempts()",
+        "self._effects.get_attempts()",
+        "self._effects.mark_response_lost()",
+        "self._effects.record_attempt_result()",
+        "sink.effect_call_type",
+        "sink.reconcile_effect()",
+    ),
+    "_commit": (
+        "self._effects.begin_attempt()",
+        "self._effects.mark_response_lost()",
+        "self._effects.record_attempt_result()",
+        "sink.commit_effect()",
+        "sink.effect_call_type",
+    ),
+    "_close_abandoned_attempts": ("self._effects.get_attempts()", "self._effects.mark_response_lost()"),
+    "_build_returned_record": (
+        "self._effects.mark_response_lost()",
+        "self._effects.mark_response_lost()",
+        "self._effects.record_attempt_result()",
+    ),
+    "_finalize": ("self._effects.finalize()",),
+    "_finalize_no_publication": ("self._effects.finalize()",),
+    "_prepared_partition": ("self._effects.get_members()",),
+    "_context": ("self._factory.execution.get_operations_for_run()", "self._factory.run_lifecycle.get_run()"),
+    "_require_predecessor": ("self._effects.get_effect()",),
+    "_predecessor_descriptor": ("self._effects.get_effect()", "self._factory.execution.get_artifacts()"),
+    "_load_finalized": ("self._factory.execution.get_artifacts()",),
+    "_require_effect": ("self._effects.get_effect()",),
+}
+
+
+def _reserve_sink_coordinator_failures(owner):
+    """Check repository and sink use without relying on the class digest."""
+    constructor = next(method for method in owner.body if isinstance(method, ast.FunctionDef) and method.name == "__init__")
+    members = tuple(
+        ast.unparse(statement)
+        for statement in ast.walk(constructor)
+        if isinstance(statement, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.NamedExpr))
+    )
+    if members != _reserve_SINK_COORDINATOR_MEMBERS:
+        return ["sink-effect coordinator members changed"]
+    actual = {}
+    for method in owner.body:
+        if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        parents = {id(child): parent for parent in ast.walk(method) for child in ast.iter_child_nodes(parent)}
+        uses = []
+        for node in ast.walk(method):
+            parent = parents.get(id(node))
+            if isinstance(node, ast.Name) and node.id in {"self", "sink"}:
+                transferred = (
+                    node.id == "sink"
+                    and isinstance(node.ctx, ast.Load)
+                    and ((isinstance(parent, ast.Call) and node in parent.args) or isinstance(parent, ast.keyword))
+                )
+                if not transferred and not isinstance(parent, ast.Attribute):
+                    return ["sink-effect coordinator receiver is aliased or replaced " + method.name]
+                if transferred:
+                    call = parents[id(parent)] if isinstance(parent, ast.keyword) else parent
+                    uses.append(ast.unparse(call.func) + "(sink)")
+                elif node.id == "self" and parent.attr.startswith("__"):
+                    return ["sink-effect coordinator namespace is read " + method.name]
+            if not isinstance(node, ast.Attribute):
+                continue
+            if not isinstance(node.ctx, ast.Load):
+                if method.name != "__init__" or not isinstance(node.value, ast.Name) or node.value.id != "self":
+                    return ["sink-effect coordinator member is replaced " + method.name]
+                continue
+            if isinstance(parent, ast.Attribute):
+                continue
+            expression = ast.unparse(node)
+            if (
+                expression in {"self._effects", "self._factory"}
+                or expression.startswith(("self._effects.", "self._factory."))
+                or any(isinstance(child, ast.Name) and child.id == "sink" for child in ast.walk(node))
+            ):
+                uses.append(expression + ("()" if isinstance(parent, ast.Call) and parent.func is node else ""))
+        if uses:
+            actual[method.name] = tuple(sorted(uses))
+    changed = sorted(
+        name
+        for name in actual.keys() | _reserve_SINK_COORDINATOR_USES.keys()
+        if actual.get(name) != _reserve_SINK_COORDINATOR_USES.get(name)
+    )
+    return ["sink-effect coordinator repository or sink use changed " + name for name in changed]
+
+
 def _reserve_sink_effect_disjoint_receipts(units):
     """Bind the three Landscape sink-effect calls to their separate owner chain.
 
@@ -10570,29 +11184,13 @@ def _reserve_sink_effect_disjoint_receipts(units):
     this receipt can establish disjointness from Web required work.
     """
     classes = (
-        ("src/elspeth/core/landscape/factory.py", "RecorderFactory", "d352f6b584213b95e54b12b9648fad48d4d78ce3e1c11854a33691a1b6afabd9"),
+        ("src/elspeth/core/landscape/factory.py", "RecorderFactory"),
         # The recorded transform reason flows through state completion, routing
         # and batch failure. The sink-effect reservation has a separate owner.
-        (
-            "src/elspeth/core/landscape/execution_repository.py",
-            "ExecutionRepository",
-            "678675577b258ebb5bca187872ba8b694de6f21edaca530027d817a705da8ac3",
-        ),
-        (
-            "src/elspeth/core/landscape/execution/sink_effects.py",
-            "SinkEffectRepository",
-            "40d004f6f34f0ee76106cdb65f93a84920eeb27a44c7b18a089c99ac2f0d4c7b",
-        ),
-        (
-            "src/elspeth/core/landscape/execution/sink_effect_reservation.py",
-            "SinkEffectReservation",
-            "23147e906e2d92b873262a1ed72e7fe34b4cda750865f4b028e19a633f4279f9",
-        ),
-        (
-            "src/elspeth/engine/executors/sink_effects.py",
-            "SinkEffectCoordinator",
-            "e2fc36308cfdaff18cef0f7e40d36819ab54da0706a5e134303558fa9de2e396",
-        ),
+        ("src/elspeth/core/landscape/execution_repository.py", "ExecutionRepository"),
+        ("src/elspeth/core/landscape/execution/sink_effects.py", "SinkEffectRepository"),
+        ("src/elspeth/core/landscape/execution/sink_effect_reservation.py", "SinkEffectReservation"),
+        ("src/elspeth/engine/executors/sink_effects.py", "SinkEffectCoordinator"),
     )
     indexed = {unit.path: unit for unit in units}
     if len(indexed) != len(units):
@@ -10632,7 +11230,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         if len(annotations) != int(postponed) or any(node.module != "__future__" or node.level != 0 for node in annotations):
             return ["sink-effect annotation evaluation mode changed " + path], {}
     owners = {}
-    for path, name, reviewed_digest in classes:
+    for path, name in classes:
         unit = indexed.get(path)
         owner = _reserve_node_at(unit, name) if unit is not None else None
         if (
@@ -10641,10 +11239,12 @@ def _reserve_sink_effect_disjoint_receipts(units):
             or owner.keywords
             or owner.decorator_list
             or owner.type_params
-            or hashlib.sha256(stable_ast_dump(owner).encode("utf-8")).hexdigest() != reviewed_digest
+            or hashlib.sha256(stable_ast_dump(owner).encode("utf-8")).hexdigest() != _reserve_SINK_OWNER_DIGESTS[name]
         ):
             return ["sink-effect owner source shape changed " + name], frozenset()
         owners[name] = (path, owner)
+    if coordinator_failures := _reserve_sink_coordinator_failures(owners["SinkEffectCoordinator"][1]):
+        return coordinator_failures, frozenset()
     # Disposition restoration reaches an additional evidence resolver. It takes a
     # payload hold on the recorded reason, and writes nothing else.
     # Bind its imports and complete body; the common origin proof below must
@@ -12352,7 +12952,9 @@ def _reserve_supported_boundary(units):
     supplier_sites = {
         (path, node_id) for path, node_id, origin, *_ in protected_uses if origin[0] == "object" and origin[1] in guarded_functions
     } - {integrity_supplier}
-    reflection_sites = set(reflection_candidates) - {*telemetry_reflections, repository_factory_reflection, lazy_type_reflection}
+    finite_exports = _reserve_finite_export_reflections(units, frozenset(origins | set(receivers))) & set(reflection_candidates)
+    closed_reflections = {*telemetry_reflections, repository_factory_reflection, lazy_type_reflection, *finite_exports}
+    reflection_sites = set(reflection_candidates) - closed_reflections
     if not reflection_sites <= actual_nodes or not descriptor_sites <= actual_nodes or not supplier_sites <= actual_nodes:
         return _reserve_ProtectedBoundary(("protected predicate applicability is detached from source AST",), (), (), (), ())
     return _reserve_ProtectedBoundary(
@@ -12364,7 +12966,7 @@ def _reserve_supported_boundary(units):
         qualified_owner_stores,
         class_recovery_candidates,
         (authority_diagnostic_recovery, lock_class_recovery),
-        (*telemetry_reflections, repository_factory_reflection, lazy_type_reflection),
+        closed_reflections,
         (integrity_supplier,),
         (registration_call,),
         route_calls | six_calls,
@@ -13689,10 +14291,8 @@ class _reserve_ReserveProof:
                 ):
                     object_q = r.qualified_name(n, use=n)
                     object_path, object_kind = protected_owned_objects[object_q]
-                    reviewed_cancel_consumer = (
-                        object_kind == "cancel-token"
-                        and unit.path in _reserve_CANCEL_CONSUMERS
-                        and hashlib.sha256(unit.source.encode("utf-8")).hexdigest() == _reserve_CANCEL_CONSUMERS[unit.path]
+                    reviewed_cancel_consumer = object_kind == "cancel-token" and _reserve_cancel_use(n) in _reserve_CANCEL_USES.get(
+                        unit.path, ()
                     )
                     if unit.path != object_path and not reviewed_cancel_consumer:
                         failures.append("selected mutable supplier object escape " + unit.path)
@@ -14176,14 +14776,7 @@ class _reserve_ReserveProof:
                     failures.append("dynamic protected method extraction " + unit.path)
                 if name not in {"setattr", "delattr", "__setattr__", "__delattr__"}:
                     continue
-                field = n.args[1] if len(n.args) > 1 else None
-                if (
-                    isinstance(n.func, ast.Attribute)
-                    and isinstance(n.func.value, ast.Call)
-                    and isinstance(n.func.value.func, ast.Name)
-                    and (n.func.value.func.id == "super")
-                ):
-                    field = None
+                field = _reserve_reflected_field(n)
                 if isinstance(field, ast.Constant):
                     if field.value in _reserve_PROTECTED | _reserve_DISPATCH_NAMES | {"state"} | {
                         q.rsplit(".", 1)[-1] for q in protected_bindings
@@ -14199,19 +14792,7 @@ class _reserve_ReserveProof:
                             or (target.id != located[1])
                         ):
                             failures.append("unclosed reflected frozen field replacement " + unit.path)
-                else:
-                    symbol = _symbol(n)
-                    matched = False
-                    for key in writer_recipes:
-                        path, registered = key.split(":", 1)
-                        if (
-                            path == unit.path
-                            and registered != "module-bindings"
-                            and (symbol == registered or symbol.startswith(registered + "."))
-                        ):
-                            matched = True
-                    if not matched:
-                        failures.append("unknown reflective writer " + unit.path + ":" + symbol)
+        failures.extend(_reserve_reflective_writer_failures(self.units))
         return failures
 
     def point(self, unit, node, label):
@@ -28633,8 +29214,14 @@ def test_landscape_subordinate_helper_edge_set_is_frozen() -> None:
     )
 
 
-@pytest.mark.parametrize("deferred_annotations", [False, True])
-def test_reserve_annotation_reference_keeps_runtime_expressions(deferred_annotations: bool) -> None:
+@pytest.mark.parametrize(
+    ("deferred_annotations", "floor_defers"),
+    [(False, False), (False, True), (True, False), (True, True)],
+)
+def test_reserve_annotation_reference_keeps_runtime_expressions(
+    monkeypatch: pytest.MonkeyPatch, deferred_annotations: bool, floor_defers: bool
+) -> None:
+    monkeypatch.setattr(_reserve_dependency_roles, "declared_floor_defers_annotations", lambda: floor_defers)
     unit = _parse_source(
         "annotations.py",
         textwrap.dedent(
@@ -28656,8 +29243,10 @@ def test_reserve_annotation_reference_keeps_runtime_expressions(deferred_annotat
         if isinstance(node, ast.Name) and _reserve_annotation_reference(node, deferred_annotations=deferred_annotations)
     }
     expected = {"dict", "str", "FieldType", "AsyncFieldType"}
+    if deferred_annotations or floor_defers:
+        expected.update({"ParameterType", "ReturnType"})
     if deferred_annotations:
-        expected.update({"ModuleType", "ParameterType", "ReturnType", "ClassType"})
+        expected.update({"ModuleType", "ClassType"})
     assert names == expected
 
 

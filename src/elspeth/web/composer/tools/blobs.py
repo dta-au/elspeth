@@ -130,6 +130,7 @@ from elspeth.web.execution._validation_materialization import (
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
     PROMPT_TEMPLATE_PARTS_KEY,
+    VAGUE_TERM_QUERY_OVERRIDE_REPAIR,
     reconcile_authoritative_reviews,
     serialize_authoring_review_options,
     vague_term_wiring_count,
@@ -1501,7 +1502,7 @@ def _query_file_stranded_term_refusal(node_id: str, field_path: str, stranded_co
     return (
         f"Binding a file to field_path {field_path!r} is refused (vague_term_query_override). "
         f"It would strand pending term reviews on node {node_id!r} (count {stranded_count}). Nothing was changed. "
-        "The user must approve the pending term reviews on this node before this wire can succeed. "
+        f"{VAGUE_TERM_QUERY_OVERRIDE_REPAIR} "
         f"Review details are available from get_pipeline_state with arguments {json.dumps(inspection)}."
     )
 
@@ -1762,7 +1763,7 @@ _WIRE_BLOB_INLINE_REF_DECLARATION = ToolDeclaration(
         "Wiring a file onto prompt_template REPLACES the whole prompt, whatever was there: prompt_template_parts and every vague-term review of the old text (pending or accepted) are removed, and the file gets its own review card. "
         "Wiring a file onto system_prompt or one query template replaces only that text and removes no term review. "
         "A query template is refused (vague_term_query_override) if the wire would strand pending node-level term reviews. "
-        "The user must approve those reviews before the wire can succeed. "
+        "The refusal names the repairs. "
         "Returns the `field_path` that was wired, plus `superseded_review_ids` when the file superseded reviews of the old prompt."
     ),
     json_schema={
@@ -2569,7 +2570,8 @@ _UPDATE_BLOB_DECLARATION = ToolDeclaration(
     ),
     kind=ToolKind.BLOB_MUTATION,
     description=(
-        "Update the content of an existing blob (file). Overwrites the file content while preserving metadata. "
+        "Update the content of an existing blob (file). Keeps the filename and MIME type; content you write makes the file yours, "
+        "not the user's, so binding it as a source then needs the user's review. "
         "Returns `blob_id`, `filename`, `mime_type`, and the new `content_hash` and `size_bytes`."
     ),
     json_schema={

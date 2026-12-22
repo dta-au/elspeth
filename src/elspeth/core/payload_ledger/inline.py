@@ -35,7 +35,7 @@ from functools import partial
 from random import uniform
 from threading import Lock, RLock
 from time import monotonic, sleep, time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict
 from uuid import uuid4
 from weakref import WeakKeyDictionary
 
@@ -440,9 +440,49 @@ def _kind(authority: PayloadAuthority) -> str:
     return "member" if authority.item is None else "item"
 
 
-def _values(binding: PayloadBinding, authority: PayloadAuthority) -> dict[str, object]:
+class _Binds(TypedDict, total=False):
+    """The bound values of this module's statements. A statement names only those it uses."""
+
+    ns: str
+    run_id: str
+    generation: int
+    reservation_id: str
+    worker_id: str
+    epoch: int | None
+    item_id: str
+    item_attempt: int
+    item_row: str
+    item_token: str
+    keys: list[str]
+    held: list[str]
+    operation_id: str
+    publication_id: str
+
+
+class _DigestRow(TypedDict):
+    namespace: str
+    sha256: str
+    state: str
+    incarnation: int
+    byte_receipt: str
+    protection_hint: int
+    purge_epoch: None
+
+
+class _DecisionRow(TypedDict):
+    event_id: str
+    namespace: str
+    sha256: str
+    event_kind: str
+    operation_id: str
+    actor_id: str
+    recorded_at: datetime
+    evidence_json: str
+
+
+def _values(binding: PayloadBinding, authority: PayloadAuthority) -> _Binds:
     holder = authority.holder
-    values: dict[str, object] = {
+    values: _Binds = {
         "ns": binding.namespace,
         "run_id": holder.holder_id,
         "generation": holder.generation,
@@ -511,7 +551,7 @@ class _View:
             raise PayloadRegistrationRace("Payload file changed after staging")
 
 
-def _read_outside(db: LandscapeDB, kind: str, values: dict[str, object]) -> Sequence[Row[Any]]:
+def _read_outside(db: LandscapeDB, kind: str, values: _Binds) -> Sequence[Row[Any]]:
     with db.read_only_connection() as conn:
         return conn.execute(_outside_view(kind), values).all()
 
@@ -1061,8 +1101,8 @@ def _register_on(conn: Connection, binding: PayloadBinding, entry: Staged, now: 
     sealed = entry.sealed
     authority = sealed.authority
     holder = authority.holder
-    created: list[dict[str, object]] = []
-    decisions: list[dict[str, object]] = []
+    created: list[_DigestRow] = []
+    decisions: list[_DecisionRow] = []
     for member, proven in zip(entry.members, sealed.members, strict=True):
         if not member.fresh or member.sha256 in present:
             continue

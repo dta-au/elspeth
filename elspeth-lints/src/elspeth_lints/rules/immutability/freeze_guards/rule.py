@@ -9,6 +9,7 @@ from pathlib import Path
 
 from elspeth_lints.core.allowlist import Allowlist, FindingKey, load_allowlist
 from elspeth_lints.core.allowlist_governance import allowlist_governance_findings_for_root
+from elspeth_lints.core.ast_dump import stable_ast_dump
 from elspeth_lints.core.ast_walker import (
     ParsedPythonFile,
     PythonFileReadError,
@@ -340,7 +341,7 @@ class FreezeGuardVisitor(ast.NodeVisitor):
         )
 
     def _fingerprint(self, rule_id: str, node: ast.expr | ast.stmt) -> str:
-        node_dump = ast.dump(node, include_attributes=False, annotate_fields=True)
+        node_dump = stable_ast_dump(node)
         context = ":".join(self.symbol_stack) if self.symbol_stack else "_module_"
         payload = f"{rule_id}|{self.file_path}|{context}|{node_dump}"
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]

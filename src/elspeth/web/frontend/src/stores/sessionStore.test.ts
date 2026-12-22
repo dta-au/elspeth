@@ -1382,6 +1382,22 @@ describe("sessionStore", () => {
       expect(state.messages[0].local_failure_code).toBe("context_budget_exceeded");
     });
 
+    it("shows the damaged-request refusal verbatim and leaves nothing in progress", async () => {
+      const detail = "A stored request in this session is damaged and cannot continue. Your other sessions are not affected. If this session accepts no new messages, archive it and start a new one.";
+      const { sendMessage: mockSendMessage } = await import("@/api/client");
+      (mockSendMessage as ReturnType<typeof vi.fn>).mockRejectedValueOnce({ status: 409, error_type: "composer_operation_damaged", detail });
+
+      useSessionStore.setState({ compositionStateLoaded: true, activeSessionId: "20000000-0000-4000-8000-000000000001" });
+      await useSessionStore.getState().sendMessage("hello");
+
+      const state = useSessionStore.getState();
+      expect(state.error).toBe(detail);
+      expect(state.isComposing).toBe(false);
+      expect(state.messages[0].local_status).toBe("failed");
+      expect(state.messages[0].local_error).toBe(detail);
+      expect(state.messages[0].local_failure_code).toBe("composer_operation_damaged");
+    });
+
     it("threads failure_code onto the failed optimistic message for policy_blocked (S1)", async () => {
       const { sendMessage: mockSendMessage } = await import("@/api/client");
       // policy_blocked is permanent by construction — a deployment policy

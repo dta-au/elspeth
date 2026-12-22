@@ -34,7 +34,7 @@ from elspeth.core.payload_ledger.plugin_access import plugin_payload_port
 from elspeth.core.replay_payload_store import SourceBoundPayloadStore, collect_source_payload_refs, source_refusals
 from elspeth.engine.orchestrator.call_mode_session import AuditedCallModeSession
 from elspeth.engine.orchestrator.cleanup import cleanup_plugins, plugin_node_scope
-from elspeth.engine.orchestrator.graph_wiring import assign_plugin_node_ids
+from elspeth.engine.orchestrator.graph_wiring import assign_plugin_node_ids, collector_transforms
 from elspeth.engine.orchestrator.run_mode_policy import AdmittedRun, RuntimeRunMode, require_runtime_run_mode
 from elspeth.engine.orchestrator.run_state import (
     AggNodeEntry,
@@ -161,6 +161,7 @@ class RunContextFactory:
             sink_id_map=sink_id_map,
             aggregation_node_ids=aggregation_node_ids,
         )
+        transforms = (*config.transforms, *collector_transforms(graph))
 
         # Create context with the PluginAuditWriter
         call_mode_session: CallModeSession | None = None
@@ -251,7 +252,7 @@ class RunContextFactory:
                     ctx,
                     coordination_token,
                 )
-            for transform in config.transforms:
+            for transform in transforms:
                 with plugin_node_scope(ctx, transform.node_id):
                     transform.on_start(ctx)
                 started_transforms.append(transform)
@@ -297,4 +298,5 @@ class RunContextFactory:
             coalesce_executor=coalesce_executor,
             coalesce_node_map=coalesce_node_map,
             agg_transform_lookup=agg_transform_lookup,
+            transforms=transforms,
         )
