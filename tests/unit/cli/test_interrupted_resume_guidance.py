@@ -9,15 +9,17 @@ the interrupted exit contract (exit 3) survives any check failure.
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
+from typing import Literal
 
 import pytest
 from sqlalchemy import Connection
 
-from elspeth.cli import _emit_interrupted_resume_guidance, _emit_interrupted_resume_guidance_from_url
+from elspeth.cli import _emit_interrupted_from_url, _emit_interrupted_resume_guidance
 from elspeth.contracts import Determinism, NodeType, RunStatus
 from elspeth.contracts.enums import RunMode
-from elspeth.contracts.errors import EmptyResumeStateError
+from elspeth.contracts.errors import EmptyResumeStateError, GracefulShutdownError
 from elspeth.contracts.hashing import CANONICAL_VERSION
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.core.checkpoint import CheckpointManager
@@ -227,10 +229,23 @@ def test_gate_failure_degrades_to_probe_suggestion(
     assert "--execute" not in out
 
 
-def test_from_url_wrapper_degrades_on_unopenable_db(capsys: pytest.CaptureFixture[str]) -> None:
-    _emit_interrupted_resume_guidance_from_url("not-a-valid-url", None, "run-guidance-bad-url")
+@pytest.mark.parametrize("output_format", ["console", "json"])
+def test_interrupted_report_survives_an_unopenable_audit_database(
+    capsys: pytest.CaptureFixture[str], output_format: Literal["console", "json"]
+) -> None:
+    stopped = GracefulShutdownError(rows_processed=3, run_id="run-guidance-bad-url")
+    _emit_interrupted_from_url("not-a-valid-url", None, stopped, output_format)
 
     out = capsys.readouterr().out
+    unreadable = "The failure report could not be read from the audit database."
+    if output_format == "json":
+        event = json.loads(out)
+        assert (event["event"], event["run_id"], event["rows_processed"]) == ("interrupted", stopped.run_id, 3)
+        assert event["rows_not_completed_error"]["message"] == unreadable
+        assert "rows_not_completed_total" not in event
+        return
+    assert "Pipeline interrupted after 3 rows." in out
+    assert unreadable in out
     assert "Resumability check failed" in out
     assert "probe with: elspeth resume run-guidance-bad-url" in out
     assert "--execute" not in out

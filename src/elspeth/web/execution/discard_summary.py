@@ -18,9 +18,16 @@ from elspeth.core.landscape.schema import (
     token_outcomes_table,
     validation_errors_table,
 )
-from elspeth.core.landscape.terminal_transform_failures import deciding_transform_errors
+from elspeth.core.landscape.transform_failure_summary import TRANSFORM_REASON_TEXT, read_transform_failures
 from elspeth.web.config import WebSettings
-from elspeth.web.execution.schemas import DiscardStageSummary, DiscardSummary
+from elspeth.web.execution.schemas import (
+    DiscardedTransformRow,
+    DiscardStage,
+    DiscardStageSummary,
+    DiscardSummary,
+    TransformDetailsError,
+    TransformDiscardStageSummary,
+)
 
 DISCARD_DESTINATION = "discard"
 
@@ -71,7 +78,7 @@ def load_discard_summaries_from_db(
         }
         for run_id in run_ids
     }
-    stages: dict[str, list[DiscardStageSummary]] = {run_id: [] for run_id in run_ids}
+    stages: dict[str, list[DiscardStage]] = {run_id: [] for run_id in run_ids}
 
     with db.read_only_connection() as conn:
         validation_query = (
@@ -104,27 +111,24 @@ def load_discard_summaries_from_db(
         # twice or at all. deciding_transform_errors keeps one row per
         # terminally failed token; a routed token (on_error names a sink)
         # failed but was not discarded, and its deciding row names that sink.
-        deciding = deciding_transform_errors(run_ids).subquery()
-        transform_query = (
-            select(
-                deciding.c.run_id,
-                deciding.c.transform_id,
-                func.count(func.distinct(deciding.c.token_id)).label("count"),
-            )
-            .where(deciding.c.destination == DISCARD_DESTINATION)
-            .group_by(deciding.c.run_id, deciding.c.transform_id)
-            .order_by(deciding.c.run_id.asc(), deciding.c.transform_id.asc())
-        )
-        for run_id, transform_id, count in conn.execute(transform_query):
-            count_value = int(count)
-            counts[run_id]["transform_errors"] += count_value
-            stages[run_id].append(
-                DiscardStageSummary(
-                    stage="transform_validation",
-                    node_id=transform_id,
-                    count=count_value,
+        transform_failures = read_transform_failures(conn, run_ids)
+        for run_id, failures in transform_failures.items():
+            counts[run_id]["transform_errors"] = failures.total
+            for (transform_id, reason), count in sorted(failures.counts.items()):
+                stages[run_id].append(
+                    TransformDiscardStageSummary(
+                        stage="transform_validation",
+                        node_id=transform_id,
+                        count=count,
+                        reason=reason,
+                        reason_text=TRANSFORM_REASON_TEXT[reason],
+                        rows=tuple(
+                            DiscardedTransformRow(row_id=row.row_id, source_row_index=row.source_row_index, token_id=row.token_id)
+                            for row in failures.rows
+                            if row.node_id == transform_id and row.reason == reason
+                        ),
+                    )
                 )
-            )
 
         gate_error_query = (
             select(
@@ -238,8 +242,14 @@ def load_discard_summaries_from_db(
     summaries: dict[str, DiscardSummary] = {}
     for run_id, run_counts in counts.items():
         total = run_counts["validation_errors"] + run_counts["transform_errors"] + run_counts["gate_errors"] + run_counts["sink_discards"]
-        if total > 0:
-            summaries[run_id] = DiscardSummary(total=total, stages=tuple(stages[run_id]), **run_counts)
+        problem = transform_failures[run_id].error
+        if total > 0 or problem is not None:
+            summaries[run_id] = DiscardSummary(
+                total=total,
+                stages=tuple(stages[run_id]),
+                transform_details_error=TransformDetailsError(error_type=problem.error_type, message=problem.message) if problem else None,
+                **run_counts,
+            )
     return summaries
 
 

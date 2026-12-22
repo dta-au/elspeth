@@ -43,17 +43,27 @@ class SchedulerEventType(StrEnum):
     RESUME_REQUEUE_FAILED = "resume_requeue_failed"
 
 
-FOLLOWER_RESULT_PAIRS = frozenset(
+# A row that ends inside its claim: the outcome is recorded and nothing is left
+# to write or run. A sink-bound row, a barrier arrival and a parent whose
+# children still need their work items are not finished by their claim.
+FINISHED_IN_CLAIM_PAIRS = frozenset(
     {
         (TerminalOutcome.SUCCESS, TerminalPath.GATE_DISCARDED),
         (TerminalOutcome.SUCCESS, TerminalPath.FILTER_DROPPED),
         (TerminalOutcome.FAILURE, TerminalPath.GATE_ERROR_DISCARDED),
         (TerminalOutcome.FAILURE, TerminalPath.QUARANTINED_AT_SOURCE),
         (TerminalOutcome.FAILURE, TerminalPath.UNROUTED),
+    }
+)
+# A parent whose children committed with its outcome. Its claim's close creates
+# their work items, so the outcome does not finish the claim.
+CHILDREN_OWED_PAIRS = frozenset(
+    {
         (TerminalOutcome.TRANSIENT, TerminalPath.FORK_PARENT),
         (TerminalOutcome.TRANSIENT, TerminalPath.EXPAND_PARENT),
     }
 )
+FOLLOWER_RESULT_PAIRS = FINISHED_IN_CLAIM_PAIRS | CHILDREN_OWED_PAIRS
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,6 +180,10 @@ class GroupLossSpec:
     # leaves the loss for the intake replay, which is then its only
     # application.
     applied_in_memory_epoch: int | None = None
+    # The loss is already in the ledger: it committed with the outcome of the
+    # token this claim holds. The claim's close then writes nothing for it
+    # except the adoption above.
+    committed_with_outcome: bool = False
 
 
 @dataclass(frozen=True)

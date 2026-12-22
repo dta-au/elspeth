@@ -50,6 +50,7 @@ from elspeth.contracts.limiter_wait import exclude_limiter_waits
 from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecisionRef
 from elspeth.contracts.plugin_context import PluginContext, plugin_context_scope
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
+from elspeth.contracts.scheduler import GroupLossSpec
 from elspeth.contracts.types import NodeID, StepResolver
 from elspeth.core.canonical import stable_hash
 from elspeth.core.landscape.data_flow.serialization import record_transform_reason
@@ -183,6 +184,16 @@ def record_transform_error_with_routing(
     return recorded_reason, None
 
 
+def _no_bound_member(token: TokenInfo, reason: str) -> tuple[GroupLossSpec, ...]:
+    """The loss resolver of an executor built without group bindings: only an unbound token has no loss."""
+    if token.lineage_path:
+        raise OrchestrationInvariantError(
+            f"Token {token.token_id!r} belongs to a group, but this executor was built without a way to name the member "
+            f"lost with it (reason {reason!r})."
+        )
+    return ()
+
+
 class TransformExecutor:
     """Executes transforms with audit recording.
 
@@ -218,6 +229,7 @@ class TransformExecutor:
         error_edge_ids: dict[NodeID, str] | None = None,
         before_terminal_audit: Callable[[], None] | None = None,
         declared_input_proof: Mapping[NodeID, frozenset[str]] = MappingProxyType({}),
+        member_loss_specs: Callable[[TokenInfo, str], tuple[GroupLossSpec, ...]] = _no_bound_member,
     ) -> None:
         """Initialize executor.
 
@@ -238,6 +250,10 @@ class TransformExecutor:
                 executors built for transforms that declare no input; a
                 transform that declares one and has no entry is refused on its
                 first row (``OrchestrationInvariantError``).
+            member_loss_specs: Names the group member lost with a token, for the
+                outcome this executor records itself
+                (``RowProcessor.member_loss_specs``). The default serves
+                executors whose tokens belong to no group and refuses any other.
         """
         self._execution = execution
         self._data_flow = data_flow
@@ -246,6 +262,7 @@ class TransformExecutor:
         self._max_workers = max_workers
         self._error_edge_ids = error_edge_ids or {}
         self._before_terminal_audit = before_terminal_audit
+        self._member_loss_specs = member_loss_specs
         # Adapter storage keyed by node_id — one SharedBatchAdapter per
         # row-pipelined batch transform, owned by the executor (not monkey-patched
         # onto the transform instance).
@@ -282,7 +299,8 @@ class TransformExecutor:
         The declaration-contract hierarchy is Tier 1 (elspeth-82d4c5146c): the
         run crashes, so nothing downstream will ever describe the token's fate
         and run accounting would otherwise report a pending token on a finished
-        run. This method writes that missing terminal record.
+        run. This method writes that missing terminal record, and with it the
+        loss of the token's group member: resume settles the group from it.
 
         THE PARAMETER TYPE IS THE GATE, and the question it answers is "does
         this violation END THE RUN?" — not "is it Tier 1?". The two are close
@@ -336,6 +354,7 @@ class TransformExecutor:
                 path=TerminalPath.UNROUTED,
                 error_hash=error_hash,
                 context=audit_context,
+                group_losses=self._member_loss_specs(token, "contract_violation"),
             )
         except LandscapeRecordError as record_failure:
             raise AuditIntegrityError(

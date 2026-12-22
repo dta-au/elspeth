@@ -91,6 +91,7 @@ from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecis
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkItem, TokenWorkStatus
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
+from elspeth.core.landscape.bind_budget import BIND_BUDGET_PER_STATEMENT
 from elspeth.core.landscape.database import LandscapeDB, Tier1Engine
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.scheduler.work_items import work_item_id
@@ -104,6 +105,7 @@ from elspeth.core.landscape.schema import (
     run_workers_table,
     runs_table,
     scheduler_events_table,
+    token_outcomes_table,
     token_work_items_table,
     tokens_table,
 )
@@ -1498,6 +1500,51 @@ def test_requeueing_many_undecided_failed_items_binds_a_bounded_count(bounded_en
     assert requeued == len(_BOUNDED_TOKENS)
     _assert_rotated_to_ready(bounded_engine, originals)
     assert _event_counts(bounded_engine)[SchedulerEventType.RESUME_REQUEUE_FAILED.value] == len(_BOUNDED_TOKENS)
+
+
+def scenario_owed_items_are_requeued_together_beside_finished_ones(engine: Tier1Engine, *, of_each: int) -> None:
+    """Several workers can each leave a FAILED item. Also driven by the PostgreSQL suite."""
+    scheduler = TokenSchedulerRepository(engine)
+    undecided, parents, finished = (tuple(f"token-{kind}-{index:04d}" for index in range(of_each)) for kind in ("open", "parent", "done"))
+    tokens = (*undecided, *parents, *finished)
+    _seed_run_rows_tokens(engine, tokens, leader_worker_id="leader")
+    originals = _enqueue_tokens(scheduler, tokens)
+    recorded = [(token_id, TerminalOutcome.TRANSIENT, TerminalPath.EXPAND_PARENT, None) for token_id in parents]
+    recorded += [(token_id, TerminalOutcome.FAILURE, TerminalPath.UNROUTED, "0" * 16) for token_id in finished]
+    with engine.begin() as conn:
+        conn.execute(update(token_work_items_table).where(token_work_items_table.c.run_id == RUN_ID).values(status="failed"))
+        conn.execute(
+            insert(token_outcomes_table),
+            [
+                {
+                    "outcome_id": f"outcome-{token_id}",
+                    "run_id": RUN_ID,
+                    "token_id": token_id,
+                    "outcome": outcome.value,
+                    "path": path.value,
+                    "completed": 1,
+                    "recorded_at": BASE,
+                    "error_hash": error_hash,
+                }
+                for token_id, outcome, path, error_hash in recorded
+            ],
+        )
+    left_alone = [_work_item_row(engine, token_id) for token_id in finished]
+
+    requeued = scheduler.leases.requeue_undecided_failed_work(
+        coordination_token=CoordinationToken(run_id=RUN_ID, worker_id="leader", leader_epoch=1)
+    )
+
+    assert requeued == 2 * of_each
+    _assert_rotated_to_ready(engine, {token_id: originals[token_id] for token_id in (*undecided, *parents)})
+    assert [_work_item_row(engine, token_id) for token_id in finished] == left_alone
+    assert _event_counts(engine)[SchedulerEventType.RESUME_REQUEUE_FAILED.value] == 2 * of_each
+
+
+@pytest.mark.parametrize("of_each", [1, 451], ids=["two-owed", "more-than-one-statement-binds"])
+def test_owed_items_are_requeued_together_beside_finished_ones(engines: tuple[Tier1Engine, Tier1Engine], of_each: int) -> None:
+    assert of_each == 1 or 2 * of_each > BIND_BUDGET_PER_STATEMENT
+    scenario_owed_items_are_requeued_together_beside_finished_ones(engines[0], of_each=of_each)
 
 
 def test_rechecking_many_raced_leases_binds_a_bounded_count(bounded_engine: Tier1Engine) -> None:

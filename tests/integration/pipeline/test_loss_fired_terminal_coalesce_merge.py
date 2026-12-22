@@ -409,7 +409,9 @@ def test_peer_parks_loss_fired_merge_before_parent_disposition(tmp_path: Path, m
                 assert row.row_payload_json != ready.row_payload_json
                 assert self.deserialize_row_payload(row.row_payload_json)["after"] == "merge"
                 assert conn.execute(select(work.token_id).where(work.status == "leased")).scalar_one() == parent.token_id
-                assert conn.execute(select(losses.loss_id)).first() is None
+                # A discarded row's loss commits with its outcome. No loss is applied until the parent's claim closes.
+                recorded = conn.execute(select(losses.token_id, losses.reason, losses.adopted_epoch)).all()
+                assert recorded == ([(parent.token_id, "quarantined", None)] if a2_route == "discard" else [])
             handoffs.append((parent.token_id, child.token_id))
         return count
 

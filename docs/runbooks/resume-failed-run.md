@@ -257,13 +257,21 @@ Otherwise:
    the queue, records a `resume_requeue_failed` scheduler event for it, and
    processes it again from the node where its work started, under a new
    attempt number. A row that already has an outcome, including one routed to
-   `on_error`, is not processed again.
+   `on_error`, is not processed again. The one exception is a row that had
+   split into several rows, described below.
 
 Notes:
 
 - The row is processed at least once more: an external call the failed
   attempt made before it raised may be made again, as when a crashed worker's
   row is taken over.
+- The error can come just after a row was split (a `fork` or a transform that
+  returns several rows) and before the new rows were queued. The original row
+  then already has a `fork_parent` or `expand_parent` outcome, and resume
+  still returns it to the queue. Resume queues the rows that were recorded and
+  creates no second set. A transform that returned several rows is not called
+  again. For a fork, the gate and any transform that ran before it in the same
+  claim can be called again, as after a process that died at that point.
 - If the cause is not fixed, resume fails the same way, the run stays
   `failed` and nothing is recorded as completed. Resume again after the fix.
   If that failed resume had already taken a row waiting for its sink, the row

@@ -89,6 +89,7 @@ from elspeth.core.landscape.execution import (
 )
 from elspeth.core.landscape.execution.node_states import serialize_completion_metadata
 from elspeth.core.landscape.execution.result_payloads import prepare_aggregation
+from elspeth.core.landscape.lineage_frames import load_member_keys
 from elspeth.core.landscape.model_loaders import (
     ArtifactLoader,
     BatchLoader,
@@ -551,7 +552,7 @@ class ExecutionRepository:
             .distinct()
         )
         rows = self._ops.execute_fetchall(query)
-        return tuple(sorted({str(row.member_key) for row in rows}))
+        return tuple(sorted(load_member_keys(rows, run_id=run_id, group_id=group_id)))
 
     def record_routing_event(
         self,

@@ -1994,6 +1994,13 @@ class TestNotifyBranchLost:
         result = executor.notify_branch_lost("merge", "row_1", "a", "error_routed", coordination_token=_COORDINATION_TOKEN)
         assert result is None
 
+    def test_a_waiting_group_is_not_closed_and_costs_no_read(self):
+        executor, execution, *_ = _make_executor()
+        executor.register_coalesce(_settings(branches=["a", "b", "c"], policy="best_effort", timeout_seconds=60.0), "node_1")
+        assert executor.notify_branch_lost("merge", "row_1", "a", "error_routed", coordination_token=_COORDINATION_TOKEN) is None
+        assert executor.closed_by_failure("merge", "row_1") is False
+        assert execution.has_released_group_for_node.call_count == 0
+
     def test_first_policy_returns_none(self):
         executor, *_ = _make_executor()
         s = _settings(policy="first")
@@ -3528,6 +3535,20 @@ class TestRestoreFromJournal:
         failed_outcome = executor.accept(late_failed, "merge", coordination_token=_COORDINATION_TOKEN)
         assert failed_outcome.held is False
         assert failed_outcome.failure_reason == "scope_group_failed"
+
+    @pytest.mark.parametrize("released", [True, False])
+    def test_a_loss_at_a_restored_closed_group_finds_how_the_group_closed(self, released: bool) -> None:
+        """The loss changes nothing, and the closure's flavor is read once from the audit record."""
+        executor, execution, *_ = _make_executor()
+        executor.register_coalesce(_settings(branches=["a", "b"]), NodeID("co-1"))
+        execution.get_completed_group_ids_for_nodes.return_value = {("co-1", "row_0")}
+        execution.has_released_group_for_node.return_value = released
+        executor.restore_from_journal(items=[], scalars={}, state_ids={}, attempt_offsets={}, resume_checkpoint_id="cp-0", now=_JOURNAL_T0)
+
+        assert executor.notify_branch_lost("merge", "row_0", "b", "error_routed", coordination_token=_COORDINATION_TOKEN) is None
+        assert executor.closed_by_failure("merge", "row_0") is not released
+        assert executor.closed_by_failure("merge", "row_0") is not released
+        assert execution.has_released_group_for_node.call_count == 1
 
     def test_restore_from_journal_keeps_completed_keys_bounded(self) -> None:
         """Restore seeds the FIFO cache through the bounded completion path."""
