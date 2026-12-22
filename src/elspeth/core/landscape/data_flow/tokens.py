@@ -13,8 +13,9 @@ explicit write-transaction boundary.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from functools import partial
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any
 
@@ -76,6 +77,7 @@ from elspeth.core.landscape.schema import (
     token_work_items_table,
     tokens_table,
 )
+from elspeth.core.payload_ledger.row_references import RowReferences
 from elspeth.core.payload_ledger.runtime import RunPayloadPublication, RunPayloadStore
 
 if TYPE_CHECKING:
@@ -148,9 +150,34 @@ def _row_dependencies(
     return store.dependencies.classify(data, node_id=node_id, route_label=route_label, after_node=route_label is None)
 
 
-def _associations(dependencies: DependencyManifest, *fields: PayloadAssociation) -> tuple[PayloadAssociation, ...]:
-    roles = (*fields, *(PayloadAssociation(entry.location, entry.sha256, True) for entry in dependencies.entries))
-    return tuple(sorted(roles, key=lambda role: (role.field_name, role.sha256)))
+def _prepare_row_publication(
+    store: RunPayloadStore,
+    table: str,
+    key: str,
+    *fields: PayloadAssociation,
+    references: RowReferences,
+    dependencies: DependencyManifest,
+    refused: Callable[[], tuple[str, str]],
+) -> RunPayloadPublication:
+    publication_id = stable_hash((store.run_id, table, key))
+    return references.prepare(
+        dependencies,
+        fields=fields,
+        operation_id=f"{table}:{publication_id}",
+        publication_id=publication_id,
+        owner_table=table,
+        owner_key=key,
+        refused=refused,
+    )
+
+
+def _refused_envelope(identity: tuple[str | int | None, ...], digest: str) -> tuple[str, str]:
+    """Name an envelope that has no committed ID yet. Its parent and position identify it across retries."""
+    return stable_hash(identity), digest
+
+
+def _refused_branch(node_id: str, parent_token_id: str, branch: str, row: PipelineRow) -> tuple[str, str]:
+    return stable_hash(("fork_token", node_id, parent_token_id, branch)), _TokenEnvelope.encode(row.to_dict(), row.contract).digest
 
 
 def _prepare_publication(
@@ -453,18 +480,16 @@ class RowTokenRepository:
                 raise AuditIntegrityError(f"{verb}: a RUNNABLE output requires the current node")
             critical = self._critical_for_source(store.run_id, row_id=row_id)
             # Classify the entire batch before acquiring even its first member.
-            # A proposed token has no committed ID yet. Its parent and ordinal
-            # identify the same rejected output across retries.
             for ordinal, envelope in enumerate(envelopes):
                 manifest = _row_dependencies(store, envelope.row, node_id=node_id)
-                if manifest.rejections:
-                    store.require_runnable(
-                        manifest,
-                        owner_table="tokens",
-                        owner_key=stable_hash((verb, node_id, parent_key, ordinal)),
-                        envelope_sha256=envelope.digest,
-                    )
+                store.require_row_reads(
+                    manifest,
+                    owner_table="tokens",
+                    refused=partial(_refused_envelope, (verb, node_id, parent_key, ordinal), envelope.digest),
+                )
                 manifests.append(manifest)
+            references = RowReferences(store, row_id=row_id, settled=replay)
+            references.load(manifests)
         prepared = []
         for ordinal, envelope in enumerate(envelopes):
             token_id = generate_id()
@@ -478,11 +503,14 @@ class RowTokenRepository:
                     raise AuditIntegrityError(f"{verb}: payload store returned an identity other than the required SHA-256 content address")
             publication = None
             if store is not None:
-                publication = _prepare_publication(
+                publication = _prepare_row_publication(
                     store,
                     "tokens",
                     token_id,
-                    _associations(manifests[ordinal], PayloadAssociation("token_data_ref", envelope.digest, critical)),
+                    PayloadAssociation("token_data_ref", envelope.digest, critical),
+                    references=references,
+                    dependencies=manifests[ordinal],
+                    refused=partial(_refused_envelope, (verb, node_id, parent_key, ordinal), envelope.digest),
                 )
             prepared.append(_PreparedChild(token_id, publication))
         return prepared
@@ -561,19 +589,22 @@ class RowTokenRepository:
                 payload_bytes = canonical_json(data).encode("utf-8")
             if store is not None:
                 dependencies = DependencyManifest() if quarantined else _row_dependencies(store, data, node_id=source_node_id)
-                if dependencies.rejections:
-                    store.require_runnable(
-                        dependencies,
-                        owner_table="rows",
-                        owner_key=stable_hash((source_node_id, source_row_index, ingest_sequence)),
-                        envelope_sha256=data_hash,
-                    )
+                refused = partial(_refused_envelope, (source_node_id, source_row_index, ingest_sequence), data_hash)
+                store.require_row_reads(dependencies, owner_table="rows", refused=refused)
                 critical = self._critical_for_source(run_id, row_id=row_id, source_node_id=source_node_id)
                 final_payload_ref = store.store(payload_bytes)
                 if final_payload_ref != sha256(payload_bytes).hexdigest():
                     raise AuditIntegrityError("Stored source payload does not match the source bytes")
-                associations = _associations(dependencies, PayloadAssociation("source_data_ref", final_payload_ref, critical))
-                publication = _prepare_publication(store, "rows", row_id, associations)
+                publication = _prepare_row_publication(
+                    store,
+                    "rows",
+                    row_id,
+                    PayloadAssociation("source_data_ref", final_payload_ref, critical),
+                    references=RowReferences(store, row_id=row_id),
+                    dependencies=dependencies,
+                    refused=refused,
+                )
+                associations = publication.receipt.associations
             else:
                 final_payload_ref = self._payload_store.store(payload_bytes)
 
@@ -855,20 +886,24 @@ class RowTokenRepository:
             store = for_claim(store, member_token=member_token, work_item=work_item)
             for branch in branches:
                 manifest = _row_dependencies(store, row_data, node_id=node_id, route_label=branch)
-                if manifest.rejections:
-                    envelope = _TokenEnvelope.encode(row_data.to_dict(), row_data.contract)
-                    store.require_runnable(
-                        manifest,
-                        owner_table="tokens",
-                        owner_key=stable_hash(("fork_token", node_id, parent_ref.token_id, branch)),
-                        envelope_sha256=envelope.digest,
-                    )
-                manifests.append(manifest)
+                refused = partial(_refused_branch, node_id, parent_ref.token_id, branch, row_data)
+                store.require_row_reads(manifest, owner_table="tokens", refused=refused)
+                manifests.append((manifest, refused))
+            references = RowReferences(store, row_id=row_id)
+            references.load(manifest for manifest, _ in manifests)
         for ordinal in range(len(branches)):
             token_id = generate_id()
             publication = None
             if store is not None:
-                publication = _prepare_publication(store, "tokens", token_id, _associations(manifests[ordinal]))
+                manifest, refused = manifests[ordinal]
+                publication = _prepare_row_publication(
+                    store,
+                    "tokens",
+                    token_id,
+                    references=references,
+                    dependencies=manifest,
+                    refused=refused,
+                )
             prepared.append(_PreparedChild(token_id, publication))
         with fenced_item_transaction(self._db.engine, member_token=member_token, work_item=work_item, verb="fork_token") as conn:
             self._outcomes.lock_token_outcome_dependencies((parent_ref,), conn=conn)

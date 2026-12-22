@@ -34,17 +34,15 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
-import pytest
 from sqlalchemy import select
 
 from elspeth.cli_helpers import instantiate_plugins_from_config
 from elspeth.config_loading import load_settings_from_yaml_string
-from elspeth.contracts import CallStatus, CallType, RunStatus
+from elspeth.contracts import CallStatus, CallType
 from elspeth.contracts.hashing import canonical_json
-from elspeth.contracts.payload_identity import PayloadAttemptError
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape import LandscapeDB
-from elspeth.core.landscape.schema import node_states_table, rows_table, runs_table, token_work_items_table, transform_errors_table
+from elspeth.core.landscape.schema import node_states_table, transform_errors_table
 from elspeth.core.payload_ledger.runtime import RunPayloadContext
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.orchestrator import Orchestrator
@@ -331,33 +329,33 @@ def test_image_input_pipeline_e2e(tmp_path: Path) -> None:
         }
 
 
-def test_unregistered_image_ref_refuses_managed_run_before_scheduling(tmp_path: Path) -> None:
+def test_unregistered_image_ref_fails_only_its_row(tmp_path: Path) -> None:
     input_path = tmp_path / "input.jsonl"
     output_path = tmp_path / "out.jsonl"
     quarantine_path = tmp_path / "quarantine.jsonl"
-    row = {"id": 3, "page_blob_ref": "f" * 64, "page_mime_type": "image/png"}
-    input_path.write_text(json.dumps(row) + "\n")
+    rows = [
+        {"id": 1, "page_blob_ref": PNG_SHA256, "page_mime_type": "image/png"},
+        {"id": 3, "page_blob_ref": "f" * 64, "page_mime_type": "image/png"},
+    ]
+    input_path.write_text("".join(json.dumps(row) + "\n" for row in rows))
 
-    with _stub_azure_provider("Unexpected call") as provider, pytest.raises(PayloadAttemptError) as refused:
-        _run_yaml_pipeline(
+    with _stub_azure_provider("A page.") as provider:
+        fixture = _run_yaml_pipeline(
             tmp_path,
             _image_pipeline_yaml(input_path=input_path, output_path=output_path, quarantine_path=quarantine_path),
             payload_store=FilesystemPayloadStore(tmp_path / "payloads"),
             db_name="audit.db",
+            images=(PNG_BYTES,),
         )
 
-    message = str(refused.value).lower()
-    assert "no registered payload" in message
-    assert "stage" in message
-    # Startup checks provider readiness before reading the source.
-    (readiness,) = provider.return_value.chat.completions.create.call_args_list
+    # Startup checks provider readiness. Only the row with a registered image reaches the provider.
+    readiness, call = provider.return_value.chat.completions.create.call_args_list
     assert readiness.kwargs["messages"] == _READINESS_MESSAGES
-    assert _read_jsonl(output_path) == []
-    assert _read_jsonl(quarantine_path) == []
-    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'audit.db'}", create_tables=False) as db, db.connection() as conn:
-        assert conn.execute(select(runs_table.c.status)).scalar_one() == RunStatus.FAILED.value
-        assert conn.execute(select(rows_table.c.row_id)).first() is None
-        assert conn.execute(select(token_work_items_table.c.work_item_id)).first() is None
+    assert isinstance(call.kwargs["messages"][0]["content"], list)
+    assert [row["id"] for row in _read_jsonl(output_path)] == [1]
+    assert _read_jsonl(quarantine_path) == [rows[1]]
+    (error,) = _transform_error_reasons(fixture)
+    assert error == {"reason": {"reason": "blob_not_found", "field": "page_blob_ref", "blob_ref": "f" * 64}, "destination": "quarantine"}
 
 
 def test_text_only_sibling_pipeline_recorded_request_matches_pre_change_shape(tmp_path: Path) -> None:
