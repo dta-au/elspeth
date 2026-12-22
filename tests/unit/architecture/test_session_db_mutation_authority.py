@@ -21843,7 +21843,7 @@ def test_live_connection_domain_classification_is_exact() -> None:
             "_inspect_via_engine",
             "<sessions-write-connection>",
             "write_connection",
-            "cf7552be36f88c44",
+            "ad2ab72d9d62e206",
             1,
             None,
             connection_escape=True,

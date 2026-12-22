@@ -23,6 +23,9 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.payload_ledger import durability
 from elspeth.core.payload_ledger.durability import PayloadDurabilityError, _CommitRoute, durable_transaction
+from elspeth.web.deployment_contract import ContractCheck
+from elspeth.web.doctor import _inspect_database
+from elspeth.web.schema_probe import SchemaState, probe_landscape_schema
 
 pytestmark = pytest.mark.testcontainer
 
@@ -181,3 +184,23 @@ def test_final_commit_on_the_recognised_service_has_no_statement_limit(marked: s
             assert conn.exec_driver_sql("SHOW statement_timeout").scalar_one() == "5s"
         assert observed[-1] == "SET LOCAL statement_timeout = '0ms'"
         assert observed.count("SET LOCAL statement_timeout = '0ms'") == 1
+
+
+@pytest.mark.parametrize("recognised", [True, False])
+def test_doctor_reports_the_route_a_run_will_get(cluster: str, recognised: bool) -> None:
+    inspection = _inspect_database(
+        "landscape_schema", _database(cluster, marker=recognised), probe_landscape_schema, require_authenticated_tls=False
+    )
+    assert inspection.state is SchemaState.MISSING
+    service = "aurora-postgresql" if recognised else "postgresql"
+    observed = (
+        f"Observed: service={service}, fsync=on, full_page_writes=off, synchronous_commit=on, "
+        "synchronous_standby_names=empty, in_recovery=false."
+    )
+    refusal = "Landscape database cannot confirm durable commits: full_page_writes=off (required: on). "
+    guidance = ' See docs/runbooks/database-maintenance.md, "Commit requirements".'
+    assert inspection.commit_route == ContractCheck(
+        "landscape_commit_route",
+        recognised,
+        f"Aurora PostgreSQL storage commits. {observed}" if recognised else f"{refusal}{observed}{guidance}",
+    )
