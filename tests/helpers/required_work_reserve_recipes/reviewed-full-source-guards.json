@@ -41,7 +41,7 @@
       "ComposerOperationRunning",
       "ComposerOperationFenceLost"
     ],
-    "sha256": "c4cbbf8f8cc81f6985559db5f979ebd1e227a634fb18dd2df23ee1d4232a2d66"
+    "sha256": "8172632888490303a79b13480415cddb675d4a97288dff40cfcc8354efcb4d91"
   },
   "src/elspeth/web/sessions/proposal_authority.py": {
     "protected_exports": [],
