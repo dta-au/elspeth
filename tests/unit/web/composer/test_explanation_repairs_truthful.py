@@ -28,7 +28,7 @@ from tests.unit.web.composer.test_fork_relay_real_config import (
 )
 from tests.unit.web.composer.test_fork_repair_suggestion_size import _aggregation
 from tests.unit.web.composer.test_prompt_patch_reviews import _amended_approved_state
-from tests.unit.web.composer.test_queue_scope_admission import _queue_name_collision_args, dispatch
+from tests.unit.web.composer.test_queue_scope_admission import _queue_name_collision, _queue_name_collision_args
 from tests.unit.web.composer.test_read_drops_prompt_review_row import _read
 from tests.unit.web.composer.test_set_pipeline_candidate import _trained_context
 from tests.unit.web.composer.test_state_collectors import _line_collector, _scope_runtime_validation, _unscoped_expansion_args
@@ -61,9 +61,10 @@ def _render(error_text: str, state: CompositionState, *, code: str | None) -> st
 
 
 def _explain(validation: ValidationSummary, code: str, state: CompositionState, *, raw: bool = False) -> str:
+    """Explain the entry by its code, or by its message, which names the same code."""
     entry = next(entry for entry in validation.errors if entry.error_code == code)
     assert entry.error_code is not None
-    return _render(entry.message if raw else entry.error_code, state, code=None if raw else code)
+    return _render(entry.message if raw else entry.error_code, state, code=code)
 
 
 def test_shared_repair_guidance_names_only_tools_available_to_the_planner() -> None:
@@ -124,6 +125,20 @@ def test_duplicate_node_or_output_explains_removal(
     assert "saved" in fix
     if code == "duplicate_node_id":
         assert "pending" in fix and "plugin" in fix
+
+
+@pytest.mark.parametrize("code", ["duplicate_node_id", "duplicate_output_name", "duplicate_edge_id"])
+def test_duplicate_found_by_the_validator_gets_the_same_repair(code: str) -> None:
+    """The validator's own message carries no code; its repair must match the code's repair."""
+    saved = execute_tool("set_pipeline", _valid_pipeline_args(), _empty_state(), _mock_catalog()).updated_state
+    duplicated = {
+        "duplicate_node_id": replace(saved, nodes=saved.nodes * 2),
+        "duplicate_output_name": replace(saved, outputs=saved.outputs * 2),
+        "duplicate_edge_id": replace(saved, edges=saved.edges * 2),
+    }[code]
+    entry = next(entry for entry in duplicated.validate().errors if entry.error_code == code)
+    assert code not in entry.message
+    assert _render(entry.message, saved, code=None) == _render(code, saved, code=code)
 
 
 @pytest.mark.parametrize("raw", [True, False], ids=["message", "code"])
@@ -192,7 +207,16 @@ def test_unknown_endpoint_explains_removing_the_stale_edge(field: str, endpoint:
     corrected = execute_tool("set_pipeline", args, _empty_state(), _mock_catalog())
     assert corrected.success
     assert corrected.validation.is_valid, corrected.validation.errors
-    repaired = execute_tool("remove_edge", {"id": "e1"}, result.updated_state, _mock_catalog())
+    assert not result.success
+    assert result.updated_state == _empty_state()
+    dropped = execute_tool("set_pipeline", args | {"edges": []}, result.updated_state, _mock_catalog())
+    assert dropped.success
+    assert dropped.validation.is_valid, dropped.validation.errors
+
+    # The incremental tools can save the same edge; removing it by id repairs that draft.
+    saved = execute_tool("upsert_edge", stale, dropped.updated_state, _mock_catalog())
+    assert any(entry.error_code == "edge_unknown_node" for entry in saved.validation.errors)
+    repaired = execute_tool("remove_edge", {"id": "e1"}, saved.updated_state, _mock_catalog())
     assert repaired.success
     assert repaired.validation.is_valid, repaired.validation.errors
 
@@ -213,7 +237,7 @@ def test_renaming_an_overlapping_connection_requires_updating_the_old_sink_edge(
 
 
 def test_queue_collision_explains_the_producer_rewire(tmp_path: Path) -> None:
-    result = dispatch("set_pipeline", _queue_name_collision_args(tmp_path), _empty_state(), _trained_context(data_dir=tmp_path))
+    result = _queue_name_collision(_queue_name_collision_args(tmp_path), _trained_context(data_dir=tmp_path))
     fix = _explain(result.validation, "queue_name_collision", result.updated_state)
     assert "own input" in fix
     assert "every producer" in fix
