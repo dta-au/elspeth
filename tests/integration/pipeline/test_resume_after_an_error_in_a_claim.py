@@ -8,7 +8,8 @@ not reach the record. The two ways to stop must therefore end alike.
 The sweep stops a run after a commit that a claim makes, from its first
 statement to the statement that follows its close, and resumes it with new
 objects. It does so once for every distinct place in the engine that commits
-inside a claim, as an error and as the death of a real process.
+inside a claim, and as the work of every claim returns, as an error and as the
+death of a real process.
 
 The shapes nest one bound group in another. A row union cannot stand inside a
 collector's scope (the build refuses it), so its case is the collector in it.
@@ -59,11 +60,24 @@ def _die() -> NoReturn:
     os._exit(_DIED)
 
 
-class _StopAfterCommit:
-    """Stop once, at the first statement after the n-th commit that claims make on the engine's thread."""
+@dataclass(frozen=True, slots=True)
+class _Point:
+    """A place to stop: after the n-th commit of the claims, or as the work of the n-th claim returns.
 
-    def __init__(self, stop_at: int | None = None, stop: Callable[[], NoReturn] = _raise_error) -> None:
+    After a claim's last commit the next statement is usually its close, where an error leaves the
+    item leased. An error as the work returns, such as a heartbeat's, marks the item failed.
+    """
+
+    after: str
+    number: int
+
+
+class _StopAfterCommit:
+    """Stop once, at the first statement after a commit that a claim makes on the engine's thread, or as its work returns."""
+
+    def __init__(self, stop_at: _Point | None = None, stop: Callable[[], NoReturn] = _raise_error) -> None:
         self.commits = 0
+        self.claims = 0
         # The engine functions active at a commit, with the last commit of their first unbroken series.
         self.places: dict[tuple[str, ...], int] = {}
         self.fired = False
@@ -79,9 +93,14 @@ class _StopAfterCommit:
         def process_claim(*args: Any, **kwargs: Any) -> Any:
             self._in_claim, self._commits_to_close = True, None
             try:
-                return process(*args, **kwargs)
+                result = process(*args, **kwargs)
             finally:
                 self._commits_to_close = 2
+            self.claims += 1
+            if self._stop_at == _Point("work", self.claims):
+                self._armed, self.fired = False, True
+                self._stop()
+            return result
 
         return process_claim
 
@@ -94,7 +113,7 @@ class _StopAfterCommit:
         )
         if self.places.setdefault(place, self.commits) == self.commits - 1:
             self.places[place] = self.commits
-        self._armed = self.commits == self._stop_at
+        self._armed = self._stop_at == _Point("commit", self.commits)
         if self._commits_to_close is not None:
             self._commits_to_close -= 1
             self._in_claim = self._commits_to_close > 0
@@ -103,6 +122,13 @@ class _StopAfterCommit:
         if self._armed and threading.current_thread() is self._thread:
             self._armed, self.fired = False, True
             self._stop()
+
+    def points(self) -> list[_Point]:
+        """One commit for every distinct place, and the return of every claim's work."""
+        return [
+            *(_Point("commit", number) for number in sorted(self.places.values())),
+            *(_Point("work", number) for number in range(1, self.claims + 1)),
+        ]
 
     @contextmanager
     def watch(self, env: dict[str, Any], patch: pytest.MonkeyPatch) -> Iterator[None]:
@@ -151,7 +177,7 @@ _CASES = [
 ]
 
 
-def _run_until_death(root: str, case: _Case, stop_at: int) -> None:
+def _run_until_death(root: str, case: _Case, stop_at: _Point) -> None:
     patch = pytest.MonkeyPatch()
     case.install(patch)
     env = _build(Path(root), case.name)
@@ -159,7 +185,7 @@ def _run_until_death(root: str, case: _Case, stop_at: int) -> None:
         _run(env, threading.Event())
 
 
-def _stop_by_death(root: Path, case: _Case, stop_at: int) -> str:
+def _stop_by_death(root: Path, case: _Case, stop_at: _Point) -> str:
     context = multiprocessing.get_context("forkserver")
     context.set_forkserver_preload([__name__])
     child = context.Process(target=_run_until_death, args=(str(root), case, stop_at))
@@ -169,7 +195,7 @@ def _stop_by_death(root: Path, case: _Case, stop_at: int) -> str:
     return "a process death"
 
 
-def _stop_by_error(root: Path, case: _Case, stop_at: int, patch: pytest.MonkeyPatch) -> str:
+def _stop_by_error(root: Path, case: _Case, stop_at: _Point, patch: pytest.MonkeyPatch) -> str:
     env = _build(root, case.name)
     stop = _StopAfterCommit(stop_at)
     raised = "none"
@@ -250,12 +276,12 @@ def test_an_error_and_a_death_after_a_commit_resume_to_the_uninterrupted_result(
     control_env["db"].close()
 
     classes: Counter[tuple[str, str]] = Counter()
-    different: list[tuple[int, str, str]] = []
+    different: list[tuple[_Point, str, str]] = []
     stopped_after: Counter[tuple[str, str, str]] = Counter()
-    points = sorted(counting.places.values())
+    points = counting.points()
     for stop_at in points:
         for stopped_by in ("error", "death"):
-            root = tmp_path / f"{stopped_by}-{stop_at}"
+            root = tmp_path / f"{stopped_by}-{stop_at.after}-{stop_at.number}"
             died = stopped_by == "death"
             raised = _stop_by_death(root, case, stop_at) if died else _stop_by_error(root, case, stop_at, monkeypatch)
             exploded.clear()
@@ -292,7 +318,7 @@ def test_an_error_and_a_death_after_a_commit_resume_to_the_uninterrupted_result(
                 different.append((stop_at, stopped_by, "a transform whose expansion was committed was called again"))
 
     print(
-        f"stop sweep [{case.name}]: commits={counting.commits} points={len(points)} classes={dict(sorted(classes.items()))} "
+        f"stop sweep [{case.name}]: commits={counting.commits} claims={counting.claims} points={len(points)} classes={dict(sorted(classes.items()))} "
         f"stopped_after={dict(sorted(stopped_after.items()))}"
     )
     for line in different:

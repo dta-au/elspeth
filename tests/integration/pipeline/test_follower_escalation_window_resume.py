@@ -214,12 +214,12 @@ class _Run:
             openrouter_catalog_source=catalog_source,
         )
 
-    def drain_follower(self, run_id: str, *, once: bool = False) -> str:
+    def drain_follower(self, run_id: str, *, once: bool = False, worker: str = "follower-window", start_plugins: bool = False) -> str:
         binding = require_ready_payload_root(self.db, self.payload_store.base_path)
         admission = RecorderFactory(self.db)
         run = admission.run_lifecycle.get_run(run_id)
         assert run is not None
-        worker_id = f"worker:follower-window:{run_id}"
+        worker_id = f"worker:{worker}:{run_id}"
         member = admission.run_coordination.admit_follower(
             run_id=run_id, worker_id=worker_id, config_hash=run.config_hash, window_seconds=80, payload_binding=binding
         )
@@ -236,7 +236,7 @@ class _Run:
                 payload_store=store,
                 retry_config=RuntimeRetryConfig.from_settings(self.settings.retry),
             )
-            # The synchronous interleave shares the already-started ValueTransforms.
+            # The synchronous interleave shares the already-started ValueTransforms. Another process starts its own.
             ctx = PluginContext(
                 run_id=run_id,
                 config={},
@@ -244,6 +244,9 @@ class _Run:
                 payload_store=store,
                 member_token=member,
             )
+            if start_plugins:
+                for transform in self.config.transforms:
+                    transform.on_start(ctx)
             # A drain may return after a single failure when it owns no pending continuations.
             ready = _ready_work_ids(self.db, run_id)
             while ready:

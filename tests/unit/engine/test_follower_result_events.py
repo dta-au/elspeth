@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from dataclasses import replace
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -15,9 +16,9 @@ from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.coordination import WorkerMembershipToken
 from elspeth.contracts.enums import TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError
-from elspeth.contracts.scheduler import BarrierEmission, FollowerResultFact, TokenWorkItem
+from elspeth.contracts.scheduler import FINISHED_IN_CLAIM_PAIRS, BarrierEmission, FollowerResultFact, TokenWorkItem
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
-from elspeth.core.landscape.schema import scheduler_events_table, token_work_items_table
+from elspeth.core.landscape.schema import group_losses_table, scheduler_events_table, token_outcomes_table, token_work_items_table
 from elspeth.engine.scheduler_drain import follower_result_fact
 from tests.fixtures.landscape import RecorderSetup, leader_coordination_token, make_recorder_with_run, register_test_node
 from tests.unit.core.landscape.test_scheduler_repository_group_losses import _capture_sqlite_reads, _replay_sqlite_read
@@ -297,6 +298,188 @@ def test_follower_results_refuse_inconsistent_disposition_evidence(defect: str) 
                 assert conn.execute(events.update().where(disposition).values(**mutations[defect])).rowcount == 1
     with pytest.raises(AuditIntegrityError, match="follower"):
         tuple(scheduler.reads.follower_results(run_id=setup.run_id))
+
+
+_DROPPED = FollowerResultFact(TerminalOutcome.SUCCESS, TerminalPath.FILTER_DROPPED)
+
+
+def _finish(setup: RecorderSetup, member: WorkerMembershipToken, claim: TokenWorkItem, fact: FollowerResultFact = _DROPPED) -> None:
+    setup.data_flow.record_token_outcome(
+        TokenRef(token_id=claim.token_id, run_id=setup.run_id),
+        fact.outcome,
+        fact.path,
+        member_token=member,
+        work_item=claim,
+        error_hash="0123456789abcdef" if fact.outcome is TerminalOutcome.FAILURE else None,
+    )
+
+
+def _fail(setup: RecorderSetup, member: WorkerMembershipToken, claim: TokenWorkItem) -> None:
+    """Close a claim as the drain does after an exception: the disposition names no result."""
+    setup.factory.scheduler.mark_failed(member_token=member, work_item_id=claim.work_item_id, expected_lease_owner=member.worker_id)
+
+
+def _claim_again(setup: RecorderSetup, member: WorkerMembershipToken) -> TokenWorkItem:
+    claim = setup.factory.scheduler.claim_ready(member_token=member, lease_owner=member.worker_id, lease_seconds=30)
+    assert claim is not None
+    return claim
+
+
+def _enqueue_elsewhere(setup: RecorderSetup, claim: TokenWorkItem) -> None:
+    """Give the claimed token a second work item, at another node."""
+    register_test_node(setup.data_flow, setup.run_id, "later")
+    setup.factory.scheduler.enqueue_ready(
+        member_token=leader_coordination_token(setup.factory, setup.run_id).membership,
+        token_id=claim.token_id,
+        row_id=claim.row_id,
+        node_id="later",
+        step_index=2,
+        ingest_sequence=0,
+        row_payload_json=claim.row_payload_json,
+    )
+
+
+def _read(setup: RecorderSetup) -> tuple[FollowerResultFact, ...]:
+    return tuple(setup.factory.scheduler.reads.follower_results(run_id=setup.run_id))
+
+
+@pytest.mark.parametrize(("outcome", "path"), sorted(FINISHED_IN_CLAIM_PAIRS))
+@pytest.mark.parametrize("before", ["nothing", "requeue", "barrier-hold"])
+def test_an_error_after_the_claim_finished_its_row_counts_the_recorded_outcome(
+    before: str, outcome: TerminalOutcome, path: TerminalPath
+) -> None:
+    """The row is decided although its disposition names no result: the follower stopped in between.
+
+    An earlier claim does not matter if an event shows that the token was still undecided after it.
+    """
+    setup, member, claim, _ = _claim()
+    scheduler = setup.factory.scheduler
+    if before == "requeue":
+        _fail(setup, member, claim)
+        assert (
+            scheduler.leases.requeue_undecided_failed_work(coordination_token=leader_coordination_token(setup.factory, setup.run_id)) == 1
+        )
+        claim = _claim_again(setup, member)
+    elif before == "barrier-hold":
+        scheduler.mark_blocked(
+            member_token=member,
+            work_item_id=claim.work_item_id,
+            queue_key=None,
+            barrier_key="hold",
+            row_payload_json=claim.row_payload_json,
+            expected_lease_owner=member.worker_id,
+        )
+        _enqueue_elsewhere(setup, claim)
+        claim = _claim_again(setup, member)
+    fact = FollowerResultFact(outcome, path)
+    _finish(setup, member, claim, fact)
+    _fail(setup, member, claim)
+    assert _events(setup)[-1] == (claim.work_item_id, "mark_failed", {})
+    assert _read(setup) == (fact,)
+
+
+@pytest.mark.parametrize("later", [False, True], ids=["earlier-claim", "later-claim"])
+@pytest.mark.parametrize("leader", [False, True], ids=["another-follower", "leader"])
+def test_an_outcome_from_another_work_item_of_the_token_is_refused(later: bool, leader: bool) -> None:
+    setup, member, claim, _ = _claim()
+    _enqueue_elsewhere(setup, claim)
+    if leader:
+        other = leader_coordination_token(setup.factory, setup.run_id).membership
+    else:
+        run = setup.run_lifecycle.get_run(setup.run_id)
+        assert run is not None
+        other = setup.factory.run_coordination.admit_follower(
+            run_id=setup.run_id, worker_id="other", config_hash=run.config_hash, window_seconds=80
+        )
+    if later:
+        _fail(setup, member, claim)
+    decided = _claim_again(setup, other)
+    assert decided.token_id == claim.token_id and decided.work_item_id != claim.work_item_id
+    _finish(setup, other, decided)
+    if not later:
+        _fail(setup, member, claim)
+    with pytest.raises(AuditIntegrityError, match="Unproven follower retry"):
+        _read(setup)
+
+
+def test_a_hold_after_the_failed_claim_does_not_prove_that_the_claim_wrote_the_outcome() -> None:
+    setup, member, claim, _ = _claim()
+    _fail(setup, member, claim)
+    _enqueue_elsewhere(setup, claim)
+    decided = _claim_again(setup, member)
+    _finish(setup, member, decided)
+    setup.factory.scheduler.mark_blocked(
+        member_token=member,
+        work_item_id=decided.work_item_id,
+        queue_key=None,
+        barrier_key="hold",
+        row_payload_json=decided.row_payload_json,
+        expected_lease_owner=member.worker_id,
+    )
+    with pytest.raises(AuditIntegrityError, match="Unproven follower retry"):
+        _read(setup)
+
+
+def test_a_failure_without_an_outcome_counts_nothing_and_a_recorded_loss_stops_the_requeue() -> None:
+    setup, member, claim, _ = _claim()
+    _fail(setup, member, claim)
+    assert _read(setup) == ()
+    with setup.db.write_connection() as conn:
+        conn.execute(
+            group_losses_table.insert().values(
+                loss_id="loss",
+                run_id=setup.run_id,
+                closer_name="merge",
+                group_id="group",
+                member_key="a",
+                token_id=claim.token_id,
+                reason="quarantined",
+                recorded_by=member.worker_id,
+                recorded_at=datetime.now(UTC),
+            )
+        )
+    assert _read(setup) == ()
+    with pytest.raises(AuditIntegrityError, match="a group-loss record already names them"):
+        setup.factory.scheduler.leases.requeue_undecided_failed_work(
+            coordination_token=leader_coordination_token(setup.factory, setup.run_id)
+        )
+
+
+@pytest.mark.parametrize(
+    "defect", ["context", "owner", "attempt", "status", "no-claim", "claim-owner", "two-dispositions", "pair", "two-outcomes"]
+)
+def test_a_failure_after_the_outcome_with_damaged_evidence_is_refused(defect: str) -> None:
+    setup, member, claim, _ = _claim()
+    _finish(setup, member, claim)
+    _fail(setup, member, claim)
+    assert _read(setup) == (_DROPPED,)
+    events, outcomes = scheduler_events_table, token_outcomes_table
+    disposition, claimed = events.c.event_type == "mark_failed", events.c.event_type == "claim_ready"
+    with setup.db.write_connection() as conn:
+        if defect == "no-claim":
+            assert conn.execute(events.delete().where(claimed)).rowcount == 1
+        elif defect == "claim-owner":
+            assert conn.execute(events.update().where(claimed).values(to_lease_owner="unknown")).rowcount == 1
+        elif defect == "two-dispositions":
+            image = dict(conn.execute(select(events).where(disposition)).mappings().one())
+            del image["seq"]
+            conn.execute(events.insert().values(**image))
+        elif defect == "pair":
+            assert conn.execute(outcomes.update().values(path=TerminalPath.DEFAULT_FLOW.value)).rowcount == 1
+        elif defect == "two-outcomes":
+            conn.exec_driver_sql("DROP INDEX ix_token_outcomes_terminal_unique")
+            image = dict(conn.execute(select(outcomes)).mappings().one())
+            conn.execute(outcomes.insert().values(**{**image, "outcome_id": "second"}))
+        else:
+            mutations: dict[str, dict[str, object]] = {
+                "context": {"context_json": '{"follower_outcome":"success"}'},
+                "owner": {"caller_owner": "unknown"},
+                "attempt": {"to_attempt": claim.attempt + 1},
+                "status": {"to_status": "terminal"},
+            }
+            assert conn.execute(events.update().where(disposition).values(**mutations[defect])).rowcount == 1
+    with pytest.raises(AuditIntegrityError, match="follower"):
+        _read(setup)
 
 
 @pytest.mark.parametrize("leader", [True, False])

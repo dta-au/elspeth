@@ -15,11 +15,13 @@ from types import MappingProxyType
 
 from sqlalchemy import ColumnElement, and_, case, func, or_, select
 from sqlalchemy.engine import RowMapping
+from sqlalchemy.sql import FromClause
 
 from elspeth.contracts.enums import TerminalOutcome
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.scheduler import (
     CHILDREN_OWED_PAIRS,
+    FINISHED_IN_CLAIM_PAIRS,
     FOLLOWER_RESULT_PAIRS,
     FollowerResultFact,
     SchedulerEventType,
@@ -41,6 +43,44 @@ from elspeth.core.landscape.schema import (
 # The vocabulary is fixed. Build it once for all runs and retry snapshots.
 _FOLLOWER_FACTS = tuple(FollowerResultFact(outcome, path) for outcome, path in FOLLOWER_RESULT_PAIRS)
 _FOLLOWER_BY_CONTEXT = MappingProxyType({canonical_json(fact.event_context()): fact for fact in _FOLLOWER_FACTS})
+_FINISHED_BY_PAIR = MappingProxyType(
+    {(fact.outcome, fact.path): fact for fact in _FOLLOWER_FACTS if (fact.outcome, fact.path) in FINISHED_IN_CLAIM_PAIRS}
+)
+
+
+def _only_claim_since_undecided(disposition: FromClause, claimed_by: FromClause) -> ColumnElement[bool]:
+    """Whether no other claim of the token can have recorded its outcome.
+
+    An outcome does not name its claim, and only a claim's holder can record
+    a finished row's outcome. A hold at a barrier and a return to the queue on
+    resume both prove that the token was undecided at that point. Every claim
+    after the last such event, or after the token's start, could have recorded
+    the outcome, so the claim ``claimed_by`` of ``disposition`` must be the only one.
+    """
+    e, claim = disposition.c, claimed_by.c
+    undecided = scheduler_events_table.alias("follower_undecided")
+    other = scheduler_events_table.alias("follower_other_claim")
+    last_undecided = (
+        select(func.coalesce(func.max(undecided.c.seq), 0))
+        .where(
+            undecided.c.run_id == e.run_id,
+            undecided.c.token_id == e.token_id,
+            undecided.c.seq < claim.seq,
+            undecided.c.event_type.in_((SchedulerEventType.MARK_BLOCKED.value, SchedulerEventType.RESUME_REQUEUE_FAILED.value)),
+        )
+        .scalar_subquery()
+    )
+    return (
+        ~select(other.c.seq)
+        .where(
+            other.c.run_id == e.run_id,
+            other.c.token_id == e.token_id,
+            other.c.event_type == SchedulerEventType.CLAIM_READY.value,
+            other.c.seq != claim.seq,
+            other.c.seq > last_undecided,
+        )
+        .exists()
+    )
 
 
 def _sink_handoff(park: RowMapping, suffix: Sequence[RowMapping]) -> bool:
@@ -278,8 +318,10 @@ class SchedulerReadModel:
 
         The disposition carries what the follower actually returned. Its
         prior claim proves ownership. A completed token outcome is independent
-        evidence to check, never the source of an increment. Leader-handled
-        sinks and barrier holds use different transition types.
+        evidence to check. It is the source of an increment in one case only:
+        an error ended the claim after it recorded the outcome and before its
+        disposition, which then carries nothing. Leader-handled sinks and
+        barrier holds use different transition types.
         """
         events = scheduler_events_table
         e = events.c
@@ -307,6 +349,19 @@ class SchedulerReadModel:
                 leaders.c.role.label("retry_role"),
                 outcomes.outcome,
                 outcomes.path,
+                # Read for a failure that an outcome follows, once for each token.
+                case(
+                    (
+                        and_(
+                            e.event_type == SchedulerEventType.MARK_FAILED.value,
+                            e.context_json == "{}",
+                            r.work_item_id.is_(None),
+                            outcomes.outcome.is_not(None),
+                        ),
+                        _only_claim_since_undecided(events, claims),
+                    ),
+                    else_=False,
+                ).label("own_outcome"),
             )
             .select_from(events)
             .outerjoin(run_workers_table, and_(workers.run_id == e.run_id, workers.worker_id == e.from_lease_owner))
@@ -375,11 +430,16 @@ class SchedulerReadModel:
                 previous_seq = row.seq
                 if row.context_json == "{}" and row.event_type == SchedulerEventType.MARK_FAILED:
                     # An exception decided nothing, or left a parent whose
-                    # children have no work items. Any other outcome belongs to
-                    # a different attempt, only after a proven leader requeue.
+                    # children have no work items, or came after the claim had
+                    # finished its row. Any other outcome belongs to a
+                    # different attempt, only after a proven leader requeue.
                     if row.to_status != TokenWorkStatus.FAILED:
                         raise AuditIntegrityError(f"Inconsistent follower failure for token {row.token_id!r} in run {run_id!r}.")
                     if row.retry_id is None and (row.outcome is None or (row.outcome, row.path) in CHILDREN_OWED_PAIRS):
+                        continue
+                    if row.own_outcome and (row.outcome, row.path) in _FINISHED_BY_PAIR:
+                        previous = row.token_id
+                        yield _FINISHED_BY_PAIR[(row.outcome, row.path)]
                         continue
                     if (
                         row.retry_role != "leader"
