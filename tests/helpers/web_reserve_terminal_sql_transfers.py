@@ -8,6 +8,7 @@ import json
 import types
 
 from tests.helpers.web_reserve_proposal_child_transfers import copy_ast_fields
+from tests.helpers.web_reserve_reviewed_outlines import reviewed_outline_failures
 
 SERVICE = "src/elspeth/web/sessions/service.py"
 REQUIRED = "src/elspeth/web/required_work.py"
@@ -391,6 +392,8 @@ def terminal_sql_local_contracts(units):
             digest = None
         if digest != GRAMMARS[name]:
             failures.append("terminal SQL transfer: unsupported complete finite whole-body grammar " + name)
+    if not failures:
+        failures.extend(reviewed_outline_failures("terminal SQL transfer", selected))
     # The actual terminal_source default reads this imported enum member in
     # the executed class declaration. Its complete method/header grammar and
     # actual import origin are checked above; no other evaluated escape is

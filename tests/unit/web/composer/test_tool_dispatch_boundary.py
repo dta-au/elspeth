@@ -15,6 +15,7 @@ from elspeth.web.composer.tools import _dispatch as dispatch_module
 from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.composer.tools.binding import ToolArgumentBinding
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from tests.fixtures.argument_refusals import assert_schema_refusal
 
 
 def _empty_state() -> CompositionState:
@@ -73,10 +74,7 @@ def test_execute_tool_rejects_extra_top_level_arguments_before_handler() -> None
         validate_arguments=True,
     )
 
-    assert result.success is False
-    assert "Invalid arguments for tool 'get_pipeline_state'" in result.validation.errors[0].message
-    assert "unsupported" in result.validation.errors[0].message
-    assert "sk-test-secret" not in result.validation.errors[0].message
+    assert_schema_refusal(result, violation=((), "unexpected"), withheld=("leaked_value", "sk-test-secret"))
 
 
 def test_execute_tool_rejects_extra_arguments_without_audit_hash_before_handler(
@@ -93,9 +91,7 @@ def test_execute_tool_rejects_extra_arguments_without_audit_hash_before_handler(
         validate_arguments=True,
     )
 
-    assert result.success is False
-    assert "Invalid arguments for tool 'get_pipeline_state'" in result.validation.errors[0].message
-    assert "sk-test-secret" not in result.validation.errors[0].message
+    assert_schema_refusal(result, violation=((), "unexpected"), withheld=("leaked_value", "sk-test-secret"))
     admission.assert_not_called()
 
 
@@ -151,8 +147,7 @@ def test_execute_tool_rejects_invalid_set_pipeline_source_selection_before_handl
         validate_arguments=True,
     )
 
-    assert result.success is False
-    assert "Invalid arguments for tool 'set_pipeline'" in result.validation.errors[0].message
+    assert_schema_refusal(result)
     admission.assert_not_called()
 
 
@@ -166,10 +161,7 @@ def test_execute_tool_rejects_wrong_argument_types_before_handler() -> None:
         validate_arguments=True,
     )
 
-    assert result.success is False
-    assert "Invalid arguments for tool 'get_pipeline_state'" in result.validation.errors[0].message
-    assert "type" in result.validation.errors[0].message
-    assert "distinct-schema-canary" not in result.validation.errors[0].message
+    assert_schema_refusal(result, violation=(("component",), "invalid_type"), withheld=("distinct-schema-canary",))
 
 
 def test_source_path_arguments_require_data_dir_for_s2_confinement() -> None:

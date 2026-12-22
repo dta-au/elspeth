@@ -31,12 +31,15 @@ or an image.
   unfilled example values fail validation, including the marked table name
   in the database sink example. Replace them before starting a run. Finish
   interrupted runs with their original plugin versions.
-- **Register external payloads before running a managed pipeline.**
-  A digest alone cannot establish that the configured store holds the
-  bytes. A reference without a current registration stops the run before
-  the row is scheduled, even with an `on_error` route. Check the reference
-  and stage the original bytes in that store before retrying. Missing or
-  mistyped declared input fields still follow the normal row error rules.
+- **Register external payloads that a pipeline reads.** A digest alone
+  cannot establish that the configured store holds the bytes. When a row
+  names a payload with no current registration, or a value that is not a
+  digest, the run records the refusal and continues. A step that reads the
+  reference returns a row error through its `on_error` route. A row that no
+  such step reads is delivered with its value unchanged. The decision stays
+  fixed for that row, including after a resume. To process the row, stage
+  the original bytes in that store and start a new run. Damaged or missing
+  bytes for a registered payload still stop the run.
 - **Finish interrupted runs with the release that started them.** Resume
   now checks the ELSPETH version recorded in the run manifest. A different
   release, an older manifest without that field or an uninstalled development
@@ -524,6 +527,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - MCP prompt-target inspection returns a working revision, so exact substring edits can succeed after inspection.
 - `set_metadata` refuses an explicit null description on every path; omit it to keep the description, or pass an empty string to clear it.
 - `explain_validation_error` explains every validation code the Composer can emit, looked up by its exact name.
+- A `set_pipeline` call with an unknown node type is refused with the node and the accepted node types named.
+- A stored Composer operation that cannot be read no longer stops the Composer worker for other sessions. The record is
+  left as stored and reported in the log. Its own session accepts no new turn until the record is repaired.
 - The Composer no longer advertises a file target for `change_substring` that it could never edit; such calls are refused at admission.
 - Accepting a stored proposal for a tool that is never staged for approval is refused and the proposal is rejected, instead of replaying the call.
 - The planner is no longer told that a pending proposal made before the session had any saved pipeline can still be accepted once one exists.

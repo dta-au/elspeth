@@ -158,6 +158,25 @@ class PayloadAttemptError(PayloadLedgerError):
     """An attempted transition does not cover the exact current acquisition."""
 
 
+class PayloadUnregisteredError(PayloadAttemptError):
+    """The store has no usable registration for a digest whose bytes were not supplied.
+
+    The ledger is consistent. A contradiction, a hold for investigation or a
+    storage fault never raises this type.
+    """
+
+    def __init__(self, digests: tuple[str, ...]) -> None:
+        for digest in digests:
+            _check_digest(digest)
+        if not digests:
+            raise ValueError("Expected at least one unregistered payload digest")
+        super().__init__(
+            "This managed store has no registered payload with a current receipt for a referenced digest. "
+            "Check the reference and stage the original bytes in this store before retrying."
+        )
+        self.digests = frozenset(digests)
+
+
 def _check_id(value: str) -> None:
     if type(value) is not str or re.fullmatch(r"[0-9a-f]{32}", value) is None:
         raise PayloadAttemptError("Invalid payload attempt or temp UUID")

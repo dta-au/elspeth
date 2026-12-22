@@ -3728,32 +3728,11 @@ class TestComposerRuntimeRunCompletionAgreement:
         aggregate_transform = _BatchAggregateTransform()
         sink = CollectSink(name="output")
 
-        # Build the graph with the batch-aware transform wired through
-        # source_out → aggregate → output.  ``aggregations={}`` because the
-        # batch transform is in the transforms list; PipelineConfig binds
-        # it as an aggregation via ``aggregation_settings``.
+        # Trigger fires at count=6 (matching the source row count) so all 6
+        # input rows flush as one batch and emit a single aggregated output row.
+        from elspeth.contracts.types import AggregationName
         from elspeth.core.dag import ExecutionGraph as _ExecutionGraph
-        from tests.fixtures.factories import wire_transforms as _wire_transforms
 
-        graph = _ExecutionGraph.from_plugin_instances(
-            sources={"primary": as_source(source)},
-            source_settings_map={"primary": SourceSettings(plugin=source.name, on_success="source_out", options={})},
-            transforms=_wire_transforms(
-                [as_transform(aggregate_transform)],
-                source_connection="source_out",
-                final_sink="output",
-            ),
-            sinks={"output": as_sink(sink)},
-            aggregations={},
-            gates=[],
-            coalesce_settings=None,
-        )
-
-        # Bind the transform as an aggregation: trigger fires at count=6
-        # (matching the source row count) so all 6 input rows flush as one
-        # batch and emit a single aggregated output row.
-        transform_id_map = graph.get_transform_id_map()
-        transform_node_id = transform_id_map[0]
         agg_settings = AggregationSettings(
             name="agreement_aggregate",
             plugin="agreement_batch_aggregate",
@@ -3763,6 +3742,19 @@ class TestComposerRuntimeRunCompletionAgreement:
             trigger=TriggerConfig(count=6, timeout_seconds=3600),
             output_mode="transform",
         )
+        graph = _ExecutionGraph.from_plugin_instances(
+            sources={"primary": as_source(source)},
+            source_settings_map={"primary": SourceSettings(plugin=source.name, on_success="source_out", options={})},
+            transforms=[],
+            sinks={"output": as_sink(sink)},
+            aggregations={"agreement_aggregate": (as_transform(aggregate_transform), agg_settings)},
+            gates=[],
+            coalesce_settings=None,
+        )
+        transform_node_id = graph.get_aggregation_id_map()[AggregationName("agreement_aggregate")]
+        aggregate_transform.node_id = transform_node_id
+        aggregate_transform.on_error = "discard"
+        aggregate_transform.on_success = "output"
 
         config = PipelineConfig(
             sources={"primary": as_source(source)},

@@ -12,6 +12,8 @@ import inspect
 import json
 import types
 
+from tests.helpers.web_reserve_reviewed_outlines import reviewed_outline_failures
+
 APP = "src/elspeth/web/app.py"
 WORKER = "src/elspeth/web/sessions/composer_async_worker.py"
 TURN = "src/elspeth/web/sessions/composer_turn.py"
@@ -318,6 +320,8 @@ def worker_whole_scope_origin_local_contracts(units):
     if len(selected) != len(SELECTED):
         return failures, receipt
     app = selected["_create_app"]
+    if not failures:
+        failures.extend(reviewed_outline_failures("worker whole scope", {"_create_app": app}))
     under = selected["ComposerAsyncWorker._run_started_under_lease"]
     wrapper = selected["run_composer_turn"]
     class_node, _ = find(index[WORKER].tree, "ComposerAsyncWorker")

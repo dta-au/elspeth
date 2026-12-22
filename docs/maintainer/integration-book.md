@@ -1697,10 +1697,20 @@ the integrator's order rules [I] unless marked [M].
   pytest once wiped a parent directory that held an exported tree. AF_UNIX
   socket tests need short roots (a 16-character root passes where a
   35-character one failed).
-- A run deletes its own basetemp when it exits 0 and keeps it on failure. Keep
-  logs. Each session prunes only its own `~/.pt/<session>/` folder. Why: unpruned
-  basetemps filled the root disk to zero bytes and failed three sessions'
-  runs.
+- A run deletes its own basetemp when it exits 0. On failure pytest keeps only
+  the failed tests' directories (`tmp_path_retention_policy` in
+  `pyproject.toml`). Delete those when the failure is diagnosed, at the latest
+  when its fix lands; a run that was killed is deleted at once. Keep logs,
+  JUnit files and exit codes. Each session prunes only its own
+  `~/.pt/<session>/` folder. Why: unpruned basetemps filled the root disk to
+  zero bytes and failed three sessions' runs, and red runs later left 177 GiB,
+  most of it from tests that had passed.
+- An exported tree (`git archive`) is deleted by the check that made it when
+  that check ends. Save an edited export as a patch first. Checks of the same
+  commit share one export. Why: 564 leftover exports held 89 GiB.
+- Do not give mypy a new cache directory per run. Use the worktree's own
+  `.mypy_cache`, or `--cache-dir=/dev/null` for a one-off. Why: 498 leftover
+  caches held 48 GiB.
 - [M 2026-11-30] Nothing retired stays on the SSD. At the end-of-release
   cleanup the custody holder deletes each retired integration lane: its lane
   folder under `.claude/lanes/`, its worktrees and its `~/.pt/<session>/`

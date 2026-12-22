@@ -154,7 +154,13 @@ ENVELOPE_MAX_PROMPT_TOKENS_TRIVIAL_PROMPT = 50_000
 # Rebaselined 2026-12-07 where the two lines merge, by the measured largest
 # turn of the merged tree (302,174; both turns carry every addition above
 # once, so the growths add), keeping the 302 B headroom.
-ENVELOPE_MAX_PRODUCTION_BYTES_TRIVIAL_PROMPT = 302_476
+# Rebaselined 2026-12-22 by the measured growth of the largest turn (+335 B,
+# 302,174 → 302,509), keeping the 302 B headroom: the authoring aids (+207 B),
+# the tool descriptions (+140 B: file-list paging, clearing a source, the two
+# get_plugin_schema shapes, less shorter set_pipeline and list wording) and the
+# skill (+84 B: null source bindings, plain-string hints, file-list paging),
+# less a smaller list_sources result (-96 B). The turn count is unchanged.
+ENVELOPE_MAX_PRODUCTION_BYTES_TRIVIAL_PROMPT = 302_811
 
 # Keep the existing two-payload allowance for catalog discovery followed by a
 # concrete clarification. The scenario has two legitimate provider transitions;

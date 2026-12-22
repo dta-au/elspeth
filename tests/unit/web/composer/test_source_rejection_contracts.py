@@ -12,7 +12,7 @@ import pytest
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 
-from elspeth.contracts.composer_audit import ComposerToolStatus
+from elspeth.contracts.composer_audit import ComposerToolStatus, SchemaViolationCode
 from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, UserRequest
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
@@ -22,7 +22,7 @@ from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.audit import BufferingRecorder, ComposerToolFailure
 from elspeth.web.composer.discovery_cache import serialize_tool_result
 from elspeth.web.composer.pipeline_planner import _allowlisted_candidate_feedback
-from elspeth.web.composer.protocol import ComposerPluginCrashError
+from elspeth.web.composer.protocol import ComposerPluginCrashError, ToolArgumentError
 from elspeth.web.composer.redaction import redact_tool_call_response
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.service import ComposerAvailability
@@ -101,9 +101,17 @@ def _invoke(surface: Surface, tool: str, args: dict[str, Any], state: Compositio
     )
 
 
-def test_inspect_source_refuses_missing_context_before_invalid_arguments() -> None:
+def test_inspect_source_refuses_invalid_arguments_before_missing_context() -> None:
+    """Every caller meets the declared schema first; valid arguments then need the session."""
     state, context = _empty_state(), _context()
-    result = execute_tool("inspect_source", {}, state, context.catalog, plugin_snapshot=context.plugin_snapshot)
+    with pytest.raises(ToolArgumentError) as caught:
+        execute_tool("inspect_source", {}, state, context.catalog, plugin_snapshot=context.plugin_snapshot)
+    assert caught.value.code == "schema_validation"
+    assert [(violation.loc, violation.code) for violation in caught.value.schema_violations] == [
+        (("blob_id",), SchemaViolationCode.MISSING)
+    ]
+
+    result = execute_tool("inspect_source", {"blob_id": str(uuid4())}, state, context.catalog, plugin_snapshot=context.plugin_snapshot)
     assert not result.success and result.updated_state is state
     rejection = result.validation.errors[0]
     assert (rejection.error_code, rejection.message) == (None, "Blob tools require session context.")

@@ -47,6 +47,7 @@ from elspeth.core.landscape.schema import (
     token_work_items_table,
 )
 from elspeth.core.payload_ledger.member import member_payload_store
+from elspeth.core.payload_ledger.plugin_access import PluginPayloadStore
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.orchestrator import Orchestrator
@@ -110,8 +111,8 @@ class _PeerSimulatingSource(_TestSourceBase):
         # end-of-input work. This is where the slow peer's in-flight claim
         # becomes visible to the §D step-2 gate.
         if self._craft_peer_row:
-            assert isinstance(ctx.payload_store, RunPayloadStore)
-            self._write_peer_journal_rows(ctx.payload_store)
+            assert isinstance(ctx.payload_store, PluginPayloadStore)
+            self._write_peer_journal_rows(ctx.payload_store.run)
 
     def _write_peer_journal_rows(self, store: RunPayloadStore) -> None:
         with self._db.connection() as conn:

@@ -219,24 +219,30 @@ def _store_cells_containing(engine: Any, needle: str) -> list[tuple[str, str]]:
     return found
 
 
+async def _skip_catalog_prime(_settings: Any) -> None:
+    """Keep the app's boot off the network; the bundled model catalog stays in use."""
+
+
 async def _drive(
     position: str | None, work_dir: Path, monkeypatch: pytest.MonkeyPatch, *, execute: bool, planted: str = _SECRET
 ) -> dict[str, Any]:
     from asgi_lifespan import LifespanManager
 
-    from elspeth.web.app import create_app
+    import elspeth.web.app as web_app
 
+    monkeypatch.setattr(web_app, "_boot_prime_openrouter_catalog", _skip_catalog_prime)
     values = {_SECRET: f"gatevalue{pysecrets.token_hex(8)}", _PROFILE_SECRET: f"profilevalue{pysecrets.token_hex(8)}"}
     monkeypatch.delenv("ELSPETH_ALLOW_RAW_SECRETS", raising=False)
     monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", f"fp-{pysecrets.token_hex(16)}")
     for name, value in values.items():
         monkeypatch.setenv(name, value)
-    app = create_app(settings=_settings(work_dir))
+    app = web_app.create_app(settings=_settings(work_dir))
     app.state.auth_provider.create_user("alice", "alicepass123", display_name="Alice")
     wire_test_pipeline_user_authority(app, identity_id="alice", engine=app.state.session_engine)
     observed: dict[str, Any] = {"values": values}
     async with (
-        LifespanManager(app),
+        # Bounds a hang only: startup writes several databases, which a busy disk makes slow.
+        LifespanManager(app, startup_timeout=60, shutdown_timeout=60),
         AsyncClient(transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test") as client,
     ):
         login = await client.post("/api/auth/login", json={"username": "alice", "password": "alicepass123"})

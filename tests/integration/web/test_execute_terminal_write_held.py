@@ -331,6 +331,8 @@ async def _run_with_a_held_write(
     write is waiting. Shortening it for the whole run would also cut an
     ordinary call that runs slowly (a first, cold call under coverage takes
     longer than 0.25 s), and the run would end before it reached the held write.
+    With ``slow_calls`` the slow-call threshold is zero for the same span, so an
+    ordinary call that runs slowly is not counted beside the held one.
     The run's lease keeps its ordinary length for the same reason; a test that
     needs it short shortens it on the held run (``_HeldRun.shorten_lease``).
     """
@@ -360,7 +362,7 @@ async def _run_with_a_held_write(
         app = create_app(settings=settings)
         app.state.auth_provider.create_user("testuser", "testpass123", display_name="Test User")
         wire_test_pipeline_user_authority(app, identity_id="testuser", engine=app.state.session_engine)
-        await app_lifetime.enter_async_context(LifespanManager(app))
+        await app_lifetime.enter_async_context(LifespanManager(app, startup_timeout=60, shutdown_timeout=60))
         client = await app_lifetime.enter_async_context(AsyncClient(transport=ASGITransport(app=app), base_url="http://test"))
         login = await client.post("/api/auth/login", json={"username": "testuser", "password": "testpass123"})
         assert login.status_code == 200, login.text
@@ -431,6 +433,8 @@ async def _run_with_a_held_write(
             with monkeypatch.context() as held_write:
                 if give_up_seconds is not None:
                     held_write.setattr(service_module, "_LOOP_BRIDGE_GIVE_UP_SECONDS", give_up_seconds)
+                if slow_calls is not None:
+                    held_write.setattr(service_module, "_LOOP_BRIDGE_SLOW_SECONDS", 0.0)
                 run.held.set()
                 try:
                     await run.release.wait()
@@ -710,7 +714,6 @@ async def test_a_give_up_the_engine_reports_as_a_shutdown_is_still_not_recorded_
 async def test_cancelling_while_the_terminal_write_is_held_returns_and_the_run_still_ends_completed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(service_module, "_LOOP_BRIDGE_SLOW_SECONDS", 0.0)
     slow_calls = _FakeCounter()
     async with _run_with_a_held_write(tmp_path, monkeypatch, slow_calls=slow_calls) as run:
         assert await run.until_waits_ran_out(3) == "running"
@@ -727,11 +730,9 @@ async def test_cancelling_while_the_terminal_write_is_held_returns_and_the_run_s
         assert final["status"] == "completed", final.get("error")
         assert run.terminal_writes() == [("completed", "written")]
         assert run.stored_status() == "completed"
-        # The long wait was counted once, against this run and the call it waited on. With the
-        # threshold at zero, any other bridged call that outlasts one wait slice under load is
-        # counted too, so only the held call's records are checked.
+        # The long wait was counted once, against this run and the call it waited on.
         held = "_run_with_a_held_write.<locals>.held_update_run_status"
-        assert [(amount, attributes) for amount, attributes, _context in slow_calls.calls if attributes["operation"] == held] == [
+        assert [(amount, attributes) for amount, attributes, _context in slow_calls.calls] == [
             (1, {"run_id": run.run_id, "operation": held})
         ]
 
