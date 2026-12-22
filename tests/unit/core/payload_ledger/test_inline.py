@@ -293,6 +293,8 @@ def _counting(db: LandscapeDB, statement: object) -> Iterator[list[int]]:
         event.remove(db.engine, "before_execute", observe)
 
 
+# Measured on SQLite and PostgreSQL: what one member that joins another writer's first install adds to a transaction.
+_JOIN_STATEMENTS = 5
 _DEATHS = ("temp_written", "renamed", "staged", "registered", "commit", "committed")
 
 
@@ -1183,6 +1185,47 @@ class InlineCases:
                 assert _holders(ledger_db, key) == ({_RUN, "second"} if outcome.get(key) else {_RUN}), key
             for ref, payload in zip(refs, payloads, strict=True):
                 assert store.retrieve(ref) == payload
+
+    def test_only_a_member_that_joins_another_writers_install_costs_a_digest_transition(
+        self, ledger_db: LandscapeDB, tmp_path: Path
+    ) -> None:
+        store, token = _leader(ledger_db, tmp_path)
+        sent = [0]
+
+        def count(conn: object, cursor: object, statement: object, parameters: object, context: object, many: object) -> None:
+            sent[0] += 1
+
+        def published(name: str, payloads: tuple[bytes, ...], joined: int, second: RunPayloadStore) -> tuple[int, int]:
+            refs = [store.store(payload) for payload in payloads]
+            if joined:
+                # The other writer claimed these and went no further.
+                with _protocol(second._ledger, payloads[:joined], "killed_claimed") as finish:
+                    assert finish() is None
+            roles = tuple(PayloadAssociation(f"field-{index}", ref, True) for index, ref in enumerate(refs))
+            publication = store.prepare(roles, operation_id=f"op-{name}", publication_id=f"pub-{name}", owner_table="rows", owner_key=name)
+            with patch.object(inline, "transition_digest", wraps=inline.transition_digest) as transitions:
+                event.listen(ledger_db.engine, "before_cursor_execute", count)
+                try:
+                    start = sent[0]
+                    with _leading(store, token) as conn:
+                        publication.publish_on(conn)
+                    statements = sent[0] - start
+                finally:
+                    event.remove(ledger_db.engine, "before_cursor_execute", count)
+            keys = [sha256(payload).hexdigest() for payload in payloads]
+            assert _digest_rows(ledger_db, keys) == {key: ("ACTIVE", 1, key, 1) for key in keys}
+            return transitions.call_count, statements
+
+        with _another_process(ledger_db) as other:
+            context = staged(other, tmp_path, run_id="second")
+            second = context.activate(token=promoted(context))
+            plain = published("plain", tuple(f"plain {index}".encode() for index in range(6)), 0, second)
+            fewer = published("fewer", tuple(f"fewer {index}".encode() for index in range(6)), 2, second)
+            mixed = published("mixed", tuple(f"mixed {index}".encode() for index in range(6)), 4, second)
+        assert plain[0] == 0 and fewer[0] == 2 and mixed[0] == 4
+        assert fewer[1] - plain[1] == 2 * _JOIN_STATEMENTS, (plain, fewer)
+        # Each joined member costs the same again: its savepoint, the binding check, the update and the audit decision.
+        assert mixed[1] - plain[1] == 4 * _JOIN_STATEMENTS, (plain, mixed)
 
     def test_first_installs_that_lost_their_protection_after_staging_are_protected_again(
         self, ledger_db: LandscapeDB, tmp_path: Path

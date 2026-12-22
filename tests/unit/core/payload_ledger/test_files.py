@@ -777,13 +777,20 @@ def test_competing_replacement_during_sync_requires_fresh_readback(root: _Root, 
     assert not os.path.samestat(synced[0], root.path.stat())
 
 
-@pytest.mark.parametrize("exhausted", [False, True])
-def test_four_writers_reverify_each_replacement_within_runtime_budget(
-    root: _Root, monkeypatch: pytest.MonkeyPatch, exhausted: bool
-) -> None:
+@pytest.mark.parametrize("limit", ["within", "count", "clock"])
+def test_four_writers_reverify_each_replacement_within_runtime_budget(root: _Root, monkeypatch: pytest.MonkeyPatch, limit: str) -> None:
+    """Every replacement is verified again, until the count or the clock of the budget ends it.
+
+    The clock is the test's own, so a loaded machine cannot end the budget early.
+    """
     policy = RunPayloadPolicy().reopen_policy
     pending = root.claim()
-    competing = policy.max_reopens + 1 if exhausted else 3
+    now = [1000.0]
+    monkeypatch.setattr(files, "monotonic", lambda: now[0])
+    competing = {"within": 3, "count": policy.max_reopens + 1, "clock": 3}[limit]
+    # In the clock case each replacement costs 0.4 of the budget, so the third one ends it before the count does.
+    step = policy.budget_seconds * 0.4 if limit == "clock" else 0.0
+    assert competing <= policy.max_reopens or limit == "count"
     sync = os.fsync
     synced: list[os.stat_result] = []
 
@@ -795,20 +802,21 @@ def test_four_writers_reverify_each_replacement_within_runtime_budget(
                 other = root.path.with_name("peer")
                 other.write_bytes(DATA)
                 other.replace(root.path)
+                now[0] += step
 
     monkeypatch.setattr(os, "fsync", install_peer)
-    if exhausted:
-        with pytest.raises(files.PayloadUnavailableError, match="Cannot verify the installed payload") as refusal:
-            files.verify_member(root.binding, pending, pending.members[0], content=DATA, policy=policy)
-        assert refusal.value.observation is None
-        assert len(synced) == competing
-        assert not os.path.samestat(synced[-1], root.path.stat())
-    else:
+    if limit == "within":
         proof = files.verify_member(root.binding, pending, pending.members[0], content=DATA, policy=policy)
         assert len(synced) == competing + 1
         assert os.path.samestat(synced[-1], root.path.stat())
         with root.db.write_connection() as conn:
             seal_on(conn, root.binding, pending, verified=(proof,))
+    else:
+        with pytest.raises(files.PayloadUnavailableError, match="Cannot verify the installed payload") as refusal:
+            files.verify_member(root.binding, pending, pending.members[0], content=DATA, policy=policy)
+        assert refusal.value.observation is None
+        assert len(synced) == competing
+        assert not os.path.samestat(synced[-1], root.path.stat())
 
 
 @pytest.mark.parametrize("where", ["orphan", "postinstall", "held", "bounded"])
