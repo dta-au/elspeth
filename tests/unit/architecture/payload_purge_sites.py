@@ -776,7 +776,9 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("stage", "construct value", "store: LedgerStore"),
         ("stage", "route", "_install(root_fd, key, content, temp_id, staging.shards)"),
         ("settle", "construct value", "store: LedgerStore"),
+        ("settle_held", "construct value", "store: LedgerStore"),
         ("settle_naming", "construct value", "store: LedgerStore"),
+        ("_decide_page", "construct value", "store: LedgerStore"),
         ("_budget", "construct value", "store: LedgerStore"),
         ("check_hold", "construct value", "store: LedgerStore"),
         ("protect", "construct value", "store: LedgerStore"),
@@ -1415,6 +1417,11 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
             "SourceBoundPayloadStore(mode=runtime_mode.mode, source_store=payload_store, current_store=payload_store, source_refs=refs.input_refs, output_refs=refs.output_refs, existence_refs=refs.existence_refs, refusals=source_refusals(payload_store, source_run_id))",
         ),
         ("RunContextFactory.initialize_run_context", "argument", "source_refusals[0] = payload_store"),
+    ),
+    "engine/orchestrator/run_finalization.py": (
+        ("", "import", "elspeth.core.payload_ledger.runtime.RunPayloadStore"),
+        ("settle_staged_payloads", "alias", "store = factory.payload_store"),
+        ("settle_staged_payloads", "construct value", "isinstance(store, RunPayloadStore)"),
     ),
     "engine/orchestrator/run_lifecycle.py": (
         ("", "import", "elspeth.core.payload_ledger.runtime.RunPayloadContext"),

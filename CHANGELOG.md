@@ -554,6 +554,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- A payload that a run stored and never recorded, as a retried call leaves
+  one, is registered when the run ends, so retention removes it with the
+  run's other payloads.
 - A slow disk no longer fails a payload write that met another writer. The
   one-second limit on checking a payload file again now starts at the first
   repeat, not before the first check.

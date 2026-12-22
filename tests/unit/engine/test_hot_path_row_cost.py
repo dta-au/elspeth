@@ -100,15 +100,15 @@ _PINS: dict[str, dict[str, dict[str, object]]] = {
     "sqlite": {
         "linear": {
             "counters": {
-                "statements": (852, 186),
-                "commits": (86, 21),
+                "statements": (856, 186),
+                "commits": (87, 21),
                 "core.canonical.canonical_json": (20, 14),
                 "core.canonical.stable_hash": (17, 15),
                 "contracts.hashing.canonical_json": (133, 92),
                 "contracts.hashing.stable_hash": (51, 51),
             },
             "sql_buckets": _bucket_pins("""
-BEGIN <expression> 97 21
+BEGIN <expression> 98 21
 DELETE checkpoints 1 0
 INSERT artifacts 1 0
 INSERT calls 3 0
@@ -147,7 +147,7 @@ INSERT token_work_items 0 1
 INSERT tokens 0 1
 PRAGMA foreign_keys 5 0
 PRAGMA journal_mode 5 0
-PRAGMA query_only 84 26
+PRAGMA query_only 86 26
 PRAGMA synchronous 15 4
 RELEASE <expression> 4 6
 SAVEPOINT <expression> 4 6
@@ -165,7 +165,7 @@ SELECT payload_attempts 3 0
 SELECT payload_declarations 9 0
 SELECT payload_edges 9 0
 SELECT payload_holders 15 6
-SELECT payload_members 4 10
+SELECT payload_members 5 10
 SELECT payload_namespaces 9 0
 SELECT payload_obligations 20 0
 SELECT payload_publications 10 0
@@ -208,15 +208,15 @@ UPDATE token_work_items 1 2
         },
         "fork": {
             "counters": {
-                "statements": (889, 624),
-                "commits": (89, 68),
+                "statements": (893, 624),
+                "commits": (90, 68),
                 "core.canonical.canonical_json": (24, 36),
                 "core.canonical.stable_hash": (21, 27),
                 "contracts.hashing.canonical_json": (141, 194),
                 "contracts.hashing.stable_hash": (55, 112),
             },
             "sql_buckets": _bucket_pins("""
-BEGIN <expression> 106 76
+BEGIN <expression> 107 76
 DELETE checkpoints 1 0
 INSERT artifacts 1 0
 INSERT calls 3 0
@@ -260,7 +260,7 @@ INSERT token_work_items 0 3
 INSERT tokens 0 3
 PRAGMA foreign_keys 5 0
 PRAGMA journal_mode 5 0
-PRAGMA query_only 84 94
+PRAGMA query_only 86 94
 PRAGMA synchronous 15 13
 RELEASE <expression> 4 19
 SAVEPOINT <expression> 4 19
@@ -281,7 +281,7 @@ SELECT payload_attempts 3 0
 SELECT payload_declarations 9 6
 SELECT payload_edges 9 6
 SELECT payload_holders 15 22
-SELECT payload_members 4 26
+SELECT payload_members 5 26
 SELECT payload_namespaces 9 0
 SELECT payload_obligations 20 12
 SELECT payload_publications 10 12
@@ -327,8 +327,8 @@ UPDATE token_work_items 1 11
     "postgres": {
         "linear": {
             "counters": {
-                "statements": (740, 138),
-                "commits": (86, 21),
+                "statements": (742, 138),
+                "commits": (87, 21),
                 "core.canonical.canonical_json": (20, 14),
                 "core.canonical.stable_hash": (17, 15),
                 "contracts.hashing.canonical_json": (133, 92),
@@ -387,7 +387,7 @@ UPDATE token_work_items 1 11
                 "SELECT payload_declarations": (9, 0),
                 "SELECT payload_edges": (9, 0),
                 "SELECT payload_holders": (15, 6),
-                "SELECT payload_members": (4, 10),
+                "SELECT payload_members": (5, 10),
                 "SELECT payload_namespaces": (9, 0),
                 "SELECT payload_obligations": (20, 0),
                 "SELECT payload_publications": (10, 0),
@@ -413,7 +413,7 @@ UPDATE token_work_items 1 11
                 "SELECT token_parents": (0, 1),
                 "SELECT token_work_items": (5, 8),
                 "SELECT tokens": (3, 4),
-                "SET <expression>": (59, 13),
+                "SET <expression>": (60, 13),
                 "UPDATE node_states": (1, 2),
                 "UPDATE nodes": (1, 0),
                 "UPDATE operations": (2, 0),
@@ -432,8 +432,8 @@ UPDATE token_work_items 1 11
         },
         "fork": {
             "counters": {
-                "statements": (768, 454),
-                "commits": (89, 68),
+                "statements": (770, 454),
+                "commits": (90, 68),
                 "core.canonical.canonical_json": (24, 36),
                 "core.canonical.stable_hash": (21, 27),
                 "contracts.hashing.canonical_json": (141, 194),
@@ -500,7 +500,7 @@ UPDATE token_work_items 1 11
                 "SELECT payload_declarations": (9, 6),
                 "SELECT payload_edges": (9, 6),
                 "SELECT payload_holders": (15, 22),
-                "SELECT payload_members": (4, 26),
+                "SELECT payload_members": (5, 26),
                 "SELECT payload_namespaces": (9, 0),
                 "SELECT payload_obligations": (20, 12),
                 "SELECT payload_publications": (10, 12),
@@ -526,7 +526,7 @@ UPDATE token_work_items 1 11
                 "SELECT token_parents": (1, 4),
                 "SELECT token_work_items": (8, 33),
                 "SELECT tokens": (3, 20),
-                "SET <expression>": (59, 47),
+                "SET <expression>": (60, 47),
                 "UPDATE coalesce_effects": (0, 1),
                 "UPDATE node_states": (1, 3),
                 "UPDATE nodes": (1, 0),

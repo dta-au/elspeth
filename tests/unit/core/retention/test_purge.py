@@ -37,6 +37,7 @@ from elspeth.core.landscape.schema import (
     PayloadPermitState,
     aggregation_result_outputs_table,
     operations_table,
+    payload_digests_table,
     payload_edges_table,
     payload_permits_table,
     payload_retirements_table,
@@ -51,6 +52,7 @@ from elspeth.core.payload_ledger.liveness import LockMode
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.payload_ledger.semantics import PayloadEvidenceError, iter_attributions_on, require_complete_on
 from elspeth.core.retention.purge import PurgeManager
+from elspeth.engine.orchestrator.run_finalization import RunFinalization
 from tests.fixtures.landscape import register_test_node
 from tests.fixtures.retention import RetentionLandscape, RetentionRun, enrolled_landscape
 
@@ -1056,3 +1058,55 @@ def test_discovery_pages_more_than_999_exact_claims_under_the_sqlite_bind_limit(
     assert observed == keys
     assert _attributions(run, keys[-1]) == {("many", False)}
     assert deployment.store.exists(keys[-1])
+
+
+@pytest.mark.parametrize("failing", ["settle", "settle_and_finalize"])
+def test_a_failure_to_register_staged_payloads_never_replaces_the_end_of_the_run(deployment: RetentionLandscape, failing: str) -> None:
+    run = deployment.start("ends")
+    key = run.store.store(b"never published")
+    finalization = RunFinalization()
+    with patch.object(
+        RunPayloadStore, "settle_staged", autospec=True, side_effect=OperationalError("settle", None, Exception("down"))
+    ) as settle:
+        if failing == "settle":
+            finalization.finalize(run.factory, RunStatus.COMPLETED, coordination_token=run.leader)
+        else:
+            # The error of the terminal write is the one the caller sees.
+            with (
+                patch.object(type(run.factory.run_lifecycle), "finalize_run", autospec=True, side_effect=LookupError("terminal write")),
+                pytest.raises(LookupError, match="terminal write"),
+            ):
+                finalization.finalize(run.factory, RunStatus.FAILED, coordination_token=run.leader)
+    assert settle.call_count == 1
+    assert finalization.status is (RunStatus.COMPLETED if failing == "settle" else RunStatus.RUNNING)
+    # Nothing was registered, so the file stays one that no row names.
+    with deployment.db.read_only_connection() as conn:
+        assert key not in set(conn.scalars(select(payload_digests_table.c.sha256)))
+    assert deployment.store.exists(key)
+
+
+def test_payloads_a_run_staged_and_never_published_are_registered_at_its_end_and_purged_after_it(deployment: RetentionLandscape) -> None:
+    run, other = deployment.start("ends"), deployment.start("goes-on")
+    published = run.row(0, {"value": "published"})
+    # More than one bind page of payloads that no row, call or operation ever named.
+    keys = sorted(run.store.store(f"never-published-{index}".encode()) for index in range(130))
+    theirs = other.store.store(b"staged by a run that goes on")
+    with deployment.db.read_only_connection() as conn:
+        assert set(conn.scalars(select(payload_digests_table.c.sha256))) == {published}
+    RunFinalization().finalize(run.factory, RunStatus.COMPLETED, coordination_token=run.leader)
+    run.factory.run_coordination.release_seat(token=run.leader)
+    deployment.age("ends", timedelta(days=40))
+    with deployment.db.read_only_connection() as conn:
+        # The other run in this process keeps what it staged for itself.
+        assert set(conn.scalars(select(payload_digests_table.c.sha256))) == {published, *keys}
+    first = deployment.preview(30)
+    assert first.has_more and {item.sha256 for item in first.retirements} <= {published, *keys}
+    removed = 0
+    for _ in range(40):
+        result = deployment.purge(30)
+        removed += result.physical_removals
+        if result.complete and not result.physical_removals:
+            break
+    assert removed == len(keys) + 1
+    assert not any(deployment.store.exists(key) for key in keys)
+    assert deployment.store.exists(theirs)

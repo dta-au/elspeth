@@ -1186,6 +1186,80 @@ class InlineCases:
             for ref, payload in zip(refs, payloads, strict=True):
                 assert store.retrieve(ref) == payload
 
+    # ------------------------------------------------------------ an orderly end
+
+    def test_an_orderly_end_registers_everything_this_process_staged_for_the_run_and_nothing_else(
+        self, ledger_db: LandscapeDB, tmp_path: Path
+    ) -> None:
+        leader, writer, _member = _writers(ledger_db, tmp_path)
+        other, _ = _leader(ledger_db, tmp_path, run_id="goes-on")
+        # More single attempts than one bind page, one attempt of three payloads, and a member's own.
+        singles = [leader.store(f"single {index}".encode()) for index in range(126)]
+        trio = leader._ledger.acquire_many(supplied=(b"trio a", b"trio b", b"trio c"), adopt=(), deadline=monotonic() + 30, deferred=True)
+        members = [writer.store(f"member {index}".encode()) for index in range(3)]
+        theirs = [other.store(f"other run {index}".encode()) for index in range(3)]
+        # A seal on a payload that is registered already installs nothing, so the end has nothing to register for it.
+        registered = leader.store(b"registered before")
+        token = leader.authority.token
+        assert token is not None
+        _publish(leader, token, registered)
+        unused = _seal(writer, writer.store(b"registered before"))
+        # One file changed after it was staged: its attempt cannot register and is forgotten.
+        changed = singles[7]
+        path = _path(leader, changed)
+        path.chmod(0o600)
+        path.write_bytes(b"X" * len(b"single 7"))
+        expected = {*singles, *(member.sha256 for member in trio.members), *members} - {changed}
+        assert _digest_rows(ledger_db, [*expected, changed, *theirs]) == {}
+
+        assert leader.settle_staged() == (len(expected) - 2, 1)
+        assert unused.attempt_id not in _attempts(ledger_db)
+        assert _digest_rows(ledger_db, [*expected, changed, *theirs]) == {key: ("ACTIVE", 1, key, 1) for key in expected}
+        for key in expected:
+            assert _holders(ledger_db, key) == {_RUN}, key
+        claims = [row for row in _all(ledger_db, payload_claims_table) if row.sha256 in {member.sha256 for member in trio.members}]
+        assert {row.attempt_id for row in claims} == {trio.attempt_id} and len(claims) == 3
+        # Nothing is left to do, for either writer of the run. The other run registers its own.
+        assert leader.settle_staged() == (0, 0) and writer.settle_staged() == (0, 0)
+        assert other.settle_staged() == (3, 0)
+        for key in theirs:
+            assert _holders(ledger_db, key) == {"goes-on"}
+
+    def test_an_orderly_end_reads_once_per_page_what_a_transaction_left_undecided(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        store, token = _leader(ledger_db, tmp_path)
+        other, other_token = _leader(ledger_db, tmp_path, run_id="goes-on")
+        # 110 publications committed and three rolled back, none of them looked at since.
+        committed = [store.store(f"committed {index}".encode()) for index in range(110)]
+        publications = [_prepare(store, ref, f"c{index}") for index, ref in enumerate(committed)]
+        with _leading(store, token) as conn:
+            for publication in publications:
+                publication.publish_on(conn)
+        lost = [store.store(f"rolled back {index}".encode()) for index in range(3)]
+        undone = [_prepare(store, ref, f"r{index}") for index, ref in enumerate(lost)]
+        with pytest.raises(ZeroDivisionError), _leading(store, token) as conn:
+            for publication in undone:
+                publication.publish_on(conn)
+            raise ZeroDivisionError
+        theirs = other.store(b"committed by the other run")
+        _publish(other, other_token, theirs)
+        entries = [store._ledger.staging.find(_seal(store, ref).attempt_id) for ref in (*committed, *lost)]
+        assert all(entry is not None and entry.undecided for entry in entries)
+        assert _digest_rows(ledger_db, lost) == {}
+        with (
+            patch.object(inline, "_outside", wraps=inline._outside) as reads,
+            patch.object(inline, "settle", wraps=inline.settle) as settled,
+        ):
+            assert store.settle_staged() == (3, 0)
+        # 113 digests are two pages. Only the three whose transaction was rolled back need one of their own.
+        assert reads.call_count == 2 and settled.call_count == 3
+        assert all(entry is not None and entry.registered and entry.pending is None for entry in entries)
+        assert _digest_rows(ledger_db, [*committed, *lost]) == {key: ("ACTIVE", 1, key, 1) for key in (*committed, *lost)}
+        for key in (*committed, *lost):
+            assert _holders(ledger_db, key) == {_RUN}
+        with patch.object(inline, "_outside", wraps=inline._outside) as reads:
+            assert store.settle_staged() == (0, 0)
+        assert reads.call_count == 0
+
     def test_only_a_member_that_joins_another_writers_install_costs_a_digest_transition(
         self, ledger_db: LandscapeDB, tmp_path: Path
     ) -> None:

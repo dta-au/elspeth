@@ -27,7 +27,7 @@ import errno
 import json
 import os
 from collections import OrderedDict
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -47,6 +47,7 @@ from elspeth.contracts.errors import RunLeadershipLostError, RunMembershipLostEr
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.payload_admission import SealedAttempt, VerifiedMember
 from elspeth.contracts.payload_identity import (
+    HolderKey,
     PayloadAttemptError,
     PayloadAuthority,
     PayloadAuthorityError,
@@ -152,6 +153,8 @@ class Staged:
 
 
 _CAPACITY = 4096
+# The most digests one read of undecided attempts names.
+_READ_PAGE = 100
 # An unregistered file older than this is given a new modification time when it is staged again.
 # A younger one keeps its time, so a file in use can be this much older than the acquisition that
 # uses it. Anything that judges such a file by its age must allow more than this.
@@ -200,6 +203,15 @@ class StagedMap:
         with self.lock:
             found = {id(self.newest[key]): self.newest[key] for key in keys if key in self.newest}
             return list(found.values())
+
+    def unregistered_installs(self, holder: HolderKey) -> list[Staged]:
+        """The holder's unregistered attempts that installed a payload, so that no row may name its file yet."""
+        with self.lock:
+            return [
+                entry
+                for entry in self.entries.values()
+                if not entry.registered and entry.sealed.authority.holder == holder and any(member.fresh for member in entry.members)
+            ]
 
     def overflow(self) -> list[Staged]:
         with self.lock:
@@ -907,6 +919,52 @@ def settle_naming(store: LedgerStore, keys: Iterable[str], *, deadline: float) -
     for entry in store.staging.naming(list(keys)):
         if not entry.registered:
             settle(store, entry, deadline=deadline)
+
+
+def _decide_page(store: LedgerStore, page: list[Staged]) -> None:
+    """Mark as registered each of one writer's undecided attempts whose claims one read shows complete."""
+    owner = replace(store, authority=page[0].sealed.authority, open_operation_id=None, prepared_permit=None)
+    keys = sorted({member.sha256 for entry in page for member in entry.members})
+    view = _outside(owner, keys, [entry.sealed.attempt_id for entry in page])
+    for entry in page:
+        if entry.undecided and view.holds(entry):
+            entry.registered, entry.pending = True, None
+
+
+def settle_held(store: LedgerStore, *, deadline: Callable[[], float]) -> tuple[int, int]:
+    """At an orderly end, register what this process installed for the store's RUN and has not registered.
+
+    Only an attempt that installed a payload can have left a file that no row names. An unregistered
+    attempt on payloads that were registered already is a seal nobody used, and stays out.
+    Each attempt gets a deadline of its own. Returns how many registered and how many were
+    forgotten because their authority had ended or their file had changed. Such a file stays a
+    file that no row names, which the payload cleanup removes.
+    """
+    registered = forgotten = 0
+    entries = store.staging.unregistered_installs(store.authority.holder)
+    # An attempt whose transaction has ended without its outcome being read is usually registered.
+    # One read for a page of them says so, and saves each a transaction of its own.
+    page: list[Staged] = []
+    named = 0
+    for entry in (*entries, None):
+        full = entry is None or (
+            bool(page) and (entry.sealed.authority != page[0].sealed.authority or named + len(entry.members) > _READ_PAGE)
+        )
+        if full and page:
+            _decide_page(store, page)
+            page, named = [], 0
+        if entry is not None and entry.undecided:
+            page.append(entry)
+            named += len(entry.members)
+    for entry in entries:
+        if entry.registered:
+            continue
+        try:
+            done = settle(store, entry, deadline=deadline())
+        except PayloadRegistrationRace:
+            done = False
+        registered, forgotten = registered + done, forgotten + (not done)
+    return registered, forgotten
 
 
 def _budget(store: LedgerStore) -> float:

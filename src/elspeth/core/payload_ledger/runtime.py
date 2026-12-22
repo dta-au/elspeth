@@ -387,6 +387,15 @@ class RunPayloadStore:
             self._receipts.associate(association)
         return key
 
+    def settle_staged(self) -> tuple[int, int]:
+        """Register what this process staged for this RUN and no transaction has registered yet.
+
+        For an orderly end of the process's work on the RUN, while its authority still holds.
+        Returns the number registered and the number forgotten.
+        """
+        require_no_active_transaction(self.db.engine)
+        return inline.settle_held(self._ledger, deadline=self._policy.deadline)
+
     def _unheld(self, key: str) -> None:
         """Only an authoritative absence can become a miss on this port."""
         inline.settle_naming(self._ledger, (key,), deadline=self._policy.deadline())
