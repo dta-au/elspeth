@@ -27,6 +27,17 @@ or an image.
 
 ### Upgrade notes
 
+- **Check the settings of the Landscape PostgreSQL server.** A run now
+  starts only if the server stores each commit durably. PostgreSQL needs
+  `fsync` and `full_page_writes` on, any `synchronous_commit` level except
+  `off`, and a connection to the primary. Aurora PostgreSQL needs
+  `synchronous_commit=on` and a connection to the writer. A refusal names the
+  setting and its value. The web deployment doctor reports the same check as
+  `landscape_commit_route`; update automation that expects an exact list of
+  checks. A commit is durable on the primary only: after a failover to a
+  standby, synchronous or not, recent commits can be missing. On PostgreSQL,
+  payload purge is refused while `synchronous_standby_names` is set. See
+  [Commit requirements](docs/runbooks/database-maintenance.md#commit-requirements).
 - **Expect the Composer MCP server to keep running past a damaged session.**
   The server used to refuse every call after one session's stored data
   proved damaged. It now refuses that session alone, with the code

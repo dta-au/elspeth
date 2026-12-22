@@ -69,6 +69,44 @@ psql -d elspeth -c "
 "
 ```
 
+## Commit requirements
+
+ELSPETH continues only after the Landscape server has stored a commit durably.
+It reads the settings below on its own connection before every payload ledger
+or journal write. If the server does not meet them, ELSPETH refuses to start a
+run, and the message names each setting with its observed and required value.
+The Sessions database has no such check.
+
+| Setting | PostgreSQL | Aurora PostgreSQL |
+|---------|------------|-------------------|
+| `synchronous_commit` | `on`, `remote_apply`, `remote_write` or `local` | `on` |
+| `fsync` | `on` | Not checked: storage acknowledges the commit |
+| `full_page_writes` | `on` | Not checked: storage acknowledges the commit |
+| `pg_is_in_recovery()` | `false`: connect to the primary | `false`: connect to the writer |
+
+Check them with the runtime role and URL, because a role or database default
+can differ from the server's setting:
+
+```sql
+SELECT current_setting('fsync'), current_setting('full_page_writes'),
+       current_setting('synchronous_commit'), current_setting('synchronous_standby_names'),
+       pg_is_in_recovery();
+```
+
+The web deployment checks of `elspeth doctor` report the same result as
+`landscape_commit_route`.
+
+**Standbys and failover.** On PostgreSQL a commit is durable on the primary.
+ELSPETH does not confirm that a standby has it. With a synchronous standby, a
+commit whose standby wait was cut short can be missing after a failover. With
+an asynchronous standby, the most recent commits can be missing. After a
+failover, check the last runs in the audit before you repeat their work.
+
+**Payload removal.** On PostgreSQL, purge refuses to start while
+`synchronous_standby_names` is set, because a removed file cannot be restored
+if a failover loses the record of its removal. Runs are not affected. On
+Aurora the setting has no effect on purge.
+
 ## Payload Retention
 
 Purge runs only on request. **Finish pending exports first.** Once purge marks
@@ -83,10 +121,9 @@ hand or target the `shares/` or `library/` directories separately.
 
 Use one Linux host with persistent local ext4, XFS or Btrfs storage.
 Shared storage is excluded. Use a fresh file-backed SQLite database
-(`synchronous=FULL`) or, for CLI only, an empty PostgreSQL database with
-locally durable commits (primary with `fsync` and `full_page_writes` on,
-`synchronous_commit=on` and empty `synchronous_standby_names` is one example).
-Require release validation on both databases
+(`synchronous=FULL`) or, for CLI only, an empty PostgreSQL database that meets
+the [commit requirements](#commit-requirements) and has an empty
+`synchronous_standby_names`. Require release validation on both databases
 before deployment. This procedure does not cover standby promotion.
 
 Stop all clients and schedules. Preserve old databases and payloads with
