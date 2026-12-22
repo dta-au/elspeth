@@ -1121,12 +1121,10 @@ async def run_tool_batch(
         )
     provider_model_version = completion.provider_metadata.model_returned or ctx.provenance.model_identifier
 
-    await emit_progress(
-        progress,
-        tool_batch_progress_event(
-            tuple(tool_call.function.name for tool_call in assistant_tool_calls),
-        ),
-    )
+    # A call outside the offer runs nothing, so progress reports no work for it.
+    offered_names = tuple(tool_call.function.name for tool_call in assistant_tool_calls if offer.admits(tool_call.function.name))
+    if offered_names:
+        await emit_progress(progress, tool_batch_progress_event(offered_names))
 
     # Append the assistant message (with tool_calls metadata)
     from elspeth.web.composer.provider_thinking import attach_provider_thinking

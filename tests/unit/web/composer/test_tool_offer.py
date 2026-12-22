@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,8 @@ from elspeth.web.composer import pipeline_planner, tool_batch
 from elspeth.web.composer import service as service_module
 from elspeth.web.composer.audit import BufferingRecorder
 from elspeth.web.composer.capability_skill import PLANNER_DISCOVERY_TOOL_NAMES
+from elspeth.web.composer.progress import convergence_progress_event, tool_batch_progress_event, tool_started_progress_event
+from elspeth.web.composer.protocol import ComposerConvergenceError
 from elspeth.web.composer.provider_gateway import (
     _admit_composer_llm_completion,
     _MalformedLLMResponseError,
@@ -29,7 +32,7 @@ from elspeth.web.composer.tools import ToolContext
 from elspeth.web.dependencies import create_catalog_service
 from tests.unit.web.composer import _helpers as composer_helpers
 from tests.unit.web.composer.test_compose_loop_persistence import _text_response, _tool_batch_response
-from tests.unit.web.composer.test_pipeline_planner import _plan, _response, _response_with_call_id, _ScriptedCompletion
+from tests.unit.web.composer.test_pipeline_planner import _budget, _plan, _response, _response_with_call_id, _ScriptedCompletion
 from tests.unit.web.composer.test_pipeline_planner import _text_response as _planner_text_response
 from tests.unit.web.composer.test_tools import _empty_state
 
@@ -218,6 +221,69 @@ async def test_loop_does_not_dispatch_a_completion_that_carries_no_offer() -> No
     assert cached.call_count == 0
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_stub_advisor_end_gate_clean")
+@pytest.mark.parametrize("name", _names(_loop_tools()))
+async def test_loop_refuses_every_tool_when_its_request_did_not_offer_it(name: str) -> None:
+    sent = _loop_tools(without=frozenset({name}))
+    result, ran, requests = await _run_loop([("call_omitted", name, {})], sent=sent)
+
+    assert ran == [] and len(requests) == 2
+    (invocation,) = result.tool_invocations
+    assert invocation.error_category is ToolArgumentErrorCategory.TOOL_NOT_OFFERED
+    assert _tool_feedback(requests[1], "call_omitted") == _refusal_of(_names(sent))
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_stub_advisor_end_gate_clean")
+async def test_loop_progress_reports_no_work_for_a_refused_call() -> None:
+    events: list[Any] = []
+
+    async def record(progress: Any, event: Any) -> None:
+        events.append(event)
+
+    with patch.object(tool_batch, "emit_progress", new=record):
+        await _run_loop([("call_unknown", _INVENTED, {})])
+        assert events == []
+        await _run_loop([("call_unknown", _INVENTED, {}), ("call_offered", "list_sources", {})])
+    assert events[0] == tool_batch_progress_event(("list_sources",))
+    assert tool_batch_progress_event((_INVENTED,)) not in events and tool_started_progress_event(_INVENTED) not in events
+
+
+@pytest.mark.asyncio
+async def test_loop_that_only_calls_tools_outside_the_offer_ends_at_the_request_deadline() -> None:
+    """The deadline ends such a turn. Neither turn budget counts a refused call against a cap."""
+    service, session_id = composer_helpers._composer_service_with_session(
+        create_catalog_service(), composer_helpers._make_settings(composer_max_discovery_turns=2, composer_max_composition_turns=2)
+    )
+    loop = asyncio.get_running_loop()
+    clock, passed = loop.time, 0.0
+    requests: list[Any] = []
+
+    async def completion(messages: Any, tools: Any, **kwargs: Any) -> Any:
+        nonlocal passed
+        requests.append(messages)
+        if len(requests) == 12:
+            passed = 1000.0
+        return _admit_composer_llm_completion(_tool_batch_response((f"call_{len(requests)}", _INVENTED, {})))
+
+    with (
+        patch.object(loop, "time", new=lambda: clock() + passed),
+        patch.object(service._provider_gateway, "_call_llm", new=completion),
+        pytest.raises(ComposerConvergenceError) as ended,
+    ):
+        await service._run_one_turn_for_test(session_id=session_id, initial_state=_empty_state())
+
+    assert len(requests) == 12
+    assert ended.value.budget_exhausted == "timeout" and ended.value.partial_state is None
+    assert "ran out of time" in str(ended.value) and _INVENTED not in str(ended.value)
+    shown = convergence_progress_event(budget_exhausted=ended.value.budget_exhausted, reason=ended.value.reason)
+    assert shown.headline == "The composer timed out before producing a final answer."
+    # No system hint repeats the received name: each request adds the model's own call and the refusal.
+    hints = [message for message in requests[-1] if message["role"] == "user" and "[ELSPETH-SYSTEM-HINT]" in str(message["content"])]
+    assert hints == []
+
+
 async def _gateway_completion(tools: list[dict[str, Any]], response: Any) -> Any:
     service, _session_id = composer_helpers._composer_service_with_session(create_catalog_service(), composer_helpers._make_settings())
 
@@ -344,6 +410,62 @@ async def test_planner_refuses_any_other_name_and_planning_continues(tmp_path: P
     (refused,) = recorder.invocations
     assert refused.status is ComposerToolStatus.ARG_ERROR
     assert refused.error_category is ToolArgumentErrorCategory.TOOL_NOT_OFFERED
+
+
+async def _run_planner_out(tmp_path: Path, tool_context: ToolContext, *responses: Any) -> tuple[_ScriptedCompletion, str]:
+    completion = _ScriptedCompletion(*responses)
+    with pytest.raises(pipeline_planner.PipelinePlannerError) as terminal:
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            budget=_budget(max_total_provider_calls=20),
+            model_overrides={"max_discovery_turns": 8, "escape_hatch_model": None},
+        )
+    return completion, terminal.value.code
+
+
+def _hints(request: dict[str, Any]) -> list[str]:
+    return [str(m["content"]) for m in request["messages"] if m["role"] == "user" and "[ELSPETH-SYSTEM-HINT]" in str(m["content"])]
+
+
+@pytest.mark.asyncio
+async def test_planner_ends_after_six_identical_calls_outside_the_offer(tmp_path: Path, tool_context: ToolContext) -> None:
+    completion, code = await _run_planner_out(tmp_path, tool_context, *[_response((_INVENTED, {})) for _ in range(12)])
+
+    assert code == ComposerPlannerCode.DISCOVERY_CYCLE.value and len(completion.requests) == 6
+    # The repeat hint quotes a tool name, so a refused name earns none.
+    assert [_hints(request) for request in completion.requests] == [[]] * 6
+
+
+@pytest.mark.asyncio
+async def test_planner_gives_an_offered_tool_the_repeat_hint(tmp_path: Path, tool_context: ToolContext) -> None:
+    """Control for the missing hint above."""
+    completion, code = await _run_planner_out(tmp_path, tool_context, *[_response(("list_sources", {"bad": 1})) for _ in range(12)])
+
+    assert code == ComposerPlannerCode.DISCOVERY_CYCLE.value and len(completion.requests) == 6
+    assert len(_hints(completion.requests[3])) == 1 and "`list_sources`" in _hints(completion.requests[3])[0]
+
+
+@pytest.mark.asyncio
+async def test_planner_ends_changing_calls_outside_the_offer_at_the_discovery_budget(tmp_path: Path, tool_context: ToolContext) -> None:
+    completion, code = await _run_planner_out(tmp_path, tool_context, *[_response((f"{_INVENTED}_{n}", {})) for n in range(12)])
+
+    assert code == ComposerPlannerCode.DISCOVERY_EXHAUSTED.value and len(completion.requests) == 9
+    assert _hints(completion.requests[-1]) == []
+
+
+@pytest.mark.asyncio
+async def test_planner_progress_reports_no_work_for_a_refused_call(tmp_path: Path, tool_context: ToolContext) -> None:
+    events: list[Any] = []
+
+    async def record(progress: Any, event: Any) -> None:
+        events.append(event)
+
+    with patch.object(pipeline_planner, "emit_progress", new=record):
+        await _run_planner(tmp_path, tool_context, _response((_INVENTED, {}), ("list_sources", {})))
+    assert tool_batch_progress_event(("list_sources",)) in events and tool_started_progress_event("list_sources") in events
+    assert tool_batch_progress_event((_INVENTED,)) not in events and tool_started_progress_event(_INVENTED) not in events
 
 
 @pytest.mark.asyncio

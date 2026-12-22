@@ -5464,9 +5464,12 @@ async def _plan_pipeline_inner(
             last_argument_failure = None
             consecutive_argument_failures = 0
             argument_failure_repair_count = repair_count
-        await emit_progress(lifecycle.progress, tool_batch_progress_event(tuple(call.name for call in calls)))
+        # A call outside the offer runs nothing, so progress reports no work for it.
+        offered_calls = tuple(call for call in calls if reply.offer.admits(call.name))
+        if offered_calls:
+            await emit_progress(lifecycle.progress, tool_batch_progress_event(tuple(call.name for call in offered_calls)))
         messages.append(_assistant_tool_calls_message(message, calls, thinking_blocks=audited_call.thinking_blocks))
-        for call in calls:
+        for call in offered_calls:
             await emit_progress(lifecycle.progress, tool_started_progress_event(call.name))
 
         async def execute_one_discovery(
@@ -5729,7 +5732,15 @@ async def _plan_pipeline_inner(
             raise argument_cycle_error
         # Only reuse the identical-failure hint. The composer's drift hint
         # recommends mutation tools that this read-only planner cannot call.
-        retry_hint = argument_retry.next_hint() if consecutive_argument_failures >= _ARGUMENT_REJECTION_HINT_AFTER else None
+        # The hint quotes the tool name, so a name outside the offer earns
+        # none: its refusal already lists the tools to call instead.
+        retry_hint = (
+            argument_retry.next_hint()
+            if consecutive_argument_failures >= _ARGUMENT_REJECTION_HINT_AFTER
+            and last_argument_failure is not None
+            and reply.offer.admits(last_argument_failure[0])
+            else None
+        )
         if retry_hint is not None:
             messages.append(UserMessage(retry_hint))
             argument_retry.consume_fire()

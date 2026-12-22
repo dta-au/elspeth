@@ -424,7 +424,8 @@ async def test_planner_received_tool_category_is_persisted(tmp_path, monkeypatch
 
     async def provider(*args, **kwargs):
         requests.append(kwargs)
-        return _response_with_call_id("category-call", tool_name, {"action": "reset_to_turn_start", "message": "Let's clarify the input."})
+        call_id = "category-call" if len(requests) == 1 else f"category-call-{len(requests)}"
+        return _response_with_call_id(call_id, tool_name, {"action": "reset_to_turn_start", "message": "Let's clarify the input."})
 
     monkeypatch.setattr("litellm.acompletion", provider)
     async with _running_job(app, service, session.id, kind="compose_message", content="Let's clarify the input.") as job:
@@ -432,11 +433,15 @@ async def test_planner_received_tool_category_is_persisted(tmp_path, monkeypatch
             with pytest.raises(HTTPException) as refused:
                 await _run(app, job)
             assert refused.value.status_code == 502
-            assert refused.value.detail["planner_code"] == "discovery_only"
+            assert refused.value.detail["planner_code"] == "discovery_cycle"
+            assert refused.value.detail["detail"] == "The composer model returned an unusable pipeline plan. Retry the request."
+            assert tool_name not in json.dumps(refused.value.detail)
         else:
             await _run(app, job)
         assert job.observation.audit_cohort_durable
-    assert len(requests) == 1
+    # Six identical refused calls hand planning to the senior model, whose same
+    # call ends it; an offered recovery control ends the turn at once.
+    assert len(requests) == (7 if tool_name == "hallucinated_tool" else 1)
     rows = await service.get_messages(session.id, limit=None)
     private = [
         ComposerDiagnosticEvidence.from_envelope(row.tool_calls[0], expected_session_id=str(session.id))
