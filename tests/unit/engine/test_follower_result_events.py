@@ -326,7 +326,7 @@ def _claim_again(setup: RecorderSetup, member: WorkerMembershipToken) -> TokenWo
     return claim
 
 
-def _enqueue_elsewhere(setup: RecorderSetup, claim: TokenWorkItem) -> None:
+def _enqueue_elsewhere(setup: RecorderSetup, claim: TokenWorkItem, *, ingest_sequence: int = 0) -> None:
     """Give the claimed token a second work item, at another node."""
     register_test_node(setup.data_flow, setup.run_id, "later")
     setup.factory.scheduler.enqueue_ready(
@@ -335,7 +335,7 @@ def _enqueue_elsewhere(setup: RecorderSetup, claim: TokenWorkItem) -> None:
         row_id=claim.row_id,
         node_id="later",
         step_index=2,
-        ingest_sequence=0,
+        ingest_sequence=ingest_sequence,
         row_payload_json=claim.row_payload_json,
     )
 
@@ -442,6 +442,201 @@ def test_an_error_on_a_reclaimed_item_counts_its_outcome_once(recoveries: int, w
             _finish(setup, member, claim)
     _fail(setup, member, claim)
     assert _read(setup) == (_DROPPED,)
+
+
+def _add_row(setup: RecorderSetup, index: int, row_payload_json: str) -> str:
+    """Queue another row of the run and return its token."""
+    seat = leader_coordination_token(setup.factory, setup.run_id)
+    row, token = setup.data_flow.create_row_with_token(
+        coordination_token=seat,
+        source_node_id=setup.source_node_id,
+        row_index=index,
+        source_row_index=index,
+        ingest_sequence=index,
+        data={"id": index},
+    )
+    setup.factory.scheduler.enqueue_ready(
+        member_token=seat.membership,
+        token_id=token.token_id,
+        row_id=row.row_id,
+        node_id="normalize",
+        step_index=1,
+        ingest_sequence=index,
+        row_payload_json=row_payload_json,
+    )
+    return token.token_id
+
+
+def _hold(setup: RecorderSetup, member: WorkerMembershipToken, claim: TokenWorkItem) -> None:
+    setup.factory.scheduler.mark_blocked(
+        member_token=member,
+        work_item_id=claim.work_item_id,
+        queue_key=None,
+        barrier_key="hold",
+        row_payload_json=claim.row_payload_json,
+        expected_lease_owner=member.worker_id,
+    )
+
+
+_NEIGHBOUR_EVENTS = ("hold", "requeue", "recovery")
+_NEIGHBOUR_TIMES = ("before-the-claims", "between-the-claims", "after-the-claims")
+# What the two claims of the token are, and whether the first one's outcome counts for the second.
+_TWO_CLAIMS = {
+    "reclaimed-item": True,
+    "reclaimed-item-with-an-altered-recovery": False,
+    "another-item": False,
+}
+
+
+def scenario_events_of_another_token_prove_nothing(claims: str, event: str, time: str, *, db: LandscapeDB | None = None) -> None:
+    """One claim records the outcome and a later claim of the token fails, while another token's events come between.
+
+    Only the token's own events decide whether the outcome counts. Also driven by the PostgreSQL suite.
+    """
+    setup, member, parked, _ = _claim(db=db)
+    scheduler = setup.factory.scheduler
+    seat = leader_coordination_token(setup.factory, setup.run_id)
+    # The neighbour comes later in the queue than the token, so that its own turn never takes the token's.
+    token_id = _add_row(setup, 1, parked.row_payload_json)
+    neighbour_id = _add_row(setup, 2, parked.row_payload_json)
+
+    def claim_next(expected: str) -> TokenWorkItem:
+        claim = scheduler.claim_ready(member_token=member, lease_owner=member.worker_id, lease_seconds=3_000)
+        assert claim is not None and claim.token_id == expected
+        return claim
+
+    def recover(claim: TokenWorkItem) -> None:
+        expire_lease(setup.db.engine, claim.work_item_id, seconds_ago=10_000)
+        assert scheduler.recover_expired_leases(coordination_token=seat, stall_budget_seconds=0) == 1
+
+    def neighbour_acts(neighbour: TokenWorkItem) -> None:
+        if event == "hold":
+            _hold(setup, member, neighbour)
+        elif event == "requeue":
+            _fail(setup, member, neighbour)
+            assert scheduler.leases.requeue_undecided_failed_work(coordination_token=seat) == 1
+        else:
+            recover(neighbour)
+            claim_next(neighbour_id)
+
+    first = claim_next(token_id)
+    if time == "before-the-claims":
+        # Let the token's first claim follow the neighbour's event: give it back undecided and claim it again.
+        neighbour = claim_next(neighbour_id)
+        neighbour_acts(neighbour)
+        _fail(setup, member, first)
+        assert scheduler.leases.requeue_undecided_failed_work(coordination_token=seat) == 1
+        first = claim_next(token_id)
+    else:
+        neighbour = claim_next(neighbour_id)
+    _finish(setup, member, first)
+    if time == "between-the-claims" and event != "recovery":
+        neighbour_acts(neighbour)
+    if claims == "another-item":
+        if time == "between-the-claims" and event == "recovery":
+            neighbour_acts(neighbour)
+        _enqueue_elsewhere(setup, first, ingest_sequence=1)
+    else:
+        recover(first)
+        if time == "between-the-claims" and event == "recovery":
+            expire_lease(setup.db.engine, neighbour.work_item_id, seconds_ago=10_000)
+            assert scheduler.recover_expired_leases(coordination_token=seat, stall_budget_seconds=0) == 1
+    last = claim_next(token_id)
+    if time == "between-the-claims" and event == "recovery" and claims != "another-item":
+        claim_next(neighbour_id)
+    if time == "after-the-claims":
+        neighbour_acts(neighbour)
+    _fail(setup, member, last)
+    if claims == "reclaimed-item-with-an-altered-recovery":
+        e = scheduler_events_table.c
+        with setup.db.write_connection() as conn:
+            altered = conn.execute(
+                scheduler_events_table.update()
+                .where(e.token_id == token_id, e.event_type == "recover_expired_lease")
+                .values(from_lease_owner="someone-else")
+            )
+            assert altered.rowcount == 1
+    if _TWO_CLAIMS[claims]:
+        assert _read(setup) == (_DROPPED,)
+    else:
+        with pytest.raises(AuditIntegrityError, match="Unproven follower retry"):
+            _read(setup)
+
+
+@pytest.mark.parametrize("time", _NEIGHBOUR_TIMES)
+@pytest.mark.parametrize("event", _NEIGHBOUR_EVENTS)
+@pytest.mark.parametrize("claims", _TWO_CLAIMS)
+def test_events_of_another_token_prove_nothing(claims: str, event: str, time: str) -> None:
+    scenario_events_of_another_token_prove_nothing(claims, event, time)
+
+
+def test_the_proof_of_one_item_does_not_read_the_rest_of_the_run() -> None:
+    def steps(count: int) -> int:
+        setup, member, first, _ = _claim()
+        for index in range(1, 2 * count):
+            _add_row(setup, index, first.row_payload_json)
+        claims = [first, *(_claim_again(setup, member) for _ in range(1, 2 * count))]
+        for held in claims[1::2]:
+            _hold(setup, member, held)
+        for claim in claims[0::2]:
+            _finish(setup, member, claim)
+            _fail(setup, member, claim)
+        with _capture_sqlite_reads(setup.db) as reads:
+            assert _read(setup) == (_DROPPED,) * count
+        with setup.db.connection() as conn:
+            [proof] = reads
+            driver = conn.connection.driver_connection
+            assert isinstance(driver, sqlite3.Connection)
+            rows, measured = _replay_sqlite_read(driver, proof)
+        assert len(rows) == count
+        return measured
+
+    small, large = steps(10), steps(80)
+    assert large <= 8 * small * 1.25, (small, large)
+
+
+def scenario_many_items_end_on_an_error(count: int, *, db: LandscapeDB | None = None) -> None:
+    """Three kinds of failed item, in turn. Also driven by the PostgreSQL suite.
+
+    An item failed after its outcome, or its lease was recovered after the outcome and the new claim failed,
+    or it failed undecided, was requeued, and failed again after the outcome.
+    """
+    setup, member, first, _ = _claim(db=db)
+    scheduler = setup.factory.scheduler
+    seat = leader_coordination_token(setup.factory, setup.run_id)
+    for index in range(1, count):
+        _add_row(setup, index, first.row_payload_json)
+
+    def claim_next() -> TokenWorkItem:
+        claim = scheduler.claim_ready(member_token=member, lease_owner=member.worker_id, lease_seconds=3_000)
+        assert claim is not None
+        return claim
+
+    claims = [first, *(claim_next() for _ in range(1, count))]
+    finished, reclaimed, requeued = claims[0::3], claims[1::3], claims[2::3]
+    assert min(len(finished), len(reclaimed), len(requeued)) >= 1
+    for claim in finished:
+        _finish(setup, member, claim)
+        _fail(setup, member, claim)
+    for claim in requeued:
+        _fail(setup, member, claim)
+    for claim in reclaimed:
+        _finish(setup, member, claim)
+        expire_lease(setup.db.engine, claim.work_item_id, seconds_ago=10_000)
+    assert scheduler.recover_expired_leases(coordination_token=seat, stall_budget_seconds=0) == len(reclaimed)
+    assert scheduler.leases.requeue_undecided_failed_work(coordination_token=seat) == len(requeued)
+    undecided = {claim.token_id for claim in requeued}
+    for _ in range(len(reclaimed) + len(requeued)):
+        claim = claim_next()
+        if claim.token_id in undecided:
+            _finish(setup, member, claim)
+        _fail(setup, member, claim)
+    assert _read(setup) == (_DROPPED,) * count
+
+
+@pytest.mark.parametrize("count", [6, 780], ids=["two-of-each", "more-than-one-read-of-each"])
+def test_many_items_that_end_on_an_error_count_once_each(count: int) -> None:
+    scenario_many_items_end_on_an_error(count)
 
 
 def test_a_claim_cannot_record_an_outcome_after_its_lease_was_recovered() -> None:

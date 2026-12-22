@@ -55,7 +55,9 @@ def _recorded_by_the_item(disposition: FromClause, claimed_by: FromClause) -> Co
     a finished row's outcome. A hold at a barrier and a return to the queue on
     resume both prove that the token was undecided at that point. Every claim
     after the last such event, or after the token's start, could have recorded
-    the outcome.
+    the outcome. A token has one open item at a time, so no claim of it stays
+    open across such an event; this check does not detect a history in which
+    one does.
 
     The re-claim of a lost item closes it with the outcome the lost claim
     recorded, and that close is the item's one result. An error in place of the
@@ -78,6 +80,9 @@ def _recorded_by_the_item(disposition: FromClause, claimed_by: FromClause) -> Co
             undecided.c.seq < claim.seq,
             undecided.c.event_type.in_((SchedulerEventType.MARK_BLOCKED.value, SchedulerEventType.RESUME_REQUEUE_FAILED.value)),
         )
+        # Used inside other subqueries, where SQLAlchemy does not correlate it
+        # by itself: it would read every token's events instead.
+        .correlate(disposition, claimed_by)
         .scalar_subquery()
     )
 
@@ -92,6 +97,7 @@ def _recorded_by_the_item(disposition: FromClause, claimed_by: FromClause) -> Co
                 found.c.event_type == event_type,
                 found.c.seq > last_undecided,
             )
+            .correlate(disposition, claimed_by)
             .scalar_subquery()
         )
 
@@ -124,6 +130,7 @@ def _recorded_by_the_item(disposition: FromClause, claimed_by: FromClause) -> Co
             n.from_attempt == x.to_attempt,
             n.to_attempt == x.to_attempt,
         )
+        .correlate(other)
         .exists()
     )
     return and_(
@@ -137,6 +144,7 @@ def _recorded_by_the_item(disposition: FromClause, claimed_by: FromClause) -> Co
             o.seq > last_undecided,
             ~leads_to_the_next_claim,
         )
+        .correlate(disposition, claimed_by)
         .exists(),
     )
 

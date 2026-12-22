@@ -14,6 +14,8 @@ import pytest
 from tests.helpers.postgres_target import postgres_test_target
 from tests.unit.engine.test_follower_result_events import (
     _DROPPED,
+    _NEIGHBOUR_TIMES,
+    _TWO_CLAIMS,
     _claim,
     _claim_again,
     _enqueue_elsewhere,
@@ -21,6 +23,8 @@ from tests.unit.engine.test_follower_result_events import (
     _finish,
     _read,
     _reclaim,
+    scenario_events_of_another_token_prove_nothing,
+    scenario_many_items_end_on_an_error,
 )
 
 from elspeth.contracts.errors import AuditIntegrityError
@@ -50,6 +54,17 @@ def test_an_error_after_the_outcome_counts_it_once_on_postgres(db: LandscapeDB, 
             _finish(setup, member, claim)
     _fail(setup, member, claim)
     assert _read(setup) == (_DROPPED,)
+
+
+@pytest.mark.parametrize("count", [6, 780], ids=["two-of-each", "more-than-one-read-of-each"])
+def test_many_items_that_end_on_an_error_count_once_each_on_postgres(db: LandscapeDB, count: int) -> None:
+    scenario_many_items_end_on_an_error(count, db=db)
+
+
+@pytest.mark.parametrize("time", _NEIGHBOUR_TIMES)
+@pytest.mark.parametrize("claims", _TWO_CLAIMS)
+def test_events_of_another_token_prove_nothing_on_postgres(db: LandscapeDB, claims: str, time: str) -> None:
+    scenario_events_of_another_token_prove_nothing(claims, "hold", time, db=db)
 
 
 def test_a_missing_recovery_is_refused_on_postgres(db: LandscapeDB) -> None:

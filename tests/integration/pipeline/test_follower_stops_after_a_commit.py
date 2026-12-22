@@ -10,10 +10,11 @@ from __future__ import annotations
 
 import multiprocessing
 from collections import Counter
-from collections.abc import Callable, Mapping
-from dataclasses import replace
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import pytest
 from sqlalchemy import select
@@ -23,13 +24,15 @@ from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.enums import RunStatus, TerminalOutcome, TerminalPath
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.run_result import RunResult
-from elspeth.contracts.scheduler import FollowerResultFact, TokenWorkStatus
+from elspeth.contracts.scheduler import FollowerResultFact, TokenWorkItem, TokenWorkStatus
 from elspeth.contracts.sink_effects import SinkEffectExecutionPurpose
 from elspeth.core.checkpoint import RecoveryManager
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import run_workers_table, token_outcomes_table, token_work_items_table
+from elspeth.engine.admission import AdmissionPermit
 from elspeth.engine.orchestrator import Orchestrator
 from elspeth.engine.processor import RowProcessor
+from elspeth.engine.scheduler_drain import SchedulerDrainCoordinator
 from elspeth.engine.work_items import WorkItem
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.transforms.value_transform import ValueTransform
@@ -55,11 +58,46 @@ _LINEAR = (
     + _mark("mark_first", "first", "second", "x1")
     + _mark("mark_second", "second", "out", "b")
 )
-# Each shape: its pipeline, the marks whose row fails, and how many work items the follower is offered.
-_SHAPES: Mapping[str, tuple[str, frozenset[str], int]] = {
-    "linear-discarded": (_LINEAR, frozenset({"'x1'"}), 1),
-    "linear-written": (_LINEAR, frozenset(), 1),
-    "coalesce-depth-three": (_FOUR_LEAVES, _ALL_LOST, len(_LEAVES)),
+_MARKS = ("x1", "x2", "y1", "y2")
+_ONE_COALESCE = (
+    _FOUR_LEAVES.partition("gates:")[0]
+    + """gates:
+  - name: spread
+    input: fork_input
+    condition: "True"
+    routes: {{"true": fork, "false": discard}}
+    fork_to: [to_x1, to_x2, to_y1, to_y2]
+transforms:"""
+    + "".join(_mark(f"mark_{mark}", f"to_{mark}", f"in_{mark}", mark) for mark in _MARKS)
+    + """
+coalesce:
+  - name: merge
+    branches: {{to_x1: in_x1, to_x2: in_x2, to_y1: in_y1, to_y2: in_y2}}
+    policy: best_effort
+    timeout_seconds: 600
+    merge: nested
+    on_success: out
+"""
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _Shape:
+    pipeline: str
+    # The marks whose row fails, and how many work items the followers are offered.
+    lost: frozenset[str]
+    offered: int
+    # Each follower takes one item, in queue order. Before the stop one is held at a barrier, and one
+    # is left undecided for the resume to requeue. After the stop one is held.
+    neighbours: bool = False
+
+
+_SHAPES: Mapping[str, _Shape] = {
+    "linear-discarded": _Shape(_LINEAR, frozenset({"'x1'"}), 1),
+    "linear-written": _Shape(_LINEAR, frozenset(), 1),
+    "coalesce-depth-three": _Shape(_FOUR_LEAVES, _ALL_LOST, len(_LEAVES)),
+    # x1 is held, x2 is requeued, the stopping follower loses y1, and y2 is held.
+    "coalesce-beside-held-and-requeued-leaves": _Shape(_ONE_COALESCE, frozenset({"'y1'"}), len(_MARKS), neighbours=True),
 }
 
 
@@ -68,7 +106,52 @@ def _totals(result: RunResult) -> RunResult:
 
 
 def _install(patch: pytest.MonkeyPatch, shape: str) -> None:
-    patch.setattr(ValueTransform, "process", _lose(_SHAPES[shape][1], ValueTransform.process))
+    patch.setattr(ValueTransform, "process", _lose(_SHAPES[shape].lost, ValueTransform.process))
+
+
+@contextmanager
+def _one_claim(patch: pytest.MonkeyPatch, shape: str) -> Iterator[None]:
+    """Beside its neighbours, a follower takes one item."""
+    claim_ready = SchedulerDrainCoordinator._claim_ready
+    claims = 0
+
+    def claim_once(coordinator: SchedulerDrainCoordinator, permit: AdmissionPermit) -> TokenWorkItem | None:
+        nonlocal claims
+        claims += 1
+        return claim_ready(coordinator, permit) if claims == 1 else None
+
+    with patch.context() as limited:
+        if _SHAPES[shape].neighbours:
+            limited.setattr(SchedulerDrainCoordinator, "_claim_ready", claim_once)
+        yield
+
+
+def _drain(run: _Run, patch: pytest.MonkeyPatch, shape: str, run_id: str, **kwargs: Any) -> None:
+    with _one_claim(patch, shape):
+        run.drain_follower(run_id, once=_SHAPES[shape].neighbours, **kwargs)
+        # A stop after the last commit fires at the next statement, and a drain of one claim has none.
+        _ready_work_ids(run.db, run_id)
+
+
+def _neighbours_before(run: _Run, patch: pytest.MonkeyPatch, shape: str, run_id: str, *, requeued: bool) -> None:
+    """One neighbour's item is held at the barrier, and another's fails undecided, for the resume to requeue."""
+    if not _SHAPES[shape].neighbours:
+        return
+    _drain(run, patch, shape, run_id, worker="holds-before")
+    with patch.context() as failing:
+        if requeued:
+
+            def fail(*_args: Any, **_kwargs: Any) -> NoReturn:
+                raise _Cut("a neighbour stops before its item is decided")
+
+            failing.setattr(RowProcessor, "_process_single_token", fail)
+        with pytest.raises(_Cut) if requeued else nullcontext():
+            _drain(run, patch, shape, run_id, worker="is-requeued")
+
+
+def _neighbours_after(run: _Run, patch: pytest.MonkeyPatch, shape: str, run_id: str) -> None:
+    if _SHAPES[shape].neighbours:
+        _drain(run, patch, shape, run_id, worker="holds-after")
 
 
 def _keep_results(patch: pytest.MonkeyPatch) -> list[RunResult]:
@@ -89,9 +172,9 @@ def _keep_results(patch: pytest.MonkeyPatch) -> list[RunResult]:
 def _follow_until_death(root: str, shape: str, run_id: str, stop_at: _Point) -> None:
     patch = pytest.MonkeyPatch()
     _install(patch, shape)
-    run = _build(Path(root), SinkEffectExecutionPurpose.FRESH, pipeline=_SHAPES[shape][0])
+    run = _build(Path(root), SinkEffectExecutionPurpose.FRESH, pipeline=_SHAPES[shape].pipeline)
     with _StopAfterCommit(stop_at, _die).watch({"db": run.db}, patch):
-        run.drain_follower(run_id, start_plugins=True)
+        _drain(run, patch, shape, run_id, start_plugins=True)
 
 
 def _bury(run: _Run, run_id: str) -> None:
@@ -119,7 +202,7 @@ def _run_with_follower(
 ) -> tuple[str, Exception | None]:
     """Run with ``follow`` in place of the leader's drain, once the offered work is ready. Returns the run's error."""
     intake = RowProcessor._run_barrier_intake_pass
-    offered = _SHAPES[shape][2]
+    offered = _SHAPES[shape].offered
     run_ids: list[str] = []
 
     def hand_off(processor: RowProcessor, ctx: PluginContext) -> tuple[list[RowResult], list[WorkItem]]:
@@ -182,15 +265,17 @@ def _stopped_item(run: _Run) -> str:
 @pytest.mark.timeout(1800)
 @pytest.mark.parametrize("shape", _SHAPES)
 def test_a_follower_that_stops_after_a_commit_changes_no_result(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: str) -> None:
-    pipeline = _SHAPES[shape][0]
+    pipeline = _SHAPES[shape].pipeline
     _install(monkeypatch, shape)
     results = _keep_results(monkeypatch)
     counting = _StopAfterCommit()
     control = _build(tmp_path / "control", SinkEffectExecutionPurpose.FRESH, pipeline=pipeline)
 
     def follow_to_the_end(_scheduler: TokenSchedulerRepository, run_id: str) -> None:
+        _neighbours_before(control, monkeypatch, shape, run_id, requeued=False)
         with counting.watch({"db": control.db}, monkeypatch):
-            control.drain_follower(run_id)
+            _drain(control, monkeypatch, shape, run_id)
+        _neighbours_after(control, monkeypatch, shape, run_id)
 
     try:
         _run_id, raised = _run_with_follower(control, shape, monkeypatch, follow=follow_to_the_end, leader_stops=False)
@@ -226,10 +311,11 @@ def test_a_follower_that_stops_after_a_commit_changes_no_result(tmp_path: Path, 
                     stop_at: _Point = stop_at,
                     stopped_by: str = stopped_by,
                 ) -> None:
+                    _neighbours_before(run, monkeypatch, shape, run_id, requeued=True)
                     if stopped_by == "error":
                         stop = _StopAfterCommit(stop_at)
                         with stop.watch({"db": run.db}, monkeypatch), pytest.raises(Exception) as first:
-                            run.drain_follower(run_id)
+                            _drain(run, monkeypatch, shape, run_id)
                         assert stop.fired and isinstance(first.value, Exception), stop_at
                     else:
                         child = context.Process(target=_follow_until_death, args=(str(root), shape, run_id, stop_at))
@@ -237,6 +323,7 @@ def test_a_follower_that_stops_after_a_commit_changes_no_result(tmp_path: Path, 
                         child.join(timeout=120)
                         assert child.exitcode == _DIED, (stop_at, child.exitcode)
                     left_behind[stopped_by, _stopped_item(run)] += 1
+                    _neighbours_after(run, monkeypatch, shape, run_id)
 
                 try:
                     run_id, raised = _run_with_follower(run, shape, monkeypatch, follow=follow, leader_stops=leader_stops)
@@ -304,7 +391,7 @@ def test_an_error_on_a_reclaimed_row_counts_the_row_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, claims: tuple[str, ...], leader_stops: bool
 ) -> None:
     shape = "linear-discarded"
-    pipeline = _SHAPES[shape][0]
+    pipeline = _SHAPES[shape].pipeline
     _install(monkeypatch, shape)
     plugin_calls = 0
     process = ValueTransform.process
