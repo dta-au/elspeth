@@ -27,7 +27,8 @@ from elspeth.core.landscape.schema import payload_permits_table as permits
 from elspeth.core.landscape.schema import payload_reservations_table as reservations
 from elspeth.core.landscape.schema import payload_work_table as work
 from elspeth.core.payload_ledger import closure, effects, executor, issuance
-from elspeth.core.payload_ledger.durability import PayloadRemovalRefused
+from elspeth.core.payload_ledger.arbitration import PayloadContentionError, PayloadDeadlineError
+from elspeth.core.payload_ledger.durability import PayloadCommitUnknown, PayloadRemovalRefused
 from elspeth.core.payload_ledger.protection import quarantine_on
 from elspeth.core.payload_ledger.provisioning import provision_payload_root
 from tests.fixtures.run_payload_admission import active_run_payload
@@ -147,8 +148,11 @@ def test_a_group_given_back_is_removed_by_the_next_accepted_purge(ledger_db: Lan
     assert _execute(ledger_db, binding, cutoff=cutoff).physical_removals == len(keys)
 
 
+@pytest.mark.parametrize("stopped", [effects.EffectStopped, PayloadDeadlineError, PayloadContentionError, PayloadCommitUnknown])
 @pytest.mark.parametrize("next_command", ["refused", "accepted"])
-def test_an_interrupted_return_can_only_continue(ledger_db: LandscapeDB, tmp_path: Path, next_command: str) -> None:
+def test_an_interrupted_return_can_only_continue(
+    ledger_db: LandscapeDB, tmp_path: Path, next_command: str, stopped: type[Exception]
+) -> None:
     binding, keys, cutoff = _connected(ledger_db, tmp_path)
     policy = replace(_policy(), page_size=1)
     with _killed(effects.PayloadIssuer, "issue"):
@@ -162,7 +166,7 @@ def test_an_interrupted_return_can_only_continue(ledger_db: LandscapeDB, tmp_pat
         nonlocal calls
         calls += 1
         if calls == 2:
-            raise effects.EffectStopped("stopped")
+            raise stopped("stopped")
         return change(conn, binding, plan, verified=verified, limit=limit)
 
     with patch.object(closure, "return_closure_on", side_effect=interrupted):

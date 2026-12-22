@@ -1052,8 +1052,9 @@ class _Batch:
                     if len(page) < self.policy.page_size:
                         complete = True
                         break
-        except (effects.EffectStopped, PayloadDeadlineError, PayloadContentionError):
-            pass
+        except (effects.EffectStopped, PayloadDeadlineError, PayloadContentionError, PayloadCommitUnknown):
+            # Every page is a decision of its own. The next command reads what was stored.
+            complete = False
         notes = []
         if not complete:
             notes.append("Unfinished removals were not all given back: repeat this command until it no longer says so.")
