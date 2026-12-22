@@ -123,7 +123,15 @@ def _regular_file(fd: int, *, canonical: bool = False) -> os.stat_result:
 
 
 def _still_verified(parent: int, name: str, verified: os.stat_result) -> bool:
-    """Detect replacement or mutation after the descriptor's byte verification."""
+    """Whether the name still holds exactly the file whose bytes were verified.
+
+    False means the verification proves nothing about the name as it is now,
+    and the caller verifies again: another file took the name, or the same
+    file changed its size or its times. What changed it does not matter, an
+    identical install, a refreshed time or a copy. Only the bytes of an
+    unchanged file decide, so a file with other bytes is still refused by
+    its hash.
+    """
     current = os.stat(name, dir_fd=parent, follow_symlinks=False)
     if not stat.S_ISREG(current.st_mode) or current.st_nlink != 1:
         raise IntegrityError("Payload file type changed during verification")
@@ -131,9 +139,7 @@ def _still_verified(parent: int, name: str, verified: os.stat_result) -> bool:
         return False
     if verified.st_nlink != 1:
         raise IntegrityError("Payload link changed during verification")
-    if (verified.st_size, verified.st_mtime_ns, verified.st_ctime_ns) != (current.st_size, current.st_mtime_ns, current.st_ctime_ns):
-        raise IntegrityError("Payload file changed during verification")
-    return True
+    return (verified.st_size, verified.st_mtime_ns, verified.st_ctime_ns) == (current.st_size, current.st_mtime_ns, current.st_ctime_ns)
 
 
 def _check_shard(root_fd: int, key: str, shard_fd: int) -> None:
@@ -232,7 +238,8 @@ def _canonical(
                 _check_shard(root_fd, key, shard_fd)
                 if _still_verified(shard_fd, key, original):
                     return result
-                if max_bytes is not None:
+                if max_bytes is not None and result is None:
+                    # The read stopped at its bound, so nothing was verified that could be read again.
                     raise PayloadUnavailableError("Payload replaced during held read")
                 # Discard the old bytes before collecting the replacement.
                 del result

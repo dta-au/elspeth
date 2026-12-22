@@ -38,8 +38,8 @@ class TestPostgresInline(InlineCases):
 def _inline_locks(conn: Connection, store: LedgerStore) -> None:
     kind = inline._kind(store.authority)
     values = inline._values(store.binding, store.authority)
-    assert conn.execute(inline._LOCKS[kind], values).scalar_one() == store.authority.holder.generation
-    assert len(conn.execute(inline._NAMESPACES[kind], values).all()) == 1
+    assert conn.execute(inline._locks(kind), values).scalar_one() == store.authority.holder.generation
+    assert len(conn.execute(inline._namespaces(kind), values).all()) == 1
 
 
 def _two_phase_locks(conn: Connection, store: LedgerStore) -> None:

@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from hashlib import sha256
 from pathlib import Path
-from threading import Event, get_ident
+from threading import Barrier, Event, get_ident
 from time import monotonic, sleep, time
 from typing import Any
 from unittest.mock import patch
@@ -140,6 +140,12 @@ def _unanchored(probes: Any) -> list[str]:
     return loose
 
 
+def _digest_state(db: LandscapeDB, ref: str) -> list[tuple[Any, ...]]:
+    return [
+        (row.state, row.incarnation, row.byte_receipt, row.protection_hint) for row in _all(db, payload_digests_table) if row.sha256 == ref
+    ]
+
+
 def seal_ids(db: LandscapeDB, ref: str) -> list[str]:
     return [row.attempt_id for row in _all(db, payload_claims_table) if row.sha256 == ref and row.state == "SEALED"]
 
@@ -149,6 +155,49 @@ def _another_process(db: LandscapeDB) -> Iterator[LandscapeDB]:
     """A second engine on the same database shares nothing in memory with the first, as another process would."""
     with LandscapeDB.from_url(db.engine.url.render_as_string(hide_password=False), create_tables=False) as other:
         yield other
+
+
+def _leftover(root: Path, data: bytes, *, age: float = 600.0) -> str:
+    """A canonical file that no digest row names, as a writer that died after its rename leaves one."""
+    key = sha256(data).hexdigest()
+    path = root / key[:2] / key
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    path.write_bytes(data)
+    path.chmod(0o600)
+    old = time() - age
+    os.utime(path, (old, old))
+    return key
+
+
+@contextmanager
+def _touched_while_verified(path: Path, times: int = 1) -> Iterator[list[int]]:
+    """Give the file a new time right after each of its next ``times`` hashes, as another writer's refresh does."""
+    verify = files._verify_bytes
+    left = [times]
+
+    def touched(fd: int, key: str, **kwargs: Any) -> Any:
+        result = verify(fd, key, **kwargs)
+        if left[0] and path.exists() and os.path.samestat(os.fstat(fd), path.stat()):
+            left[0] -= 1
+            os.utime(path)
+        return result
+
+    with patch.object(files, "_verify_bytes", touched):
+        yield left
+
+
+def _stage_and_publish(url: str, parent: Path, run_id: str, data: bytes, gate: Any) -> None:
+    """One writer with a RUN and an engine of its own: wait at the gate, stage the payload, publish it."""
+    with LandscapeDB.from_url(url, create_tables=False) as db:
+        context = staged(db, parent, run_id=run_id)
+        token = promoted(context)
+        store = context.activate(token=token)
+        gate.wait(120)
+        ref = store.store(data)
+        publication = _prepare(store, ref, run_id)
+        with _leading(store, token) as conn:
+            publication.publish_on(conn)
+        assert store.retrieve(ref) == data
 
 
 @contextmanager
@@ -255,7 +304,7 @@ class InlineCases:
     ) -> None:
         store, token = _leader(ledger_db, tmp_path)
         first, second = _prepare(store, store.store(_DATA), "one"), _prepare(store, store.store(b"second"), "two")
-        with _counting(ledger_db, inline._LOCKS["leader"]) as locked:
+        with _counting(ledger_db, inline._locks("leader")) as locked:
             with _leading(store, token) as conn:
                 first.publish_on(conn)
                 second.publish_on(conn)
@@ -290,7 +339,7 @@ class InlineCases:
         store, token = _leader(ledger_db, tmp_path)
         first, second = _prepare(store, store.store(_DATA), "one"), _prepare(store, store.store(b"second"), "two")
         column = next(iter(table.primary_key.columns))
-        with _counting(ledger_db, inline._LOCKS["leader"]) as locked, _leading(store, token) as conn:
+        with _counting(ledger_db, inline._locks("leader")) as locked, _leading(store, token) as conn:
             first.publish_on(conn)
             # It changes no row. The proof ends because the statement could have.
             conn.execute(table.update().where(false()).values({column: column}))
@@ -302,7 +351,7 @@ class InlineCases:
     ) -> None:
         store, token = _leader(ledger_db, tmp_path)
         first, second = _prepare(store, store.store(_DATA), "one"), _prepare(store, store.store(b"second"), "two")
-        with _counting(ledger_db, inline._LOCKS["leader"]) as locked, _leading(store, token) as conn:
+        with _counting(ledger_db, inline._locks("leader")) as locked, _leading(store, token) as conn:
             first.publish_on(conn)
             conn.execute(select(runs_table.c.run_id)).all()
             conn.execute(payload_digests_table.update().where(false()).values(protection_hint=1))
@@ -352,8 +401,8 @@ class InlineCases:
         scoped = for_claim(writer, member_token=member, work_item=item)
         mine, claimed = _prepare(writer, writer.store(_DATA), "member"), _prepare(scoped, scoped.store(b"claimed"), "item")
         with (
-            _counting(ledger_db, inline._LOCKS["member"]) as members,
-            _counting(ledger_db, inline._LOCKS["item"]) as items,
+            _counting(ledger_db, inline._locks("member")) as members,
+            _counting(ledger_db, inline._locks("item")) as items,
             fenced_item_transaction(ledger_db.engine, member_token=member, work_item=item, verb="payload_test") as conn,
         ):
             mine.publish_on(conn)
@@ -710,6 +759,124 @@ class InlineCases:
         os.utime(path, (old, old))
         cold = RunPayloadStore.resume(ledger_db, binding=store.binding, token=token)
         assert cold.store(_DATA) == ref and abs(path.stat().st_mtime - old) < 1
+
+    @pytest.mark.parametrize("times", [1, 3])
+    def test_staging_verifies_again_a_file_that_another_writer_refreshes_meanwhile(
+        self, ledger_db: LandscapeDB, tmp_path: Path, times: int
+    ) -> None:
+        with _another_process(ledger_db) as other:
+            (store, token), (second, peer) = self._two_runs(ledger_db, other, tmp_path)
+            ref = _leftover(store.binding.root, _DATA)
+            before = _attempts(ledger_db)
+            with _touched_while_verified(_path(store, ref), times) as left:
+                assert store.store(_DATA) == ref
+            # Staged, not sent through the two-phase protocol: nothing is written before the publication.
+            assert left == [0] and _attempts(ledger_db) == before
+            assert second.store(_DATA) == ref
+            _publish(second, peer, ref, "two")
+            _publish(store, token, ref, "one")
+            self._shared(ledger_db, ref)
+            assert store.retrieve(ref) == second.retrieve(ref) == _DATA
+
+    @pytest.mark.parametrize("check", ["hold", "registration", "read", "bounded read"])
+    def test_every_check_verifies_again_a_file_whose_time_changes_while_it_is_verified(
+        self, ledger_db: LandscapeDB, tmp_path: Path, check: str
+    ) -> None:
+        store, token = _leader(ledger_db, tmp_path)
+        ref = store.store(_DATA)
+        seal = _seal(store, ref)
+        path = _path(store, ref)
+        if "read" not in check:
+            # The staged identity is stale, so the check itself verifies the file again.
+            os.utime(path, (time() - 600, time() - 600))
+        # The file changes its time during the next hash: the check's own, or the read's.
+        with _touched_while_verified(path) as left:
+            if check == "hold":
+                store._ledger._check_hold(seal)
+            elif check == "registration":
+                _publish(store, token, ref)
+            elif check == "read":
+                assert store.retrieve(ref) == _DATA
+            else:
+                assert store.retrieve_bounded(ref, max_bytes=len(_DATA)) == _DATA
+        assert left == [0]
+        if check != "registration":
+            assert _all(ledger_db, payload_claims_table) == []
+            _publish(store, token, ref)
+        assert seal_ids(ledger_db, ref) == [seal.attempt_id]
+        assert store.retrieve(ref) == _DATA
+
+    def test_a_file_that_keeps_changing_while_it_is_verified_is_refused_inside_the_budget(
+        self, ledger_db: LandscapeDB, tmp_path: Path
+    ) -> None:
+        store, token = _leader(ledger_db, tmp_path)
+        ref = store.store(_DATA)
+        publication = _prepare(store, ref)
+        os.utime(_path(store, ref), (time() - 600, time() - 600))
+        started = monotonic()
+        with (
+            _touched_while_verified(_path(store, ref), 10**9),
+            pytest.raises(inline.PayloadRegistrationRace, match="file changed"),
+            _leading(store, token) as conn,
+        ):
+            publication.publish_on(conn)
+        assert monotonic() - started < 30
+        assert _all(ledger_db, payload_claims_table) == []
+
+    @pytest.mark.parametrize("writers", [2, 3])
+    @pytest.mark.parametrize("kind", ["threads", "processes"])
+    def test_writers_that_stage_the_same_old_leftover_at_once_all_publish(
+        self, ledger_db: LandscapeDB, tmp_path: Path, writers: int, kind: str
+    ) -> None:
+        store, _ = _leader(ledger_db, tmp_path)
+        # Large enough that the writers' hashes overlap each other's refresh of the file's time.
+        data = os.urandom(1024) * 8192
+        url = ledger_db.engine.url.render_as_string(hide_password=False)
+        names = [f"writer-{index}" for index in range(writers)]
+        for attempt in range(3):
+            payload = data + bytes([attempt])
+            ref = _leftover(store.binding.root, payload)
+            if kind == "threads":
+                gate: Any = Barrier(writers)
+                with ThreadPoolExecutor(writers) as pool:
+                    work = [pool.submit(_stage_and_publish, url, tmp_path, f"{name}-{attempt}", payload, gate) for name in names]
+                    for item in work:
+                        item.result(180)
+            else:
+                context = multiprocessing.get_context("spawn")
+                gate = context.Barrier(writers)
+                spawned = [
+                    context.Process(target=_stage_and_publish, args=(url, tmp_path, f"{name}-{attempt}", payload, gate)) for name in names
+                ]
+                for process in spawned:
+                    process.start()
+                for process in spawned:
+                    process.join(timeout=180)
+                assert [process.exitcode for process in spawned] == [0] * writers
+            assert _digest_state(ledger_db, ref) == [("ACTIVE", 1, ref, 1)]
+            claims = [row for row in _all(ledger_db, payload_claims_table) if row.sha256 == ref and row.state == "SEALED"]
+            assert sorted(row.holder_id for row in claims) == sorted(f"{name}-{attempt}" for name in names)
+            assert list(store.binding.root.rglob(".*.tmp")) == []
+
+    def test_a_commit_taken_for_a_rollback_is_found_by_the_read_under_the_lock(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        store, token = _leader(ledger_db, tmp_path)
+        refs = [store.store(payload) for payload in (b"unknown one", b"unknown two", b"unknown three")]
+        for index, ref in enumerate(refs):
+            _publish(store, token, ref, f"first-{index}")
+        attempts = _attempts(ledger_db)
+        # What a read that could not yet see the commit leaves behind: staged, with no transaction to ask.
+        entries = [store._ledger.staging.find(_seal(store, ref).attempt_id) for ref in refs]
+        for entry in entries:
+            assert entry is not None
+            entry.registered, entry.pending = False, None
+        publications = [_prepare(store, ref, f"second-{index}") for index, ref in enumerate(refs)]
+        with _leading(store, token) as conn:
+            for publication in publications:
+                publication.publish_on(conn)
+        assert _attempts(ledger_db) == attempts
+        assert all(entry is not None and entry.registered for entry in entries)
+        for ref in refs:
+            assert seal_ids(ledger_db, ref) == [_seal(store, ref).attempt_id]
 
     def test_a_member_seal_staged_before_a_takeover_is_refused_everywhere(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         _, writer, member = _writers(ledger_db, tmp_path)
@@ -1215,7 +1382,10 @@ def test_statement_lock_order_is_the_two_phase_order() -> None:
     """The rendered OF list is the order PostgreSQL locks in. The PostgreSQL suite measures that it does."""
     from sqlalchemy.dialects import postgresql
 
-    rendered = {kind: str(statement.compile(dialect=postgresql.dialect())) for kind, statement in inline._LOCKS.items()}
+    rendered = {
+        kind: str(statement.compile(dialect=postgresql.dialect()))
+        for kind, statement in ((kind, inline._locks(kind)) for kind in ("leader", "member", "item"))
+    }
     assert rendered["leader"].endswith("FOR UPDATE OF run_coordination, run_workers, runs, payload_holders")
     assert rendered["member"].endswith("FOR UPDATE OF run_workers, payload_holders")
     assert rendered["item"].endswith("FOR UPDATE OF run_workers, token_work_items, payload_holders")
