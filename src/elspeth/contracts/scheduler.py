@@ -55,12 +55,15 @@ FINISHED_IN_CLAIM_PAIRS = frozenset(
         (TerminalOutcome.FAILURE, TerminalPath.UNROUTED),
     }
 )
-FOLLOWER_RESULT_PAIRS = FINISHED_IN_CLAIM_PAIRS | frozenset(
+# A parent whose children committed with its outcome. Its claim's close creates
+# their work items, so the outcome does not finish the claim.
+CHILDREN_OWED_PAIRS = frozenset(
     {
         (TerminalOutcome.TRANSIENT, TerminalPath.FORK_PARENT),
         (TerminalOutcome.TRANSIENT, TerminalPath.EXPAND_PARENT),
     }
 )
+FOLLOWER_RESULT_PAIRS = FINISHED_IN_CLAIM_PAIRS | CHILDREN_OWED_PAIRS
 
 
 @dataclass(frozen=True, slots=True)

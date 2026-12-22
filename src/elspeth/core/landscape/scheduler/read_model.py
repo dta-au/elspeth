@@ -18,7 +18,13 @@ from sqlalchemy.engine import RowMapping
 
 from elspeth.contracts.enums import TerminalOutcome
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.scheduler import FOLLOWER_RESULT_PAIRS, FollowerResultFact, SchedulerEventType, TokenWorkStatus
+from elspeth.contracts.scheduler import (
+    CHILDREN_OWED_PAIRS,
+    FOLLOWER_RESULT_PAIRS,
+    FollowerResultFact,
+    SchedulerEventType,
+    TokenWorkStatus,
+)
 from elspeth.core.canonical import canonical_json
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.database import Tier1Engine, _maybe_serialize_shared_connection
@@ -368,11 +374,12 @@ class SchedulerReadModel:
                     raise AuditIntegrityError(f"Unproven follower disposition for token {row.token_id!r} in run {run_id!r}.")
                 previous_seq = row.seq
                 if row.context_json == "{}" and row.event_type == SchedulerEventType.MARK_FAILED:
-                    # An exception decided nothing. A later outcome belongs to
-                    # a different attempt only after a proven leader requeue.
+                    # An exception decided nothing, or left a parent whose
+                    # children have no work items. Any other outcome belongs to
+                    # a different attempt, only after a proven leader requeue.
                     if row.to_status != TokenWorkStatus.FAILED:
                         raise AuditIntegrityError(f"Inconsistent follower failure for token {row.token_id!r} in run {run_id!r}.")
-                    if row.outcome is None and row.retry_id is None:
+                    if row.retry_id is None and (row.outcome is None or (row.outcome, row.path) in CHILDREN_OWED_PAIRS):
                         continue
                     if (
                         row.retry_role != "leader"

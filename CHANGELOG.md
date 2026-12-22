@@ -572,6 +572,10 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - A run that ended on an error while a failed branch was failing its enclosing groups can now be resumed; resume could
   refuse it with "already marked lost". Only losses that were committed before the error are kept, as after a process
   that died at that point. 0.8.20 could not resume some runs stopped at this point either.
+- A run that ended on an error after a row was split into several rows, but before the new rows were queued, can now be
+  resumed; 0.8.20 also refused it. Resume queues the recorded rows once. A transform that returned several rows is
+  not called again. For a fork, the gate and any transform before it in the same claim can run again, as after a process
+  that died at that point.
 - When a run or resume ends with failures or is interrupted, the command line counts the rows whose transform failed
   by step and reason, and lists at most five of them with source position, step and reason in plain words. JSON output
   has the counts in `rows_not_completed_by_reason`, the list in `rows_not_completed` and the total in

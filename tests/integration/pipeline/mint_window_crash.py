@@ -28,6 +28,8 @@ from __future__ import annotations
 import json
 import multiprocessing
 import os
+from collections import Counter
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -38,18 +40,23 @@ from sqlalchemy import select
 from typer.testing import CliRunner
 
 from elspeth.cli import app
-from elspeth.contracts import RunStatus
+from elspeth.contracts import NodeStateStatus, PipelineRow, RunStatus
 from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.core.landscape.data_flow.tokens import RowTokenRepository
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.scheduler.leases import SchedulerLeaseRepository
 from elspeth.core.landscape.schema import (
+    node_states_table,
+    nodes_table,
     runs_table,
     token_outcomes_table,
     token_parents_table,
     token_work_items_table,
     tokens_table,
 )
+from elspeth.plugins.infrastructure.results import TransformResult
+from elspeth.plugins.transforms.json_explode import JSONExplode
+from elspeth.plugins.transforms.value_transform import ValueTransform
 from tests.fixtures.landscape import expire_leader_seat, expire_lease
 
 _CSV = "id,category,amount\n1,a,10\n2,a,20\n3,b,5\n4,b,7\n"
@@ -85,6 +92,23 @@ def _fork_pipeline() -> dict[str, Any]:
         ],
         "coalesce": [{"name": "merge_results", "branches": ["path_a", "path_b"], "policy": "require_all", "merge": "nested"}],
     }
+
+
+def _fork_after_transform_pipeline() -> dict[str, Any]:
+    """The fork with a transform before its gate, so one claim runs both."""
+    pipeline = _fork_pipeline()
+    pipeline["gates"][0]["input"] = "marked"
+    pipeline["transforms"] = [
+        {
+            "name": "mark",
+            "plugin": "value_transform",
+            "input": "agg_out",
+            "on_success": "marked",
+            "on_error": "discard",
+            "options": {"schema": {"mode": "observed"}, "operations": [{"target": "sum", "expression": "row['sum'] + 0"}]},
+        }
+    ]
+    return pipeline
 
 
 def _scope_pipeline() -> dict[str, Any]:
@@ -165,9 +189,13 @@ class MintWindow:
 # json_explode expand is call 3. assert_crash_image checks the aim.
 WINDOWS: dict[str, MintWindow] = {
     "fork": MintWindow("fork_token", "fork", 1, 2, TokenWorkStatus.LEASED.value, 12, _FORK_ROWS),
+    "fork-after-transform": MintWindow("fork_token", "fork-after-transform", 1, 2, TokenWorkStatus.LEASED.value, 12, _FORK_ROWS),
     "expand": MintWindow("expand_token", "scope", 3, 2, TokenWorkStatus.LEASED.value, 12, _SCOPE_ROWS),
     "collect": MintWindow("collect_tokens", "scope", 1, 1, TokenWorkStatus.BLOCKED.value, 12, _SCOPE_ROWS),
 }
+
+
+_PIPELINES = {"fork": _fork_pipeline, "fork-after-transform": _fork_after_transform_pipeline, "scope": _scope_pipeline}
 
 
 def write_settings(tmp_path: Path, pipeline: str, db_url: str) -> Path:
@@ -186,7 +214,7 @@ def write_settings(tmp_path: Path, pipeline: str, db_url: str) -> Path:
                 },
             }
         },
-        **(_fork_pipeline() if pipeline == "fork" else _scope_pipeline()),
+        **_PIPELINES[pipeline](),
         "sinks": {
             "out": {
                 "plugin": "json",
@@ -209,7 +237,21 @@ _MINT_VERBS: dict[str, Any] = {
 }
 
 
-def _die_after_mint_child(settings: str, verb: str, call: int) -> None:
+def _log_transform_calls(patch: pytest.MonkeyPatch, log: Path) -> None:
+    """Append every transform call and its row to ``log``, so that a killed process leaves its calls behind."""
+    for plugin in (ValueTransform, JSONExplode):
+
+        def process(
+            self: Any, row: PipelineRow, ctx: Any, *, name: str = plugin.name, original: Callable[..., Any] = plugin.process
+        ) -> TransformResult:
+            with log.open("a", encoding="utf-8") as calls:
+                calls.write(f"{name} {json.dumps(row.to_dict(), sort_keys=True)}\n")
+            return original(self, row, ctx)
+
+        patch.setattr(plugin, "process", process)
+
+
+def _die_after_mint_child(settings: str, verb: str, call: int, log: str | None = None) -> None:
     """Spawned child: a real run whose process dies (no ceremony) right after the ``call``-th ``verb`` commits."""
     original = _MINT_VERBS[verb]
     calls = [0]
@@ -221,7 +263,10 @@ def _die_after_mint_child(settings: str, verb: str, call: int) -> None:
             os._exit(137)
         return committed
 
-    pytest.MonkeyPatch().setattr(RowTokenRepository, verb, mint_then_die)
+    patch = pytest.MonkeyPatch()
+    patch.setattr(RowTokenRepository, verb, mint_then_die)
+    if log is not None:
+        _log_transform_calls(patch, Path(log))
     app(["run", "-s", settings, "--execute"], standalone_mode=False)
     os._exit(0)
 
@@ -295,10 +340,12 @@ def _rows(path: Path) -> list[dict[str, Any]]:
     return sorted((json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()), key=json.dumps)
 
 
-def _die_after_mint(tmp_path: Path, window: MintWindow, db_url: str) -> Path:
+def _die_after_mint(tmp_path: Path, window: MintWindow, db_url: str, log: Path | None = None) -> Path:
     """Write the window's settings and run them in a child that dies right after the aimed mint commits."""
     settings = write_settings(tmp_path, window.pipeline, db_url)
-    child = multiprocessing.get_context("spawn").Process(target=_die_after_mint_child, args=(str(settings), window.verb, window.call))
+    child = multiprocessing.get_context("spawn").Process(
+        target=_die_after_mint_child, args=(str(settings), window.verb, window.call, None if log is None else str(log))
+    )
     child.start()
     child.join(timeout=300)
     assert child.exitcode == 137, f"the run did not die after {window.verb} #{window.call}: exit {child.exitcode}"
@@ -338,14 +385,46 @@ def _resume_to_the_clean_image(db: LandscapeDB, tmp_path: Path, settings: Path, 
     assert _rows(tmp_path / "out" / "out.jsonl") == sorted(window.clean_rows, key=json.dumps)
 
 
-def scenario_mint_window_death_resumes_to_the_clean_image(tmp_path: Path, *, window_name: str, db_url: str) -> None:
+def scenario_mint_window_death_resumes_to_the_clean_image(
+    tmp_path: Path, *, window_name: str, db_url: str, log: Path | None = None
+) -> None:
     window = WINDOWS[window_name]
-    settings = _die_after_mint(tmp_path, window, db_url)
+    settings = _die_after_mint(tmp_path, window, db_url, log)
 
     db = LandscapeDB.from_url(db_url, create_tables=False)
     try:
         image = assert_crash_image(db, window)
         _lapse_dead_run(db, image.run_id)
+        _resume_to_the_clean_image(db, tmp_path, settings, window, image)
+    finally:
+        db.close()
+
+
+def scenario_error_after_mint_resumes_to_the_clean_image(tmp_path: Path, *, window_name: str, db_url: str) -> None:
+    """The run ends on an error in the same window: the live drain marks the claimed producer FAILED before it exits."""
+    window = WINDOWS[window_name]
+    settings = write_settings(tmp_path, window.pipeline, db_url)
+    mint = _MINT_VERBS[window.verb]
+    calls = [0]
+
+    def mint_then_fail(self: RowTokenRepository, *args: Any, **kwargs: Any) -> Any:
+        committed = mint(self, *args, **kwargs)
+        calls[0] += 1
+        if calls[0] == window.call:
+            raise RuntimeError("injected error after the mint committed")
+        return committed
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(RowTokenRepository, window.verb, mint_then_fail)
+        ended = CliRunner().invoke(app, ["run", "-s", str(settings), "--execute"])
+    assert ended.exit_code != 0 and "injected error after the mint committed" in ended.output, ended.output
+
+    producer_status = window.producer_status
+    if producer_status == TokenWorkStatus.LEASED.value:
+        producer_status = TokenWorkStatus.FAILED.value
+    db = LandscapeDB.from_url(db_url, create_tables=False)
+    try:
+        image = assert_crash_image(db, replace(window, producer_status=producer_status))
         _resume_to_the_clean_image(db, tmp_path, settings, window, image)
     finally:
         db.close()
@@ -416,3 +495,68 @@ def scenario_resume_death_after_lease_recovery_resumes_to_the_clean_image(tmp_pa
         _resume_to_the_clean_image(db, tmp_path, settings, window, image)
     finally:
         db.close()
+
+
+def _final_record(db_url: str) -> tuple[Counter[tuple[str, ...]], Counter[tuple[str, ...]]]:
+    """Every outcome and every node execution of the finished run, without its generated ids."""
+    db = LandscapeDB.from_url(db_url, create_tables=False)
+    try:
+        with db.connection() as conn:
+            outcomes = conn.execute(select(token_outcomes_table.c.outcome, token_outcomes_table.c.path, token_outcomes_table.c.completed))
+            states = conn.execute(
+                select(
+                    nodes_table.c.plugin_name, node_states_table.c.step_index, node_states_table.c.status, node_states_table.c.attempt
+                ).join(
+                    nodes_table,
+                    (nodes_table.c.run_id == node_states_table.c.run_id) & (nodes_table.c.node_id == node_states_table.c.node_id),
+                )
+            )
+            return (
+                Counter(tuple(str(value) for value in row) for row in outcomes),
+                Counter(tuple(str(value) for value in row) for row in states),
+            )
+    finally:
+        db.close()
+
+
+def scenario_an_error_and_a_death_make_the_same_calls(tmp_path: Path, *, window_name: str, db_urls: Mapping[str, str]) -> None:
+    """The two ways to lose a claim after its mint cost the same transform calls and leave the same record.
+
+    ``db_urls`` names one database each for ``clean``, ``death`` and ``error``.
+    """
+    window = WINDOWS[window_name]
+    logs = {kind: tmp_path / f"{kind}.log" for kind in db_urls}
+    for kind in db_urls:
+        (tmp_path / kind).mkdir()
+    with pytest.MonkeyPatch.context() as patch:
+        _log_transform_calls(patch, logs["clean"])
+        settings = write_settings(tmp_path / "clean", window.pipeline, db_urls["clean"])
+        clean = CliRunner().invoke(app, ["run", "-s", str(settings), "--execute"])
+        assert clean.exit_code == 0, clean.output
+    with pytest.MonkeyPatch.context() as patch:
+        _log_transform_calls(patch, logs["death"])
+        scenario_mint_window_death_resumes_to_the_clean_image(
+            tmp_path / "death", window_name=window_name, db_url=db_urls["death"], log=logs["death"]
+        )
+    with pytest.MonkeyPatch.context() as patch:
+        _log_transform_calls(patch, logs["error"])
+        scenario_error_after_mint_resumes_to_the_clean_image(tmp_path / "error", window_name=window_name, db_url=db_urls["error"])
+
+    calls = {kind: Counter(log.read_text(encoding="utf-8").splitlines()) if log.exists() else Counter() for kind, log in logs.items()}
+    records = {kind: _final_record(url) for kind, url in db_urls.items()}
+    assert calls["error"] == calls["death"]
+    assert records["error"][0] == records["death"][0]
+    # The interrupted attempt of the forking gate is the one difference: an error records it as
+    # failed, and a dead process leaves it open. The expansion's transform had already completed.
+    interrupted = {kind: records[kind][1] - records[other][1] for kind, other in (("error", "death"), ("death", "error"))}
+    if window.verb == "fork_token":
+        [(plugin, step, status, attempt)] = interrupted["error"].elements()
+        assert (plugin, status, attempt) == ("config_gate:fork_gate", NodeStateStatus.FAILED.value, "0")
+        assert list(interrupted["death"].elements()) == [(plugin, step, NodeStateStatus.OPEN.value, attempt)]
+    else:
+        assert interrupted == {"error": Counter(), "death": Counter()}
+    assert records["error"][0] == records["clean"][0]
+    # Only a transform that ran before the fork in the same claim is called again, and only for that row.
+    repeated = calls["error"] - calls["clean"]
+    assert repeated.total() == (1 if window_name == "fork-after-transform" else 0), repeated
+    assert calls["clean"] - calls["error"] == Counter()

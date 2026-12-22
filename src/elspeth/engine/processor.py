@@ -5648,23 +5648,35 @@ class RowProcessor:
     # / _handle_transform_error_status directly. Every other handler in the family
     # is engine-internal.
 
-    def _result_recorded_by_lost_claim(self, token: TokenInfo, ctx: PluginContext) -> RowResult | None:
-        """The final result a lost claim recorded for this token, or None to run it.
+    def _result_recorded_by_lost_claim(
+        self,
+        token: TokenInfo,
+        ctx: PluginContext,
+        *,
+        coalesce_name: CoalesceName | None,
+        row_union_name: RowUnionName | None,
+    ) -> tuple[RowResult | tuple[RowResult, ...], list[WorkItem]] | None:
+        """The result and child work a lost claim recorded for this token, or None to run it.
 
         A claim records a finished row's outcome, and any member loss with it,
         before the claim itself closes. A worker that died in between leaves
         the item to be reclaimed although nothing is left to run: the re-claim
         closes the item with the recorded result. Its loss, if any, is already
-        in the ledger for the intake to replay. A fork or expansion parent is
-        not finished by its outcome, so it runs again and reconciles its
-        committed children.
+        in the ledger for the intake to replay. An expansion committed its
+        children's rows, so the re-claim queues those children and calls no
+        plugin. A fork committed no rows of its own, so the claim runs again
+        and matches the fork to its committed children.
         """
         if ctx.work_item is None or ctx.work_item.attempt <= 1:
             return None
         recorded = self._data_flow.get_token_outcome(token.token_id)
-        if recorded is None or not recorded.completed or (recorded.outcome, recorded.path) not in FINISHED_IN_CLAIM_PAIRS:
+        if recorded is None or not recorded.completed:
             return None
-        return RowResult(token=token, final_data=token.row_data, outcome=recorded.outcome, path=recorded.path)
+        if recorded.path is TerminalPath.EXPAND_PARENT:
+            return self._token_traversal.finish_committed_expansion(token, ctx, coalesce_name=coalesce_name, row_union_name=row_union_name)
+        if (recorded.outcome, recorded.path) not in FINISHED_IN_CLAIM_PAIRS:
+            return None
+        return RowResult(token=token, final_data=token.row_data, outcome=recorded.outcome, path=recorded.path), []
 
     def _process_single_token(
         self,
@@ -5680,9 +5692,9 @@ class RowProcessor:
         *,
         attempt_offset: int,
     ) -> tuple[RowResult | tuple[RowResult, ...] | None, list[WorkItem]]:
-        decided = self._result_recorded_by_lost_claim(token, ctx)
-        if decided is not None:
-            return decided, []
+        recorded = self._result_recorded_by_lost_claim(token, ctx, coalesce_name=coalesce_name, row_union_name=row_union_name)
+        if recorded is not None:
+            return recorded
         return self._token_traversal.process_single_token(
             token,
             ctx,

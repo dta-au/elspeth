@@ -396,6 +396,12 @@ class DataFlowRepository:
             verdict=verdict,
         )
 
+    def read_committed_expansion(
+        self, parent_ref: TokenRef, *, member_token: WorkerMembershipToken, work_item: TokenWorkItem
+    ) -> tuple[list[PipelineRow], int]:
+        """The rows and the step of an expansion that a lost claim committed."""
+        return self.tokens.read_committed_expansion(parent_ref, member_token=member_token, work_item=work_item)
+
     def record_empty_expansion(self, parent_ref: TokenRef, *, member_token: WorkerMembershipToken) -> str:
         """Mint the durable member_count=0 group record for a zero-row expansion."""
         return self.tokens.record_empty_expansion(parent_ref, member_token=member_token)

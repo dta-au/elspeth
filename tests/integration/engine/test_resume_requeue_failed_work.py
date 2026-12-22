@@ -12,6 +12,9 @@ outcome. The live drain keeps that disposition; resume re-drives the row:
   claim's recorded node_state attempts;
 - the predicate is the one ``complete_run`` refuses on (``completed == 1``):
   a token holding only a non-completed outcome (BUFFERED) is undecided;
+- a parent whose expansion committed before its claim failed still owes its
+  children their work items: it is requeued and finished from its record, and
+  no transform is called again;
 - an undecided item whose payload was purged, or whose token a group-loss
   record names, is refused (Tier-1) rather than re-driven.
 
@@ -33,12 +36,19 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import insert, select, update
 
-from elspeth.contracts import RunStatus
+from elspeth.contracts import RunStatus, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError
-from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkStatus
+from elspeth.contracts.scheduler import FollowerResultFact, SchedulerEventType, TokenWorkStatus
 from elspeth.contracts.tier_registry import FrameworkBugError
 from elspeth.core.landscape.scheduler.payload_codec import scrubbed_row_payload_json
-from elspeth.core.landscape.schema import group_losses_table, scheduler_events_table, token_outcomes_table, token_work_items_table
+from elspeth.core.landscape.schema import (
+    group_losses_table,
+    scheduler_events_table,
+    token_outcomes_table,
+    token_parents_table,
+    token_work_items_table,
+    tokens_table,
+)
 from elspeth.engine.clock import MockClock
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.results import TransformResult
@@ -46,6 +56,7 @@ from tests.integration.engine.test_follower_retry_and_reclaim import (
     _OK,
     _TRANSIENT,
     _begin_run,
+    _expansion_run,
     _Run,
     _ScriptedTransform,
 )
@@ -220,6 +231,137 @@ def scenario_token_holding_only_a_buffered_outcome_is_undecided(tmp_path: Path, 
         run.factory.run_lifecycle.complete_run(RunStatus.COMPLETED, coordination_token=run.leader)
     assert run.factory.scheduler.leases.requeue_undecided_failed_work(coordination_token=run.leader) == 1
     assert run.work_items() == [(TokenWorkStatus.READY.value, 2, None, None)]
+
+
+# ---------------------------------------------------------------------------
+# An expansion that committed before its claim failed: finished once, from its record
+# ---------------------------------------------------------------------------
+
+
+_EXPANSION_CUTS = ("before-children", "after-children", "as-claim-closes")
+
+
+def _fail_expanding_claim(run: _Run, processor: Any, ctx: Any, *, cut: str, rotate: bool = False) -> None:
+    """Drain with an error at ``cut``. ``rotate`` hands the claim to another worker while this one fails."""
+    error = FrameworkBugError(f"error {cut}")
+    expand = processor._token_manager.expand_token
+    mark_failed = processor._scheduler.mark_failed
+
+    def expand_then_fail(**kwargs: Any) -> Any:
+        if cut == "before-children":
+            raise error
+        expand(**kwargs)
+        raise error
+
+    def fail_close(**_kwargs: Any) -> Any:
+        raise error
+
+    def lose_the_claim(**kwargs: Any) -> Any:
+        run.rotate(run.run_id)
+        return mark_failed(**kwargs)
+
+    with pytest.MonkeyPatch.context() as patch, pytest.raises(FrameworkBugError) as caught:
+        if cut == "as-claim-closes":
+            patch.setattr(processor._scheduler, "mark_terminal_with_ready_children", fail_close)
+        else:
+            patch.setattr(processor._token_manager, "expand_token", expand_then_fail)
+        if rotate:
+            patch.setattr(processor._scheduler, "mark_failed", lose_the_claim)
+        processor.drain_follower_ready_work(ctx)
+    assert caught.value is error
+
+
+def _count_calls(run: _Run, patch: pytest.MonkeyPatch) -> dict[str, int]:
+    calls = {"start": 0, "expand": 0, "leaf": 0}
+    for name, transform in zip(calls, run.transforms, strict=True):
+
+        def counted(row: Any, ctx: Any, *, name: str = name, process: Any = transform.process) -> TransformResult:
+            calls[name] += 1
+            return process(row, ctx)
+
+        patch.setattr(transform, "process", counted)
+    return calls
+
+
+def _assert_expansion_finished_once(run: _Run, results: list[Any]) -> None:
+    parent, *children = results
+    assert parent.token.token_id == run.token_id and parent.path is TerminalPath.EXPAND_PARENT
+    lines = {child.token.token_id: child.final_data["line"] for child in children}
+    with run.db.connection() as conn:
+        ordered = conn.execute(
+            select(token_parents_table.c.token_id)
+            .where(token_parents_table.c.run_id == run.run_id, token_parents_table.c.parent_token_id == run.token_id)
+            .order_by(token_parents_table.c.ordinal)
+        ).scalars()
+        # Work is claimed in no fixed order among siblings; each keeps its recorded place and row.
+        assert [lines[token_id] for token_id in ordered] == ["one", "two"]
+        minted = conn.execute(select(tokens_table.c.token_id).where(tokens_table.c.run_id == run.run_id)).scalars().all()
+    assert sorted(minted) == sorted([run.token_id, *(child.token.token_id for child in children)])
+    assert run.outcomes() == [("transient", "expand_parent", True)]
+    assert run.work_items()[0][0] == TokenWorkStatus.TERMINAL.value
+    assert run.node_states(run.transforms[1])[-1][1] == "completed"
+    assert list(run.cold_scheduler().reads.follower_results(run_id=run.run_id)) == [
+        FollowerResultFact(TerminalOutcome.TRANSIENT, TerminalPath.EXPAND_PARENT)
+    ]
+
+
+@pytest.mark.parametrize("cut", _EXPANSION_CUTS)
+def test_an_error_around_a_committed_expansion_is_finished_once(tmp_path: Path, cut: str) -> None:
+    scenario_error_around_a_committed_expansion(tmp_path, cut=cut, db_url=None)
+
+
+def scenario_error_around_a_committed_expansion(tmp_path: Path, *, cut: str, db_url: str | None) -> None:
+    run = _expansion_run(tmp_path, db_url=db_url)
+    committed = cut != "before-children"
+    with pytest.MonkeyPatch.context() as patch:
+        calls = _count_calls(run, patch)
+        follower, ctx = run.follower()
+        ready_payload = _payload(run)
+        _fail_expanding_claim(run, follower._processor, ctx, cut=cut)
+
+        assert run.outcomes() == ([("transient", "expand_parent", True)] if committed else [])
+        # An error in the closing transaction leaves the claim leased, as a process death does.
+        still_leased = cut == "as-claim-closes"
+        left = TokenWorkStatus.LEASED if still_leased else TokenWorkStatus.FAILED
+        assert run.work_items() == [(left.value, 1, None, None)]
+        assert _payload(run) == ready_payload
+        assert list(run.cold_scheduler().reads.follower_results(run_id=run.run_id)) == []
+        with pytest.raises(OrchestrationInvariantError):
+            run.factory.run_lifecycle.complete_run(RunStatus.COMPLETED, coordination_token=run.leader)
+
+        # The resumed worker meets a second error before the run is finished.
+        if still_leased:
+            run.rotate(run.run_id)
+        requeued = run.cold_scheduler().leases.requeue_undecided_failed_work(coordination_token=run.leader)
+        assert requeued == (0 if still_leased else 1)
+        second, second_ctx = run.follower("worker:second")
+        _fail_expanding_claim(run, second._processor, second_ctx, cut="after-children")
+        assert run.work_items() == [(TokenWorkStatus.FAILED.value, 2, None, None)]
+
+        assert run.cold_scheduler().leases.requeue_undecided_failed_work(coordination_token=run.leader) == 1
+        third, third_ctx = run.follower("worker:third")
+        _assert_expansion_finished_once(run, third._processor.drain_follower_ready_work(third_ctx))
+        assert run.cold_scheduler().leases.requeue_undecided_failed_work(coordination_token=run.leader) == 0
+    claims_that_expanded = 1 if committed else 2
+    assert calls == {"start": claims_that_expanded, "expand": claims_that_expanded, "leaf": 2}
+
+
+def test_a_worker_that_takes_over_a_failing_claim_finishes_its_expansion_once(tmp_path: Path) -> None:
+    scenario_takeover_of_a_failing_expansion(tmp_path, db_url=None)
+
+
+def scenario_takeover_of_a_failing_expansion(tmp_path: Path, *, db_url: str | None) -> None:
+    run = _expansion_run(tmp_path, db_url=db_url)
+    with pytest.MonkeyPatch.context() as patch:
+        calls = _count_calls(run, patch)
+        follower, ctx = run.follower()
+        _fail_expanding_claim(run, follower._processor, ctx, cut="after-children", rotate=True)
+        # The failing worker no longer held the claim, so it did not mark the item FAILED.
+        assert run.work_items() == [(TokenWorkStatus.READY.value, 2, None, None)]
+        assert run.cold_scheduler().leases.requeue_undecided_failed_work(coordination_token=run.leader) == 0
+        other, other_ctx = run.follower("worker:replacement")
+        _assert_expansion_finished_once(run, other._processor.drain_follower_ready_work(other_ctx))
+    assert calls == {"start": 1, "expand": 1, "leaf": 2}
 
 
 # ---------------------------------------------------------------------------

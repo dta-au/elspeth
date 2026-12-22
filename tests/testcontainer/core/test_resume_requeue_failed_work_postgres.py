@@ -18,6 +18,8 @@ import pytest
 from tests.helpers.postgres_target import postgres_test_target
 from tests.integration.engine.test_resume_requeue_failed_work import (
     scenario_decided_failed_item_is_not_requeued,
+    scenario_error_around_a_committed_expansion,
+    scenario_takeover_of_a_failing_expansion,
     scenario_token_holding_only_a_buffered_outcome_is_undecided,
     scenario_undecided_failed_item_is_requeued_and_redriven,
     scenario_undecided_item_named_by_a_group_loss_is_refused,
@@ -57,6 +59,15 @@ def test_undecided_item_with_purged_payload_is_refused_on_postgres(run_root: Pat
 
 def test_undecided_item_named_by_a_group_loss_is_refused_on_postgres(run_root: Path, postgres_url: str) -> None:
     scenario_undecided_item_named_by_a_group_loss_is_refused(run_root, db_url=postgres_url)
+
+
+@pytest.mark.parametrize("cut", ["before-children", "after-children", "as-claim-closes"])
+def test_an_error_around_a_committed_expansion_is_finished_once_on_postgres(run_root: Path, postgres_url: str, cut: str) -> None:
+    scenario_error_around_a_committed_expansion(run_root, cut=cut, db_url=postgres_url)
+
+
+def test_a_takeover_of_a_failing_expansion_finishes_it_once_on_postgres(run_root: Path, postgres_url: str) -> None:
+    scenario_takeover_of_a_failing_expansion(run_root, db_url=postgres_url)
 
 
 def test_a_store_made_before_the_requeue_event_fold_is_refused_on_postgres() -> None:

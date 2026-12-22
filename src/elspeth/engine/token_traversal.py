@@ -20,13 +20,14 @@ here and are re-exported from ``processor.py`` for callers that import them ther
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from elspeth.contracts import RowResult, TokenInfo, TransformProtocol, TransformResult
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.enums import RoutingKind, TerminalOutcome, TerminalPath
-from elspeth.contracts.errors import MaxRetriesExceeded, OrchestrationInvariantError
+from elspeth.contracts.errors import AuditIntegrityError, MaxRetriesExceeded, OrchestrationInvariantError
 from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecisionRef
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.results import FailureInfo
@@ -40,6 +41,7 @@ from elspeth.engine.scheduler_drain import ClaimProgress, UnstartedWorkInterrupt
 from elspeth.engine.work_items import WorkItem
 
 if TYPE_CHECKING:
+    from elspeth.contracts.schema_contract import PipelineRow
     from elspeth.engine.executors import GateOutcome
     from elspeth.engine.processor import RowProcessor
 
@@ -323,74 +325,70 @@ class TokenTraversalEngine:
                 # runtime (TransformSettings requires it).
                 return self.handle_transform_error_status(refusal, current_token, transform.on_error, child_items, ctx=ctx)
 
-            # Deaggregation: create child tokens for each output row
-            # NOTE: Parent EXPANDED outcome is recorded atomically in expand_token()
-            # Contract consistency is enforced by TransformResult.success_multi()
-            output_contract = transform_result.rows[0].contract
-            child_tokens, _expand_group_id = self._processor._token_manager.expand_token(
-                parent_token=current_token,
-                expanded_rows=[r.to_dict() for r in transform_result.rows],
-                output_contract=output_contract,
+            return self._mint_expansion(
+                transform_result.rows,
+                current_token,
+                ctx=ctx,
                 node_id=node_id,
-                member_token=ctx.require_member_token(),
-                work_item=ctx.require_work_item(),
+                child_items=child_items,
+                coalesce_name=coalesce_name,
+                row_union_name=row_union_name,
+                on_success_sink=updated_sink,
             )
 
-            # A declared scope opener's children are bound members of an
-            # EXPAND group that closes at a collector (spec §3): they carry
-            # the collector CURSOR and nothing else — inside the scope the
-            # collector is the innermost barrier, and the enclosing
-            # coalesce/row_union cursor (if any) is re-derived from the
-            # remaining lineage when the collector releases
-            # (RowProcessor._released_collector_cursor). An unbound expansion
-            # keeps today's shape exactly.
-            bound_collector: CollectorName | None = None
-            if node_id in self._processor._opener_binding_by_node_id:
-                opener_binding = self._processor._opener_binding_by_node_id[node_id]
-                if opener_binding.closer_kind is CloserKind.COLLECTOR:
-                    bound_collector = CollectorName(opener_binding.closer_name)
-            if bound_collector is not None:
-                for child_token in child_tokens:
-                    child_items.append(
-                        self._processor._work_items.create_continuation(
-                            token=child_token,
-                            current_node_id=node_id,
-                            collector_name=bound_collector,
-                            on_success_sink=updated_sink,
-                        )
-                    )
-                return _TransformTerminal(
-                    result=RowResult(
-                        token=current_token,
-                        final_data=current_token.row_data,
-                        outcome=TerminalOutcome.TRANSIENT,
-                        path=TerminalPath.EXPAND_PARENT,
-                    )
-                )
+        # 5. Single row success — continue to next node
+        # (current_token already updated by _execute_transform_with_retry)
+        return _TransformContinue(updated_token=current_token, updated_sink=updated_sink)
 
-            # Queue each child for continued processing.
-            # Pass updated_sink so terminal children inherit the
-            # expanding transform's sink instead of defaulting to source_on_success.
-            # Children born during a re-drive get fresh token_ids with no prior node_states,
-            # so they use the default resume_attempt_offset=0 / resume_checkpoint_id=None.
-            # Expansion only appends an EXPAND frame, so every child inherits
-            # the parent's fork-branch membership and pending barrier.
-            on_branch = current_token.branch_name is not None
-            child_coalesce_name = coalesce_name if on_branch else None
-            child_row_union_name = row_union_name if on_branch else None
+    def _mint_expansion(
+        self,
+        rows: Sequence[PipelineRow],
+        current_token: TokenInfo,
+        *,
+        ctx: PluginContext,
+        node_id: NodeID,
+        child_items: list[WorkItem],
+        coalesce_name: CoalesceName | None,
+        row_union_name: RowUnionName | None,
+        on_success_sink: str,
+    ) -> _TransformTerminal:
+        """Commit an expansion's children, or match them to the ones a lost claim committed, and queue their work."""
+        # Deaggregation: create child tokens for each output row
+        # NOTE: Parent EXPANDED outcome is recorded atomically in expand_token()
+        # Contract consistency is enforced by TransformResult.success_multi()
+        output_contract = rows[0].contract
+        child_tokens, _expand_group_id = self._processor._token_manager.expand_token(
+            parent_token=current_token,
+            expanded_rows=[r.to_dict() for r in rows],
+            output_contract=output_contract,
+            node_id=node_id,
+            member_token=ctx.require_member_token(),
+            work_item=ctx.require_work_item(),
+        )
+
+        # A declared scope opener's children are bound members of an
+        # EXPAND group that closes at a collector (spec §3): they carry
+        # the collector CURSOR and nothing else — inside the scope the
+        # collector is the innermost barrier, and the enclosing
+        # coalesce/row_union cursor (if any) is re-derived from the
+        # remaining lineage when the collector releases
+        # (RowProcessor._released_collector_cursor). An unbound expansion
+        # keeps today's shape exactly.
+        bound_collector: CollectorName | None = None
+        if node_id in self._processor._opener_binding_by_node_id:
+            opener_binding = self._processor._opener_binding_by_node_id[node_id]
+            if opener_binding.closer_kind is CloserKind.COLLECTOR:
+                bound_collector = CollectorName(opener_binding.closer_name)
+        if bound_collector is not None:
             for child_token in child_tokens:
                 child_items.append(
                     self._processor._work_items.create_continuation(
                         token=child_token,
                         current_node_id=node_id,
-                        coalesce_name=child_coalesce_name,
-                        row_union_name=child_row_union_name,
-                        on_success_sink=updated_sink,
+                        collector_name=bound_collector,
+                        on_success_sink=on_success_sink,
                     )
                 )
-
-            # NOTE: Parent EXPANDED outcome is recorded atomically in expand_token()
-            # to eliminate crash window between child creation and outcome recording.
             return _TransformTerminal(
                 result=RowResult(
                     token=current_token,
@@ -400,9 +398,68 @@ class TokenTraversalEngine:
                 )
             )
 
-        # 5. Single row success — continue to next node
-        # (current_token already updated by _execute_transform_with_retry)
-        return _TransformContinue(updated_token=current_token, updated_sink=updated_sink)
+        # Queue each child for continued processing.
+        # Pass on_success_sink so terminal children inherit the
+        # expanding transform's sink instead of defaulting to source_on_success.
+        # Children born during a re-drive get fresh token_ids with no prior node_states,
+        # so they use the default resume_attempt_offset=0 / resume_checkpoint_id=None.
+        # Expansion only appends an EXPAND frame, so every child inherits
+        # the parent's fork-branch membership and pending barrier.
+        on_branch = current_token.branch_name is not None
+        child_coalesce_name = coalesce_name if on_branch else None
+        child_row_union_name = row_union_name if on_branch else None
+        for child_token in child_tokens:
+            child_items.append(
+                self._processor._work_items.create_continuation(
+                    token=child_token,
+                    current_node_id=node_id,
+                    coalesce_name=child_coalesce_name,
+                    row_union_name=child_row_union_name,
+                    on_success_sink=on_success_sink,
+                )
+            )
+
+        # NOTE: Parent EXPANDED outcome is recorded atomically in expand_token()
+        # to eliminate crash window between child creation and outcome recording.
+        return _TransformTerminal(
+            result=RowResult(
+                token=current_token,
+                final_data=current_token.row_data,
+                outcome=TerminalOutcome.TRANSIENT,
+                path=TerminalPath.EXPAND_PARENT,
+            )
+        )
+
+    def finish_committed_expansion(
+        self,
+        token: TokenInfo,
+        ctx: PluginContext,
+        *,
+        coalesce_name: CoalesceName | None,
+        row_union_name: RowUnionName | None,
+    ) -> tuple[RowResult | tuple[RowResult, ...], list[WorkItem]]:
+        """Queue the children a lost claim's expansion committed, from their recorded rows. No plugin is called."""
+        rows, step = self._processor._token_manager.read_committed_expansion(
+            token, member_token=ctx.require_member_token(), work_item=ctx.require_work_item()
+        )
+        node_id = next((node for node, at in self._processor._node_step_map.items() if at == step), None)
+        transform = None if node_id is None else self._processor._nav.resolve_plugin_for_node(node_id)
+        if node_id is None or transform is None or isinstance(transform, GateSettings) or transform.on_success is None:
+            raise AuditIntegrityError(
+                f"Expansion of token {token.token_id!r} is recorded at step {step}, which is no transform of this graph"
+            )
+        child_items: list[WorkItem] = []
+        minted = self._mint_expansion(
+            rows,
+            token,
+            ctx=ctx,
+            node_id=node_id,
+            child_items=child_items,
+            coalesce_name=coalesce_name,
+            row_union_name=row_union_name,
+            on_success_sink=transform.on_success,
+        )
+        return minted.result, child_items
 
     def handle_transform_error_status(
         self,
