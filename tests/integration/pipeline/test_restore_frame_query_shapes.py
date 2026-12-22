@@ -10,8 +10,8 @@ from itertools import product
 from pathlib import Path
 
 import pytest
-from sqlalchemy import Column, bindparam, event, insert, text
-from sqlalchemy.engine import ExecutionContext
+from sqlalchemy import Column, bindparam, event, insert, text, update
+from sqlalchemy.engine import Connection, ExecutionContext
 from sqlalchemy.sql.visitors import iterate
 
 from elspeth.contracts import NodeStateStatus, NodeType
@@ -428,6 +428,53 @@ def test_restore_frame_steps_per_group(
     record_property("restore_steps", json.dumps({"samples": samples, "ratios": ratios}))
     over = {name: ratio for name, ratio in ratios.items() if ratio > _MAX_STEPS_PER_GROUP_RATIO}
     assert not over, f"restore reads grow faster than the groups: {over=} {samples=}"
+
+
+def test_surviving_failures_do_not_rescan_settled_history(tmp_path: Path) -> None:
+    """The candidate walk stays linear when many failed groups survive the prune.
+
+    A failed group inside a collector region is a candidate on every resume.
+    Here half of the groups released and half failed at the closer.
+    """
+    small, large = 100, 800
+    steps_per_group: dict[int, float] = {}
+    for size in (small, large):
+        steps = 0
+
+        def tick() -> int:
+            nonlocal steps
+            steps += 1
+            return 0
+
+        def count_steps(conn: Connection, *_args: object) -> None:
+            driver = conn.connection.driver_connection
+            assert isinstance(driver, sqlite3.Connection)
+            driver.set_progress_handler(tick, 1)
+
+        with LandscapeDB.from_url(f"sqlite:///{tmp_path / f'surviving-{size}.db'}") as db:
+            _seed(db, size, all_released=True)
+            failed = [f"inner-{index}" for index in range(1, size, 2)]
+            with db.engine.begin() as conn:
+                conn.execute(
+                    update(node_states_table)
+                    .where(
+                        node_states_table.c.node_id == COALESCE_NODE_ID,
+                        node_states_table.c.token_id == bindparam("token"),
+                    )
+                    .values(status=NodeStateStatus.FAILED.value),
+                    [{"token": f"{RUN_ID}-{branch}-{index}"} for index in range(1, size, 2) for branch in _BRANCHES[1:]],
+                )
+            reads = RecorderFactory(db).barrier_restore
+            event.listen(db.engine, "before_cursor_execute", count_steps)
+            try:
+                walked = _candidates(reads, RUN_ID, COALESCE_NODE_ID)
+            finally:
+                event.remove(db.engine, "before_cursor_execute", count_steps)
+        assert walked == [("merge", group) for group in sorted(failed)]
+        steps_per_group[size] = steps / size
+
+    assert steps_per_group[small] > 0
+    assert steps_per_group[large] <= _MAX_STEPS_PER_GROUP_RATIO * steps_per_group[small], steps_per_group
 
 
 @pytest.mark.testcontainer

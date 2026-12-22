@@ -58,7 +58,7 @@ from elspeth.core.landscape.batch_lineage import batch_retry_lineage_ids, record
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.collector_group_failure_holds import RecordedCollectorGroupFailureHold, parse_collector_group_failure_hold
 from elspeth.core.landscape.data_flow.serialization import decode_recorded_json
-from elspeth.core.landscape.lineage_frames import load_lineage_frame
+from elspeth.core.landscape.lineage_frames import load_lineage_frame, load_member_keys
 from elspeth.core.landscape.model_loaders import TokenOutcomeLoader
 from elspeth.core.landscape.scheduler.collector_residual import read_collector_residual
 from elspeth.core.landscape.scheduler.group_losses import (
@@ -94,7 +94,6 @@ from elspeth.core.landscape.schema import (
 )
 
 _TOKEN_ID_CHUNK_SIZE = 500
-_FAILURE_CANDIDATE_BATCH_SIZE = 64
 
 
 def _branch_names(value: object) -> TypeGuard[list[str]]:
@@ -778,7 +777,7 @@ class BarrierRestoreReadModel:
             .distinct()
         )
         rows = self._ops.execute_fetchall(query)
-        return frozenset(row.member_key for row in rows)
+        return load_member_keys(rows, run_id=run_id, group_id=group_id)
 
     def get_group_member_ordinals(self, *, run_id: str, opener_token_id: str) -> dict[str, int]:
         """member token_id -> opener expansion ordinal (spec §5 flush order, decision 11).
@@ -1114,7 +1113,7 @@ class BarrierRestoreReadModel:
         check_group_lineage: Callable[[str], None],
         best_effort_by_opener: Mapping[str, str] | None = None,
     ) -> Iterator[tuple[str, str]]:
-        """Yield potential enclosing losses in bounded pages. Point reads prove the exact roster."""
+        """Yield potential enclosing losses in closer and group order. Point reads prove the exact roster."""
         failures = collector_group_failures_table
         coalesce_candidates = (
             select(group_losses_table.c.closer_name, group_losses_table.c.group_id)
@@ -1143,12 +1142,10 @@ class BarrierRestoreReadModel:
                 candidates = coalesce_candidates.union_all(recorded).subquery()
         else:
             candidates = coalesce_candidates.subquery()
-        key = tuple_(candidates.c.closer_name, candidates.c.group_id)
-        query = (
-            select(candidates.c.closer_name, candidates.c.group_id)
-            .order_by(candidates.c.closer_name, candidates.c.group_id)
-            .limit(_FAILURE_CANDIDATE_BATCH_SIZE)
-        )
+        # One read, never pages: each page would filter the settled history
+        # before its cursor again, so many surviving failures would make the
+        # walk quadratic. Only the two ids of a surviving group are held.
+        query = select(candidates.c.closer_name, candidates.c.group_id).order_by(candidates.c.closer_name, candidates.c.group_id)
         delivered: ColumnElement[bool] | None = None
         if enclosing_fork_closers:
             delivered = self._has_delivered_enclosing_loss(
@@ -1179,7 +1176,7 @@ class BarrierRestoreReadModel:
             invalid_lineage = self._has_invalid_group_member_lineage(
                 run_id=run_id, group_id=candidates.c.group_id, dialect_name=self._dialect_name
             )
-            # CASE gates the member scan on delivery, before the page limit.
+            # CASE gates the member scan on delivery.
             query = query.where(case((delivered, invalid_lineage), else_=True)).add_columns(delivered.label("delivered"))
         if coalesce_closer_nodes and fork_branch_closers:
             query = query.where(
@@ -1205,17 +1202,12 @@ class BarrierRestoreReadModel:
                 .correlate(candidates)
                 .exists()
             )
-        page = self._ops.execute_fetchall(query)
-        while page:
-            for row in page:
-                group_id = str(row.group_id)
-                if delivered is not None and row.delivered:
-                    check_group_lineage(group_id)
-                    raise AuditIntegrityError(f"SQL and Python member lineage checks disagree for group {group_id!r} in run {run_id!r}.")
-                yield str(row.closer_name), group_id
-            if len(page) < _FAILURE_CANDIDATE_BATCH_SIZE:
-                return
-            page = self._ops.execute_fetchall(query.where(key > (page[-1].closer_name, page[-1].group_id)))
+        for row in self._ops.execute_fetchall(query):
+            group_id = str(row.group_id)
+            if delivered is not None and row.delivered:
+                check_group_lineage(group_id)
+                raise AuditIntegrityError(f"SQL and Python member lineage checks disagree for group {group_id!r} in run {run_id!r}.")
+            yield str(row.closer_name), group_id
 
     @staticmethod
     def _has_invalid_group_member_lineage(*, run_id: str, group_id: str | ColumnElement[str], dialect_name: str) -> ColumnElement[bool]:
@@ -1352,7 +1344,7 @@ class BarrierRestoreReadModel:
             .exists()
         )
         closer_node = case(dict(coalesce_closer_nodes), value=candidates.c.closer_name)
-        # Build the released set once per page, independent of the candidate.
+        # Build the released set once, independent of the candidate.
         released = _completed_group_pairs(run_id, frozenset(coalesce_closer_nodes.values())).where(
             node_states_table.c.status == NodeStateStatus.COMPLETED.value
         )

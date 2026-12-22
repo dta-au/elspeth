@@ -78,6 +78,7 @@ from elspeth.engine.orchestrator.preflight import (
 )
 from elspeth.engine.orchestrator.run_state import ResumeState
 from elspeth.engine.orchestrator.run_status import assert_bound_groups_settled_from_audit
+from elspeth.engine.processor import RowProcessor
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.infrastructure.runtime_factory import instantiate_plugins_from_config
 from elspeth.plugins.transforms.json_explode import JSONExplode
@@ -1141,6 +1142,54 @@ def test_resume_after_empty_collector_verdict_preserves_filter_loss(tmp_path: Pa
         assert loss.token_id == record.opener_token_id
         assert loss.adopted_epoch is not None
         assert _status(fresh) == RunStatus.COMPLETED_WITH_FAILURES
+        assert _record(fresh, crash_root, shape) == expected
+    finally:
+        fresh["db"].close()
+
+
+def test_resume_after_an_empty_openers_outcome_keeps_its_enclosing_loss(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An opener with nothing to expand records its own outcome and its enclosing member's loss together."""
+    shape = "collector-in-coalesce-settled-at-once"
+
+    def emit_empty(self: JSONExplode, row: PipelineRow, ctx: PluginContext) -> TransformResult:
+        return TransformResult.success_empty(success_reason={"action": "transformed"})
+
+    monkeypatch.setattr(JSONExplode, "passes_through_input", True)
+    monkeypatch.setattr(JSONExplode, "can_drop_rows", True)
+    monkeypatch.setattr(JSONExplode, "process", emit_empty)
+    docs = [dict(_DOCS[0], items=[])]
+    control_root = tmp_path / "control"
+    control = _build(control_root, shape, docs=docs)
+    try:
+        _run(control, threading.Event())
+        expected = _record(control, control_root, shape)
+    finally:
+        control["db"].close()
+
+    record_filter_outcome = RowProcessor._record_dropped_by_filter_outcome
+
+    def crash_after_outcome(self: RowProcessor, **kwargs: Any) -> None:
+        record_filter_outcome(self, **kwargs)
+        raise _ProcessFault("opener outcome committed")
+
+    crash_root = tmp_path / "crash"
+    env = _build(crash_root, shape, docs=docs)
+    try:
+        with monkeypatch.context() as fault_patch:
+            fault_patch.setattr(RowProcessor, "_record_dropped_by_filter_outcome", crash_after_outcome)
+            with pytest.raises(_ProcessFault, match="opener outcome committed"):
+                _run(env, threading.Event())
+        with env["db"].connection() as conn:
+            verdict = conn.execute(select(collector_group_failures_table.c.failure_reason)).scalar_one()
+            paths = conn.execute(select(token_outcomes_table.c.path).where(token_outcomes_table.c.completed == 1)).scalars().all()
+        assert verdict == "empty_expansion"
+        assert "filter_dropped" in paths
+    finally:
+        env["db"].close()
+
+    fresh = _build(crash_root, shape, purpose=SinkEffectExecutionPurpose.RESUME, docs=docs)
+    try:
+        assert _resume(fresh) is None
         assert _record(fresh, crash_root, shape) == expected
     finally:
         fresh["db"].close()

@@ -8,7 +8,7 @@ resume and explain.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -488,8 +488,13 @@ class TokenOutcomeRepository:
         batch_id: str | None = None,
         error_hash: str | None = None,
         context: Mapping[str, object] | None = None,
+        also_write: Callable[[Connection], None] | None = None,
     ) -> str:
-        """Record an item outcome only while the worker still owns its claim."""
+        """Record an item outcome only while the worker still owns its claim.
+
+        ``also_write`` runs in the same fenced transaction, for a fact that
+        must never be readable without this outcome or missing beside it.
+        """
         if ref.run_id != member_token.run_id or ref.token_id != work_item.token_id:
             raise AuditIntegrityError("record_token_outcome: token reference does not belong to the claimed work item")
         self._validate_outcome_fields(outcome, path, sink_name=sink_name, batch_id=batch_id, error_hash=error_hash)
@@ -498,6 +503,8 @@ class TokenOutcomeRepository:
             with fenced_item_transaction(
                 self._db.engine, member_token=member_token, work_item=work_item, verb="record_token_outcome"
             ) as conn:
+                if also_write is not None:
+                    also_write(conn)
                 return self.record_token_outcome_on(
                     ref,
                     outcome,

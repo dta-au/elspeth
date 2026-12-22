@@ -26,11 +26,13 @@ from sqlalchemy.sql.selectable import Exists
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken
 from elspeth.contracts.enums import FrameKind
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.group_binding_view import GroupBindingView
 from elspeth.contracts.scheduler import GroupLossSpec, TokenWorkStatus
 from elspeth.core.ids import generate_id
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.database import Tier1Engine, _maybe_serialize_shared_connection
 from elspeth.core.landscape.database_clock import read_landscape_transaction_time
+from elspeth.core.landscape.lineage_frames import require_member_key
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
 from elspeth.core.landscape.schema import group_losses_table, group_records_table, token_lineage_frames_table, token_work_items_table
 
@@ -164,11 +166,31 @@ def raise_unmatched_group_loss(row: RowMapping) -> NoReturn:
     )
 
 
+def raise_misplaced_group_loss(*, run_id: str, group_id: str, closer_name: str, owner: str | None) -> NoReturn:
+    raise AuditIntegrityError(
+        f"Group loss for run {run_id!r}, group {group_id!r} is recorded at closer {closer_name!r}, but the group's bound closer is {owner!r}."
+    )
+
+
+def require_fork_loss_closer(row: RowMapping, *, fork_branch_closers: Mapping[str, str]) -> None:
+    """A fork loss names its branch, and the graph binds each branch to one closer.
+
+    An expansion's member keys are token ids, so its closer comes from the
+    durable opener instead (``CollectorExecutor.require_group_owner``).
+    """
+    branch = row["member_key"]
+    owner = fork_branch_closers[branch] if branch in fork_branch_closers else None
+    if owner != row["closer_name"]:
+        raise_misplaced_group_loss(run_id=row["run_id"], group_id=row["group_id"], closer_name=row["closer_name"], owner=owner)
+
+
 def validated_member_loss_reasons(rows: Iterable[Row[Any]]) -> dict[str, str]:
     reasons: dict[str, str] = {}
     for row in rows:
         assert_group_loss_has_frame(row._mapping)
-        reasons[str(row.member_key)] = str(row.reason)
+        reasons[require_member_key(row.member_key, context=f"group_losses for group {row.group_id!r} (run {row.run_id!r})")] = str(
+            row.reason
+        )
     return reasons
 
 
@@ -182,7 +204,9 @@ def record_group_loss(
 ) -> bool:
     """Append one group-loss row in the CALLER's transaction (§E.5 carried).
 
-    Idempotent on ``(run_id, closer_name, group_id, member_key)``. A
+    Idempotent on ``(run_id, closer_name, group_id, member_key)``: a member's
+    loss is written with its token's outcome and again by the claim that told
+    the closer of it, which then marks the row adopted. A
     natural-key hit with a DIFFERENT token_id is token lineage corruption
     (two distinct tokens claiming one member of one group) and raises
     Tier-1; a different reason is tolerated and logged — first durable
@@ -277,6 +301,7 @@ def record_group_losses(
     existing_by_key = {(row["closer_name"], row["group_id"], row["member_key"]): row for row in existing_rows}
     if len(existing_by_key) != len(by_key):
         raise AuditIntegrityError("Group-loss batch insertion left a missing natural key")
+    applied: list[tuple[str, int]] = []
     for spec in specs:
         existing = existing_by_key[(spec.closer_name, spec.group_id, spec.member_key)]
         if existing["token_id"] != spec.token_id:
@@ -296,6 +321,18 @@ def record_group_losses(
                 existing["reason"],
                 spec.reason,
             )
+        if spec.applied_in_memory_epoch is not None and existing["adopted_epoch"] is None:
+            applied.append((existing["loss_id"], spec.applied_in_memory_epoch))
+    if applied:
+        # The loss committed with its token's outcome, before its closer was
+        # told of it. This claim told the closer, so no replay is owed.
+        conn.execute(
+            update(group_losses_table)
+            .where(group_losses_table.c.loss_id == bindparam("b_loss_id"))
+            .where(group_losses_table.c.adopted_epoch.is_(None))
+            .values(adopted_epoch=bindparam("b_epoch")),
+            [{"b_loss_id": loss_id, "b_epoch": epoch} for loss_id, epoch in applied],
+        )
     return len(inserted)
 
 
@@ -354,10 +391,12 @@ def _loss_from_mapping(row: RowMapping) -> GroupLoss:
     )
 
 
-def _load_losses(rows: Sequence[RowMapping], *, verify_lineage: bool) -> list[GroupLoss]:
+def _load_losses(rows: Sequence[RowMapping], *, verify_lineage: bool, bindings: GroupBindingView | None = None) -> list[GroupLoss]:
     if verify_lineage:
         for row in rows:
             assert_group_loss_has_frame(row)
+            if bindings is not None and bindings.closer_frame_kinds[row["closer_name"]] is FrameKind.FORK:
+                require_fork_loss_closer(row, fork_branch_closers=bindings.fork_branch_closers)
     return [_loss_from_mapping(row) for row in rows]
 
 
@@ -405,7 +444,7 @@ class GroupLossRepository:
             return conn.execute(select(pending.exists())).scalar_one()
 
     def list_unadopted_group_losses(
-        self, *, run_id: str, verify_lineage: bool = False, frame_kinds: Mapping[str, FrameKind] | None = None
+        self, *, run_id: str, verify_lineage: bool = False, bindings: GroupBindingView | None = None
     ) -> list[GroupLoss]:
         """Group-loss rows not yet replayed into leader memory (§E.5 intake read).
 
@@ -417,7 +456,7 @@ class GroupLossRepository:
         is recorded.
         """
         if verify_lineage:
-            return self.list_group_losses(run_id=run_id, verify_lineage=True, frame_kind=frame_kinds, unadopted_only=True)
+            return self.list_group_losses(run_id=run_id, verify_lineage=True, bindings=bindings, unadopted_only=True)
         with self._engine.connect() as conn:
             rows = (
                 conn.execute(
@@ -439,6 +478,7 @@ class GroupLossRepository:
         group_id: str | None = None,
         verify_lineage: bool = False,
         frame_kind: FrameKind | Mapping[str, FrameKind] | None = None,
+        bindings: GroupBindingView | None = None,
         unadopted_only: bool = False,
     ) -> list[GroupLoss]:
         """ALL group-loss rows, adopted or not (§E.4 takeover restore read).
@@ -452,14 +492,19 @@ class GroupLossRepository:
         materialized; ``group_id`` narrows the read to one group, so a
         per-group settlement check does not scan the closer's whole ledger.
         Read-only; no event.
+
+        A checked read takes the frame kind of the closers it names, or the
+        run's ``bindings``. The bindings also prove that each fork loss is
+        filed under the closer its branch is bound to.
         """
         if closer_names == frozenset():
             return []
         lineage_columns: tuple[ColumnElement[bool], ...] = ()
         if verify_lineage:
-            if frame_kind is None:
+            kind = bindings.closer_frame_kinds if bindings is not None else frame_kind
+            if kind is None:
                 raise ValueError("Checked group loss reads require a frame kind for each closer.")
-            lineage_columns = (group_loss_has_frame(kind=frame_kind).label("has_frame"),)
+            lineage_columns = (group_loss_has_frame(kind=kind).label("has_frame"),)
         query = select(group_losses_table, *lineage_columns).where(group_losses_table.c.run_id == run_id)
         if closer_names is not None:
             query = query.where(group_losses_table.c.closer_name.in_(closer_names))
@@ -470,7 +515,7 @@ class GroupLossRepository:
         query = query.order_by(group_losses_table.c.recorded_at, group_losses_table.c.loss_id)
         with self._engine.connect() as conn:
             rows = conn.execute(query).mappings().all()
-        return _load_losses(rows, verify_lineage=verify_lineage)
+        return _load_losses(rows, verify_lineage=verify_lineage, bindings=bindings)
 
     def adopt_group_losses(
         self,

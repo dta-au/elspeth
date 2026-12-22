@@ -43,13 +43,20 @@ class SchedulerEventType(StrEnum):
     RESUME_REQUEUE_FAILED = "resume_requeue_failed"
 
 
-FOLLOWER_RESULT_PAIRS = frozenset(
+# A row that ends inside its claim: the outcome is recorded and nothing is left
+# to write or run. A sink-bound row, a barrier arrival and a parent whose
+# children still need their work items are not finished by their claim.
+FINISHED_IN_CLAIM_PAIRS = frozenset(
     {
         (TerminalOutcome.SUCCESS, TerminalPath.GATE_DISCARDED),
         (TerminalOutcome.SUCCESS, TerminalPath.FILTER_DROPPED),
         (TerminalOutcome.FAILURE, TerminalPath.GATE_ERROR_DISCARDED),
         (TerminalOutcome.FAILURE, TerminalPath.QUARANTINED_AT_SOURCE),
         (TerminalOutcome.FAILURE, TerminalPath.UNROUTED),
+    }
+)
+FOLLOWER_RESULT_PAIRS = FINISHED_IN_CLAIM_PAIRS | frozenset(
+    {
         (TerminalOutcome.TRANSIENT, TerminalPath.FORK_PARENT),
         (TerminalOutcome.TRANSIENT, TerminalPath.EXPAND_PARENT),
     }

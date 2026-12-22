@@ -569,7 +569,7 @@ class BarrierIntakeCoordinator:
         """
         unsettled = len(
             self._scheduler.list_unadopted_group_losses(
-                run_id=self._run_id, verify_lineage=True, frame_kinds=self._group_settlement_bindings().closer_frame_kinds
+                run_id=self._run_id, verify_lineage=True, bindings=self._group_settlement_bindings()
             )
         )
         pending_empty = 0
@@ -602,7 +602,7 @@ class BarrierIntakeCoordinator:
         counted: no intake pass can stage it until its members settle.
         """
         if self._scheduler.list_unadopted_group_losses(
-            run_id=self._run_id, verify_lineage=True, frame_kinds=self._group_settlement_bindings().closer_frame_kinds
+            run_id=self._run_id, verify_lineage=True, bindings=self._group_settlement_bindings()
         ):
             return True
         for closer_name, group_id in self._failed_group_notes:
@@ -1445,7 +1445,7 @@ class BarrierIntakeCoordinator:
         if self._coalesce_executor is None and self._row_union_executor is None and self._collector_executor is None:
             return dispositions
         losses = self._scheduler.list_unadopted_group_losses(
-            run_id=self._run_id, verify_lineage=True, frame_kinds=self._group_settlement_bindings().closer_frame_kinds
+            run_id=self._run_id, verify_lineage=True, bindings=self._group_settlement_bindings()
         )
         if not losses:
             return dispositions

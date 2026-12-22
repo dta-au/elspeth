@@ -16,7 +16,7 @@ durable roster authority instead (declared FORK roster, or an EXPAND
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -34,9 +34,10 @@ from elspeth.contracts import NodeStateStatus, NodeType, RunStatus
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import FrameKind
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.scheduler import GroupLossSpec
-from elspeth.core.landscape import execution_repository
+from elspeth.core.landscape import data_flow_repository, execution_repository
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.group_settlement import GroupSettlementReads
@@ -471,7 +472,7 @@ def _measure_sqlite_read(
 
 
 def _is_group_lineage_read(statement: str) -> bool:
-    return statement.splitlines()[0].strip() == "SELECT DISTINCT token_lineage_frames.token_id"
+    return statement.splitlines()[0].strip() == "SELECT token_lineage_frames.member_key, token_lineage_frames.token_id"
 
 
 def _is_group_witness_read(statement: str) -> bool:
@@ -1084,6 +1085,76 @@ def test_lineage_loader_rejects_malformed_frame_values(db: LandscapeDB, field: s
         factory.data_flow.load_lineage_paths(RUN_ID, [token_id])
     assert repr(token_id) in str(caught.value)
     assert repr(RUN_ID) in str(caught.value)
+
+
+def _spy_on_carrier_pages(factory: RecorderFactory, monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, ...]]:
+    pages: list[tuple[str, ...]] = []
+    load = factory.data_flow.load_lineage_paths
+
+    def spy(run_id: str, token_ids: Sequence[str]) -> dict[str, tuple[LineageFrame, ...]]:
+        pages.append(tuple(token_ids))
+        return load(run_id, token_ids)
+
+    monkeypatch.setattr(factory.data_flow, "load_lineage_paths", spy)
+    return pages
+
+
+@pytest.mark.parametrize("carriers", [5, 6, 7, 17])
+def test_group_lineage_check_holds_one_page_of_descendants(db: LandscapeDB, monkeypatch: pytest.MonkeyPatch, carriers: int) -> None:
+    monkeypatch.setattr(data_flow_repository, "_GROUP_LINEAGE_PAGE_SIZE", 3)
+    _seed_group_scans(db, carriers - 1, released=False)
+    factory = RecorderFactory(db)
+    pages = _spy_on_carrier_pages(factory, monkeypatch)
+    reads = GroupSettlementReads(execution=factory.execution, data_flow=factory.data_flow, scheduler=factory.scheduler)
+
+    reads._check_group_lineage(run_id=RUN_ID, group_id="inner-group")
+
+    opener, *members = pages
+    assert opener == ("opener",)
+    assert max(map(len, members)) <= 3
+    checked = [token for page in members for token in page]
+    expected = {"z-left", "right", *(f"a-desc-{index:02}" for index in range(carriers - 2))}
+    assert len(checked) == carriers and set(checked) == expected
+
+
+def test_group_lineage_check_refuses_damage_on_the_last_page(db: LandscapeDB, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(data_flow_repository, "_GROUP_LINEAGE_PAGE_SIZE", 3)
+    _seed_group_scans(db, 16, released=False)
+    factory = RecorderFactory(db)
+    frames = token_lineage_frames_table
+    # "right" is the greatest member key, so its carrier is read last.
+    with db.engine.begin() as conn:
+        crossed = conn.execute(
+            frames.update()
+            .where(frames.c.run_id == RUN_ID, frames.c.token_id == "right", frames.c.depth == 0)
+            .values(member_key="outer-right")
+        )
+        assert crossed.rowcount == 1
+    pages = _spy_on_carrier_pages(factory, monkeypatch)
+    reads = GroupSettlementReads(execution=factory.execution, data_flow=factory.data_flow, scheduler=factory.scheduler)
+
+    with pytest.raises(AuditIntegrityError, match=r"token 'right' lineage prefix disagrees with opener"):
+        reads._check_group_lineage(run_id=RUN_ID, group_id="inner-group")
+
+    assert len(pages) > 2 and "right" in pages[-1]
+
+
+@pytest.mark.parametrize("key", [b"left", 7, ""], ids=["bytes", "integer", "empty"])
+def test_member_roster_refuses_a_key_no_writer_produces(db: LandscapeDB, key: object) -> None:
+    _seed_group_scans(db, 2, released=False)
+    # A copy without column affinity keeps the integer storage class.
+    _prepare_group_scan_lineage(db, "original", integer_member_key=True)
+    with db.engine.begin() as conn:
+        changed = conn.exec_driver_sql(
+            "UPDATE token_lineage_frames SET member_key = ? WHERE token_id = 'z-left' AND group_id = 'inner-group'", (key,)
+        )
+        assert changed.rowcount == 1
+    factory = RecorderFactory(db)
+
+    for read in (factory.execution.member_keys_for_group, factory.barrier_restore.get_group_member_keys):
+        assert set(read(run_id=RUN_ID, group_id="outer-group")) == {"outer-left", "outer-right"}
+        with pytest.raises(AuditIntegrityError, match=r"inner-group.*invalid member_key"):
+            read(run_id=RUN_ID, group_id="inner-group")
 
 
 def test_delivered_group_density_disagreement_refuses(db: LandscapeDB, monkeypatch: pytest.MonkeyPatch) -> None:

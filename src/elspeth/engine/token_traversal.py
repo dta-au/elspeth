@@ -185,6 +185,7 @@ class TokenTraversalEngine:
                 outcome=TerminalOutcome.FAILURE,
                 path=TerminalPath.UNROUTED,
                 error_hash=error_hash,
+                group_losses=self._processor.member_loss_specs(current_token, "max_retries_exceeded"),
             )
             # Emit TokenCompleted telemetry AFTER Landscape recording
             self._processor._emit_token_completed(
@@ -257,6 +258,7 @@ class TokenTraversalEngine:
                     transform_name=transform.name,
                     node_id=node_id,
                     path_label="after success_empty()",
+                    loss_reason="dropped_by_filter",
                 )
                 self._processor._emit_token_completed(
                     current_token,
@@ -456,6 +458,7 @@ class TokenTraversalEngine:
                 outcome=TerminalOutcome.FAILURE,
                 path=TerminalPath.QUARANTINED_AT_SOURCE,
                 error_hash=quarantine_error_hash,
+                group_losses=self._processor.member_loss_specs(current_token, branch_loss_reason),
             )
             # Emit TokenCompleted telemetry AFTER Landscape recording
             self._processor._emit_token_completed(
@@ -622,6 +625,7 @@ class TokenTraversalEngine:
                 token=current_token,
                 gate_name=gate.name,
                 node_id=node_id,
+                loss_reason="gate_discarded",
             )
             with best_effort(
                 "TokenCompleted telemetry after gate discard audit",
@@ -838,6 +842,7 @@ class TokenTraversalEngine:
                 outcome=TerminalOutcome.FAILURE,
                 path=TerminalPath.GATE_ERROR_DISCARDED,
                 error_hash=error_hash,
+                group_losses=self._processor.member_loss_specs(current_token, "gate_error_discarded"),
             )
             with best_effort(
                 "TokenCompleted telemetry after gate-error discard audit",

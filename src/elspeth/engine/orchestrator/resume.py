@@ -1177,9 +1177,7 @@ class ResumeCoordinator:
                 # A loss no leader has adopted is replayed by the first intake
                 # pass, whatever its closer and whatever the group's policy.
                 has_unadopted_group_loss = bool(
-                    factory.scheduler.list_unadopted_group_losses(
-                        run_id=run_id, verify_lineage=True, frame_kinds=settlement_bindings.closer_frame_kinds
-                    )
+                    factory.scheduler.list_unadopted_group_losses(run_id=run_id, verify_lineage=True, bindings=settlement_bindings)
                 )
                 # A failed inner group whose enclosing member has no loss yet
                 # is owed one, and only the first intake pass parks and stages
