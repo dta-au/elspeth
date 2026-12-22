@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import gc
 import hashlib
+import importlib
 import os
 import stat
 import sys
@@ -73,6 +74,32 @@ import elspeth.engine.executors.declaration_contract_bootstrap  # noqa: F401
 # (tests/unit/web/composer/test_wire_fidelity_matrix.py) asserts the map is
 # local before any row runs.
 configure_litellm_pricing()
+
+# ``elspeth.cli_helpers`` re-exports the plugin factory by name, and the CLI
+# imports it lazily. A test that patches the factory in ``runtime_factory``
+# and is the first in its process to reach that import would leave the patched
+# object bound in ``cli_helpers`` for every later test. Bind the real one here.
+importlib.import_module("elspeth.cli_helpers")
+
+
+@pytest.fixture(autouse=True)
+def _bundled_openrouter_catalog() -> Iterator[None]:
+    """Hold every test to the bundled model catalog unless it primes its own.
+
+    Starting the web app with an OpenRouter profile replaces the process-wide
+    catalog with a live snapshot, which would decide model checks in every
+    later test in the process.
+    """
+
+    def reset() -> None:
+        # Nothing to reset until some import has loaded the catalog module.
+        module = sys.modules.get("elspeth.plugins.llm.model_catalog")
+        if module is not None:
+            module.reset_live_openrouter_catalog()
+
+    reset()
+    yield
+    reset()
 
 
 @pytest.fixture
