@@ -500,7 +500,14 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   that point look unrecorded. Known limit: on shared network storage (Amazon
   EFS, Azure Files) neither the managed purge nor this command removes
   payload files yet, so expired and unrecorded files stay there. This is
-  planned for the next release. Removals
+  planned for the next release. A run that stores the bytes of a file under
+  removal waits for the removal, for up to ten seconds, and then stores them
+  again; one attempt of the command is limited to less than that. If the
+  wait ends first, the run stops with an error and can be resumed. The
+  command finishes the one file it has begun before it returns, also after
+  contention or a commit it could not confirm, and otherwise names the file.
+  `purge` and `reconcile-payloads` now treat a lost terminal (SIGHUP) as a
+  request to stop at a safe boundary. Removals
   are recorded in the audit as purge removals are. See
   [Remove files that no record accounts for](docs/runbooks/database-maintenance.md#remove-files-that-no-record-accounts-for).
 

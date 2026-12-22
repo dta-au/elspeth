@@ -27,7 +27,7 @@ import re
 import stat
 import time
 from collections import deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from itertools import islice
@@ -38,12 +38,13 @@ from typing import Self
 from uuid import uuid4
 
 from sqlalchemy import ColumnElement, Connection, FromClause, and_, func, or_, select
+from sqlalchemy.exc import SQLAlchemyError
 
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.payload_identity import PayloadBinding, PayloadHolderKind, PayloadLedgerError
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
-from elspeth.core.landscape.schema import PayloadHolderState, PayloadPermitState
+from elspeth.core.landscape.schema import PayloadDigestState, PayloadHolderState, PayloadPermitState
 from elspeth.core.landscape.schema import payload_acquisitions_table as acquisitions
 from elspeth.core.landscape.schema import payload_digests_table as digests
 from elspeth.core.landscape.schema import payload_holders_table as holders
@@ -55,6 +56,7 @@ from elspeth.core.payload_ledger import arbitration, effects, executor, inline
 from elspeth.core.payload_ledger.arbitration import PayloadContentionError, PayloadDeadlineError
 from elspeth.core.payload_ledger.binding import PayloadBindingError
 from elspeth.core.payload_ledger.discovery import PurgeCursor
+from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
 from elspeth.core.payload_ledger.liveness import LockMode
 
 MIN_AGE_FLOOR_SECONDS = 3600
@@ -75,6 +77,11 @@ EXECUTING_ENTRY_POINTS = ("run", "resume", "prepared-restart", "join")
 # with ten files per window.
 NOMINATIONS_PER_WINDOW = 1
 _STALL_LIMIT = 3
+# While a file's removal is begun and not finished, a run that stores the same bytes waits and then stops.
+# So a sweep that halts on contention or on a commit it could not confirm goes on with that one file, and
+# takes nothing new, for up to this long before it returns. Longer than one ordinary window on purpose.
+SETTLE_SECONDS = 30.0
+_SETTLE_PAUSE_SECONDS = 0.2
 _SETTLED_CLOSE = (executor.CloseState.NO_EPOCH, executor.CloseState.CLOSED)
 
 
@@ -589,6 +596,56 @@ class LeftoverSweep:
                 results.append((temp, result))
                 self._temps.popleft()
 
+    def settle(self, seconds: float) -> Iterator[LeftoverProgress]:
+        """Finish the removal that was begun, with no new nomination, until it is settled or the time ends.
+
+        Each attempt is the recovery that the next invocation would make
+        first. A request whose result is not recorded cannot be finished
+        here, and a stop request ends the attempts.
+        """
+        if self._cutoff is None or self._actor_id is None or self._qualification is None:
+            raise PayloadLedgerError("A report has nothing to finish")
+        require_no_active_transaction(self._db.engine)
+        end = monotonic() + seconds
+        while not self._closed:
+            try:
+                ledger = executor.execute_reconcile_batch(
+                    self._db,
+                    self._binding,
+                    candidates=(),
+                    cutoff=self._cutoff,
+                    actor_id=self._actor_id,
+                    policy=self._policy,
+                    qualification=self._qualification,
+                    cursor=PurgeCursor(),
+                    stop=self._stop,
+                )
+            except (PayloadCommitUnknown, PayloadContentionError, PayloadDeadlineError):
+                ledger = None
+            if ledger is not None:
+                waiting = ledger.contention or ledger.more or ledger.close not in _SETTLED_CLOSE
+                self._ledger_due = waiting
+                yield self._progress(_Page(), stopped=ledger.stopped, contention=waiting and not ledger.stopped, ledger=ledger)
+                if not waiting or ledger.stopped or ledger.unresolved or ledger.quarantine_ids:
+                    return
+            if self._stopping() or monotonic() >= end:
+                return
+            time.sleep(_SETTLE_PAUSE_SECONDS)
+
+    def under_removal(self) -> tuple[str, ...]:
+        """Up to ten digests of this store whose removal is recorded as begun and not as ended. Empty when it cannot be read."""
+        try:
+            with self._db.read_only_connection() as conn:
+                found = conn.scalars(
+                    select(digests.c.sha256)
+                    .where(digests.c.namespace == self._binding.namespace, digests.c.state == PayloadDigestState.DELETING)
+                    .order_by(digests.c.sha256)
+                    .limit(10)
+                )
+                return tuple(found)
+        except SQLAlchemyError:
+            return ()
+
     def step(self) -> LeftoverProgress:
         """Read one page, or continue queued work, and return what happened."""
         require_no_active_transaction(self._db.engine)
@@ -712,6 +769,8 @@ class LeftoverTotals:
     absent_temps: int = 0
     blocked: bool = False
     finished: bool = False
+    # Digests of the files whose removal was begun and is not finished when the sweep returns. At most a few.
+    begun: tuple[str, ...] = ()
 
     def add(self, step: LeftoverProgress) -> None:
         self.listed += step.listed
@@ -800,8 +859,37 @@ def run_sweep(sweep: LeftoverSweep, observe: Callable[[LeftoverProgress], None])
     """Step until the listing and the queued work end, or until a step says to stop."""
     totals = LeftoverTotals(removing=sweep.removing, operation_id=sweep.operation_id)
     while True:
-        step = sweep.step()
-        totals.add(step)
-        observe(step)
-        if step.halted or not step.more:
+        try:
+            step = sweep.step()
+        except PayloadCommitUnknown:
+            if not sweep.removing:
+                raise
+            # The commit may have taken effect. The attempts below read what stands and go on from there.
+            attempts = 0
+            for attempt in sweep.settle(SETTLE_SECONDS):
+                attempts += 1
+                totals.add(attempt)
+                observe(attempt)
+            if not attempts:
+                raise
+            totals.blocked = True
+            totals.finished = False
+            totals.begun = sweep.under_removal()
             return totals
+        else:
+            totals.add(step)
+            observe(step)
+            if not step.halted and step.more:
+                continue
+            # A stop request and a refusal are the caller's wish. Everything else that halts a removal is finished first.
+            # A request with no recorded result is reported, and no attempt here can finish it.
+            unresolved = step.ledger is not None and bool(step.ledger.unresolved or step.ledger.quarantine_ids)
+            unfinished = sweep.removing and step.halted and not (step.stopped or step.refused or unresolved)
+        if unfinished:
+            for attempt in sweep.settle(SETTLE_SECONDS):
+                totals.add(attempt)
+                observe(attempt)
+            totals.finished = False
+        if sweep.removing and totals.blocked and not step.refused:
+            totals.begun = sweep.under_removal()
+        return totals

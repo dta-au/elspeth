@@ -32,7 +32,8 @@ def stop_after_disposition() -> Iterator[Event]:
 
     previous = {}
     try:
-        for signum in (signal.SIGINT, signal.SIGTERM):
+        # A lost terminal ends the command as an interrupt does: at a safe boundary.
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             previous[signum] = signal.signal(signum, request_stop)
         yield stop
     finally:

@@ -220,10 +220,8 @@ def test_file_newer_than_every_run_on_record_stops_a_removal_until_the_database_
         clients.close()
         late = {path.lstat().st_ino for path in newer}
         anchor = effects.file_age_anchor
-        question = (
-            "2 further files that no recorded run explains are left. Continue only if this is the newest "
-            "copy of this database: files that a newer copy has recorded would be lost."
-        )
+        left_line = "2 further files that no recorded run explains are left. 2 unrecorded files are newer than every run recorded in this database; the newest changed at 20"
+        question = "Continue only if this is the newest copy of this database: files that a newer copy has recorded would be lost."
         with patch.object(effects, "file_age_anchor", lambda info: anchor(info) + (3600 if info.st_ino in late else 0)), _aged(30):
             report = runner.invoke(app, _command(case), env=case.env)
             assert report.exit_code == 0, (report.output, report.exception)
@@ -241,6 +239,8 @@ def test_file_newer_than_every_run_on_record_stops_a_removal_until_the_database_
             text = " ".join(declined.output.split())
             assert declined.exit_code == 1 and "Aborted" in declined.output, (declined.output, declined.exception)
             assert "3 files in no ledger record can be removed" in text and question in text
+            # With the option given, the count and newest time of the later files stand before the question.
+            assert text.index(left_line) < text.index(question)
             assert text.index(question) < text.index("Remove these files") and all(path.exists() for path in left + newer)
             removal = runner.invoke(app, _command(case, "--delete", "--yes", "--database-is-current"), env=case.env)
             assert removal.exit_code == 0, (removal.output, removal.exception)

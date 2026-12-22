@@ -259,8 +259,9 @@ are printed; the counts cover every entry.
   reservation or share counts until five minutes after its expiry. A run
   whose worker stopped without closing it therefore stops holding files
   about five minutes after its last heartbeat deadline, with no further
-  action. If that worker was only stalled and later continues, the rows
-  whose files were removed fail with an error and nothing false is recorded.
+  action. If that worker was only stalled and later continues, its run stops
+  with an error at the first row whose file was removed, and nothing false is
+  recorded. Resume the run; it stores the bytes again.
 - `No run on record at its time, left`: the file is old enough, but its time
   falls in no period in which a run recorded in this database was executing
   (for each worker that executed the run, from its registration to its own
@@ -304,8 +305,27 @@ nothing: correct the clocks and run it again. Each file is decided again in
 the database when it is removed, with the lock, the recount and the records
 that purge uses. A file that a run has recorded since the listing is kept and counted
 under `Kept because a run recorded them`; this is not a failure. A run that
-tries to record the same bytes while their removal is in progress is refused
-until the removal ends, as during a purge.
+stores the same bytes while their removal is in progress waits for it, for up
+to ten seconds, and then stores the bytes again. One removal normally takes
+a tenth of a second, and one attempt of this command is limited to less than
+those ten seconds. If the wait still ends, the run stops with an error that
+names the payload under removal (it is the run that stops, not one row), and
+nothing false is recorded. Resume the run when the command has ended.
+
+The command finishes the one file it has begun before it returns, also when
+it meets contention or cannot confirm a commit: it keeps trying for up to 30
+seconds and takes no new file in that time. If that also ends, the summary
+names the file, and until the command has run again a run that stores the
+same content stops as described above. Run the command again at once.
+
+Never put `--database-is-current` into a scheduled job or a script. It is a
+statement by an operator about one database at one moment. With the option
+given, the line before the question also gives the number and the newest
+time of the files that are newer than every recorded run.
+
+A file that is in the folder again after the database has recorded its
+removal (for example after the folder was restored from a backup) has a
+record, so neither this command nor purge removes it; it stays.
 
 - Each removed file has the same audit records as a purged one: a reconcile
   group, a reservation, an issuance and a `DELETED` digest. Each removed
@@ -314,7 +334,8 @@ until the removal ends, as during a purge.
 - The command works through the folder in pages and takes the purge lock
   only for a page that has something to remove. Ctrl-C requests a stop at a
   safe boundary. It is safe to stop and to repeat: the next invocation first
-  finishes work that an earlier one recorded.
+  finishes work that an earlier one recorded. Ctrl-C, a termination signal
+  and a lost terminal (SIGHUP) are all handled this way, for purge too.
 - Partial progress exits 1. For contention or a stop, run the command again.
   For quarantine or an unresolved issuance, follow the purge guidance above.
   A process that is killed after it records a removal request and before it
@@ -323,7 +344,8 @@ until the removal ends, as during a purge.
   no-space error. What happened: the removal was requested and its result is
   not known, so the file may or may not be there. The command then reports
   `unresolved 1` and exits 1 on every run, does not decide that file again,
-  and a run that produces the same bytes is refused. What to do: do not
+  and a run that stores the same bytes stops with an error at that row.
+  The summary names the file. What to do: do not
   remove the file by hand; correct the storage fault and follow the purge
   guidance above for an unresolved issuance.
 - A temporary file whose removal fails is counted under `failed`, its result
@@ -335,9 +357,9 @@ until the removal ends, as during a purge.
 - The live runs and the file's time are read just before each file's
   removal is recorded, and not again at the removal itself, which follows
   within the purge time limit of ten seconds and normally within a tenth of
-  a second. A run that starts, or reuses the file, inside that moment loses
-  the row that needed it: the row fails with an error and nothing false is
-  recorded.
+  a second. A run that starts, or reuses the file, inside that moment stops
+  with an error at the row that needed it, nothing false is recorded, and
+  the run can be resumed.
 - A shard folder that a group or others can write to stops the command
   before it enters that folder. The message names such folders. Make each
   one private to the service user (mode 0700) and run the command again.

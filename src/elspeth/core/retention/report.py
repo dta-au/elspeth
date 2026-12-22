@@ -168,9 +168,16 @@ def leftover_summary(root_id: str, totals: LeftoverTotals, *, delete: bool = Fal
                 "A removal was requested and its result is not recorded, so that file may or may not be there. "
                 "It is not decided again and its bytes cannot be stored until this is resolved. "
                 "Do not remove it by hand. Follow the runbook guidance for an unresolved issuance."
+                + (f" Files: {', '.join(totals.begun)}." if totals.begun else "")
             )
         elif totals.quarantined:
             action = "Check the quarantine records in the audit before continuing."
+        elif totals.begun:
+            action = (
+                f"The removal of {len(totals.begun)} files was begun and is not finished: {', '.join(totals.begun)}. "
+                "Until this command has run again, a pipeline run that stores the same content waits and then stops with an "
+                "error; it can be resumed afterwards. Run the command again now."
+            )
         else:
             action = "Run the command again to continue."
         warning = later if totals.refused else f"Partial progress. {action}"
@@ -189,7 +196,9 @@ def leftover_removal_line(database: str, folder: str, found: LeftoverTotals) -> 
         text += "."
     else:
         text += f", {found.leftover_bytes} bytes, changed between {_file_time(found.oldest)} and {_file_time(found.newest)}."
+    later = _later_files(found)
     return (
-        f"{text} {found.unexplained} further files that no recorded run explains are left. Continue only if this is the newest "
-        "copy of this database: files that a newer copy has recorded would be lost."
+        f"{text} {found.unexplained} further files that no recorded run explains are left. "
+        + ("" if later is None else later + " ")
+        + "Continue only if this is the newest copy of this database: files that a newer copy has recorded would be lost."
     )

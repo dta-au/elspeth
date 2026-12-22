@@ -1251,6 +1251,12 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
             "route",
             "executor.execute_reconcile_batch(self._db, self._binding, candidates=window, cutoff=self._cutoff, actor_id=self._actor_id, policy=self._policy, qualification=self._qualification, cursor=self._cursor, stop=self._stop)",
         ),
+        # The same route with no candidate: finish what was begun before the sweep returns.
+        (
+            "LeftoverSweep.settle",
+            "route",
+            "executor.execute_reconcile_batch(self._db, self._binding, candidates=(), cutoff=self._cutoff, actor_id=self._actor_id, policy=self._policy, qualification=self._qualification, cursor=PurgeCursor(), stop=self._stop)",
+        ),
     ),
     "core/retention/leftovers.py": (
         ("", "import", "elspeth.core.payload_ledger.executor.PurgeQualification"),

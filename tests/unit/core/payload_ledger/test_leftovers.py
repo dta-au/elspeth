@@ -46,9 +46,11 @@ from elspeth.core.landscape.schema import run_coordination_table as seats
 from elspeth.core.landscape.schema import run_workers_table as run_workers
 from elspeth.core.landscape.schema import runs_table as runs
 from elspeth.core.payload_ledger import arbitration, effects, executor, inline, leftovers
+from elspeth.core.payload_ledger.arbitration import PayloadContentionError
 from elspeth.core.payload_ledger.attempts import claim_on, seal_on
 from elspeth.core.payload_ledger.authority import reserve_holder_on
 from elspeth.core.payload_ledger.binding import recheck_payload_binding
+from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
 from elspeth.core.payload_ledger.liveness import LockMode
 from elspeth.core.payload_ledger.protection import has_live_sources_on
 from elspeth.core.payload_ledger.provisioning import provision_share_root
@@ -1209,6 +1211,77 @@ class LeftoverCases:
             assert clean(unowned, time.time() + HOUR) is effects.TempResult.REMOVED
             assert clean(unowned, time.time() + HOUR) is effects.TempResult.UNOBSERVED
         assert not orphan.exists() and owned.exists()
+
+    @pytest.mark.parametrize("fault", ["contention", "a commit that cannot be confirmed"])
+    def test_removal_that_meets_a_fault_is_finished_before_the_command_returns(self, root: _Root, tmp_path: Path, fault: str) -> None:
+        """A fault before each ledger transaction of one removal, several files each time. No file is left under removal."""
+
+        def fail() -> None:
+            raise PayloadContentionError("injected") if fault == "contention" else PayloadCommitUnknown("injected")
+
+        def under_removal() -> list[str]:
+            with root.db.read_only_connection() as conn:
+                deleting = set(conn.scalars(select(digests.c.sha256).where(digests.c.state == "DELETING")))
+                frozen = set(conn.scalars(select(members.c.sha256).where(members.c.state.in_(FROZEN_MEMBER_STATES))))
+                issuing = set(conn.scalars(select(permits.c.sha256).where(permits.c.state == PayloadPermitState.ISSUING)))
+            return sorted(deleting | frozen | issuing)
+
+        reached = 0
+        contents: list[bytes] = []
+        for index in range(_KILL_POINTS):
+            batch = [f"{fault} {index} {number}".encode() for number in range(3)]
+            for content in batch:
+                _orphan(root.binding, content)
+            with _aged(), _at_boundary(index, fail) as opened:
+                totals, _ = _run(root.db, root.binding, remove=True)
+            if opened[0] <= index:
+                # The removal of three files has fewer transactions than this.
+                assert totals.complete
+                continue
+            reached += 1
+            contents += batch
+            assert under_removal() == [] and totals.begun == (), f"left under removal after a fault before transaction {index}"
+            # Where the command says to run it again, nothing waits on that.
+            assert totals.unresolved == 0
+            with _aged():
+                again, _ = _run(root.db, root.binding, remove=True)
+            assert again.complete and again.begun == ()
+        assert reached >= 20
+        # A run that stores the same bytes afterwards is not refused.
+        writer, token = _leader(root.db, tmp_path, run_id="later-run")
+        for number, content in enumerate(contents[:12]):
+            key = writer.store(content)
+            _publish(writer, token, key, f"again-{number}")
+            assert _file(root.binding, key).read_bytes() == content and _digest(root.db, key) is not None
+
+    def test_removal_that_cannot_be_finished_names_the_file(self, root: _Root) -> None:
+        """Contention that outlasts every attempt: the command says which file is left and what that means."""
+        key = _orphan(root.binding, b"begun and not finished")
+        original = arbitration._transaction
+
+        @contextmanager
+        def busy(*args: Any, **kwargs: Any) -> Iterator[Connection]:
+            # From the moment the removal is recorded as begun, the database is busy.
+            if _digest(root.db, key) == ("DELETING", 1):
+                raise PayloadContentionError("injected")
+            with original(*args, **kwargs) as conn:
+                yield conn
+
+        with _aged(), patch.object(arbitration, "_transaction", busy), patch.object(leftovers, "SETTLE_SECONDS", 1.0):
+            started = monotonic()
+            totals, _ = _run(root.db, root.binding, remove=True)
+            assert 0.9 <= monotonic() - started < 20
+        if _digest(root.db, key) == ("DELETING", 1):
+            assert totals.begun == (key,) and totals.exit_code == 1
+            _, warning = leftover_summary(root.binding.root_id, totals, delete=True)
+            assert warning is not None and f"begun and is not finished: {key}." in warning
+            assert "a pipeline run that stores the same content waits and then stops with an error" in warning
+            assert "Run the command again now." in warning
+        else:
+            pytest.fail(f"the fault came before the removal was begun or after it ended: {_digest(root.db, key)}")
+        with _aged():
+            again, _ = _run(root.db, root.binding, remove=True)
+        assert again.complete and again.begun == () and _digest(root.db, key) == ("DELETED", 1)
 
     @pytest.mark.parametrize("index", range(_KILL_POINTS))
     def test_killed_removal_is_finished_or_reported_by_the_next_run(self, root: _Root, index: int) -> None:
