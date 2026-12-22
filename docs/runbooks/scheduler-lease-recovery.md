@@ -608,7 +608,9 @@ peer heartbeat, every claim, **and the takeover CAS itself** (ADR-030 D5; the
 design's §J risk 7). `elspeth resume` cannot simply take over, because its
 first durable act is a write that the frozen holder is blocking.
 
-**The signal.** When the takeover CAS times out on the write lock,
+**The signal.** The takeover waits for the write lock for up to the run
+liveness window (80 seconds) and logs once that it is waiting. When the
+takeover CAS times out on the write lock,
 `acquire_run_leadership` distinguishes a busy timeout from a clean CAS loss and
 raises **`WriteLockHeldError`**, not `NonResumableRunError`
 (`run_coordination_repository.py`, error at `contracts/errors.py:880-908`). Its

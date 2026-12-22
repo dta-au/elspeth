@@ -43,6 +43,7 @@ from elspeth.contracts.coordination import WorkerMembershipToken
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkItem, TokenWorkStatus
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
+from elspeth.core.landscape import database
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.scheduler import SchedulerEventStore, SchedulerLeaseRepository, SchedulerQueueRepository
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
@@ -367,7 +368,7 @@ class TestClaimReadyUnderSecondWriterConnection:
         finally:
             db_a.close()
 
-    def test_rival_claim_between_select_and_cas_update_is_lock_excluded(self, tmp_path: Path) -> None:
+    def test_rival_claim_between_select_and_cas_update_is_lock_excluded(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """A rival claim inside the SELECT→UPDATE window is excluded at BEGIN — never a double lease.
 
         Write-intent discipline (option-c slice 1): ``claim_ready`` begins
@@ -390,8 +391,10 @@ class TestClaimReadyUnderSecondWriterConnection:
                 repo_a = _RivalInterposingRepository(db_a.engine, rival)
                 _enqueue_one_ready(repo_a, now=now)
 
-                # Shrink the rival's busy_timeout so its lock exclusion fails
-                # fast instead of polling the production 5000 ms window.
+                # Shrink the rival's busy_timeout and the window for which it
+                # asks again, so its lock exclusion fails fast instead of
+                # waiting out the production 5000 ms and 80 s.
+                monkeypatch.setattr(database, "DEFAULT_RUN_LIVENESS_WINDOW_SECONDS", 0.1)
                 raw = db_b.engine.raw_connection()
                 try:
                     driver = raw.driver_connection

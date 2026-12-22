@@ -17,6 +17,7 @@ from elspeth.cli import app
 from elspeth.contracts.checkpoint import ResumeCheck, ResumePoint
 from elspeth.contracts.coordination import RegisteredWorker
 from elspeth.contracts.errors import WriteLockHeldError
+from elspeth.core.landscape import database
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.schema import run_coordination_table, run_workers_table, runs_table
@@ -40,12 +41,19 @@ ROSTERS = (
 )
 
 
-def _assert_json_roster(result: Result, run_id: str, workers: tuple[RegisteredWorker, ...]) -> None:
+def _waiting(window: int) -> str:
+    return f"A Landscape write is waiting for the SQLite write lock. It asks again for up to {window} s."
+
+
+def _assert_json_roster(result: Result, run_id: str, workers: tuple[RegisteredWorker, ...], waited: int | None = None) -> None:
     assert result.exit_code == 1, result.output
     assert result.stderr, repr(result.exception)
-    assert result.stderr.lstrip().startswith("{"), result.stderr
-    # Parse all stderr as one document: duplicate events and traceback noise fail.
-    payload = json.loads(result.stderr)
+    # Parse every line of stderr: duplicate events and traceback noise fail.
+    # A log record carries a level and an event of the command does not.
+    lines = [json.loads(line) for line in result.stderr.splitlines()]
+    records = [(line["level"], line["event"]) for line in lines if "level" in line]
+    assert records == ([] if waited is None else [("warning", _waiting(waited))])
+    (payload,) = [line for line in lines if "level" not in line]
     assert payload["event"] == "write_lock_held"
     assert payload["run_id"] == run_id
     assert payload["message"]
@@ -64,8 +72,12 @@ def _assert_json_roster(result: Result, run_id: str, workers: tuple[RegisteredWo
     assert "BEGIN IMMEDIATE" not in result.output
 
 
-def _assert_console_roster(result: Result, workers: tuple[RegisteredWorker, ...]) -> None:
+def _assert_console_roster(result: Result, workers: tuple[RegisteredWorker, ...], waited: int | None = None) -> None:
     assert result.exit_code == 1, result.output
+    # A person sees that the command waits, as text and not as JSON.
+    told = [line for line in result.output.splitlines() if "waiting for the SQLite write lock" in line]
+    assert len(told) == (waited is not None)
+    assert all("[warning" in line and line.endswith(_waiting(waited or 0)) for line in told), told
     assert result.stderr.count("Registered worker candidates (not confirmed lock holders)") == 1
     for worker in workers:
         assert repr(worker.worker_id) in result.stderr
@@ -144,9 +156,18 @@ def test_console_escapes_registered_values(capsys: pytest.CaptureFixture[str]) -
 
 
 def _invoke_real_busy_command(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, workers: tuple[RegisteredWorker, ...], output_format: str = "json"
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    workers: tuple[RegisteredWorker, ...],
+    output_format: str = "json",
+    *,
+    window: int | None = 1,
 ) -> Result:
+    """Refuse a real acquisition at the end of ``window`` seconds, or of the shipped limit for None."""
     monkeypatch.chdir(tmp_path)
+    if window is not None:
+        monkeypatch.setattr(database, "DEFAULT_RUN_LIVENESS_WINDOW_SECONDS", window)
     db_path = tmp_path / "audit.db"
     run_id = RUN_ID if command == "abandon" else "run-export"
     if command == "abandon":
@@ -226,10 +247,11 @@ def _invoke_real_busy_command(
         holder.close()
         if started:
             event.remove(Engine, "checkout", short_timeout)
+    waited = 80 if window is None else window
     if output_format == "json":
-        _assert_json_roster(result, run_id, workers)
+        _assert_json_roster(result, run_id, workers, waited)
     else:
-        _assert_console_roster(result, workers)
+        _assert_console_roster(result, workers, waited)
     with LandscapeDB.from_url(f"sqlite:///{db_path}", create_tables=False) as db, db.connection() as conn:
         assert conn.execute(select(runs_table).where(runs_table.c.run_id == run_id)).mappings().one() == before_run
         assert conn.execute(select(run_coordination_table).where(run_coordination_table.c.run_id == run_id)).mappings().all() == before_seat
@@ -246,6 +268,24 @@ def test_real_sqlite_busy_reaches_cli(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, workers: tuple[RegisteredWorker, ...], output_format: str
 ) -> None:
     _invoke_real_busy_command(tmp_path, monkeypatch, command, workers, output_format)
+
+
+def test_the_shipped_limit_is_the_run_liveness_window(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A clock that moves only with a refusal stands in for the wait: asked again at 79 s, refused at 80 s."""
+    now = 0.0
+    refusals: list[float] = []
+    busy = database._sqlite_write_lock_busy
+
+    def refused(exc: Exception) -> bool:
+        nonlocal now
+        now = 80.0 if refusals else 79.0
+        refusals.append(now)
+        return busy(exc)
+
+    monkeypatch.setattr(database, "monotonic", lambda: now)
+    monkeypatch.setattr(database, "_sqlite_write_lock_busy", refused)
+    _invoke_real_busy_command(tmp_path, monkeypatch, "abandon", ROSTERS[0], window=None)
+    assert refusals == [79.0, 80.0]
 
 
 @pytest.mark.parametrize("command", ["abandon", "export-resume"])
