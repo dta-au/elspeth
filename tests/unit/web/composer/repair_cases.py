@@ -146,6 +146,16 @@ def _merge_graph(**fields: Any) -> Build:
     return _graph(_FORK, _coalesce(**fields))
 
 
+def _joined(coalesce_id: str) -> Build:
+    """A coalesce whose reader names it by id, in front of an output called ``joined``."""
+    return _graph(
+        _FORK,
+        _without(_coalesce(id=coalesce_id), "on_success"),
+        _step("copy", coalesce_id, "joined"),
+        outputs=("joined",),
+    )
+
+
 def _statistics(**fields: Any) -> Args:
     return {
         "id": "stats",
@@ -518,15 +528,23 @@ CASES: tuple[RepairCase, ...] = (
         "node_id_collides_with_source_or_sink",
         _edit(_graph(_step("main", "rows", "main")), _edges(("out", "main", "main"))),
         _edit(_LINEAR, _edges(("out", "copy", "main"))),
-        "Give the node an unused id. Update each edge and scope_opener that meant the node",
+        "Give the node an unused id. Update each input, branches value, edge and scope_opener that used the old id for the node",
         "Leave the routes and edges that meant the source or output as they are",
     ),
     _case(
         "node_id_collides_with_source_or_sink",
         _graph(_queue("main"), _step("copy", "main", "main"), on_success="main"),
         _graph(_queue("pool"), _step("copy", "pool", "main"), on_success="pool"),
-        "a queue's own input and the routes that feed it change with its id",
+        "A queue's own input and the routes that feed it change with its id",
         name="queue",
+    ),
+    # A coalesce without on_success is read by its id, so that reader's input changes in the same step.
+    _case(
+        "node_id_collides_with_source_or_sink",
+        _joined("joined"),
+        _joined("merged"),
+        "Update each input, branches value, edge and scope_opener that used the old id for the node",
+        name="read_by_id",
     ),
     _case(
         "queue_name_collision",

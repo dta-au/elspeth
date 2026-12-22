@@ -115,7 +115,7 @@ def test_a_name_clash_names_its_component_and_teaches_a_repair_that_works(tmp_pa
             "node_id_collides_with_source_or_sink",
             "node:main",
             "The name 'main' is used by a node of type transform and an output.",
-            "Give the node an unused id. Update each edge and scope_opener that meant the node",
+            "Give the node an unused id. Update each input, branches value, edge and scope_opener that used the old id for the node",
             rename_node,
         ),
     ]

@@ -1559,8 +1559,9 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
     DirectValidationGuidance(
         "node_id_collides_with_source_or_sink",
         "The named node has the same name as an output or a source. Sources, nodes and outputs share one set of names.",
-        "Give the node an unused id. Update each edge and scope_opener that meant the node; a queue's own input and the routes "
-        "that feed it change with its id. Leave the routes and edges that meant the source or output as they are.",
+        "Give the node an unused id. Update each input, branches value, edge and scope_opener that used the old id for the node. "
+        "A queue's own input and the routes that feed it change with its id. Leave the routes and edges that meant the source "
+        "or output as they are.",
     ),
     DirectValidationGuidance(
         "coalesce_branches_invalid",
