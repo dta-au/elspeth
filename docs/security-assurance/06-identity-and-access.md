@@ -141,7 +141,7 @@ Registration is controlled by `registration_mode` (default `open`):
 | Mode | `POST /api/auth/register` | Admission of the new identity |
 |---|---|---|
 | `open` | Accepted; a token is returned at once | Active at first sign-in. Anyone who can reach the site can register ([01 § 7](01-system-overview-and-boundary.md#7-security-relevant-settings--deployment-record)) |
-| `email_verified` | Requires an email address. A one-use verification token (24-hour lifetime, stored as a SHA-256 hash) is written to an owner-only outbox file, `email-verifications.jsonl` under `data_dir`; delivering the email is the deployment's job | `pending` until an administrator activates it |
+| `email_verified` | Requires an email address. A one-use verification token (24-hour lifetime, stored as a SHA-256 hash) is written to an owner-only outbox file, `email-verifications.jsonl` under `data_dir`; delivering the email is the deployment's job. The link verifies the address and issues no token, on whichever device it is opened; the person then signs in with their password. A browser that is already signed in stays signed in as it was | `pending` until an administrator activates it |
 | `closed` | Returns 404 | Accounts are created by an operator (`elspeth composer users add`) or a local-account administrator (§ 3.3), and are `pending` until an administrator activates them |
 
 Outside a local test host, `email_verified` requires a publicly reachable
@@ -201,7 +201,7 @@ so an unknown event type fails the write.
 | Event | Written when |
 |---|---|
 | `login` (success or failure) | Local sign-in; SSO callback |
-| `token_issued` | Any token issued, with how (`login`, `register`, `email_verification`, `refresh`, SSO complete) and its issue and expiry times |
+| `token_issued` | Any token issued, with how (`login`, `register`, `refresh`, SSO complete) and its issue and expiry times |
 | `auth_failure` | Any refused authentication, with a failure category, the stage, and the exception class — never the external error text |
 | `logout` | Sign-out |
 | Admission and authority events | § 3.4 |
