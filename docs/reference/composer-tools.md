@@ -542,7 +542,7 @@ Wire a blob as the pipeline source. Resolves the blob's storage path internally 
 | `plugin` | string | No | Source plugin override. Inferred from MIME type if omitted. |
 | `on_success` | string | **Yes** | Connection name for downstream nodes |
 | `on_validation_failure` | string | For new sources | Explicit `"discard"` or an eligible named route. Omission preserves the same existing source's choice; null/empty is invalid. |
-| `options` | object | No | Plugin options. When rebinding an existing source of the same plugin, omission keeps its configured options and the result names them; supplied options replace all of them. The file binding, its reviews and values derived from the earlier file always follow the new file. `set_source_from_blobs` follows the same rule. |
+| `options` | object | No | Plugin options. When rebinding an existing source of the same plugin, omission keeps its configured options and the result names them; supplied options replace all of them. When the new file differs, the kept options are checked against its header: settings that do not fit refuse the call with `source_options_file_mismatch`, which names them and changes nothing, and a file with no readable header keeps them with a note that they were not checked. The result also says when a column promise given for the earlier file was dropped. The file binding, its reviews and values derived from the earlier file always follow the new file. `set_source_from_blobs` keeps and replaces options in the same way; it reads no file content, so it checks none. |
 
 **When to use:** When the user has uploaded a file through the web UI and wants to use it as the pipeline input. Prefer this over `set_source` for uploaded files — it handles path resolution and plugin inference.
 

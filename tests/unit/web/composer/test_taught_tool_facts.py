@@ -22,7 +22,7 @@ from elspeth.web.composer import skills
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools import ToolResult, get_tool_definitions
 from elspeth.web.composer.tools.generation import explain_validation_code
-from elspeth.web.composer.tools.sources import _REBIND_OPTIONS_NOTE
+from elspeth.web.composer.tools.sources import _REBIND_FIT_NOTE, _REBIND_OPTIONS_NOTE
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.execution._validation_materialization import FileInjectContentRefusal
 from elspeth.web.interpretation_state import (
@@ -148,6 +148,8 @@ def test_what_the_server_derived_from_the_earlier_file_does_not_carry_over(blob_
 def test_rebind_texts_state_the_options_rule() -> None:
     for tool in (_SINGLE, _PLURAL):
         assert _REBIND_OPTIONS_NOTE in _description(tool)
+        # Only the single binding checks what it keeps (test_source_rebind_fit.py).
+        assert (_REBIND_FIT_NOTE in _description(tool)) is (tool == _SINGLE)
     assert "a source of the same plugin keeps its configured options" in _skill("pipeline_composer")
 
 

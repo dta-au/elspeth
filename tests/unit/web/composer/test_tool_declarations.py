@@ -203,7 +203,9 @@ class TestSetSourceFromBlobMigration:
                 "Use 'options' for plugin-specific config (e.g., 'column' and 'schema' for text sources). "
                 "Rebinding a source: omit 'options' to keep its configured options when the source plugin stays the same; "
                 "options you send replace all of them. The file binding, its reviews and what was derived from the earlier file "
-                "always follow the new file."
+                "always follow the new file. "
+                "Look at the new file first and send options if its layout differs: "
+                "kept settings that do not fit its header are refused by name."
             ),
             "parameters": {
                 "type": "object",

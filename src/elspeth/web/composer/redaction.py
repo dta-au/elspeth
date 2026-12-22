@@ -1583,8 +1583,8 @@ class SetSourceFromBlobArgumentsModel(BaseModel):
     options of a same-plugin source, supplied replaces them whole. The slot
     is declared with ``Field(default_factory=dict)`` rather than
     ``options: dict | None = None`` because the summarizer needs a real
-    mapping value: the audit side records an absent slot as an empty option
-    shape, not as a separate ``None`` shape.
+    mapping value. The audit side omits an absent slot and records a supplied
+    empty mapping as an empty option shape, so the two stay distinguishable.
 
     ``plugin`` omission triggers MIME-type-based inference. Failure-choice
     omission is tracked by model_fields_set and preserves only an existing

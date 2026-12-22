@@ -27,6 +27,7 @@ from elspeth.contracts.schema import FieldDefinition, get_aggregation_contract_o
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
 from elspeth.contracts.value_source import get_catalog_values
+from elspeth.core.config import _MAX_NODE_NAME_LENGTH, _RESERVED_EDGE_LABELS
 from elspeth.core.expression_parser import ExpressionEvaluationError, ExpressionEvaluationKind, ExpressionParser
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.infrastructure.manager import (
@@ -503,6 +504,8 @@ _CONSUMER_REWIRE: Final = (
     "Keep downstream field requirements satisfied, including renamed nested fields."
 )
 
+
+_RESERVED_NAMES: Final[str] = ", ".join(f"'{label}'" for label in sorted(_RESERVED_EDGE_LABELS))
 
 _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
@@ -1180,7 +1183,9 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"source_name_invalid",
         "A named source uses an invalid name.",
-        "Source names must be short lowercase identifiers; rename the source key and re-emit.",
+        f"Choose a lowercase source name of 1-{_MAX_NODE_NAME_LENGTH} characters that starts with a letter and uses only letters, "
+        f"digits, underscores and hyphens. Do not use a reserved name ({_RESERVED_NAMES}). Rename the source key and update "
+        "every edge that names the source.",
     ),
     (
         r"reserved_node_id|Reserved node id|reserved source producer namespace",
@@ -1552,17 +1557,24 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "id == input. Use only JSON values in options.",
     ),
     DirectValidationGuidance(
+        "coalesce_branches_invalid",
+        "A coalesce needs at least two different branches, and each branch name and connection must be a string.",
+        "Set branches to every branch of the gate that forks these rows, each name once. If the rows are not forked, remove "
+        "the coalesce and route the previous step's on_success to where the coalesce sent them.",
+    ),
+    DirectValidationGuidance(
         "node_id_invalid",
         "A node id breaks the name rules, or is a reserved name.",
-        "Choose an id of 1-38 characters that starts with a letter and uses only letters, digits, underscores and hyphens; "
-        "a queue's id is lowercase. Do not use 'source', a 'source:' prefix, a routing keyword or a "
-        "leading '__'. Update every route, input, edge and scope_opener that used the old id.",
+        f"Choose an id of 1-{_MAX_NODE_NAME_LENGTH} characters that starts with a letter and uses only letters, digits, "
+        "underscores and hyphens; a queue's id is lowercase. Do not use 'source', a 'source:' prefix or a reserved name "
+        f"({_RESERVED_NAMES}). Update every route, input, edge and scope_opener that used the old id.",
     ),
     DirectValidationGuidance(
         "output_name_invalid",
         "An output's sink_name breaks the name rules, or is a reserved name.",
-        "Choose a lowercase sink_name that starts with a letter and uses only letters, digits, underscores and hyphens, and is "
-        "not reserved. Update every route and edge that names the output.",
+        f"Choose a lowercase sink_name of 1-{_MAX_NODE_NAME_LENGTH} characters that starts with a letter, a digit or one "
+        "underscore and uses only letters, digits, underscores and hyphens. Do not use a reserved name "
+        f"({_RESERVED_NAMES}). Update every route and edge that names the output.",
     ),
     DirectValidationGuidance(
         "connection_label_invalid",
@@ -1944,6 +1956,13 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "The artifact changed while its source binding was being checked. The attempted binding was not applied.",
         "Re-read the intended artifact's current metadata and content evidence, then retry the binding against that "
         "version. Do not keep a stale hash or change unrelated graph structure.",
+    ),
+    DirectValidationGuidance(
+        "source_options_file_mismatch",
+        "The call kept the source's stored options, and the settings named in the message do not fit the new file's header. "
+        "Nothing was changed.",
+        "Look at the new file, then make the call again and send options that describe it. Options you send replace all the "
+        "stored ones, so repeat those you still need. Ask the user when the file does not settle a value.",
     ),
     DirectValidationGuidance(
         "source_blob_encoding_invalid",

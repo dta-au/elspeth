@@ -24,7 +24,9 @@ from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.plugins.sources.blob_rows import _ROW_FIELDS as _BLOB_ROWS_ROW_FIELDS
+from elspeth.plugins.sources.csv_source import CSVSourceConfig
 from elspeth.plugins.sources.field_normalization import declarable_field_name
+from elspeth.plugins.sources.json_source import JSONSourceConfig
 from elspeth.web.composer.authority_hashing import project_composer_authority_payload
 from elspeth.web.composer.inventory_response_contracts import PLUGIN_INVENTORY_RESPONSE_CONTRACT
 from elspeth.web.composer.protocol import ToolArgumentError
@@ -41,6 +43,7 @@ from elspeth.web.composer.source_inspection import (
     inspect_blob_content,
     inspect_csv_source_content,
 )
+from elspeth.web.composer.source_rebind_fit import UNCHECKED, FileSample, RebindFit, csv_rebind_fit, json_rebind_fit
 from elspeth.web.composer.state import (
     CompositionState,
     SourceSpec,
@@ -78,6 +81,7 @@ from elspeth.web.composer.tools._common import (
     _saved_graph_credential_wiring_contract_failure,
     _saved_graph_plugin_policy_failure,
     _saved_graph_rejection_result,
+    _source_options_for_prevalidation,
     _source_review_requirement_id,
     _validate_source_path,
     resolve_failure_route_choice,
@@ -1242,16 +1246,94 @@ def _source_kept_by_single_blob_rebind(
     return replace(kept_source, options=kept) if kept else None
 
 
-def _rebind_hints(source_name: str, source: SourceSpec, *, kept: SourceSpec | None) -> tuple[ComposerHint, ...]:
+def _rebind_reads_another_file(stored: SourceSpec, resolved: _ResolvedSourceBlob, *, context: ToolContext) -> bool:
+    """Whether the bound bytes differ from the ones the stored options were set for, as far as the records show."""
+    earlier_id = stored.options[_SOURCE_BLOB_REF_OPTION_KEY] if _SOURCE_BLOB_REF_OPTION_KEY in stored.options else None
+    if earlier_id == resolved.payload["blob_id"]:
+        # Only an authored source records which version of its file it was bound to.
+        earlier_authoring = stored.options[SOURCE_AUTHORING_KEY] if SOURCE_AUTHORING_KEY in stored.options else None
+        authoring = resolved.options[SOURCE_AUTHORING_KEY] if SOURCE_AUTHORING_KEY in resolved.options else None
+        return authoring is not None and (earlier_authoring is None or earlier_authoring["content_hash"] != authoring["content_hash"])
+    if type(earlier_id) is not str or context.session_engine is None or context.session_id is None:
+        return True
+    earlier = _sync_get_blob(context.session_engine, earlier_id, context.session_id)
+    return earlier is None or earlier["content_hash"] != resolved.payload["content_hash"]
+
+
+def _kept_options_fit(
+    resolved: _ResolvedSourceBlob,
+    *,
+    on_validation_failure: str,
+    source_name: str,
+    state: CompositionState,
+    context: ToolContext,
+) -> RebindFit | ToolResult:
+    """Read the new file's header as the kept options would. A refusal means the stored file could not be read."""
+
+    def refuse(message: str, error_code: str) -> ToolResult:
+        return _saved_graph_rejection_result(state, message, error_code=error_code, rejected_component=_source_component_id(source_name))
+
+    if resolved.plugin not in ("csv", "json"):
+        return UNCHECKED
+    if context.session_engine is None or context.session_id is None:
+        raise AuditIntegrityError("A resolved source blob requires the session context it was resolved in")
+    blob_id = resolved.payload["blob_id"]
+    # Row and bytes as one version: an update may commit while this call runs.
+    blob, data = _locked_read_ready_blob(
+        context.session_engine,
+        context.session_id,
+        blob_id,
+        data_dir=context.data_dir,
+        session_operation_context=context.session_operation_context,
+        session_operation_authority=context.session_operation_authority,
+    )
+    if blob is None or data is None:
+        return refuse(f"Blob '{blob_id}' is no longer available.", "source_blob_unavailable")
+    if blob["content_hash"] != resolved.payload["content_hash"]:
+        return refuse(f"Blob '{blob_id}' content changed while binding the source; retry the tool call.", "source_blob_changed")
+    sample = FileSample(
+        content=data[:_INSPECT_SOURCE_MAX_BYTES], filename=blob["filename"], mime_type=blob["mime_type"], size_bytes=blob["size_bytes"]
+    )
+    config = {**deep_thaw(_source_options_for_prevalidation(resolved.options)), "on_validation_failure": on_validation_failure}
+    if resolved.plugin == "csv":
+        return csv_rebind_fit(CSVSourceConfig.from_dict(config), sample)
+    return json_rebind_fit(JSONSourceConfig.from_dict(config), sample)
+
+
+def _dropped_guarantee(stored: SourceSpec | None, source: SourceSpec) -> bool:
+    """Whether the stored source promised columns and the rebound one does not."""
+    return stored is not None and any(
+        _supplied_guarantee_fields(stored.options, key)[1] and not _supplied_guarantee_fields(source.options, key)[0]
+        for key in _GUARANTEE_SCHEMA_OPTION_KEYS
+    )
+
+
+def _rebind_hints(
+    source_name: str,
+    source: SourceSpec,
+    *,
+    kept: SourceSpec | None,
+    stored: SourceSpec | None = None,
+    checked: bool = True,
+) -> tuple[ComposerHint, ...]:
     """Fact lines for what a rebind kept: option names only, and never the description's text."""
     hints: list[ComposerHint] = []
     if kept is not None:
+        names = ", ".join(sorted(kept.options))
+        unchecked = "" if checked else " They were not checked against the new file: no header could be read from it."
         hints.append(
             ComposerHint(
-                f"Source '{source_name}' kept its stored options ({', '.join(sorted(kept.options))}); send options to replace them all.",
+                f"Source '{source_name}' kept its stored options ({names}); send options to replace them all.{unchecked}",
                 requires_tools=frozenset(),
             )
         )
+        if _dropped_guarantee(stored, source):
+            hints.append(
+                ComposerHint(
+                    f"The column promise of source '{source_name}' (guaranteed_fields) was dropped: it was given for the earlier file.",
+                    requires_tools=frozenset(),
+                )
+            )
     if source.description is not None:
         hints.append(
             ComposerHint(
@@ -1360,6 +1442,21 @@ def _execute_set_source_from_blob(
             state, endpoint_policy_error, error_code="aws_s3_endpoint_url_not_allowed", rejected_component=_source_component_id(source_name)
         )
 
+    checked = True
+    if kept is not None and _rebind_reads_another_file(state.sources[source_name], resolved, context=context):
+        fit = _kept_options_fit(resolved, on_validation_failure=on_vf, source_name=source_name, state=state, context=context)
+        if isinstance(fit, ToolResult):
+            return fit
+        if fit.misfits:
+            return _saved_graph_rejection_result(
+                state,
+                f"Source '{source_name}' was not rebound: its kept settings ({', '.join(fit.misfits)}) do not fit the new file. "
+                "Nothing was changed. Look at the new file, then call again and send options for it.",
+                error_code="source_options_file_mismatch",
+                rejected_component=_source_component_id(source_name),
+            )
+        checked = fit.checked
+
     # The tool takes no description, so a rebind keeps the stored one.
     source = SourceSpec(
         plugin=resolved.plugin,
@@ -1384,7 +1481,7 @@ def _execute_set_source_from_blob(
         new_state,
         (_source_component_id(source_name),),
         data={**data, "source_blob": resolved.payload},
-        post_call_hints=_rebind_hints(source_name, source, kept=kept),
+        post_call_hints=_rebind_hints(source_name, source, kept=kept, stored=stored_source, checked=checked),
     )
 
 
@@ -1666,6 +1763,10 @@ _REBIND_OPTIONS_NOTE: Final[str] = (
     "options you send replace all of them. The file binding, its reviews and what was derived from the earlier file "
     "always follow the new file."
 )
+# Only the single binding reads the file, so only it can check what it keeps.
+_REBIND_FIT_NOTE: Final[str] = (
+    "Look at the new file first and send options if its layout differs: kept settings that do not fit its header are refused by name."
+)
 
 _SET_SOURCE_FROM_BLOBS_DECLARATION = ToolDeclaration(
     name="set_source_from_blobs",
@@ -1730,7 +1831,7 @@ _SET_SOURCE_FROM_BLOB_DECLARATION = ToolDeclaration(
         "Wire a blob as the pipeline source. Resolves the blob's storage path "
         "internally and infers the source plugin from its MIME type. "
         "Use 'options' for plugin-specific config (e.g., 'column' and 'schema' for text sources). "
-        f"{_REBIND_OPTIONS_NOTE}"
+        f"{_REBIND_OPTIONS_NOTE} {_REBIND_FIT_NOTE}"
     ),
     json_schema={
         "type": "object",

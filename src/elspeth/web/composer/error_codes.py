@@ -266,6 +266,7 @@ _EMITTED_VALIDATION_ERROR_CODES: Final[frozenset[str]] = frozenset(
         "source_still_referenced",
         "source_data_contract_required",
         "source_on_success_dangling",
+        "source_options_file_mismatch",
         "source_path_policy_invalid",
         "splice_validation_failed",
         "splice_derivation_conflict",
@@ -432,7 +433,6 @@ EXACT_VALIDATION_EXPLANATION_FACTS: Final = MappingProxyType(
         "proposal_tool_not_eligible": "The stored proposal's tool is never staged for approval, so accepting it was refused and the proposal was rejected. Nothing ran.",
         "validation_error": "Validation rejected the proposed configuration. This umbrella code does not identify the failed rule.",
         # CompositionState graph and plugin contract validation.
-        "coalesce_branches_invalid": "Coalesce requires at least two distinct branches. A named branch or connection must be a string.",
         "coalesce_timeout_invalid": "When set, a coalesce timeout must be a finite positive number.",
         "contract_probe_deferred": "Checking this field contract requires file content. The check is deferred to runtime preflight.",
         "edge_route_mismatch": "The explicit sink edge disagrees with the runtime route declared by its source or node.",

@@ -569,7 +569,12 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - `file_inject`: the option help, refusals and documentation now write the null miss policy as `on_miss: "null"`. A bare
   YAML or JSON `null` means unset, which fails the row. The policy itself is unchanged.
 - Composer: rebinding a source to another file keeps its configured options when the call omits them and the source
-  plugin is unchanged, and the result names the kept options. Options sent with the call replace all of them.
+  plugin is unchanged, and the result names the kept options. Options sent with the call replace all of them. When the
+  new file differs, `set_source_from_blob` checks the kept options against its header and refuses, naming the settings
+  that do not fit (`source_options_file_mismatch`). A header that cannot be read keeps the options and the result says
+  they were not checked.
+- Composer: the repairs for an invalid source, node or output name state the exact length limit, characters and reserved
+  names. A coalesce with fewer than two different branches now gets a repair.
 - Composer: a pipeline proposal with an unknown node type, a reserved or invalid name, or a name shared between
   components now receives its specific error code and repair.
 - Composer: adding, patching or inserting a step whose term review is not wired into the prompt now reports

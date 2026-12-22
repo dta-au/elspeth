@@ -814,10 +814,14 @@ call `create_blob` with the generated artifact, then retry the full requested
 topology using `source.blob_id` or `set_source_from_blob`. Do not stop in prose,
 ask for a file upload, or shrink the workflow after this repairable path error.
 
-To point an existing source at another file, call `set_source_from_blob` (or
-`set_source_from_blobs`) without `options`: a source of the same plugin keeps
-its configured options, and the result names them. `options` you send replace
-all of them.
+To point an existing source at another file, look at the new file first. If its
+layout is the same, call `set_source_from_blob` (or `set_source_from_blobs`)
+without `options`: a source of the same plugin keeps its configured options,
+and the result names them. If its columns or delimiter differ, send `options`
+for the new file; they replace all the stored ones. `set_source_from_blob`
+refuses, by name, kept settings that do not fit the new file's header, and
+changes nothing. When its result says the kept options were not checked, no
+header could be read: compare them with the file yourself.
 
 If a generated-source mutation is rejected before the source blob is created or
 bound, the generated artifact is still yours to use. Do not ask the user for a

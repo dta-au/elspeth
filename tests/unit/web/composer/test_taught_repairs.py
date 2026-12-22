@@ -1,4 +1,16 @@
-"""Every taught repair, followed literally on the proposal surface, clears its error."""
+"""Every taught repair, followed literally on the proposal surface, clears its error.
+
+What this file closes: every registered error code has a proven repair, or an
+entry in ``repair_cases.py`` that gives the reason it has none. A case fails when
+its repair stops working or when a phrase it quotes leaves the served text.
+
+What it cannot close: a sentence that no case quotes can turn false unnoticed.
+Prose has no check short of pinning each whole text, and a whole-text pin only
+says that the text moved, not that it is wrong. So a case must quote the step it
+follows. The name rules are the exception: their limits come from the validator's
+constants, and ``test_name_repairs_state_the_rule_the_validator_applies`` probes
+each stated rule.
+"""
 
 from __future__ import annotations
 
@@ -11,13 +23,26 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
+from elspeth.core.config import _MAX_NODE_NAME_LENGTH, _RESERVED_EDGE_LABELS
 from elspeth.plugins.transforms.llm.base import LLMConfig
+from elspeth.web.composer.error_codes import REGISTERED_ERROR_CODES
 from elspeth.web.composer.pipeline_planner import _PLANNER_DECLARED_TOOL_NAMES, _allowlisted_candidate_feedback
 from elspeth.web.composer.tools import build_set_pipeline_candidate, generation, get_tool_definitions
 from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.composer.tools.generation import explain_validation_code, validation_guidance_items
 from elspeth.web.composer.tools.sessions import SetPipelineCandidate
-from tests.unit.web.composer.repair_cases import CASES, PARTIAL_REPAIRS, UNPROVEN, Args, RepairCase
+from tests.unit.web.composer.repair_cases import (
+    CASES,
+    PARTIAL_REPAIRS,
+    UNPROVEN,
+    WITHOUT_REPAIR,
+    Args,
+    RepairCase,
+    _edit,
+    _graph,
+    _named_source,
+    _step,
+)
 from tests.unit.web.composer.test_set_pipeline_candidate import _empty_state, _trained_context
 
 
@@ -67,14 +92,23 @@ def test_a_repair_that_skips_one_taught_step_is_still_refused(partial: RepairCas
     assert _propose(partial.repaired(tmp_path), tmp_path).acceptable
 
 
-def _unproven_guidance(live: Iterable[str], cases: Iterable[RepairCase], unproven: frozenset[str]) -> list[str]:
-    """Every way the case table and the live catalogue can disagree."""
-    live_codes = set(live)
+def _unproven_guidance(
+    registered: Iterable[str],
+    served: Iterable[str],
+    cases: Iterable[RepairCase] = CASES,
+    unproven: frozenset[str] = UNPROVEN,
+    without_repair: frozenset[str] = WITHOUT_REPAIR,
+) -> list[str]:
+    """Every way the case table can disagree with the registry and with the texts it serves."""
+    registry, live = set(registered), set(served)
     proven = {case.code for case in cases}
     return [
-        *(f"no repair case: {code}" for code in sorted(live_codes - proven - unproven)),
+        *(f"no repair case: {code}" for code in sorted(live - proven - unproven)),
+        *(f"no repair and no reason: {code}" for code in sorted(registry - live - without_repair)),
         *(f"listed as unproven but has a case: {code}" for code in sorted(proven & unproven)),
-        *(f"not a live code: {code}" for code in sorted((proven | unproven) - live_codes)),
+        *(f"listed as without a repair but serves one: {code}" for code in sorted(live & without_repair)),
+        *(f"serves no repair: {code}" for code in sorted((proven | unproven) - live)),
+        *(f"not a registered code: {code}" for code in sorted((live | without_repair) - registry)),
     ]
 
 
@@ -82,20 +116,70 @@ def _live_codes() -> list[str]:
     return [code for code, _guidance in validation_guidance_items()]
 
 
-def test_every_live_code_has_a_proven_repair_or_is_listed() -> None:
+def test_every_registered_code_has_a_proven_repair_or_a_reason() -> None:
     assert len({case.id for case in CASES}) == len(CASES)
-    assert not _unproven_guidance(_live_codes(), CASES, UNPROVEN)
+    assert not _unproven_guidance(REGISTERED_ERROR_CODES, _live_codes())
 
 
 def test_the_closure_reports_new_lost_and_stale_entries() -> None:
-    live = _live_codes()
-    assert _unproven_guidance([*live, "brand_new_code"], CASES, UNPROVEN) == ["no repair case: brand_new_code"]
+    live, registered = _live_codes(), REGISTERED_ERROR_CODES
+    new = "brand_new_code"
+    assert _unproven_guidance(registered | {new}, live) == [f"no repair and no reason: {new}"]
+    assert _unproven_guidance(registered | {new}, [*live, new]) == [f"no repair case: {new}"]
     without = [case for case in CASES if case.code != "gate_missing_condition"]
-    assert _unproven_guidance(live, without, UNPROVEN) == ["no repair case: gate_missing_condition"]
-    assert _unproven_guidance(live, CASES, UNPROVEN | {"retired_code"}) == ["not a live code: retired_code"]
-    assert _unproven_guidance(live, CASES, UNPROVEN | {"gate_missing_condition"}) == [
+    assert _unproven_guidance(registered, live, without) == ["no repair case: gate_missing_condition"]
+    assert _unproven_guidance(registered, live, unproven=UNPROVEN | {"gate_missing_condition"}) == [
         "listed as unproven but has a case: gate_missing_condition"
     ]
+    assert _unproven_guidance(registered, live, without_repair=WITHOUT_REPAIR | {"retired_code"}) == ["not a registered code: retired_code"]
+    lost = [code for code in live if code != "gate_missing_condition"]
+    assert _unproven_guidance(registered, lost) == [
+        "no repair and no reason: gate_missing_condition",
+        "serves no repair: gate_missing_condition",
+    ]
+
+
+def _name_proposal(code: str, name: str) -> Any:
+    if code == "node_id_invalid":
+        return _graph(_step(name, "rows", "main"))
+    if code == "output_name_invalid":
+        return _graph(_step("copy", "rows", name), outputs=(name,))
+    return _edit(_graph(_step("copy", "rows", "main")), _named_source(name))
+
+
+@pytest.mark.parametrize(
+    ("code", "first_characters", "good", "bad"),
+    [
+        ("source_name_invalid", "starts with a letter and", ("b", "a-b_9"), ("9a", "_a", "Orders", "a b", "a.b")),
+        ("node_id_invalid", "starts with a letter and", ("b", "A-b_9"), ("9a", "_a", "a b", "a.b")),
+        (
+            "output_name_invalid",
+            "starts with a letter, a digit or one underscore and",
+            ("b", "9a", "_a", "a-b_9"),
+            ("__a", "-a", "Main", "a b", "a.b"),
+        ),
+    ],
+    ids=["source", "node", "output"],
+)
+def test_name_repairs_state_the_rule_the_validator_applies(
+    code: str, first_characters: str, good: tuple[str, ...], bad: tuple[str, ...], tmp_path: Path
+) -> None:
+    guidance = explain_validation_code(code)
+    assert guidance is not None
+    repair = guidance[1]
+    assert f"of 1-{_MAX_NODE_NAME_LENGTH} characters that {first_characters} uses only letters, digits, underscores and hyphens" in repair
+    # "lowercase" is a rule for sources and outputs; for nodes only a queue has it.
+    assert ("Choose a lowercase" in repair) is (code != "node_id_invalid")
+    for label in _RESERVED_EDGE_LABELS:
+        assert f"'{label}'" in repair
+
+    def refused(name: str) -> bool:
+        errors = _propose(_name_proposal(code, name)(tmp_path), tmp_path).result.validation.errors
+        return code in {error.error_code for error in errors}
+
+    longest = "a" * _MAX_NODE_NAME_LENGTH
+    assert [name for name in (*good, longest) if refused(name)] == []
+    assert [name for name in (*bad, longest + "a", *sorted(_RESERVED_EDGE_LABELS)) if not refused(name)] == []
 
 
 # --- tools a repair may name ---------------------------------------------------------------------
@@ -113,6 +197,7 @@ EDIT_TOOL_ONLY = frozenset(
         "output_not_found",
         "source_binding_locked",
         "source_blob_review_required",
+        "source_options_file_mismatch",
     }
 )
 

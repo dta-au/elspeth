@@ -2,18 +2,21 @@
 
 ``CASES`` holds one or more cases per closed validation code. A case submits a
 rejected ``set_pipeline`` proposal, applies only what ``taught`` quotes from the
-served repair, and submits again. ``UNPROVEN`` names every code that has no such
-case yet. ``test_taught_repairs.py`` compares the two with the live catalogue.
+served repair, and submits again. ``UNPROVEN`` names every served repair that has
+no such case, and ``WITHOUT_REPAIR`` every registered code that serves no repair,
+each with its reason. ``test_taught_repairs.py`` compares the three with the live
+registry and catalogue.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from elspeth.web.composer.error_codes import NON_EMITTING_REGISTERED_ERROR_CODES
 from elspeth.web.interpretation_state import RAW_HTML_CLEANUP_USER_TERM
 from tests.unit.web.composer.test_fork_relay_real_config import _gate, _separate_fork_gates
 from tests.unit.web.composer.test_set_pipeline_candidate import _linear_args, _structured_llm_args
@@ -264,6 +267,10 @@ def _source(**fields: Any) -> Callable[[Args], None]:
     return lambda args: args["source"].update(fields)
 
 
+def _named_source(name: str) -> Callable[[Args], None]:
+    return lambda args: args.update(sources={name: args.pop("source")})
+
+
 def _output_options(**fields: Any) -> Callable[[Args], None]:
     return lambda args: args["outputs"][0]["options"].update(fields)
 
@@ -491,6 +498,12 @@ CASES: tuple[RepairCase, ...] = (
         "Choose a lowercase sink_name",
     ),
     _case(
+        "source_name_invalid",
+        _edit(_LINEAR, _named_source("Bad Name")),
+        _edit(_LINEAR, _named_source("orders")),
+        "Choose a lowercase source name",
+    ),
+    _case(
         "checkpoint_ineligible",
         _graph(_step("main", "rows", "main")),
         _LINEAR,
@@ -524,6 +537,19 @@ CASES: tuple[RepairCase, ...] = (
         _merge_graph(branches=None),
         _merge_graph(),
         "Set branches to a mapping of fork branch name -> the connection ARRIVING at the coalesce",
+    ),
+    _case(
+        "coalesce_branches_invalid",
+        _merge_graph(branches=["left"]),
+        _merge_graph(),
+        "Set branches to every branch of the gate that forks these rows, each name once",
+    ),
+    _case(
+        "coalesce_branches_invalid",
+        _graph(_coalesce(input="rows", branches=["rows"])),
+        _graph(_step("copy", "rows", "main")),
+        "If the rows are not forked, remove the coalesce and route the previous step's on_success",
+        name="no_fork",
     ),
     _case(
         "coalesce_config_invalid",
@@ -570,6 +596,12 @@ CASES: tuple[RepairCase, ...] = (
         "that transform's on_success must be a unique connection name (NOT a sink)",
     ),
     # --- forks ---
+    _case(
+        "fork_roster_mismatch",
+        _merge_graph(branches=["left", "right", "ghost"]),
+        _merge_graph(),
+        "exactly the gate's fork_to list",
+    ),
     _case(
         "fork_branch_no_destination",
         _graph(_FORK, _step("left_arm", "left", "main")),
@@ -1133,84 +1165,259 @@ PARTIAL_REPAIRS: tuple[RepairCase, ...] = (
     ),
 )
 
-# Codes with no case above. This list only shrinks: a new code needs a case, not an entry.
-UNPROVEN: frozenset[str] = frozenset(
-    {
-        # Historical codes that nothing emits now.
-        "gate_condition_ignores_stated_threshold",
-        "interpretation_review_draft_malformed",
-        # A whole proposal is refused under another code first; an edit tool or a saved graph can still produce these.
-        "aggregation_missing_on_error",
-        "contract_config_invalid",
-        "diff_baseline_unavailable",
-        "fork_roster_mismatch",
-        "no_source_configured",
-        "pipeline_decision_unregistered",
-        "queue_name_collision",
-        "row_union_name_invalid",
-        "row_union_timeout_invalid",
-        "source_binding_ambiguous",
-        "source_name_invalid",
-        "transform_missing_on_error",
-        # Only an edit tool produces these.
-        "batch_dependency_refused",
-        "edge_not_found",
-        "edge_not_lowerable",
-        "edge_route_conflict",
-        "node_not_found",
-        "node_routing_patch_invalid",
-        "output_not_found",
-        "queries_patch_omits_existing",
-        "routing_only_edit_invalid",
-        "server_owned_review_protected",
-        "source_binding_locked",
-        "source_not_found",
-        "splice_derivation_conflict",
-        "splice_ids_not_distinct",
-        "splice_replay_conflict",
-        "splice_topology_unsupported",
-        "splice_validation_failed",
-        # Plugin availability, credentials and secrets: an operator or the user supplies the repair.
-        "credential_literal_forbidden",
-        "credential_unavailable",
-        "disallowed_secret_ref",
-        "missing_secret_ref",
-        "plugin_not_allowed_on_web",
-        "plugin_not_enabled",
-        "plugin_not_installed",
-        "plugin_unavailable",
-        "profile_unavailable",
-        "secret_context_unavailable",
-        "secret_target_required",
-        "secret_target_unsupported",
-        "unauthorized_secret_ref",
-        # Stored files: the repair needs a real session and its files.
-        "blob_quota_exceeded",
-        "file_inject_content_not_uploaded",
-        "inline_prompt_too_long",
-        "inline_source_comparison_incomplete",
-        "inline_source_content_conflict",
-        "inline_source_csv_inspection_failed",
-        "llm_authored_inline_blob_content",
-        "provider_config_path_policy_invalid",
-        "source_binding_context_unavailable",
-        "source_blob_changed",
-        "source_blob_duplicate",
-        "source_blob_encoding_invalid",
-        "source_blob_identity_invalid",
-        "source_blob_plugin_required",
-        "source_blob_review_required",
-        "source_blob_unavailable",
-        # Graph and field shapes not built here yet.
-        "collector_nested_output_invalid",
-        "contract_probe_failed",
-        "field_name_header_spelling",
-        "field_name_lookup_unreachable",
-        "llm_retry_budget_policy",
-        "on_error_closer_out_of_region",
-        "query_generated_fields_required",
-        "review_reconciliation_failed",
-        "semantic_contract_violation",
-        "transform_declared_output_not_guaranteed",
-    }
-)
+# Reasons why a code has no case above. A new code needs a case; an entry here is a decision a reviewer can see.
+_UNPROVEN_REASONS: Mapping[str, frozenset[str]] = {
+    "Historical codes that nothing emits now.": frozenset(
+        {
+            "gate_condition_ignores_stated_threshold",
+            "interpretation_review_draft_malformed",
+        }
+    ),
+    "A whole proposal is refused under another code first; an edit tool or a saved graph can still produce these.": frozenset(
+        {
+            "aggregation_missing_on_error",
+            "contract_config_invalid",
+            "diff_baseline_unavailable",
+            "no_source_configured",
+            "pipeline_decision_unregistered",
+            "queue_name_collision",
+            "row_union_name_invalid",
+            "row_union_timeout_invalid",
+            "transform_missing_on_error",
+        }
+    ),
+    "Only an edit tool produces these.": frozenset(
+        {
+            "batch_dependency_refused",
+            "edge_not_found",
+            "edge_not_lowerable",
+            "edge_route_conflict",
+            "node_not_found",
+            "node_routing_patch_invalid",
+            "output_not_found",
+            "queries_patch_omits_existing",
+            "routing_only_edit_invalid",
+            "server_owned_review_protected",
+            "source_binding_locked",
+            "source_not_found",
+            "splice_derivation_conflict",
+            "splice_ids_not_distinct",
+            "splice_replay_conflict",
+            "splice_topology_unsupported",
+            "splice_validation_failed",
+        }
+    ),
+    "Plugin availability, credentials and secrets: an operator or the user supplies the repair.": frozenset(
+        {
+            "credential_literal_forbidden",
+            "credential_unavailable",
+            "disallowed_secret_ref",
+            "missing_secret_ref",
+            "plugin_not_allowed_on_web",
+            "plugin_not_enabled",
+            "plugin_not_installed",
+            "plugin_unavailable",
+            "profile_unavailable",
+            "secret_context_unavailable",
+            "secret_target_required",
+            "secret_target_unsupported",
+            "unauthorized_secret_ref",
+        }
+    ),
+    "Stored files: the repair needs a real session and its files.": frozenset(
+        {
+            "blob_quota_exceeded",
+            "file_inject_content_not_uploaded",
+            "inline_prompt_too_long",
+            "inline_source_comparison_incomplete",
+            "inline_source_content_conflict",
+            "inline_source_csv_inspection_failed",
+            "llm_authored_inline_blob_content",
+            "provider_config_path_policy_invalid",
+            "source_binding_context_unavailable",
+            "source_blob_changed",
+            "source_blob_duplicate",
+            "source_blob_encoding_invalid",
+            "source_blob_identity_invalid",
+            "source_blob_plugin_required",
+            "source_blob_review_required",
+            "source_blob_unavailable",
+        }
+    ),
+    "Graph and field shapes not built here yet.": frozenset(
+        {
+            "collector_nested_output_invalid",
+            "contract_probe_failed",
+            "field_name_header_spelling",
+            "field_name_lookup_unreachable",
+            "llm_retry_budget_policy",
+            "on_error_closer_out_of_region",
+            "query_generated_fields_required",
+            "review_reconciliation_failed",
+            "semantic_contract_violation",
+            "transform_declared_output_not_guaranteed",
+        }
+    ),
+    "Proven with real session files in test_source_rebind_fit.py.": frozenset(
+        {
+            "source_binding_ambiguous",
+            "source_options_file_mismatch",
+        }
+    ),
+}
+UNPROVEN: frozenset[str] = frozenset().union(*_UNPROVEN_REASONS.values())
+
+# Registered codes that serve no repair text, with the reason none is taught here.
+_WITHOUT_REPAIR_REASONS: Mapping[str, frozenset[str]] = {
+    "Registered, but nothing emits it.": NON_EMITTING_REGISTERED_ERROR_CODES,
+    "The graph checks emit it and serve no repair, also to a proposal. The repair text is still owed.": frozenset(
+        {
+            "coalesce_timeout_invalid",
+            "contract_probe_deferred",
+            "edge_route_mismatch",
+            "failsink_chain",
+            "failsink_ineligible_plugin",
+            "failsink_self_reference",
+            "failsink_unknown_output",
+            "fork_branch_declared_by_multiple_gates",
+            "gate_fork_route_without_fork_to",
+            "gate_fork_to_empty",
+            "gate_fork_to_without_fork_route",
+            "gate_route_target_unknown",
+            "gate_routes_empty",
+            "node_id_collides_with_source_or_sink",
+            "node_timeout_unsupported",
+            "pipeline_collection_cap_exceeded",
+            "transform_missing_plugin",
+            "transform_string_input_field_type_incompatible",
+            "transform_unexpected_condition",
+            "transform_unexpected_routes",
+            "value_transform_result_type_incompatible",
+            "web_scrape_auth_unavailable",
+        }
+    ),
+    "Plugin policy and run checks: the message or the operator names the repair.": frozenset(
+        {
+            "aws_s3_source_profile_required",
+            "empty_pipeline",
+            "fabricated_secret",
+            "llm_base_url_not_allowed",
+            "llm_tracing_not_allowed",
+            "missing_sink",
+            "missing_source",
+            "power_automate_origin_not_allowed",
+            "profile_alias_used_as_bucket",
+            "required_control_coverage",
+            "required_control_unavailable",
+            "resolved_pipeline_config_oversized",
+            "runtime_plugin_instantiation_failed",
+            "runtime_plugin_placement_invalid",
+            "runtime_preflight_failed",
+            "secret_ref_outside_credential_option",
+            "secret_ref_unaccounted",
+            "secret_ref_unaddressable",
+            "source_data_contract_analysis_limit_exceeded",
+            "state_shape_materialization",
+            "web_fetch_private_network_not_allowed",
+            "web_fetch_resource_config_invalid",
+            "web_fetch_resource_limit_exceeded",
+            "web_scrape_private_network_not_allowed",
+        }
+    ),
+    "Preview diagnostics carry their own suggested repair or state a fact.": frozenset(
+        {
+            "aggregation_numeric_value_field_type_mismatch_against_source_schema",
+            "csv_duplicate_headers",
+            "csv_fixed_schema_omits_observed_columns",
+            "csv_source_blob_header_mismatch",
+            "csv_source_field_resolution_error",
+            "declared_input_type_mismatch_against_source_schema",
+            "gate_expression_preview_memory_exhaustion",
+            "gate_expression_type_mismatch_against_source_schema",
+            "gate_expression_unbounded_string_amplification",
+            "runtime_preflight_not_run",
+            "source_inspection_failed",
+            "text_source_url_without_web_scrape",
+        }
+    ),
+    "An edit, file, review or import call was refused; its message carries the detail.": frozenset(
+        {
+            "blob_bound_delete",
+            "blob_bound_update",
+            "blob_content_size_limit",
+            "credential_material_rejected",
+            "duplicate_component_identity",
+            "edit_too_large",
+            "edited_text_too_large",
+            "empty_old",
+            "hash_mismatch_inline_blob_content",
+            "import_prompt_file_unverified",
+            "inline_blob_field_path_invalid",
+            "inline_blob_id_invalid",
+            "inline_blob_missing",
+            "inline_blob_not_ready",
+            "inline_blob_not_text",
+            "inline_blob_session_required",
+            "inspection_response_too_large",
+            "interpretation_review_blocked",
+            "interpretation_review_drift",
+            "interpretation_review_orphaned",
+            "interpretation_review_pending",
+            "interpretation_slot",
+            "invalid_metadata_name",
+            "invalid_target_text",
+            "invalid_utf8",
+            "malformed_inline_blob_content",
+            "missing_inline_blob_content",
+            "not_ready_inline_blob_content",
+            "oversized_inline_blob_content",
+            "part_invalid",
+            "part_not_found",
+            "prompt_file_too_large",
+            "prompt_template_parts_required",
+            "round_trip_unavailable",
+            "source_still_referenced",
+            "substring_not_found",
+            "substring_not_unique",
+            "target_changed",
+            "unsupported_target",
+        }
+    ),
+    "The call, turn or stored record failed, not the pipeline it describes.": frozenset(
+        {
+            "advisor_signoff_blocked",
+            "approval_batch_not_atomic",
+            "approval_proposal_pending",
+            "argument_canonicalization_failed",
+            "argument_error",
+            "canonical_schema",
+            "canonicalization",
+            "credential_material",
+            "discovery_only",
+            "duplicate_resolved_interpretation",
+            "inspect_after_uncheckpointed_mutation",
+            "invalid_arguments",
+            "invalid_wire_envelope",
+            "missing_required_path",
+            "model_validation",
+            "prompt_budget",
+            "proof_repair_exhausted",
+            "proposal_blob_reference_malformed",
+            "proposal_resource_unavailable",
+            "proposal_tool_not_eligible",
+            "rate_cap_per_session_day",
+            "rate_cap_per_term",
+            "schema_bound",
+            "schema_shape",
+            "schema_validation",
+            "semantic_rule",
+            "terminal_call_not_alone",
+            "validation_error",
+            "wire_envelope",
+            "wire_json_bounds",
+            "wire_json_invalid",
+            "wire_not_object",
+        }
+    ),
+}
+WITHOUT_REPAIR: frozenset[str] = frozenset().union(*_WITHOUT_REPAIR_REASONS.values())

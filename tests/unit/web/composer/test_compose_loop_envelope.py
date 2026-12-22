@@ -164,7 +164,11 @@ ENVELOPE_MAX_PROMPT_TOKENS_TRIVIAL_PROMPT = 50_000
 # keeping the 302 B headroom: corrected planner instructions (+1,339 B) and tool
 # descriptions (+690 B, mostly the options rule for rebinding a source). The
 # turn count is unchanged.
-ENVELOPE_MAX_PRODUCTION_BYTES_TRIVIAL_PROMPT = 304_840
+# Rebaselined 2026-12-22 by the measured largest turn (304,538 -> 305,022),
+# keeping the 302 B headroom: a source rebind checks the options it keeps
+# against the new file (the skill's rebind paragraph, and one sentence in the
+# set_source_from_blob description). The turn count is unchanged.
+ENVELOPE_MAX_PRODUCTION_BYTES_TRIVIAL_PROMPT = 305_324
 
 # Keep the existing two-payload allowance for catalog discovery followed by a
 # concrete clarification. The scenario has two legitimate provider transitions;
