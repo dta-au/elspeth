@@ -26,7 +26,6 @@ from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import transform_errors_table
 from elspeth.web.execution.failure_samples import (
     KNOWN_ERROR_CATEGORIES,
-    NON_CANONICAL_CATEGORY,
     UNRECOGNIZED_CATEGORY,
     ClientSafeFailureSummary,
     _client_safe_category,
@@ -163,15 +162,14 @@ class TestClientSafeFailureSummaryType:
         # ``kind`` is a two-value Literal naming the counting arm, not text.
         assert field_names == {"kind", "transform_id", "category", "count"}
 
-    def test_sentinels_are_not_members_of_the_closed_vocabulary(self) -> None:
-        """Both sentinels must stay distinguishable from a real category.
+    def test_sentinel_is_not_a_member_of_the_closed_vocabulary(self) -> None:
+        """The sentinel must stay distinguishable from a real category.
 
         ``unknown_category`` IS a real member, so a sentinel colliding with
         the vocabulary would make "we could not validate this" indistinguishable
         from "the plugin reported an unknown category".
         """
         assert UNRECOGNIZED_CATEGORY not in KNOWN_ERROR_CATEGORIES
-        assert NON_CANONICAL_CATEGORY not in KNOWN_ERROR_CATEGORIES
         assert "unknown_category" in KNOWN_ERROR_CATEGORIES
 
 
@@ -206,13 +204,14 @@ class TestClientSafeCategory:
         details = {"reason": "api_error", "error_type": "http_error"}
         assert _client_safe_category(details) == "api_error"
 
-    def test_non_canonical_envelope_reads_neither_of_its_tier3_fields(self) -> None:
+    def test_envelope_emits_only_its_reason(self) -> None:
         details = {
             "__non_canonical__": True,
-            "repr": f"{{'val': '{CANARY_ROW}'}}",
+            "representation": f"{{'val': '{CANARY_ROW}'}}",
             "serialization_error": f"Out of range float {CANARY_PROVIDER}",
+            "reason": "batch_failed",
         }
-        assert _client_safe_category(details) == NON_CANONICAL_CATEGORY
+        assert _client_safe_category(details) == "batch_failed"
 
     def test_missing_required_reason_still_raises(self) -> None:
         """Shape corruption stays loud — the sentinel is for VALUES only."""
@@ -221,7 +220,7 @@ class TestClientSafeCategory:
 
 
 class TestLoadTopFailureCategories:
-    def test_non_canonical_envelope_takes_precedence_over_known_reason(self) -> None:
+    def test_details_kept_in_an_envelope_are_counted_under_their_reason(self) -> None:
         db, run_id, transform_id = _make_run_with_transform()
         _record_error(
             db,
@@ -237,12 +236,9 @@ class TestLoadTopFailureCategories:
         assert envelope["reason"] == "batch_failed"
 
         summaries = load_top_failure_categories(db, run_id)
-        assert NON_CANONICAL_CATEGORY == "non_canonical_error_details"
-        assert summaries == [
-            ClientSafeFailureSummary(kind="transform_error", transform_id=transform_id, category=NON_CANONICAL_CATEGORY, count=1)
-        ]
+        assert summaries == [ClientSafeFailureSummary(kind="transform_error", transform_id=transform_id, category="batch_failed", count=1)]
         rendered = format_failure_categories(summaries)
-        for value in (envelope["reason"], envelope["representation"], envelope["serialization_error"], CANARY_ROW, CANARY_PROVIDER):
+        for value in (envelope["representation"], envelope["serialization_error"], CANARY_ROW, CANARY_PROVIDER):
             assert value not in str(summaries)
             assert value not in rendered
 

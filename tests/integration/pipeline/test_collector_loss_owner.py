@@ -1,4 +1,8 @@
-"""An EXPAND frame proves membership. Its durable opener determines which collector owns it."""
+"""A lineage frame proves membership, not ownership.
+
+An expansion's durable opener determines its collector. A fork branch is bound
+to one coalesce by the graph.
+"""
 
 from __future__ import annotations
 
@@ -14,6 +18,7 @@ from elspeth.contracts.plugin_context import PluginContext
 from elspeth.core.landscape.scheduler_repository import GroupLoss, TokenSchedulerRepository
 from elspeth.core.landscape.schema import collector_group_failures_table, group_losses_table
 from elspeth.engine.executors.collector import CollectorExecutor, CollectorOutcome
+from elspeth.plugins.transforms.value_transform import ValueTransform
 from tests.integration.pipeline import test_nested_loss_stop_and_crash as nested
 
 
@@ -69,5 +74,38 @@ def test_collector_loss_must_belong_to_the_declared_opener(tmp_path: Path, monke
         else:
             assert verdicts == []
             assert epochs == ([None] if fault == "ledger" else [1])
+    finally:
+        env["db"].close()
+
+
+def test_fork_loss_must_belong_to_the_closer_its_branch_is_bound_to(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    shape = nested._HELD_NOTHING
+    monkeypatch.setattr(ValueTransform, "process", nested._lose(nested._SHAPES[shape][1], ValueTransform.process))
+    env = nested._build(tmp_path, shape, docs=[nested._DOCS[0]])
+    read = TokenSchedulerRepository.list_unadopted_group_losses
+    moved: list[str] = []
+
+    def move_loss(scheduler: TokenSchedulerRepository, **kwargs: Any) -> list[GroupLoss]:
+        rows = read(scheduler, **kwargs)
+        if not moved:
+            for row in rows:
+                if row.closer_name == "merge_outer":
+                    with env["db"].write_connection() as conn:
+                        changed = conn.execute(
+                            update(group_losses_table).where(group_losses_table.c.loss_id == row.loss_id).values(closer_name="merge_inner")
+                        )
+                        assert changed.rowcount == 1
+                    moved.append(row.loss_id)
+                    return read(scheduler, **kwargs)
+        return rows
+
+    monkeypatch.setattr(TokenSchedulerRepository, "list_unadopted_group_losses", move_loss)
+    try:
+        # The escalated loss of a failed inner group waits for the next intake pass.
+        with pytest.raises(AuditIntegrityError, match=r"recorded at closer 'merge_inner'.*bound closer is 'merge_outer'"):
+            nested._run(env, threading.Event())
+        with env["db"].connection() as conn:
+            losses = group_losses_table.c
+            assert conn.execute(select(losses.adopted_epoch).where(losses.loss_id.in_(moved))).scalars().all() == [None]
     finally:
         env["db"].close()

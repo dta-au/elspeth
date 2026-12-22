@@ -169,6 +169,65 @@ def test_group_gate_checks_losses_independently_of_frame_discovery(mode: GroupSa
         check_group_satisfiability_resumable(db, RUN_ID, _FORK_BINDINGS, mode=mode)
 
 
+_TWO_COALESCES = replace(
+    _FORK_BINDINGS,
+    fork_branch_closers={**_FORK_BINDINGS.fork_branch_closers, "path_x": "other", "path_y": "other"},
+    fork_branch_rosters={**_FORK_BINDINGS.fork_branch_rosters, "path_x": ("path_x", "path_y"), "path_y": ("path_x", "path_y")},
+    coalesce_closer_nodes={"merger": COALESCE_NODE_ID, "other": "coalesce::other"},
+)
+_TWO_COLLECTORS = replace(
+    _SCOPE_BINDINGS,
+    scope_opener_closers={OPENER_NODE_ID: _COLLECTOR_NAME, "transform::other": "other_stitcher"},
+    collector_closer_nodes={_COLLECTOR_NAME: _COLLECTOR_NODE, "other_stitcher": "collector::other"},
+)
+
+
+@_both_modes
+@pytest.mark.parametrize("arrived", [True, False])
+def test_gate_refuses_a_loss_filed_under_another_coalesce(mode: GroupSatisfiabilityMode, arrived: bool) -> None:
+    db = make_landscape_db()
+    _seed_closed_fork_with_adopted_losses(db, arrived=arrived)
+    assert check_group_satisfiability_resumable(db, RUN_ID, _TWO_COALESCES, mode=mode).check.can_resume
+    with db.engine.begin() as conn:
+        moved = conn.execute(update(group_losses_table).where(group_losses_table.c.member_key == "path_a").values(closer_name="other"))
+        assert moved.rowcount == 1
+
+    with pytest.raises(AuditIntegrityError, match=rf"{FORK_GROUP}.*recorded at closer 'other'.*bound closer is 'merger'"):
+        check_group_satisfiability_resumable(db, RUN_ID, _TWO_COALESCES, mode=mode)
+
+
+@_both_modes
+def test_gate_refuses_a_loss_filed_under_another_collector(mode: GroupSatisfiabilityMode) -> None:
+    db = make_landscape_db()
+    seed_run(db)
+    (lost, live) = seed_expand_group(db, member_count=2)
+    seed_loss(db, closer_name=_COLLECTOR_NAME, group_id=EXPAND_GROUP, member_key=lost, token_id=lost, adopted_epoch=1)
+    assert check_group_satisfiability_resumable(db, RUN_ID, _TWO_COLLECTORS, mode=mode).check.can_resume
+    with db.engine.begin() as conn:
+        moved = conn.execute(update(group_losses_table).values(closer_name="other_stitcher"))
+        assert moved.rowcount == 1
+
+    with pytest.raises(
+        AuditIntegrityError, match=rf"{EXPAND_GROUP}.*recorded at closer 'other_stitcher'.*bound closer is '{_COLLECTOR_NAME}'"
+    ):
+        check_group_satisfiability_resumable(db, RUN_ID, _TWO_COLLECTORS, mode=mode)
+    assert live != lost
+
+
+@_both_modes
+def test_gate_refuses_a_member_key_no_writer_produces(mode: GroupSatisfiabilityMode) -> None:
+    db = make_landscape_db()
+    seed_run(db)
+    members = seed_expand_group(db, member_count=2)
+    assert check_group_satisfiability_resumable(db, RUN_ID, _SCOPE_BINDINGS, mode=mode).check.can_resume
+    with db.engine.begin() as conn:
+        # SQLite keeps a BLOB in a TEXT column. Its text form is a third, invented key.
+        conn.exec_driver_sql("UPDATE token_lineage_frames SET member_key = CAST(member_key AS BLOB) WHERE member_key = ?", (members[0],))
+
+    with pytest.raises(AuditIntegrityError, match=rf"{EXPAND_GROUP}.*invalid member_key"):
+        check_group_satisfiability_resumable(db, RUN_ID, _SCOPE_BINDINGS, mode=mode)
+
+
 @_both_modes
 def test_empty_binding_view_allows_provenance_and_refuses_a_loss(mode: GroupSatisfiabilityMode) -> None:
     db = make_landscape_db()
@@ -1408,7 +1467,8 @@ def _lineage_and_total_steps(path: Path, captured: list[_SqliteRead], members: l
     member_reads = [i for i, (statement, _) in enumerate(captured) if _is_group_lineage_read(statement)]
     witness_reads = [i for i, (statement, _) in enumerate(captured) if _is_group_witness_read(statement)]
     assert [captured[i][1][1] for i in witness_reads] == [EXPAND_GROUP] * passes
-    assert [captured[i][1] for i in member_reads] == [(RUN_ID, EXPAND_GROUP)] * passes
+    # One page holds every member here, so each pass reads the group once.
+    assert [captured[i][1][:2] for i in member_reads] == [(RUN_ID, EXPAND_GROUP)] * passes
     assert witness_reads == [i + 2 for i in member_reads]
     check_steps = 0
     total_steps = 0
@@ -1417,7 +1477,7 @@ def _lineage_and_total_steps(path: Path, captured: list[_SqliteRead], members: l
             rows, steps = _replay_sqlite_read(conn, read)
             total_steps += steps
             if i in member_reads:
-                assert {row[0] for row in rows} == set(members)
+                assert {token_id for _member_key, token_id in rows} == set(members)
                 _, path_params = captured[i + 1]
                 assert path_params[0] == RUN_ID
                 assert set(path_params[1:]) == set(members)

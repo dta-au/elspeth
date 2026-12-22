@@ -1586,6 +1586,23 @@ class CoalesceExecutor:
         # is recorded yet — notify_branch_lost creates the entry and records it.
         return False
 
+    def closed_by_failure(self, coalesce_name: str, fork_group_id: str) -> bool:
+        """Whether a group that ``notify_branch_lost`` just ignored had closed without a merge.
+
+        That call puts every completed group in the FIFO cache, so a group
+        that is still waiting costs no read here.
+        """
+        key = (coalesce_name, fork_group_id)
+        if key not in self._completed_keys:
+            return False
+        merged = self._completed_keys[key]
+        if merged is None:
+            merged = self._barrier_restore_reads.has_released_group_for_node(
+                run_id=self._run_id, node_id=str(self._node_ids[coalesce_name]), group_id=fork_group_id
+            )
+            self._mark_completed(key, merged=merged)
+        return not merged
+
     def notify_branch_lost(
         self,
         coalesce_name: str,

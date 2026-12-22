@@ -42,7 +42,7 @@ from sqlalchemy.sql.compiler import SQLCompiler
 from elspeth.contracts.enums import CollectorGroupFailureReason, FrameKind, TerminalOutcome, TerminalPath
 from elspeth.contracts.payload_identity import PayloadHolderKind, PayloadRunMode
 from elspeth.contracts.pending_decision import PendingDecisionKind
-from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkStatus
+from elspeth.contracts.scheduler import CHILDREN_OWED_PAIRS, SchedulerEventType, TokenWorkStatus
 from elspeth.contracts.types import NODE_ID_MAX_LENGTH
 from elspeth.core.schema_identity import create_schema_identity_table
 
@@ -2954,16 +2954,26 @@ def pending_sink_bundle_clause() -> ColumnElement[bool]:
     )
 
 
-def work_item_token_decided_clause() -> ColumnElement[bool]:
-    """EXISTS: the work item's token carries a completed terminal outcome in its run.
+def failed_work_finished_clause() -> ColumnElement[bool]:
+    """EXISTS: a FAILED work item's token carries an outcome that leaves its claim nothing to do.
+
+    A completed outcome is that, except a fork or expansion parent's. The
+    parent's outcome commits with its children, and the claim's close, which
+    also makes the parent's item TERMINAL, creates their work items. A FAILED
+    parent therefore still owes every child its item.
 
     Correlated to ``token_work_items`` (a SELECT over it or an UPDATE of it).
+    The one rule for the payload purge of ``mark_failed`` and, through
+    ``undecided_failed_work_clause``, for resume's return to READY.
     """
     return (
         select(token_outcomes_table.c.outcome_id)
         .where(token_outcomes_table.c.run_id == token_work_items_table.c.run_id)
         .where(token_outcomes_table.c.token_id == token_work_items_table.c.token_id)
         .where(token_outcomes_table.c.completed == 1)
+        # One bound value per path, not an IN list: SQLAlchemy cannot expand a
+        # list in the executemany that rotates several items at once.
+        .where(and_(*(token_outcomes_table.c.path != path for path in sorted(path.value for _outcome, path in CHILDREN_OWED_PAIRS))))
         .exists()
     )
 
@@ -2986,19 +2996,20 @@ def token_decided_clause() -> ColumnElement[bool]:
 
 
 def undecided_failed_work_clause() -> ColumnElement[bool]:
-    """Predicate selecting FAILED work items whose token has no completed outcome.
+    """Predicate selecting FAILED work items that still owe work.
 
     FAILED is a disposition, not a fate. A routed failure records the token's
-    outcome before ``mark_failed``; a FAILED item whose token has none is a
-    claim that died on an exception mid-row (the drain's exception arm marks
-    it FAILED and the worker exits), so the row is undecided. Resume returns
-    exactly these items to READY for re-drive
-    (``requeue_undecided_failed_work``); ``complete_run``'s undecided-token
-    arm (``token_decided_clause``) refuses a success stamp over their tokens.
+    outcome before ``mark_failed``; a FAILED item whose token has none, or
+    only that of a parent whose children have no work items yet, is a claim
+    that died on an exception mid-row (the drain's exception arm marks it
+    FAILED and the worker exits). Resume returns exactly these items to READY
+    for re-drive (``requeue_undecided_failed_work``); ``complete_run``'s
+    undecided-token arm (``token_decided_clause``) refuses a success stamp
+    over the token, or over the parent's children.
     """
     return and_(
         token_work_items_table.c.status == TokenWorkStatus.FAILED.value,
-        ~work_item_token_decided_clause(),
+        ~failed_work_finished_clause(),
     )
 
 

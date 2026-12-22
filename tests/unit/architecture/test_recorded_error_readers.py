@@ -154,6 +154,11 @@ _REVIEWED = {
         "deciding.c.error_details_json",
         "read_transform_verdict(error_details_json)",
     ),
+    # The command line and the discard summary report the reason category only.
+    "core/landscape/transform_failure_summary.py:read_transform_failures": (
+        "record.error_details_json",
+        "read_transform_verdict(record.error_details_json)",
+    ),
     "web/execution/diagnostics.py:load_run_diagnostics_from_db": (
         _NODE,
         _NODE,

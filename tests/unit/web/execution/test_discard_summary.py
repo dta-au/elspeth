@@ -303,6 +303,9 @@ def test_discard_summary_carries_stage_attribution_for_validation_and_transform_
             "stage": "transform_validation",
             "node_id": "normalize_url",
             "count": 1,
+            "reason": "validation_failed",
+            "reason_text": "The row failed validation.",
+            "rows": ({"row_id": row.row_id, "source_row_index": 0, "token_id": token.token_id},),
         },
     ]
 
@@ -318,8 +321,9 @@ def test_discard_summary_counts_each_token_once_when_a_resumed_attempt_rewrote_i
     setup = make_recorder_with_run(run_id="discard-two-attempts-run", source_node_id="source-0")
     transform_id = register_test_node(setup.data_flow, setup.run_id, "batch_sum", node_type=NodeType.TRANSFORM, plugin_name="batch_sum")
     member = leader_member_token(setup.factory, setup.run_id)
+    expected_rows = []
     for index in range(3):
-        _row, token = setup.data_flow.create_row_with_token(
+        row, token = setup.data_flow.create_row_with_token(
             coordination_token=setup.coordination_token,
             source_node_id=setup.source_node_id,
             row_index=index,
@@ -327,6 +331,7 @@ def test_discard_summary_counts_each_token_once_when_a_resumed_attempt_rewrote_i
             source_row_index=index,
             ingest_sequence=index,
         )
+        expected_rows.append({"row_id": row.row_id, "source_row_index": index, "token_id": token.token_id})
         work_item = claim_test_work_item(setup.factory, member_token=member, token_id=token.token_id, node_id=transform_id)
         for _attempt in range(2):
             setup.data_flow.record_transform_error(
@@ -354,7 +359,14 @@ def test_discard_summary_counts_each_token_once_when_a_resumed_attempt_rewrote_i
     assert summary.transform_errors == 3
     assert summary.total == 3
     assert [stage.model_dump() for stage in summary.stages] == [
-        {"stage": "transform_validation", "node_id": transform_id, "count": 3},
+        {
+            "stage": "transform_validation",
+            "node_id": transform_id,
+            "count": 3,
+            "reason": "validation_failed",
+            "reason_text": "The row failed validation.",
+            "rows": tuple(expected_rows),
+        },
     ]
 
 

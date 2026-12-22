@@ -19,6 +19,7 @@ _ROOT = Path(__file__).parents[3] / "src/elspeth"
 _READS = frozenset({"retrieve", "retrieve_bounded", "read_output"})
 
 _HELD = {
+    ("core/landscape/data_flow/tokens.py", "RowTokenRepository.read_committed_expansion"): {"hold_published"},
     ("core/landscape/execution/calls.py", "CallAuditRepository.get_call_request_data"): {"_require_call_role"},
     ("core/landscape/execution/calls.py", "CallAuditRepository.get_call_response_data"): {"_require_call_role"},
     ("core/landscape/execution/node_payloads.py", "RoutingPayload.acquire"): {"journal_hold"},

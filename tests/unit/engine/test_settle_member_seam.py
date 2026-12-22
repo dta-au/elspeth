@@ -93,6 +93,9 @@ class _RecordingCoalesceExecutor:
         self.notified.append((str(coalesce_name), str(fork_group_id), str(lost_branch), str(reason)))
         return None
 
+    def closed_by_failure(self, _coalesce_name: str, _fork_group_id: str) -> bool:
+        return False
+
 
 @pytest.fixture
 def recording_coalesce_executor() -> _RecordingCoalesceExecutor:

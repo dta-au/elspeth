@@ -926,17 +926,18 @@ class SchedulerLeaseRepository:
         return len(changed_ids)
 
     def requeue_undecided_failed_work(self, *, coordination_token: CoordinationToken) -> int:
-        """Return every FAILED item whose token has no completed outcome to READY (resume only).
+        """Return every FAILED item that still owes work to READY (resume only).
 
         A claim that raises out of its traversal is marked FAILED by the
-        drain's exception arm and the worker exits; nothing decides the row.
+        drain's exception arm and the worker exits; nothing decides the row,
+        or its fork or expansion committed and the children have no work items.
         The live drain keeps that disposition. Resume is the operator's "cause
         fixed, continue" step, so it re-drives these rows exactly as it
         re-drives a hard-killed worker's expired lease: crash timing must not
         change a row's outcome. The re-drive is at-least-once, the takeover
         contract ADR-030 already states: an external effect the crashed
-        attempt made may be replayed. A FAILED item whose token HAS a
-        completed outcome is decided and is never touched.
+        attempt made may be replayed. A FAILED item whose token's outcome
+        finished it (``failed_work_finished_clause``) is never touched.
 
         Each item rotates like a lease recovery: ``attempt + 1`` and a fresh
         ``work_item_id``, so the re-claim takes the collision-free claim base
@@ -976,9 +977,9 @@ class SchedulerLeaseRepository:
             )
             if purged:
                 raise AuditIntegrityError(
-                    f"Resume cannot re-drive FAILED scheduler work for run {run_id!r}: token(s) {purged!r} have no "
-                    "completed outcome but their row payload was purged. A FAILED item keeps its payload until its "
-                    "token is decided."
+                    f"Resume cannot re-drive FAILED scheduler work for run {run_id!r}: token(s) {purged!r} still "
+                    "owe work but their row payload was purged. A FAILED item keeps its payload until its "
+                    "token's outcome finishes it."
                 )
             # Every FAILED item of the run can be undecided at once, so the
             # group-loss read runs in chunks of the shared bind budget.
@@ -999,8 +1000,8 @@ class SchedulerLeaseRepository:
             )
             if lost:
                 raise AuditIntegrityError(
-                    f"Resume cannot re-drive FAILED scheduler work for run {run_id!r}: token(s) {lost!r} have no "
-                    "completed outcome but a group-loss record already names them."
+                    f"Resume cannot re-drive FAILED scheduler work for run {run_id!r}: token(s) {lost!r} still "
+                    "owe work but a group-loss record already names them."
                 )
             database_now = read_landscape_decision_time(conn)
             next_ids = {row["work_item_id"]: work_item_id(run_id, row["token_id"], row["node_id"], row["attempt"] + 1) for row in undecided}

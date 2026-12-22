@@ -25,6 +25,7 @@ import {
   type RunDiagnosticDiscard,
   type RunProgress,
   type RunStatus,
+  type TransformDiscardStageSummary,
 } from "@/types/index";
 import { plural } from "@/utils/plural";
 import { REQUEST_RUN_EVENT } from "@/lib/composer-events";
@@ -85,15 +86,6 @@ function sourceValidationFallbackStage(summary: DiscardSummary): DiscardStageSum
   };
 }
 
-function transformValidationFallbackStage(summary: DiscardSummary): DiscardStageSummary | null {
-  if (summary.transform_errors <= 0) return null;
-  return {
-    stage: "transform_validation",
-    node_id: null,
-    count: summary.transform_errors,
-  };
-}
-
 function gateEvaluationFallbackStage(summary: DiscardSummary): DiscardStageSummary | null {
   if (summary.gate_errors <= 0) return null;
   return {
@@ -112,15 +104,13 @@ function sinkDiscardFallbackStage(summary: DiscardSummary): DiscardStageSummary 
   };
 }
 
-function primaryDiscardStage(summary: DiscardSummary): DiscardStageSummary | null {
-  const stages = summary.stages ?? [];
+function primaryNonTransformStage(summary: DiscardSummary): DiscardStageSummary | null {
+  const stages = (summary.stages ?? []).filter((stage) => stage.stage !== "transform_validation");
   return (
     stages.find((stage) => stage.stage === "source_validation") ??
-    stages.find((stage) => stage.stage === "transform_validation") ??
     stages.find((stage) => stage.stage === "gate_evaluation") ??
     stages.find((stage) => stage.stage === "sink_discard") ??
     sourceValidationFallbackStage(summary) ??
-    transformValidationFallbackStage(summary) ??
     gateEvaluationFallbackStage(summary) ??
     sinkDiscardFallbackStage(summary)
   );
@@ -130,8 +120,6 @@ function discardStageLabel(stage: DiscardStageSummary): string {
   switch (stage.stage) {
     case "source_validation":
       return "source validation";
-    case "transform_validation":
-      return "transform validation";
     case "gate_evaluation":
       return "gate evaluation";
     case "sink_discard":
@@ -143,8 +131,6 @@ function discardCauseText(stage: DiscardStageSummary): string {
   switch (stage.stage) {
     case "source_validation":
       return "Common causes: source schema declares fields the input data does not contain; CSV header mismatch; on_validation_failure: \"discard\" is dropping rows.";
-    case "transform_validation":
-      return "Common causes: transform output did not match its declared schema; error routing sends invalid rows to discard; upstream fields changed shape.";
     case "gate_evaluation":
       return "Common causes: a gate expression compared incompatible runtime types or accessed a missing key; on_error: \"discard\" handled the failed row.";
     case "sink_discard":
@@ -168,9 +154,60 @@ function uniqueDiscardReasons(discards: RunDiagnosticDiscard[]): string[] {
   return reasons;
 }
 
+// Match Landscape's TRANSFORM_FAILURE_LIMIT across all nodes and categories.
+const MAX_TRANSFORM_ROWS = 5;
+
+function TransformDiscards({ summary }: { summary: DiscardSummary }): JSX.Element | null {
+  if (summary.transform_details_error) {
+    return (
+      <>
+        {summary.transform_errors > 0 && (
+          <strong>{plural(summary.transform_errors, "row")} discarded during processing.</strong>
+        )}
+        <span>Failure details could not be read. {summary.transform_details_error.message}</span>
+      </>
+    );
+  }
+  if (summary.transform_errors === 0) return null;
+  const stages = (summary.stages ?? []).filter(
+    (stage): stage is TransformDiscardStageSummary => stage.stage === "transform_validation",
+  );
+  const rows = stages
+    .flatMap((stage) => stage.rows.map((row) => ({ ...row, stage })))
+    .sort((a, b) =>
+      a.source_row_index - b.source_row_index ||
+      a.stage.node_id.localeCompare(b.stage.node_id) ||
+      a.row_id.localeCompare(b.row_id) ||
+      a.token_id.localeCompare(b.token_id),
+    )
+    .slice(0, MAX_TRANSFORM_ROWS);
+  return (
+    <>
+      <strong>{plural(summary.transform_errors, "row")} discarded during processing.</strong>
+      {rows.length < summary.transform_errors && (
+        <span>Showing {rows.length} of {summary.transform_errors} transform failures.</span>
+      )}
+      {rows.length > 0 && (
+        <ul>
+          {rows.map(({ source_row_index, row_id, token_id, stage }) => (
+            <li key={token_id}>
+              Source row index {source_row_index} ({row_id}) at {stage.node_id} — {stage.reason_text}
+            </li>
+          ))}
+        </ul>
+      )}
+      {stages.filter((stage) => !rows.some((row) => row.stage === stage)).map((stage) => (
+        <span key={`${stage.node_id}:${stage.reason}`}>
+          {plural(stage.count, "row")} at {stage.node_id} — {stage.reason_text}
+        </span>
+      ))}
+    </>
+  );
+}
+
 function DiscardSummaryWarning({ run }: { run: Run | null }): JSX.Element | null {
   const summary = run?.discard_summary ?? null;
-  const stage = summary && summary.total > 0 ? primaryDiscardStage(summary) : null;
+  const stage = summary && summary.total > 0 ? primaryNonTransformStage(summary) : null;
   const wantRecordedReasons = run !== null && stage?.stage === "source_validation";
   const diagnostics = useExecutionStore((s) =>
     run ? (s.diagnosticsByRunId[run.id] ?? null) : null,
@@ -185,7 +222,14 @@ function DiscardSummaryWarning({ run }: { run: Run | null }): JSX.Element | null
     void loadRunDiagnostics(run.id);
   }, [wantRecordedReasons, run, diagnostics, loadRunDiagnostics]);
 
-  if (!run || !summary || summary.total <= 0 || !stage) return null;
+  if (!run || !summary || (summary.total <= 0 && !summary.transform_details_error)) return null;
+  if (!stage) {
+    return (
+      <div role="alert" className="discard-summary-warning">
+        <TransformDiscards summary={summary} />
+      </div>
+    );
+  }
   const nodeSuffix = stage.node_id ? ` (${stage.node_id})` : "";
   const terminalNote =
     run.status === "empty"
@@ -216,6 +260,7 @@ function DiscardSummaryWarning({ run }: { run: Run | null }): JSX.Element | null
       ) : (
         <span>{discardCauseText(stage)} View diagnostics for the first failed row's error message.</span>
       )}
+      <TransformDiscards summary={summary} />
     </div>
   );
 }

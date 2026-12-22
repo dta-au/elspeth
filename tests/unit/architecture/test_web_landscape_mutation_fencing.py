@@ -714,7 +714,8 @@ def _verb_authority_scope(path: str, method: str) -> str:
 # The ledger's remaining writes, cancellation seat and paired renewal add
 # 85 net sites. The two operation completion paths share a single CAS.
 # Both empty and nonempty releases use the same group_records insert.
-_EXPECTED_DML_COUNT = 256
+# record_group_losses marks a loss adopted once its claim has told the closer.
+_EXPECTED_DML_COUNT = 257
 # D8.1 (P4-D8 elspeth-43ddb79074): 6ca139a7… → 504d39e2…. Count 139 and the write set
 # unchanged; twelve construction FINGERPRINTS moved because the constructions
 # themselves were rewritten to fence first / execute once: the eleven
@@ -856,7 +857,9 @@ _EXPECTED_DML_COUNT = 256
 # Include each ledger writer and its callers' receipt-bound mutations.
 # Pending sink transitions in the journal and disposition writers persist
 # decision provenance together with the outcome. The write set is unchanged.
-_EXPECTED_DML_INVENTORY_SHA256 = "c8e3c17585addb4e1b97d930246a83beca78d0358069c9c4b49fc4c7a2f9e082"
+# _adopt_committed_losses is the one new site. _transition_on also keeps the row of
+# a failed item whose children still need their work; same fenced update.
+_EXPECTED_DML_INVENTORY_SHA256 = "02e3651afe033f23c73c99a0f3fba8e490ee546755329da2468e2640c036fe7e"
 _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
     {
         ("aggregation_result_members", "insert"),
@@ -1181,7 +1184,9 @@ _EXPECTED_CALL_COUNT = 272
 # Sink member dispatch raised the caller count to 274 as detailed above.
 # Creation and initial seat observation use the same header factory. The
 # activated store is installed on a separate factory only after acquisition.
-_EXPECTED_PRODUCTION_CALLER_SHA256 = "6921fa64a4f6f8441e0947b73f5ccfb2f89195641102558f09800e4dde215c5f"
+# expand_token moves from handle_transform_node to _mint_expansion with the same
+# authority arguments: a re-claim after an expansion mints through it too.
+_EXPECTED_PRODUCTION_CALLER_SHA256 = "82c405727bae2b3396a7492a7878390626a874244f521084e80f1d790d283af4"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
 # ExecutionRepository.complete_aggregation_failure -> insert_batch_transform_errors_on,
 # -> NodeStateRepository.record_routing_event_on, -> NodeStateRepository.complete_node_state_on,
@@ -1241,7 +1246,10 @@ _EXPECTED_PRODUCTION_CALLER_SHA256 = "6921fa64a4f6f8441e0947b73f5ccfb2f891956411
 # The release uses its locked connection for holds, flush and quarantines. The scheduler event carries the follower result.
 # A refused payload reference records its decision under the caller's worker fence:
 # record_refused_references -> _insert_event_on. One arrival.
-_EXPECTED_SUBORDINATE_EDGE_COUNT = 245
+# An item outcome writes its member losses inside its own fenced transaction:
+# record_token_outcome -> record_group_losses. The close of that claim marks such
+# a loss adopted: record_group_losses -> _adopt_committed_losses. Two arrivals.
+_EXPECTED_SUBORDINATE_EDGE_COUNT = 247
 # Export retry repair: 154 edges remain; _reserve_export -> _lock_stream moves
 # 30cdda6842ae896d -> 79fef0a1995bd81d because create excludes existing winners.
 # Measured by the gate's scanner against 49c184508: one moved, no arrivals/departures.
@@ -1265,7 +1273,7 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 245
 # verdict transaction.
 # Preserve the recorded reason at both aggregation writers, journal the
 # decision at both parking paths and bind the original quarantine reason.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "0e746ab8a3da8d59aa99488fbd70bb7c2d5810332e4296540b38c411ab7466bf"
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "4cd17bd5ab20409731ae5cd7f882256d614c41b0af1bf5bf205dec7a0877723b"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -10976,7 +10984,8 @@ def _reserve_local_owner_call_receipts(units):
 
 _reserve_SINK_OWNER_DIGESTS = {
     "RecorderFactory": "d352f6b584213b95e54b12b9648fad48d4d78ce3e1c11854a33691a1b6afabd9",
-    "ExecutionRepository": "020529767609e30d4ead2d659e2b7a8150c61c1c2bd9c9a9503f2e94f78509ca",
+    # Reviewed: get_group_member_keys reads the same rows and checks each stored key's type. No sink effect use changed.
+    "ExecutionRepository": "462e9c8760034ee5485ac8c734340e2f9764ba2bf3480eb7b43baa2894953545",
     "SinkEffectRepository": "40d004f6f34f0ee76106cdb65f93a84920eeb27a44c7b18a089c99ac2f0d4c7b",
     "SinkEffectReservation": "23147e906e2d92b873262a1ed72e7fe34b4cda750865f4b028e19a633f4279f9",
     "SinkEffectCoordinator": "e2fc36308cfdaff18cef0f7e40d36819ab54da0706a5e134303558fa9de2e396",
@@ -22254,7 +22263,10 @@ _NULL_DEADLINE_IMPORT_RECIPES = {
         "ImportFrom(module='elspeth.core.landscape.scheduler.payloads', names=[alias(name='SchedulerPayloads')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.scheduler.pending_decisions', names=[alias(name='validate_pending_decisions')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.scheduler.work_items', names=[alias(name='insert_work_items_idempotent'), alias(name='item_from_mapping'), alias(name='ready_work_item_values'), alias(name='validate_work_item_references')], level=0)",
-        "ImportFrom(module='elspeth.core.landscape.schema', names=[alias(name='pending_sink_bundle_clause'), alias(name='run_workers_table'), alias(name='token_outcomes_table'), alias(name='token_work_items_table'), alias(name='work_item_token_decided_clause')], level=0)",
+        # failed_work_finished_clause replaced work_item_token_decided_clause. Both only
+        # read; they differ only for a FAILED item, whose payload the close keeps or
+        # purges by it. No insert uses either, so the proof of the inserts is the same.
+        "ImportFrom(module='elspeth.core.landscape.schema', names=[alias(name='failed_work_finished_clause'), alias(name='pending_sink_bundle_clause'), alias(name='run_workers_table'), alias(name='token_outcomes_table'), alias(name='token_work_items_table')], level=0)",
     ),
     "src/elspeth/core/landscape/scheduler/barrier.py": (
         "ImportFrom(module='__future__', names=[alias(name='annotations')], level=0)",
