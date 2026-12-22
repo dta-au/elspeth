@@ -37,6 +37,12 @@ or an image.
   `<session_id>.events.recovered.jsonl`. Alert on the code if you relied on
   the server stopping. Damage that the server cannot tie to one session, or
   cannot record, still stops it. See the [lifecycle guide](docs/guides/composer-mcp-lifecycle.md#tool-call-records).
+- **Start single sign-on again if an upgrade interrupts it.** A single
+  sign-on sign-in now completes in the browser that started it. A sign-in
+  that is under way while servers are replaced can be refused. Starting it
+  again is enough. People who are already signed in are not affected. An API
+  client must send `POST /api/auth/sso/complete` from the browser session
+  that started the sign-in, [with its cookies](docs/reference/remote-desktop-api/0.8.21.md#complete-single-sign-on-in-the-browser-that-started-it).
 - **Supply deployment values for connection options.** Saved pipelines with
   unfilled example values fail validation, including the marked table name
   in the database sink example. Replace them before starting a run. Finish

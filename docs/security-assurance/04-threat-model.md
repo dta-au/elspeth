@@ -166,7 +166,8 @@ Controls:
 
 - Five providers behind one registry; ELSPETH is a confidential OIDC client
   with PKCE, the browser never receives IdP tokens, and a one-time handoff
-  code in the URL fragment is exchanged for an ELSPETH session token
+  code in the URL fragment is exchanged for an ELSPETH session token, only in
+  the browser that started the sign-in
   ([06 § 1.2](06-identity-and-access.md#12-sso-sign-in)) [EV-012] [EV-101].
 - ID-token algorithms are fixed per provider profile and never read from the
   token header; `exp`, `iat`, `iss`, `sub` and `aud` are required.

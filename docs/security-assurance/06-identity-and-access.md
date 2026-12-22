@@ -79,9 +79,14 @@ controls are:
   AES-GCM in a `__Host-` cookie that is `Secure`, `HttpOnly`,
   `SameSite=Lax` and valid for 300 seconds. Its key is derived from
   `sso_transaction_secret`, which is separate from `secret_key`.
-- **Handoff:** the callback returns a one-time code in the URL fragment. The
-  code has 256 bits of entropy, only its SHA-256 hash is stored, it expires
-  after 900 seconds, and single use is enforced in the database.
+- **Handoff:** a sign-in completes in the browser that started it. The
+  callback returns a one-time code in the URL fragment and a secret for that
+  sign-in in a second `__Host-` cookie, which is `Secure`, `HttpOnly`,
+  `SameSite=Strict` and valid for 900 seconds. The exchange needs both. Each
+  has 256 bits of entropy. Only an HMAC-SHA256 hash of the code, keyed with
+  the cookie's secret, is stored. The code expires after 900 seconds, and
+  single use is enforced in the database. Every handoff that does not
+  complete gets the same answer, and the cookie is removed with the answer.
 - **Admission:** a token is issued only to an identity in the `active`
   state (§ 2.1). A first SSO sign-in creates a `pending` identity and is
   refused until an administrator activates it (§ 4).
