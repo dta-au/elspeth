@@ -1331,14 +1331,19 @@ def _rebind_hints(
     """Fact lines for what a rebind kept: option names only, and never the description's text."""
     hints: list[ComposerHint] = []
     if kept is not None:
-        names = ", ".join(sorted(kept.options))
-        unchecked = "" if checked else " They were not checked against the new file: no header could be read from it."
         hints.append(
             ComposerHint(
-                f"Source '{source_name}' kept its stored options ({names}); send options to replace them all.{unchecked}",
+                f"Source '{source_name}' kept its stored options ({', '.join(sorted(kept.options))}); send options to replace them all.",
                 requires_tools=frozenset(),
             )
         )
+        if not checked:
+            hints.append(
+                ComposerHint(
+                    f"The kept options of source '{source_name}' were not checked against the new file: no header could be read from it.",
+                    requires_tools=frozenset(),
+                )
+            )
         if _dropped_guarantee(stored, source):
             hints.append(
                 ComposerHint(

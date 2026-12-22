@@ -154,9 +154,9 @@ def test_a_header_that_cannot_be_read_keeps_the_options_and_says_so(blob_env: di
 
     assert kept.success is True, [error.message for error in kept.validation.errors]
     assert deep_thaw(kept.updated_state.sources["source"].options)["schema"] == _ORDERS
-    (line,) = _hints(kept)
-    assert line.startswith("Source 'source' kept its stored options (schema)")
-    assert "were not checked against the new file" in line
+    kept_line, unchecked_line = _hints(kept)
+    assert kept_line.startswith("Source 'source' kept its stored options (schema)")
+    assert "were not checked against the new file" in unchecked_line
 
 
 def test_the_same_file_is_not_checked_again(blob_env: dict[str, Any]) -> None:
@@ -244,7 +244,7 @@ def test_a_new_file_that_is_gone_or_changed_is_refused(blob_env: dict[str, Any],
 
 
 def test_the_longest_hint_is_admitted(blob_env: dict[str, Any]) -> None:
-    """Every csv option kept, a name of the maximum length and an unreadable header, in one line."""
+    """Every csv option kept under a source name of the maximum length."""
     options = {
         "columns": ["order_id", "total"],
         "delimiter": ";",
@@ -258,7 +258,7 @@ def test_the_longest_hint_is_admitted(blob_env: dict[str, Any]) -> None:
     state = _bound(blob_env, "a.csv", "# exported\n1;10\n", options, source_name=name)
     kept = _call(blob_env, state, _upload_csv(blob_env, "b.csv", "\n\n"), source_name=name)
     assert kept.success is True, [error.message for error in kept.validation.errors]
-    assert len([line for line in _hints(kept) if "snapshot_for_resume" in line and "were not checked" in line]) == 1
+    assert [line for line in _hints(kept) if "snapshot_for_resume" in line]
 
 
 def test_the_refusal_has_a_served_explanation() -> None:
