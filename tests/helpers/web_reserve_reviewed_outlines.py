@@ -979,6 +979,7 @@ async with ...:
                     expected_current_state_id=current_record.id if current_record is not None else None,
                     state=accepted_state,
                     actor=f"user:{user.user_id}",
+                    admission=None,
                     session_operation_context=lease.context,
                 )
             )
@@ -987,6 +988,13 @@ async with ...:
             ...
             return response
         legacy_cancellations = _DeferredCancellationState()
+        acceptance = AdmissionCapture.for_call(
+            proposal.tool_name,
+            current_state,
+            session_scope=f"session:{session.id}",
+            plugin_snapshot=plugin_snapshot,
+            expected=proposal_authority.admission,
+        )
         try:
             result, was_cancelled = await _await_with_deferred_cancellation(
                 run_sync_in_worker(
@@ -1000,18 +1008,26 @@ async with ...:
                     session_operation_context=lease.context,
                     session_operation_authority=service.session_operation_authority,
                     effect_origin=ProposalAcceptance(proposal.id),
+                    admission=acceptance,
                     validate_arguments=True,
                     require_data_dir_for_paths=True,
                     require_explicit_file_sink_policy=True,
                 ),
                 state=legacy_cancellations,
             )
+        except EarlierVersionOperationError as earlier_version:
+            legacy_cancellations.raise_if_requested()
+            raise HTTPException(
+                status_code=409,
+                detail={"error_type": "proposal_from_earlier_version", "detail": ..., "tool_name": proposal.tool_name},
+            ) from earlier_version
         except ToolArgumentError as argument_error:
             durable_transition = await _reject_legacy_proposal_refusal(
                 service,
                 session_id=session.id,
                 proposal_id=proposal.id,
                 actor=f"system:argument-invalid:user:{user.user_id}",
+                admission=acceptance.operation,
                 lease=lease,
                 cancellations=legacy_cancellations,
             )
@@ -1033,6 +1049,7 @@ async with ...:
                 session_id=session.id,
                 proposal_id=proposal.id,
                 actor=f"system:required-controls-changed:user:{user.user_id}",
+                admission=acceptance.operation,
                 lease=lease,
                 cancellations=legacy_cancellations,
             )
@@ -1056,6 +1073,7 @@ async with ...:
                 session_id=session.id,
                 proposal_id=proposal.id,
                 actor=f"system:no-change:user:{user.user_id}",
+                admission=acceptance.operation,
                 lease=lease,
                 cancellations=legacy_cancellations,
             )
@@ -1080,6 +1098,7 @@ async with ...:
                             session_id=session.id,
                             proposal_id=proposal.id,
                             actor=f"system:auto_reject_validation_failed:user:{user.user_id}",
+                            admission=acceptance.operation,
                             session_operation_context=lease.context,
                         )
                     )
@@ -1112,6 +1131,7 @@ async with ...:
                     expected_current_state_id=current_record.id if current_record is not None else None,
                     state=accepted_state,
                     actor=f"user:{user.user_id}",
+                    admission=acceptance.operation,
                     session_operation_context=lease.context,
                     prepared_interpretations=prepared_interpretations,
                 )
