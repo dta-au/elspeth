@@ -80,8 +80,16 @@ def test_context_has_its_own_limit(status: str) -> None:
 
     _check(result())
     payload["rest"] += "x"
-    with pytest.raises(PluginContractViolation, match="completion context above"):
-        _check(result())
+    if status == "success":
+        with pytest.raises(PluginContractViolation, match="completion context above"):
+            _check(result())
+        return
+    # The plugin's own error is the finding. Only its context is withheld.
+    failed = result()
+    stored = require_bounded_evidence(failed, producer="Transform 'example'", input_rows=(make_row({"value": 1}),))
+    assert failed.reason == {"reason": "api_error"} and failed.context_after is not None
+    assert failed.context_after.to_dict() == {"withheld": "completion context above 1048576 bytes"}
+    assert stored.context_after_json == canonical_json(failed.context_after.to_dict())
 
 
 def _names(count: int = 1200) -> list[str]:
@@ -115,6 +123,20 @@ def test_unscanned_field_warnings_are_complete_up_to_one_per_field() -> None:
         _check(_success({"action": "validated", "validation_warnings": [*warnings, warnings[0]]}, row=row), row)
     with pytest.raises(PluginContractViolation):
         _check(_success({"action": "validated", "validation_warnings": [warnings[0] + "x" * MAX_EVIDENCE_BYTES]}, row=row), row)
+    for edited in (
+        [text.replace("column_", "unknown") for text in warnings],
+        ["漢" * 1100 for _ in warnings],
+        [warnings[0]] * len(warnings),
+        [text + "漢" * 200 for text in warnings],
+    ):
+        with pytest.raises(PluginContractViolation):
+            _check(_success({"action": "validated", "validation_warnings": edited}, row=row), row)
+
+
+def test_a_field_name_that_contains_the_warning_text_is_still_matched() -> None:
+    names = [f"{i} not scanned: ".ljust(1000, "x") for i in range(1200)]
+    row = make_row(dict.fromkeys(names, 1))
+    _check(_success({"action": "validated", "validation_warnings": unscanned_field_warnings("all", row)}, row=row), row)
 
 
 def test_quarantine_positions_are_complete_only_within_the_batch() -> None:
@@ -166,3 +188,15 @@ def test_histories_are_complete_in_their_closed_shape_and_stored_whole(key: str)
     metadata["pad"] = "x" * MAX_EVIDENCE_BYTES
     with pytest.raises(PluginContractViolation):
         _check(_success(reason))
+
+
+@pytest.mark.parametrize("field", ["request_url", "final_url", "request_ref", "response_ref", "selected_next_url"])
+def test_page_text_is_complete_only_up_to_its_own_limit(field: str) -> None:
+    def reason(length: int) -> Any:
+        pages = [{**_page(number, 90), field: "x" * length} for number in range(1, 91)]
+        return {"action": "enriched", "metadata": {"pagination_pages": pages}}
+
+    assert _size(reason(16_384)) > MAX_EVIDENCE_BYTES
+    _check(_success(reason(16_384)))
+    with pytest.raises(PluginContractViolation, match="success reason above"):
+        _check(_success(reason(16_385)))

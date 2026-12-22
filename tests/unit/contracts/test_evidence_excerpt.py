@@ -1,27 +1,32 @@
-"""Canonical, scrubbed evidence for a single text excerpt or wrong-typed value."""
+"""Bounded, scrubbed evidence for text, field names, types and counts."""
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, date, datetime, time
+from uuid import UUID
 
 import pytest
 
 from elspeth.contracts import evidence_excerpt
 from elspeth.contracts.credential_material import DEFAULT_CREDENTIAL_TRAVERSAL_POLICY
-from elspeth.contracts.evidence_excerpt import MAX_EXCERPT_BYTES, describe_value, excerpt_text
+from elspeth.contracts.evidence_excerpt import evidence_field, evidence_type, evidence_type_name, excerpt_text
 from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.secret_scrub import REDACTED_SECRET_TEXT, scrub_payload_for_audit, scrub_text_for_audit
 
 
-@pytest.mark.parametrize("size", [0, 199, 200, 201])
+@pytest.mark.parametrize("size", [0, 199, 200])
 @pytest.mark.parametrize("character", ["a", "😀", "\x00"])
-def test_excerpt_preserves_first_200_characters_within_canonical_budget(character: str, size: int) -> None:
-    text = character * size
-    result = excerpt_text(text)
-    assert result == text[:200]
-    assert len(canonical_json(result).encode()) <= MAX_EXCERPT_BYTES
-    if character == "\x00" and size >= 200:
-        assert len(canonical_json(result).encode()) == MAX_EXCERPT_BYTES == 1202
+def test_text_up_to_200_characters_is_kept_whole(character: str, size: int) -> None:
+    assert excerpt_text(character * size) == character * size
+
+
+@pytest.mark.parametrize("size", [201, 60_000])
+@pytest.mark.parametrize("character", ["a", "😀", "\x00"])
+def test_a_cut_text_says_so_and_how_long_it_was(character: str, size: int) -> None:
+    result = excerpt_text(character * size)
+    assert result == character * 160 + f"… (cut from {size} characters)"
+    assert len(result) <= 200
+    assert excerpt_text(result) == result
 
 
 def test_excerpt_scrubs_before_slicing_through_a_credential() -> None:
@@ -32,15 +37,15 @@ def test_excerpt_scrubs_before_slicing_through_a_credential() -> None:
 
 
 def test_excerpt_rechecks_new_token_boundary_at_cut() -> None:
-    text = " " * 112 + "a" * 86 + "==a"
+    text = " " * 72 + "a" * 86 + "==a" + " " * 50
     assert scrub_text_for_audit(text) == text
-    assert scrub_text_for_audit(text[:200]) == REDACTED_SECRET_TEXT
+    assert scrub_text_for_audit(text[:160]) == REDACTED_SECRET_TEXT
     assert excerpt_text(text) == REDACTED_SECRET_TEXT
 
 
 def test_excerpt_withholds_unscannable_text() -> None:
     limit = DEFAULT_CREDENTIAL_TRAVERSAL_POLICY.max_string_bytes
-    assert excerpt_text("😀" * (limit // 4)) == "😀" * 200
+    assert excerpt_text("😀" * (limit // 4)) == "😀" * 160 + f"… (cut from {limit // 4} characters)"
     assert excerpt_text("😀" * (limit // 4 + 1)) == REDACTED_SECRET_TEXT
     assert excerpt_text("a" * (limit + 1)) == REDACTED_SECRET_TEXT
 
@@ -52,35 +57,32 @@ def test_invalid_unicode_has_no_partial_excerpt(text: str) -> None:
 
 @pytest.mark.parametrize("field", ["", "   ", "a\nb", "x" * 201, "a\ud800"])
 def test_invalid_field_is_not_a_truncated_field_identity(field: str) -> None:
-    assert describe_value(field, str, {})["field"] == "<invalid-field>"
+    assert evidence_field(field) == "<invalid-field>"
 
 
 def test_credential_in_field_is_scrubbed() -> None:
-    assert describe_value("Authorization: Bearer opaque-token", str, {})["field"] == REDACTED_SECRET_TEXT
-
-
-@pytest.mark.parametrize("index", [None, 0, 2**53 - 1])
-def test_description_is_shallow_and_canonical(index: int | None) -> None:
-    field = "😀" * 200
-    value = {"\udfff": [float("nan"), 2**53]}
-    description = describe_value(field, datetime, value, index)
-    assert description == {"field": field, "expected": "datetime", "found_type": "dict", "row_index": index}
-    assert len(canonical_json(description).encode()) < 1400
-    assert scrub_payload_for_audit(description) == description
-
-
-@pytest.mark.parametrize("index", [-1, 2**53, True, 1.0, float("nan"), float("inf"), "1"])
-def test_invalid_internal_index_refused(index: object) -> None:
-    with pytest.raises(ValueError, match="row_index"):
-        describe_value("score", int, "", index)
+    assert evidence_field("Authorization: Bearer opaque-token") == REDACTED_SECRET_TEXT
 
 
 @pytest.mark.parametrize(
     ("value", "label"),
-    [(None, "NoneType"), (True, "bool"), (2**90, "int"), (float("inf"), "float"), (["secret"], "list"), ("\ud800", "str")],
+    [
+        (None, "NoneType"),
+        (True, "bool"),
+        (2**90, "int"),
+        (float("inf"), "float"),
+        (["secret"], "list"),
+        ("\ud800", "str"),
+        (datetime(2026, 1, 1, tzinfo=UTC), "datetime"),
+        (date(2026, 1, 1), "date"),
+        (time(1, 2), "time"),
+        (UUID(int=1), "UUID"),
+        (NotImplemented, "other"),
+    ],
 )
 def test_only_the_type_survives(value: object, label: str) -> None:
-    assert describe_value("score", int, value) == {"field": "score", "expected": "int", "found_type": label, "row_index": None}
+    assert evidence_type(value) == label
+    assert evidence_type_name(label) == label
 
 
 def test_untrusted_types_and_text_subclasses_cannot_run_code() -> None:
@@ -105,12 +107,8 @@ def test_untrusted_types_and_text_subclasses_cannot_run_code() -> None:
             raise AssertionError
 
     value = External("private")
-    assert describe_value(value, External, value) == {
-        "field": "<invalid-field>",
-        "expected": "other",
-        "found_type": "other",
-        "row_index": None,
-    }
+    assert evidence_field(value) == "<invalid-field>"
+    assert evidence_type(value) == "other"
     with pytest.raises(TypeError, match="str"):
         excerpt_text(value)
 

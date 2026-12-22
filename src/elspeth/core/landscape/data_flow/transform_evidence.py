@@ -99,7 +99,19 @@ class _Evidence:
                     self.bounded_details[name] = detail
                     result[name] = None
                     continue
-            result[name] = self.visit(value, depth + 1, (*path, name))
+            if depth:
+                result[name] = self.visit(value, depth + 1, (*path, name))
+                continue
+            remaining = self.remaining
+            try:
+                result[name] = self.visit(value, 1, (name,))
+            except EvidenceBudgetExceeded:
+                # Withhold this value only. It then counts as one node.
+                self.remaining = remaining - 1
+                if self.remaining < 0:
+                    raise
+                marker: Any = EvidenceMarker("budget", (name,))
+                result[name] = marker
         return result
 
     def _array(self, value: Any, depth: int, path: _Path) -> Any:
@@ -191,11 +203,31 @@ def _leaf(value: Any) -> Any:
     raise TransformEvidenceViolation("Unsupported transform evidence type")
 
 
+def _withhold_largest(ordinary: dict[str, _Value]) -> dict[str, _Value]:
+    """Replace the largest values with markers until the ordinary part fits its limit.
+
+    Only a reason whose key names alone pass the limit is refused.
+    """
+    total = len(canonical_json(ordinary).encode())
+    if total <= MAX_EVIDENCE_BYTES:
+        return ordinary
+    fitted = dict(ordinary)
+    sizes = {key: len(canonical_json(value).encode()) for key, value in ordinary.items() if key != "reason"}
+    for key in sorted(sizes, key=lambda name: (-sizes[name], name)):
+        marker: Any = EvidenceMarker("budget", (key,)).render()
+        total += len(canonical_json(marker).encode()) - sizes[key]
+        fitted[key] = marker
+        if total <= MAX_EVIDENCE_BYTES:
+            return fitted
+    raise EvidenceBudgetExceeded
+
+
 def scrub_transform_evidence(reason: object, category: str, complete_fields: CompleteFields | None = None) -> dict[str, _Value]:
     """The caller has already checked the complete root and extracted its category.
 
     The result is bounded, except for the complete records it carries beside the
     ordinary diagnostics: proven field names, rejected attempts and page histories.
+    Ordinary values that pass a limit are marked one by one, so the records stay.
     """
     if complete_fields is not None:
         # The reason is mutable. Refuse it if anything changed the proven list.
@@ -211,7 +243,6 @@ def scrub_transform_evidence(reason: object, category: str, complete_fields: Com
     _finish(owned, scrubbed)
     scrubbed["reason"] = category
     ordinary = {key: value for key, value in scrubbed.items() if key not in traversal.bounded_details}
-    if len(canonical_json(ordinary).encode()) > MAX_EVIDENCE_BYTES:
-        raise EvidenceBudgetExceeded
-    scrubbed.update(traversal.bounded_details)
-    return cast(dict[str, _Value], scrubbed)
+    fitted = _withhold_largest(ordinary)
+    fitted.update(cast(dict[str, _Value], traversal.bounded_details))
+    return fitted

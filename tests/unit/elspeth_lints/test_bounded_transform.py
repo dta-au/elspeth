@@ -56,7 +56,7 @@ def _check(source: str) -> list[Finding]:
         "R.error(cast(TransformErrorReason, response.json()))",
         "R.error({'reason':'bad', **details})",
         "R.error({'reason':'bad','field': excerpt_text(response.json())})",
-        "R.error({'reason':'bad','field': describe_value(row)})",
+        "R.error({'reason':'bad','field': evidence_type(row)})",
         "R.error({'reason':'bad','field': str(response)[:200]})",
         "m = {'reason': 'bad'}\nm.update(details)\nR.error(m)",
         "m = {'action':'ok'}\nR.success(row, success_reason=m)\nm['metadata'] = raw",
@@ -96,12 +96,42 @@ if result.reason is not None:
 def test_values_the_source_bounds_are_clean() -> None:
     assert (
         _check("""
-from elspeth.contracts.evidence_excerpt import describe_value, excerpt_text as short
-R.error({'reason': 'invalid', 'error': short(str(exc)), 'details': [describe_value('f', int, value)], 'row_count': len(rows)})
+from elspeth.contracts.evidence_excerpt import evidence_type, excerpt_text as short
+R.error({'reason': 'invalid', 'error': short(str(exc)), 'details': [evidence_type(value)], 'row_count': len(rows)})
 R.error({'reason': 'invalid', 'cause': 'missing' if unknown else short(text)})
+R.error({'reason': 'invalid', 'expected': f'at most {len(rows)} rows, not {short(text)!r}'})
 """)
         == []
     )
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def why(exc):\n    detail = exc.reason\n    return detail",
+        "class Skip:\n    def __init__(self, reason):\n        self.reason = reason",
+        "result.reason['later'] = response",
+    ],
+)
+def test_a_module_without_transform_results_has_no_evidence_sites(source: str) -> None:
+    assert list(inspect_tree(ast.parse(source), "plugins/probe.py")) == []
+
+
+def test_reasons_of_exceptions_and_other_objects_are_not_result_evidence() -> None:
+    assert (
+        _check("""
+class Skip:
+    def __init__(self, reason):
+        self.reason = reason
+try:
+    load()
+except URLError as exc:
+    detail = exc.reason
+""")
+        == []
+    )
+    # A name that is also bound another way may hold a result.
+    assert _check("try:\n    load()\nexcept URLError as exc:\n    pass\nexc = result\ndetail = exc.reason")
 
 
 @pytest.mark.parametrize(
@@ -115,6 +145,8 @@ R.error({'reason': 'invalid', 'cause': 'missing' if unknown else short(text)})
         ("from elspeth.contracts.evidence_excerpt import excerpt_text", "[excerpt_text(t) for t in texts]"),
         ("len = fake", "len(rows)"),
         ("", "str(text)[:200]"),
+        ("", "f'{text}'"),
+        ("", "f'{len(rows):{width}}'"),
     ],
 )
 def test_only_the_shared_helpers_prove_a_dynamic_value(prefix: str, value: str) -> None:
@@ -161,6 +193,19 @@ def test_a_proved_site_must_lower_the_baseline(tmp_path: Path) -> None:
     assert "lower UNPROVED_SITES" in finding.message
 
 
+def test_a_baseline_entry_whose_file_is_gone_is_reported(tmp_path: Path) -> None:
+    root = _shipped_copy(tmp_path)
+    (root / "plugins/transforms/web_scrape.py").unlink()
+    [finding] = _findings(root)
+    assert finding.file_path == "plugins/transforms/web_scrape.py"
+    assert "remove it from UNPROVED_SITES" in finding.message
+
+
+def test_a_root_with_nothing_to_scan_is_reported(tmp_path: Path) -> None:
+    [finding] = _findings(tmp_path)
+    assert "no plugin source" in finding.message
+
+
 def test_exception_transport_is_not_a_result_write_but_its_handoff_is_checked() -> None:
     findings = _check("""
 class ParseError(ValueError):
@@ -170,7 +215,7 @@ class ParseError(ValueError):
         self.reason['nested'] = raw
 R.error(exc.reason)
 """)
-    assert sorted(f.line for f in findings) == [6, 7, 8]
+    assert sorted(f.line for f in findings) == [6, 8]
 
 
 def test_whole_tree_scan_is_scoped_to_plugins_and_reports_broken_sources(tmp_path: Path) -> None:
@@ -212,6 +257,11 @@ def _independent_sites(tree: ast.Module) -> list[tuple[int, int, str]]:
         if item.asname and item.name in types
     }
     fields = {"reason", "success_reason", "context_after"}
+    if not any(name in ast.unparse(tree) for name in types):
+        return []
+    bound = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+    bound |= {n.arg for n in ast.walk(tree) if isinstance(n, ast.arg)}
+    not_results = {"self", *({n.name for n in ast.walk(tree) if isinstance(n, ast.ExceptHandler)} - bound)}
     called = {call.func for call in ast.walk(tree) if isinstance(call, ast.Call)}
     reason_names = types - {"TransformResult"}
     reason_names.update(name for name, target in aliases.items() if target != "TransformResult")
@@ -224,7 +274,7 @@ def _independent_sites(tree: ast.Module) -> list[tuple[int, int, str]]:
             return evidence_access(expr.value)
         if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute) and expr.func.attr == "get":
             return evidence_access(expr.func.value)
-        return isinstance(expr, ast.Attribute) and expr.attr in fields
+        return isinstance(expr, ast.Attribute) and expr.attr in fields and ast.unparse(expr.value) not in not_results
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):

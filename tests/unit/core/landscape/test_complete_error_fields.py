@@ -131,6 +131,10 @@ def test_a_name_that_cannot_be_stored_as_itself_never_ends_the_run(name: str) ->
     assert "private-example" not in text and len(text) < 1000
 
 
+def _withheld(key: str) -> dict[str, str]:
+    return {"__evidence_redacted__": "budget", "path": f"/{key}"}
+
+
 def _filled(target: int, unit: str) -> TransformErrorReason:
     """A reason whose canonical text is exactly ``target`` bytes, in strings under the per-string limit."""
     parts = [unit * (200_000 // len(unit.encode())) for _ in range(5)]
@@ -146,10 +150,8 @@ def test_ordinary_limit_is_inclusive_and_counts_encoded_bytes(unit: str) -> None
     fits = _filled(MAX_EVIDENCE_BYTES, unit)
     assert record_transform_reason(fits).text == canonical_json(fits)
 
-    over = record_transform_reason(_filled(MAX_EVIDENCE_BYTES + 1, unit)).text
-    verdict = read_transform_verdict(over)
-    assert verdict["reason"] == "missing_field"
-    assert envelope_diagnostic(verdict) == "EvidenceBudgetExceeded: detail withheld"
+    over = read_transform_verdict(record_transform_reason(_filled(MAX_EVIDENCE_BYTES + 1, unit)).text)
+    assert over == {"reason": "missing_field", "response": _withheld("response")}
 
 
 def test_many_small_items_count_together() -> None:
@@ -159,7 +161,7 @@ def test_many_small_items_count_together() -> None:
     wide = [{"text": "Ω" * 500} for _ in range(500)]
     assert len(canonical_json(wide).encode()) < MAX_EVIDENCE_BYTES
     reason["response"] = {str(i): wide for i in range(3)}
-    assert envelope_diagnostic(read_transform_verdict(record_transform_reason(reason).text)) is not None
+    assert read_transform_verdict(record_transform_reason(reason).text) == {"reason": "missing_field", "response": _withheld("response")}
 
 
 @pytest.mark.parametrize("unit", ["a", "Ω"])
@@ -187,7 +189,8 @@ def test_complete_fields_are_added_beside_a_full_ordinary_diagnostic() -> None:
     assert read_transform_verdict(text)["fields"] == list(names)
     over = _filled(MAX_EVIDENCE_BYTES + 1, "a")
     over["fields"] = list(names)
-    assert envelope_diagnostic(read_transform_verdict(record_transform_reason(over, complete_fields=proof).text)) is not None
+    recorded = read_transform_verdict(record_transform_reason(over, complete_fields=proof).text)
+    assert recorded == {"reason": "missing_field", "fields": list(names), "response": _withheld("response")}
 
 
 def test_complete_histories_are_kept_beside_ordinary_evidence() -> None:
@@ -209,3 +212,52 @@ def test_a_proven_list_exempts_only_itself() -> None:
     recorded = json.loads(record_transform_reason(reason, complete_fields=_missing()).text)
     assert recorded["fields"] == ["z", "a"]
     assert recorded["response"]["fields"] == {"__evidence_redacted__": "width", "path": "/response/fields"}
+
+
+_ATTEMPTS = [{"call_id": f"{i:036d}", "reason": "json_parse_failed"} for i in range(10)]
+_PAGE = {
+    "number": 1,
+    "request_url": "https://example.test/items",
+    "final_url": "https://example.test/items",
+    "request_ref": "a" * 64,
+    "response_ref": "b" * 64,
+    "body_bytes": 10,
+    "next_source": "link_header",
+    "selected_next_url": None,
+    "stop": "no_next",
+    "link_evidence": [],
+}
+
+
+@pytest.mark.parametrize(
+    "errors",
+    [
+        ["x" * 2_700] * 400,  # bytes in total, each text far below its own limit
+        ["\x01" * 200_000],  # one text below 256 KiB that JSON escaping makes six times longer
+        [[1] * 500 for _ in range(9)],  # the node limit
+    ],
+    ids=["many_texts", "escaped_text", "nodes"],
+)
+@pytest.mark.parametrize("first", [True, False], ids=["errors_first", "errors_last"])
+@pytest.mark.parametrize(
+    "key,records", [("rejected_attempts", _ATTEMPTS), ("response", {"pagination_pages": [_PAGE]})], ids=["attempts", "pages"]
+)
+def test_only_the_oversized_ordinary_value_is_withheld(errors: Any, first: bool, key: str, records: Any) -> None:
+    kept = {"error": "final attempt", "field": "value", key: records}
+    reason: Any = {"reason": "llm_call_failed", **({"errors": errors, **kept} if first else {**kept, "errors": errors})}
+    text = record_transform_reason(reason).text
+    assert read_transform_verdict(text) == {"reason": "llm_call_failed", **kept, "errors": _withheld("errors")}
+    assert len(text) < 2_000
+
+
+def test_as_many_ordinary_values_are_withheld_as_the_limit_needs() -> None:
+    sizes = {"error": 100_000, "message": 250_000, "expected": 240_000, "actual": 230_000, "cause": 220_000, "value": 210_000}
+    reason: Any = {"reason": "api_error", **{key: "x" * size for key, size in sizes.items()}}
+    recorded = read_transform_verdict(record_transform_reason(reason).text)
+    assert recorded == {**reason, "message": _withheld("message")}
+
+
+def test_the_record_is_an_envelope_when_the_key_names_alone_pass_the_limit() -> None:
+    reason: Any = {"reason": "api_error", **{f"{i}_".ljust(200_000, "x"): 1 for i in range(6)}}
+    verdict = read_transform_verdict(record_transform_reason(reason).text)
+    assert envelope_diagnostic(verdict) == "EvidenceBudgetExceeded: detail withheld"

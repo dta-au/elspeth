@@ -18,7 +18,7 @@ from elspeth.contracts.secret_scrub import REDACTED_SECRET_TEXT
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.infrastructure.validation import validate_transform_config
-from elspeth.plugins.transforms.blob_json_expand import BlobJSONExpand
+from elspeth.plugins.transforms.blob_json_expand import _FORMAT_BY_CONTENT_TYPE, BlobJSONExpand
 from elspeth.testing import make_field, make_pipeline_row
 from tests.fixtures.factories import make_context
 
@@ -678,6 +678,7 @@ def test_source_field_quarantines_a_non_string_text_field() -> None:
     assert result.reason is not None
     assert result.reason["reason"] == "type_mismatch"
     assert result.reason["field"] == "content"
+    assert result.reason["error"] == "source='field' requires 'content' to hold JSON text"
 
 
 # ── Format inference, fail-closed ───────────────────────────────────────────
@@ -726,7 +727,18 @@ def test_unrecognised_content_type_is_refused_with_format_as_the_remedy(content_
     assert result.status == "error"
     assert result.reason is not None
     assert result.reason["reason"] == "unsupported_content_type"
-    assert "format" in result.reason["error"]
+    assert result.reason["error"] == (
+        f"content type {content_type!r} does not identify a JSON format "
+        f"(recognised: {sorted(_FORMAT_BY_CONTENT_TYPE)}) — set the 'format' option on blob_json_expand"
+    )
+
+
+def test_a_long_content_type_is_cut_and_the_remedy_kept() -> None:
+    result = _run_blob(b"[]", content_type="text/" + "x" * 300_000)
+
+    assert result.reason is not None
+    assert len(result.reason["error"]) < 600
+    assert result.reason["error"].endswith("set the 'format' option on blob_json_expand")
 
 
 def test_explicit_format_overrides_an_unrecognised_content_type() -> None:
@@ -788,7 +800,7 @@ def test_redacted_content_type_never_reappears_in_error(content_type: str) -> No
     reason = _run_blob(b"[]", content_type=content_type).reason
     assert reason["content_type"] == REDACTED_SECRET_TEXT
     assert "sk-" not in reason["error"] and "opaque" not in reason["error"]
-    assert len(reason["error"]) <= 200 and "format" in reason["error"]
+    assert len(reason["error"]) < 400 and "format" in reason["error"]
 
 
 def test_bad_content_type_surrogates_do_not_break_canonicalization() -> None:
@@ -1094,6 +1106,7 @@ def test_undecodable_bytes_are_a_value_level_error() -> None:
     assert result.reason is not None
     assert result.reason["reason"] == "decode_failed"
     assert result.reason["encoding"] == "utf-8"
+    assert result.reason["error"] == "'utf-8' codec can't decode byte 0xff in position 0: invalid start byte"
 
 
 def test_missing_data_key_names_the_configured_key_not_the_documents_keys() -> None:
@@ -1131,6 +1144,7 @@ def test_data_key_against_a_non_object_root_is_a_value_level_error() -> None:
     assert result.reason is not None
     assert result.reason["error_type"] == "data_key_root_not_object"
     assert result.reason["actual"] == "list"
+    assert result.reason["error"] == "cannot extract data_key 'documents': expected a JSON object at the top level"
 
 
 def test_top_level_non_array_without_data_key_is_a_value_level_error() -> None:

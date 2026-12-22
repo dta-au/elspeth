@@ -26,7 +26,7 @@ _MAX_MARKER_PATH_LENGTH = 1024
 
 
 class EvidenceBudgetExceeded(ValueError):
-    """Even counting each redacted subtree once, the reason exceeds the node limit."""
+    """A value passed the node limit, or the key names of a reason pass the byte limit alone."""
 
 
 class EvidenceKeyCollision(ValueError):

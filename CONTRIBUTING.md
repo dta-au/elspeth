@@ -298,6 +298,10 @@ transform result evidence whose size the source does not bound. The engine
 enforces the byte limits at run time; this gate stops a new producer from
 relying on them. CI runs it with the other audit-evidence rules.
 
+A count shows new places only. It does not show more evidence added at a place
+that is already counted, or a dictionary passed to a parse exception that a
+counted place later hands over. Test the size of those yourself.
+
 ```bash
 PYTHONPATH=elspeth-lints/src .venv/bin/python -m elspeth_lints.core.cli check \
   --rules audit_evidence.bounded_transform --root src/elspeth

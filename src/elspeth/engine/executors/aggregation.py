@@ -49,7 +49,7 @@ from elspeth.engine.executors.batch_contract_validation import (
     validate_batch_inputs,
     validate_success_outputs,
 )
-from elspeth.engine.executors.evidence_limit import require_bounded_evidence
+from elspeth.engine.executors.evidence_limit import bounded_success_reason_json
 from elspeth.engine.executors.non_canonical_output import non_canonical_output_violation
 from elspeth.engine.executors.state_guard import NodeStateGuard, render_exception_message
 from elspeth.engine.journal_restore import AggregationJournalRestorer
@@ -470,7 +470,7 @@ class AggregationExecutor:
         ctx: PluginContext,
         guard: NodeStateGuard,
         input_hash: str,
-    ) -> tuple[TransformResult, float]:
+    ) -> tuple[TransformResult, str | None, float]:
         """Produce the flush's result: the plugin's own, or its contract violation as a failed batch.
 
         A Tier-2 ``PluginContractViolation`` raised here — the buffered-input
@@ -503,7 +503,9 @@ class AggregationExecutor:
                 input_hash=input_hash,
                 duration_ms=duration_ms,
             )
-            require_bounded_evidence(result, producer=f"Aggregation transform '{transform.name}'", input_rows=pipeline_rows)
+            success_reason_json = bounded_success_reason_json(
+                result, producer=f"Aggregation transform '{transform.name}'", input_rows=pipeline_rows
+            )
             if result.status == "success":
                 self._check_successful_result(node=node, transform=transform, result=result)
         except contract_errors.TIER_1_ERRORS:
@@ -517,8 +519,8 @@ class AggregationExecutor:
                 input_hash=input_hash,
                 duration_ms=failed_duration_ms,
             )
-            return failed_batch, failed_duration_ms
-        return result, duration_ms
+            return failed_batch, None, failed_duration_ms
+        return result, success_reason_json, duration_ms
 
     def _check_successful_result(
         self,
@@ -554,6 +556,7 @@ class AggregationExecutor:
         node_id: NodeID,
         node: _AggregationNodeState,
         result: TransformResult,
+        success_reason_json: str | None,
         guard: NodeStateGuard,
         duration_ms: float,
         batch_id: str,
@@ -604,7 +607,7 @@ class AggregationExecutor:
             ),
             expansion_parent_token_id=expansion_parent_token_id,
             duration_ms=duration_ms,
-            success_reason=result.success_reason,
+            success_reason_json=success_reason_json,
             context_after=window.flush_context(batch_id=batch_id, trigger_type=trigger_type),
         )
         node.completed_flush_count += 1
@@ -835,7 +838,7 @@ class AggregationExecutor:
             batch_finalized = False
 
             try:
-                result, duration_ms = self._run_flush_transform(
+                result, success_reason_json, duration_ms = self._run_flush_transform(
                     permit=permit,
                     node_id=node_id,
                     node=node,
@@ -855,6 +858,7 @@ class AggregationExecutor:
                         node_id=node_id,
                         node=node,
                         result=result,
+                        success_reason_json=success_reason_json,
                         guard=guard,
                         duration_ms=duration_ms,
                         batch_id=batch_id,

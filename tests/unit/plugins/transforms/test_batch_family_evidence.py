@@ -200,7 +200,7 @@ def test_overflow_diagnostic_requires_canonical_batch_count(plugin) -> None:
 @pytest.mark.parametrize("plugin", [BatchEffectSize, BatchExperimentCompare, BatchDriftCompare, BatchPairedPreference])
 @pytest.mark.parametrize(
     ("baseline", "expected"),
-    [("x" * 201, "x" * 200), ("x" * 191 + " sk-" + "a" * 32, REDACTED_SECRET_TEXT)],
+    [("x" * 201, "x" * 160 + "… (cut from 201 characters)"), ("x" * 191 + " sk-" + "a" * 32, REDACTED_SECRET_TEXT)],
     ids=["long", "redacted"],
 )
 def test_only_displayed_baseline_is_bounded(plugin, baseline: str, expected: str) -> None:
@@ -217,6 +217,7 @@ def test_only_displayed_baseline_is_bounded(plugin, baseline: str, expected: str
     assert result.status == "error" and result.reason is not None
     assert result.reason["cause"] == ("baseline_cohort_missing" if cohort else "baseline_variant_missing")
     assert result.reason["expected"] == expected
+    assert expected not in [row[variant] for row in rows]
     if "message" in result.reason:
         assert len(result.reason["message"]) <= 200
         assert "sk-" not in result.reason["message"]

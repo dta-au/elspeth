@@ -179,6 +179,112 @@ def test_a_complete_history_past_the_limit_survives_resume(tmp_path: Path, monke
     assert [entry["call_id"] for entry in json.loads(before)["rejected_attempts"]] == [f"{i:036d}" for i in range(20_000)]
 
 
+class _Context:
+    def __init__(self, note: Any) -> None:
+        self.note = note
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"note": self.note}
+
+
+class _BatchWithContext(_SumBatchTransform):
+    name = "batch_with_context"
+    determinism = Determinism.DETERMINISTIC
+    note: Any = None
+
+    def process(self, row: PipelineRow | list[PipelineRow], ctx: Any) -> TransformResult:
+        result = super().process(row, ctx)
+        result.context_after = _Context(self.note)
+        return result
+
+
+@pytest.mark.parametrize("note", [_OVERSIZED, float("nan")], ids=["oversized", "non_finite"])
+def test_a_batch_does_not_fail_for_a_context_that_is_not_stored(tmp_path: Path, note: Any) -> None:
+    transform = _BatchWithContext()
+    transform.note = note
+    quarantine = CollectSink("quarantine")
+    env = _pipeline(tmp_path, transform, error_sink=quarantine)
+    result = env["orchestrator"].run(env["config"], graph=env["graph"], payload_store=env["payload_store"])
+    assert result.status is RunStatus.COMPLETED
+    assert quarantine.results == []
+    assert env["output_sink"].results == [{"value": 60, "count": 3}]
+
+
+def test_a_batch_success_reason_is_serialised_once_and_stored_as_serialised(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from elspeth.core.landscape.execution import node_states
+
+    rendered: list[Any] = []
+    original = node_states.canonical_json
+
+    def counting(value: Any) -> str:
+        if value == {"action": "batch_sum"}:
+            rendered.append(value)
+        return original(value)
+
+    monkeypatch.setattr(node_states, "canonical_json", counting)
+    monkeypatch.setattr("elspeth.core.landscape.execution_repository.canonical_json", counting)
+    env = _pipeline(tmp_path, _SumBatchTransform(), error_sink=None)
+    assert env["orchestrator"].run(env["config"], graph=env["graph"], payload_store=env["payload_store"]).status is RunStatus.COMPLETED
+    assert len(rendered) == 1
+    with env["db"].connection() as conn:
+        stored = conn.execute(select(node_states_table.c.success_reason_json)).scalars().all()
+    assert stored.count('{"action":"batch_sum"}') == 1
+
+
+class _FailedBatch(_SumBatchTransform):
+    name = "failed_batch"
+    determinism = Determinism.DETERMINISTIC
+
+    def process(self, row: PipelineRow | list[PipelineRow], ctx: Any) -> TransformResult:
+        super().process(row, ctx)
+        attempts = [{"call_id": f"{i:036d}", "reason": "json_parse_failed"} for i in range(10)]
+        return TransformResult.error(
+            {"reason": "llm_call_failed", "error": "final attempt", "errors": ["x" * 2_700] * 400, "rejected_attempts": attempts},
+            context_after=_Context(_OVERSIZED),
+        )
+
+
+def test_a_failed_batch_keeps_its_cause_and_history_beside_oversized_detail(tmp_path: Path) -> None:
+    quarantine = CollectSink("quarantine")
+    env = _pipeline(tmp_path, _FailedBatch(), error_sink=quarantine)
+    env["orchestrator"].run(env["config"], graph=env["graph"], payload_store=env["payload_store"])
+    assert quarantine.results == _ROWS
+    with env["db"].connection() as conn:
+        [stored] = set(conn.execute(select(transform_errors_table.c.error_details_json)).scalars())
+    reason = json.loads(stored)
+    assert (reason["reason"], reason["error"], len(reason["rejected_attempts"])) == ("llm_call_failed", "final attempt", 10)
+    assert reason["errors"] == {"__evidence_redacted__": "budget", "path": "/errors"}
+
+
+class _FailedRow(_CountingPassTransform):
+    name = "failed_row"
+    determinism = Determinism.DETERMINISTIC
+
+    def process(self, row: PipelineRow, ctx: Any) -> TransformResult:
+        return TransformResult.error({"reason": "api_error", "error": "HTTP 500"}, context_after=_Context(_OVERSIZED))
+
+
+def test_a_failed_row_keeps_its_cause_beside_an_oversized_context(tmp_path: Path) -> None:
+    transform = _FailedRow()
+    transform.on_error = "quarantine"
+    config = PipelineConfig(
+        sources={"primary": as_source(_LoadCountingSource(_ROWS[:1], on_success="source_out"))},
+        transforms=[as_transform(transform)],
+        sinks={"output": as_sink(CollectSink("output")), "quarantine": as_sink(CollectSink("quarantine"))},
+    )
+    db = make_landscape_db()
+    Orchestrator(db).run(config, graph=build_production_graph(config), payload_store=FilesystemPayloadStore(tmp_path / "payloads"))
+    with db.engine.connect() as conn:
+        assert json.loads(conn.execute(select(transform_errors_table.c.error_details_json)).scalar_one()) == {
+            "reason": "api_error",
+            "error": "HTTP 500",
+        }
+        [context] = conn.execute(
+            select(node_states_table.c.context_after_json).where(node_states_table.c.context_after_json.like("%withheld%"))
+        ).scalars()
+    assert json.loads(context) == {"withheld": f"completion context above {MAX_EVIDENCE_BYTES} bytes"}
+
+
 def test_an_oversized_collector_success_fails_only_its_group(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     original = BatchStats.process
 

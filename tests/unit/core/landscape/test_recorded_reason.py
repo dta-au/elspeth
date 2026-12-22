@@ -290,13 +290,12 @@ def test_reserved_evidence_marker(nested: bool) -> None:
         record_transform_reason(reason)
 
 
-def test_total_node_budget_envelope() -> None:
-    reason: Any = {"reason": "api_error", "items": [[1] * 500 for _ in range(9)]}
+def test_total_node_budget_withholds_the_value_that_exceeds_it() -> None:
+    reason: Any = {"reason": "api_error", "items": [[1] * 500 for _ in range(9)], "error": "HTTP 500"}
     assert audit.read_transform_verdict(record_transform_reason(reason).text) == {
-        "__non_canonical__": True,
-        "representation": "unavailable",
-        "serialization_error": "EvidenceBudgetExceeded: detail withheld",
         "reason": "api_error",
+        "items": {"__evidence_redacted__": "budget", "path": "/items"},
+        "error": "HTTP 500",
     }
 
 

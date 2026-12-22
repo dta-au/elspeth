@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from datetime import date, time
 from decimal import Decimal
 from types import MappingProxyType
 from typing import Final, TypedDict
+from uuid import UUID
 
 from elspeth.contracts.credential_material import DEFAULT_CREDENTIAL_TRAVERSAL_POLICY
 from elspeth.contracts.hashing import canonical_json
@@ -15,8 +17,8 @@ from elspeth.contracts.type_normalization import CONTRACT_TYPE_MAP
 # its context. Complete records have their own checks and do not count here.
 MAX_EVIDENCE_BYTES: Final = 1 << 20
 _MAX_CHARACTERS: Final = 200
-# Each scalar takes at most six bytes (an escaped control) plus the enclosing quotes.
-MAX_EXCERPT_BYTES: Final = 6 * _MAX_CHARACTERS + 2
+# Leaves room for the note that says the text was cut.
+_CUT_CHARACTERS: Final = 160
 _LABELS: Final = (
     *CONTRACT_TYPE_MAP.items(),
     ("list", list),
@@ -25,16 +27,10 @@ _LABELS: Final = (
     ("bytes", bytes),
     ("mappingproxy", MappingProxyType),
     ("Decimal", Decimal),
+    ("date", date),
+    ("time", time),
+    ("UUID", UUID),
 )
-
-
-class ValueDescription(TypedDict):
-    """A diagnostic label and location, with no copy of the offending value."""
-
-    field: str
-    expected: str
-    found_type: str
-    row_index: int | None
 
 
 class EvidenceFields(TypedDict):
@@ -97,8 +93,9 @@ def evidence_fields(fields: list[str] | tuple[str, ...]) -> EvidenceFields:
 
 
 def excerpt_text(value: str) -> str:
-    """Scrub before cutting so a credential crossing the cut cannot leave a prefix.
+    """Keep up to 200 characters, or say that a longer text was cut and how long it was.
 
+    Scrub before cutting so a credential crossing the cut cannot leave a prefix.
     Withhold unscannable text rather than classifying only the visible portion.
     Recheck a cut prefix because truncation can also create a new token boundary.
     """
@@ -115,7 +112,10 @@ def excerpt_text(value: str) -> str:
     clean = scrub_text_for_audit(value)
     if len(clean) <= _MAX_CHARACTERS:
         return clean
-    return scrub_text_for_audit(clean[:_MAX_CHARACTERS])
+    prefix = clean[:_CUT_CHARACTERS]
+    if scrub_text_for_audit(prefix) != prefix:
+        return REDACTED_SECRET_TEXT
+    return f"{prefix}… (cut from {len(clean)} characters)"
 
 
 def _type_label(candidate: type) -> str:
@@ -136,17 +136,3 @@ def evidence_type_name(name: str) -> str:
     if type(name) is str and any(name == label for label, _ in _LABELS):
         return name
     return "other"
-
-
-def describe_value(field: str, expected: type, value: object, row_index: int | None = None) -> ValueDescription:
-    """Describe a type mismatch without inspecting the value or truncating a field name.
-
-    The optional index belongs to the producer. Refuse unusable locations rather
-    than losing the distinction between a bad index and an unindexed diagnostic.
-    """
-    return {
-        "field": evidence_field(field),
-        "expected": _type_label(expected),
-        "found_type": evidence_type(value),
-        "row_index": evidence_index(row_index) if row_index is not None else None,
-    }

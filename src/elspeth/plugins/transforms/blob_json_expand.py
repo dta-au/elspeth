@@ -471,7 +471,7 @@ class BlobJSONExpand(BaseTransform):
     name = "blob_json_expand"
     determinism = Determinism.IO_READ
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:569f6eba364f643d"
+    source_file_hash: str | None = "sha256:917dee82d0bb758f"
     config_model = BlobJSONExpandConfig
     usage_when_to_use: str = (
         "Use when a row carries a JSON document — either a payload-store reference from blob_fetch or JSON text in a "
@@ -772,7 +772,7 @@ class BlobJSONExpand(BaseTransform):
                 TransformErrorReason(
                     reason="type_mismatch",
                     field=evidence_field(self._text_field),
-                    error="source='field' requires the selected field to hold JSON text",
+                    error=f"source='field' requires {evidence_field(self._text_field)!r} to hold JSON text",
                     expected="str",
                     actual=evidence_type(text),
                 )
@@ -866,7 +866,7 @@ class BlobJSONExpand(BaseTransform):
                     field=evidence_field(self._blob_ref_field),
                     blob_ref=blob_ref,
                     encoding=excerpt_text(self._encoding),
-                    error="Blob bytes cannot be decoded using the configured encoding",
+                    error=excerpt_text(str(exc)),
                 )
             ) from exc
 
@@ -907,7 +907,10 @@ class BlobJSONExpand(BaseTransform):
                     reason="unsupported_content_type",
                     field=evidence_field(self._content_type_field),
                     content_type=excerpt_text(content_type),
-                    error="Unrecognized JSON content type — set the 'format' option on blob_json_expand",
+                    error=(
+                        f"content type {excerpt_text(normalized)!r} does not identify a JSON format "
+                        f"(recognised: {sorted(_FORMAT_BY_CONTENT_TYPE)}) — set the 'format' option on {self.name}"
+                    ),
                 )
             )
         return _FORMAT_BY_CONTENT_TYPE[normalized]
@@ -972,7 +975,7 @@ class BlobJSONExpand(BaseTransform):
                     TransformErrorReason(
                         reason="invalid_input",
                         error_type="data_key_root_not_object",
-                        error="Cannot extract data_key: expected a JSON object at the top level",
+                        error=f"cannot extract data_key {excerpt_text(self._data_key)!r}: expected a JSON object at the top level",
                         expected="object",
                         actual=evidence_type(document),
                     )
@@ -984,7 +987,7 @@ class BlobJSONExpand(BaseTransform):
                         error_type="data_key_not_found",
                         # The object's own keys are row data (they are not
                         # emitted as field names): never listed in the reason.
-                        error=excerpt_text(f"data_key {excerpt_text(self._data_key)!r} not found in the JSON object"),
+                        error=f"data_key {excerpt_text(self._data_key)!r} not found in the JSON object",
                     )
                 )
             document = document[self._data_key]
@@ -1056,7 +1059,7 @@ class BlobJSONExpand(BaseTransform):
                     TransformErrorReason(
                         reason="field_collision",
                         fields=[final_name] if final_name in self._fields else [label],
-                        error=excerpt_text(f"two record keys normalize to {label!r}"),
+                        error=f"two record keys normalize to {label!r}",
                         row_number=evidence_index(record_number),
                     )
                 )

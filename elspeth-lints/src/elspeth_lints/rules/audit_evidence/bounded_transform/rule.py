@@ -5,6 +5,10 @@ before a large input finds it: every place that hands evidence to a transform
 result is a site, and a site is proved only when its values are written out,
 excerpted or counted. Sites that are not proved are counted per file against
 ``UNPROVED_SITES``, so the count can fall but not rise.
+
+A count shows new sites only. It does not show more evidence added at a site
+that is already counted, or a dictionary passed to a parse exception that a
+counted site later hands over. The runtime limits cover both.
 """
 
 from __future__ import annotations
@@ -28,7 +32,6 @@ _MUTATORS = {"update", "setdefault", "append", "extend", "insert", "clear", "pop
 # elspeth.contracts.evidence_excerpt keeps each result inside the diagnostic limits, whatever they are given.
 _DIAGNOSTICS = {"parse-error", "read-error"}
 _HELPERS = {
-    "describe_value",
     "evidence_count",
     "evidence_field",
     "evidence_fields",
@@ -60,6 +63,10 @@ def _literal_problem(value: ast.expr, helpers: frozenset[str]) -> str | None:
                 pending.append(child)
         elif isinstance(node, (ast.List, ast.Tuple)):
             pending.extend(node.elts)
+        elif isinstance(node, ast.JoinedStr):
+            pending.extend(node.values)
+        elif isinstance(node, ast.FormattedValue) and node.format_spec is None:
+            pending.append(node.value)
         elif isinstance(node, ast.IfExp):
             pending.extend((node.body, node.orelse))
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in helpers:
@@ -115,7 +122,7 @@ def _target(node: ast.expr, aliases: dict[str, str]) -> str | None:
     return None
 
 
-def _evidence_access(node: ast.expr) -> bool:
+def _evidence_access(node: ast.expr, others: frozenset[str]) -> bool:
     while True:
         if isinstance(node, ast.Subscript):
             node = node.value
@@ -123,7 +130,7 @@ def _evidence_access(node: ast.expr) -> bool:
             node = node.func.value
         else:
             break
-    return isinstance(node, ast.Attribute) and node.attr in _FIELDS
+    return isinstance(node, ast.Attribute) and node.attr in _FIELDS and not (isinstance(node.value, ast.Name) and node.value.id in others)
 
 
 def _reason_annotation(annotation: ast.expr | None, aliases: dict[str, str]) -> bool:
@@ -143,24 +150,21 @@ def _reason_annotation(annotation: ast.expr | None, aliases: dict[str, str]) -> 
     return False
 
 
-def _exception_initializer(node: ast.expr, parents: dict[int, ast.AST]) -> bool:
-    """A direct exception field initializer is transport. Inspect any later result handoff."""
-    if not (isinstance(node, ast.Attribute) and node.attr == "reason" and isinstance(node.value, ast.Name)):
-        return False
-    assignment = parents[id(node)]
-    if not isinstance(assignment, (ast.Assign, ast.AnnAssign)):
-        return False
-    method = parents[id(assignment)]
-    if not isinstance(method, ast.FunctionDef) or method.name != "__init__":
-        return False
-    args = method.args.posonlyargs + method.args.args
-    owner = parents[id(method)]
-    return bool(
-        args
-        and args[0].arg == node.value.id
-        and isinstance(owner, ast.ClassDef)
-        and len(owner.bases) == 1
-        and ast.unparse(owner.bases[0]) in {"Exception", "ValueError", "httpx.HTTPError"}
+def _other_receivers(tree: ast.Module) -> frozenset[str]:
+    """Names that never hold a result here: ``self``, and names bound only by an except clause."""
+    caught = {node.name for node in ast.walk(tree) if isinstance(node, ast.ExceptHandler) and node.name}
+    bound = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)}
+    bound.update(node.arg for node in ast.walk(tree) if isinstance(node, ast.arg))
+    return frozenset({"self", *(caught - bound)})
+
+
+def _names_results(tree: ast.Module) -> bool:
+    """Whether the module names a result or reason type at all. Other code may use ``reason`` freely."""
+    return any(
+        (isinstance(node, ast.alias) and node.name in _TYPES)
+        or (isinstance(node, ast.Name) and node.id in _TYPES)
+        or (isinstance(node, ast.Attribute) and node.attr in _TYPES)
+        for node in ast.walk(tree)
     )
 
 
@@ -170,13 +174,16 @@ def inspect_tree(tree: ast.Module, path: str) -> Iterator[Site]:
     Imports select candidates only. No import, annotation or helper name
     confers permission to pass a dynamic value.
     """
+    if not _names_results(tree):
+        return
     parents = parent_map(tree)
+    others = _other_receivers(tree)
     helpers = _helper_names(tree)
     aliases = {item.asname: item.name for item in ast.walk(tree) if isinstance(item, ast.alias) and item.asname and item.name in _TYPES}
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             role = _target(node.func, aliases)
-            if isinstance(node.func, ast.Attribute) and _evidence_access(node.func.value) and node.func.attr in _MUTATORS:
+            if isinstance(node.func, ast.Attribute) and _evidence_access(node.func.value, others) and node.func.attr in _MUTATORS:
                 yield Site(path, node.lineno, node.col_offset, "mutation", "mutable evidence method")
             if role not in _TYPES and not (isinstance(node.func, ast.Attribute) and _target(node.func.value, aliases) == "TransformResult"):
                 continue
@@ -202,9 +209,8 @@ def inspect_tree(tree: ast.Module, path: str) -> Iterator[Site]:
             )
             yield Site(path, node.lineno, node.col_offset, "builder", problem)
         elif isinstance(node, (ast.Name, ast.Attribute, ast.Subscript)):
-            if isinstance(node.ctx, (ast.Store, ast.Del)) and _evidence_access(node):
-                problem = None if _exception_initializer(node, parents) else "direct evidence write"
-                yield Site(path, node.lineno, node.col_offset, "write", problem)
+            if isinstance(node.ctx, (ast.Store, ast.Del)) and _evidence_access(node, others):
+                yield Site(path, node.lineno, node.col_offset, "write", "direct evidence write")
             if not isinstance(node.ctx, ast.Load):
                 continue
             parent = parents[id(node)]
@@ -219,9 +225,9 @@ def inspect_tree(tree: ast.Module, path: str) -> Iterator[Site]:
                 isinstance(parent, (ast.Assign, ast.AnnAssign, ast.NamedExpr))
                 and parent.value is node
                 and (
-                    _evidence_access(node)
+                    _evidence_access(node, others)
                     or _target(node, aliases) in _TYPES
-                    or (isinstance(node, ast.Attribute) and _evidence_access(node.value))
+                    or (isinstance(node, ast.Attribute) and _evidence_access(node.value, others))
                 )
             ):
                 yield Site(path, node.lineno, node.col_offset, "escape", "aliased evidence or factory")
@@ -259,6 +265,11 @@ def _changed_sites(root: Path) -> Iterator[Site]:
     """Report files whose unproved count differs from the baseline."""
     prefix = display_path(_plugin_root(root) / "x", root).removesuffix("x")
     counts = unproved_counts(root)
+    if not counts:
+        yield Site(prefix or ".", 1, 0, "baseline", "no plugin source under this root")
+    elif counts.keys() & UNPROVED_SITES.keys():
+        for name in sorted(UNPROVED_SITES.keys() - counts.keys()):
+            yield Site(prefix + name, 1, 0, "baseline", "this file is gone: remove it from UNPROVED_SITES")
     for site in inspect_root(root):
         if site.role in _DIAGNOSTICS:
             yield site
