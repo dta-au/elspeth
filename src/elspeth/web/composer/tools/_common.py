@@ -1000,6 +1000,11 @@ class ToolResult:
             and never on a full replacement. ``to_dict`` emits this field
             *only when set*. Eliminates the ``get_pipeline_state`` round-trip
             the LLM would otherwise burn to see what the server stored.
+        approval_notes: Facts that whoever approves this call must see, one
+            line each and never graph or file data. When the call becomes a
+            proposal, they end its summary, which the approver and the
+            planner both read. ``to_dict`` never emits this field: a result
+            that is applied carries the same facts in ``post_call_hints``.
     """
 
     success: bool
@@ -1016,6 +1021,7 @@ class ToolResult:
     # Present only for a returned admission refusal. Its ordered public
     # payload is in data. The category is a Python and audit fact.
     argument_error_category: ToolArgumentErrorCategory | None = None
+    approval_notes: tuple[str, ...] = ()
     _validation_snapshot_hash: str | None = field(default=None, compare=False, repr=False)
     # True when this failure envelope deliberately withheld the pre-mutation
     # state's validate() entries (full-replacement rejections,
@@ -1046,7 +1052,7 @@ class ToolResult:
         _require_validation_guidance(self.validation_guidance)
         _require_applied_component(self.applied_component)
         validate_hint_requirements(self.post_call_hints)
-        freeze_fields(self, "affected_nodes", "post_call_hints")
+        freeze_fields(self, "affected_nodes", "post_call_hints", "approval_notes")
         if self.data is not None:
             freeze_fields(self, "data")
         if self.plugin_schemas is not None:

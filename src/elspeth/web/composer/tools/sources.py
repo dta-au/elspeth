@@ -1320,13 +1320,36 @@ def _dropped_guarantee(stored: SourceSpec | None, source: SourceSpec) -> bool:
     )
 
 
+def _rebind_cautions(
+    source_name: str, source: SourceSpec, *, kept: SourceSpec | None, stored: SourceSpec | None, checked: bool
+) -> tuple[ComposerHint, ...]:
+    """What the caller, and whoever approves the call, must know before relying on the kept options."""
+    if kept is None:
+        return ()
+    cautions: list[ComposerHint] = []
+    if not checked:
+        cautions.append(
+            ComposerHint(
+                f"The kept options of source '{source_name}' were not checked against the new file: its start does not show whether they fit.",
+                requires_tools=frozenset(),
+            )
+        )
+    if _dropped_guarantee(stored, source):
+        cautions.append(
+            ComposerHint(
+                f"The column promise of source '{source_name}' (guaranteed_fields) was dropped: it was given for the earlier file.",
+                requires_tools=frozenset(),
+            )
+        )
+    return tuple(cautions)
+
+
 def _rebind_hints(
     source_name: str,
     source: SourceSpec,
     *,
     kept: SourceSpec | None,
-    stored: SourceSpec | None = None,
-    checked: bool = True,
+    cautions: tuple[ComposerHint, ...] = (),
 ) -> tuple[ComposerHint, ...]:
     """Fact lines for what a rebind kept: option names only, and never the description's text."""
     hints: list[ComposerHint] = []
@@ -1337,20 +1360,7 @@ def _rebind_hints(
                 requires_tools=frozenset(),
             )
         )
-        if not checked:
-            hints.append(
-                ComposerHint(
-                    f"The kept options of source '{source_name}' were not checked against the new file: its start does not show whether they fit.",
-                    requires_tools=frozenset(),
-                )
-            )
-        if _dropped_guarantee(stored, source):
-            hints.append(
-                ComposerHint(
-                    f"The column promise of source '{source_name}' (guaranteed_fields) was dropped: it was given for the earlier file.",
-                    requires_tools=frozenset(),
-                )
-            )
+        hints.extend(cautions)
     if source.description is not None:
         hints.append(
             ComposerHint(
@@ -1485,12 +1495,14 @@ def _execute_set_source_from_blob(
         )
     echo_note = _echoed_metadata_note(requirement_echo=requirement_echo, authoring_echo=authoring_echo)
     data = {"server_owned_metadata_note": echo_note} if echo_note is not None else {}
-    return _mutation_result(
+    cautions = _rebind_cautions(source_name, source, kept=kept, stored=stored_source, checked=checked)
+    bound = _mutation_result(
         new_state,
         (_source_component_id(source_name),),
         data={**data, "source_blob": resolved.payload},
-        post_call_hints=_rebind_hints(source_name, source, kept=kept, stored=stored_source, checked=checked),
+        post_call_hints=_rebind_hints(source_name, source, kept=kept, cautions=cautions),
     )
+    return replace(bound, approval_notes=tuple(caution.text for caution in cautions))
 
 
 def _resolve_source_blobs(

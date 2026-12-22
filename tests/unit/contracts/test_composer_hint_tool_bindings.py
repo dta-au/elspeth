@@ -74,8 +74,12 @@ _INTERPOLATED = {
         ),
         "Page counts and offsets are integers. The kind is the local literal 'files' or 'ready files'.",
     ),
+    ("src/elspeth/web/composer/tools/sources.py", "_rebind_cautions"): (
+        ("source_name", "source_name"),
+        "source_name, as in _rebind_hints.",
+    ),
     ("src/elspeth/web/composer/tools/sources.py", "_rebind_hints"): (
-        ("source_name", "', '.join(sorted(kept.options))", "source_name", "source_name", "source_name"),
+        ("source_name", "', '.join(sorted(kept.options))", "source_name"),
         "source_name, the name of a source in the session. A source name can spell a tool name while serving solely as a data identifier. "
         "The other expression lists the source's own option names, which its plugin admitted; no value is shown.",
     ),
@@ -794,7 +798,7 @@ def test_composer_hint_allowances_are_each_load_bearing() -> None:
     """Removing any reviewed site or expression turns the whole-tree check red."""
     pattern = _live_tool_pattern()
     scans = [_HintScan(source.path.relative_to(_ROOT).as_posix(), source.tree, pattern) for source in iter_gate_sources(_ROOT / "src")]
-    assert len(_INTERPOLATED) == 9
+    assert len(_INTERPOLATED) == 10
     for site, (expressions, reason) in _INTERPOLATED.items():
         reduced = {other: entry for other, entry in _INTERPOLATED.items() if other != site}
         with pytest.raises(AssertionError, match=_UNRESOLVED):

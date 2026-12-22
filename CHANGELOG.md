@@ -604,7 +604,7 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   plugin is unchanged, and the result names the kept options. Options sent with the call replace all of them. When the
   new file differs, `set_source_from_blob` checks the kept options against its header and refuses, naming the settings
   that do not fit (`source_options_file_mismatch`). When the start of the file does not show whether they fit, the
-  options stay and the result says they were not checked.
+  options stay and the result says they were not checked. A change that waits for approval says so on its card.
 - Composer: the repairs for an invalid source, node or output name state the exact length limit, characters and reserved
   names. A coalesce with fewer than two different branches now gets a repair.
 - Composer: a pipeline proposal with an unknown node type, a reserved or invalid name, or a name shared between

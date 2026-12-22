@@ -2299,6 +2299,7 @@ async def run_tool_batch(
                 except BaseException as exc:
                     preproposal_exception = exc
                     proposal_redacted_arguments = None
+            approval_notes: tuple[str, ...] = ()
             preview_incremental = False
             if redacted_arguments is not None and tool_name != "set_pipeline":
                 try:
@@ -2377,6 +2378,7 @@ async def run_tool_batch(
                             runtime_preflight=last_runtime_preflight,
                         )
                         proposal_redacted_arguments = None
+                    approval_notes = preview_result.approval_notes
                 except BaseException as exc:
                     preproposal_exception = exc
                     proposal_redacted_arguments = None
@@ -2393,6 +2395,7 @@ async def run_tool_batch(
                     tool_name=tool_name,
                     arguments=arguments,
                     redacted_arguments=proposal_redacted_arguments,
+                    notes=approval_notes,
                 )
                 try:
                     if tool_name == "set_pipeline":

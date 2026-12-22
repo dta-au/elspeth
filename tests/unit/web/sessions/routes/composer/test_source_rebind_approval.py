@@ -17,6 +17,7 @@ from typing import Any
 from uuid import UUID
 
 import pytest
+from httpx import ASGITransport, AsyncClient
 from tests.helpers.session_fences import acquire_compose_context
 from tests.unit.web.sessions.routes.composer.test_explicit_approve_accept_review_cards import (
     _accept,
@@ -123,4 +124,39 @@ async def test_a_turn_is_told_when_the_new_header_could_not_be_read(tmp_path: Pa
     answer = await _rebind_turn(harness, await _upload(harness, "b.csv", b"\n\n"))
     assert answer["success"] is True
     assert [line for line in answer["post_call_hints"] if "were not checked against the new file" in line]
+    assert (await _source_options(harness))["delimiter"] == ";"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("content", "note"),
+    [
+        (b"\n\n", "were not checked against the new file"),
+        ("text;note\nhello;caf\u00e9\n".encode("latin-1"), "were not checked against the new file"),
+        (_SAME_LAYOUT + b"bye;b\n", None),
+    ],
+    ids=["no-header", "undecodable", "fits"],
+)
+async def test_the_planner_and_the_approver_are_told_when_kept_options_were_not_checked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: bytes, note: str | None
+) -> None:
+    harness = await _bound(tmp_path, monkeypatch, "explicit_approve")
+    answer = await _rebind_turn(harness, await _upload(harness, "b.csv", content))
+    assert answer["data"]["status"] == "APPROVAL_REQUIRED"
+
+    async with AsyncClient(transport=ASGITransport(app=harness.app), base_url="http://test") as client:
+        listed = await client.get(f"/api/sessions/{harness.session_id}/proposals")
+    assert listed.status_code == 200, listed.text
+    (shown,) = listed.json()
+    # The approval card shows the summary; the planner reads the same one.
+    assert answer["data"]["summary"] == shown["summary"]
+    assert "set_source_from_blob" in shown["summary"]
+    if note is None:
+        assert "checked" not in shown["summary"]
+    else:
+        assert note in shown["summary"]
+    # The note is about the source, never about what the file holds.
+    assert "hello" not in shown["summary"]
+    accepted = await _accept(harness, (await _only_pending_proposal(harness, _TOOL)).id)
+    assert accepted.status_code == 200, accepted.text
     assert (await _source_options(harness))["delimiter"] == ";"

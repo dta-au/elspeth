@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from elspeth.contracts.freeze import freeze_fields
@@ -35,6 +35,18 @@ def _string_argument(arguments: Mapping[str, Any], key: str) -> str | None:
 
 
 def build_tool_proposal_summary(
+    *,
+    tool_name: str,
+    arguments: Mapping[str, Any],
+    redacted_arguments: Mapping[str, Any],
+    notes: tuple[str, ...] = (),
+) -> ToolProposalSummary:
+    """Describe a proposed call, then state the notes its preview left for whoever approves it."""
+    described = _describe_tool_call(tool_name=tool_name, arguments=arguments, redacted_arguments=redacted_arguments)
+    return replace(described, summary=" ".join((described.summary, *notes))) if notes else described
+
+
+def _describe_tool_call(
     *,
     tool_name: str,
     arguments: Mapping[str, Any],
