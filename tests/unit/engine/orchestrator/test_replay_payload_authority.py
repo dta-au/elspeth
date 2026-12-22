@@ -11,6 +11,13 @@ from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.enums import CallStatus, CallType, Determinism, NodeType, RunMode, RunStatus
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json, stable_hash
+from elspeth.contracts.payload_dependencies import (
+    DependencyFailure,
+    DependencyKind,
+    DependencyManifest,
+    DependencyRejection,
+    PayloadDependencyError,
+)
 from elspeth.contracts.payload_identity import PayloadAssociation, PayloadLedgerError
 from elspeth.contracts.payload_store import IntegrityError
 from elspeth.contracts.row_data import RowDataResult, RowDataState
@@ -25,10 +32,13 @@ from elspeth.core.landscape.schema import calls_table, operations_table
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_ledger.inheritance import prepare_source_pin, release_source_pin
 from elspeth.core.payload_ledger.pins import published_members
+from elspeth.core.payload_ledger.rejections import record_refused_references
 from elspeth.core.payload_ledger.retirement import retirement_page_on
 from elspeth.core.payload_ledger.runtime import RunPayloadContext, RunPayloadStore
 from elspeth.core.replay_payload_store import (
     SourceBoundPayloadStore,
+    SourceRefusals,
+    _require_declaration,
     collect_source_payload_refs,
     require_call_payload,
     require_published_ref,
@@ -46,6 +56,7 @@ from tests.unit.core.landscape.test_call_payload_publication import _run
 from tests.unit.core.payload_ledger.test_inheritance import _mark
 from tests.unit.core.payload_ledger.test_publication import _Writer
 from tests.unit.core.payload_ledger.test_retirement import _retire
+from tests.unit.core.payload_ledger.test_runtime import promoted, staged
 from tests.unit.core.test_replay_local_io import _replay_graph
 from tests.unit.engine.orchestrator.test_call_mode_session import _CURRENT_TOKEN, _factory
 from tests.unit.engine.orchestrator.test_power_automate_source_verify import _session_fixture
@@ -61,6 +72,78 @@ def test_staging_an_identical_row_locally_does_not_authorize_source_hydration(tm
         with pytest.raises(AuditIntegrityError):
             prepare_audited_sources(factory, "previous-run", {"primary": source}, source_store=context.store)
         factory.query.get_row_data.assert_not_called()
+
+
+def _run_with_rows(db: LandscapeDB, tmp_path: Path, run_id: str, count: int) -> RunPayloadStore:
+    context = staged(db, tmp_path, run_id=run_id)
+    leader = promoted(context)
+    store = context.activate(token=leader, dependencies=PayloadDependencyPlan.from_graph(_replay_graph("blob_text_expand")))
+    data_flow = make_factory(db, payload_store=store).data_flow
+    data_flow.register_node(
+        "csv",
+        NodeType.SOURCE,
+        "1.0",
+        {},
+        node_id="input",
+        determinism=Determinism.DETERMINISTIC,
+        schema_config=SchemaConfig.from_dict({"mode": "observed"}),
+        coordination_token=leader,
+    )
+    for index in range(count):
+        data_flow.create_row_with_token(
+            "input",
+            index,
+            {"index": index},
+            row_id=f"{run_id}-{index}",
+            token_id=f"{run_id}-token-{index}",
+            source_row_index=index,
+            ingest_sequence=index,
+            coordination_token=leader,
+        )
+    return store
+
+
+def test_replayed_row_takes_the_decision_of_the_source_row_at_its_position(tmp_path: Path) -> None:
+    """A replayed row that the source run never had proves nothing. It must not read as an accepted reference."""
+    digest = stable_hash("never registered")
+    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'ledger.db'}") as db:
+        origin = _run_with_rows(db, tmp_path, "origin", 2)
+        target = _run_with_rows(db, tmp_path, "target", 3)
+        rejection = DependencyRejection("reader", "blob_ref", DependencyKind.SCALAR, DependencyFailure.UNREGISTERED_PAYLOAD)
+        record_refused_references(
+            origin._ledger,
+            row_id="origin-0",
+            unregistered={digest: (rejection,)},
+            owner_table="tokens",
+            owner_key="origin-token-0",
+            envelope_sha256=stable_hash("envelope"),
+        )
+        refusals = SourceRefusals(target, "origin")
+        assert refusals.refused(("target-0",), digest)
+        assert refusals.refused(("target-1", "target-0"), digest)
+        assert not refusals.refused(("target-1",), digest)
+        assert not refusals.refused((), digest)
+        for rows in (("target-2",), ("target-0", "target-2")):
+            with pytest.raises(AuditIntegrityError, match="no matching row in the source run"):
+                refusals.refused(rows, digest)
+
+
+def test_source_row_may_only_lack_a_reference_that_a_step_reads(tmp_path: Path) -> None:
+    """A producer wrote the other kinds itself, so a defect there is damaged evidence and not a row's miss."""
+    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'ledger.db'}") as db:
+        store = _run_with_rows(db, tmp_path, "origin", 1)
+
+        def declare(kind: DependencyKind) -> frozenset[str]:
+            rejection = DependencyRejection("reader", "blob_ref", kind, DependencyFailure.INVALID_BLOB_REF)
+            direct = frozenset({"source_data_ref"})
+            return _require_declaration(
+                store, "origin", "rows", "origin-0", DependencyManifest((), (rejection,)), direct=direct, row_id="origin-0"
+            )
+
+        assert declare(DependencyKind.SCALAR) == frozenset()
+        for kind in (DependencyKind.FETCH, DependencyKind.PDF):
+            with pytest.raises(PayloadDependencyError):
+                declare(kind)
 
 
 def _csv_pipeline(tmp_path: Path, mode: RunMode) -> tuple[PipelineConfig, ExecutionGraph, ElspethSettings]:
