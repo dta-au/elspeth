@@ -453,3 +453,50 @@ def test_a_token_no_row_union_released_keeps_its_recorded_lineage(tmp_path: Path
             reads.verify_lineage_journal_consistency(run_id, popped)
     finally:
         env["db"].close()
+
+
+def test_a_released_hold_inside_the_branch_is_no_row_union_release(tmp_path: Path, new_database: NewDatabase) -> None:
+    """Only the token's entry at the row union itself, once it left the barrier, witnesses the release.
+
+    The graph build refuses an aggregation inside a row union's branches, so
+    the earlier hold is written here: a journal entry of the branch token at
+    another barrier that it has left, while the row union still holds it.
+    """
+    kinds = ("row_union", "passthrough")
+    names = step_names(kinds)
+    env = build(tmp_path, pipeline_body(kinds), database_url=new_database())
+    try:
+        signal = CutAtRead(env, names, cut_when=lambda held: held[0][1] >= 2)
+        with pytest.raises(GracefulShutdownError):
+            run(env, signal)
+        with env["db"].connection() as conn:
+            run_id = str(conn.execute(select(runs_table.c.run_id)).scalar_one())
+        reads = RecorderFactory(env["db"]).barrier_restore
+        items = [item for item in _held_items(env) if item.barrier_key == names[0]]
+        assert len(items) >= 2 and all([frame.kind for frame in item.lineage_path] == [FrameKind.FORK] for item in items)
+        reads.verify_lineage_journal_consistency(run_id, items)
+        popped = [dataclasses.replace(item, lineage_path=()) for item in items]
+        earlier_barrier = _node_id(env, "eof_buffer")
+        with env["db"].engine.begin() as conn:
+            entry = dict(
+                conn.execute(select(token_work_items_table).where(token_work_items_table.c.token_id == items[0].token_id)).mappings().one()
+            )
+            assert entry["row_union_name"] == entry["barrier_key"] == names[0]
+            assert entry["status"] == TokenWorkStatus.BLOCKED.value
+            conn.execute(
+                insert(token_work_items_table).values(
+                    entry
+                    | {
+                        "work_item_id": f"earlier_{entry['work_item_id']}",
+                        "node_id": earlier_barrier,
+                        "barrier_key": earlier_barrier,
+                        "status": TokenWorkStatus.TERMINAL.value,
+                    }
+                )
+            )
+        # The token has left a barrier, but not the row union: its path may not lose the fork frame.
+        reads.verify_lineage_journal_consistency(run_id, items)
+        with pytest.raises(AuditIntegrityError, match=f"lineage journal/table divergence for token '{items[0].token_id}'"):
+            reads.verify_lineage_journal_consistency(run_id, [popped[0], *items[1:]])
+    finally:
+        env["db"].close()

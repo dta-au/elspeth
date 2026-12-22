@@ -321,8 +321,9 @@ class BarrierRestoreReadModel:
         the original token with its FORK frame popped, and the frames table
         keeps the mint path, so a token a later barrier holds after that
         release carries its mint frames minus that ONE FORK frame. The
-        durable witness is the token's own row_union work-item row having
-        left BLOCKED.
+        durable witness is the token's own journal row at the row_union
+        barrier (``barrier_key`` equal to ``row_union_name``) having left
+        BLOCKED; a row of the same token at any other barrier is not one.
         """
         table_paths = self._load_lineage_paths(run_id, [item.token_id for item in items])
         divergent = [item for item in items if item.lineage_path != table_paths[item.token_id]]
@@ -336,7 +337,10 @@ class BarrierRestoreReadModel:
                     select(token_work_items_table.c.token_id)
                     .where(token_work_items_table.c.run_id == run_id)
                     .where(token_work_items_table.c.token_id.in_(chunk))
+                    # Every journal row of a branch token carries the union's
+                    # name; the union's own barrier row is the one keyed by it.
                     .where(token_work_items_table.c.row_union_name.is_not(None))
+                    .where(token_work_items_table.c.barrier_key == token_work_items_table.c.row_union_name)
                     .where(token_work_items_table.c.status != TokenWorkStatus.BLOCKED.value)
                     .distinct()
                 )
