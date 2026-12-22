@@ -754,7 +754,7 @@ class TestBuildSystemPrompt:
         assert "create, choose, draft, generate, or otherwise supply source rows" in result
         assert "bind the source blob, keep its backend-staged" in flattened
         assert 'request_interpretation_review(kind="invented_source")' in result
-        assert 'use `affected_node_id="source"`' in result
+        assert 'use `affected_node_id="source"`, or `"source:<name>"` for a named source' in flattened
         assert "the source is not listed in `nodes[]`, and that is expected" in flattened
         assert "A pending source requirement lives under" in flattened
         assert "source.options.interpretation_requirements" in result
@@ -771,7 +771,7 @@ class TestBuildSystemPrompt:
         assert "A missing or mismatched handoff is not a product blocker when the matching pending requirement exists" in flattened
         assert "retry with its exact `kind` and `user_term`, and omit `llm_draft`" in flattened
         assert "exact `draft`" not in flattened
-        assert "mutation's `applied_component` first to find the exact pending requirement" in flattened
+        assert "mutation's `applied_component` first to find the exact requirement" in flattened
         assert (
             "when that mutation omitted the echo or its echo does not cover the affected component, call `get_pipeline_state`" in flattened
         )
@@ -873,7 +873,10 @@ class TestBuildSystemPrompt:
         positions = [flattened.find(step) for step in steps]
         assert -1 not in positions, positions
         assert positions == sorted(positions)
-        assert "`default_content` is not accepted either: use `on_miss: null` or `on_miss: fail`" in flattened
+        assert (
+            '`default_content` is not accepted either: use `on_miss: "null"` (that string; '
+            'a bare `null` means unset, which fails the row) or `on_miss: "fail"`'
+        ) in flattened
         # Scoped to this plugin: other planner-created content keeps its own rules.
         assert "This rule is specific to `file_inject`; it changes nothing about a source or prompt text you author." in flattened
         # Non-duplication: the upload instruction and the file_inject creation marker each appear once.
@@ -1909,7 +1912,7 @@ class TestMutationEchoOperatingContract:
     def test_operating_contract_forbids_confirmation_rereads(self) -> None:
         section = SYSTEM_PROMPT.split("## Operating Contract — read first", 1)[1].split("## Skill Router", 1)[0]
 
-        assert "Never call `get_pipeline_state` to confirm components named in that echo" in " ".join(section.split())
+        assert "Otherwise never call `get_pipeline_state` to confirm components named in that echo" in " ".join(section.split())
 
     def test_review_handoff_recovery_uses_mutation_echo_before_state_read(self) -> None:
         section = SYSTEM_PROMPT.split("For persisted review kinds, if review handoff fails for a staged requirement", 1)[1].split(
@@ -1918,7 +1921,7 @@ class TestMutationEchoOperatingContract:
         flattened = " ".join(section.split())
 
         assert "latest successful mutation's `applied_component`" in flattened
-        assert "Only when that mutation omitted the echo or its echo does not cover the affected component" in flattened
+        assert "then call `get_pipeline_state` for that component to see whether it is pending" in flattened
         assert "Read `get_pipeline_state`" not in flattened
         assert "Read the current pipeline state" not in flattened
 

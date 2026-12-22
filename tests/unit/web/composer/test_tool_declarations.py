@@ -88,7 +88,8 @@ _EXPECTED_CREATE_BLOB_DEFINITION: dict[str, object] = {
 _EXPECTED_UPDATE_BLOB_DEFINITION: dict[str, object] = {
     "name": "update_blob",
     "description": (
-        "Update the content of an existing blob (file). Overwrites the file content while preserving metadata. "
+        "Update the content of an existing blob (file). Keeps the filename and MIME type; content you write makes the file yours, "
+        "not the user's, so binding it as a source then needs the user's review. "
         "Returns `blob_id`, `filename`, `mime_type`, and the new `content_hash` and `size_bytes`."
     ),
     "parameters": {
@@ -199,7 +200,10 @@ class TestSetSourceFromBlobMigration:
             "description": (
                 "Wire a blob as the pipeline source. Resolves the blob's storage path "
                 "internally and infers the source plugin from its MIME type. "
-                "Use 'options' for plugin-specific config (e.g., 'column' and 'schema' for text sources)."
+                "Use 'options' for plugin-specific config (e.g., 'column' and 'schema' for text sources). "
+                "Rebinding a source: omit 'options' to keep its configured options when the source plugin stays the same; "
+                "options you send replace all of them. The file binding, its reviews and what was derived from the earlier file "
+                "always follow the new file."
             ),
             "parameters": {
                 "type": "object",
@@ -527,10 +531,11 @@ class TestStep3DiscoveryTierMigration:
     def test_get_pipeline_state(self) -> None:
         assert self._get("get_pipeline_state") == {
             "name": "get_pipeline_state",
-            "description": "Inspect graph or since_start changes. Oversized whole-graph reads return a structural `view`; "
+            "description": "Inspect graph or since_start changes. Oversized whole-graph reads return a structural `view`, "
+            "or are refused when full diagnostics leave no room (name a component or field_path); "
             "pages carry exact `content`, `encoding`, `field_path`, `offset_chars`, `total_chars`, `next_offset_chars` and `sha256`. "
             "Use field_path for exact values; pass the hash to continue. "
-            "When full diagnostics would crowd out a page, its `validation` lists only the first error codes and a `post_call_hints` line gives the totals; "
+            "When full diagnostics would crowd out any other page, its `validation` lists only the first error codes and a `post_call_hints` line gives the totals; "
             "preview_pipeline returns the full diagnostics. "
             "Changes give `baseline_kind`, `from_version`, `projection`, and `changes` with `operation`, `path`, optional `value`. "
             'For the web set_pipeline tool, put the flat `set_pipeline_arguments` document inside {"pipeline": <document>}; do not send its source/nodes/edges/outputs fields at the top level. '
