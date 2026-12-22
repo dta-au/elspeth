@@ -10,7 +10,8 @@ message.
 
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Callable
+from typing import Any, TypedDict
 
 from sqlalchemy import Engine, event
 from sqlalchemy.exc import DBAPIError
@@ -18,6 +19,12 @@ from sqlalchemy.exc import DBAPIError
 
 class SessionNotOpened(Exception):
     """Set as the cause of a psycopg2 connect error that came before a credential was judged."""
+
+
+class _ConnectOptions(TypedDict, total=False):
+    """The one option of a psycopg2 connect that is set here; the others pass through unread."""
+
+    connection_factory: Callable[..., Any]
 
 
 def _unjudged(link: Any) -> bool:
@@ -46,7 +53,7 @@ def report_refused_sessions(engine: Engine) -> None:
         return link
 
     @event.listens_for(engine, "do_connect")
-    def report(_dialect: object, _record: object, _args: object, options: dict[str, Any]) -> None:
+    def report(_dialect: object, _record: object, _args: object, options: _ConnectOptions) -> None:
         options.setdefault("connection_factory", connect)
 
 
