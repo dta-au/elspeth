@@ -525,6 +525,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - MCP prompt-target inspection returns a working revision, so exact substring edits can succeed after inspection.
 - `set_metadata` refuses an explicit null description on every path; omit it to keep the description, or pass an empty string to clear it.
 - `explain_validation_error` explains every validation code the Composer can emit, looked up by its exact name.
+- A `set_pipeline` call with an unknown node type is refused with the node and the accepted node types named.
+- A stored Composer operation that cannot be read no longer stops the Composer worker for other sessions. The record is
+  left as stored and reported in the log. Its own session accepts no new turn until the record is repaired.
 - The Composer no longer advertises a file target for `change_substring` that it could never edit; such calls are refused at admission.
 - Accepting a stored proposal for a tool that is never staged for approval is refused and the proposal is rejected, instead of replaying the call.
 - The planner is no longer told that a pending proposal made before the session had any saved pipeline can still be accepted once one exists.

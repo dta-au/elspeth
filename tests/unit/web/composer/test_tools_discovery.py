@@ -10,7 +10,7 @@ from unittest.mock import call, create_autospec
 
 import pytest
 
-from elspeth.contracts.composer_audit import ComposerToolStatus
+from elspeth.contracts.composer_audit import ComposerToolStatus, SchemaViolationCode
 from elspeth.plugins.infrastructure.manager import PluginManager, PluginNotFoundError
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.audit import BufferingRecorder
@@ -270,14 +270,22 @@ class TestDiscoveryTools:
 DiscoverySurface = Literal["handler", "dispatch", "readonly"]
 
 
-def test_list_models_catalog_fault_precedes_model_admission_on_direct_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_list_models_admits_arguments_before_reading_the_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A malformed call is the caller's to repair; only an admitted one can meet a catalog fault."""
+
     def broken_catalog() -> tuple[str, ...]:
         raise RuntimeError("model catalog unavailable")
 
     monkeypatch.setattr(generation, "read_litellm_model_list", broken_catalog)
     context = _context()
-    with pytest.raises(RuntimeError, match=r"^model catalog unavailable$"):
+    with pytest.raises(ToolArgumentError) as caught:
         dispatch_tool("list_models", {"provider": None}, _empty_state(), context.catalog, plugin_snapshot=context.plugin_snapshot)
+    assert caught.value.code == "schema_validation"
+    assert [(violation.loc, violation.code) for violation in caught.value.schema_violations] == [
+        (("provider",), SchemaViolationCode.INVALID_TYPE)
+    ]
+    with pytest.raises(RuntimeError, match=r"^model catalog unavailable$"):
+        dispatch_tool("list_models", {}, _empty_state(), context.catalog, plugin_snapshot=context.plugin_snapshot)
 
 
 def test_list_models_omitted_limit_defaults_to_fifty(monkeypatch: pytest.MonkeyPatch) -> None:

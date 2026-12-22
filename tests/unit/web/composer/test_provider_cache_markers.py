@@ -411,14 +411,21 @@ class TestCacheMarkersWiredAtCallSite:
         assert invocation.tool_name == "set_metadata"
         assert invocation.tool_call_id == "cache_probe_missing_patch"
         assert invocation.status is ComposerToolStatus.ARG_ERROR
-        assert invocation.error_category is ToolArgumentErrorCategory.MISSING_REQUIRED_PATH
+        assert invocation.error_category is ToolArgumentErrorCategory.SCHEMA_SHAPE
         assert invocation.error_class == "ToolArgumentError"
-        assert invocation.error_message == "missing: patch"
+        assert invocation.error_message == (
+            "'set_metadata arguments' must be object conforming to _SetMetadataArgumentsModel, got invalid_schema"
+        )
         assert invocation.version_before == initial_state["version"]
         assert invocation.version_after is None
         assert json.loads(invocation.arguments_canonical) == {}
         assert invocation.arguments_hash == stable_hash({})
-        error_payload = {"error": "Tool 'set_metadata' missing required argument(s): patch"}
+        error_payload = {
+            "success": False,
+            "error_code": "schema_validation",
+            "error": "Tool 'set_metadata' arguments do not match the declared schema.",
+            "validation_errors": [{"loc": ["patch"], "msg": "Required value is missing", "type": "missing"}],
+        }
         assert invocation.result_canonical is not None
         assert json.loads(invocation.result_canonical) == error_payload
         assert invocation.result_hash == stable_hash(error_payload)
@@ -536,14 +543,21 @@ class TestCacheMarkersWiredAtCallSite:
         assert invocation.tool_name == "set_metadata"
         assert invocation.tool_call_id == "cache_probe_missing_patch"
         assert invocation.status is ComposerToolStatus.ARG_ERROR
-        assert invocation.error_category is ToolArgumentErrorCategory.MISSING_REQUIRED_PATH
+        assert invocation.error_category is ToolArgumentErrorCategory.SCHEMA_SHAPE
         assert invocation.error_class == "ToolArgumentError"
-        assert invocation.error_message == "missing: patch"
+        assert invocation.error_message == (
+            "'set_metadata arguments' must be object conforming to _SetMetadataArgumentsModel, got invalid_schema"
+        )
         assert invocation.version_before == initial_state["version"]
         assert invocation.version_after is None
         assert json.loads(invocation.arguments_canonical) == {}
         assert invocation.arguments_hash == stable_hash({})
-        error_payload = {"error": "Tool 'set_metadata' missing required argument(s): patch"}
+        error_payload = {
+            "success": False,
+            "error_code": "schema_validation",
+            "error": "Tool 'set_metadata' arguments do not match the declared schema.",
+            "validation_errors": [{"loc": ["patch"], "msg": "Required value is missing", "type": "missing"}],
+        }
         assert invocation.result_canonical is not None
         assert json.loads(invocation.result_canonical) == error_payload
         assert invocation.result_hash == stable_hash(error_payload)

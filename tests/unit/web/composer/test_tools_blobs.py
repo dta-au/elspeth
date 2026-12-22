@@ -12,6 +12,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import event, select
 
+from elspeth.contracts.composer_audit import SchemaViolationCode
 from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest
 from elspeth.contracts.credential_material import CredentialTraversalPolicy
 from elspeth.contracts.enums import CreationModality
@@ -1823,6 +1824,11 @@ class TestBlobCustodySessionIsolation:
             engine.dispose()
 
 
+# Bounds a worker thread that never finishes. The tests claim an order, not a
+# speed: a blob write on a busy disk can take several seconds.
+_THREAD_HANG_SECONDS = 60.0
+
+
 class TestUpdateBlobSessionLockSerialisation:
     """Blob update/delete mutations must acquire the shared session lock.
 
@@ -1948,7 +1954,7 @@ class TestUpdateBlobSessionLockSerialisation:
                 # before we interpret ``completed.wait`` returning False as
                 # "lock-blocked."  A thread that never scheduled would
                 # satisfy the completed-wait check for the wrong reason.
-                assert started.wait(timeout=2.0), "worker thread never entered its body"
+                assert started.wait(timeout=_THREAD_HANG_SECONDS), "worker thread never entered its body"
                 # While we hold the lock, the worker MUST NOT complete — if
                 # it does, the tool bypassed the session lock. Keep a full
                 # second of slack here: under xdist load the worker thread may
@@ -1964,8 +1970,8 @@ class TestUpdateBlobSessionLockSerialisation:
             finally:
                 lock.__exit__(None, None, None)
 
-            assert completed.wait(timeout=2.0), "update_blob did not complete within 2s after session lock was released"
-            t.join(timeout=2.0)
+            assert completed.wait(timeout=_THREAD_HANG_SECONDS), "update_blob did not complete after the session lock was released"
+            t.join(timeout=_THREAD_HANG_SECONDS)
             assert not t.is_alive(), "worker thread failed to exit after update completed"
             assert result_holder, "worker did not produce a result"
             assert result_holder[0].success is True, f"Update failed after lock release: {result_holder[0].data}"
@@ -2006,7 +2012,7 @@ class TestUpdateBlobSessionLockSerialisation:
             try:
                 thread = stdlib_threading.Thread(target=worker, daemon=True)
                 thread.start()
-                assert started.wait(timeout=2.0), "worker thread never entered its body"
+                assert started.wait(timeout=_THREAD_HANG_SECONDS), "worker thread never entered its body"
                 assert not completed.wait(timeout=1.0), (
                     "delete_blob completed while update_blob's shared session lock was held; "
                     "delete and update can race their filesystem/DB mutations"
@@ -2014,8 +2020,8 @@ class TestUpdateBlobSessionLockSerialisation:
             finally:
                 lock.__exit__(None, None, None)
 
-            assert completed.wait(timeout=2.0), "delete_blob did not complete after the shared lock was released"
-            thread.join(timeout=2.0)
+            assert completed.wait(timeout=_THREAD_HANG_SECONDS), "delete_blob did not complete after the shared lock was released"
+            thread.join(timeout=_THREAD_HANG_SECONDS)
             assert not thread.is_alive(), "delete_blob worker failed to exit"
             assert result_holder and result_holder[0].success is True
             assert not self.storage_path.exists()
@@ -2258,23 +2264,20 @@ class TestCreateBlobTypeGuard:
             )
 
     def test_non_string_content_raises_tool_argument_error(self) -> None:
-        from pydantic import ValidationError as PydanticValidationError
-
         from elspeth.web.composer.protocol import ToolArgumentError
 
         catalog = _mock_catalog()
         state = _empty_state()
 
         # Post Task 13 the LLM-facing message names the argument-bundle and
-        # the Pydantic model; the raw offending value is not echoed (the
-        # full Pydantic detail survives on __cause__ for auditors).
+        # the Pydantic model; the raw offending value is not echoed.
         with (
             pytest.raises(
                 ToolArgumentError,
                 match=(
                     r"^'create_blob arguments' must be object conforming to CreateBlobArgumentsModel\. "
                     r"Match the tool's declared JSON types\. Supply object and array fields as actual JSON objects and arrays, "
-                    r"not strings containing JSON\., got ValidationError$"
+                    r"not strings containing JSON\., got invalid_schema$"
                 ),
             ) as exc_info,
             _blob_operation(self.engine, self.session_id) as (blob_authority, blob_operation_context),
@@ -2294,10 +2297,12 @@ class TestCreateBlobTypeGuard:
                 session_operation_authority=blob_authority,
                 session_operation_context=blob_operation_context,
             )
-        # __cause__ chain MUST preserve the structured Pydantic detail
-        # (rev-2 BLOCKER_A leak discipline: full detail audit-side,
-        # leak-safe shell LLM-side).
-        assert isinstance(exc_info.value.__cause__, PydanticValidationError)
+        # The declared schema refuses the call before the argument model, and the
+        # refusal carries the field and its closed code instead of the raw value.
+        assert exc_info.value.code == "schema_validation"
+        assert [(violation.loc, violation.code) for violation in exc_info.value.schema_violations] == [
+            (("content",), SchemaViolationCode.INVALID_TYPE)
+        ]
 
 
 class TestUpdateBlobTypeGuard:
@@ -2353,8 +2358,6 @@ class TestUpdateBlobTypeGuard:
             )
 
     def test_non_string_content_raises_tool_argument_error(self) -> None:
-        from pydantic import ValidationError as PydanticValidationError
-
         from elspeth.web.composer.protocol import ToolArgumentError
 
         catalog = _mock_catalog()
@@ -2381,15 +2384,14 @@ class TestUpdateBlobTypeGuard:
         state = create_result.updated_state
 
         # Post Task 13 the LLM-facing message names the argument-bundle and
-        # the Pydantic model; the raw offending value is not echoed (the
-        # full Pydantic detail survives on __cause__ for auditors).
+        # the Pydantic model; the raw offending value is not echoed.
         with (
             pytest.raises(
                 ToolArgumentError,
                 match=(
                     r"^'update_blob arguments' must be object conforming to UpdateBlobArgumentsModel\. "
                     r"Match the tool's declared JSON types\. Supply object and array fields as actual JSON objects and arrays, "
-                    r"not strings containing JSON\., got ValidationError$"
+                    r"not strings containing JSON\., got invalid_schema$"
                 ),
             ) as exc_info,
             _blob_operation(self.engine, self.session_id) as (blob_authority, blob_operation_context),
@@ -2405,8 +2407,12 @@ class TestUpdateBlobTypeGuard:
                 session_operation_authority=blob_authority,
                 session_operation_context=blob_operation_context,
             )
-        # __cause__ chain MUST preserve the structured Pydantic detail.
-        assert isinstance(exc_info.value.__cause__, PydanticValidationError)
+        # The declared schema refuses the call before the argument model, and the
+        # refusal carries the field and its closed code instead of the raw value.
+        assert exc_info.value.code == "schema_validation"
+        assert [(violation.loc, violation.code) for violation in exc_info.value.schema_violations] == [
+            (("content",), SchemaViolationCode.INVALID_TYPE)
+        ]
 
     def test_unpaired_surrogate_content_raises_tool_argument_error(self) -> None:
         from elspeth.web.composer.protocol import ToolArgumentError
@@ -2508,8 +2514,6 @@ class TestSetSourceFromBlobTypeGuard:
             )
 
     def test_non_object_options_raises_tool_argument_error(self) -> None:
-        from pydantic import ValidationError as PydanticValidationError
-
         from elspeth.web.composer.protocol import ToolArgumentError
 
         catalog = _mock_catalog()
@@ -2540,7 +2544,7 @@ class TestSetSourceFromBlobTypeGuard:
             match=(
                 r"^'set_source_from_blob arguments' must be object conforming to SetSourceFromBlobArgumentsModel\. "
                 r"Match the tool's declared JSON types\. Supply object and array fields as actual JSON objects and arrays, "
-                r"not strings containing JSON\., got ValidationError$"
+                r"not strings containing JSON\., got invalid_schema$"
             ),
         ) as exc_info:
             execute_tool(
@@ -2556,8 +2560,12 @@ class TestSetSourceFromBlobTypeGuard:
                 session_engine=self.engine,
                 session_id=self.session_id,
             )
-        # __cause__ chain MUST preserve the structured Pydantic detail.
-        assert isinstance(exc_info.value.__cause__, PydanticValidationError)
+        # The declared schema refuses the call before the argument model, and the
+        # refusal carries the field and its closed code instead of the raw value.
+        assert exc_info.value.code == "schema_validation"
+        assert [(violation.loc, violation.code) for violation in exc_info.value.schema_violations] == [
+            (("options",), SchemaViolationCode.INVALID_TYPE)
+        ]
 
 
 class TestGetBlobContentGuards:
