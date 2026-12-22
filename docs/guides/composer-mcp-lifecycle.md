@@ -14,6 +14,14 @@ denial fails startup. This private socket does not serve tools or HTTP. Same-use
 processes able to inspect or manipulate another process's environment are
 outside the nonce's isolation claim.
 
+The runner has 30 seconds from launch to authenticate. The limit is provisional.
+If it passes, the supervisor kills the runner, says so in one line on stderr and
+exits with a failure status. A runner that exits earlier is reported at once.
+When a stop is requested or the controller dies before the runner has
+authenticated, the runner has at most two seconds from its launch.
+On Windows the supervisor does not notice during a start that its controller has
+died, so a runner that hangs then can stay for the full 30 seconds.
+
 Before serving tools, the runner registers its real process recovery owner and
 executor events. On EOF or catchable shutdown it arms independent supervision,
 seals and joins its retained preflight coordinator, joins worker execution and

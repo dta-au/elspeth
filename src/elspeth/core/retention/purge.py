@@ -24,12 +24,16 @@ from elspeth.core.payload_ledger.supervision import LocalSupervisor
 from elspeth.core.payload_store import FilesystemPayloadStore
 
 _LOCAL = RunPayloadPolicy.for_storage(shared=False)
+# Provisional until measured. A purge batch announces itself with a preference
+# ticket that lasts preference_seconds, so its budget stays inside that time
+# and does not follow the longer budget of a payload acquisition.
+_BATCH_SECONDS = _LOCAL.limits.preference_seconds
 _POLICY = PurgePolicy(
     arbitration=_LOCAL.limits,
     page_size=100,
     max_pages=80,
-    batch_seconds=_LOCAL.operation_seconds,
-    disposition_seconds=_LOCAL.operation_seconds,
+    batch_seconds=_BATCH_SECONDS,
+    disposition_seconds=_BATCH_SECONDS,
     disposition_attempts=3,
 )
 

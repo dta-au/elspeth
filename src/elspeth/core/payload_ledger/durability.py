@@ -23,7 +23,15 @@ from elspeth.contracts.payload_identity import PayloadLedgerError
 from elspeth.core.landscape.database import WRITE_INTENT_OPTION, LandscapeDB, _maybe_serialize_shared_connection, begin_write
 from elspeth.core.landscape.lease_deadlines import install_deadline_guard, rollback_failed_commit
 from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
-from elspeth.core.payload_ledger.arbitration import ArbitrationScope, confirmation_reader
+from elspeth.core.payload_ledger.arbitration import (
+    ArbitrationScope,
+    ConfirmationReader,
+    PayloadContentionError,
+    PayloadDeadlineError,
+    Phase,
+    PhaseWaits,
+    confirmation_reader,
+)
 
 
 class PayloadDurabilityError(PayloadLedgerError):
@@ -262,18 +270,29 @@ def _confirm(
 
     try:
         require_no_active_transaction(engine)
-        with reader() as conn:
-            if conn.engine is not engine or conn.get_transaction() is guard.transaction:
-                raise PayloadDurabilityError("Expected an independent confirmation transaction")
-            if _require_local(conn) is not guard.route:
-                raise PayloadDurabilityError("Payload authority route changed during confirmation")
-            # Require an actual lookup on this new transaction. A cached
-            # success from the deciding transaction cannot acknowledge it.
-            event.listen(conn, "after_cursor_execute", observe)
+        # Only a read with a budget of its own is repeated. It changes nothing,
+        # and the commit it decides is never sent again.
+        waits = reader.waits() if isinstance(reader, ConfirmationReader) else None
+        while True:
+            read = False
             try:
-                matched = confirm(conn) is True and read
-            finally:
-                event.remove(conn, "after_cursor_execute", observe)
+                with reader() as conn:
+                    if conn.engine is not engine or conn.get_transaction() is guard.transaction:
+                        raise PayloadDurabilityError("Expected an independent confirmation transaction")
+                    if _require_local(conn) is not guard.route:
+                        raise PayloadDurabilityError("Payload authority route changed during confirmation")
+                    # Require an actual lookup on this new transaction. A cached
+                    # success from the deciding transaction cannot acknowledge it.
+                    event.listen(conn, "after_cursor_execute", observe)
+                    try:
+                        matched = confirm(conn) is True and read
+                    finally:
+                        event.remove(conn, "after_cursor_execute", observe)
+                break
+            except (PayloadDeadlineError, PayloadContentionError, DBAPIError) as exc:
+                if waits is None:
+                    raise
+                waits.absorb(exc)
     except PayloadDurabilityError as exc:
         # These messages print only known setting words, so an operator may read them.
         raise PayloadCommitUnknown(f"Payload authority confirmation unavailable: {exc}") from exc
@@ -300,6 +319,50 @@ def durable_transaction(
     opener = db.write_connection if transaction is None else transaction
     with _stable_write(db.engine, opener, db.read_only_connection, confirm, pair_budget=True) as conn:
         yield conn
+
+
+def durable_phase[T](
+    db: LandscapeDB,
+    deadline: float,
+    phase: Phase,
+    *,
+    transaction: Callable[[], AbstractContextManager[Connection]],
+    body: Callable[[Connection], T],
+    confirm: Callable[[Connection, T], bool],
+) -> T:
+    """Run one durable transaction, and again in a new one after a wait that came before its COMMIT.
+
+    The transaction is opened here, so what is repeated is always one whole
+    durable transaction: a failure at or after COMMIT is decided by
+    ``confirm`` in a fresh read and is never repeated. ``body`` runs once per
+    attempt on that attempt's connection, so an identifier that names the
+    attempt is made inside it and returned; ``confirm`` receives what the
+    body of the same attempt returned. Work that follows the commit, such as
+    journal delivery, belongs after this call.
+    """
+    waits = PhaseWaits(db, deadline, phase)
+    while True:
+        try:
+            return _attempt(db, transaction, body, confirm)
+        except (PayloadDeadlineError, PayloadContentionError, DBAPIError) as exc:
+            waits.absorb(exc)
+
+
+def _attempt[T](
+    db: LandscapeDB,
+    transaction: Callable[[], AbstractContextManager[Connection]],
+    body: Callable[[Connection], T],
+    confirm: Callable[[Connection, T], bool],
+) -> T:
+    done: list[T] = []
+
+    def committed(conn: Connection) -> bool:
+        # A commit is sent only after the body returned.
+        return confirm(conn, done[0])
+
+    with durable_transaction(db, transaction=transaction, confirm=committed) as conn:
+        done.append(body(conn))
+    return done[0]
 
 
 @contextmanager

@@ -582,6 +582,8 @@ def _make_processor(
             config={},
             node_id=str(node_id),
             schema_config=_DYNAMIC_SCHEMA,
+            # A run records every node's place in the pipeline.
+            sequence=traversal_steps.get(node_id),
         )
 
     # Sources are structural in production (graph_wiring's type-based

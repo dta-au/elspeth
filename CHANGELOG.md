@@ -552,6 +552,10 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- The Composer MCP server has about a second less to do when it exits, so a slow or busy machine no longer reaches the
+  2 second exit limit in normal use. The limit itself stays, and a server that passes it is still ended.
+- The Composer MCP server now has 30 seconds to start instead of 2. One that does not complete its start in that time is
+  ended, with one line on stderr that says so.
 - One unreadable Composer MCP session file no longer breaks `list_sessions`.
   `load_session` refuses the file and gives the reason.
 - A damaged stored Composer operation no longer counts toward
@@ -575,6 +579,57 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   order. The original request must still match before transport starts.
 - Web scrape validates the record source before address resolution or replay
   lookup and preserves the page that caused pagination to stop.
+- A payload write no longer ends the run after a short database stall. A
+  payload ledger transaction that meets a lock wait, a time limit or a lost
+  connection before its commit is repeated in a new transaction (on
+  PostgreSQL, a new session) until the operation's 30-second budget (was 10)
+  ends. A PostgreSQL server that refuses the new session while it restarts,
+  a host that does not answer the connect in time and a host name that does
+  not resolve count as such a wait; a refused password, role or database
+  does not. A connect that may not fit in what is left of the budget is not
+  started. A failure at the commit itself is decided by
+  a confirmation read, as before, and is never repeated. Once a claim has
+  committed, its seal or abort has 5 seconds of its own, so a claim that
+  succeeded late is still settled. If the web service is stopped while the
+  database has been stuck for more than about 30 seconds, the service is
+  ended hard and the run continues by takeover or resume. The ledger now waits 5
+  seconds for a lock, as other Landscape writes do (was 1), allows a
+  statement 6 seconds (was 2) and an idle transaction 10 seconds (was 3).
+  These values are provisional. The first wait of a step is logged once as a
+  warning, and the error that ends a step whose budget ran out says how long
+  and how often it waited, on which database, what is known about the step
+  (it saved nothing; it saved nothing but the claim before it is saved; or
+  it is not known whether it was saved), and what to check before
+  `elspeth resume`. The counters `payload_ledger_phase_waits_total`,
+  `payload_ledger_phase_retries_total` and
+  `payload_ledger_phase_budget_exhausted_total` report waits by phase and
+  reason where a metrics exporter is installed. A purge batch keeps its
+  10-second budget.
+- A SQLite run no longer ends with `database is locked` after a short stall
+  of the Landscape database. A write that finds the file's write lock held
+  asks for it again for up to the run liveness window (80 seconds), where
+  it used to fail after one 5-second wait. Nothing of the write has run
+  while it waits, and a writer whose authority ended during the wait is
+  still refused by its fence. The first refusal is logged once as a warning,
+  and the error at the end of the window says how long the write waited and
+  what to check before a resume. The heartbeat of a run, best-effort
+  coordination events and the web sign-in audit keep the single 5-second
+  wait. These writes are unchanged on PostgreSQL.
+- A run no longer ends because one heartbeat got no answer from the Landscape
+  database. A held lock on an encrypted SQLite database, and on PostgreSQL the
+  heartbeat's own 5-second statement limit, a lost connection, a server that
+  refuses new sessions, a connect that times out or a host name that does not
+  resolve, now count as a busy heartbeat, as other lock waits did. A connect
+  times out after the `connect_timeout` of the database URL; without one,
+  `psycopg` waits 130 seconds. The run's seat still lapses 80 seconds after its
+  last saved heartbeat, and a replaced worker is still refused every write. A
+  broken store or a refused credential still ends the run.
+- Three smaller changes to the heartbeat: a serialization failure, or a session
+  that PostgreSQL ended for being idle in a transaction, now counts as busy; a
+  statement cancelled by a user ends the run only in the first 5 seconds of the
+  heartbeat's transaction, and later counts as the statement limit; and
+  SQLite's `database table is locked` during a statement, a conflict inside
+  one connection, now ends the run.
 
 - Resolving an interpretation for a plugin with composer hints no longer fails with a server error.
 - In an admitted Sessions store, the YAML export action on a refused conversation's banner now opens the YAML view and uses the session name for the file.
@@ -704,6 +759,22 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   the installed files, references visible in the binaries and additional
   candidates from the build dependencies. The release workflow checks the
   generated files against the installed wheels in each selected image.
+- A run with an `output_mode: passthrough` aggregation no longer fails when its sink discards a row. With
+  `on_write_failure: discard`, a row the sink rejected (an encoding or schema refusal, for example) ended the whole run
+  with "recovered sink discard outcome is divergent" if a passthrough aggregation had held that row earlier. The row
+  is now discarded and counted as failed, the other rows are written, and the run ends `completed_with_failures`. A
+  failure sink (`on_write_failure: <sink>`) was not affected. 0.8.20 has the defect.
+- A stopped or failed run can be resumed when a row that one aggregation released is held by a later one. Two
+  aggregations in a row, the first with `output_mode: passthrough`, left each held row with two acceptance records, and
+  resume refused the run with "found duplicate live BUFFERED acceptances" (0.8.20 as well). No row was lost or counted
+  twice, but the run could not be resumed. Resume now accepts one acceptance per aggregation, of which at most one is
+  without its batch's result receipt. It still refuses two acceptances in one aggregation and two open holds.
+- Resume no longer takes the completed batch of an earlier passthrough aggregation for an unreleased result of the
+  aggregation that holds the row now ("has divergent completion identity").
+- A run stopped while an aggregation holds rows that a row union released can be resumed. Resume refused it with
+  "lineage journal/table divergence", because the row union removes the fork frame from the rows it releases.
+- The MCP outcome analysis counts a token as non-terminal only while it has no completed outcome.
+  `non_terminal_tokens` counted one for every hold of an aggregation, also for rows that had finished.
 
 ### Dependencies
 

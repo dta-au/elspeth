@@ -54,6 +54,7 @@ async def embedded_calls(directory: Path, coordinator):
 def embedded_without_owner(directory: Path) -> None:
     import asyncio
 
+    from elspeth.composer_mcp.server import _INTEGRITY_STOP
     from elspeth.web import async_workers
     from elspeth.web.execution.runtime_preflight import RuntimePreflightCoordinator
 
@@ -61,7 +62,7 @@ def embedded_without_owner(directory: Path) -> None:
         assert async_workers._RECOVERY_CALLBACK is None
         coordinator = RuntimePreflightCoordinator()
         preview = await embedded_calls(directory, coordinator)
-        assert preview == {"transport_error": "Tool error: AuditIntegrityError"}, preview
+        assert preview == {"transport_error": _INTEGRITY_STOP}, preview
         assert async_workers._RECOVERY_CALLBACK is None and async_workers._SHARED_EXECUTOR is None
         await coordinator.seal_and_join()
         (directory / "embedded.json").write_text(json.dumps(preview))

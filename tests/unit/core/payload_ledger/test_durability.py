@@ -55,11 +55,8 @@ def ledger_db(tmp_path: Path) -> Iterator[LandscapeDB]:
 
 
 class DurabilityCases:
-    @pytest.mark.parametrize("expire_before_read", [True, False])
     @pytest.mark.parametrize("mode", [LockMode.SHARED, LockMode.EXCLUSIVE])
-    def test_arbitration_confirmation_deadline_is_an_unknown_commit(
-        self, ledger_db: LandscapeDB, tmp_path: Path, expire_before_read: bool, mode: LockMode
-    ) -> None:
+    def test_arbitration_confirmation_outlasts_the_writers_budget(self, ledger_db: LandscapeDB, tmp_path: Path, mode: LockMode) -> None:
         binding = provision_payload_root(ledger_db, tmp_path / "root")
         owners: list[Connection] = []
         reads: list[Connection] = []
@@ -67,8 +64,36 @@ class DurabilityCases:
         def readback(conn: Connection) -> bool:
             assert owners[0].closed and conn is not owners[0] and conn.in_transaction()
             reads.append(conn)
+            return exact_readback(conn)
+
+        with (
+            patch.object(arbitration, "monotonic", return_value=10.0) as clock,
+            arbitration.arbitrate(
+                ledger_db, binding, mode, limits=limits(), deadline=20.0, owner_id="cleanup" if mode is LockMode.EXCLUSIVE else None
+            ) as scope,
+        ):
+            with durable_transaction(
+                ledger_db, transaction=partial(scope.transaction, before_binding=owners.append), confirm=readback
+            ) as conn:
+                conn.exec_driver_sql(_INSERT)
+                # The writer's budget ends before COMMIT. Only the read can decide the commit.
+                clock.return_value = 20.0
+            assert len(owners) == 1 and len(reads) == 1
+            # Leave the scope inside the confirmation's own budget.
+            clock.return_value = 10.0
+
+    @pytest.mark.parametrize("mode", [LockMode.SHARED, LockMode.EXCLUSIVE])
+    def test_arbitration_confirmation_deadline_is_an_unknown_commit(self, ledger_db: LandscapeDB, tmp_path: Path, mode: LockMode) -> None:
+        binding = provision_payload_root(ledger_db, tmp_path / "root")
+        owners: list[Connection] = []
+        reads: list[Connection] = []
+        ended = 20.0 + limits().confirmation_timeout_ms / 1000
+
+        def readback(conn: Connection) -> bool:
+            assert owners[0].closed and conn is not owners[0] and conn.in_transaction()
+            reads.append(conn)
             found = exact_readback(conn)
-            clock.return_value = 20.0
+            clock.return_value = ended
             return found
 
         with (
@@ -80,10 +105,9 @@ class DurabilityCases:
             durable_transaction(ledger_db, transaction=partial(scope.transaction, before_binding=owners.append), confirm=readback) as conn,
         ):
             conn.exec_driver_sql(_INSERT)
-            if expire_before_read:
-                clock.return_value = 20.0
+            clock.return_value = 20.0
         assert isinstance(unknown.value.__cause__, arbitration.PayloadDeadlineError)
-        assert len(owners) == 1 and len(reads) == (0 if expire_before_read else 1)
+        assert len(owners) == 1 and len(reads) == 1
         with ledger_db.read_only_connection() as check:
             assert exact_readback(check)
 

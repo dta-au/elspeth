@@ -56,30 +56,58 @@ def _write_intent_setters(tree: ast.AST) -> list[ast.Call]:
     ]
 
 
-_FRESH_BEGIN = "conn.begin() if sqlite_busy_timeout_ms is None else _begin_sqlite_write(conn, sqlite_busy_timeout_ms)"
+_BEGIN_WRITE = """\
+def begin_write(engine, *, sqlite_busy_timeout_ms=None):
+    started = monotonic()
+    told = False
+    while True:
+        with _maybe_serialize_shared_connection(engine), engine.connect() as conn:
+            conn.execution_options(**{WRITE_INTENT_OPTION: True})
+            if sqlite_busy_timeout_ms is not None:
+                with _begin_sqlite_write(conn, sqlite_busy_timeout_ms):
+                    yield conn
+                return
+            refusals = _sqlite_begin_refusals(conn)
+            try:
+                transaction = conn.begin()
+            except refusals as exc:
+                if _sqlite_write_lock_busy(exc) and monotonic() - started < WINDOW:
+                    continue
+                raise
+            with transaction:
+                yield conn
+            return
+"""
+
+
+def _only_asks_again_or_raises(refused: list[ast.stmt]) -> bool:
+    """A refused begin may decide and log. It cannot yield, touch a connection or fall through to the yield."""
+    nodes = [node for statement in refused for node in ast.walk(statement)]
+    return (
+        isinstance(refused[-1], ast.Raise)
+        and all(isinstance(node, ast.If | ast.Assign | ast.Expr | ast.Continue | ast.Raise) for node in nodes if isinstance(node, ast.stmt))
+        and not any(isinstance(node, ast.Yield | ast.YieldFrom) for node in nodes)
+        and {node.id for node in nodes if isinstance(node, ast.Name)}.isdisjoint({"engine", "conn", "transaction", "WRITE_INTENT_OPTION"})
+    )
 
 
 def _ordered_write_marker(tree: ast.Module) -> ast.Call | None:
-    """On a fresh connection, require the marker as the first action and begin as the next."""
+    """Require the exact begin_write body. Only the handler of a refused begin is free, within its own rule."""
     writers = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "begin_write"]
     if len(writers) != 1:
         return None
     writer = writers[0]
     body = writer.body[1:] if ast.get_docstring(writer) is not None else writer.body
-    match body:
-        case [
-            ast.With(
-                items=[*_, ast.withitem(context_expr=connect, optional_vars=ast.Name(id="conn"))],
-                body=[ast.Expr(value=ast.Call() as setter), ast.With(items=[ast.withitem(context_expr=begin)]), *_],
-            )
-        ]:
-            if (
-                ast.compare(connect, ast.parse("engine.connect()", mode="eval").body)
-                and ast.compare(setter, ast.parse("conn.execution_options(**{WRITE_INTENT_OPTION: True})", mode="eval").body)
-                and ast.compare(begin, ast.parse(_FRESH_BEGIN, mode="eval").body)
-            ):
-                return setter
-    return None
+    expected = ast.parse(_BEGIN_WRITE).body[0]
+    assert isinstance(expected, ast.FunctionDef)
+    handlers = [node for node in ast.walk(writer) if isinstance(node, ast.ExceptHandler)]
+    [expected_handler] = [node for node in ast.walk(expected) if isinstance(node, ast.ExceptHandler)]
+    if len(handlers) != 1 or not _only_asks_again_or_raises(handlers[0].body):
+        return None
+    expected_handler.body = handlers[0].body
+    if not ast.compare(ast.Module(body, []), ast.Module(expected.body, [])):
+        return None
+    return _write_intent_setters(writer)[0]
 
 
 _RESERVED_TRANSACTION = """\
@@ -258,13 +286,7 @@ def test_journal_binding_cannot_supply_an_opaque_or_additional_option() -> None:
     ],
 )
 def test_write_intent_scan_rejects_another_setter(statement: str) -> None:
-    tree = ast.parse(
-        "def begin_write(engine):\n"
-        "    with engine.connect() as conn:\n"
-        "        conn.execution_options(**{WRITE_INTENT_OPTION: True})\n"
-        f"        with {_FRESH_BEGIN}:\n"
-        "            yield conn\n"
-    )
+    tree = ast.parse(_BEGIN_WRITE)
     assert _valid_write_intent(tree, database=True)
     extra = ast.parse(statement)
     assert not _valid_write_intent(extra, database=False)
@@ -272,42 +294,49 @@ def test_write_intent_scan_rejects_another_setter(statement: str) -> None:
     assert not _valid_write_intent(tree, database=True)
 
 
+_MARKER = "            conn.execution_options(**{WRITE_INTENT_OPTION: True})\n"
+_CHECKOUT = "        with _maybe_serialize_shared_connection(engine), engine.connect() as conn:\n"
+_OWN_BUDGET = "                with _begin_sqlite_write(conn, sqlite_busy_timeout_ms):\n"
+_PLAIN_BEGIN = "                transaction = conn.begin()\n"
+_ASK_AGAIN = "                    continue\n"
+_GIVE_UP = "                raise\n"
+_ENTER = "            with transaction:\n                yield conn\n"
+
+
 @pytest.mark.parametrize(
-    ("setter", "begin"),
+    "edits",
     [
-        pytest.param("conn.execution_options(**{WRITE_INTENT_OPTION: False})", _FRESH_BEGIN, id="false-marker"),
+        pytest.param({"WRITE_INTENT_OPTION: True": "WRITE_INTENT_OPTION: False"}, id="false-marker"),
+        pytest.param({"conn.begin()": "engine.begin()"}, id="other-transaction"),
+        pytest.param({"_begin_sqlite_write(conn,": "_begin_sqlite_write(other,"}, id="other-timeout-connection"),
+        pytest.param({_MARKER: "", _OWN_BUDGET: _OWN_BUDGET + "        " + _MARKER}, id="after-own-budget-begin"),
+        pytest.param({_MARKER: "", _PLAIN_BEGIN: _PLAIN_BEGIN + "    " + _MARKER}, id="after-plain-begin"),
         pytest.param(
-            "conn.execution_options(**{WRITE_INTENT_OPTION: True})",
-            _FRESH_BEGIN.replace("conn.begin()", "engine.begin()"),
-            id="other-transaction",
+            {_MARKER: "", _ENTER: _ENTER.replace("                yield", "    " + _MARKER + "                yield")}, id="after-enter"
         ),
         pytest.param(
-            "conn.execution_options(**{WRITE_INTENT_OPTION: True})",
-            _FRESH_BEGIN.replace("_begin_sqlite_write(conn,", "_begin_sqlite_write(other,"),
-            id="other-timeout-connection",
+            {"    while True:\n" + _CHECKOUT + _MARKER: _CHECKOUT[4:] + _MARKER[4:] + "        while True:\n"}, id="only-before-loop"
         ),
+        pytest.param({_MARKER: "            if not told:\n    " + _MARKER}, id="only-in-first-pass"),
+        pytest.param({_MARKER: "", _OWN_BUDGET: "    " + _MARKER + _OWN_BUDGET}, id="dropped-on-plain-path"),
+        pytest.param({_MARKER: "", _PLAIN_BEGIN: "    " + _MARKER + _PLAIN_BEGIN}, id="dropped-on-own-budget-path"),
+        pytest.param({_MARKER: _MARKER * 2}, id="second-setter"),
+        pytest.param({_ASK_AGAIN: "        " + _MARKER + _ASK_AGAIN}, id="second-setter-after-refusal"),
+        pytest.param(
+            {_ASK_AGAIN: "                    other.execution_options(**options)\n" + _ASK_AGAIN}, id="opaque-setter-after-refusal"
+        ),
+        pytest.param({_ASK_AGAIN: "                    conn.begin()\n" + _ASK_AGAIN}, id="begin-after-refusal"),
+        pytest.param({_ASK_AGAIN: "                    with fresh() as other: pass\n" + _ASK_AGAIN}, id="checkout-after-refusal"),
+        pytest.param({_ASK_AGAIN: "                    yield other\n"}, id="yield-after-refusal"),
+        pytest.param({_GIVE_UP: ""}, id="refusal-falls-through"),
+        pytest.param({_ENTER: "            yield conn\n"}, id="yield-without-plain-transaction"),
+        pytest.param({_OWN_BUDGET: "                if True:\n"}, id="yield-without-own-budget-transaction"),
+        pytest.param({_MARKER: _MARKER + "            yield conn\n"}, id="yield-before-begin"),
     ],
 )
-def test_write_intent_scan_requires_exact_marker_and_transaction(setter: str, begin: str) -> None:
-    tree = ast.parse(
-        f"""\
-def begin_write(engine):
-    with engine.connect() as conn:
-        {setter}
-        with {begin}:
-            yield conn
-"""
-    )
-    assert len(_write_intent_setters(tree)) == 1
-    assert not _valid_write_intent(tree, database=True)
-
-
-def test_write_intent_scan_rejects_marker_after_begin() -> None:
-    tree = ast.parse(
-        "def begin_write(engine):\n"
-        "    with engine.connect() as conn:\n"
-        f"        with {_FRESH_BEGIN}:\n"
-        "            conn.execution_options(**{WRITE_INTENT_OPTION: True})\n"
-        "            yield conn\n"
-    )
-    assert not _valid_write_intent(tree, database=True)
+def test_write_intent_scan_requires_the_exact_loop(edits: dict[str, str]) -> None:
+    source = _BEGIN_WRITE
+    for before, after in edits.items():
+        assert source.count(before) == 1
+        source = source.replace(before, after)
+    assert not _valid_write_intent(ast.parse(source), database=True)
