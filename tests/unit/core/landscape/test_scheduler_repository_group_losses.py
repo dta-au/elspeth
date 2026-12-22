@@ -838,16 +838,46 @@ def test_group_scan_steps_are_flat_as_branch_grows(tmp_path: Path, monkeypatch: 
         assert steps[0] == steps[1], steps
 
 
+def test_release_check_grows_with_the_tokens_of_its_own_group_only(tmp_path: Path) -> None:
+    def steps(name: str, *, members: int, groups: int = 1, other_rows: int = 0) -> int:
+        path = tmp_path / f"{name}.db"
+        with LandscapeDB.from_url(f"sqlite:///{path}") as db:
+            _seed_group_scans(db, members, released=True, groups=groups)
+            for index in range(other_rows):
+                _seed_row_and_token(db, row_id=f"other-{index}", token_id=f"other-{index}", source_row_index=groups + index)
+            factory = RecorderFactory(db)
+
+            def read() -> None:
+                assert _group_scan_candidates(factory, delivery=False) == []
+
+            _, count = _measure_sqlite_read(db, path, read, statement_fragment="released_carrier")
+        return count
+
+    small, large, larger = (steps(f"members-{count}", members=count) for count in (16, 1024, 2048))
+    print(f"release check: members 16/1024/2048 {small}/{large}/{larger}")
+    # Linear in the tokens that carry the candidate group's frame. Measured 17 steps for each.
+    assert (larger - large) / 1024 == pytest.approx((large - small) / 1008, rel=0.01)
+    assert (large - small) / 1008 <= 20
+
+    # Nothing else in the run is read: other rows cost nothing, and each group costs the same.
+    crowded = steps("other-rows", members=16, other_rows=2000)
+    few, many = (steps(f"groups-{count}", members=16, groups=count) for count in (8, 64))
+    print(f"release check: with 2000 other rows {crowded}; 8/64 groups {few}/{many}")
+    assert crowded == small
+    assert many <= few * 64 / 8
+
+
 _SETTLED_GROUP_COUNTS = (5, 50, 500)
 _SETTLED_CARRIER_WIDTHS = (2, 8)
-# measured: 2026-12-14, sqlite 3.46.1. VM steps at 5/50/500 groups: width 2 (20/200/2000
-# carrier frames) 3047/29822/297572; width 8 (110/1100/11000 frames) 9467/94022/939572.
-# Secants per added carrier frame: width 2 148.75 and 148.75; width 8 85.41 and 85.41.
-# The spread is between a width's two secants, so per-group fixed cost cannot hide a steeper
-# later interval. The per-frame cap is the measured maximum, 152.35 at 5 groups of width 2,
-# with 5% headroom.
+# measured: 2026-12-22, sqlite 3.46.1. VM steps at 5/50/500 groups: width 2 (20/200/2000
+# carrier frames) 3287/31997/319097; width 8 (110/1100/11000 frames) 9707/96197/961097.
+# Secants per added carrier frame: width 2 159.50 and 159.50; width 8 87.36 and 87.36.
+# The page returns one row for each group it tested, 43 to 48 steps a group more than
+# returning only the groups that owe work. The spread is between a width's two secants, so
+# per-group fixed cost cannot hide a steeper later interval. The per-frame cap is the
+# measured maximum, 164.35 at 5 groups of width 2, with 5% headroom.
 _MAX_VM_STEP_SLOPE_SPREAD_PER_CARRIER_FRAME = 1.0
-_MAX_VM_STEPS_PER_CARRIER_FRAME = 160.0
+_MAX_VM_STEPS_PER_CARRIER_FRAME = 173.0
 
 _WIDTH_SERIES_GROUP_COUNT = 5
 _WIDTH_SERIES_CARRIER_WIDTHS = (2, 8, 32)
