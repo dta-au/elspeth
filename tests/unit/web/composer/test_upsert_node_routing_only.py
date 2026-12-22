@@ -878,7 +878,9 @@ def test_every_teaching_surface_says_a_rewire_can_reopen_a_review_and_none_says_
     composer = " ".join(load_skill("pipeline_composer").split())
     capabilities = " ".join(load_skill("pipeline_capabilities").split())
     for text in (upsert["description"], composer):
-        assert "(prompt shield)" in text and "of a gate's routes" in text and _REOPEN_CLAUSE in text
+        assert "(prompt shield)" in text and _REOPEN_CLAUSE in text
+    # A gate review reads only the gate itself, so no rewire of another step re-opens it.
+    assert "A review of a gate's routes re-opens only when you edit that gate." in composer
     assert "routing_only" in upsert["parameters"]["properties"]
     for key in ("routing_update", "options_preserved", "reopened_reviews", "reopened_review_count", "component_id", "user_term"):
         assert f"`{key}`" in upsert["description"], key

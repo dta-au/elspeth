@@ -32,7 +32,7 @@ from elspeth.core.blobs_inline import BLOB_INLINE_AGGREGATE_BYTE_CAP, BLOB_INLIN
 from elspeth.core.canonical import stable_hash
 from elspeth.web.blobs.protocol import BlobQuotaExceededError
 from elspeth.web.composer.authority_hashing import composer_authority_hash
-from elspeth.web.composer.graph_recovery import dangling_edge_ids, qualify_editable_checkpoint
+from elspeth.web.composer.graph_recovery import component_name_clashes, dangling_edge_ids, qualify_editable_checkpoint
 from elspeth.web.composer.inline_prompt_limit import inline_prompt_refusal_message, new_long_inline_prompt
 from elspeth.web.composer.path_canonicalization import canonical_sink_local_paths
 from elspeth.web.composer.pipeline_custody import finalize_pipeline_custody_sync, prepare_pipeline_custody, prompt_call_arguments_hash
@@ -190,8 +190,6 @@ from elspeth.web.interpretation_state import (
     BACKEND_AUTO_SURFACE_TOOL_CALL_PREFIX,
     INTERPRETATION_REQUIREMENTS_KEY,
     SOURCE_AUTHORING_KEY,
-    VAGUE_TERM_QUERY_OVERRIDE_PREFIX,
-    VAGUE_TERM_UNWIRED_PREFIX,
     InterpretationReviewCapacityError,
     UnknownInterpretationRequirementError,
     composition_review_contract_error,
@@ -726,6 +724,11 @@ _CHECKPOINT_VALIDATION_CODES: Final = frozenset(
         "source_name_invalid",
         "structural_node_plugin_forbidden",
     }
+)
+
+
+_NAMED_CHECKPOINT_REASONS: Final = frozenset(
+    {"duplicate_node_id", "duplicate_output_name", "duplicate_edge_id", "edge_unknown_node", "graph_namespace_collision"}
 )
 
 
@@ -2291,23 +2294,58 @@ def _build_set_pipeline_candidate(
         # An unwired vague_term likewise carries its own code: the repair is
         # wiring a prompt_template_parts interpretation_ref, not restaging
         # (session 4c42a794, 2026-09-01).
-        review_contract_code = (
-            "vague_term_query_override"
-            if review_contract_error.startswith(VAGUE_TERM_QUERY_OVERRIDE_PREFIX)
-            else "vague_term_unwired"
-            if review_contract_error.startswith(VAGUE_TERM_UNWIRED_PREFIX)
-            else "interpretation_review_contract_unsatisfied"
-        )
-        return _failure_result(state, review_contract_error, error_code=review_contract_code, rejected_component=None)
+        return _failure_result(state, review_contract_error.message, error_code=review_contract_error.error_code, rejected_component=None)
 
     # A full replacement must be editable on its own. Incremental tools can
     # still introduce an edge before its endpoint within a turn.
     qualification = qualify_editable_checkpoint(new_state)
     if not qualification.eligible:
-        reason = qualification.reason_codes[0]
-        if reason == "edge_unknown_node":
-            # Only the live author can receive these IDs. Stored checkpoint
-            # qualification reports categories without any candidate values.
+        # Only the live author can receive these names and IDs. Stored
+        # checkpoint qualification reports categories without candidate values.
+        # A reason that names no component reports the whole graph below.
+        unnamed_reasons = [reason for reason in qualification.reason_codes if reason not in _NAMED_CHECKPOINT_REASONS]
+        if len(unnamed_reasons) < len(qualification.reason_codes):
+            for clash in component_name_clashes(new_state):
+                if clash.reason == "duplicate_node_id":
+                    rejection = _failure_result(
+                        state,
+                        f"More than one node has the ID '{clash.name}' (duplicate_node_id). "
+                        "Give each node its own ID, update the edges that name it and resubmit set_pipeline.",
+                        error_code="duplicate_node_id",
+                        rejected_component=f"node:{clash.name}",
+                    )
+                elif clash.reason == "duplicate_output_name":
+                    rejection = _failure_result(
+                        state,
+                        f"More than one output has the name '{clash.name}' (duplicate_output_name). "
+                        "Give each output its own name, update the routes and edges that name it and resubmit set_pipeline.",
+                        error_code="duplicate_output_name",
+                        rejected_component=f"output:{clash.name}",
+                    )
+                elif clash.reason == "duplicate_edge_id":
+                    rejection = _failure_result(
+                        state,
+                        f"More than one edge has the ID '{clash.name}' (duplicate_edge_id). "
+                        "Give each edge its own ID and resubmit set_pipeline.",
+                        error_code="duplicate_edge_id",
+                        rejected_component=f"edge:{clash.name}",
+                    )
+                else:
+                    rejection = _failure_result(
+                        state,
+                        f"The name '{clash.name}' is used by {clash.describe_users()}. "
+                        "Sources, nodes and outputs share one set of names. Rename all but one of them, "
+                        "update the routes and edges that name them and resubmit set_pipeline.",
+                        error_code=(
+                            "checkpoint_ineligible"
+                            if clash.node_type is None
+                            else "queue_name_collision"
+                            if clash.node_type == "queue" and not clash.output
+                            else "node_id_collides_with_source_or_sink"
+                        ),
+                        rejected_component=_source_component_id(clash.name) if clash.node_type is None else f"node:{clash.name}",
+                    )
+                _record_component_rejection(rejection)
             for edge_id in dangling_edge_ids(new_state):
                 _record_component_rejection(
                     _failure_result(
@@ -2318,18 +2356,26 @@ def _build_set_pipeline_candidate(
                         rejected_component=f"edge:{edge_id}",
                     )
                 )
-            rejected = _collected_component_failure()
-            if rejected is None:
-                raise AuditIntegrityError("Checkpoint qualification lost the rejected edge")
-            return rejected
-        return _failure_result(
-            state,
-            f"The replacement graph is not editable ({', '.join(qualification.reason_codes)}). "
-            "Use distinct component names, unique nonblank IDs and edges between existing components. "
-            "Correct the graph and resubmit set_pipeline.",
-            error_code=reason if reason in _CHECKPOINT_VALIDATION_CODES else "checkpoint_ineligible",
-            rejected_component=None,
-        )
+            if not component_rejections:
+                raise AuditIntegrityError("Checkpoint qualification lost the rejected component")
+        if unnamed_reasons:
+            # Lead with a reason that has its own code: its guidance names the repair.
+            coded = [code for code in unnamed_reasons if code in _CHECKPOINT_VALIDATION_CODES]
+            reason = coded[0] if coded else "checkpoint_ineligible"
+            _record_component_rejection(
+                _failure_result(
+                    state,
+                    f"The replacement graph is not editable ({', '.join(unnamed_reasons)}). "
+                    "Use distinct component names, unique nonblank IDs and edges between existing components. "
+                    "Correct the graph and resubmit set_pipeline.",
+                    error_code=reason,
+                    rejected_component=None,
+                )
+            )
+        rejected = _collected_component_failure()
+        if rejected is None:
+            raise AuditIntegrityError("Checkpoint qualification lost its refusal")
+        return rejected
 
     # 6. Report all nodes + sources + outputs as affected
     affected = (*(_source_component_id(name) for name in source_specs), *(n.id for n in node_specs), *(o.name for o in output_specs))
@@ -2955,10 +3001,11 @@ _GET_PIPELINE_STATE_DECLARATION = ToolDeclaration(
     kind=ToolKind.DISCOVERY,
     response_contract=PIPELINE_STATE_RESPONSE_CONTRACT,
     description=(
-        "Inspect graph or since_start changes. Oversized whole-graph reads return a structural `view`; "
+        "Inspect graph or since_start changes. Oversized whole-graph reads return a structural `view`, "
+        "or are refused when full diagnostics leave no room (name a component or field_path); "
         "pages carry exact `content`, `encoding`, `field_path`, `offset_chars`, `total_chars`, `next_offset_chars` and `sha256`. "
         "Use field_path for exact values; pass the hash to continue. "
-        "When full diagnostics would crowd out a page, its `validation` lists only the first error codes and a `post_call_hints` line gives the totals; "
+        "When full diagnostics would crowd out any other page, its `validation` lists only the first error codes and a `post_call_hints` line gives the totals; "
         "preview_pipeline returns the full diagnostics. "
         "Changes give `baseline_kind`, `from_version`, `projection`, and `changes` with `operation`, `path`, optional `value`. "
         'For the web set_pipeline tool, put the flat `set_pipeline_arguments` document inside {"pipeline": <document>}; do not send its source/nodes/edges/outputs fields at the top level. '

@@ -11,12 +11,14 @@ from typing import Any
 import pytest
 
 from elspeth.contracts.errors import FrameworkBugError
+from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.payload_store import IntegrityError, PayloadNotFoundError
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
+from elspeth.contracts.secret_scrub import REDACTED_SECRET_TEXT
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.infrastructure.validation import validate_transform_config
-from elspeth.plugins.transforms.blob_json_expand import BlobJSONExpand
+from elspeth.plugins.transforms.blob_json_expand import _FORMAT_BY_CONTENT_TYPE, BlobJSONExpand
 from elspeth.testing import make_field, make_pipeline_row
 from tests.fixtures.factories import make_context
 
@@ -676,6 +678,7 @@ def test_source_field_quarantines_a_non_string_text_field() -> None:
     assert result.reason is not None
     assert result.reason["reason"] == "type_mismatch"
     assert result.reason["field"] == "content"
+    assert result.reason["error"] == "source='field' requires 'content' to hold JSON text"
 
 
 # ── Format inference, fail-closed ───────────────────────────────────────────
@@ -724,7 +727,18 @@ def test_unrecognised_content_type_is_refused_with_format_as_the_remedy(content_
     assert result.status == "error"
     assert result.reason is not None
     assert result.reason["reason"] == "unsupported_content_type"
-    assert "format" in result.reason["error"]
+    assert result.reason["error"] == (
+        f"content type {content_type!r} does not identify a JSON format "
+        f"(recognised: {sorted(_FORMAT_BY_CONTENT_TYPE)}) — set the 'format' option on blob_json_expand"
+    )
+
+
+def test_a_long_content_type_is_cut_and_the_remedy_kept() -> None:
+    result = _run_blob(b"[]", content_type="text/" + "x" * 300_000)
+
+    assert result.reason is not None
+    assert len(result.reason["error"]) < 600
+    assert result.reason["error"].endswith("set the 'format' option on blob_json_expand")
 
 
 def test_explicit_format_overrides_an_unrecognised_content_type() -> None:
@@ -757,6 +771,74 @@ def test_record_missing_a_declared_field_is_a_value_level_error() -> None:
     assert result.reason["reason"] == "missing_field"
     assert result.reason["fields"] == ["title", "sections"]
     assert result.reason["row_number"] == 2
+
+
+@pytest.mark.parametrize("count", [0, 512, 515])
+def test_available_fields_are_sorted_sampled_and_counted(count: int) -> None:
+    keys = [f"col_{index:04d}" for index in range(count)]
+    body = json.dumps([dict.fromkeys(reversed(keys), "value")]).encode()
+    reason = _run_blob(body, fields=["needed"]).reason
+    assert reason["fields"] == ["needed"]
+    assert reason["available_fields"] == keys[:512]
+    assert reason["available_fields_count"] == count
+    assert reason["available_fields_omitted"] == max(0, count - 512)
+    assert reason["blob_ref"] == _hash(body)
+
+
+def test_diagnostic_sampling_never_limits_configured_output_fields() -> None:
+    fields = [f"required_{i:04d}" for i in range(515)]
+    record = dict.fromkeys(fields, 1)
+    result = _run_blob(json.dumps([record]).encode(), fields=fields, include_record_index=False)
+    assert result.status == "success"
+    assert list(result.success_reason["fields_added"]) == fields
+    assert result.rows[0][fields[-1]] == 1
+    assert _run_blob(b"[{}]", fields=fields).reason["fields"] == fields
+
+
+@pytest.mark.parametrize("content_type", ["a" * 192 + " sk-" + "a" * 32, "text/plain;client_secret=opaque"])
+def test_redacted_content_type_never_reappears_in_error(content_type: str) -> None:
+    reason = _run_blob(b"[]", content_type=content_type).reason
+    assert reason["content_type"] == REDACTED_SECRET_TEXT
+    assert "sk-" not in reason["error"] and "opaque" not in reason["error"]
+    assert len(reason["error"]) < 400 and "format" in reason["error"]
+
+
+def test_bad_content_type_surrogates_do_not_break_canonicalization() -> None:
+    reason = _run_blob(b"[]", content_type="x\ud800").reason
+    assert reason["content_type"] == "<invalid-text>"
+    canonical_json(reason)
+
+
+def test_invalid_record_key_is_not_reproduced_from_a_normalizer_exception() -> None:
+    key = "!" * 4096
+    reason = _run_blob(json.dumps([{key: 1}]).encode()).reason
+    assert reason["error_type"] == "record_key_unnormalizable"
+    assert reason["row_number"] == 1
+    assert "!" not in reason["error"]
+
+
+def test_diagnostic_only_key_collision_uses_a_safe_label() -> None:
+    key = "z" * 201
+    result = _run_blob(json.dumps([{key: 1, key.upper(): 2}]).encode())
+    assert result.reason["reason"] == "field_collision"
+    assert key not in canonical_json(result.reason)
+    assert result.reason["fields"] == ["<invalid-field>"]
+
+
+def test_data_key_uses_exact_lookup_and_a_scrubbed_display() -> None:
+    key = "a" * 192 + " sk-" + "b" * 32
+    body = json.dumps({key: [{"x": 1}]}).encode()
+    assert _run_blob(body, data_key=key, fields=["x"]).status == "success"
+    missing = _run_blob(b"{}", data_key=key, fields=["x"]).reason
+    assert missing["error_type"] == "data_key_not_found"
+    assert "sk-" not in missing["error"] and len(missing["error"]) <= 200
+
+
+def test_wrong_blob_type_cannot_supply_an_arbitrary_type_name() -> None:
+    ref = type("int", (), {})()
+    result = _build_transform().process(make_pipeline_row({"blob_ref": ref}), make_context())
+    assert result.reason["error_type"] == "non_string_ref"
+    assert "got other" in result.reason["error"]
 
 
 def test_non_object_array_element_is_a_value_level_error() -> None:
@@ -1024,6 +1106,7 @@ def test_undecodable_bytes_are_a_value_level_error() -> None:
     assert result.reason is not None
     assert result.reason["reason"] == "decode_failed"
     assert result.reason["encoding"] == "utf-8"
+    assert result.reason["error"] == "'utf-8' codec can't decode byte 0xff in position 0: invalid start byte"
 
 
 def test_missing_data_key_names_the_configured_key_not_the_documents_keys() -> None:
@@ -1061,6 +1144,7 @@ def test_data_key_against_a_non_object_root_is_a_value_level_error() -> None:
     assert result.reason is not None
     assert result.reason["error_type"] == "data_key_root_not_object"
     assert result.reason["actual"] == "list"
+    assert result.reason["error"] == "cannot extract data_key 'documents': expected a JSON object at the top level"
 
 
 def test_top_level_non_array_without_data_key_is_a_value_level_error() -> None:

@@ -1,4 +1,10 @@
-"""Fast prerequisites and adversarial controls for the expensive reserve proof."""
+"""Fast prerequisites and adversarial controls for the expensive reserve proof.
+
+Scope. The selected-origin pass follows imports, assignments and import calls
+with a constant module name; names built at run time and starred argument lists
+are outside it. The cancellation inventory lists each token use by function and
+consumer; the condition a use runs under is left to the file digest.
+"""
 
 import ast
 from pathlib import Path
@@ -1307,3 +1313,293 @@ def test_recovery_standalone_registration_body_is_pinned(old: str, new: str) -> 
     assert sources[_RECOVERY_WORKER].count(old) == 1
     sources[_RECOVERY_WORKER] = sources[_RECOVERY_WORKER].replace(old, new)
     assert _recovery_contract_failures(sources) == [_RECOVERY_STANDALONE_BODY]
+
+
+def _changed_source_unit(units: tuple[fencing.SourceUnit, ...], path: str, old: str, new: str) -> tuple[fencing.SourceUnit, ...]:
+    source = next(unit.source for unit in units if unit.path == path)
+    assert source.count(old) == 1
+    return tuple(fencing._parse_source(path, source.replace(old, new)) if unit.path == path else unit for unit in units)
+
+
+CANCEL_ROUTE = fencing._reserve_CANCEL_ROUTE_PATH
+CANCEL_WORKER = "src/elspeth/web/sessions/composer_async_worker.py"
+
+
+@pytest.mark.parametrize(
+    ("path", "old", "new", "expected"),
+    (
+        (
+            CANCEL_WORKER,
+            "owner.cancel(COMPOSER_CANCEL_REQUESTED)",
+            "owner.cancel(COMPOSER_SHUTDOWN)",
+            f"cancellation cause use changed {CANCEL_WORKER}:ComposerAsyncWorker._watch",
+        ),
+        (
+            CANCEL_WORKER,
+            "owner.cancel(COMPOSER_CANCEL_REQUESTED)",
+            "owner.cancel(COMPOSER_CANCEL_REQUESTED)\n                    foreign(COMPOSER_LEASE_LOST)",
+            f"cancellation cause use changed {CANCEL_WORKER}:ComposerAsyncWorker._watch",
+        ),
+        (
+            TURN,
+            "_COMPOSER_OPERATION_SHUTDOWN: Final = COMPOSER_SHUTDOWN\n",
+            "_COMPOSER_OPERATION_SHUTDOWN: Final = COMPOSER_SHUTDOWN\ndef leak():\n    foreign(COMPOSER_LEASE_LOST)\n",
+            f"cancellation cause use changed {TURN}:leak",
+        ),
+        (
+            CANCEL_ROUTE,
+            "request.app.state.composer_async_operation_authority",
+            "request.app.state.foreign_authority",
+            "cancellation route: _authority departs from its reviewed order at: return cast(",
+        ),
+        (
+            CANCEL_ROUTE,
+            "        _authority(request).request_cancel,",
+            "        foreign(request).request_cancel,",
+            "cancellation route: cancel_composer_operation departs from its reviewed order at: await run_sync_in_worker(",
+        ),
+        (
+            CANCEL_ROUTE,
+            '            headers={"Cache-Control": "no-store"},\n        ) from exc\n\n\ndef composer_operation_deadline',
+            '            headers={"Cache-Control": "no-store"},\n        ) from exc\n    except Exception:\n        return\n\n\n'
+            "def composer_operation_deadline",
+            "cancellation route: _damage_refuses_only_its_session departs from its reviewed order at: try:",
+        ),
+    ),
+    ids=("cause", "extra-use", "new-symbol", "authority", "receiver", "suppressed-error"),
+)
+def test_cancellation_uses_are_checked_by_site(path: str, old: str, new: str, expected: str) -> None:
+    units = _source_units((*fencing._reserve_CANCEL_USES, CANCEL_ROUTE))
+    assert fencing._reserve_cancel_use_failures(units) == []
+    failures = fencing._reserve_cancel_use_failures(_changed_source_unit(units, path, old, new))
+    assert len(failures) == 1 and failures[0].startswith(expected), failures
+
+
+@pytest.mark.parametrize(
+    ("path", "old", "new", "symbol"),
+    (
+        (
+            compose.PROPOSALS,
+            "    durable_transition = False\n",
+            '    setattr(lease, "sta" + "tus", None)\n    durable_transition = False\n',
+            "accept_composition_proposal",
+        ),
+        (
+            "src/elspeth/contracts/freeze.py",
+            "object.__setattr__(instance, name, frozen)",
+            "object.__setattr__(instance, name, frozen)\n            object.__setattr__(instance, name, frozen)",
+            "freeze_fields",
+        ),
+    ),
+    ids=("new-writer", "repeated-writer"),
+)
+def test_computed_attribute_writes_are_admitted_by_site(path: str, old: str, new: str, symbol: str) -> None:
+    units = _source_units((*fencing._reserve_REFLECTIVE_WRITERS, compose.PROPOSALS))
+    assert fencing._reserve_reflective_writer_failures(units) == []
+    source = next(unit.source for unit in units if unit.path == path)
+    line = next(line for line in source.splitlines() if old.strip() in line)
+    indent = line[: len(line) - len(line.lstrip())]
+    changed = source.replace(line, "\n".join(indent + part.strip() for part in new.strip().splitlines()), 1)
+    units = tuple(fencing._parse_source(path, changed) if unit.path == path else unit for unit in units)
+    assert fencing._reserve_reflective_writer_failures(units) == [f"unknown reflective writer {path}:{symbol}"]
+
+
+SELECTED_IMPORT = "from elspeth.web.required_work import RequiredWorkCoordinator"
+SELECTED_MODULE = "import elspeth.web.required_work as rwm\n"
+PASS_MODULE = "import elspeth.web.zz_y as mod\nunreviewed(mod)\n"
+PASSED = "selected module capability passed to unreviewed caller src/elspeth/web/zz_user.py:2"
+
+
+def _binding_failures(binder: str, user: str) -> set[str]:
+    """Report what ``binder`` and ``user`` add to the pass over inert versions of themselves."""
+
+    def failures(binder_source: str, user_source: str) -> set[str]:
+        sources = {
+            "src/elspeth/__init__.py": "",
+            "src/elspeth/web/__init__.py": "",
+            "src/elspeth/web/required_work.py": "class RequiredWorkCoordinator:\n    pass\n",
+            "src/elspeth/web/zz_y.py": binder_source,
+            "src/elspeth/web/zz_user.py": user_source,
+        }
+        return set(fencing._reserve_selected_origin_effect_failures(tuple(fencing._parse_source(*item) for item in sources.items())))
+
+    return failures(binder, user) - failures("x = 1\n", "x = 1\n")
+
+
+@pytest.mark.parametrize(
+    "binder",
+    (
+        SELECTED_IMPORT + "\n",
+        "from elspeth.web import required_work\n",
+        SELECTED_MODULE,
+        "import elspeth.web.required_work\n",
+        SELECTED_MODULE + "alias = rwm\n",
+        SELECTED_MODULE + "X = Y = rwm.RequiredWorkCoordinator\n",
+        "import dataclasses\n",
+        "import builtins\n",
+        "import importlib\nm = importlib.import_module('elspeth.web.required_work')\n",
+        "m = __import__('elspeth.web.required_work', fromlist=['x'])\n",
+        "X = __import__('elspeth.web.required_work', fromlist=['x']).RequiredWorkCoordinator\n",
+        f"if True:\n    {SELECTED_IMPORT}\n",
+        f"import os\nif os.environ:\n    pass\nelse:\n    {SELECTED_IMPORT}\n",
+        f"try:\n    {SELECTED_IMPORT}\nexcept ImportError:\n    pass\n",
+        f"try:\n    pass\nexcept ImportError:\n    {SELECTED_IMPORT}\n",
+        f"try:\n    pass\nfinally:\n    {SELECTED_IMPORT}\n",
+        f"import contextlib\nwith contextlib.nullcontext():\n    {SELECTED_IMPORT}\n",
+        f"match 1:\n    case 1:\n        {SELECTED_IMPORT}\n",
+        f"from typing import TYPE_CHECKING\nif TYPE_CHECKING or __package__:\n    {SELECTED_IMPORT}\n",
+        f"from typing import TYPE_CHECKING\nTYPE_CHECKING = True\nif TYPE_CHECKING:\n    {SELECTED_IMPORT}\n",
+        f"from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    pass\nelse:\n    {SELECTED_IMPORT}\n",
+    ),
+)
+def test_every_module_binding_of_a_selected_origin_selects_its_module(binder: str) -> None:
+    assert PASSED in _binding_failures(binder, PASS_MODULE)
+
+
+@pytest.mark.parametrize(
+    ("binder", "line"),
+    (
+        (SELECTED_MODULE + "(X := rwm.RequiredWorkCoordinator)\n", 2),
+        (SELECTED_MODULE + "X, Y = rwm.RequiredWorkCoordinator, 1\n", 2),
+        (SELECTED_MODULE + "for X in (rwm.RequiredWorkCoordinator,):\n    pass\n", 2),
+        (SELECTED_MODULE + "if X := rwm.RequiredWorkCoordinator:\n    pass\n", 2),
+        (f"def f():\n    global X\n    {SELECTED_IMPORT} as X\n", 3),
+        (SELECTED_MODULE + "def f():\n    global X\n    X = rwm.RequiredWorkCoordinator\n", 4),
+        (f"def f():\n    global X\n    {SELECTED_IMPORT} as local\n    X = local\n", 4),
+        (f"class K:\n    {SELECTED_IMPORT}\n", 1),
+    ),
+    ids=("walrus", "tuple", "for", "if-walrus", "global-import", "global-assignment", "global-local-alias", "class-body"),
+)
+def test_unsupported_bindings_of_a_selected_origin_are_refused(binder: str, line: int) -> None:
+    assert f"unsupported binding of a selected origin src/elspeth/web/zz_y.py:{line}" in _binding_failures(binder, "x = 1\n")
+
+
+@pytest.mark.parametrize("module", ("elspeth.web.required_work", "math", "dataclasses"))
+def test_star_import_of_a_selected_module_is_refused(module: str) -> None:
+    assert _binding_failures(f"from {module} import *\n", "x = 1\n") == {"star import may reach protected origin src/elspeth/web/zz_y.py:1"}
+
+
+@pytest.mark.parametrize(
+    ("user", "expected"),
+    (
+        ("mod.RequiredWorkCoordinator = object\n", "selected origin attribute replaced"),
+        ("mod.rwm.RequiredWorkCoordinator = object\n", "selected origin attribute replaced"),
+        ("setattr(mod.rwm, 'RequiredWorkCoordinator', object)\n", "selected origin reflected replacement"),
+        ("unreviewed(mod.rwm.RequiredWorkCoordinator)\n", "selected owner capability passed to unreviewed caller"),
+    ),
+    ids=("reexport-store", "nested-store", "nested-setattr", "nested-load"),
+)
+def test_selected_origins_resolve_through_a_module_that_binds_them(user: str, expected: str) -> None:
+    failures = _binding_failures(SELECTED_MODULE + SELECTED_IMPORT + "\n", "import elspeth.web.zz_y as mod\n" + user)
+    assert f"{expected} src/elspeth/web/zz_user.py:2" in failures
+
+
+@pytest.mark.parametrize(
+    "body",
+    (
+        f"    try:\n        {SELECTED_IMPORT}\n    except ImportError:\n        return None\n    return RequiredWorkCoordinator\n",
+        f"    if c:\n        {SELECTED_IMPORT}\n    return RequiredWorkCoordinator\n",
+    ),
+    ids=("try", "if"),
+)
+def test_conditional_local_import_of_a_selected_origin_cannot_escape(body: str) -> None:
+    line = 1 + body.count("\n")
+    assert f"selected capability escaped by return/yield src/elspeth/web/zz_y.py:{line}" in _binding_failures(
+        "def f(c):\n" + body, "x = 1\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("binder", "user"),
+    (
+        ("import json\n", PASS_MODULE),
+        ("import json\n", "import elspeth.web.zz_y as mod\nmod.json = 1\n"),
+        (SELECTED_MODULE, "import elspeth.web.zz_y as mod\nreviewed = 1\n"),
+        (f"from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    {SELECTED_IMPORT}\n", "x = 1\n"),
+        ("for X in (int, str):\n    pass\nA, B = 1, 2\n", PASS_MODULE),
+        (f"def f():\n    {SELECTED_IMPORT}\n    return 1\n", PASS_MODULE),
+    ),
+    ids=("other-module", "other-attribute", "not-passed", "static-only", "ordinary-bindings", "unused-local-import"),
+)
+def test_unrelated_bindings_select_nothing(binder: str, user: str) -> None:
+    assert _binding_failures(binder, user) == set()
+
+
+LAZY_EXPORT = SELECTED_MODULE + "def __getattr__(name):\n    value = object()\n    globals()[name] = value\n    return value\n"
+
+
+@pytest.mark.parametrize(
+    ("binder", "user", "expected"),
+    (
+        (LAZY_EXPORT, "x = 1\n", None),
+        (
+            LAZY_EXPORT.replace("    value =", "    name = 'rwm'\n    value ="),
+            "x = 1\n",
+            "selected origin mapping replaced src/elspeth/web/zz_y.py:5",
+        ),
+        (LAZY_EXPORT.replace("__getattr__", "cache"), "x = 1\n", "selected origin mapping replaced src/elspeth/web/zz_y.py:4"),
+        (
+            LAZY_EXPORT,
+            "import elspeth.web.zz_y as mod\nmod.__getattr__('rwm')\n",
+            "module attribute hook used directly src/elspeth/web/zz_user.py:2",
+        ),
+        (LAZY_EXPORT + "__getattr__('rwm')\n", "x = 1\n", "module attribute hook used directly src/elspeth/web/zz_y.py:6"),
+    ),
+    ids=("cached-export", "rebound-name", "ordinary-function", "outside-call", "own-call"),
+)
+def test_lazy_export_cache_adds_names_without_replacing_any(binder: str, user: str, expected: str | None) -> None:
+    failures = _binding_failures(binder, user)
+    if expected is None:
+        assert failures == set()
+    else:
+        assert expected in failures
+
+
+@pytest.mark.parametrize(
+    ("imported", "refused"), (("from vendor import Base", False), (SELECTED_IMPORT + " as Base", True)), ids=("outside", "selected")
+)
+def test_guarded_builtin_fallback_is_accepted_only_beside_an_unselected_import(imported: str, refused: bool) -> None:
+    failures = _binding_failures(f"try:\n    {imported}\nexcept ImportError:\n    Base = object\n", "x = 1\n")
+    assert ("selected imported binding has no unique source producer elspeth.web.zz_y:Base" in failures) is refused
+
+
+@pytest.mark.parametrize(
+    ("change", "protected", "closed"),
+    (
+        (("", ""), "elspeth.other.Origin", True),
+        (("", ""), "elspeth.demo.core.Orchestrator", False),
+        (("name in _EXPORTS", "name not in _EXPORTS"), "elspeth.other.Origin", False),
+        (("import_module('elspeth.demo.core')", "import_module(name)"), "elspeth.other.Origin", False),
+        (("), name)", "), 'Impostor')"), "elspeth.other.Origin", False),
+    ),
+    ids=("unprotected", "protected", "open-names", "open-module", "other-name"),
+)
+def test_lazy_export_reflection_is_closed_only_for_finite_unprotected_names(change: tuple[str, str], protected: str, closed: bool) -> None:
+    units = (
+        fencing._parse_source("src/elspeth/demo/__init__.py", fencing._d8_lazy_package_source("elspeth.demo.core").replace(*change)),
+        fencing._parse_source("src/elspeth/demo/core.py", "class Orchestrator:\n    pass\n"),
+    )
+    assert bool(fencing._reserve_finite_export_reflections(units, frozenset({protected}))) is closed
+
+
+FUTURE_ANNOTATIONS = "from __future__ import annotations\n"
+
+
+@pytest.mark.parametrize("module", ("async_workers", "app", "process_recovery", "application_finalizers"))
+def test_recovery_producer_contract_requires_postponed_annotations(module: str) -> None:
+    """A dataclass evaluates its class annotations unless its module postpones them."""
+    path = "src/elspeth/web/" + module.replace(".", "/") + ".py"
+    sources = _recovery_registration_sources()
+    assert _recovery_contract_failures(sources) == []
+    assert sources[path].count(FUTURE_ANNOTATIONS) == 1
+    changed = sources | {path: sources[path].replace(FUTURE_ANNOTATIONS, "")}
+    assert _recovery_contract_failures(changed) == ["recovery producer definition annotations must be postponed"]
+
+
+@pytest.mark.parametrize("module", sorted({contract.split(":", 1)[0] for contract in provider.CONTRACTS}))
+def test_provider_mint_contract_requires_postponed_annotations(module: str) -> None:
+    changed = tuple(
+        fencing._parse_source(unit.path, unit.source.replace(FUTURE_ANNOTATIONS, "")) if provider._module(unit) == module else unit
+        for unit in _provider_mint_units()
+    )
+    assert provider.provider_mint_local_contracts(changed)[0] == ["provider mint postponed definition contract changed " + module]

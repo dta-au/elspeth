@@ -37,6 +37,7 @@ from elspeth.contracts.errors import (
     TransformErrorReason,
     TransformSuccessReason,
 )
+from elspeth.contracts.evidence_fields_complete import CompleteFields, require_complete_error_fields
 from elspeth.contracts.identity import TokenInfo
 from elspeth.contracts.pending_decision import PendingDecisionRef
 from elspeth.contracts.recorded_error import checked_verdict
@@ -359,6 +360,7 @@ class TransformResult:
     # Contains operational metadata like pool stats, ordering info
     # Enables pool metadata to flow to context_after_json
     context_after: NodeStateContext | None = field(default=None, repr=False)
+    complete_fields: CompleteFields | None = field(default=None, repr=False, kw_only=True)
 
     def __post_init__(self) -> None:
         """Validate invariants - success and error results MUST satisfy their contracts."""
@@ -428,6 +430,8 @@ class TransformResult:
                     "TransformResult with status='error' MUST NOT include success_reason. "
                     "Error results carry reason only. This is a plugin bug."
                 )
+        if self.complete_fields is not None:
+            require_complete_error_fields(self.reason if self.status == "error" else None, self.complete_fields)
 
     @property
     def is_multi_row(self) -> bool:
@@ -551,6 +555,7 @@ class TransformResult:
         *,
         retryable: bool = False,
         context_after: NodeStateContext | None = None,
+        complete_fields: CompleteFields | None = None,
     ) -> TransformResult:
         """Create error result with structured reason.
 
@@ -559,6 +564,7 @@ class TransformResult:
                     TransformErrorCategory (compile-time validated).
                     See TransformErrorReason for all available context fields.
             retryable: Whether the error is transient and should be retried.
+            complete_fields: Ordered missing or colliding names derived from the declaration.
             context_after: Optional operational metadata for audit trail
                           (e.g., pool stats from partial execution).
 
@@ -573,6 +579,7 @@ class TransformResult:
             retryable=retryable,
             rows=None,
             context_after=context_after,
+            complete_fields=complete_fields,
         )
 
 

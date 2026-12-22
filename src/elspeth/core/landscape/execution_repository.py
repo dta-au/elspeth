@@ -62,6 +62,7 @@ from elspeth.contracts.call_data import CallPayload
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import CollectorGroupFailureReason
 from elspeth.contracts.errors import AuditIntegrityError, ExecutionError, RecordedReason, TransformErrorReason
+from elspeth.contracts.node_state_context import SerializedCompletionMetadata
 from elspeth.contracts.row_data import CallDataResult
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.schema_contract import PipelineRow
@@ -120,7 +121,7 @@ from elspeth.core.payload_ledger.publication import PayloadPublicationDiscrepanc
 
 if TYPE_CHECKING:
     from elspeth.contracts.errors import TransformSuccessReason
-    from elspeth.contracts.node_state_context import NodeStateContext, SerializedCompletionMetadata
+    from elspeth.contracts.node_state_context import NodeStateContext
     from elspeth.contracts.payload_store import PayloadStore
 
 __all__ = ["ExecutionRepository", "GroupRecord"]
@@ -948,10 +949,13 @@ class ExecutionRepository:
         members: Sequence[AggregationResultMember],
         expansion_parent_token_id: str | None,
         duration_ms: float,
-        success_reason: TransformSuccessReason | None,
+        success_reason_json: str | None,
         context_after: NodeStateContext,
     ) -> AggregationResultReceipt:
-        """Atomically complete node, batch, and durable aggregation output."""
+        """Atomically complete node, batch, and durable aggregation output.
+
+        The caller has validated and serialised the success reason. It is stored as given.
+        """
         run_id = coordination_token.run_id
         if type(output_mode) is not OutputMode:
             raise AuditIntegrityError("aggregation result receipt requires a nominal OutputMode")
@@ -1040,8 +1044,9 @@ class ExecutionRepository:
         expected_member_rows = tuple(
             (ordinal, item.member_ref.token_id, item.action.value, item.error_hash) for ordinal, item in enumerate(receipt_members)
         )
-        expected_success_reason_json = canonical_json(success_reason) if success_reason is not None else None
-        expected_context_after_json = canonical_json(context_after.to_dict())
+        metadata = SerializedCompletionMetadata(
+            success_reason_json=success_reason_json, context_after_json=canonical_json(context_after.to_dict())
+        )
 
         wrote_publications = False
 
@@ -1061,8 +1066,8 @@ class ExecutionRepository:
                 state.status == NodeStateStatus.COMPLETED.value
                 and state.output_hash == output_hash
                 and state.duration_ms == duration_ms
-                and state.success_reason_json == expected_success_reason_json
-                and state.context_after_json == expected_context_after_json
+                and state.success_reason_json == metadata.success_reason_json
+                and state.context_after_json == metadata.context_after_json
                 and batch.status == BatchStatus.COMPLETED.value
                 and batch.aggregation_state_id == state_id
                 and batch.trigger_type == trigger_type.value
@@ -1182,8 +1187,7 @@ class ExecutionRepository:
                         status=NodeStateStatus.COMPLETED,
                         output_data=output_data,
                         duration_ms=duration_ms,
-                        success_reason=success_reason,
-                        context_after=context_after,
+                        serialized_metadata=metadata,
                         conn=conn,
                     )
                     self.batches.complete_batch_on(

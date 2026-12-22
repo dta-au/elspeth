@@ -4817,6 +4817,7 @@ def join(
             from elspeth.contracts.plugin_context import PluginContext
             from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
             from elspeth.core.payload_ledger.member import member_payload_store
+            from elspeth.core.payload_ledger.plugin_access import plugin_payload_port
             from elspeth.engine.orchestrator.follower import build_follower_processor
 
             payload_store = member_payload_store(
@@ -4843,7 +4844,7 @@ def join(
                 run_id=run_id,
                 config=resolve_config(settings_config),
                 landscape=factory.plugin_audit_writer(),
-                payload_store=payload_store,
+                payload_store=plugin_payload_port(payload_store),
                 rate_limit_registry=follower_rate_limit_registry.for_run(follower_shutdown_event),
                 concurrency_config=follower_concurrency_config,
                 shutdown_event=follower_shutdown_event,

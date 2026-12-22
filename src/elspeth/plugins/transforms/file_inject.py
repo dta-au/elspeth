@@ -386,7 +386,7 @@ class FileInjectConfig(TransformDataConfig):
         default=None,
         description=(
             "mode 'select' only. What to do when the row's key value names no entry: fail the row (the default), "
-            "write null, or write default_content."
+            'write null, or write default_content. To write null, give "null" (that string); a bare null means unset.'
         ),
     )
     default_content: Annotated[
@@ -486,7 +486,9 @@ class FileInjectConfig(TransformDataConfig):
             # None means "not set", so a dumped config validates again unchanged.
             if self.on_miss == "default":
                 if self.default_content is None:
-                    raise ValueError("on_miss is 'default' but default_content is not set; to write a null, use on_miss: null")
+                    raise ValueError(
+                        "on_miss is 'default' but default_content is not set; to write a null, use on_miss: \"null\" (that string)"
+                    )
                 node_bytes = _default_content_size(self.default_content)
                 miss_values.append(self.default_content)
             elif self.default_content is not None:
@@ -657,7 +659,7 @@ class FileInject(BaseTransform):
     name = "file_inject"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:112ddf102ec918b8"
+    source_file_hash: str | None = "sha256:9b8cbd6ad88d73e1"
     config_model = FileInjectConfig
     passes_through_input = True
     usage_when_to_use: str = (
@@ -756,13 +758,13 @@ class FileInject(BaseTransform):
                     ),
                     ComposerHint(
                         "on_miss applies to mode select only and defaults to fail, because a row without its guidance "
-                        "looks like any other row at a sink. Use null to continue. "
+                        'looks like any other row at a sink. To continue, use "null" (that string; bare null is unset). '
                         "A row with no key_field, or a non-string value there, is a row error under every on_miss.",
                         frozenset(),
                     ),
                     ComposerHint(
                         "on_miss: default with default_content works in CLI settings only. The composer does not accept "
-                        "default_content: use on_miss null or fail there and handle the miss downstream.",
+                        'default_content: use on_miss: "null" (that string) or on_miss: "fail" there and handle the miss downstream.',
                         frozenset(),
                     ),
                     ComposerHint(

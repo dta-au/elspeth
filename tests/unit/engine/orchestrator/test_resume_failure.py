@@ -1054,6 +1054,7 @@ class TestResumeFinalizesAsFailed:
             agg_transform_lookup={},
             coalesce_executor=None,
             coalesce_node_map={},
+            transforms=config.transforms,
         )
 
         with (
@@ -1104,6 +1105,7 @@ class TestResumeFinalizesAsFailed:
             agg_transform_lookup={},
             coalesce_executor=None,
             coalesce_node_map={},
+            transforms=config.transforms,
         )
         graph = MagicMock(spec=ExecutionGraph)
         preflight_error = RuntimeError("resume runtime preflight exploded")
@@ -1169,6 +1171,7 @@ class TestResumeFinalizesAsFailed:
             agg_transform_lookup={},
             coalesce_executor=None,
             coalesce_node_map={},
+            transforms=config.transforms,
         )
 
         with (
@@ -1224,6 +1227,7 @@ class TestResumeFinalizesAsFailed:
             agg_transform_lookup={},
             coalesce_executor=None,
             coalesce_node_map={},
+            transforms=config.transforms,
         )
         preflight_error = KeyboardInterrupt("fresh preflight interrupted")
 
@@ -1697,6 +1701,7 @@ class TestResumeFinalizesAsFailed:
             agg_transform_lookup={},
             coalesce_executor=None,
             coalesce_node_map={},
+            transforms=config.transforms,
         )
         artifacts = SimpleNamespace(
             source_id_map={"orders": NodeID("source-orders")},

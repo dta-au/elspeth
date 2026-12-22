@@ -46,6 +46,7 @@ from elspeth_lints.core.allowlist import (
 )
 from elspeth_lints.core.allowlist import PerFileRule as PerFileRule
 from elspeth_lints.core.allowlist_governance import repo_relative_governance_paths
+from elspeth_lints.core.ast_dump import stable_ast_dump
 from elspeth_lints.core.ast_walker import iter_own_scope, iter_python_files
 from elspeth_lints.core.boundary_aliases import (
     argument_names,
@@ -795,7 +796,7 @@ class TierModelVisitor(ast.NodeVisitor):
         - AST dump without line/column attributes
         """
         ast_path = "/".join(self.path_stack)
-        node_dump = ast.dump(node, include_attributes=False, annotate_fields=True)
+        node_dump = stable_ast_dump(node)
         payload = f"{rule_id}|{ast_path}|{node_dump}"
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
