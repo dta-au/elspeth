@@ -53,11 +53,24 @@ last operation may already have changed the session, and the record
 may have reached disk. Check the session and event file before
 restarting the server or repeating the operation.
 
-An audit integrity failure also stops tool dispatch on that server.
-The client receives a fixed diagnostic. A preview still waiting for
-preflight cannot run its tool after the failure. Inspect the session
-and audit records before restarting the server. Embedded hosts must
-create a new server instance to resume tool calls.
+When the stored data of one session proves damaged, the server refuses
+that session and keeps serving the others. The message names the session
+and the files to inspect. The server then refuses to read, change, save,
+load or delete that session, and a preview of it still waiting for
+preflight does not run. Use `load_session` or `new_session` to go on.
+`list_sessions` keeps working. It leaves out the working state while the
+damaged session is the current one. Each refused call returns the code
+`session_damaged` and is recorded. The refusal lasts until the server
+restarts, or until an embedded host creates a new server instance.
+Inspect the session file and its event file first.
+
+Any other audit integrity failure stops tool dispatch on that server.
+This includes damage in work that belongs to no saved session, damage
+the server cannot tie to one session and damage it cannot record. The
+client receives a fixed diagnostic, and a preview still waiting for
+preflight cannot run its tool. Inspect the session and audit records
+before restarting the server. Embedded hosts must create a new server
+instance to resume tool calls.
 
 A session file that cannot be read as canonical JSON or as a saved
 composition is refused by `load_session` with the reason, and

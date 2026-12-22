@@ -72,6 +72,19 @@ class CorruptSessionFileError(ValueError):
         self.reason = reason
 
 
+class DamagedSessionError(Exception):
+    """Raised when a call would use a session whose stored data proved damaged on this server."""
+
+    def __init__(self, session_id: str) -> None:
+        super().__init__(
+            f"Session {session_id} holds damaged stored data, so this server refuses to use it. "
+            "Other sessions still work: call load_session or new_session to continue. "
+            f"Inspect {session_id}.json and {session_id}.events.jsonl before you restart the Composer server "
+            "and load this session again."
+        )
+        self.session_id = session_id
+
+
 class StaleSessionVersionError(ValueError):
     """Raised when a save is not based on the current durable session."""
 
@@ -177,6 +190,21 @@ class SessionManager:
 
     def __init__(self, scratch_dir: Path) -> None:
         self._dir = scratch_dir
+        self._damaged: set[str] = set()
+
+    def mark_damaged(self, session_id: str) -> None:
+        """Refuse this session for the life of the manager, and keep its file as evidence."""
+        _validate_session_id(session_id)
+        self._damaged.add(session_id)
+
+    def is_damaged(self, session_id: str) -> bool:
+        """Report whether this manager refuses the session as damaged."""
+        return session_id in self._damaged
+
+    def require_undamaged(self, session_id: str) -> None:
+        """Raise when a session was marked damaged."""
+        if self.is_damaged(session_id):
+            raise DamagedSessionError(session_id)
 
     def new_session(self, *, name: str = "Untitled Pipeline") -> tuple[str, CompositionState]:
         """Create a new empty session. Does not persist until save() is called."""
@@ -311,6 +339,7 @@ class SessionManager:
         # Chokepoint guard — every filesystem-touching method (save, load,
         # delete) routes here, so validating once covers all three.
         _validate_session_id(session_id)
+        self.require_undamaged(session_id)
         return self._dir / f"{session_id}.json"
 
     def _lock_path(self, session_id: str) -> Path:
