@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import secrets
+from collections.abc import Sequence
 from datetime import datetime, timedelta
 from typing import Any, Literal, NotRequired, TypedDict, cast, final
 from uuid import UUID
@@ -140,6 +141,22 @@ def _record_from_row(row: Row[Any], *, request_json: str | None = None) -> Compo
 def _read(conn: Connection, session_id: UUID, operation_id: str, *, body: bool = False) -> Row[Any] | None:
     columns = tuple(jobs.c) if body else tuple(c for c in jobs.c if c.name != "request_json")
     return conn.execute(select(*columns).where(*_key(session_id, operation_id)).limit(1)).one_or_none()
+
+
+def _decode_each(
+    conn: Connection, rows: Sequence[Row[Any]]
+) -> tuple[tuple[ComposerOperationRecord, ...], tuple[tuple[Row[Any], Exception], ...]]:
+    """Decode each scanned identity's row by itself, so one damaged row cannot hide the others."""
+    records: list[ComposerOperationRecord] = []
+    unreadable: list[tuple[Row[Any], Exception]] = []
+    for row in rows:
+        try:
+            stored = _read(conn, _stored_session_id(row), row.operation_id)
+            if stored is not None:
+                records.append(_record_from_row(stored))
+        except (AuditIntegrityError, ValueError, TypeError) as exc:
+            unreadable.append((row, exc))
+    return tuple(records), tuple(unreadable)
 
 
 def _read_at_database_now(
@@ -719,55 +736,53 @@ class ComposerAsyncOperationAuthority:
             exc_class=type(exc).__name__,
         )
 
-    def _readable_records(self, conn: Connection, *conditions: ColumnElement[bool], limit: int) -> tuple[ComposerOperationRecord, ...]:
-        """Decode each matching row by itself, so one damaged row cannot hide the others."""
-        rows = conn.execute(
-            select(jobs.c.session_id, jobs.c.operation_id)
-            .where(*conditions, self._not_set_aside())
-            .order_by(jobs.c.created_at)
-            .limit(limit)
-        ).all()
-        records: list[ComposerOperationRecord] = []
-        for row in rows:
-            try:
-                stored = _read(conn, _stored_session_id(row), row.operation_id)
-                if stored is not None:
-                    records.append(_record_from_row(stored))
-            except (AuditIntegrityError, ValueError, TypeError) as exc:
-                self._set_aside(row, exc)
-        return tuple(records)
-
     def list_expired_queued(self, *, limit: int) -> tuple[ComposerOperationRecord, ...]:
         _bounded(limit)
         with self._engine.connect() as conn:
             now = database_now(conn)
-            return self._readable_records(
-                conn,
-                jobs.c.status == "queued",
-                or_(jobs.c.deadline_at <= now, jobs.c.cancel_requested_at.is_not(None)),
-                or_(jobs.c.claim_token.is_(None), jobs.c.claim_expires_at <= now),
-                limit=limit,
-            )
+            rows = conn.execute(
+                select(jobs.c.session_id, jobs.c.operation_id)
+                .where(
+                    jobs.c.status == "queued",
+                    or_(jobs.c.deadline_at <= now, jobs.c.cancel_requested_at.is_not(None)),
+                    or_(jobs.c.claim_token.is_(None), jobs.c.claim_expires_at <= now),
+                    self._not_set_aside(),
+                )
+                .order_by(jobs.c.created_at)
+                .limit(limit)
+            ).all()
+            records, unreadable = _decode_each(conn, rows)
+        for row, exc in unreadable:
+            self._set_aside(row, exc)
+        return records
 
     def list_expired_running(self, *, limit: int) -> tuple[ComposerOperationRecord, ...]:
         _bounded(limit)
         with self._engine.connect() as conn:
             now = database_now(conn)
-            return self._readable_records(
-                conn,
-                jobs.c.status == "running",
-                ~select(fences.c.session_id)
+            rows = conn.execute(
+                select(jobs.c.session_id, jobs.c.operation_id)
                 .where(
-                    fences.c.session_id == jobs.c.session_id,
-                    fences.c.operation_id == jobs.c.session_operation_id,
-                    fences.c.lease_token == jobs.c.session_operation_lease_token,
-                    fences.c.operation_epoch == jobs.c.session_operation_epoch,
-                    fences.c.released_at.is_(None),
-                    fences.c.lease_expires_at > now,
+                    jobs.c.status == "running",
+                    ~select(fences.c.session_id)
+                    .where(
+                        fences.c.session_id == jobs.c.session_id,
+                        fences.c.operation_id == jobs.c.session_operation_id,
+                        fences.c.lease_token == jobs.c.session_operation_lease_token,
+                        fences.c.operation_epoch == jobs.c.session_operation_epoch,
+                        fences.c.released_at.is_(None),
+                        fences.c.lease_expires_at > now,
+                    )
+                    .exists(),
+                    self._not_set_aside(),
                 )
-                .exists(),
-                limit=limit,
-            )
+                .order_by(jobs.c.created_at)
+                .limit(limit)
+            ).all()
+            records, unreadable = _decode_each(conn, rows)
+        for row, exc in unreadable:
+            self._set_aside(row, exc)
+        return records
 
     def count_nonterminal(self, *, limit: int) -> int:
         _bounded(limit)

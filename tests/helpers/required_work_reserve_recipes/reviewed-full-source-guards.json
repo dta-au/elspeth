@@ -5,7 +5,7 @@
   },
   "src/elspeth/web/coordination/composer_operation_authority.py": {
     "protected_exports": [],
-    "sha256": "77949a6c8cec5fa8c7a9c415133ec0ea5b875f006e8233f0e7e2b9811c4d5631"
+    "sha256": "140a63cb3e312dd4436cd292520ba36ada4c44ea508764ea5eb0d2524bb47fe5"
   },
   "src/elspeth/web/coordination/lifecycle.py": {
     "protected_exports": [],
