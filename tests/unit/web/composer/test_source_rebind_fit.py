@@ -65,6 +65,7 @@ _MISFITS = [
     pytest.param(
         {"schema": {"mode": "observed", "required_fields": ["order_id"]}}, "b.csv", "name,email\nx,y\n", ("schema",), id="required-fields"
     ),
+    pytest.param({"schema": _ORDERS}, "b.csv", "order_id,email\n1,y\n", ("schema",), id="one-column-gone"),
     pytest.param({"delimiter": ";", **_OBSERVED}, "b.csv", "order_id,total\n1,2\n", ("delimiter",), id="other-delimiter"),
     pytest.param({"delimiter": ";", **_OBSERVED}, "b.tsv", "order_id\ttotal\n1\t2\n", ("delimiter",), id="other-delimiter-tsv"),
     # The declared fields are there once the file is split, so only the delimiter is wrong.
@@ -193,6 +194,7 @@ _JSON_ORDERS = {"schema": _ORDERS}
     ("options", "first", "second", "misfits"),
     [
         (_JSON_ORDERS, '[{"order_id": 1, "total": 2}]', '[{"name": "x"}]', ("schema",)),
+        (_JSON_ORDERS, '[{"order_id": 1, "total": 2}]', '[{"order_id": 3}]', ("schema",)),
         (
             {"schema": {"mode": "fixed", "fields": ["order_id: int"]}},
             '[{"order_id": 1}]',
@@ -204,7 +206,7 @@ _JSON_ORDERS = {"schema": _ORDERS}
         (_JSON_ORDERS, '[{"order_id": 1, "total": 2}]', "[]", None),
         (_JSON_ORDERS, '[{"order_id": 1, "total": 2}]', "not json", None),
     ],
-    ids=["other-keys", "fixed-extra", "selection", "same-layout", "no-records", "unreadable"],
+    ids=["other-keys", "one-key-gone", "fixed-extra", "selection", "same-layout", "no-records", "unreadable"],
 )
 def test_json_records_are_checked_by_their_keys(
     blob_env: dict[str, Any], options: dict[str, Any], first: str, second: str, misfits: tuple[str, ...] | None
