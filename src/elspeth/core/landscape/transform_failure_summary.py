@@ -139,15 +139,8 @@ TRANSFORM_REASON_TEXT: Mapping[TransformErrorCategory, str] = {
 }
 
 
-INVALID_TRANSFORM_DETAILS = TransformFailureDetailsError("Invalid transform failure details in the audit record.")
+_INVALID_DETAILS = TransformFailureDetailsError("Invalid transform failure details in the audit record.")
 _INVALID_POSITION = TransformFailureDetailsError("Missing or invalid source position in the audit record.")
-
-
-def _recorded_reason(details_json: str | None) -> TransformErrorCategory | TransformFailureDetailsError:
-    try:
-        return cast(TransformErrorCategory, read_transform_verdict(details_json)["reason"])
-    except AuditIntegrityError:
-        return INVALID_TRANSFORM_DETAILS
 
 
 def read_transform_failures(
@@ -184,9 +177,10 @@ def read_transform_failures(
         if record.row_id is None or type(record.source_row_index) is not int or record.source_row_index < 0:
             errors[run_id] = _INVALID_POSITION
             continue
-        reason = _recorded_reason(record.error_details_json)
-        if isinstance(reason, TransformFailureDetailsError):
-            errors[run_id] = reason
+        try:
+            reason = cast(TransformErrorCategory, read_transform_verdict(record.error_details_json)["reason"])
+        except AuditIntegrityError:
+            errors[run_id] = _INVALID_DETAILS
             continue
         if not included:
             continue
