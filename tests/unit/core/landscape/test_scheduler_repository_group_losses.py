@@ -869,15 +869,15 @@ def test_release_check_grows_with_the_tokens_of_its_own_group_only(tmp_path: Pat
 
 _SETTLED_GROUP_COUNTS = (5, 50, 500)
 _SETTLED_CARRIER_WIDTHS = (2, 8)
-# measured: 2026-12-22, sqlite 3.46.1. VM steps at 5/50/500 groups: width 2 (20/200/2000
-# carrier frames) 3287/31997/319097; width 8 (110/1100/11000 frames) 9707/96197/961097.
-# Secants per added carrier frame: width 2 159.50 and 159.50; width 8 87.36 and 87.36.
-# The page returns one row for each group it tested, 43 to 48 steps a group more than
-# returning only the groups that owe work. The spread is between a width's two secants, so
-# per-group fixed cost cannot hide a steeper later interval. The per-frame cap is the
-# measured maximum, 164.35 at 5 groups of width 2, with 5% headroom.
+# measured: 2026-12-23, sqlite 3.46.1. VM steps at 5/50/500 groups: width 2 (20/200/2000
+# carrier frames) 3464/33479/333629; width 8 (110/1100/11000 frames) 9884/97679/975629.
+# Secants per added carrier frame: width 2 166.75 and 166.75; width 8 88.68 and 88.68.
+# Numbering the candidates, so that the last group of a full page can be told, costs 72
+# steps a group. The spread is between a width's two secants, so per-group fixed cost
+# cannot hide a steeper later interval. The per-frame cap is the measured maximum, 173.20
+# at 5 groups of width 2, with 5% headroom.
 _MAX_VM_STEP_SLOPE_SPREAD_PER_CARRIER_FRAME = 1.0
-_MAX_VM_STEPS_PER_CARRIER_FRAME = 173.0
+_MAX_VM_STEPS_PER_CARRIER_FRAME = 182.0
 
 _WIDTH_SERIES_GROUP_COUNT = 5
 _WIDTH_SERIES_CARRIER_WIDTHS = (2, 8, 32)
@@ -928,8 +928,8 @@ def _measure_page_query_frame_scaling(tmp_path: Path, points: Iterable[tuple[int
             assert "AS member_path" in delivery[0]
             with closing(sqlite3.connect(path)) as conn:
                 rows, steps = _replay_sqlite_read(conn, delivery)
-            # The page returns every group it tested. A null marks one that owes nothing.
-            assert [marker for _group_id, marker in rows] == [None] * group_count
+            # No group here owes work and none ends a full page, so nothing is returned.
+            assert rows == []
             samples.append(_PageFrameScalingSample(group_count, carrier_width, carrier_frames, len(captured), len(rows), steps))
     return samples
 

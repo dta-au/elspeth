@@ -726,6 +726,7 @@ def test_a_reclaimed_item_whose_recovery_no_claim_followed_is_refused(defect: st
         "recovery-before-its-claim",
         "claim-before-its-recovery",
         "attempts-renumbered",
+        "next-claim-changes-its-attempt",
         "next-claim-of-another-token",
         "next-claim-of-another-kind",
     ],
@@ -749,7 +750,7 @@ def test_a_reclaimed_item_whose_damaged_events_agree_with_each_other_is_refused(
     events = scheduler_events_table
     with setup.db.write_connection() as conn:
         order = conn.execute(select(events.c.seq, events.c.event_type).order_by(events.c.seq)).tuples().all()
-        enqueued, first, recovered, middle, recovered_again, _last, _failed = [seq for seq, _kind in order]
+        enqueued, first, recovered, middle, recovered_again, last, failed = [seq for seq, _kind in order]
         assert [kind for _seq, kind in order] == [
             "enqueue",
             "claim_ready",
@@ -789,9 +790,15 @@ def test_a_reclaimed_item_whose_damaged_events_agree_with_each_other_is_refused(
             change(recovered, to_attempt=7)
             change(middle, from_attempt=7, to_attempt=7)
             change(recovered_again, from_attempt=7)
+        elif damage == "next-claim-changes-its-attempt":
+            change(middle, to_attempt=7)
+            change(recovered_again, from_attempt=7, to_attempt=8)
+            for seq in (last, failed):
+                change(seq, from_attempt=8, to_attempt=8)
         else:
-            double(first)
-            change(middle, **({"token_id": other.token_id} if damage == "next-claim-of-another-token" else {"event_type": "lease_lost"}))
+            # The middle claim leaves the count together with its own recovery.
+            for seq in (middle, recovered_again):
+                change(seq, **({"token_id": other.token_id} if damage == "next-claim-of-another-token" else {"event_type": "lease_lost"}))
     with pytest.raises(AuditIntegrityError, match="Unproven follower retry"):
         _read(setup)
 

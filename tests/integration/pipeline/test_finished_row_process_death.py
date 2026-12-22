@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import multiprocessing
 import os
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -90,9 +91,7 @@ def _die_in_the_window(settings: str, path: str, cut: str) -> None:
             finished.append(kwargs["ref"].token_id)
         return outcome_id
 
-    def die_instead_of_closing(name: str) -> Any:
-        close = getattr(TokenSchedulerRepository, name)
-
+    def die_instead_of_closing(close: Callable[..., Any]) -> Callable[..., Any]:
         def closing(self: TokenSchedulerRepository, **kwargs: Any) -> Any:
             if finished:
                 os._exit(_DEATH_EXIT)
@@ -104,8 +103,8 @@ def _die_in_the_window(settings: str, path: str, cut: str) -> None:
     if path == _ENDS["violation"]:
         _break_the_declared_contract(patch)
     patch.setattr(DataFlowRepository, "record_token_outcome", record_then_die)
-    for name in ("mark_failed", "mark_terminal"):
-        patch.setattr(TokenSchedulerRepository, name, die_instead_of_closing(name))
+    for name, close in (("mark_failed", TokenSchedulerRepository.mark_failed), ("mark_terminal", TokenSchedulerRepository.mark_terminal)):
+        patch.setattr(TokenSchedulerRepository, name, die_instead_of_closing(close))
     app(["run", "-s", settings, "--execute"], standalone_mode=False)
     os._exit(0)
 

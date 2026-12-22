@@ -72,21 +72,32 @@ class _Stop:
     pipeline: str
     lost: frozenset[str]
     nodes: tuple[str, ...]
-    patched: tuple[type, str]
+    # The step after which a follower stops: its class, its name and the method itself.
+    patched: tuple[type, str, Callable[..., Any]]
     left: str
 
 
 STOPS: Mapping[str, _Stop] = {
-    "expansion-committed": _Stop(_EXPANDING, frozenset(), ("split",), (RowTokenRepository, "expand_token"), "owed"),
-    "fork-committed": _Stop(_FOUR_LEAVES, frozenset(), ("outer_fork",), (RowTokenRepository, "fork_token"), "owed"),
+    "expansion-committed": _Stop(
+        _EXPANDING, frozenset(), ("split",), (RowTokenRepository, "expand_token", RowTokenRepository.expand_token), "owed"
+    ),
+    "fork-committed": _Stop(
+        _FOUR_LEAVES, frozenset(), ("outer_fork",), (RowTokenRepository, "fork_token", RowTokenRepository.fork_token), "owed"
+    ),
     "loss-staged": _Stop(
         _FOUR_ROUTED_LEAVES,
         _ALL_LOST,
         ("mark_x1", "mark_x2", "mark_y1", "mark_y2"),
-        (RowProcessor, "_settle_member_losses"),
+        (RowProcessor, "_settle_member_losses", RowProcessor._settle_member_losses),
         "owed",
     ),
-    "row-finished": _Stop(_LINEAR, frozenset({"'x1'"}), ("mark_first",), (RowProcessor, "_process_single_token"), "finished"),
+    "row-finished": _Stop(
+        _LINEAR,
+        frozenset({"'x1'"}),
+        ("mark_first",),
+        (RowProcessor, "_process_single_token", RowProcessor._process_single_token),
+        "finished",
+    ),
 }
 # (rows, pieces of each expanded row, whether the bind budget is lowered so that the rows exceed it)
 SIZES: Mapping[str, tuple[int, int, bool]] = {"two-rows": (2, 2, False), "more-rows-than-one-statement-binds": (13, 2, True)}
@@ -161,7 +172,7 @@ def scenario_many_followers_stop_on_an_error(
     at_once = rows if len(stop.nodes) == 1 else len(stop.nodes)
     nodes = _node_ids(run, stop.nodes)
     intake = RowProcessor._run_barrier_intake_pass
-    owner, method = stop.patched
+    owner, name, step = stop.patched
     run_ids: set[str] = set()
     followers: list[str] = []
 
@@ -172,7 +183,7 @@ def scenario_many_followers_stop_on_an_error(
             return intake(processor, ctx)
         run_ids.add(ctx.run_id)
         with patch.context() as failing:
-            failing.setattr(owner, method, _then_fail(getattr(owner, method)))
+            failing.setattr(owner, name, _then_fail(step))
             for _ in range(at_once):
                 followers.append(f"follower-{len(followers)}")
                 with pytest.raises(_Cut):

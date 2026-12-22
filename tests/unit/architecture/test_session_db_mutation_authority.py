@@ -6597,12 +6597,14 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
     ),
     # The three peer queries read the scheduler journal under the same
     # shared-connection lock as the status checks. None exposes a connection.
+    # follower_results re-pinned: it also reads whether the failed item recorded
+    # the outcome itself; same acquisition, still one read-only SELECT.
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/read_model.py",
         "SchedulerReadModel.follower_results",
         "<non-session-write-connection>",
         "write_connection",
-        "054bb80f4b33e8ee",
+        "b15780bddc813036",
         1,
         None,
     ),
