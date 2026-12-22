@@ -584,8 +584,9 @@ def build_private_tool_evidence(
 
     No hash derived from an input or a credential is persisted beside a value
     that was redacted, summarised or left out. The arguments hash of
-    ``admission`` is kept only in a record that also holds the complete
-    arguments; every other record names the admission by its reference.
+    ``admission`` is kept in two places only: private evidence that also holds
+    the complete arguments, and the events of an ordinary proposal, whose own
+    row holds them. All other records name the admission by its reference.
     """
     arguments = _canonical_payload(arguments_canonical, tool_name=tool_name, additional_fields=additional_credential_fields)
     if error_category in {"wire_json_invalid", "wire_json_bounds", "canonicalization"}:
