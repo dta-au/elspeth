@@ -264,19 +264,32 @@ def test_the_echo_omits_review_status_and_the_component_read_has_it(tmp_path: Pa
     assert "its review rows omit `id` and `status`" in _skill("pipeline_capabilities")
 
 
+def test_every_literal_model_gets_its_own_review(tmp_path: Path) -> None:
+    """The server cannot see that the user named the slug, so the review is due either way."""
+    args = _structured_llm_args(tmp_path)
+    options = args["nodes"][0]["options"]
+    del options["deployment_name"], options["endpoint"]
+    options |= {"provider": "openrouter", "model": "openai/gpt-5-mini"}
+    candidate = _propose(args, tmp_path)
+    assert candidate.acceptable, candidate.result.validation.errors
+    pending = pending_execution_interpretation_sites(candidate.result.updated_state)
+    assert ("llm_model_choice", "llm_model_choice:classify") in {(site.kind.value, site.user_term) for site in pending}
+
+
 def test_skill_texts_state_the_tool_limits() -> None:
     composer, capabilities = _skill("pipeline_composer"), _skill("pipeline_capabilities")
     # Each line pairs with the behaviour test named beside it.
     for text, taught in (
         # test_interpretation_events_service.py: opted-out reviews resolve without a card.
         (composer, "unless they turned review off for this session; a prompt held in a file needs their approval even then"),
-        # test_authoring_document_unavailable_caveat.py
+        # test_authoring_reconciliation.py::test_named_blob_source_reports_round_trip_unavailable
         (composer, "(`round_trip_unavailable`): read the step by its id instead"),
         # test_explicit_approval_containment.py: "can no longer be accepted"
         (composer, "accepting is refused: ask the user to reject it"),
+        # test_request_interpretation_review_tool.py: accepts a named source component.
         (composer, 'or `"source:<name>"` for a named source'),
         (composer, 'use `on_miss: "null"` (that string; a bare `null` means unset'),
-        # test_model_choice_review.py: a row is staged for every literal model.
+        # test_every_literal_model_gets_its_own_review, above.
         (composer, "Call for every `options.model`, including a slug the user named."),
         # test_bounded_state_inspection_large_validation.py
         (capabilities, "(`inspection_response_too_large`) when diagnostics fill the response"),
