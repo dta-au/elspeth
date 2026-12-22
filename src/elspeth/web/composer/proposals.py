@@ -22,6 +22,10 @@ class ToolProposalSummary:
     def __post_init__(self) -> None:
         freeze_fields(self, "affects", "arguments_redacted_json")
 
+    def with_notes(self, notes: tuple[str, ...]) -> ToolProposalSummary:
+        """State what the preview left unchecked, for the planner and whoever approves the call."""
+        return replace(self, summary=" ".join((self.summary, *notes))) if notes else self
+
 
 def _plural(count: int, singular: str) -> str:
     return f"{count} {singular}" if count == 1 else f"{count} {singular}s"
@@ -35,18 +39,6 @@ def _string_argument(arguments: Mapping[str, Any], key: str) -> str | None:
 
 
 def build_tool_proposal_summary(
-    *,
-    tool_name: str,
-    arguments: Mapping[str, Any],
-    redacted_arguments: Mapping[str, Any],
-    notes: tuple[str, ...] = (),
-) -> ToolProposalSummary:
-    """Describe a proposed call, then state the notes its preview left for whoever approves it."""
-    described = _describe_tool_call(tool_name=tool_name, arguments=arguments, redacted_arguments=redacted_arguments)
-    return replace(described, summary=" ".join((described.summary, *notes))) if notes else described
-
-
-def _describe_tool_call(
     *,
     tool_name: str,
     arguments: Mapping[str, Any],

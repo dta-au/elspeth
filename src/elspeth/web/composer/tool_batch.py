@@ -2395,8 +2395,7 @@ async def run_tool_batch(
                     tool_name=tool_name,
                     arguments=arguments,
                     redacted_arguments=proposal_redacted_arguments,
-                    notes=approval_notes,
-                )
+                ).with_notes(approval_notes)
                 try:
                     if tool_name == "set_pipeline":
                         proposal_base = (
