@@ -28,7 +28,8 @@ Design invariants enforced here:
 
 - **BUSY = liveness-unknown** — a heartbeat ``OperationalError`` whose DBAPI
   evidence is SQLite write-lock contention or PostgreSQL lock/deadlock
-  SQLSTATE (``_is_lock_contention``), or a
+  SQLSTATE (``_is_lock_contention``), a ``SQLiteBeginBusy`` (how a refused
+  write lock arrives from a SQLCipher Landscape), or a
   rolled-back lease deadline rejection (``LeaseDeadlineExpiredError``), is
   logged at DEBUG and counted toward the ``heartbeat_degraded`` threshold
   ``k``; the thread never sets the latch on either. An ``OperationalError``
@@ -78,6 +79,7 @@ from elspeth.contracts.coordination import (
     WorkerMembershipToken,
 )
 from elspeth.contracts.errors import RunWorkerEvictedError
+from elspeth.core.landscape.database import SQLiteBeginBusy
 from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
 
 __all__ = ["RunHeartbeatThread"]
@@ -406,8 +408,10 @@ class RunHeartbeatThread:
            exception for ``check_and_raise()`` to re-raise at the next drain
            boundary (fail closed); never raises on this thread's stack.
         4. Lock contention ``OperationalError`` (``_is_lock_contention``:
-           SQLite lock contention or PostgreSQL lock timeout) → liveness-unknown;
-           DEBUG log, count toward degraded threshold, continue.
+           SQLite lock contention or PostgreSQL lock timeout) or
+           ``SQLiteBeginBusy`` (the same refusal from SQLCipher) →
+           liveness-unknown; DEBUG log, count toward degraded threshold,
+           continue.
         5. Any other ``OperationalError`` (unable to open the database file,
            disk I/O error, readonly database) → an audit-store failure with no
            liveness evidence: latch it for the drain thread and log it.
@@ -478,7 +482,7 @@ class RunHeartbeatThread:
                 self._token.run_id,
                 exc_info=exc,
             )
-        except (OperationalError, LeaseDeadlineExpiredError) as exc:
+        except (OperationalError, SQLiteBeginBusy, LeaseDeadlineExpiredError) as exc:
             if isinstance(exc, OperationalError) and not _is_lock_contention(exc):
                 # NOT contention: an operational failure of the audit store
                 # itself (unable to open the database file, disk I/O error, a
@@ -525,8 +529,9 @@ class RunHeartbeatThread:
 
         ``record_heartbeat_degraded`` delegates to the repository's
         best-effort recorder, which already catches every ``SQLAlchemyError``
-        and reports it as the declared ``LOST_TO_DB_FAULT`` result, so audit
-        -store unavailability never reaches this frame. Anything that does
+        and a busy SQLCipher BEGIN (``SQLiteBeginBusy``) and reports it as the
+        declared ``LOST_TO_DB_FAULT`` result, so a store that is busy or
+        refuses the write never reaches this frame. Anything that does
         reach it is a breach of that owned contract rather than a DB
         availability event, and is latched for ``check_and_raise`` at the next
         drain boundary. Raising on this stack instead would kill the beat

@@ -11,7 +11,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from elspeth.core.landscape.errors import LandscapeRecordError
 
 
-def _safe_database_error_message(*, operation: str, action: str, exc: SQLAlchemyError, context: str = "") -> str:
+def _safe_database_error_message(*, operation: str, action: str, exc: Exception, context: str = "") -> str:
     detail = f" ({context})" if context else ""
     return f"{operation} failed{detail} — database rejected audit {action}: {type(exc).__name__}"
 

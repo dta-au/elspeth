@@ -94,6 +94,7 @@ from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.core.canonical import canonical_json
 from elspeth.core.landscape.database import (
     WRITE_INTENT_OPTION,
+    SQLiteBeginBusy,
     Tier1Engine,
     _maybe_serialize_shared_connection,
     begin_write,
@@ -544,7 +545,8 @@ def _record_best_effort_event(
     on the ``record_heartbeat_degraded`` path it would crash the heartbeat thread
     before it latches coordination-lost. So every DB-layer write fault is recorded
     (logged) and surfaced as the declared ``LOST_TO_DB_FAULT`` result instead of
-    raising. Transient write contention ("database is locked") logs at WARNING;
+    raising. Transient write contention ("database is locked", or
+    ``SQLiteBeginBusy`` from a SQLCipher Landscape) logs at WARNING;
     any other DB fault (FK miss on a vanished run, ``event_id`` dedup collision,
     real corruption) logs at ERROR so it stays visible and alarmable without
     crashing the leader. Non-DB faults (e.g. a ``canonical_json`` ``TypeError``)
@@ -567,8 +569,8 @@ def _record_best_effort_event(
                 recorded_at=recorded_at,
                 context=context,
             )
-    except (SQLAlchemyError, PayloadContentionError, PayloadDeadlineError) as exc:
-        busy = isinstance(exc, (PayloadContentionError, PayloadDeadlineError)) or _is_database_locked(exc)
+    except (SQLAlchemyError, SQLiteBeginBusy, PayloadContentionError, PayloadDeadlineError) as exc:
+        busy = isinstance(exc, (SQLiteBeginBusy, PayloadContentionError, PayloadDeadlineError)) or _is_database_locked(exc)
         level = logging.WARNING if busy else logging.ERROR
         logger.log(
             level,
