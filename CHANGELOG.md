@@ -565,7 +565,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   trace a missing field to the step that creates it, to update readers of a nested merge when branches move, to compare
   a numeric gate condition with a value, to use a query's own variable names, and to resend a rejected new component
   instead of patching it. Guidance that a pipeline proposal can receive names a tool outside the planner's palette only
-  where it says so; one multi-query repair still names `patch_node_options`.
+  where it says so, and the LLM step's own option refusals no longer show an edit-tool call.
+- `file_inject`: the option help, refusals and documentation now write the null miss policy as `on_miss: "null"`. A bare
+  YAML or JSON `null` means unset, which fails the row. The policy itself is unchanged.
 - Composer: rebinding a source to another file keeps its configured options when the call omits them and the source
   plugin is unchanged, and the result names the kept options. Options sent with the call replace all of them.
 - Composer: a pipeline proposal with an unknown node type, a reserved or invalid name, or a name shared between

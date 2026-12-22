@@ -132,7 +132,7 @@ class TestLLMConfigBase:
             )
 
     def test_missing_required_input_fields_error_names_composer_options_repair(self) -> None:
-        """Runtime preflight errors must name the composer patch location."""
+        """The refusal names the option to set and its value, without a tool the reader may not have."""
         with pytest.raises(ValidationError) as exc_info:
             LLMConfig(
                 provider="openrouter",
@@ -143,8 +143,7 @@ class TestLLMConfigBase:
 
         message = str(exc_info.value)
         assert "options.required_input_fields" in message
-        assert "patch_node_options" in message
-        assert '"patch": {"required_input_fields": ["content", "url"]}' in message
+        assert 'set options.required_input_fields=["content", "url"] on the llm node' in message
 
     def test_dynamic_row_item_access_requires_explicit_opt_out(self) -> None:
         """Dynamic row[expr] access must not look like a no-row-field prompt."""
@@ -1412,7 +1411,7 @@ class TestRequiredInputFieldsAppearInTemplate:
         assert config.queries is not None
 
     def test_error_message_names_composer_repair_path(self) -> None:
-        """The error must point the composer at patch_node_options to repair."""
+        """The refusal names the option to change and the reference it must hold."""
         with pytest.raises(ValidationError) as exc_info:
             LLMConfig(
                 provider="openrouter",
@@ -1423,9 +1422,7 @@ class TestRequiredInputFieldsAppearInTemplate:
             )
 
         message = str(exc_info.value)
-        assert "patch_node_options" in message
-        assert '"prompt_template"' in message
-        assert "{{ row.page_body }}" in message
+        assert "set options.prompt_template on the llm node to a template that includes {{ row.page_body }}" in message
 
 
 class TestLLMConfigResponseFieldValidation:

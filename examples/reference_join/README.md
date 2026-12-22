@@ -87,7 +87,7 @@ the first failing lookup stops processing. Closed source schemas reject
 unavailable external keys at validation; an observed source checks their
 presence for each row at execution.
 
-`on_miss: null` produces a null output, but null is an invalid key if a later
+`on_miss: "null"` produces a null output, but null is an invalid key if a later
 lookup consumes it. That consumer fails with `invalid_input`, even with its
 own null/default policy. A configured default string is looked up normally;
 if the string is absent from the next table, that lookup uses its own miss

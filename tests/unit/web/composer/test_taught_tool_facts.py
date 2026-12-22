@@ -6,6 +6,7 @@ that promises something else fails.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import replace
@@ -16,13 +17,14 @@ from typing import Any
 import pytest
 
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.plugins.transforms.file_inject import FileInjectConfig
+from elspeth.plugins.transforms.file_inject import FileInject, FileInjectConfig
 from elspeth.web.composer import skills
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools import ToolResult, get_tool_definitions
 from elspeth.web.composer.tools.generation import explain_validation_code
 from elspeth.web.composer.tools.sources import _REBIND_OPTIONS_NOTE
 from elspeth.web.dependencies import create_catalog_service
+from elspeth.web.execution._validation_materialization import FileInjectContentRefusal
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
     VAGUE_TERM_QUERY_OVERRIDE_REPAIR,
@@ -315,8 +317,15 @@ def test_a_missed_file_needs_the_quoted_null() -> None:
     assert policy("null") == "null"
     assert policy(None) == "fail"
     guidance = explain_validation_code("file_inject_content_not_uploaded")
-    assert guidance is not None
-    assert 'on_miss: "null" (that string)' in guidance[1]
+    assistance = FileInject.get_agent_assistance(issue_code=None)
+    on_miss = FileInjectConfig.model_fields["on_miss"].description
+    assert guidance is not None and assistance is not None and on_miss is not None
+    default_content = FileInjectContentRefusal(node_name="attach", option_path="default_content", cause="default_content")
+    hints = [hint.text for hint in assistance.composer_hints if "on_miss" in hint.text]
+    assert len(hints) == 2
+    for text in (guidance[1], on_miss, default_content.repair, default_content.repair_for_person, *hints):
+        assert '"null" (that string' in text
+        assert not re.search(r"(on_miss:?|[Uu]se) null\b", text), text
 
 
 # --- rejected new components --------------------------------------------------------------------

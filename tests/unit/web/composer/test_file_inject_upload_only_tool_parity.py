@@ -619,7 +619,7 @@ def test_non_inline_marker_is_not_an_upload(blob_env: dict[str, Any], tool: str)
 
 def _assert_steers_away_from_default_content(message: str) -> None:
     assert "default_content is not accepted in the composer" in message
-    assert message.endswith("Use on_miss: null or on_miss: fail and handle the miss downstream.")
+    assert message.endswith('Use on_miss: "null" (that string) or on_miss: "fail" and handle the miss downstream.')
     # In mode select a miss names no entry, so an extra files entry is not a fallback.
     assert "files entry" not in message
     assert "dta-au/elspeth#361" not in message
@@ -643,7 +643,7 @@ def test_default_content_refused_for_file_inject(blob_env: dict[str, Any], tool:
     _assert_steers_away_from_default_content(message)
     assert "fallback wording" not in message
 
-    # The same node with on_miss: null is the path that works.
+    # The same node with on_miss: "null" is the path that works.
     repaired, _state_before, node_id = _run(tool, _options(uploaded, on_miss="null"), blob_env)
     _assert_uploaded_marker_stored(repaired, node_id, uploaded)
 

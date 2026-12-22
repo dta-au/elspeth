@@ -6,9 +6,12 @@ import re
 from collections.abc import Iterable
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
+from pydantic import ValidationError
 
+from elspeth.plugins.transforms.llm.base import LLMConfig
 from elspeth.web.composer.pipeline_planner import _PLANNER_DECLARED_TOOL_NAMES, _allowlisted_candidate_feedback
 from elspeth.web.composer.tools import build_set_pipeline_candidate, generation, get_tool_definitions
 from elspeth.web.composer.tools._common import ToolResult
@@ -129,7 +132,7 @@ def test_absent_tool_check_controls() -> None:
 def test_guidance_a_proposal_can_receive_names_only_offered_tools(code: str) -> None:
     guidance = explain_validation_code(code)
     assert guidance is not None
-    assert not _absent_tools(" ".join(guidance)) - KNOWN_ABSENT.get(code, frozenset())
+    assert not _absent_tools(" ".join(guidance))
 
 
 def test_message_matched_guidance_names_only_offered_tools() -> None:
@@ -137,5 +140,24 @@ def test_message_matched_guidance_names_only_offered_tools() -> None:
         assert not _absent_tools(f"{explanation} {fix}"), pattern
 
 
-# The text belongs to the LLM plugin, which also ends its own refusal with it.
-KNOWN_ABSENT = {"query_input_columns_undeclared": frozenset({"patch_node_options"})}
+@pytest.mark.parametrize(
+    ("options", "refusal"),
+    [
+        ({"prompt_template": "Rate {{ row.text }}"}, "options.required_input_fields is not declared"),
+        ({"prompt_template": "Rate this", "required_input_fields": ["text"]}, "never reads 'row'"),
+        (
+            {
+                "prompt_template": "Rate the text",
+                "required_input_fields": ["text"],
+                "queries": {"tone": {"input_fields": {"body": "other"}, "template": "Rate {{ row.body }}"}},
+            },
+            "send the full list",
+        ),
+    ],
+    ids=["undeclared", "unread", "query-column"],
+)
+def test_llm_option_refusals_name_only_offered_tools(options: dict[str, Any], refusal: str) -> None:
+    with pytest.raises(ValidationError) as refused:
+        LLMConfig.model_validate({"provider": "openrouter", "model": "m", "schema": {"mode": "observed"}, **options})
+    assert refusal in str(refused.value)
+    assert not _absent_tools(str(refused.value))

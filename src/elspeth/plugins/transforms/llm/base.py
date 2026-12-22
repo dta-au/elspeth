@@ -101,7 +101,7 @@ MULTI_QUERY_UNDECLARED_COLUMNS_REMEDY: Final[str] = (
     "reference at a column the node already declares — those are the only two ways a query reads the row, and "
     "the query's own 'row.<variable>' names need no declaration. Add a column to options.required_input_fields "
     "ONLY if the upstream producer guarantees that exact name (declare the parenthesised form where one is shown; "
-    "a bracket literal is not a legal declaration entry), and send the full list: patch_node_options replaces the "
+    "a bracket literal is not a legal declaration entry), and send the full list: a patch replaces the "
     "option's value, it does not append. Do not empty required_input_fields to silence this: [] withdraws the "
     "contract for every column the node reads."
 )
@@ -974,9 +974,7 @@ class LLMConfig(TransformDataConfig):
                     "You must explicitly declare field requirements inside the LLM node options:\n"
                     f"  options.required_input_fields: {required_fields_json}  # Require these fields\n"
                     "  options.required_input_fields: []                    # Intentional whole-row or computed-key access; field-scoped shields cannot credit it\n\n"
-                    "Composer repair examples:\n"
-                    f'  patch_node_options({{"node_id": "<node_id>", "patch": {{"required_input_fields": {required_fields_json}}}}})\n'
-                    f"  set_pipeline/upsert_node: include options.required_input_fields={required_fields_json} on the llm node.\n\n"
+                    f"Composer repair: set options.required_input_fields={required_fields_json} on the llm node.\n\n"
                     "List the static row fields the template reads by their carried names. "
                     "This explicit declaration enables DAG validation to catch missing fields at config time."
                 )
@@ -1032,9 +1030,7 @@ class LLMConfig(TransformDataConfig):
             "  (b) If every row is meant to receive the same prompt, remove "
             "options.required_input_fields: a template that reads no row field "
             "needs no declaration.\n\n"
-            "Composer repair example:\n"
-            f'  patch_node_options({{"node_id": "<node_id>", "patch": '
-            f'{{"prompt_template": "<...includes {example_interpolations}...>"}}}})\n\n'
+            f"Composer repair: set options.prompt_template on the llm node to a template that includes {example_interpolations}.\n\n"
             f"Declared fields: {declared_json}."
         )
 
