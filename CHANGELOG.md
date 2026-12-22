@@ -762,6 +762,19 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   "lineage journal/table divergence", because the row union removes the fork frame from the rows it releases.
 - The MCP outcome analysis counts a token as non-terminal only while it has no completed outcome.
   `non_terminal_tokens` counted one for every hold of an aggregation, also for rows that had finished.
+- A run no longer fails when one output receives rows with more than 257 different error messages. Rows sent to an
+  output by `on_validation_failure` or by a transform's `on_error` were written one group per distinct error message.
+  The run ended at the 258th group with "sink effect predecessor chain is cyclic or exceeds 256 effects" and exit
+  code 4. The first 257 rows were in the output and the others stayed pending. A message that names a line number or a
+  position is different for every row, so 258 CSV lines with a wrong field count were enough. 0.8.20 fails in the
+  same way. The rows of one output are now written together. Each row keeps its own error reference in the audit
+  trail. Writing 300 such rows took about six minutes before the run failed and takes under one minute now. Within
+  one route the rows are now in source order in the output; they were in the order of their error references. Rows
+  that reach one output by different routes, for example source rejects and transform errors, are still written route
+  by route. A run of this release line that failed with that error can be resumed with `elspeth resume`: it writes
+  the pending rows once and leaves the rows already in the output as they are. A run that failed on 0.8.20 cannot be
+  resumed with this release; start a new run. The length of an output's chain of writes is no longer limited, so
+  repeated resumes of one run cannot reach that error either.
 
 ### Dependencies
 
