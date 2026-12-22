@@ -33,7 +33,7 @@ class RunResult:
     rows_coalesce_failed: int = 0  # Coalesce failures (quorum_not_met, incomplete_branches)
     collector_groups_failed: int = 0  # Structural collector-group verdicts, not failed rows
     rows_expanded: int = 0  # Deaggregation parent tokens
-    rows_buffered: int = 0  # Passthrough mode buffered tokens
+    rows_buffered: int = 0  # Holds, not rows: one per acceptance into an aggregation, so a row held twice counts twice
     rows_diverted: int = 0  # Rows diverted to failsink during sink write
     routed_destinations: Mapping[str, int] = field(default_factory=lambda: MappingProxyType({}))
 

@@ -829,6 +829,8 @@ def get_outcome_analysis(db: LandscapeDB, factory: AnalyzerRepositories, run_id:
             or 0
         )
 
+        token_count = conn.execute(select(func.count()).select_from(tokens_table).where(tokens_table.c.run_id == run_id)).scalar() or 0
+
     outcomes = [
         {
             "outcome": row.outcome,
@@ -842,7 +844,11 @@ def get_outcome_analysis(db: LandscapeDB, factory: AnalyzerRepositories, run_id:
     sinks = {row.sink_name: row.count for row in sink_rows}
 
     terminal_count = sum(o["count"] for o in outcomes if o["completed"])
-    non_terminal_count = sum(o["count"] for o in outcomes if not o["completed"])
+    # A token has at most one completed outcome, and a token with one is
+    # terminal whatever earlier rows it carries: an aggregation records a
+    # non-completed BUFFERED row each time it holds a token, and those rows
+    # stay after the token finishes.
+    non_terminal_count = token_count - terminal_count
 
     return {
         "run_id": run_id,

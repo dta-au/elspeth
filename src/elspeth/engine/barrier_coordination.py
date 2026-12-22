@@ -3092,7 +3092,9 @@ class BarrierRecoveryCoordinator:
         first_token_id: str | None = None
         first_outcome_batch_id: str | None = None
         for item in node_items:
-            live_buffered = self._barrier_restore_reads.list_live_buffered_outcomes(TokenRef(token_id=item.token_id, run_id=self._run_id))
+            live_buffered = self._barrier_restore_reads.list_live_buffered_outcomes(
+                TokenRef(token_id=item.token_id, run_id=self._run_id), aggregation_node_id=str(node_id)
+            )
             if len(live_buffered) > 1:
                 # ADR-030 §C.4 row 6a / §E.4: token_outcomes has no non-terminal
                 # uniqueness; >1 live BUFFERED rows means a deposed leader's
