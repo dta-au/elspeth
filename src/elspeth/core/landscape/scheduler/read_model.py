@@ -48,18 +48,28 @@ _FINISHED_BY_PAIR = MappingProxyType(
 )
 
 
-def _only_claim_since_undecided(disposition: FromClause, claimed_by: FromClause) -> ColumnElement[bool]:
-    """Whether no other claim of the token can have recorded its outcome.
+def _recorded_by_the_item(disposition: FromClause, claimed_by: FromClause) -> ColumnElement[bool]:
+    """Whether the claim ``claimed_by`` of ``disposition``, or a lost claim of the same item, recorded the token's outcome.
 
     An outcome does not name its claim, and only a claim's holder can record
     a finished row's outcome. A hold at a barrier and a return to the queue on
     resume both prove that the token was undecided at that point. Every claim
     after the last such event, or after the token's start, could have recorded
-    the outcome, so the claim ``claimed_by`` of ``disposition`` must be the only one.
+    the outcome.
+
+    The re-claim of a lost item closes it with the outcome the lost claim
+    recorded, and that close is the item's one result. An error in place of the
+    close leaves the same evidence. Each other claim must therefore lead to the
+    next claim of the item through its own ``recover_expired_lease`` event, which
+    ended its right to write, and each such event must belong to one of them.
     """
-    e, claim = disposition.c, claimed_by.c
     undecided = scheduler_events_table.alias("follower_undecided")
     other = scheduler_events_table.alias("follower_other_claim")
+    recovery = scheduler_events_table.alias("follower_recovery")
+    following = scheduler_events_table.alias("follower_next_claim")
+    recoverer = run_workers_table.alias("follower_recoverer")
+    e, claim, o, x, n = disposition.c, claimed_by.c, other.c, recovery.c, following.c
+    claimed, recovered = SchedulerEventType.CLAIM_READY.value, SchedulerEventType.RECOVER_EXPIRED_LEASE.value
     last_undecided = (
         select(func.coalesce(func.max(undecided.c.seq), 0))
         .where(
@@ -70,16 +80,64 @@ def _only_claim_since_undecided(disposition: FromClause, claimed_by: FromClause)
         )
         .scalar_subquery()
     )
-    return (
-        ~select(other.c.seq)
+
+    def count_since_undecided(event_type: str) -> ColumnElement[int]:
+        found = scheduler_events_table.alias(f"follower_{event_type}")
+        return (
+            select(func.count())
+            .select_from(found)
+            .where(
+                found.c.run_id == e.run_id,
+                found.c.token_id == e.token_id,
+                found.c.event_type == event_type,
+                found.c.seq > last_undecided,
+            )
+            .scalar_subquery()
+        )
+
+    leads_to_the_next_claim = (
+        select(x.seq)
+        .select_from(
+            recovery.join(following, and_(n.run_id == x.run_id, n.work_item_id == x.work_item_id)).join(
+                recoverer, and_(recoverer.c.run_id == x.run_id, recoverer.c.worker_id == x.caller_owner)
+            )
+        )
         .where(
-            other.c.run_id == e.run_id,
-            other.c.token_id == e.token_id,
-            other.c.event_type == SchedulerEventType.CLAIM_READY.value,
-            other.c.seq != claim.seq,
-            other.c.seq > last_undecided,
+            x.run_id == o.run_id,
+            x.token_id == o.token_id,
+            x.node_id.is_not_distinct_from(o.node_id),
+            x.event_type == recovered,
+            x.seq > o.seq,
+            x.context_json == '{"previous_work_item_id":"' + o.work_item_id + '"}',
+            x.from_status == TokenWorkStatus.LEASED.value,
+            x.to_status == TokenWorkStatus.READY.value,
+            x.from_lease_owner == o.to_lease_owner,
+            x.to_lease_owner.is_(None),
+            x.to_lease_expires_at.is_(None),
+            x.from_attempt == o.to_attempt,
+            x.to_attempt == o.to_attempt + 1,
+            recoverer.c.role == "leader",
+            n.token_id == x.token_id,
+            n.node_id.is_not_distinct_from(x.node_id),
+            n.event_type == claimed,
+            n.seq > x.seq,
+            n.from_attempt == x.to_attempt,
+            n.to_attempt == x.to_attempt,
         )
         .exists()
+    )
+    return and_(
+        count_since_undecided(claimed) == count_since_undecided(recovered) + 1,
+        ~select(o.seq)
+        .where(
+            o.run_id == e.run_id,
+            o.token_id == e.token_id,
+            o.event_type == claimed,
+            o.seq != claim.seq,
+            o.seq > last_undecided,
+            ~leads_to_the_next_claim,
+        )
+        .exists(),
     )
 
 
@@ -319,7 +377,7 @@ class SchedulerReadModel:
         The disposition carries what the follower actually returned. Its
         prior claim proves ownership. A completed token outcome is independent
         evidence to check. It is the source of an increment in one case only:
-        an error ended the claim after it recorded the outcome and before its
+        an error ended the claim after the row was finished and before its
         disposition, which then carries nothing. Leader-handled sinks and
         barrier holds use different transition types.
         """
@@ -358,7 +416,7 @@ class SchedulerReadModel:
                             r.work_item_id.is_(None),
                             outcomes.outcome.is_not(None),
                         ),
-                        _only_claim_since_undecided(events, claims),
+                        _recorded_by_the_item(events, claims),
                     ),
                     else_=False,
                 ).label("own_outcome"),
@@ -430,7 +488,7 @@ class SchedulerReadModel:
                 previous_seq = row.seq
                 if row.context_json == "{}" and row.event_type == SchedulerEventType.MARK_FAILED:
                     # An exception decided nothing, or left a parent whose
-                    # children have no work items, or came after the claim had
+                    # children have no work items, or came after the item had
                     # finished its row. Any other outcome belongs to a
                     # different attempt, only after a proven leader requeue.
                     if row.to_status != TokenWorkStatus.FAILED:

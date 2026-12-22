@@ -9,18 +9,18 @@ from datetime import UTC, datetime
 from typing import Any
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import and_, select
 
 from elspeth.contracts import RowResult, TokenInfo
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.coordination import WorkerMembershipToken
 from elspeth.contracts.enums import TerminalOutcome, TerminalPath
-from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError
+from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError, SchedulerLeaseLostError
 from elspeth.contracts.scheduler import FINISHED_IN_CLAIM_PAIRS, BarrierEmission, FollowerResultFact, TokenWorkItem
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.core.landscape.schema import group_losses_table, scheduler_events_table, token_outcomes_table, token_work_items_table
 from elspeth.engine.scheduler_drain import follower_result_fact
-from tests.fixtures.landscape import RecorderSetup, leader_coordination_token, make_recorder_with_run, register_test_node
+from tests.fixtures.landscape import RecorderSetup, expire_lease, leader_coordination_token, make_recorder_with_run, register_test_node
 from tests.unit.core.landscape.test_scheduler_repository_group_losses import _capture_sqlite_reads, _replay_sqlite_read
 
 
@@ -416,6 +416,118 @@ def test_a_hold_after_the_failed_claim_does_not_prove_that_the_claim_wrote_the_o
         row_payload_json=decided.row_payload_json,
         expected_lease_owner=member.worker_id,
     )
+    with pytest.raises(AuditIntegrityError, match="Unproven follower retry"):
+        _read(setup)
+
+
+def _reclaim(setup: RecorderSetup, member: WorkerMembershipToken, claim: TokenWorkItem) -> TokenWorkItem:
+    """Recover the expired lease of ``claim`` and claim the same item again."""
+    expire_lease(setup.db.engine, claim.work_item_id, seconds_ago=10_000)
+    seat = leader_coordination_token(setup.factory, setup.run_id)
+    assert setup.factory.scheduler.recover_expired_leases(coordination_token=seat, stall_budget_seconds=0) == 1
+    again = _claim_again(setup, member)
+    assert (again.token_id, again.node_id, again.attempt) == (claim.token_id, claim.node_id, claim.attempt + 1)
+    return again
+
+
+@pytest.mark.parametrize(("recoveries", "written_by"), [(1, 1), (1, 2), (2, 1), (2, 2), (2, 3)])
+def test_an_error_on_a_reclaimed_item_counts_its_outcome_once(recoveries: int, written_by: int) -> None:
+    """Whichever claim of the item recorded the outcome, the item's last claim is its one disposition."""
+    setup, member, claim, _ = _claim()
+    for attempt in range(1, recoveries + 2):
+        if attempt > 1:
+            claim = _reclaim(setup, member, claim)
+        if attempt == written_by:
+            _finish(setup, member, claim)
+    _fail(setup, member, claim)
+    assert _read(setup) == (_DROPPED,)
+
+
+def test_a_claim_cannot_record_an_outcome_after_its_lease_was_recovered() -> None:
+    """The reader accepts the outcome of a reclaimed item because only one claim at a time can write it."""
+    setup, member, lost, _ = _claim()
+    current = _reclaim(setup, member, lost)
+    with pytest.raises(SchedulerLeaseLostError):
+        _finish(setup, member, lost)
+    with setup.db.connection() as conn:
+        assert conn.execute(select(token_outcomes_table)).all() == []
+    _finish(setup, member, current)
+
+
+_RECOVERY_DAMAGE: dict[str, dict[str, object]] = {
+    "previous-item": {"context_json": '{"previous_work_item_id":"other"}'},
+    "next-item": {"work_item_id": "other"},
+    "from-attempt": {"from_attempt": 7},
+    "to-attempt": {"to_attempt": 7},
+    "lost-owner": {"from_lease_owner": "unknown"},
+    "new-owner": {"to_lease_owner": "peer"},
+    "deadline": {"to_lease_expires_at": datetime(2026, 1, 1, tzinfo=UTC)},
+    "recovered-by-a-follower": {"caller_owner": "peer"},
+    "from-status": {"from_status": "blocked"},
+    "to-status": {"to_status": "blocked"},
+    "node": {"node_id": None},
+    "event": {"event_type": "lease_lost"},
+}
+_CLAIM_DAMAGE: dict[str, dict[str, object]] = {
+    "middle-claim-item": {"work_item_id": "other"},
+    "middle-claim-attempt": {"from_attempt": 7, "to_attempt": 7},
+    "middle-claim-from-attempt": {"from_attempt": 7},
+    "middle-claim-node": {"node_id": None},
+}
+
+
+@pytest.mark.parametrize("link", [0, 1], ids=["first-recovery", "second-recovery"])
+@pytest.mark.parametrize("defect", ["missing", "doubled", *_RECOVERY_DAMAGE])
+def test_a_reclaimed_item_with_a_damaged_recovery_is_refused(defect: str, link: int) -> None:
+    setup, member, claim, _ = _claim()
+    _finish(setup, member, claim)
+    for _ in range(2):
+        claim = _reclaim(setup, member, claim)
+    _fail(setup, member, claim)
+    assert _read(setup) == (_DROPPED,)
+    events = scheduler_events_table
+    with setup.db.write_connection() as conn:
+        seqs = (
+            conn.execute(select(events.c.seq).where(events.c.event_type == "recover_expired_lease").order_by(events.c.seq)).scalars().all()
+        )
+        assert len(seqs) == 2
+        chosen = events.c.seq == seqs[link]
+        if defect == "missing":
+            assert conn.execute(events.delete().where(chosen)).rowcount == 1
+        elif defect == "doubled":
+            image = dict(conn.execute(select(events).where(chosen)).mappings().one())
+            del image["seq"]
+            conn.execute(events.insert().values(**image))
+        else:
+            assert conn.execute(events.update().where(chosen).values(**_RECOVERY_DAMAGE[defect])).rowcount == 1
+    with pytest.raises(AuditIntegrityError, match="Unproven follower retry"):
+        _read(setup)
+
+
+@pytest.mark.parametrize("defect", ["missing", *_CLAIM_DAMAGE])
+def test_a_reclaimed_item_whose_recovery_no_claim_followed_is_refused(defect: str) -> None:
+    setup, member, claim, _ = _claim()
+    _finish(setup, member, claim)
+    middle = claim = _reclaim(setup, member, claim)
+    claim = _reclaim(setup, member, claim)
+    _fail(setup, member, claim)
+    assert _read(setup) == (_DROPPED,)
+    events = scheduler_events_table
+    chosen = and_(events.c.event_type == "claim_ready", events.c.work_item_id == middle.work_item_id)
+    with setup.db.write_connection() as conn:
+        change = events.delete() if defect == "missing" else events.update().values(**_CLAIM_DAMAGE[defect])
+        assert conn.execute(change.where(chosen)).rowcount == 1
+    with pytest.raises(AuditIntegrityError, match="Unproven follower retry"):
+        _read(setup)
+
+
+def test_an_outcome_from_another_work_item_is_refused_after_a_recovery_too() -> None:
+    setup, member, claim, _ = _claim()
+    _enqueue_elsewhere(setup, claim)
+    decided = _claim_again(setup, member)
+    _finish(setup, member, decided)
+    claim = _reclaim(setup, member, claim)
+    _fail(setup, member, claim)
     with pytest.raises(AuditIntegrityError, match="Unproven follower retry"):
         _read(setup)
 

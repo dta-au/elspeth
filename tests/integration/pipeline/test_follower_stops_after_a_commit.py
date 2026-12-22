@@ -18,19 +18,22 @@ from typing import Any
 import pytest
 from sqlalchemy import select
 
-from elspeth.contracts import RowResult
-from elspeth.contracts.enums import RunStatus
+from elspeth.contracts import PipelineRow, RowResult
+from elspeth.contracts.contexts import TransformContext
+from elspeth.contracts.enums import RunStatus, TerminalOutcome, TerminalPath
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.run_result import RunResult
-from elspeth.contracts.scheduler import TokenWorkStatus
+from elspeth.contracts.scheduler import FollowerResultFact, TokenWorkStatus
 from elspeth.contracts.sink_effects import SinkEffectExecutionPurpose
 from elspeth.core.checkpoint import RecoveryManager
+from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import run_workers_table, token_outcomes_table, token_work_items_table
 from elspeth.engine.orchestrator import Orchestrator
 from elspeth.engine.processor import RowProcessor
 from elspeth.engine.work_items import WorkItem
+from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.transforms.value_transform import ValueTransform
-from tests.fixtures.landscape import expire_lease, expire_worker
+from tests.fixtures.landscape import expire_lease, expire_worker, leader_token_for
 from tests.integration.pipeline.test_follower_escalation_window_resume import (
     _ALL_LOST,
     _FOUR_LEAVES,
@@ -41,6 +44,7 @@ from tests.integration.pipeline.test_follower_escalation_window_resume import (
     _mark,
     _ready_work_ids,
     _record,
+    _resume,
     _Run,
 )
 from tests.integration.pipeline.test_resume_after_an_error_in_a_claim import _DIED, _die, _Point, _StopAfterCommit
@@ -111,7 +115,7 @@ def _bury(run: _Run, run_id: str) -> None:
 
 
 def _run_with_follower(
-    run: _Run, shape: str, patch: pytest.MonkeyPatch, *, follow: Callable[[str], None], leader_stops: bool
+    run: _Run, shape: str, patch: pytest.MonkeyPatch, *, follow: Callable[[TokenSchedulerRepository, str], None], leader_stops: bool
 ) -> tuple[str, Exception | None]:
     """Run with ``follow`` in place of the leader's drain, once the offered work is ready. Returns the run's error."""
     intake = RowProcessor._run_barrier_intake_pass
@@ -123,7 +127,7 @@ def _run_with_follower(
         if run_ids or len(_ready_work_ids(run.db, ctx.run_id)) != offered or not _at_the_follower_nodes(run, ctx.run_id, shape):
             return intake(processor, ctx)
         run_ids.append(ctx.run_id)
-        follow(ctx.run_id)
+        follow(processor._scheduler, ctx.run_id)
         _bury(run, ctx.run_id)
         if leader_stops:
             raise _Cut("the leader stops after its follower")
@@ -184,7 +188,7 @@ def test_a_follower_that_stops_after_a_commit_changes_no_result(tmp_path: Path, 
     counting = _StopAfterCommit()
     control = _build(tmp_path / "control", SinkEffectExecutionPurpose.FRESH, pipeline=pipeline)
 
-    def follow_to_the_end(run_id: str) -> None:
+    def follow_to_the_end(_scheduler: TokenSchedulerRepository, run_id: str) -> None:
         with counting.watch({"db": control.db}, monkeypatch):
             control.drain_follower(run_id)
 
@@ -215,7 +219,12 @@ def test_a_follower_that_stops_after_a_commit_changes_no_result(tmp_path: Path, 
                 run = _build(root, SinkEffectExecutionPurpose.FRESH, pipeline=pipeline)
 
                 def follow(
-                    run_id: str, run: _Run = run, root: Path = root, stop_at: _Point = stop_at, stopped_by: str = stopped_by
+                    _scheduler: TokenSchedulerRepository,
+                    run_id: str,
+                    run: _Run = run,
+                    root: Path = root,
+                    stop_at: _Point = stop_at,
+                    stopped_by: str = stopped_by,
                 ) -> None:
                     if stopped_by == "error":
                         stop = _StopAfterCommit(stop_at)
@@ -273,3 +282,84 @@ def test_a_follower_that_stops_after_a_commit_changes_no_result(tmp_path: Path, 
 
 def _build_for_resume(root: Path, pipeline: str) -> _Run:
     return _build(root, SinkEffectExecutionPurpose.RESUME, pipeline=pipeline)
+
+
+class _Lost(BaseException):
+    """The follower is gone: its drain records nothing, and its claim stays open."""
+
+
+# What each follower does with the one offered row, in turn. "before" and "after" lose the claim before
+# or after the row was finished, and "error" ends the last claim as its work returns.
+_RECLAIMS = {
+    "lost-claim-finished-the-row": ("after", "error"),
+    "new-claim-finished-the-row": ("before", "error"),
+    "first-of-three-finished-the-row": ("after", "after", "error"),
+    "second-of-three-finished-the-row": ("before", "after", "error"),
+}
+
+
+@pytest.mark.parametrize("leader_stops", [False, True], ids=["live-run", "resume"])
+@pytest.mark.parametrize("claims", _RECLAIMS.values(), ids=_RECLAIMS)
+def test_an_error_on_a_reclaimed_row_counts_the_row_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, claims: tuple[str, ...], leader_stops: bool
+) -> None:
+    shape = "linear-discarded"
+    pipeline = _SHAPES[shape][0]
+    _install(monkeypatch, shape)
+    plugin_calls = 0
+    process = ValueTransform.process
+
+    def count_calls(self: ValueTransform, row: PipelineRow, ctx: TransformContext) -> TransformResult:
+        nonlocal plugin_calls
+        plugin_calls += 1
+        return process(self, row, ctx)
+
+    monkeypatch.setattr(ValueTransform, "process", count_calls)
+    results = _keep_results(monkeypatch)
+    alone = _build(tmp_path / "alone", SinkEffectExecutionPurpose.FRESH, pipeline=pipeline)
+    try:
+        alone.run()
+        expected = _record(alone), _totals(results.pop())
+    finally:
+        alone.db.close()
+    assert plugin_calls == 1
+    assert (expected[1].rows_processed, expected[1].rows_quarantined) == (1, 1)
+
+    root = tmp_path / "reclaimed"
+    run = _build(root, SinkEffectExecutionPurpose.FRESH, pipeline=pipeline)
+    work = RowProcessor._process_single_token
+
+    def follow(scheduler: TokenSchedulerRepository, run_id: str) -> None:
+        for number, kind in enumerate(claims):
+
+            def claimed(processor: RowProcessor, *args: Any, kind: str = kind, **kwargs: Any) -> Any:
+                if kind == "before":
+                    raise _Lost
+                work(processor, *args, **kwargs)
+                raise _Lost if kind == "after" else _Cut("the claim ends on an error after the row was finished")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(RowProcessor, "_process_single_token", claimed)
+                with pytest.raises(_Cut if kind == "error" else _Lost):
+                    run.drain_follower(run_id, worker=f"follower-{number}")
+            _bury(run, run_id)
+            if kind != "error":
+                leader = leader_token_for(run.db, run_id)
+                assert scheduler.recover_expired_leases(coordination_token=leader, stall_budget_seconds=0) == 1
+        assert _stopped_item(run) == "decided-failed"
+
+    try:
+        run_id, raised = _run_with_follower(run, shape, monkeypatch, follow=follow, leader_stops=leader_stops)
+        assert type(raised) is (_Cut if leader_stops else type(None)), raised
+        if leader_stops:
+            run.db.close()
+            run = _build(root, SinkEffectExecutionPurpose.RESUME, pipeline=pipeline)
+            _resume(run, run_id)
+        assert (_record(run), _totals(results.pop())) == expected
+        counted = tuple(TokenSchedulerRepository(run.db.engine).reads.follower_results(run_id=run_id))
+        assert counted == (FollowerResultFact(TerminalOutcome.FAILURE, TerminalPath.QUARANTINED_AT_SOURCE),)
+    finally:
+        run.db.close()
+    assert results == []
+    # Once the row was finished, no later claim called the plugin again.
+    assert plugin_calls == 2
