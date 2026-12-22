@@ -583,6 +583,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   installed package carries none, at `/usr/share/doc/elspeth/third-party/tokenizers-0.22.2/LICENSE` (root-owned,
   read-only). A test binds the shipped text to its recorded version and digest, and the release workflow checks the
   text, its owner and mode in the application images.
+- A collector's plugin now gets the full lifecycle. A run and a resume call its `on_start`, `runtime_preflight` (when
+  the plugin requires it), `on_complete` and `close`, as for any other transform. Previously only `process` was called.
 - A process started with `elspeth join` reads payload references as the run's leader does. When the run had refused a
   row's reference and the payload was registered later, the joined process ended with an error. The row now gets its
   recorded row error.

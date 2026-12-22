@@ -975,6 +975,11 @@ on_complete(ctx)
 close()
 ```
 
+A transform that an aggregation or a collector runs has the same lifecycle.
+The run starts and closes the plugin once, and each `process()` call receives
+one batch or one group. A follower that joins a run never flushes a collector,
+so it does not start the collector's plugin.
+
 #### Audit Records
 
 - Each `process()` call: input_hash, output_hash, duration_ms, status

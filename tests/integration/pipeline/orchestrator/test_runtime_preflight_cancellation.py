@@ -259,7 +259,7 @@ def test_shutdown_after_operation_begin_does_not_count_an_unstarted_attempt(
         run_transform_runtime_preflights(
             setup.factory,
             setup.run_id,
-            config,
+            config.transforms,
             ctx,
             retry_manager=manager,
             shutdown_event=event,
@@ -296,7 +296,7 @@ def test_coordination_refusal_wins_over_coincident_shutdown(tmp_path: Path, requ
         run_transform_runtime_preflights(
             setup.factory,
             setup.run_id,
-            config,
+            config.transforms,
             ctx,
             retry_manager=RetryManager(RuntimeRetryConfig.default()),
             shutdown_event=event,
@@ -321,7 +321,7 @@ def test_tier_one_cleanup_failure_preserves_its_identity_over_shutdown(tmp_path:
     event = threading.Event()
     setup, _payloads, transform, config, ctx = _readiness_boundary(tmp_path, request, event, "success_cancel")
     with pytest.raises(GracefulShutdownError) as stop:
-        run_transform_runtime_preflights(setup.factory, setup.run_id, config, ctx, shutdown_event=event)
+        run_transform_runtime_preflights(setup.factory, setup.run_id, config.transforms, ctx, shutdown_event=event)
     corruption = FrameworkBugError("controlled cleanup corruption")
     transform.cleanup_error = corruption
     with pytest.raises(FrameworkBugError) as error:
@@ -352,13 +352,17 @@ def test_readiness_operation_restores_context_and_counts_started_attempts(
             sqlalchemy_event.listen(setup.db.engine, "before_execute", fail_completion, named=True)
         try:
             if mode == "normal":
-                run_transform_runtime_preflights(setup.factory, setup.run_id, config, ctx, retry_manager=manager, shutdown_event=event)
+                run_transform_runtime_preflights(
+                    setup.factory, setup.run_id, config.transforms, ctx, retry_manager=manager, shutdown_event=event
+                )
             else:
                 expected: type[Exception] = InterruptedError if mode == "plugin_interrupt" else GracefulShutdownError
                 if audit_failure:
                     expected = FrameworkBugError
                 with pytest.raises(expected) as error:
-                    run_transform_runtime_preflights(setup.factory, setup.run_id, config, ctx, retry_manager=manager, shutdown_event=event)
+                    run_transform_runtime_preflights(
+                        setup.factory, setup.run_id, config.transforms, ctx, retry_manager=manager, shutdown_event=event
+                    )
                 if audit_failure:
                     assert error.value is corruption
                 elif mode == "plugin_interrupt":

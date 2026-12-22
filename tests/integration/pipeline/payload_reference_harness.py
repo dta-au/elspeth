@@ -36,6 +36,9 @@ from elspeth.core.landscape.schema import (
     transform_errors_table,
 )
 from elspeth.core.payload_ledger.runtime import RunPayloadContext
+from elspeth.plugins.infrastructure.base import BaseTransform
+from elspeth.plugins.infrastructure.discovery import create_dynamic_hookimpl
+from elspeth.plugins.infrastructure.manager import PluginManager
 from tests.fixtures.landscape import expire_leader_seat, expire_lease, expire_sink_effect_lease
 
 OBSERVED = {"schema": {"mode": "observed"}}
@@ -45,18 +48,29 @@ class SimulatedCrash(BaseException):
     """Leave a step the way a killed worker does: no plugin or executor handles it."""
 
 
+def install_transform(monkeypatch: pytest.MonkeyPatch, plugin: type[BaseTransform]) -> None:
+    """Offer a test's own step beside the built-in plugins."""
+    manager = PluginManager()
+    manager.register_builtin_plugins()
+    manager.register(create_dynamic_hookimpl([plugin], "elspeth_get_transforms"))
+    monkeypatch.setattr("elspeth.plugins.infrastructure.manager.get_shared_plugin_manager", lambda: manager)
+
+
 @dataclass
 class PayloadPipeline:
     root: Path
     config: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
-    def create(cls, root: Path, *, on_success: str = "rows", sinks: tuple[str, ...] = ("out",)) -> PayloadPipeline:
+    def create(
+        cls, root: Path, *, on_success: str = "rows", sinks: tuple[str, ...] = ("out",), database_url: str | None = None
+    ) -> PayloadPipeline:
         root.mkdir(parents=True, exist_ok=True)
+        url = f"sqlite:///{root / 'landscape.db'}" if database_url is None else database_url
         return cls(
             root,
             {
-                "landscape": {"backend": "sqlite", "url": f"sqlite:///{root / 'landscape.db'}"},
+                "landscape": {"backend": "sqlite" if database_url is None else "postgresql", "url": url},
                 "payload_store": {"backend": "filesystem", "base_path": str(root / "payloads")},
                 "sources": {
                     "primary": {
