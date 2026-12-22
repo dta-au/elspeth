@@ -7,6 +7,7 @@ import json
 from types import SimpleNamespace
 
 from tests.helpers.web_reserve_composer_receiver import composer_dispatch_calls
+from tests.helpers.web_reserve_reviewed_outlines import reviewed_outline_failures
 
 TURN = "src/elspeth/web/sessions/composer_turn.py"
 SERVICE = "src/elspeth/web/composer/service.py"
@@ -535,6 +536,10 @@ def compose_proposal_local_transfers(units):
             return ["composer unsupported executable AST literal " + path], None
         if shape != _REVIEWED_METHOD_SHAPES[path]:
             return ["composer complete executed method grammar changed " + path], None
+        if path == PROPOSALS:
+            departures = reviewed_outline_failures("composer transfer", {_METHOD_PATHS[path]: method})
+            if departures:
+                return departures, None
         if path == TURN and len(_lexical_bindings(method, "lease")) != 1:
             return ["composer retained lease lexical binding changed"], None
         tree = copy.copy(unit.tree)
