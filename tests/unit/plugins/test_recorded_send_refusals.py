@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Any, get_args
+from types import SimpleNamespace
+from typing import Any, cast, get_args
 from unittest.mock import patch
 
 import pytest
@@ -16,7 +17,8 @@ from elspeth.contracts.hashing import canonical_json
 from elspeth.core.landscape.data_flow.serialization import record_transform_reason
 from elspeth.core.security.web import DNSFailureKind, NetworkError, SSRFBlockedError, SSRFRefusalKind, parse_http_target
 from elspeth.plugins.infrastructure.clients.retrieval.base import RetrievalNotSentError
-from elspeth.plugins.transforms.web_scrape_errors import repeat_url_refusal, row_url_policy_refusal
+from elspeth.plugins.transforms.web_scrape_errors import PageTimeLimit, page_time_limit_reason, repeat_url_refusal, row_url_policy_refusal
+from elspeth.plugins.transforms.web_scrape_pagination import PageProvenance
 
 _NOW = datetime(2026, 12, 23, tzinfo=UTC)
 _IDENTITY: dict[str, Any] = {
@@ -161,3 +163,56 @@ def test_a_recorded_search_failure_is_rebuilt_exactly(error: RetrievalNotSentErr
 def test_an_incomplete_or_contradictory_search_record_is_corrupt(unsent: SourceRequestNotSentError) -> None:
     with pytest.raises(AuditIntegrityError, match="neither a search request nor a recorded reason"):
         RetrievalNotSentError.from_source_row(unsent)
+
+
+def _page(number: int, stop: Any) -> PageProvenance:
+    return PageProvenance(number, "https://a.example/", "https://a.example/", "1" * 64, "2" * 64, 1, "next_link_css", stop)
+
+
+def _stopped(*pages: PageProvenance, **changes: Any) -> NodeStateFailed:
+    reason: Any = {**page_time_limit_reason(), "response": {"pagination_pages": [page.to_audit() for page in pages]}, **changes}
+    return _recorded(cast(TransformErrorReason, {key: value for key, value in reason.items() if value is not None}))
+
+
+def _limit(state: NodeState) -> PageTimeLimit:
+    session = SimpleNamespace(source_node_state=lambda *, current_state_id: state)
+    ctx: Any = SimpleNamespace(state_id="state", call_mode_session=session)
+    return PageTimeLimit(5.0, clock=lambda: 1000.0, started=0.0, ctx=ctx)
+
+
+_PAGES = (_page(1, "followed"), _page(2, "not_followed"))
+
+
+@pytest.mark.parametrize(
+    ("state", "reached"),
+    [
+        (_stopped(*_PAGES), True),
+        (_stopped(_PAGES[0]), False),
+        (_stopped(_PAGES[0], _page(2, "followed")), False),
+        (_stopped(*_PAGES, cause=None), False),
+        (_stopped(*_PAGES, cause="other"), False),
+        (_stopped(*_PAGES, reason="api_error"), False),
+        (_failed(None), False),
+        (NodeStateCompleted(**_IDENTITY, status=NodeStateStatus.COMPLETED, output_hash="0" * 64), False),
+    ],
+    ids=["same-page", "fewer-pages", "other-stop", "no-cause", "other-cause", "other-reason", "no-error", "completed"],
+)
+def test_page_time_limit_follows_the_record_and_not_the_clock(state: NodeState, reached: bool) -> None:
+    limit = _limit(state)
+    assert limit.reached(_PAGES) is reached
+    assert limit.remaining() == 5.0
+
+
+@pytest.mark.parametrize("response", [None, {}, {"pagination_pages": []}, {"pagination_pages": [{}]}])
+def test_recorded_page_time_limit_without_its_pages_stops_the_run(response: Any) -> None:
+    with pytest.raises(AuditIntegrityError, match="has no pages"):
+        _limit(_stopped(*_PAGES, response=response))
+
+
+def test_live_page_time_limit_measures_the_time() -> None:
+    now = 104.0
+    ctx: Any = SimpleNamespace(state_id="state", call_mode_session=None)
+    limit = PageTimeLimit(5.0, clock=lambda: now, started=100.0, ctx=ctx)
+    assert (limit.reached(_PAGES), limit.remaining()) == (False, 1.0)
+    now = 106.0
+    assert (limit.reached(_PAGES), limit.remaining()) == (True, -1.0)

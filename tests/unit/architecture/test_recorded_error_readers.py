@@ -122,6 +122,11 @@ _REVIEWED = {
         "state.error_json",
         "read_node_error(state.error_json)",
     ),
+    "plugins/transforms/web_scrape_errors.py:_recorded_page_time_limit": (
+        "state.error_json",
+        "state.error_json",
+        f"{_RECORDED}.read_node_error(state.error_json)",
+    ),
     "plugins/transforms/web_scrape_errors.py:repeat_url_refusal": (
         "state.error_json",
         "state.error_json",

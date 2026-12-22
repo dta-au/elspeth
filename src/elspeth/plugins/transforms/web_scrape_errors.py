@@ -4,16 +4,17 @@ Follows LLM plugin pattern: retryable errors are re-raised for engine
 RetryManager, non-retryable errors return TransformResult.error().
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from ipaddress import IPv4Network, IPv6Network
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
-from elspeth.contracts.audit import NodeStateFailed
+from elspeth.contracts.audit import NodeState, NodeStateFailed
 from elspeth.contracts.call_mode import SourceRequestNotSentError
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import (
     AuditIntegrityError,
+    FrameworkBugError,
     PluginRetryableError,
     TransformErrorCategory,
     TransformErrorReason,
@@ -27,6 +28,7 @@ from elspeth.core.security.web import SSRFBlockedError as PolicySSRFBlockedError
 from elspeth.core.security.web import recorded_resolution_refusal, validate_url_for_ssrf
 
 if TYPE_CHECKING:
+    from elspeth.contracts.contexts import TransformContext
     from elspeth.plugins.transforms.web_scrape_pagination import PageProvenance
 
 
@@ -200,6 +202,60 @@ def repeat_url_refusal(
             return live
         raise VerificationMismatchError(f"Verify URL refusal differs from the source run: {live.kind}, not {recorded.kind}") from live
     raise VerificationMismatchError(f"Verify resolved a URL which the source run refused: {recorded.kind}")
+
+
+def page_time_limit_reason() -> TransformErrorReason:
+    """The reason for a row whose pages took longer than the elapsed-time limit."""
+    return {"reason": "pagination_limit_exceeded", "error": "elapsed time limit exceeded", "cause": "elapsed_time"}
+
+
+def _recorded_page_time_limit(state: NodeState) -> tuple[int, str] | None:
+    """The number of pages and the last page's stop, if the elapsed time stopped the source row."""
+    if type(state) is not NodeStateFailed or state.error_json is None:
+        return None
+    reason = read_node_error(state.error_json)
+    if "reason" not in reason or reason["reason"] != "pagination_limit_exceeded":
+        return None
+    if "cause" not in reason or reason["cause"] != "elapsed_time":
+        return None
+    response = reason["response"] if "response" in reason else None
+    pages = response["pagination_pages"] if type(response) is dict and "pagination_pages" in response else None
+    last = pages[-1] if type(pages) is list and pages else None
+    stop = last["stop"] if type(last) is dict and "stop" in last else None
+    if type(pages) is not list or type(stop) is not str:
+        raise AuditIntegrityError("The recorded page time limit has no pages")
+    return len(pages), stop
+
+
+class PageTimeLimit:
+    """The elapsed-time limit of one paginated row.
+
+    A live run measures the time. Replay and verify stop a walk where the source
+    run stopped it, and nowhere else: their own speed says nothing about the
+    recorded pages, and the source run has no later page to compare.
+    """
+
+    def __init__(self, seconds: float, *, clock: Callable[[], float], started: float, ctx: TransformContext) -> None:
+        self._seconds = seconds
+        self._clock = clock
+        self._started = started
+        session = ctx.call_mode_session
+        self._live = session is None
+        self._recorded: tuple[int, str] | None = None
+        if session is not None:
+            if ctx.state_id is None:
+                raise FrameworkBugError("ctx.state_id not set by executor")
+            self._recorded = _recorded_page_time_limit(session.source_node_state(current_state_id=ctx.state_id))
+
+    def reached(self, pages: Sequence[PageProvenance]) -> bool:
+        """Whether the row stops after these pages."""
+        if self._live:
+            return self._clock() - self._started > self._seconds
+        return self._recorded == (len(pages), str(pages[-1].stop))
+
+    def remaining(self) -> float:
+        """The time left for the next page. A page which the source run requested has the whole limit."""
+        return self._seconds - (self._clock() - self._started) if self._live else self._seconds
 
 
 def row_url_value_refusal(message: str, exc: KeyError | TypeError) -> TransformErrorReason:

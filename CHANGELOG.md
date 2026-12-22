@@ -774,7 +774,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   The same now holds for a `web_scrape` or `blob_fetch` row that failed while it followed a redirect: the target was
   refused or did not resolve, the connection failed, or there were too many redirects. Replay stopped at such a row with
   "lacks redirect URLs". The recorded call error now has the kind of refusal in `url_refusal`, and the recorded call keeps
-  every redirect.
+  every redirect. It also holds for a `web_scrape` row that reached `pagination.max_elapsed_seconds`. Replay and verify
+  now stop such a row at the page where the original run stopped it, and never by their own clock, so a slow replay no
+  longer fails a row that succeeded. The recorded reason has `cause: elapsed_time`.
   Replay of a run recorded by an earlier version still stops at these rows, because their records lack the new fields,
   and verify reports a mismatch for a row that failed at a redirect. Record the run again before you replay or verify it.
 

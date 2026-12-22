@@ -71,6 +71,12 @@ call, which keeps the redirect answer, each later request and the failure which
 ended the chain. A refused target has the kind of refusal in `url_refusal`.
 Replay repeats the chain and its failure from that record.
 
+A paginated row can stop because its pages took too long. That decision belongs
+to the clock of the source run. Replay and verify stop at the page where the
+source run stopped, and do not apply the limit themselves: their own speed says
+nothing about the recorded pages, and there is no later page to compare. In
+verify each request keeps its own time limit.
+
 Verify makes its live call only after explicit mode admission, records the
 actual result, compares it with the corresponding source call, and durably
 records match, mismatch, missing-recording, or unverifiable evidence. A

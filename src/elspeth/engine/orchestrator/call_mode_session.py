@@ -553,16 +553,11 @@ class AuditedCallModeSession:
         if current_state_id is None:
             return AuditIntegrityError(message)
         return SourceRequestNotSentError(
-            message, mode=self._mode, state=self._source_state(current_state_id), recorded_calls=recorded_calls
+            message, mode=self._mode, state=self.source_node_state(current_state_id=current_state_id), recorded_calls=recorded_calls
         )
 
     def source_node_state(self, *, current_state_id: str) -> NodeState:
-        """Read a replay row's source state without consulting its calls."""
-        if self._mode is not RunMode.REPLAY:
-            raise AuditIntegrityError("Source row state lookup requires replay mode")
-        return self._source_state(current_state_id)
-
-    def _source_state(self, current_state_id: str) -> NodeState:
+        """Read a replay or verify row's source state without consulting its calls."""
         source_state_id = self._factory.execution.source_state_id_for_current_state(
             source_run_id=self._source_run_id, current_state_id=current_state_id
         )
