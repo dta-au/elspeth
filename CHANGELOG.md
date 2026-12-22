@@ -27,6 +27,16 @@ or an image.
 
 ### Upgrade notes
 
+- **Expect the Composer MCP server to keep running past a damaged session.**
+  The server used to refuse every call after one session's stored data
+  proved damaged. It now refuses that session alone, with the code
+  `session_damaged` and a message that names it. Other sessions keep
+  working. Unsaved work that proves damaged is refused in the same way, with
+  a null `session_id`. So is a session whose event file refuses a record. The
+  server then keeps that session's records in
+  `<session_id>.events.recovered.jsonl`. Alert on the code if you relied on
+  the server stopping. Damage that the server cannot tie to one session, or
+  cannot record, still stops it. See the [lifecycle guide](docs/guides/composer-mcp-lifecycle.md#tool-call-records).
 - **Supply deployment values for connection options.** Saved pipelines with
   unfilled example values fail validation, including the marked table name
   in the database sink example. Replace them before starting a run. Finish
@@ -510,6 +520,25 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- One unreadable Composer MCP session file no longer breaks `list_sessions`.
+  `load_session` refuses the file and gives the reason.
+- A damaged stored Composer operation no longer counts toward
+  `composer_async_max_queued_operations`, so it blocks only its own session.
+  This holds after a restart and across processes. The worker passes over
+  such rows to reach the sound ones, logs each one once per process and reads
+  it again every minute in case it was repaired. Each scan still reads past
+  them, so remove or repair damaged rows if there are thousands.
+- One stored Composer operation whose text is not valid UTF-8 no longer stops
+  the worker and admission for every other session on SQLite. A lost or
+  locked database is still reported as before.
+- A session whose stored Composer operation is damaged now says so. Sending,
+  reading, stopping and streaming return HTTP 409 with the error type
+  `composer_operation_damaged`. Before, sending claimed that a request was in
+  progress, and reading or stopping returned a server error. The web page
+  stops waiting and offers no retry. You can archive the session.
+- When a full replacement gives one name to two components, or repeats a node,
+  output or edge ID, the refusal now names the component and the kinds that
+  share the name. It reports every clash and unknown edge endpoint at once.
 - Verification matches repeated LLM requests to the recorded attempts in
   order. The original request must still match before transport starts.
 - Web scrape validates the record source before address resolution or replay
