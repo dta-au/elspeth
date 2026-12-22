@@ -44,7 +44,8 @@ def test_a_stored_row_reads_back_with_its_types_and_contract() -> None:
     assert read.row.contract == _CONTRACT
     assert (read.content, read.digest) == (written.content, written.digest)
     # Encoding what was read gives the same bytes, so the replayed expansion matches its committed children.
-    assert _TokenEnvelope.encode(read.row.to_dict(), read.row.contract) == written
+    again = _TokenEnvelope.encode(read.row.to_dict(), read.row.contract)
+    assert (again.content, again.digest) == (written.content, written.digest)
 
 
 @pytest.mark.parametrize(
