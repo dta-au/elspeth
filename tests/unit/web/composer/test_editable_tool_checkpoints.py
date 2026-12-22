@@ -258,7 +258,11 @@ async def test_refused_atomic_edit_keeps_the_prior_graph_for_the_next_batch(
     refusal = json.loads(feedback["content"])
     assert refusal["success"] is False
     expected = "edge_unknown_node" if reason in {"unknown_from", "unknown_to"} else reason
-    code = "checkpoint_ineligible" if reason in {"graph_namespace_collision", "edge_id_invalid"} else expected
+    if reason == "graph_namespace_collision":
+        expected = "The name 'main' is used by a node of type transform and an output."
+        code = "node_id_collides_with_source_or_sink"
+    else:
+        code = "checkpoint_ineligible" if reason == "edge_id_invalid" else expected
     persisted = json.loads(tools[0].content)
     assert persisted["success"] is False
     assert persisted["validation"]["errors"][0]["error_code"] == code

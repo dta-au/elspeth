@@ -291,6 +291,28 @@ the oracle is adversarial hand-written cases. `probe_shape` is computed from
 the AST node and kind and is invariant under resolver changes; land the digest
 comparison as a test before touching resolution.
 
+### Gate: plugin evidence producers
+
+**Pins:** for each file under `src/elspeth/plugins`, how many places hand a
+transform result evidence whose size the source does not bound. The engine
+enforces the byte limits at run time; this gate stops a new producer from
+relying on them. CI runs it with the other audit-evidence rules.
+
+A count shows new places only. It does not show more evidence added at a place
+that is already counted, or a dictionary passed to a parse exception that a
+counted place later hands over. Test the size of those yourself.
+
+```bash
+PYTHONPATH=elspeth-lints/src .venv/bin/python -m elspeth_lints.core.cli check \
+  --rules audit_evidence.bounded_transform --root src/elspeth
+```
+
+**Obligation.** Write the value out, count it with `len`, or pass it through a
+helper from `elspeth.contracts.evidence_excerpt`. When a file's count falls,
+lower it in `elspeth-lints/src/elspeth_lints/rules/audit_evidence/bounded_transform/baseline.py`.
+Raise a count only for a value that something else bounds, such as a
+validated option, and say what in the commit message.
+
 ### Gate: trust-tier lint corpus
 
 **Pins:** the finding corpus of the `elspeth-lints` static-analysis rules over

@@ -5027,7 +5027,7 @@ transforms:
         assert resp.status_code == 400, resp.text
         detail = resp.json()["detail"]
         assert detail.startswith("Imported YAML: file_inject node 'inject' option 'default_content' is refused: ")
-        assert "Remove default_content from the YAML and use on_miss: null or on_miss: fail, then import again." in detail
+        assert 'Remove default_content from the YAML and use on_miss: "null" (that string) or on_miss: "fail", then import again.' in detail
         assert "Hand-written fallback" not in detail
         assert await service.get_current_state(session.id) is None
 

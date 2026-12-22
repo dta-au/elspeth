@@ -12,14 +12,15 @@ from pydantic import Field, field_validator, model_validator
 
 from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import TransformContext
-from elspeth.contracts.errors import RowErrorEntry, TransformErrorReason
+from elspeth.contracts.errors import TransformErrorReason
+from elspeth.contracts.evidence_excerpt import evidence_count, evidence_field, evidence_index, evidence_type, excerpt_text
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.config_base import TransformDataConfig
 from elspeth.plugins.infrastructure.results import TransformResult
-from elspeth.plugins.transforms._batch_row_types import BatchRowTypeError, require_scalar_group_key
+from elspeth.plugins.transforms._batch_row_types import BatchRowTypeError, attach_row_errors, batch_key_error, require_scalar_group_key
 from elspeth.plugins.transforms._scalar_buckets import (
     ConfiguredScalarLabel,
     require_matchable_configured_label,
@@ -138,7 +139,7 @@ class BatchEffectSize(BaseTransform):
     name = "batch_effect_size"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:e79f2252ca18728b"
+    source_file_hash: str | None = "sha256:b3a02fec5e38128c"
     config_model = BatchEffectSizeConfig
     is_batch_aware = True
     # Not passthrough-capable: a flush reduces the batch to summary rows, not one row per buffered row.
@@ -265,22 +266,12 @@ class BatchEffectSize(BaseTransform):
         return False
 
     def _non_finite_variant_error(self, rows: list[PipelineRow]) -> TransformResult | None:
-        row_errors: list[RowErrorEntry] = []
-        for row_index, row in enumerate(rows):
-            variant_value = row[self._variant_field]
-            if self._is_non_finite_variant(variant_value):
-                row_errors.append({"row_index": row_index, "reason": "non_finite_variant"})
-
-        if not row_errors:
-            return None
-
-        reason: TransformErrorReason = {
-            "reason": "validation_failed",
-            "cause": "non_finite_variant",
-            "field": self._variant_field,
-            "row_errors": row_errors,
-        }
-        return TransformResult.error(reason, retryable=False)
+        field = self._variant_field
+        return batch_key_error(
+            field=field,
+            cause="non_finite_variant",
+            indices=(i for i, row in enumerate(rows) if self._is_non_finite_variant(row[field])),
+        )
 
     def _group_rows(self, rows: list[PipelineRow]) -> list[tuple[Any, list[tuple[int, PipelineRow]]]]:
         """Partition rows by variant while preserving first-seen order."""
@@ -308,7 +299,7 @@ class BatchEffectSize(BaseTransform):
                 continue
 
             # type() rather than isinstance() so a bool is rejected, not read as 0/1.
-            if type(raw_value) not in (int, float):
+            if type(raw_value) is not int and type(raw_value) is not float:
                 # BATCH-level failure, not a skip. The missing and non-finite
                 # branches either side skip-and-report deliberately; a wrong
                 # TYPE fails the whole batch (ruling elspeth-d5034647f0) rather
@@ -320,7 +311,7 @@ class BatchEffectSize(BaseTransform):
                     field=self._score_field,
                     row_index=row_index,
                     expected="numeric (int or float)",
-                    found=type(raw_value).__name__,
+                    found=evidence_type(raw_value),
                 )
 
             if type(raw_value) is float and not math.isfinite(raw_value):
@@ -339,24 +330,19 @@ class BatchEffectSize(BaseTransform):
         )
 
     def _no_finite_score_error(self, stats: _VariantStats, *, baseline: bool) -> TransformResult:
-        row_errors: list[RowErrorEntry] = []
-        for row_index in stats.missing_indices:
-            row_errors.append({"row_index": row_index, "reason": "missing_value"})
-        for row_index in stats.non_finite_indices:
-            row_errors.append({"row_index": row_index, "reason": "non_finite_value"})
         # The group is named by its field and its rows' batch indices, never by
         # its variant label: the label is row data, and an audit reason records
         # the row INDEX, never the row body.
         reason: TransformErrorReason = {
             "reason": "validation_failed",
             "cause": "baseline_has_no_finite_scores" if baseline else "variant_has_no_finite_scores",
-            "group_by": self._variant_field,
-            "field": self._score_field,
-            "total_count": stats.total_count,
+            "group_by": evidence_field(self._variant_field),
+            "field": evidence_field(self._score_field),
+            "total_count": evidence_count(stats.total_count),
             "valid_count": 0,
-            "skipped_count": stats.missing_count + stats.non_finite_count,
-            "row_errors": row_errors,
+            "skipped_count": evidence_count(stats.missing_count + stats.non_finite_count),
         }
+        attach_row_errors(reason, ("missing_value", stats.missing_indices), ("non_finite_value", stats.non_finite_indices))
         return TransformResult.error(reason, retryable=False)
 
     @staticmethod
@@ -428,11 +414,11 @@ class BatchEffectSize(BaseTransform):
             reason: TransformErrorReason = {
                 "reason": "float_overflow",
                 "operation": str(exc) or "effect_size",
-                "group_by": self._variant_field,
-                "field": self._score_field,
+                "group_by": evidence_field(self._variant_field),
+                "field": evidence_field(self._score_field),
                 "error": (
-                    f"overflow comparing the variant group first seen in row {variant.first_row_index} "
-                    f"with the baseline group first seen in row {baseline.first_row_index}"
+                    f"overflow comparing the variant group first seen in row {evidence_index(variant.first_row_index)} "
+                    f"with the baseline group first seen in row {evidence_index(baseline.first_row_index)}"
                 ),
             }
             return {}, TransformResult.error(reason, retryable=False)
@@ -500,7 +486,7 @@ class BatchEffectSize(BaseTransform):
                 {
                     "reason": "validation_failed",
                     "cause": "insufficient_variants",
-                    "count": len(stats_by_variant),
+                    "count": evidence_count(len(stats_by_variant)),
                 },
                 retryable=False,
             )
@@ -517,14 +503,19 @@ class BatchEffectSize(BaseTransform):
                 # `expected` and `message` carry the CONFIGURED baseline, which
                 # is config, not row data. The variants the batch did contain
                 # are row data, so only their count is recorded.
+                expected = excerpt_text(str(self._baseline_variant))
+                label = repr(expected) if type(self._baseline_variant) is str else expected
+                message = f"Baseline variant {label} was not present in the batch."
+                if excerpt_text(message) != message:
+                    message = "The configured baseline variant was not present in the batch."
                 return TransformResult.error(
                     {
                         "reason": "validation_failed",
                         "cause": "baseline_variant_missing",
-                        "group_by": self._variant_field,
-                        "expected": str(self._baseline_variant),
-                        "message": f"Baseline variant {self._baseline_variant!r} was not present in the batch.",
-                        "count": len(stats_by_variant),
+                        "group_by": evidence_field(self._variant_field),
+                        "expected": expected,
+                        "message": message,
+                        "count": evidence_count(len(stats_by_variant)),
                     },
                     retryable=False,
                 )

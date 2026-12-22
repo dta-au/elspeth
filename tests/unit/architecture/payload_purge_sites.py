@@ -83,7 +83,8 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("join", "argument", "payload_policy[0] = settings_config.payload_store"),
         ("join", "pass", "RecorderFactory(payload_store=payload_store)"),
         ("join", "pass", "build_follower_processor(payload_store=payload_store)"),
-        ("join", "pass", "PluginContext(payload_store=payload_store)"),
+        ("join", "argument", "plugin_payload_port[0] = payload_store"),
+        ("join", "pass", "PluginContext(payload_store=plugin_payload_port(payload_store))"),
         ("join", "pass", "RecorderFactory(payload_store=None)"),
         ("health", "filesystem", "opener.open(web_url, timeout=5)"),
     ),
@@ -104,8 +105,8 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("open_run_store", "returns", "FilesystemPayloadStore"),
     ),
     "composer_mcp/audit.py": (
-        ("JsonlEventRecorder._append", "filesystem", "path.parent.mkdir(parents=True, exist_ok=True)"),
-        ("JsonlEventRecorder._append", "filesystem", "open(path, 'a', encoding='utf-8')"),
+        ("JsonlEventRecorder._write", "filesystem", "path.parent.mkdir(parents=True, exist_ok=True)"),
+        ("JsonlEventRecorder._write", "filesystem", "open(path, 'a', encoding='utf-8')"),
         ("verify_events_sidecar_integrity", "filesystem", "path.open('rb')"),
     ),
     "composer_mcp/session.py": (

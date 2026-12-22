@@ -35,7 +35,7 @@ from functools import partial
 from random import uniform
 from threading import Lock, RLock
 from time import monotonic, sleep, time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict
 from uuid import uuid4
 from weakref import WeakKeyDictionary
 
@@ -293,65 +293,63 @@ _member_live = (
     )
 )
 _item_live = _member_live.where(select(_wi.work_item_id).where(_item_claim).exists())
-# Unlocked, for staging and holds. The locked statements below are the authority.
-_CURRENT = {
-    "leader": _leader_live.exists() & ~_prepared,
-    "member": _member_live.exists(),
-    "item": _item_live.exists(),
-}
 
-
-def _member_lock(*item: Any) -> Any:
-    source = holders.join(workers, _w.run_id == _h.holder_id)
-    for claim in item:
-        source = source.join(work_items, claim)
-    return (
-        select(_h.generation)
-        .select_from(source)
-        .where(
-            _h.namespace == _NS,
-            _h.kind == _run_kind,
-            _h.holder_id == _RUN,
-            _h.generation == _GENERATION,
-            _h.reservation_id == bindparam("reservation_id"),
-            _w.worker_id == bindparam("worker_id"),
-            _w.status == "active",
-        )
-    )
-
-
+_member_holder = holders.join(workers, _w.run_id == _h.holder_id)
+_member_locked = select(_h.generation).where(
+    _h.namespace == _NS,
+    _h.kind == _run_kind,
+    _h.holder_id == _RUN,
+    _h.generation == _GENERATION,
+    _h.reservation_id == bindparam("reservation_id"),
+    _w.worker_id == bindparam("worker_id"),
+    _w.status == "active",
+)
 # One statement takes each scope's row locks in the two-phase order: seat, worker, RUN, holder for a
 # leader, and worker, claimed item, holder for a member. PostgreSQL locks in the order of the OF list.
-_LOCKS: dict[str, Executable] = {
-    "leader": _leader_live.with_for_update(of=[seats, workers, runs, holders]),
-    "member": _member_lock().with_for_update(of=[workers, holders]),
-    "item": _member_lock(_item_claim).with_for_update(of=[workers, work_items, holders]),
-}
+_LOCK_LEADER = _leader_live.with_for_update(of=[seats, workers, runs, holders])
+_LOCK_MEMBER = _member_locked.select_from(_member_holder).with_for_update(of=[workers, holders])
+_LOCK_ITEM = _member_locked.select_from(_member_holder.join(work_items, _item_claim)).with_for_update(of=[workers, work_items, holders])
 
 
-def _namespace(current: Any) -> Executable:
-    # Read after the locks above: a member cannot lock the seat, so it reads the epoch behind the holder lock.
-    return (
-        select(
-            namespaces.c.store_id,
-            namespaces.c.root_id,
-            namespaces.c.state,
-            namespaces.c.schema_epoch,
-            identity.c.singleton_id,
-            identity.c.store_id.label("identity"),
-            current.label("current"),
-        )
-        .select_from(namespaces.outerjoin(identity, literal(True)))
-        .where(namespaces.c.namespace == _NS)
-        .with_for_update(of=namespaces)
+def _locks(kind: str) -> Executable:
+    """The lock statement of one scope. Each is a named read, so that what a site executes can be read from here."""
+    if kind == "leader":
+        return _LOCK_LEADER
+    if kind == "member":
+        return _LOCK_MEMBER
+    if kind == "item":
+        return _LOCK_ITEM
+    raise PayloadAuthorityError("Unexpected payload authority scope")
+
+
+# Read after the locks above: a member cannot lock the seat, so it reads the epoch behind the holder lock.
+_namespace = (
+    select(
+        namespaces.c.store_id,
+        namespaces.c.root_id,
+        namespaces.c.state,
+        namespaces.c.schema_epoch,
+        identity.c.singleton_id,
+        identity.c.store_id.label("identity"),
     )
+    .select_from(namespaces.outerjoin(identity, literal(True)))
+    .where(namespaces.c.namespace == _NS)
+    .with_for_update(of=namespaces)
+)
+_NAMESPACE_LEADER = _namespace.add_columns((~_prepared).label("current"))
+_NAMESPACE_MEMBER = _namespace.add_columns(_member_live.exists().label("current"))
+_NAMESPACE_ITEM = _namespace.add_columns(_item_live.exists().label("current"))
 
 
-_NAMESPACES: dict[str, Executable] = {
-    "leader": _namespace(~_prepared),
-    "member": _namespace(_member_live.exists()),
-    "item": _namespace(_item_live.exists()),
-}
+def _namespaces(kind: str) -> Executable:
+    if kind == "leader":
+        return _NAMESPACE_LEADER
+    if kind == "member":
+        return _NAMESPACE_MEMBER
+    if kind == "item":
+        return _NAMESPACE_ITEM
+    raise PayloadAuthorityError("Unexpected payload authority scope")
+
 
 _frozen_states = tuple(literal(state.value, literal_execute=True) for state in FROZEN_MEMBER_STATES)
 _frozen = select(members.c.work_id).where(members.c.namespace == _NS, members.c.state.in_(_frozen_states), members.c.sha256.in_(_KEYS))
@@ -393,32 +391,45 @@ _POSTGRES_ROUTE = (
 )
 
 
-def _view(*extra: Any) -> Executable:
-    """Digest rows for the keys, with this RUN's open claims under the held attempts and the retention flags.
-
-    Always at least one row. Every statement that decides anything about a digest is this one read.
-    """
-    return select(
-        _d.sha256,
-        _d.state,
-        _d.incarnation,
-        _d.byte_receipt,
-        _d.protection_hint,
-        _c.attempt_id.label("held"),
-        _frozen.exists().label("frozen"),
-        _issuing.exists().label("issuing"),
-        _quarantined.exists().label("quarantined"),
-        *extra,
-    ).select_from(_one.outerjoin(digests, (_d.namespace == _NS) & _d.sha256.in_(_KEYS)).outerjoin(claims, _open_claim))
-
-
-_OUTSIDE: dict[str, Executable] = {kind: _view(current.label("current")) for kind, current in _CURRENT.items()}
+# Digest rows for the keys, with this RUN's open claims under the held attempts and the retention flags.
+# Always at least one row. Every statement that decides anything about a digest is this one read.
+_view = select(
+    _d.sha256,
+    _d.state,
+    _d.incarnation,
+    _d.byte_receipt,
+    _d.protection_hint,
+    _c.attempt_id.label("held"),
+    _frozen.exists().label("frozen"),
+    _issuing.exists().label("issuing"),
+    _quarantined.exists().label("quarantined"),
+).select_from(_one.outerjoin(digests, (_d.namespace == _NS) & _d.sha256.in_(_KEYS)).outerjoin(claims, _open_claim))
+_OUTSIDE_LEADER = _view.add_columns((_leader_live.exists() & ~_prepared).label("current"))
+_OUTSIDE_MEMBER = _view.add_columns(_member_live.exists().label("current"))
+_OUTSIDE_ITEM = _view.add_columns(_item_live.exists().label("current"))
 # Inside the owner's transaction the same read also samples the clock behind the locks, counts a prior
 # publication of this operation and, on PostgreSQL, reads the commit route without another round trip.
-_INSIDE: dict[str, Executable] = {
-    "postgresql": _view(func.clock_timestamp().label("now"), _prior.label("prior"), *_POSTGRES_ROUTE),
-    "sqlite": _view(func.strftime("%Y-%m-%d %H:%M:%f", "now", type_=DateTime()).label("now"), _prior.label("prior")),
-}
+_INSIDE_POSTGRES = _view.add_columns(func.clock_timestamp().label("now"), _prior.label("prior"), *_POSTGRES_ROUTE)
+_INSIDE_SQLITE = _view.add_columns(func.strftime("%Y-%m-%d %H:%M:%f", "now", type_=DateTime()).label("now"), _prior.label("prior"))
+
+
+def _outside_view(kind: str) -> Executable:
+    """Unlocked, for staging and holds. The lock and namespace statements are the authority."""
+    if kind == "leader":
+        return _OUTSIDE_LEADER
+    if kind == "member":
+        return _OUTSIDE_MEMBER
+    if kind == "item":
+        return _OUTSIDE_ITEM
+    raise PayloadAuthorityError("Unexpected payload authority scope")
+
+
+def _inside_view(dialect: str) -> Executable:
+    if dialect == "postgresql":
+        return _INSIDE_POSTGRES
+    if dialect == "sqlite":
+        return _INSIDE_SQLITE
+    raise PayloadAuthorityError("Unexpected Landscape backend for payload registration")
 
 
 def _kind(authority: PayloadAuthority) -> str:
@@ -429,9 +440,49 @@ def _kind(authority: PayloadAuthority) -> str:
     return "member" if authority.item is None else "item"
 
 
-def _values(binding: PayloadBinding, authority: PayloadAuthority) -> dict[str, object]:
+class _Binds(TypedDict, total=False):
+    """The bound values of this module's statements. A statement names only those it uses."""
+
+    ns: str
+    run_id: str
+    generation: int
+    reservation_id: str
+    worker_id: str
+    epoch: int | None
+    item_id: str
+    item_attempt: int
+    item_row: str
+    item_token: str
+    keys: list[str]
+    held: list[str]
+    operation_id: str
+    publication_id: str
+
+
+class _DigestRow(TypedDict):
+    namespace: str
+    sha256: str
+    state: str
+    incarnation: int
+    byte_receipt: str
+    protection_hint: int
+    purge_epoch: None
+
+
+class _DecisionRow(TypedDict):
+    event_id: str
+    namespace: str
+    sha256: str
+    event_kind: str
+    operation_id: str
+    actor_id: str
+    recorded_at: datetime
+    evidence_json: str
+
+
+def _values(binding: PayloadBinding, authority: PayloadAuthority) -> _Binds:
     holder = authority.holder
-    values: dict[str, object] = {
+    values: _Binds = {
         "ns": binding.namespace,
         "run_id": holder.holder_id,
         "generation": holder.generation,
@@ -500,9 +551,9 @@ class _View:
             raise PayloadRegistrationRace("Payload file changed after staging")
 
 
-def _read_outside(db: LandscapeDB, kind: str, values: dict[str, object]) -> Sequence[Row[Any]]:
+def _read_outside(db: LandscapeDB, kind: str, values: _Binds) -> Sequence[Row[Any]]:
     with db.read_only_connection() as conn:
-        return conn.execute(_OUTSIDE[kind], values).all()
+        return conn.execute(_outside_view(kind), values).all()
 
 
 def _outside(store: LedgerStore, keys: list[str], held: list[str]) -> _View:
@@ -810,7 +861,7 @@ def settle(store: LedgerStore, entry: Staged, *, deadline: float) -> bool:
                 store.db, transaction=partial(_transaction, store.db, store.limits, deadline), confirm=confirmed
             ) as conn:
                 owner._authorize(conn)
-                view = _View.of(conn.execute(_INSIDE[conn.dialect.name], values).all())
+                view = _View.of(conn.execute(_inside_view(conn.dialect.name), values).all())
                 _decide(entry, view)
                 if not entry.registered:
                     view.refuse_changed(owner, entry, deadline=deadline)
@@ -919,8 +970,8 @@ def prove_on(conn: Connection, store: LedgerStore) -> None:
         return
     kind = _kind(authority)
     values = _values(binding, authority)
-    locked = conn.execute(_LOCKS[kind], values).scalar_one_or_none()
-    bound = conn.execute(_NAMESPACES[kind], values).all()
+    locked = conn.execute(_locks(kind), values).scalar_one_or_none()
+    bound = conn.execute(_namespaces(kind), values).all()
     if (
         locked != authority.holder.generation
         or len(bound) != 1
@@ -988,10 +1039,11 @@ def decide_on(
         else:
             reading.append(entry)
     keys = sorted({member.sha256 for entry in (*reading, *written) for member in entry.members})
-    held = [entry.sealed.attempt_id for entry in reading if entry.registered or entry.pending is not None]
-    held.extend(entry.sealed.attempt_id for entry in written)
+    # Every seal's claims are read here, also those of an attempt remembered as only staged: this read
+    # waits behind any commit of its rows, so it alone can say that such a commit happened after all.
+    held = [entry.sealed.attempt_id for entry in (*reading, *written)]
     values = _values(binding, authority) | {"keys": keys, "held": held, "operation_id": operation_id, "publication_id": publication_id}
-    view = _View.of(conn.execute(_INSIDE[conn.dialect.name], values).all())
+    view = _View.of(conn.execute(_inside_view(conn.dialect.name), values).all())
     if conn.dialect.name == "postgresql":
         first = view.first
         require_postgres_local(first.fsync, first.pages, first.sync, first.standbys, first.recovery)
@@ -1005,8 +1057,7 @@ def decide_on(
             entry.pending = None
             staged.append(entry)
     for entry in reading:
-        if entry.registered or entry.pending is not None:
-            _decide(entry, view)
+        _decide(entry, view)
         if not entry.registered:
             staged.append(entry)
         elif not all(map(view.backs, entry.sealed.members)):
@@ -1050,8 +1101,8 @@ def _register_on(conn: Connection, binding: PayloadBinding, entry: Staged, now: 
     sealed = entry.sealed
     authority = sealed.authority
     holder = authority.holder
-    created: list[dict[str, object]] = []
-    decisions: list[dict[str, object]] = []
+    created: list[_DigestRow] = []
+    decisions: list[_DecisionRow] = []
     for member, proven in zip(entry.members, sealed.members, strict=True):
         if not member.fresh or member.sha256 in present:
             continue

@@ -282,9 +282,9 @@ def cleanup_plugins(
             masking it. Pass None when the boundary is returning normally.
         started_sources: Optional subset of sources whose on_start() completed.
             Defaults to all configured sources for steady-state run cleanup.
-        started_transforms: Optional subset of transforms whose on_start()
-            completed. Defaults to all configured transforms for steady-state
-            run cleanup.
+        started_transforms: Transforms whose on_start() completed. A run
+            passes ``RunContext.transforms``, which includes the collectors'
+            plugins. Defaults to the configured transforms.
         started_sinks: Optional subset of sinks whose on_start() completed.
             Defaults to all configured sinks for steady-state run cleanup.
 

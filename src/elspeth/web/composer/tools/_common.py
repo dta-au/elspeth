@@ -111,6 +111,7 @@ from elspeth.web.composer.state import _serialize_composition_edge as _serialize
 from elspeth.web.composer.tool_result_envelope import APPLIED_COMPONENT_KEYS, ValidationGuidance
 from elspeth.web.execution.schemas import ValidationResult
 from elspeth.web.interpretation_state import (
+    DISPLAY_TITLE_MAX_LENGTH,
     INTERPRETATION_REQUIREMENTS_KEY,
     SOURCE_AUTHORING_KEY,
     SOURCE_COMPONENT_ID,
@@ -1000,6 +1001,11 @@ class ToolResult:
             and never on a full replacement. ``to_dict`` emits this field
             *only when set*. Eliminates the ``get_pipeline_state`` round-trip
             the LLM would otherwise burn to see what the server stored.
+        approval_notes: Facts that whoever approves this call must see, one
+            line each and never graph or file data. When the call becomes a
+            proposal, they end its summary, which the approver and the
+            planner both read. ``to_dict`` never emits this field: a result
+            that is applied carries the same facts in ``post_call_hints``.
     """
 
     success: bool
@@ -1016,6 +1022,7 @@ class ToolResult:
     # Present only for a returned admission refusal. Its ordered public
     # payload is in data. The category is a Python and audit fact.
     argument_error_category: ToolArgumentErrorCategory | None = None
+    approval_notes: tuple[str, ...] = ()
     _validation_snapshot_hash: str | None = field(default=None, compare=False, repr=False)
     # True when this failure envelope deliberately withheld the pre-mutation
     # state's validate() entries (full-replacement rejections,
@@ -1046,7 +1053,7 @@ class ToolResult:
         _require_validation_guidance(self.validation_guidance)
         _require_applied_component(self.applied_component)
         validate_hint_requirements(self.post_call_hints)
-        freeze_fields(self, "affected_nodes", "post_call_hints")
+        freeze_fields(self, "affected_nodes", "post_call_hints", "approval_notes")
         if self.data is not None:
             freeze_fields(self, "data")
         if self.plugin_schemas is not None:
@@ -3011,7 +3018,7 @@ def _server_staged_requirement_boundary(
         return options, None
     stored_rows = stored_options[INTERPRETATION_REQUIREMENTS_KEY]
     if not isinstance(stored_rows, (list, tuple)):
-        raise AuditIntegrityError(f"Stored interpretation requirements for node {node_id!r} are not rows")
+        raise AuditIntegrityError(f"Stored interpretation requirements for node {node_id!r} are not rows", damaged_session_state=True)
     # A stored decision review whose term this release does not register is
     # not server-staged here, so the loop below would skip it and the model's
     # rows would replace it unseen. Refuse the session instead.
@@ -3019,10 +3026,12 @@ def _server_staged_requirement_boundary(
     echoes: dict[str, str] = {}
     for stored in stored_rows:
         if not isinstance(stored, Mapping):
-            raise AuditIntegrityError(f"Stored interpretation requirement for node {node_id!r} is not a row")
+            raise AuditIntegrityError(f"Stored interpretation requirement for node {node_id!r} is not a row", damaged_session_state=True)
         term = stored["user_term"]
         if not isinstance(term, str):
-            raise AuditIntegrityError(f"Stored interpretation requirement for node {node_id!r} has no valid user term")
+            raise AuditIntegrityError(
+                f"Stored interpretation requirement for node {node_id!r} has no valid user term", damaged_session_state=True
+            )
         if not is_server_staged_review(stored["kind"], term):
             continue
         shell = {
@@ -3205,7 +3214,7 @@ def _resolver_owned_interpretation_requirement_error(
             return malformed_error
         if "display_title" in requirement:
             display_title = requirement["display_title"]
-            if type(display_title) is not str or not display_title.strip() or len(display_title) > 200:
+            if type(display_title) is not str or not display_title.strip() or len(display_title) > DISPLAY_TITLE_MAX_LENGTH:
                 return malformed_error
         kind = requirement["kind"]
         user_term = requirement["user_term"]

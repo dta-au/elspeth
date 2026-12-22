@@ -90,10 +90,12 @@ class AggNodeEntry:
 class RunContext:
     """Return type for RunContextFactory.initialize_run_context().
 
-    Bundles the five objects created during run initialization that are
-    consumed by subsequent phases. Short-lived: consumed immediately to
-    build LoopContext. Mapping fields are wrapped for consistency with
-    GraphArtifacts.
+    Bundles the objects created during run initialization that are
+    consumed by subsequent phases. Mapping fields are wrapped for
+    consistency with GraphArtifacts.
+
+    ``transforms`` holds every transform instance that the run started and
+    must close: the configured ones, then the collectors' plugins.
     """
 
     ctx: PluginContext
@@ -101,6 +103,7 @@ class RunContext:
     coalesce_executor: CoalesceExecutor | None
     coalesce_node_map: Mapping[CoalesceName, NodeID]
     agg_transform_lookup: Mapping[str, AggNodeEntry]
+    transforms: tuple[TransformProtocol, ...]
 
     def __post_init__(self) -> None:
         freeze_fields(self, "coalesce_node_map", "agg_transform_lookup")

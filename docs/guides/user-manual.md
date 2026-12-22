@@ -816,7 +816,7 @@ What Composer will not do:
   so is a copy, in a forked session, of a file the LLM created.
 - **Use `default_content`.** A fallback value for rows that match no entry is
   not available in Composer. Ask for unmatched rows to fail and go to an error
-  output (`on_miss: fail`, the default) or to carry a null (`on_miss: null`).
+  output (`on_miss: fail`, the default) or to carry a null (`on_miss: "null"`, quoted).
 - **Import literal content.** **Import YAML** refuses a `file_inject` node
   whose `content` is written out as text, or that sets `default_content`. The
   message names the node and the option. Remove that option from the YAML,

@@ -415,6 +415,14 @@ class ComposerOperationAssistantWrite:
     composition_state_id: UUID | None
 
 
+class ComposerOperationDamagedError(AuditIntegrityError):
+    """One stored operation cannot be read as the record its writers store.
+
+    It names damage to that operation alone, so a caller can refuse its
+    session and keep serving the others. The stored row is not changed.
+    """
+
+
 class ComposerOperationConflictError(RuntimeError):
     def __init__(self, *, session_id: UUID, operation_id: str) -> None:
         self.session_id = session_id

@@ -27,6 +27,16 @@ or an image.
 
 ### Upgrade notes
 
+- **Expect the Composer MCP server to keep running past a damaged session.**
+  The server used to refuse every call after one session's stored data
+  proved damaged. It now refuses that session alone, with the code
+  `session_damaged` and a message that names it. Other sessions keep
+  working. Unsaved work that proves damaged is refused in the same way, with
+  a null `session_id`. So is a session whose event file refuses a record. The
+  server then keeps that session's records in
+  `<session_id>.events.recovered.jsonl`. Alert on the code if you relied on
+  the server stopping. Damage that the server cannot tie to one session, or
+  cannot record, still stops it. See the [lifecycle guide](docs/guides/composer-mcp-lifecycle.md#tool-call-records).
 - **Supply deployment values for connection options.** Saved pipelines with
   unfilled example values fail validation, including the marked table name
   in the database sink example. Replace them before starting a run. Finish
@@ -221,6 +231,23 @@ or an image.
   hashes can differ and remain unchanged. An `expand_width_exceeded`
   refusal still hashes the Python rendering of the reason. It has no
   transform error row to compare.
+- **Review the size of transform diagnostics.** One error reason, one
+  success reason and one completion context may each hold 1 MiB of ordinary
+  detail. In an error reason above that, `budget` markers replace the largest
+  top-level values until the rest fits. A single text above 256 KiB is also
+  replaced by a marker. A success reason or context above the limit now fails
+  that row, batch or group through its error route, and the run continues. The
+  context of an error is replaced by a note instead, so the error keeps its
+  cause. An aggregation stores its own context, so it does not check the one
+  its transform returns. These lists do not count
+  toward the limit and are stored in full: the missing fields of a JSON
+  expansion, the colliding fields of a JSON or CSV expansion, field changes
+  that name fields of the row, unscanned field warnings, quarantined batch
+  positions, rejected LLM attempts and pagination pages.
+- **Read omission counts in batch diagnostics.** The shipped batch transforms
+  store at most 512 `row_errors` and report the rest in `row_errors_omitted`.
+  Other sampled lists use the same `_omitted` suffix. A configured baseline
+  label above 200 characters is cut in the error, with a note of its length.
 - **Check custom transform error details.** Return a dictionary with string
   keys and a valid `reason`. Use dictionaries for nested mappings and
   materialize set views such as `dict.keys()` as lists. The root fields
@@ -555,6 +582,25 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- One unreadable Composer MCP session file no longer breaks `list_sessions`.
+  `load_session` refuses the file and gives the reason.
+- A damaged stored Composer operation no longer counts toward
+  `composer_async_max_queued_operations`, so it blocks only its own session.
+  This holds after a restart and across processes. The worker passes over
+  such rows to reach the sound ones, logs each one once per process and reads
+  it again every minute in case it was repaired. Each scan still reads past
+  them, so remove or repair damaged rows if there are thousands.
+- One stored Composer operation whose text is not valid UTF-8 no longer stops
+  the worker and admission for every other session on SQLite. A lost or
+  locked database is still reported as before.
+- A session whose stored Composer operation is damaged now says so. Sending,
+  reading, stopping and streaming return HTTP 409 with the error type
+  `composer_operation_damaged`. Before, sending claimed that a request was in
+  progress, and reading or stopping returned a server error. The web page
+  stops waiting and offers no retry. You can archive the session.
+- When a full replacement gives one name to two components, or repeats a node,
+  output or edge ID, the refusal now names the component and the kinds that
+  share the name. It reports every clash and unknown edge endpoint at once.
 - Verification matches repeated LLM requests to the recorded attempts in
   order. The original request must still match before transport starts.
 - Web scrape validates the record source before address resolution or replay
@@ -609,6 +655,27 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - When the audit database, sessions database, rate-limit store or local account store fails to start, ELSPETH now closes the database connections and files it had opened before reporting the original error.
 - Switching chat sessions opens the new transcript at the right place: an empty one at the top and a loaded one at its latest message, reached without an animated scroll. The jump-to-latest button no longer stays visible or flashes after a switch or when the transcript is cleared.
 - Composer: validation repair guidance now describes each fix as an edit to the pipeline proposal, names only tools the planner can use, and states the conditions a repair must meet, so following it no longer leads to a further refusal in the covered cases. A connection named like a pipeline output is now repaired by renaming both its producer and its readers, and a pipeline cycle has its own repair naming the routes that can close it. A step's suggested destinations no longer include its own input. The shared fork-branch message names two barriers and counts the rest.
+- Composer: following a validation repair as written now clears its error in more cases. The guidance tells a planner to
+  trace a missing field to the step that creates it, to update readers of a nested merge when branches move, to compare
+  a numeric gate condition with a value, to use a query's own variable names, and to resend a rejected new component
+  instead of patching it. Guidance that a pipeline proposal can receive names a tool outside the planner's palette only
+  where it says so, and the LLM step's own option refusals no longer show an edit-tool call.
+- `file_inject`: the option help, refusals and documentation now write the null miss policy as `on_miss: "null"`. A bare
+  YAML or JSON `null` means unset, which fails the row. The policy itself is unchanged.
+- Composer: rebinding a source to another file keeps its configured options when the call omits them and the source
+  plugin is unchanged, and the result names the kept options. Options sent with the call replace all of them. When the
+  new file differs, `set_source_from_blob` checks the kept options against its header and refuses, naming the settings
+  that do not fit (`source_options_file_mismatch`). When the start of the file does not show whether they fit, the
+  options stay and the result says they were not checked. A change that waits for approval says so on its card.
+- Composer: the repairs for an invalid source, node, output, scope, connection or branch name state the exact length
+  limit, characters and reserved names. The repair for two producers of one connection now also names a queue. A coalesce with fewer than two different branches now gets a repair.
+- Composer: a pipeline proposal with an unknown node type, a reserved or invalid name, or a name shared between
+  components now receives its specific error code and repair.
+- Composer: adding, patching or inserting a step whose term review is not wired into the prompt now reports
+  `vague_term_unwired`, as a whole-pipeline proposal already did.
+- Composer: the planner instructions and tool descriptions now match the tools on review status in edit results, named
+  sources, oversized state reads, proposals made before the pipeline changed, model-choice reviews, gate-route
+  reviews and files the assistant wrote.
 - Scripts: during a merge, the trust-tier ratchet pre-commit hook compares the merged tree against every parent, so a merge is no longer refused for findings a merged branch already carries. A malformed merge record stops the hook without a verdict.
 - Scripts: the full-suite release gate quotes the interpreter, checkout and run-directory paths in its stage commands,
   so a checkout whose path holds spaces or shell pattern characters runs every stage with its own interpreter instead
@@ -628,6 +695,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   installed package carries none, at `/usr/share/doc/elspeth/third-party/tokenizers-0.22.2/LICENSE` (root-owned,
   read-only). A test binds the shipped text to its recorded version and digest, and the release workflow checks the
   text, its owner and mode in the application images.
+- A collector's plugin now gets the full lifecycle. A run and a resume call its `on_start`, `runtime_preflight` (when
+  the plugin requires it), `on_complete` and `close`, as for any other transform. Previously only `process` was called.
+- A process started with `elspeth join` reads payload references as the run's leader does. When the run had refused a
+  row's reference and the payload was registered later, the joined process ended with an error. The row now gets its
+  recorded row error.
 - The application and gateway images include a native dependency index and
   bundled notices under `/usr/share/doc/elspeth/compiled`. The index lists
   the installed files, references visible in the binaries and additional

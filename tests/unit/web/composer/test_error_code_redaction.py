@@ -77,6 +77,7 @@ _VALIDATION_ERROR = CodeSlot("execution/schemas.py", "ValidationError")
 _ENTRY = CodeSlot("composer/state.py", "ValidationEntry")
 _POLICY_FINDING = CodeSlot("plugin_policy/validation.py", "PluginPolicyFinding")
 _STORED_VALIDATION = CodeSlot("sessions/protocol.py", "CompositionValidationError")
+_REVIEW_CONTRACT_ERROR = CodeSlot("interpretation_state.py", "ReviewContractError")
 _CANDIDATE_FINDING = CodeSlot("composer/pipeline_planner.py", "_CandidateFeedbackFinding")
 
 _EXACT_SUBSTRING_RETURN = ReturnCode(
@@ -120,7 +121,7 @@ _MUTATION_CODES = Vocabulary("_common._MUTATION_BLOCKING_INVARIANT_CODES", lambd
 _CHECKPOINT_SITE = (
     "composer/tools/sessions.py",
     "_build_set_pipeline_candidate",
-    "reason if reason in _CHECKPOINT_VALIDATION_CODES else 'checkpoint_ineligible'",
+    "reason",
 )
 _ROW_UNION_CODES = Vocabulary("_common._ROW_UNION_INTRINSIC_ERROR_CODES", lambda: _common._ROW_UNION_INTRINSIC_ERROR_CODES)
 _BLOB_INLINE_CODES = Vocabulary(
@@ -166,8 +167,12 @@ _PASS_THROUGH_SOURCES: dict[SiteKey, tuple[Upstream, ...]] = {
     ("composer/tools/sessions.py", "_legacy_source_rejection", "header_conflict.error_code"): (
         CodeSlot("composer/tools/sources.py", "_InlineCsvSourceRefusal"),
     ),
+    ("composer/tools/sessions.py", "_build_set_pipeline_candidate", "review_contract_error.error_code"): (_REVIEW_CONTRACT_ERROR,),
     ("composer/tools/state_inspection.py", "_summarized_validation", "entry.error_code"): (_ENTRY,),
     ("composer/tools/state_inspection.py", "enforce_state_inspection_limit", "primary.error_code"): (_ENTRY,),
+    ("composer/tools/transforms.py", "_apply_guarded_node_option_patch", "review_contract_error.error_code"): (_REVIEW_CONTRACT_ERROR,),
+    ("composer/tools/transforms.py", "_commit_node_candidate", "review_contract_error.error_code"): (_REVIEW_CONTRACT_ERROR,),
+    ("composer/tools/transforms.py", "_execute_splice_transform", "review_contract_error.error_code"): (_REVIEW_CONTRACT_ERROR,),
     ("composer/turn_audit.py", "_state_payload_for_compose_turn", "error.error_code"): (_ENTRY,),
     ("execution/_validation_authoring.py", "lower_plugin_policy", "item.error_code"): (_POLICY_FINDING,),
     ("execution/_validation_diagnostics.py", "_reframe_settings_missing_parts", "_SETTINGS_MISSING_PART_REFRAMES[part][0]"): (
@@ -1757,6 +1762,7 @@ def _persisted_first_error(tool_name: str, error_code: str) -> dict[str, object]
         ("set_pipeline", "source_blob_plugin_required"),
         ("set_pipeline", "source_blob_changed"),
         ("set_pipeline", "source_blob_encoding_invalid"),
+        ("set_source_from_blob", "source_options_file_mismatch"),
         ("set_source_from_blobs", "source_blob_duplicate"),
         ("set_source_from_blobs", "source_blob_review_required"),
         ("patch_source_options", "source_binding_locked"),

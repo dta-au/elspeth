@@ -12,7 +12,34 @@ from tests.fixtures.identities import ensure_test_identity
 from tests.helpers.postgres_target import postgres_test_target
 from tests.testcontainer.web.test_session_operation_fence_postgres import _register_instance
 from tests.unit.web.coordination.test_composer_operation_authority import (
+    test_a_damaged_operation_refuses_its_session_with_its_own_reason as test_a_damaged_operation_refuses_its_session_with_its_own_reason,
+)
+from tests.unit.web.coordination.test_composer_operation_authority import (
+    test_a_failed_read_is_not_taken_for_a_damaged_operation as test_a_failed_read_is_not_taken_for_a_damaged_operation,
+)
+from tests.unit.web.coordination.test_composer_operation_authority import (
+    test_a_repaired_operation_is_found_again as test_a_repaired_operation_is_found_again,
+)
+from tests.unit.web.coordination.test_composer_operation_authority import (
+    test_a_row_deleted_before_it_is_read_alone_does_not_end_the_scan as test_a_row_deleted_before_it_is_read_alone_does_not_end_the_scan,
+)
+from tests.unit.web.coordination.test_composer_operation_authority import (
+    test_a_row_deleted_between_pages_does_not_end_the_scan as test_a_row_deleted_between_pages_does_not_end_the_scan,
+)
+from tests.unit.web.coordination.test_composer_operation_authority import (
+    test_a_running_operation_holds_capacity_unless_it_is_damaged as test_a_running_operation_holds_capacity_unless_it_is_damaged,
+)
+from tests.unit.web.coordination.test_composer_operation_authority import (
+    test_a_scan_that_starts_over_counts_no_row_twice as test_a_scan_that_starts_over_counts_no_row_twice,
+)
+from tests.unit.web.coordination.test_composer_operation_authority import (
+    test_a_stored_time_the_driver_cannot_load_is_damage_to_its_own_row as test_a_stored_time_the_driver_cannot_load_is_damage_to_its_own_row,
+)
+from tests.unit.web.coordination.test_composer_operation_authority import (
     test_admission_binding_conflict_precedes_missing_base_membership as test_admission_binding_conflict_precedes_missing_base_membership,
+)
+from tests.unit.web.coordination.test_composer_operation_authority import (
+    test_admission_counts_the_sound_operations_behind_damaged_ones as test_admission_counts_the_sound_operations_behind_damaged_ones,
 )
 from tests.unit.web.coordination.test_composer_operation_authority import (
     test_admission_replay_conflict_active_owner_and_provider as test_admission_replay_conflict_active_owner_and_provider,
@@ -31,6 +58,9 @@ from tests.unit.web.coordination.test_composer_operation_authority import (
 )
 from tests.unit.web.coordination.test_composer_operation_authority import (
     test_concurrent_same_id_is_one_immutable_admission as test_concurrent_same_id_is_one_immutable_admission,
+)
+from tests.unit.web.coordination.test_composer_operation_authority import (
+    test_damaged_operations_hold_no_admission_capacity_and_block_only_their_own_session as test_damaged_operations_hold_no_admission_capacity_and_block_only_their_own_session,
 )
 from tests.unit.web.coordination.test_composer_operation_authority import (
     test_direct_sql_child_cancel_waits_for_actual_thread_completion as test_direct_sql_child_cancel_waits_for_actual_thread_completion,
@@ -106,6 +136,12 @@ from tests.unit.web.coordination.test_composer_operation_authority import (
 )
 from tests.unit.web.coordination.test_composer_operation_authority import (
     test_running_bundle_rejects_nullability_and_fence_holes as test_running_bundle_rejects_nullability_and_fence_holes,
+)
+from tests.unit.web.coordination.test_composer_operation_authority import (
+    test_scans_and_admission_pass_more_damaged_rows_than_a_page_and_the_skip_list_hold as test_scans_and_admission_pass_more_damaged_rows_than_a_page_and_the_skip_list_hold,
+)
+from tests.unit.web.coordination.test_composer_operation_authority import (
+    test_sound_operations_still_fill_admission_capacity as test_sound_operations_still_fill_admission_capacity,
 )
 from tests.unit.web.coordination.test_composer_operation_authority import (
     test_stale_claim_cannot_release_or_renew_reclaimed_work as test_stale_claim_cannot_release_or_renew_reclaimed_work,

@@ -25,6 +25,7 @@ from elspeth.composer_mcp import audit
 from elspeth.composer_mcp.audit import (
     JsonlEventRecorder,
     events_sidecar_path,
+    recovery_sidecar_path,
     verify_events_sidecar_integrity,
 )
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, ToolArgumentErrorCategory
@@ -487,16 +488,41 @@ def test_failed_drain_cannot_silently_resolve_or_redirect(tmp_path: Path) -> Non
     recorder.record(_make_invocation(1))
     path = events_sidecar_path(tmp_path, sid)
     path.mkdir()
-    with pytest.raises(OSError):
+    recovery = recovery_sidecar_path(tmp_path, sid)
+    recovery.mkdir()
+    with pytest.raises(OSError) as refused:
         recorder.resolve_session(sid)
+    assert refused.value.filename == str(path)
     path.rmdir()
+    recovery.rmdir()
     with pytest.raises(AuditIntegrityError, match="append failed"):
         recorder.resolve_session(sid)
     with pytest.raises(AuditIntegrityError, match="append failed"):
         recorder.resolve_session("def456abc123")
     with pytest.raises(AuditIntegrityError, match="append failed"):
         recorder.record(_make_invocation(2))
-    assert not list(tmp_path.glob("*.events.jsonl"))
+    assert not list(tmp_path.glob("*.events*.jsonl"))
+
+
+def test_one_refused_sidecar_keeps_its_records_and_leaves_the_other_sessions(tmp_path: Path) -> None:
+    sid, other = "abc123def456", "def456abc123"
+    recorder = JsonlEventRecorder(tmp_path, lambda: None)
+    recorder.record(_make_invocation(1))
+    path = events_sidecar_path(tmp_path, sid)
+    path.mkdir()
+    recorder.resolve_session(sid)
+    assert recorder.events_unwritable(sid) and not recorder.events_unwritable(other)
+    # The first file stays out of use, so one session's later records are together.
+    path.rmdir()
+    recorder.record_for_session(_make_invocation(2), sid)
+    recorder.record_for_session(_make_invocation(3), other)
+    recovery = recovery_sidecar_path(tmp_path, sid)
+    verify_events_sidecar_integrity(recovery)
+    assert [json.loads(line)["tool_call_id"] for line in recovery.read_text(encoding="utf-8").splitlines()] == ["tc-1", "tc-2"]
+    assert [json.loads(line)["tool_call_id"] for line in events_sidecar_path(tmp_path, other).read_text(encoding="utf-8").splitlines()] == [
+        "tc-3"
+    ]
+    assert not path.exists()
 
 
 @pytest.mark.parametrize("buffered", [True, False], ids=["drain", "direct"])

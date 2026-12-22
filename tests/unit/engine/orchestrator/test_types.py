@@ -303,6 +303,7 @@ class TestRunContext:
             coalesce_executor=None,
             coalesce_node_map={CoalesceName("m1"): NodeID("c1")},
             agg_transform_lookup={"node1": AggNodeEntry(transform=object(), node_id=NodeID("agg1"))},
+            transforms=(),
         )
         assert isinstance(run_ctx.coalesce_node_map, MappingProxyType)
         assert isinstance(run_ctx.agg_transform_lookup, MappingProxyType)
