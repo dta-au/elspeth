@@ -240,6 +240,8 @@ class TestOutcomeAnalysisCompleted:
                     _QueryResult(scalar_value=0),
                     # expand_operations (ADR-042 D3 / WS6 Task 7)
                     _QueryResult(scalar_value=0),
+                    # tokens of the run
+                    _QueryResult(scalar_value=13),
                 ]
             )
         )
@@ -248,6 +250,8 @@ class TestOutcomeAnalysisCompleted:
         result = get_outcome_analysis(db, factory, "run-123")
 
         assert "error" not in result
+        assert result["summary"]["terminal_tokens"] == 10
+        assert result["summary"]["non_terminal_tokens"] == 3
         outcomes = result["outcome_distribution"]
         assert len(outcomes) == 2
 
@@ -284,6 +288,8 @@ class TestOutcomeAnalysisCompleted:
                     _QueryResult(scalar_value=0),
                     _QueryResult(scalar_value=0),
                     # expand_operations (ADR-042 D3 / WS6 Task 7)
+                    _QueryResult(scalar_value=0),
+                    # tokens of the run
                     _QueryResult(scalar_value=0),
                 ]
             )
