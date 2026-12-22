@@ -3336,7 +3336,6 @@ def reconcile_payloads(
     """
     import sqlite3
 
-    from sqlalchemy.engine import make_url
     from sqlalchemy.exc import SQLAlchemyError
 
     from elspeth.cli_helpers import resolve_audit_passphrase
@@ -3381,9 +3380,6 @@ def reconcile_payloads(
                     f"Payload reconciliation setup failed ({type(exc).__name__}). Check the settings, service environment, "
                     "audit key configuration and enrolled stores before retrying."
                 ) from None
-            # Name the database without its credentials or options.
-            parsed = make_url(url)
-            database = "/".join(part for part in (parsed.host, parsed.database) if part)
             with (
                 _open_writable_landscape(config, db_url=url, passphrase=passphrase, create_tables=False)
                 if delete
@@ -3392,6 +3388,9 @@ def reconcile_payloads(
                 binding = ready_binding(db, store)
                 manager = LeftoverManager(db, FilesystemPayloadStore.open_existing(binding))
                 report = LeftoverReport(binding.root_id)
+                # Name the database without its credentials or options, as the opened engine holds it.
+                opened = db.engine.url
+                database = "/".join(part for part in (opened.host, opened.database) if part)
 
                 def confirm(found: LeftoverTotals) -> None:
                     # Asked after the folder is counted, so the question states what the answer removes.

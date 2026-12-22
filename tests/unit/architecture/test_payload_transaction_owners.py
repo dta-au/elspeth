@@ -132,8 +132,8 @@ def _change(units: Sequence[gate.SourceUnit], path: str, before: str, after: str
         ("landscape/scheduler/payloads", "prepared.require_prior_on(conn)", "prepared.require_prior_on(other)"),
         (
             "inline",
-            "_register_on(conn, binding, entry, _clock(view), frozenset(view.rows), view.open_installs())",
-            "_register_on(other, binding, entry, _clock(view), frozenset(view.rows), view.open_installs())",
+            "_register_on(conn, owner.binding, entry, _clock(view), frozenset(view.rows), view.open_installs())",
+            "_register_on(other, owner.binding, entry, _clock(view), frozenset(view.rows), view.open_installs())",
         ),
         ("inline", "owner._authorize(conn)", "owner._authorize(other)"),
         (
@@ -148,7 +148,7 @@ def _change(units: Sequence[gate.SourceUnit], path: str, before: str, after: str
             "with other.begin_nested():\n        _record_on(conn, decision, receipt)",
         ),
         ("inline", "conn.execute(\n        attempts.insert(),", "other.execute(\n        attempts.insert(),"),
-        ("inline", "durability import _require_local, durable_transaction,", "foreign import _require_local, durable_transaction,"),
+        ("inline", "durability import _require_local, durable_phase,", "foreign import _require_local, durable_phase,"),
         ("landscape/run_lifecycle_repository", "with admit_run_on(conn,", "with admit_run_on(other,"),
         ("landscape/data_flow/tokens", "self.publication.publish_on(conn)", "self.publication.publish_on(other)"),
         ("landscape/scheduler/payloads", "prepared.publish_on(conn)", "prepared.publish_on(other)"),
