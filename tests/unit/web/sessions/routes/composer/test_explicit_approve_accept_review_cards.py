@@ -808,8 +808,10 @@ async def test_review_tool_is_refused_for_a_row_inside_a_pending_proposal(tmp_pa
 
     assert seen["staged"]["data"]["status"] == "APPROVAL_REQUIRED"
     assert seen["review"] == {
+        "success": False,
+        "error_code": "semantic_rule",
         "error": "Tool 'request_interpretation_review' failed: 'affected_node_id' must be a pending llm_model_choice "
-        "interpretation requirement or placeholder, got missing pending llm_model_choice review site"
+        "interpretation requirement or placeholder, got missing pending llm_model_choice review site",
     }
     assert seen["resend"]["success"] is False
     assert [error["error_code"] for error in seen["resend"]["validation"]["errors"]] == ["approval_proposal_pending"]

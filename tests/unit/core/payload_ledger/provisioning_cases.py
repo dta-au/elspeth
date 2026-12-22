@@ -280,6 +280,13 @@ def replace_registration_result(conn: Connection, monkeypatch: pytest.MonkeyPatc
 class ProvisioningCases:
     """Provisioning, populated-root refusal, binding and interrupted provisioning at the API."""
 
+    @pytest.fixture(autouse=True)
+    def _roots_the_cases_make_are_owner_writable_only(self) -> Iterator[None]:
+        """The cases plant roots with a plain mkdir; a group-writable one is refused before the state under test."""
+        previous = os.umask(0o022)
+        yield
+        os.umask(previous)
+
     @pytest.mark.parametrize("invalid", ["db", "root", "telemetry_emit"])
     def test_invalid_provisioning_argument(
         self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid: str

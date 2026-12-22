@@ -11,6 +11,7 @@ import json
 import pytest
 from pydantic import ValidationError
 
+from elspeth.contracts.composer_audit import SchemaViolationCode
 from elspeth.web.composer.bounded_json import JsonBoundaryError, bounded_json_loads
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.redaction import (
@@ -60,7 +61,11 @@ def test_public_dispatch_rejects_object_strings_safely(value: str) -> None:
     arguments = {"plugin": "csv", "on_success": "rows", "on_validation_failure": "discard", "options": value}
     with pytest.raises(ToolArgumentError) as caught:
         execute_tool("set_source", arguments, _empty_state(), _mock_catalog())
-    assert isinstance(caught.value.__cause__, ValidationError)
+    # The declared schema refuses the string before the argument model sees it.
+    assert caught.value.code == "schema_validation"
+    assert [(violation.loc, violation.code) for violation in caught.value.schema_violations] == [
+        (("options",), SchemaViolationCode.INVALID_TYPE)
+    ]
     assert value not in str(caught.value)
 
 

@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import pytest
 
+from elspeth.contracts.composer_audit import SchemaViolationCode
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.web.catalog.schemas import PluginSummary
@@ -2448,8 +2449,6 @@ class TestInspectSourceTool:
         assert result.success is False
 
     def test_missing_blob_id_raises_tool_argument_error(self) -> None:
-        from pydantic import ValidationError as PydanticValidationError
-
         from elspeth.web.composer.protocol import ToolArgumentError
 
         with (
@@ -2457,7 +2456,7 @@ class TestInspectSourceTool:
                 ToolArgumentError,
                 # A missing field is not a JSON-type fault, so the type
                 # guidance is not appended (only *_type/json_* causes get it).
-                match=(r"^'inspect_source arguments' must be object conforming to InspectSourceArgumentsModel, got ValidationError$"),
+                match=(r"^'inspect_source arguments' must be object conforming to InspectSourceArgumentsModel, got invalid_schema$"),
             ) as exc_info,
             _blob_operation(self.engine, self.session_id) as (blob_authority, blob_operation_context),
         ):
@@ -2472,7 +2471,10 @@ class TestInspectSourceTool:
                 session_operation_authority=blob_authority,
                 session_operation_context=blob_operation_context,
             )
-        assert isinstance(exc_info.value.__cause__, PydanticValidationError)
+        assert exc_info.value.code == "schema_validation"
+        assert [(violation.loc, violation.code) for violation in exc_info.value.schema_violations] == [
+            (("blob_id",), SchemaViolationCode.MISSING)
+        ]
 
     @pytest.mark.parametrize("encoding_options", [{}, {"encoding": "utf-8"}], ids=["default", "explicit"])
     def test_inspect_source_does_not_use_unbounded_read_bytes(

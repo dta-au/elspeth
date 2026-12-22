@@ -768,9 +768,19 @@ async def test_rejected_and_interrupted_one_shot_candidates_settle_in_actual_pla
     assert [item.result.disposition for item in stored] == ["retained", "retained", "retained", "not_returned"]
     assert [item.result.content for item in stored] == [candidate.result_canonical for candidate in candidates]
     assert stored[0].result.content == completion.requests[1]["messages"][-1]["content"]
-    assert raw_canary in stored[1].result.content
+    # The refusal names the edge and its code. The rejected endpoint stays in the candidate's private arguments.
+    (refused_edge,) = json.loads(stored[1].result.content)["validation"]["errors"]
+    assert refused_edge["error_code"] == "edge_unknown_node"
+    assert "invalid_edge" in refused_edge["message"]
+    assert raw_canary not in stored[1].result.content
+    for retained in (stored[1].arguments, stored[1].authority_arguments, stored[1].wire_arguments):
+        assert retained.disposition == "retained"
+        assert raw_canary in retained.content
     assert raw_canary not in completion.requests[2]["messages"][-1]["content"]
-    assert stored[2].result.content == completion.requests[3]["messages"][-1]["content"]
+    # Argument refusals reach the provider in reading order and are stored as the canonical form of the same body.
+    refused_filename = json.loads(completion.requests[3]["messages"][-1]["content"])
+    assert refused_filename["error_code"] == "semantic_rule"
+    assert stored[2].result.content == canonical_json(refused_filename)
     assert stored[3].result.content is None and stored[3].result.retained_sha256 is None
 
 

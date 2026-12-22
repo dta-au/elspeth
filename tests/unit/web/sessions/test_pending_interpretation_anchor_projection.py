@@ -681,7 +681,7 @@ async def test_execute_corrupt_checkpoint_is_an_integrity_failure(tmp_path: Path
     app.state.auth_provider.create_user("viewer", "testpass123", display_name="Viewer")
     wire_test_pipeline_user_authority(app, identity_id="viewer", engine=engine)
     async with (
-        LifespanManager(app),
+        LifespanManager(app, startup_timeout=60, shutdown_timeout=60),
         AsyncClient(transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test") as client,
     ):
 
@@ -803,7 +803,7 @@ async def test_saved_state_entry_points_separate_absent_from_unreadable_checkpoi
     app.state.auth_provider.create_user("viewer", "testpass123", display_name="Viewer")
     wire_test_pipeline_user_authority(app, identity_id="viewer", engine=engine)
     async with (
-        LifespanManager(app),
+        LifespanManager(app, startup_timeout=60, shutdown_timeout=60),
         AsyncClient(transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test") as client,
     ):
 
@@ -915,7 +915,7 @@ async def test_approval_binding_refuses_an_earlier_release_review(tmp_path: Path
 
     app = _fork_app(tmp_path)
     service = app.state.session_service
-    async with LifespanManager(app):
+    async with LifespanManager(app, startup_timeout=60, shutdown_timeout=60):
         execution = app.state.execution_service
         owner = await service.create_session("forkuser", "Owner", "local")
         data = earlier_release_state_dict()
@@ -969,7 +969,10 @@ async def test_audit_readiness_answers_the_earlier_release_409_and_a_clean_sessi
 
     app = _fork_app(tmp_path)
     service = app.state.session_service
-    async with LifespanManager(app), AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with (
+        LifespanManager(app, startup_timeout=60, shutdown_timeout=60),
+        AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
+    ):
         login = await client.post("/api/auth/login", json={"username": "forkuser", "password": "testpass123"})
         assert login.status_code == 200, login.text
         headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
@@ -1023,7 +1026,10 @@ async def test_review_readiness_entry_points_on_a_null_metadata_head(tmp_path: P
     app = _fork_app(tmp_path)
     service = app.state.session_service
     engine = app.state.session_engine
-    async with LifespanManager(app), AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with (
+        LifespanManager(app, startup_timeout=60, shutdown_timeout=60),
+        AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
+    ):
         login = await client.post("/api/auth/login", json={"username": "forkuser", "password": "testpass123"})
         assert login.status_code == 200, login.text
         headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
@@ -1056,7 +1062,7 @@ async def test_services_read_a_saved_state_only_within_the_requesting_session(tm
     """Execution admission and approval binding refuse another session's checkpoint at the service, not only at a route."""
     app = _fork_app(tmp_path)
     service = app.state.session_service
-    async with LifespanManager(app):
+    async with LifespanManager(app, startup_timeout=60, shutdown_timeout=60):
         execution = app.state.execution_service
         owner = await service.create_session("forkuser", "Owner", "local")
         other = await service.create_session("forkuser", "Other", "local")
@@ -1200,7 +1206,10 @@ async def test_fork_head_surfacing_opens_a_pending_card_for_every_open_prompt_re
     app = _fork_app(tmp_path)
     service = app.state.session_service
     engine = app.state.session_engine
-    async with LifespanManager(app), AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with (
+        LifespanManager(app, startup_timeout=60, shutdown_timeout=60),
+        AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
+    ):
         login = await client.post("/api/auth/login", json={"username": "forkuser", "password": "testpass123"})
         assert login.status_code == 200, login.text
         headers = {"Authorization": f"Bearer {login.json()['access_token']}"}

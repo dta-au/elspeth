@@ -76,6 +76,7 @@ from elspeth.web.secrets.wiring_policy import (
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import chat_messages_table, sessions_table
 from elspeth.web.sessions.schema import initialize_session_schema
+from tests.fixtures.argument_refusals import assert_schema_refusal
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers.composer_effect_origins import effect_binder
 from tests.helpers.session_fences import fenced_operation_context
@@ -2310,10 +2311,7 @@ class TestSecretToolsArgumentValidation:
             tool_arguments_hash="0" * 64,
             validate_arguments=True,
         )
-        assert result.success is False
-        assert "Invalid arguments for tool 'validate_secret_ref'" in result.validation.errors[0].message
-        assert "type" in result.validation.errors[0].message
-        assert "42" not in result.validation.errors[0].message
+        assert_schema_refusal(result, violation=(("name",), "invalid_type"), withheld=("42",))
 
     def test_validate_secret_ref_rejects_extra_field(self) -> None:
         state = _empty_state()
@@ -2328,11 +2326,7 @@ class TestSecretToolsArgumentValidation:
             tool_arguments_hash="0" * 64,
             validate_arguments=True,
         )
-        assert result.success is False
-        assert "Invalid arguments for tool 'validate_secret_ref'" in result.validation.errors[0].message
-        assert "unsupported" in result.validation.errors[0].message
-        assert "OPENROUTER_API_KEY" not in result.validation.errors[0].message
-        assert "value" not in result.validation.errors[0].message
+        assert_schema_refusal(result, violation=((), "unexpected"), withheld=("OPENROUTER_API_KEY", "bogus"))
 
     def test_wire_secret_ref_wrong_type_for_name(self) -> None:
         state = _empty_state()
@@ -2347,10 +2341,7 @@ class TestSecretToolsArgumentValidation:
             tool_arguments_hash="0" * 64,
             validate_arguments=True,
         )
-        assert result.success is False
-        assert "Invalid arguments for tool 'wire_secret_ref'" in result.validation.errors[0].message
-        assert "type" in result.validation.errors[0].message
-        assert "42" not in result.validation.errors[0].message
+        assert_schema_refusal(result, violation=(("name",), "invalid_type"), withheld=("42",))
 
     def test_wire_secret_ref_unknown_target_enum(self) -> None:
         state = _empty_state()
@@ -2365,10 +2356,7 @@ class TestSecretToolsArgumentValidation:
             tool_arguments_hash="0" * 64,
             validate_arguments=True,
         )
-        assert result.success is False
-        assert "Invalid arguments for tool 'wire_secret_ref'" in result.validation.errors[0].message
-        assert "declared values" in result.validation.errors[0].message
-        assert "global" not in result.validation.errors[0].message
+        assert_schema_refusal(result, violation=(("target",), "invalid_choice"), withheld=("global", "OPENROUTER_API_KEY"))
 
     def test_wire_secret_ref_rejects_extra_field(self) -> None:
         state = _empty_state()
@@ -2388,11 +2376,7 @@ class TestSecretToolsArgumentValidation:
             tool_arguments_hash="0" * 64,
             validate_arguments=True,
         )
-        assert result.success is False
-        assert "Invalid arguments for tool 'wire_secret_ref'" in result.validation.errors[0].message
-        assert "unsupported" in result.validation.errors[0].message
-        assert "OPENROUTER_API_KEY" not in result.validation.errors[0].message
-        assert "value" not in result.validation.errors[0].message
+        assert_schema_refusal(result, violation=((), "unexpected"), withheld=("OPENROUTER_API_KEY", "bogus"))
 
 
 # ---------------------------------------------------------------------------
