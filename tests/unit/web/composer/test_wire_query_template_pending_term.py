@@ -66,6 +66,7 @@ from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
     PROMPT_TEMPLATE_PARTS_KEY,
     VAGUE_TERM_QUERY_OVERRIDE_PREFIX,
+    VAGUE_TERM_QUERY_OVERRIDE_REPAIR,
     InterpretationReviewPending,
     materialize_state_for_execution,
     reconcile_authoritative_reviews,
@@ -124,7 +125,7 @@ def _assert_wire_refusal(result: ToolResult, *, node_id: str, field_path: str, c
     assert _QUERY_OVERRIDE_CODE in message
     assert f"node {node_id!r}" in message
     assert f"(count {count})" in message
-    assert "The user must approve the pending term reviews on this node before this wire can succeed." in message
+    assert VAGUE_TERM_QUERY_OVERRIDE_REPAIR in message
     return message
 
 
@@ -367,7 +368,8 @@ def _hand_stranded(healthy: CompositionState, blob: Mapping[str, Any]) -> Compos
     assert vague_term_wiring_count(_options(stranded), user_term=_TERM) == 0
     error = unwired_vague_term_error(stranded)
     assert error is not None
-    assert error.startswith(f"{VAGUE_TERM_QUERY_OVERRIDE_PREFIX} on node {_NODE!r}: requirement {_TERM_ROW!r}")
+    assert error.error_code == _QUERY_OVERRIDE_CODE
+    assert error.message.startswith(f"{VAGUE_TERM_QUERY_OVERRIDE_PREFIX} on node {_NODE!r}: requirement {_TERM_ROW!r}")
     return stranded
 
 

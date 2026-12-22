@@ -183,6 +183,25 @@ PROMPT_SHIELD_LOCAL_CONTENT_AVAILABLE_DRAFT: Final[str] = (
 # :func:`composition_review_contract_error` (session 4c42a794, 2026-09-01).
 VAGUE_TERM_UNWIRED_PREFIX: Final[str] = "Pending vague_term review is not wired for resolution"
 VAGUE_TERM_QUERY_OVERRIDE_PREFIX: Final[str] = "Pending vague_term review is bypassed by a query template"
+# The one repair text for ``vague_term_query_override``: the file-binding
+# refusal and the explanation catalogue both serve it, so they cannot disagree.
+VAGUE_TERM_QUERY_OVERRIDE_REPAIR: Final[str] = (
+    "Keep per-query templates off this node: remove any it has (a patch replaces queries whole, so restate every query). "
+    "Or move the reviewed term to a node whose queries all use the node-level template. Or have the user approve the "
+    "term review cards already raised. Only if a file is meant to be the prompt for every query on the node, bind it as "
+    "the node's whole prompt: that replaces the old prompt and its term reviews, and the file then needs the user's "
+    "approval on its own card before the pipeline can run."
+)
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class ReviewContractError:
+    """A state-level review-contract refusal, coded by the check that made it."""
+
+    error_code: Literal["interpretation_review_contract_unsatisfied", "vague_term_query_override", "vague_term_unwired"]
+    message: str
+
 
 # Honest-provenance sentinel prefix for interpretation event rows written by a
 # BACKEND surfacer (finalization PT auto-surface, kind-general settlement
@@ -764,7 +783,7 @@ def raw_html_cleanup_review_contract_error(state: CompositionState) -> str | Non
     return None
 
 
-def composition_review_contract_error(state: CompositionState) -> str | None:
+def composition_review_contract_error(state: CompositionState) -> ReviewContractError | None:
     """Return the first state-level interpretation-review *contract* error.
 
     Only blocking contracts are aggregated here. The prompt-injection-shield
@@ -778,7 +797,7 @@ def composition_review_contract_error(state: CompositionState) -> str | None:
 
     error = raw_html_cleanup_review_contract_error(state)
     if error is not None:
-        return error
+        return ReviewContractError("interpretation_review_contract_unsatisfied", error)
     return unwired_vague_term_error(state)
 
 
@@ -789,11 +808,11 @@ def composition_review_contract_error(state: CompositionState) -> str | None:
     source_param="state",
     suppresses=("R5",),
     invariant="a malformed row is skipped (unconditional invariant B rejects it downstream) rather than "
-    "raised on; the only outputs are None or an error string naming a well-formed unwired row, so the "
+    "raised on; the only outputs are None or a coded error naming a well-formed unwired row, so the "
     "lenient reads can only under-report, never admit an unresolvable requirement",
     non_raising=True,
 )
-def unwired_vague_term_error(state: CompositionState) -> str | None:
+def unwired_vague_term_error(state: CompositionState) -> ReviewContractError | None:
     """Return the first pending ``vague_term`` review that nothing can resolve.
 
     ``vague_term_wiring_count`` is the single resolvability contract: a
@@ -832,17 +851,20 @@ def unwired_vague_term_error(state: CompositionState) -> str | None:
             requirement_id = requirement["id"] if "id" in requirement and isinstance(requirement["id"], str) else user_term
             query_error = vague_term_query_override_error(node.options["queries"]) if "queries" in node.options else None
             if query_error is not None:
-                return (
+                return ReviewContractError(
+                    "vague_term_query_override",
                     f"{VAGUE_TERM_QUERY_OVERRIDE_PREFIX} on node {node.id!r}: requirement {requirement_id!r} "
-                    f"(user term {user_term!r}). {query_error}"
+                    f"(user term {user_term!r}). {query_error}",
                 )
-            return (
+            return ReviewContractError(
+                "vague_term_unwired",
                 f"{VAGUE_TERM_UNWIRED_PREFIX} on node {node.id!r}: requirement {requirement_id!r} "
                 f"(user term {user_term!r}) has no resolvable prompt wiring. Wire exactly one "
                 f'prompt_template_parts entry {{"kind": "interpretation_ref", "requirement_id": '
-                f"{requirement_id!r}}} into the node's prompt, or drop the requirement row. An "
+                f"{requirement_id!r}}} into the node's prompt, or drop the requirement row and write the "
+                "term as plain prose. An "
                 "unwired requirement stages a review the operator can approve but never resolve, "
-                "and the execution gate blocks Run on it forever."
+                "and the execution gate blocks Run on it forever.",
             )
     return None
 

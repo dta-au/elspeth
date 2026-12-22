@@ -47,7 +47,7 @@ def test_identifiable_legacy_prose_returns_its_indexed_code() -> None:
     assert result.data["error_code"] == "unknown_node_type"
 
 
-@pytest.mark.parametrize("text", ["ZZZ_UNRECOGNIZED_QQQ", "No source configured. LOG UNKNOWN_NODE_TYPE END"])
+@pytest.mark.parametrize("text", ["ZZZ_UNRECOGNIZED_QQQ", "Duplicate edge ID: 'e'. LOG UNKNOWN_NODE_TYPE END"])
 def test_unowned_match_does_not_borrow_a_code_from_elsewhere(text: str) -> None:
     result = execute_tool("explain_validation_error", {"error_text": text}, _empty_state(), _mock_catalog())
     assert "error_code" not in result.data

@@ -1578,14 +1578,13 @@ class SetSourceFromBlobArgumentsModel(BaseModel):
     -------------------
     The JSON schema for ``set_source_from_blob`` does NOT list
     ``options`` as required; the handler at
-    :func:`_execute_set_source_from_blob` reads it via
-    ``arguments.get("options", {})``.  We mirror that absent-equals-empty
-    semantics with ``Field(default_factory=dict)`` rather than declaring
-    ``options: dict | None = None``.  Reason: the summarizer needs to
-    handle a real mapping value and should record an absent slot as an
-    empty option shape, not as a separate ``None`` shape.  Defaulting to
-    ``{}`` preserves "absent = no options" at the argument boundary AND
-    records it accurately on the audit side as an empty-options dict.
+    :func:`_execute_set_source_from_blob` tells an absent slot from a
+    supplied one through ``model_fields_set``: absent keeps the stored
+    options of a same-plugin source, supplied replaces them whole. The slot
+    is declared with ``Field(default_factory=dict)`` rather than
+    ``options: dict | None = None`` because the summarizer needs a real
+    mapping value: the audit side records an absent slot as an empty option
+    shape, not as a separate ``None`` shape.
 
     ``plugin`` omission triggers MIME-type-based inference. Failure-choice
     omission is tracked by model_fields_set and preserves only an existing

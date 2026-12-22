@@ -1098,7 +1098,7 @@ class TestStep3BlobDiscoveryTierMigration:
                 "Wiring a file onto prompt_template REPLACES the whole prompt, whatever was there: prompt_template_parts and every vague-term review of the old text (pending or accepted) are removed, and the file gets its own review card. "
                 "Wiring a file onto system_prompt or one query template replaces only that text and removes no term review. "
                 "A query template is refused (vague_term_query_override) if the wire would strand pending node-level term reviews. "
-                "The user must approve those reviews before the wire can succeed. "
+                "The refusal names the repairs. "
                 "Returns the `field_path` that was wired, plus `superseded_review_ids` when the file superseded reviews of the old prompt."
             ),
             "parameters": {

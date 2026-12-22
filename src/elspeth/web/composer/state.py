@@ -2312,9 +2312,16 @@ _PROMPT_TEMPLATE_UNDECLARED_ROW_FIELDS_FIX: Final[str] = (
     "options.required_input_fields ONLY if the upstream producer guarantees that exact name: declaring one it does "
     "not guarantee is refused when the pipeline is validated. "
     'Where the rejection shows a parenthesised form, declare THAT — a bracket literal such as row["Original Header"] '
-    "is not a legal declaration entry and is rejected on application. Send the full list when you patch: "
-    "patch_node_options replaces the option's value, it does not append. Do not answer this by emptying "
+    "is not a legal declaration entry and is rejected on application. Send the full list: "
+    "a patch replaces the option's value, it does not append. Do not answer this by emptying "
     "required_input_fields: [] withdraws the contract for every field the node reads, including the unconditional ones."
+)
+
+# Shared by the live ``fork_branch_multiple_barriers`` message and the catalogue
+# records for a split fork: a nested merge publishes one field per branch name,
+# so moving or renaming a branch changes what its readers can name.
+NESTED_MERGE_FIELDS_REWIRE: Final[str] = (
+    "A nested merge publishes one field per branch name: update every downstream reference to a branch you rename or move."
 )
 
 # Catalogue guidance for ``query_input_columns_undeclared``. The FIX is the
@@ -2348,7 +2355,7 @@ _LLM_SYSTEM_PROMPT_MISSING_EXPLANATION: Final[str] = (
     "alike: system_prompt is shared by every query on the node."
 )
 _LLM_SYSTEM_PROMPT_MISSING_FIX: Final[str] = (
-    "Change ONLY that node: set options.system_prompt with patch_node_options. If the user supplied system-prompt "
+    "Change ONLY that node: set options.system_prompt. If the user supplied system-prompt "
     "text, use it verbatim. If they supplied only the user prompt, keep their user prompt unchanged and author a "
     "short task-specific system prompt from what they asked the LLM to do — the role and the constraints on the "
     "reply — and tell them you drafted it; it appears on the prompt approval card for them to edit or accept. If you "
@@ -2362,7 +2369,7 @@ _LLM_USER_PROMPT_MISSING_EXPLANATION: Final[str] = (
     "one. The rejection names the node and, in multi-query mode, each query left without a template."
 )
 _LLM_USER_PROMPT_MISSING_FIX: Final[str] = (
-    "Change ONLY that node: set options.prompt_template (or the named queries' template) with patch_node_options. "
+    "Change ONLY that node: set options.prompt_template (or the named queries' template). "
     "Use the user's prompt text verbatim if they supplied it; otherwise author a template that passes the upstream "
     "fields the task needs as '{{ row.<field> }}', declares them in options.required_input_fields, and asks for the "
     "requested reply. If the user has not said what the LLM should do, ask before proceeding."
@@ -4066,7 +4073,7 @@ def _validate_gate_route_parity(condition: str, routes: Mapping[str, str] | None
         return (
             f"Gate condition ({condition!r}) statically returns a numeric value, "
             f"which can never be a route label. Gate conditions must evaluate to a boolean "
-            f'(routes "true"/"false") or to a string route label.'
+            f'(routes "true"/"false"; compare the number with a value to get one) or to a string route label.'
         )
     return None
 
@@ -10022,7 +10029,7 @@ class CompositionState:
                     "Resubmit the complete set_pipeline proposal with each barrier closing one bound fork's complete roster "
                     "of at least two branches. Remove or replace each stray claim. Set row_union.input to the first branch connection. "
                     "For separate barriers sharing a fork, use an unbound fan-out outside all bound regions. Give each arm its own fork gate "
-                    "with globally unique branch names and preserve its processing.",
+                    f"with globally unique branch names and preserve its processing. {NESTED_MERGE_FIELDS_REWIRE}",
                     "high",
                     "fork_branch_multiple_barriers",
                 )

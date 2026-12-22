@@ -2557,7 +2557,8 @@ class TestExplainValidationError:
         )
         assert result.success is True
         assert "source" in result.data["explanation"].lower()
-        assert "set_source" in result.data["suggested_fix"]
+        assert result.data["error_code"] == "no_source_configured"
+        assert "Include a source block in the set_pipeline call" in result.data["suggested_fix"]
 
     def test_explains_unknown_node_reference(self) -> None:
         state = _empty_state()
@@ -2718,7 +2719,7 @@ class TestExplainValidationError:
         )
         assert result.success is True
         # Catalogue fix (from the matched pattern) is preserved.
-        assert "patch_source_options" in result.data["suggested_fix"]
+        assert "A rejected new component was not saved" in result.data["suggested_fix"]
         # And the validator hint is appended verbatim.
         assert ("Expected single-key dict like {'field_name': 'type'} or a string like 'field_name: type'.") in result.data["suggested_fix"]
 
@@ -2753,7 +2754,11 @@ class TestExplainValidationError:
         assert result.success is True
         # Without "Expected " the catalogue fix should be returned
         # unchanged — no synthetic hint, no trailing whitespace artifacts.
-        assert result.data["suggested_fix"] == ("Use set_source to configure a source plugin (e.g. csv, json, dataverse).")
+        from elspeth.web.composer.tools.generation import explain_validation_code
+
+        guidance = explain_validation_code("no_source_configured")
+        assert guidance is not None
+        assert result.data["suggested_fix"] == guidance[1]
 
     def test_expected_hint_stops_at_sentence_boundary(self) -> None:
         state = _empty_state()

@@ -133,7 +133,6 @@ from elspeth.web.interpretation_state import (
     AUTHORING_METADATA_OPTION_KEYS,
     INTERPRETATION_REQUIREMENTS_KEY,
     PROMPT_TEMPLATE_PARTS_KEY,
-    VAGUE_TERM_QUERY_OVERRIDE_PREFIX,
     InterpretationReviewSite,
     approved_prompt_artifact_hash_from_options,
     composition_review_contract_error,
@@ -539,8 +538,8 @@ _UPSERT_NODE_DECLARATION = ToolDeclaration(
         "the call does not re-check them; the `validation` in the result covers the whole graph. Instead of the echo, "
         "the result carries `routing_update` (`id`, `input`, `on_success`, `on_error`), `options_preserved` true, "
         "`reopened_reviews` (`component_id`, `kind`, `user_term`; at most 32) and `reopened_review_count` (all of "
-        "them). A review of what feeds the step (prompt shield) or of a gate's "
-        "routes re-opens when the rewire changes that fact; each one must be approved again before a run. "
+        "them). A review of what feeds the step (prompt shield) "
+        "re-opens when the rewire changes that fact; each one must be approved again before a run. "
         "Fields are node_type-dependent: "
         "transform/aggregation use plugin+options; "
         "gate uses condition+routes (or fork_to) and optional node-level on_error; "
@@ -1155,12 +1154,8 @@ def _commit_node_candidate(state: CompositionState, node: NodeSpec) -> Compositi
     if review_contract_error is not None:
         return _saved_graph_rejection_result(
             state,
-            review_contract_error,
-            error_code=(
-                "vague_term_query_override"
-                if review_contract_error.startswith(VAGUE_TERM_QUERY_OVERRIDE_PREFIX)
-                else "interpretation_review_contract_unsatisfied"
-            ),
+            review_contract_error.message,
+            error_code=review_contract_error.error_code,
             rejected_component=None,
         )
     return new_state
@@ -1835,12 +1830,8 @@ def _execute_splice_transform(
     if review_contract_error is not None:
         return _saved_graph_rejection_result(
             state,
-            review_contract_error,
-            error_code=(
-                "vague_term_query_override"
-                if review_contract_error.startswith(VAGUE_TERM_QUERY_OVERRIDE_PREFIX)
-                else "interpretation_review_contract_unsatisfied"
-            ),
+            review_contract_error.message,
+            error_code=review_contract_error.error_code,
             rejected_component=None,
         )
     profile_validation = context.catalog.validate_composition_state(reconciled)
@@ -2533,12 +2524,8 @@ def _apply_guarded_node_option_patch(
     if review_contract_error is not None:
         return _saved_graph_rejection_result(
             state,
-            review_contract_error,
-            error_code=(
-                "vague_term_query_override"
-                if review_contract_error.startswith(VAGUE_TERM_QUERY_OVERRIDE_PREFIX)
-                else "interpretation_review_contract_unsatisfied"
-            ),
+            review_contract_error.message,
+            error_code=review_contract_error.error_code,
             rejected_component=None,
         )
     echo_note = _echoed_metadata_note(requirement_echo=requirement_echo)

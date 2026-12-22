@@ -725,7 +725,7 @@ def test_planner_feedback_guidance_carries_the_working_path() -> None:
     assert "In the composer, file_inject content must be a file the user uploaded" in explanation
     assert "Tell the user to save the text as a file and upload it" in suggested_fix
     assert "list_blobs / get_blob_metadata" in suggested_fix
-    assert "wire_blob_inline_ref at node:<node_id>.options.files.<entry_name>.content" in suggested_fix
+    assert "wire_blob_inline_ref (where offered) at node:<node_id>.options.files.<entry_name>.content" in suggested_fix
     assert FILE_INJECT_UPLOAD_MARKER_SHAPE == _MARKER_SHAPE
     assert _MARKER_SHAPE in suggested_fix
-    assert "use on_miss: null or on_miss: fail" in suggested_fix
+    assert 'use on_miss: "null" (that string) or on_miss: "fail"' in suggested_fix
