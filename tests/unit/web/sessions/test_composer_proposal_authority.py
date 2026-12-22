@@ -17,7 +17,7 @@ from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.core.canonical import stable_hash
 from elspeth.web.composer.pipeline_planner import PipelinePlanResult
-from elspeth.web.composer.pipeline_proposal import AbsentBase, PipelineProposal
+from elspeth.web.composer.pipeline_proposal import AbsentBase, PipelineProposal, PresentBase
 from elspeth.web.composer.redaction import redact_tool_call_arguments
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.coordination.contracts import SessionOperationContext, SessionOperationFenceLost
@@ -32,7 +32,7 @@ from elspeth.web.sessions.models import (
 )
 from elspeth.web.sessions.proposal_authority import _validated_pipeline_rejection_reason
 from elspeth.web.sessions.proposal_blob_effects import blob_row_snapshot_payload
-from elspeth.web.sessions.proposal_decoder import _tool_proposal_created_payload
+from elspeth.web.sessions.proposal_decoder import _pipeline_creation_reference, _tool_proposal_created_payload
 from elspeth.web.sessions.protocol import (
     CompositionProposalRecord,
     CompositionStateData,
@@ -45,7 +45,7 @@ from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity
-from tests.helpers.proposal_admission import current_staged_admission
+from tests.helpers.proposal_admission import current_staged_admission, stand_in_admission
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
 
@@ -61,6 +61,25 @@ def test_rejection_authority_admits_each_owned_reason(reason: str) -> None:
 def test_rejection_authority_refuses_a_foreign_reason() -> None:
     with pytest.raises(AuditIntegrityError, match="closed vocabulary"):
         _validated_pipeline_rejection_reason("foreign_reason")
+
+
+@pytest.mark.parametrize("candidate", [None, "candidate-evidence"], ids=["composer", "planner"])
+@pytest.mark.parametrize("difference", [None, "tool", "session", "base"])
+def test_a_pipeline_proposal_is_created_only_with_its_own_admission(candidate: str | None, difference: str | None) -> None:
+    session_id = uuid4()
+    own, other = ("set_pipeline", "emit_pipeline_proposal") if candidate is None else ("emit_pipeline_proposal", "set_pipeline")
+    operation = stand_in_admission(other if difference == "tool" else own, uuid4() if difference == "session" else session_id)
+    content_hash = "f" * 64 if difference == "base" else operation.scope.content_hash
+    base = PresentBase(state_id=uuid4(), composition_content_hash=content_hash)
+
+    def create() -> str:
+        return _pipeline_creation_reference(operation, session_id=session_id, candidate_evidence_id=candidate, base=base)
+
+    if difference is None:
+        assert create() == operation.reference
+    else:
+        with pytest.raises(AuditIntegrityError, match=f"names another {difference}"):
+            create()
 
 
 async def _save_composition_state(
