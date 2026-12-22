@@ -2073,6 +2073,10 @@ class _FailureFields(TypedDict):
     rows_not_completed_error: NotRequired[dict[str, str]]
 
 
+class _UnreadableFailureFields(TypedDict):
+    rows_not_completed_error: dict[str, str]
+
+
 class _RunCompletion(ExecutionResult, _FailureFields):
     """CLI completion event fields, assembled before the run closes its audit database."""
 
@@ -2174,17 +2178,14 @@ def _write_interrupted(
     if output_format == "json":
         import json
 
-        event: dict[str, object] = {
-            "event": "interrupted",
-            "run_id": exc.run_id,
-            "rows_processed": exc.rows_processed,
-            "message": str(exc),
-        }
+        fields: _FailureFields | _UnreadableFailureFields
         if isinstance(failures, Exception):
-            event["rows_not_completed_error"] = {"error_type": type(failures).__name__, "message": unreadable}
+            fields = {"rows_not_completed_error": {"error_type": type(failures).__name__, "message": unreadable}}
         else:
-            event.update(_failure_fields(failures))
-        machine_document().write(json.dumps(event))
+            fields = _failure_fields(failures)
+        machine_document().write(
+            json.dumps({"event": "interrupted", "run_id": exc.run_id, "rows_processed": exc.rows_processed, "message": str(exc), **fields})
+        )
         return
     typer.echo(f"\n{command} interrupted after {exc.rows_processed} rows.")
     if isinstance(failures, Exception):
