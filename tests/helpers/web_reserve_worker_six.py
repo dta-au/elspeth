@@ -7,6 +7,8 @@ import inspect
 import json
 import types
 
+from tests.helpers.web_reserve_reviewed_outlines import reviewed_outline_failures
+
 WORKER = "src/elspeth/web/sessions/composer_async_worker.py"
 METHODS = (
     "_run_started",
@@ -199,6 +201,8 @@ def worker_six_local_contracts(units):
                 "qualification": "SOURCE_SCOPE_KIND_ORIGIN_UNKNOWN",
             }
         )
+    if not failures:
+        failures.extend(reviewed_outline_failures("worker six", selected))
     if failures:
         return (failures, receipt)
     rows = []

@@ -13,6 +13,8 @@ import inspect
 import json
 import types
 
+from tests.helpers.web_reserve_reviewed_outlines import reviewed_outline_failures
+
 APP = "src/elspeth/web/app.py"
 WORKER = "src/elspeth/web/sessions/composer_async_worker.py"
 TURN = "src/elspeth/web/sessions/composer_turn.py"
@@ -259,6 +261,9 @@ def worker_caller_local_contracts(units):
             continue
         if digest != REVIEWED_GRAMMARS.get(qualified):
             failures.append("worker caller: complete finite executed grammar changed " + qualified)
+    if not failures:
+        reviewed = {name: selected[name] for name in ("ComposerAsyncWorker._job", "run_composer_turn")}
+        failures.extend(reviewed_outline_failures("worker caller", {name.split(".")[-1]: node for name, node in reviewed.items()}))
     if failures:
         return failures, receipt
     app = selected["_create_app"]
