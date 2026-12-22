@@ -59,6 +59,22 @@ or an image.
   The JSON preview reports the number of new abandonment records in
   `forecast_abandoned_tokens`. A null value means no sweep would run.
   After execution, `abandoned_tokens` counts the entire run.
+- **Check output files written by a run that was resumed from the command
+  line.** In 0.8.20 and earlier, `elspeth resume` could leave an earlier
+  run's rows in a CSV, text or JSON Lines output file. Three things had to
+  hold: the output used `mode: write` (the default), a file from an earlier
+  run was at the configured path, and the run was interrupted before it
+  first wrote to that file. The resumed run then put its rows after the
+  earlier run's rows and was reported as completed. `collision_policy:
+  fail_if_exists` and `auto_increment` did not prevent it: the resumed run
+  wrote into the existing file all the same. You can recognise such a file
+  because it holds more rows than the run reports, with the older run's rows
+  first; a CSV file has one header line. With no collision policy, running
+  the pipeline again writes a clean file. With `auto_increment` the next run
+  writes a clean file beside it, and with `fail_if_exists` the next run is
+  refused until you move the file. From this release a resumed run writes
+  each output in its configured mode and with its configured collision
+  policy, and leaves the same files as a run that was not interrupted.
 - **Check provider text blocks used by the Composer planner.** Each text
   block must contain `type: text` and a string `text`. The optional
   `cache_control` may be null or use `type: ephemeral` with an optional
@@ -539,6 +555,18 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- `elspeth resume` no longer switches CSV, text and JSON Lines outputs to
+  append. A resumed run writes each output in the mode and with the collision
+  policy you configured. An output in `mode: write` holds exactly this run's
+  rows, once each, whether or not a file from an earlier run was at the path.
+  An output in `mode: append` keeps the earlier content once. Before, a run
+  interrupted before its first write to a `mode: write` output kept the
+  earlier file's rows in front of its own and ignored `fail_if_exists` and
+  `auto_increment`. Resume also no longer refuses because an earlier file at
+  the path of a `mode: write` output has different columns; that file is
+  replaced or left alone as your collision policy says. An output in `mode:
+  append` is still checked before any write. See the upgrade note on output
+  files written by a resumed run.
 - The Composer MCP server has about a second less to do when it exits, so a slow or busy machine no longer reaches the
   2 second exit limit in normal use. The limit itself stays, and a server that passes it is still ended.
 - The Composer MCP server now has 30 seconds to start instead of 2. One that does not complete its start in that time is
