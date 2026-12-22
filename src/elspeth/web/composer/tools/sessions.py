@@ -2303,7 +2303,7 @@ def _build_set_pipeline_candidate(
                         state,
                         "The edge references an unknown endpoint (edge_unknown_node). "
                         "Correct its endpoints or remove it and resubmit set_pipeline.",
-                        error_code=reason,
+                        error_code="edge_unknown_node",
                         rejected_component=f"edge:{edge_id}",
                     )
                 )
