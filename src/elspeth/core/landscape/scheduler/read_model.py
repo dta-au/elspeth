@@ -57,7 +57,9 @@ def _recorded_by_the_item(disposition: FromClause, claimed_by: FromClause) -> Co
     after the last such event, or after the token's start, could have recorded
     the outcome. A token has one open item at a time, so no claim of it stays
     open across such an event; this check does not detect a history in which
-    one does.
+    one does. For the same reason an outcome of the token that was written
+    before a barrier hold is counted as well: nothing places an outcome before
+    or after that hold.
 
     The re-claim of a lost item closes it with the outcome the lost claim
     recorded, and that close is the item's one result. An error in place of the
