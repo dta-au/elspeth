@@ -419,7 +419,7 @@ class TestAggregationExecutor:
         assert receipt_kwargs["output_rows"] == (result.row,)
         assert_stable_hash(receipt_kwargs["output_hash"], result.row)
         assert receipt_kwargs["expansion_parent_token_id"] == "t1"
-        assert receipt_kwargs["success_reason"] == {"action": "aggregated"}
+        assert receipt_kwargs["success_reason_json"] == '{"action":"aggregated"}'
         assert [(member.member_ref.token_id, member.action, member.error_hash) for member in receipt_kwargs["members"]] == [
             ("t1", AggregationMemberAction.CONSUME_BATCH, None),
             ("t2", AggregationMemberAction.CONSUME_BATCH, None),

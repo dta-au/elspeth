@@ -126,6 +126,8 @@ def _assert_recorded_reason(conn: Connection, state_id: str, text: str, divert_s
             for _ in range(32):
                 detail = [detail]
         assert envelope == {"reason": envelope["reason"], "detail": detail}
+    elif kind in ("early", "late"):
+        assert envelope == {"reason": envelope["reason"], "response": {"__evidence_redacted__": "budget", "path": "/response"}}
     else:
         assert set(envelope) == {"__non_canonical__", "representation", "serialization_error", "reason"}
         assert envelope["__non_canonical__"] is True

@@ -497,7 +497,7 @@ class NodeStateGuard:
         members: Sequence[AggregationResultMember],
         expansion_parent_token_id: str | None,
         duration_ms: float,
-        success_reason: TransformSuccessReason | None,
+        success_reason_json: str | None,
         context_after: NodeStateContext,
     ) -> None:
         """Complete node, batch, and transform output receipt atomically."""
@@ -515,7 +515,7 @@ class NodeStateGuard:
                 members=members,
                 expansion_parent_token_id=expansion_parent_token_id,
                 duration_ms=duration_ms,
-                success_reason=success_reason,
+                success_reason_json=success_reason_json,
                 context_after=context_after,
             )
         except LandscapePostCommitError:

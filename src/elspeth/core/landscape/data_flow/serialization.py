@@ -17,6 +17,7 @@ from typing import Any, cast
 import elspeth.contracts.errors as contract_errors
 from elspeth.contracts import NonCanonicalMetadata
 from elspeth.contracts.errors import AuditIntegrityError, RecordedReason, TransformErrorCategory, TransformErrorReason
+from elspeth.contracts.evidence_fields_complete import CompleteFields
 from elspeth.contracts.hashing import repr_hash
 from elspeth.contracts.recorded_error import (
     EVIDENCE_DIAGNOSTICS,
@@ -106,13 +107,11 @@ def _root_category(reason: Any) -> TransformErrorCategory:
     return cast(TransformErrorCategory, category)
 
 
-def canonical_or_recorded_error_details_json(error_details: TransformErrorReason) -> str:
+def canonical_or_recorded_error_details_json(error_details: TransformErrorReason, complete_fields: CompleteFields | None = None) -> str:
     """Keep the category outside the scrubber and record value failures explicitly."""
     category = _root_category(error_details)
     try:
-        evidence = scrub_transform_evidence(error_details)
-        evidence["reason"] = category
-        return canonical_json(evidence)
+        return canonical_json(scrub_transform_evidence(error_details, category, complete_fields))
     except contract_errors.TIER_1_ERRORS:
         raise
     except Exception as exc:
@@ -137,9 +136,9 @@ def _require_category(value: object) -> None:
         raise AuditIntegrityError(f"Invalid TransformErrorCategory '{value}' at Tier 1 write boundary")
 
 
-def record_transform_reason(reason: TransformErrorReason) -> RecordedReason:
+def record_transform_reason(reason: TransformErrorReason, *, complete_fields: CompleteFields | None = None) -> RecordedReason:
     """Validate, scrub and render once, before any part of the verdict is stored."""
-    return RecordedReason(canonical_or_recorded_error_details_json(reason))
+    return RecordedReason(canonical_or_recorded_error_details_json(reason, complete_fields))
 
 
 def restore_recorded_reason(text: str) -> RecordedReason:

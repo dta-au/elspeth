@@ -16,13 +16,14 @@ from pydantic import Field, field_validator, model_validator
 
 from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import TransformContext
-from elspeth.contracts.errors import RowErrorEntry, TransformErrorReason
+from elspeth.contracts.errors import TransformErrorReason
+from elspeth.contracts.evidence_excerpt import evidence_count, evidence_field, evidence_type
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.config_base import TransformDataConfig
 from elspeth.plugins.infrastructure.results import TransformResult
-from elspeth.plugins.transforms._batch_row_types import BatchRowTypeError, require_scalar_group_key
+from elspeth.plugins.transforms._batch_row_types import BatchRowTypeError, attach_row_errors, batch_key_error, require_scalar_group_key
 from elspeth.plugins.transforms._scalar_buckets import same_scalar_bucket_value
 
 if TYPE_CHECKING:
@@ -124,7 +125,7 @@ class BatchDistributionProfile(BaseTransform):
     name = "batch_distribution_profile"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:e18456291db2123f"
+    source_file_hash: str | None = "sha256:e98ace92896622bb"
     config_model = BatchDistributionProfileConfig
     is_batch_aware = True
     # Not passthrough-capable: a flush reduces the batch to summary rows, not one row per buffered row.
@@ -316,19 +317,12 @@ class BatchDistributionProfile(BaseTransform):
         """Return an error if any row carries a non-finite group_by key (B4.5-d)."""
         if self._group_by is None:
             return None
-        row_errors: list[RowErrorEntry] = []
-        for row_index, row in enumerate(rows):
-            if self._is_non_finite_group_key(row[self._group_by]):
-                row_errors.append({"row_index": row_index, "reason": "non_finite_group_key"})
-        if not row_errors:
-            return None
-        reason: TransformErrorReason = {
-            "reason": "validation_failed",
-            "cause": "non_finite_group_key",
-            "field": self._group_by,
-            "row_errors": row_errors,
-        }
-        return TransformResult.error(reason, retryable=False)
+        field = self._group_by
+        return batch_key_error(
+            field=field,
+            cause="non_finite_group_key",
+            indices=(i for i, row in enumerate(rows) if self._is_non_finite_group_key(row[field])),
+        )
 
     def _group_rows(self, rows: list[PipelineRow]) -> list[tuple[Any, list[tuple[int, PipelineRow]]]]:
         """Partition rows by group_by value while preserving first-seen order."""
@@ -364,7 +358,7 @@ class BatchDistributionProfile(BaseTransform):
                 continue
 
             # Use type() instead of isinstance() to reject bool (bool is subclass of int).
-            if type(raw_value) not in (int, float):
+            if type(raw_value) is not int and type(raw_value) is not float:
                 # BATCH-level failure, not a skip. The branches either side of
                 # this one skip-and-report deliberately (a missing value and a
                 # non-finite float are recoverable); a wrong TYPE is not, and
@@ -378,7 +372,7 @@ class BatchDistributionProfile(BaseTransform):
                     field=self._value_field,
                     row_index=row_index,
                     expected="numeric (int or float)",
-                    found=type(raw_value).__name__,
+                    found=evidence_type(raw_value),
                 )
 
             if type(raw_value) is float and not math.isfinite(raw_value):
@@ -395,24 +389,18 @@ class BatchDistributionProfile(BaseTransform):
         missing_indices: list[int],
         non_finite_indices: list[int],
     ) -> TransformResult:
-        row_errors: list[RowErrorEntry] = []
-        for row_index in missing_indices:
-            row_errors.append({"row_index": row_index, "reason": "missing_value"})
-        for row_index in non_finite_indices:
-            row_errors.append({"row_index": row_index, "reason": "non_finite_value"})
         reason: TransformErrorReason = {
             "reason": "validation_failed",
             "cause": "no_finite_values",
-            "batch_size": len(grouped_rows),
+            "batch_size": evidence_count(len(grouped_rows)),
             "valid_count": 0,
-            "skipped_count": len(missing_indices) + len(non_finite_indices),
-            "row_errors": row_errors,
+            "skipped_count": evidence_count(len(missing_indices) + len(non_finite_indices)),
         }
+        attach_row_errors(reason, ("missing_value", missing_indices), ("non_finite_value", non_finite_indices))
         if self._group_by is not None:
             # The group is named by its field and identified by the batch row
-            # indices in `row_errors` (every member is listed: valid_count is
-            # 0). Its VALUE is row content and stays out of the audit reason.
-            reason["group_by"] = self._group_by
+            # indices sampled in `row_errors`. Its value stays out of the audit reason.
+            reason["group_by"] = evidence_field(self._group_by)
         return TransformResult.error(reason, retryable=False)
 
     @staticmethod
@@ -480,13 +468,13 @@ class BatchDistributionProfile(BaseTransform):
             reason: TransformErrorReason = {
                 "reason": "float_overflow",
                 "operation": str(exc) or "distribution_profile",
-                "batch_size": len(grouped_rows),
-                "valid_count": count,
+                "batch_size": evidence_count(len(grouped_rows)),
+                "valid_count": evidence_count(count),
             }
             if self._group_by is not None:
                 # Field name only: the group VALUE is row content and stays out
                 # of the audit reason.
-                reason["group_by"] = self._group_by
+                reason["group_by"] = evidence_field(self._group_by)
             return {}, TransformResult.error(reason, retryable=False)
 
         result: BatchDistributionProfileRow = {

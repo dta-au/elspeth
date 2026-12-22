@@ -15,14 +15,16 @@ from pydantic import Field, field_validator, model_validator
 
 from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import TransformContext
-from elspeth.contracts.errors import RowErrorEntry, TransformErrorReason
+from elspeth.contracts.credential_material import DEFAULT_CREDENTIAL_TRAVERSAL_POLICY
+from elspeth.contracts.errors import TransformErrorReason
+from elspeth.contracts.evidence_excerpt import evidence_count, evidence_field, evidence_index, evidence_type
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.config_base import TransformDataConfig
 from elspeth.plugins.infrastructure.results import TransformResult
-from elspeth.plugins.transforms._batch_row_types import BatchRowTypeError, require_scalar_group_key
+from elspeth.plugins.transforms._batch_row_types import BatchRowTypeError, attach_row_errors, batch_key_error, require_scalar_group_key
 from elspeth.plugins.transforms._scalar_buckets import ScalarBucketKey, scalar_bucket_key
 
 type BatchStatsAggregateRow = dict[str, object]
@@ -132,7 +134,7 @@ class BatchStats(BaseTransform):
     name = "batch_stats"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:10bbe6c902601010"
+    source_file_hash: str | None = "sha256:9d318ee97d6b4e03"
     config_model = BatchStatsConfig
     is_batch_aware = True  # CRITICAL: Engine buffers rows for batch processing
     # Not passthrough-capable: a flush reduces the batch to summary rows, not one row per buffered row.
@@ -377,19 +379,12 @@ class BatchStats(BaseTransform):
         """Return an error if any row carries a non-finite group_by key (B4.5-d)."""
         if self._group_by is None:
             return None
-        row_errors: list[RowErrorEntry] = []
-        for row_index, row in enumerate(rows):
-            if self._is_non_finite_group_key(row[self._group_by]):
-                row_errors.append({"row_index": row_index, "reason": "non_finite_group_key"})
-        if not row_errors:
-            return None
-        reason: TransformErrorReason = {
-            "reason": "validation_failed",
-            "cause": "non_finite_group_key",
-            "field": self._group_by,
-            "row_errors": row_errors,
-        }
-        return TransformResult.error(reason, retryable=False)
+        field = self._group_by
+        return batch_key_error(
+            field=field,
+            cause="non_finite_group_key",
+            indices=(i for i, row in enumerate(rows) if self._is_non_finite_group_key(row[field])),
+        )
 
     def _group_rows(self, rows: list[PipelineRow]) -> list[tuple[Any, list[tuple[int, PipelineRow]]]]:
         """Partition rows by group_by value while preserving first-seen order."""
@@ -440,7 +435,7 @@ class BatchStats(BaseTransform):
             # A wrong type in Tier 2 row data fails the WHOLE batch (below);
             # it is not a plugin crash.
             # Use type() instead of isinstance() to reject bool (bool is subclass of int)
-            if type(raw_value) not in (int, float):
+            if type(raw_value) is not int and type(raw_value) is not float:
                 # BATCH-level failure, not a skip. The two branches around this
                 # one skip-and-report deliberately (a missing value and a
                 # non-finite float are documented as recoverable); a wrong TYPE
@@ -453,7 +448,7 @@ class BatchStats(BaseTransform):
                     field=self._value_field,
                     row_index=row_index,
                     expected="numeric (int or float)",
-                    found=type(raw_value).__name__,
+                    found=evidence_type(raw_value),
                 )
 
             # NaN/Inf are type-valid floats but operation-unsafe — they produce
@@ -475,7 +470,7 @@ class BatchStats(BaseTransform):
         # zero-valued data; an all-missing group would additionally hit mean=0/0
         # (ZeroDivisionError) below. Return an audited error instead.
         if count == 0 and (skipped_missing_indices or skipped_non_finite_indices):
-            # Missing values present: report each skipped row (sibling
+            # Missing values present: sample skipped rows (sibling
             # validation_failed shape). Pure non-finite preserves the historical
             # all_non_finite reason its callers/tests already assert.
             if skipped_missing_indices:
@@ -484,12 +479,15 @@ class BatchStats(BaseTransform):
                     skipped_missing_indices,
                     skipped_non_finite_indices,
                 )
+            limit = DEFAULT_CREDENTIAL_TRAVERSAL_POLICY.max_width
             reason: TransformErrorReason = {
                 "reason": "all_non_finite",
-                "batch_size": len(grouped_rows),
-                "skipped_non_finite": len(skipped_non_finite_indices),
-                "skipped_non_finite_indices": skipped_non_finite_indices,
+                "batch_size": evidence_count(len(grouped_rows)),
+                "skipped_non_finite": evidence_count(len(skipped_non_finite_indices)),
+                "skipped_non_finite_indices": [evidence_index(index) for index in skipped_non_finite_indices[:limit]],
             }
+            if len(skipped_non_finite_indices) > limit:
+                reason["skipped_non_finite_indices_omitted"] = evidence_count(len(skipped_non_finite_indices) - limit)
             self._locate_group(reason, grouped_rows)
             return {}, TransformResult.error(
                 reason,
@@ -526,8 +524,8 @@ class BatchStats(BaseTransform):
                 mean_error_reason: TransformErrorReason = {
                     "reason": "float_overflow",
                     "operation": "mean",
-                    "batch_size": len(grouped_rows),
-                    "valid_count": count,
+                    "batch_size": evidence_count(len(grouped_rows)),
+                    "valid_count": evidence_count(count),
                 }
                 self._locate_group(mean_error_reason, grouped_rows)
                 return {}, TransformResult.error(mean_error_reason, retryable=False)
@@ -556,8 +554,8 @@ class BatchStats(BaseTransform):
         reason: TransformErrorReason = {
             "reason": "float_overflow",
             "operation": "sum",
-            "batch_size": len(grouped_rows),
-            "valid_count": valid_count,
+            "batch_size": evidence_count(len(grouped_rows)),
+            "valid_count": evidence_count(valid_count),
         }
         if cause is not None:
             reason["cause"] = cause
@@ -573,22 +571,17 @@ class BatchStats(BaseTransform):
         """Audited error for a group with no aggregatable values.
 
         Mirrors the sibling batch transforms' ``validation_failed`` shape so the
-        audit record names each skipped row instead of fabricating count=0/sum=0
+        audit record counts and samples skipped rows instead of fabricating count=0/sum=0
         or crashing on mean=0/0.
         """
-        row_errors: list[RowErrorEntry] = []
-        for row_index in missing_indices:
-            row_errors.append({"row_index": row_index, "reason": "missing_value"})
-        for row_index in non_finite_indices:
-            row_errors.append({"row_index": row_index, "reason": "non_finite_value"})
         reason: TransformErrorReason = {
             "reason": "validation_failed",
             "cause": "no_valid_values",
-            "batch_size": len(grouped_rows),
+            "batch_size": evidence_count(len(grouped_rows)),
             "valid_count": 0,
-            "skipped_count": len(missing_indices) + len(non_finite_indices),
-            "row_errors": row_errors,
+            "skipped_count": evidence_count(len(missing_indices) + len(non_finite_indices)),
         }
+        attach_row_errors(reason, ("missing_value", missing_indices), ("non_finite_value", non_finite_indices))
         self._locate_group(reason, grouped_rows)
         return TransformResult.error(reason, retryable=False)
 
@@ -603,8 +596,8 @@ class BatchStats(BaseTransform):
         """
         if self._group_by is None:
             return
-        reason["group_by"] = self._group_by
-        reason["error"] = f"group {self._group_by!r} first seen in row {grouped_rows[0][0]}"
+        reason["group_by"] = evidence_field(self._group_by)
+        reason["error"] = f"group {reason['group_by']!r} first seen in row {evidence_index(grouped_rows[0][0])}"
 
     def process(  # type: ignore[override] # Batch signature: list[PipelineRow] instead of PipelineRow
         self, rows: list[PipelineRow], ctx: TransformContext

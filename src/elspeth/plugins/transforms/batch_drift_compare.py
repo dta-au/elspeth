@@ -12,14 +12,21 @@ from pydantic import Field, field_validator, model_validator
 
 from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import TransformContext
-from elspeth.contracts.errors import RowErrorEntry, TransformErrorReason
+from elspeth.contracts.errors import TransformErrorReason
+from elspeth.contracts.evidence_excerpt import evidence_count, evidence_field, evidence_index, evidence_type, excerpt_text
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.config_base import TransformDataConfig
 from elspeth.plugins.infrastructure.results import TransformResult
-from elspeth.plugins.transforms._batch_row_types import MAX_BATCH_ROWS, BatchRowTypeError, require_scalar_group_key
+from elspeth.plugins.transforms._batch_row_types import (
+    MAX_BATCH_ROWS,
+    BatchRowTypeError,
+    attach_row_errors,
+    batch_key_error,
+    require_scalar_group_key,
+)
 from elspeth.plugins.transforms._scalar_buckets import (
     ScalarBucketKey,
     same_scalar_bucket_value,
@@ -157,7 +164,7 @@ class BatchDriftCompare(BaseTransform):
     name = "batch_drift_compare"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:20ff6da0f963a5e3"
+    source_file_hash: str | None = "sha256:ec9ad9480fbe5b62"
     config_model = BatchDriftCompareConfig
     is_batch_aware = True
     max_batch_rows: int = MAX_BATCH_ROWS
@@ -301,19 +308,12 @@ class BatchDriftCompare(BaseTransform):
 
     def _non_finite_group_key_error(self, rows: list[PipelineRow]) -> TransformResult | None:
         """Return an error if any row carries a non-finite cohort key (B4.5-d)."""
-        row_errors: list[RowErrorEntry] = []
-        for row_index, row in enumerate(rows):
-            if self._is_non_finite_group_key(row[self._cohort_field]):
-                row_errors.append({"row_index": row_index, "reason": "non_finite_group_key"})
-        if not row_errors:
-            return None
-        reason: TransformErrorReason = {
-            "reason": "validation_failed",
-            "cause": "non_finite_group_key",
-            "field": self._cohort_field,
-            "row_errors": row_errors,
-        }
-        return TransformResult.error(reason, retryable=False)
+        field = self._cohort_field
+        return batch_key_error(
+            field=field,
+            cause="non_finite_group_key",
+            indices=(i for i, row in enumerate(rows) if self._is_non_finite_group_key(row[field])),
+        )
 
     def _collect_cohorts(self, rows: list[PipelineRow]) -> list[tuple[Any, list[tuple[int, PipelineRow]]]]:
         """Partition rows by cohort in first-seen order, keeping each row's BATCH index."""
@@ -340,7 +340,7 @@ class BatchDriftCompare(BaseTransform):
                 missing_indices.append(row_index)
                 continue
             # type() rather than isinstance() so bool (an int subclass) is rejected.
-            if type(raw_value) not in (int, float):
+            if type(raw_value) is not int and type(raw_value) is not float:
                 # BATCH-level failure, not a skip: the whole batch fails with a
                 # recorded reason (elspeth-d5034647f0) rather than publishing a
                 # drift statistic over a set the operator never specified. The
@@ -351,7 +351,7 @@ class BatchDriftCompare(BaseTransform):
                     field=self._value_field,
                     row_index=row_index,
                     expected="numeric (int or float)",
-                    found=type(raw_value).__name__,
+                    found=evidence_type(raw_value),
                 )
             if type(raw_value) is float and not math.isfinite(raw_value):
                 non_finite_indices.append(row_index)
@@ -378,7 +378,7 @@ class BatchDriftCompare(BaseTransform):
                 continue
             # type() rather than isinstance() so a bool is its own category,
             # never bucketed with the int 1.
-            if type(raw_value) not in (str, int, bool):
+            if not any(type(raw_value) is scalar for scalar in (str, int, bool)):
                 # BATCH-level failure, not a skip — same disposition as the
                 # numeric branch: the whole batch fails with a recorded reason
                 # and a missing value keeps skip-and-report.
@@ -386,7 +386,7 @@ class BatchDriftCompare(BaseTransform):
                     field=self._value_field,
                     row_index=row_index,
                     expected="a scalar category (str, int, or bool)",
-                    found=type(raw_value).__name__,
+                    found=evidence_type(raw_value),
                 )
             values.append(raw_value)
 
@@ -407,21 +407,16 @@ class BatchDriftCompare(BaseTransform):
         # The cohort is named by the batch rows that make it up, never by its
         # value: the cohort value is row content, and an audit reason records
         # WHICH rows, not what they contain.
-        row_errors: list[RowErrorEntry] = []
-        for row_index in stats.missing_indices:
-            row_errors.append({"row_index": row_index, "reason": "missing_value"})
-        for row_index in stats.non_finite_indices:
-            row_errors.append({"row_index": row_index, "reason": "non_finite_value"})
         reason: TransformErrorReason = {
             "reason": "validation_failed",
             "cause": "no_valid_values",
-            "field": self._value_field,
-            "group_by": self._cohort_field,
-            "batch_size": batch_size,
+            "field": evidence_field(self._value_field),
+            "group_by": evidence_field(self._cohort_field),
+            "batch_size": evidence_count(batch_size),
             "valid_count": 0,
-            "skipped_count": stats.missing_count + stats.non_finite_count,
-            "row_errors": row_errors,
+            "skipped_count": evidence_count(stats.missing_count + stats.non_finite_count),
         }
+        attach_row_errors(reason, ("missing_value", stats.missing_indices), ("non_finite_value", stats.non_finite_indices))
         return TransformResult.error(reason, retryable=False)
 
     @staticmethod
@@ -429,8 +424,8 @@ class BatchDriftCompare(BaseTransform):
         reason: TransformErrorReason = {
             "reason": "validation_failed",
             "cause": "batch_too_large",
-            "batch_size": batch_size,
-            "expected": f"at most {max_batch_rows} rows",
+            "batch_size": evidence_count(batch_size),
+            "expected": f"at most {evidence_count(max_batch_rows)} rows",
         }
         return TransformResult.error(reason, retryable=False)
 
@@ -589,12 +584,12 @@ class BatchDriftCompare(BaseTransform):
                 reason: TransformErrorReason = {
                     "reason": "float_overflow",
                     "operation": operation,
-                    "field": self._value_field,
-                    "group_by": self._cohort_field,
-                    "batch_size": batch_size,
+                    "field": evidence_field(self._value_field),
+                    "group_by": evidence_field(self._cohort_field),
+                    "batch_size": evidence_count(batch_size),
                     "error": (
-                        f"{operation} overflowed comparing the cohort first seen in row {cohort.first_row_index} "
-                        f"against the baseline cohort first seen in row {baseline.first_row_index}"
+                        f"{operation} overflowed comparing the cohort first seen in row {evidence_index(cohort.first_row_index)} "
+                        f"against the baseline cohort first seen in row {evidence_index(baseline.first_row_index)}"
                     ),
                 }
                 return {}, TransformResult.error(reason, retryable=False)
@@ -638,9 +633,9 @@ class BatchDriftCompare(BaseTransform):
                 {
                     "reason": "validation_failed",
                     "cause": "baseline_cohort_missing",
-                    "group_by": self._cohort_field,
-                    "expected": str(baseline_cohort),
-                    "count": len(cohort_values),
+                    "group_by": evidence_field(self._cohort_field),
+                    "expected": excerpt_text(str(baseline_cohort)),
+                    "count": evidence_count(len(cohort_values)),
                 },
                 retryable=False,
             )
@@ -651,7 +646,7 @@ class BatchDriftCompare(BaseTransform):
                 {
                     "reason": "validation_failed",
                     "cause": "insufficient_cohorts",
-                    "count": len(cohort_values),
+                    "count": evidence_count(len(cohort_values)),
                 },
                 retryable=False,
             )
