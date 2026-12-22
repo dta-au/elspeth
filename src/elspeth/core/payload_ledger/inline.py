@@ -47,6 +47,7 @@ from elspeth.contracts.errors import RunLeadershipLostError, RunMembershipLostEr
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.payload_admission import SealedAttempt, VerifiedMember
 from elspeth.contracts.payload_identity import (
+    PAYLOAD_BEING_REMOVED,
     HolderKey,
     PayloadAttemptError,
     PayloadAuthority,
@@ -817,7 +818,7 @@ def stage(store: LedgerStore, contents: dict[str, bytes | None], *, deadline: fl
         delay = _pause(deadline, delay)
         if not delay:
             if deleting:
-                raise PayloadAttemptError("Cannot acquire a deleting payload")
+                raise PayloadAttemptError(PAYLOAD_BEING_REMOVED)
             raise PayloadProtectionError("Payload is frozen for retention")
     for key in keys:
         row = view.row(key)

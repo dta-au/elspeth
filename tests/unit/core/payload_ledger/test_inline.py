@@ -8,6 +8,7 @@ import os
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
+from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 from threading import Barrier, Event, current_thread, get_ident
@@ -47,6 +48,7 @@ from elspeth.core.landscape.schema import (
     payload_audit_events_table,
     payload_claims_table,
     payload_digests_table,
+    payload_epochs_table,
     payload_holders_table,
     payload_members_table,
     payload_namespaces_table,
@@ -114,6 +116,37 @@ def _attempts(db: LandscapeDB) -> set[str]:
 
 def _seal(store: RunPayloadStore, ref: str) -> SealedAttempt:
     return store._receipts.by_digest[ref]
+
+
+_BEING_REMOVED = (
+    "The stored content is being removed by `purge` or `reconcile-payloads`. "
+    "Let that command finish (or run it again if it was stopped), then resume the run, "
+    "or start it again if resume is refused."
+)
+
+
+def being_removed(db: LandscapeDB, store: RunPayloadStore, data: bytes) -> str:
+    """Leave the digest of ``data`` as a removal that began and has not finished leaves it."""
+    ref = sha256(data).hexdigest()
+    namespace = store.binding.namespace
+    with db.write_connection() as conn:
+        conn.execute(
+            payload_epochs_table.insert().values(
+                namespace=namespace, epoch_id="removal", executor_id="executor", storage="local", state="OPEN", opened_at=datetime.now(UTC)
+            )
+        )
+        conn.execute(
+            payload_digests_table.insert().values(
+                namespace=namespace,
+                sha256=ref,
+                state="DELETING",
+                incarnation=1,
+                byte_receipt=None,
+                protection_hint=0,
+                purge_epoch="removal",
+            )
+        )
+    return ref
 
 
 def _path(store: RunPayloadStore, ref: str) -> Path:
@@ -1411,6 +1444,31 @@ class InlineCases:
         assert _attempts(ledger_db) == before
         with pytest.raises(PayloadAttemptError):
             _prepare(store, ref, "two")
+
+    @pytest.mark.parametrize("route", ["inline", "mixed"])
+    def test_storing_content_that_is_being_removed_says_what_the_operator_can_do(
+        self, ledger_db: LandscapeDB, tmp_path: Path, route: str
+    ) -> None:
+        store, _ = _leader(ledger_db, tmp_path)
+        data = b"content under removal"
+        ref = being_removed(ledger_db, store, data)
+        started = monotonic()
+        with pytest.raises(PayloadAttemptError) as refused:
+            store._ledger.acquire(data, deadline=monotonic() + 0.4, deferred=route == "inline")
+        waited = monotonic() - started
+        # The same type as before, raised by the route's own check, with nothing chained that a caller could mistake for the reason.
+        assert type(refused.value) is PayloadAttemptError
+        assert refused.traceback[-1].path.name == ("inline.py" if route == "inline" else "attempts.py")
+        assert refused.value.__cause__ is None
+        assert refused.value.args == (_BEING_REMOVED,)
+        text = str(refused.value)
+        assert ref not in text and data.decode() not in text and str(tmp_path) not in text and "/" not in text
+        # Only the inline route waits for the removal inside its budget.
+        assert (0.3 < waited < 5) if route == "inline" else waited < 5
+        with ledger_db.read_only_connection() as conn:
+            assert (
+                conn.execute(select(payload_digests_table.c.state).where(payload_digests_table.c.sha256 == ref)).scalar_one() == "DELETING"
+            )
 
     def test_a_freeze_after_staging_is_refused_and_a_freeze_before_it_is_waited_out(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         store, token = _leader(ledger_db, tmp_path)

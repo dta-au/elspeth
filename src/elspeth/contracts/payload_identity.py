@@ -158,6 +158,14 @@ class PayloadAttemptError(PayloadLedgerError):
     """An attempted transition does not cover the exact current acquisition."""
 
 
+# What the operator can do when a run stores content that retention is removing. It names no payload and no path.
+PAYLOAD_BEING_REMOVED = (
+    "The stored content is being removed by `purge` or `reconcile-payloads`. "
+    "Let that command finish (or run it again if it was stopped), then resume the run, "
+    "or start it again if resume is refused."
+)
+
+
 class PayloadUnregisteredError(PayloadAttemptError):
     """The store has no usable registration for a digest whose bytes were not supplied.
 

@@ -562,6 +562,10 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - A slow disk no longer fails a payload write that met another writer. The
   one-second limit on checking a payload file again now starts at the first
   repeat, not before the first check.
+- When a run stores content that `purge` or `reconcile-payloads` is removing,
+  the error now says so and what to do: let that command finish (or run it
+  again if it was stopped), then resume the run, or start it again if resume
+  is refused. The error's type is unchanged.
 - One unreadable Composer MCP session file no longer breaks `list_sessions`.
   `load_session` refuses the file and gives the reason.
 - A damaged stored Composer operation no longer counts toward
