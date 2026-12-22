@@ -509,8 +509,8 @@ class SinkEffectCoordinator:
             seen = {effect.effect_id}
             pending = False
             while predecessor_id is not None:
-                if predecessor_id in seen or len(seen) > 256:
-                    raise LandscapeRecordError("sink effect predecessor chain is cyclic or exceeds 256 effects")
+                if predecessor_id in seen:
+                    raise LandscapeRecordError("sink effect predecessor chain is cyclic")
                 seen.add(predecessor_id)
                 predecessor = self._effects.get_effect(predecessor_id)
                 if predecessor is None:
@@ -1282,10 +1282,14 @@ class SinkEffectCoordinator:
     ) -> tuple[tuple[SinkEffectMember, ...], int]:
         chain: list[SinkEffect] = []
         predecessor_id = effect.predecessor_effect_id
+        # The walk ends at the stream's first effect or at a repeated effect.
+        # Its length is not limited: every resume and every late drain of
+        # another worker's rows legally adds an effect to the stream, so a
+        # count would stop a valid run. A repeat is the only real fault.
         seen = {effect.effect_id}
         while predecessor_id is not None:
-            if predecessor_id in seen or len(chain) >= 256:
-                raise LandscapeRecordError("sink effect predecessor chain is cyclic or exceeds 256 effects")
+            if predecessor_id in seen:
+                raise LandscapeRecordError("sink effect predecessor chain is cyclic")
             seen.add(predecessor_id)
             predecessor = self._require_effect(predecessor_id)
             if predecessor.state is not SinkEffectState.FINALIZED:
@@ -2135,8 +2139,8 @@ class SinkEffectCoordinator:
         predecessor_id: str | None = effect.predecessor_effect_id
         seen = {effect.effect_id}
         while predecessor_id is not None:
-            if predecessor_id in seen or len(seen) > 256:
-                raise LandscapeRecordError("sink effect predecessor chain is cyclic or exceeds 256 effects")
+            if predecessor_id in seen:
+                raise LandscapeRecordError("sink effect predecessor chain is cyclic")
             seen.add(predecessor_id)
             predecessor = self._effects.get_effect(predecessor_id)
             if predecessor is None:

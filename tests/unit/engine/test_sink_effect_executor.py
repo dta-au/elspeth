@@ -33,6 +33,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectPlan,
     SinkEffectPrepareRequest,
     SinkEffectReconcileResult,
+    SinkEffectState,
 )
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.execution import sink_effect_lifecycle
@@ -41,7 +42,7 @@ from elspeth.core.landscape.execution.sink_effect_finalization import SinkEffect
 from elspeth.core.landscape.execution.sink_effect_identity import compute_pipeline_effect_identity, resolve_sink_effect_members
 from elspeth.core.landscape.execution.sink_effect_lifecycle import SinkEffectAttemptRequest, SinkEffectAttemptResult
 from elspeth.core.landscape.factory import RecorderFactory
-from elspeth.core.landscape.schema import node_states_table, sink_effect_attempts_table
+from elspeth.core.landscape.schema import node_states_table, sink_effect_attempts_table, sink_effects_table
 from elspeth.engine.clock import MockClock
 from elspeth.engine.executors.sink_effects import (
     SinkEffectCoordinator,
@@ -1129,6 +1130,61 @@ def test_replacing_successor_prepares_cumulative_predecessor_and_current_members
 
         assert successor.effect.stream_sequence == 1
         assert target.published_rows == [[{"ordinal": 0}], [{"ordinal": 0}, {"ordinal": 1}]]
+    finally:
+        db.close()
+
+
+def test_a_stream_longer_than_256_effects_keeps_publishing() -> None:
+    """A stream's length is not a fault: every resume and every late drain legally adds an effect.
+
+    The predecessor walk used to refuse a chain of more than 256 effects, which
+    stopped a valid run at its 258th write to one output.
+    """
+    count = 259
+    db = make_landscape_db()
+    try:
+        payload_store = MockPayloadStore()
+        factory = make_factory(db, payload_store=payload_store)
+        run_id, sink_id, members = _pipeline_members(factory, count)
+        target = _CumulativeTarget()
+        sink = _CumulativeObservableSink(target)
+        coordinator = SinkEffectCoordinator(factory=factory, worker_id="worker-a", coordination_token=leader_token_for(db, run_id))
+
+        results = [coordinator.execute(_execution_request(run_id, sink_id, members[index : index + 1]), sink) for index in range(count)]
+
+        assert [result.effect.stream_sequence for result in results] == list(range(count))
+        assert all(result.effect.state is SinkEffectState.FINALIZED for result in results)
+        assert sink.commit_calls == count
+        assert target.published_rows[-1] == [{"ordinal": ordinal} for ordinal in range(count)]
+    finally:
+        db.close()
+
+
+def test_a_cyclic_predecessor_chain_is_refused_before_sink_io() -> None:
+    """The walk refuses a real cycle; it does not count effects."""
+    db = make_landscape_db()
+    try:
+        payload_store = MockPayloadStore()
+        factory = make_factory(db, payload_store=payload_store)
+        run_id, sink_id, members = _pipeline_members(factory, 4)
+        target = _CumulativeTarget()
+        sink = _CumulativeObservableSink(target)
+        coordinator = SinkEffectCoordinator(factory=factory, worker_id="worker-a", coordination_token=leader_token_for(db, run_id))
+        finalized = [coordinator.execute(_execution_request(run_id, sink_id, members[index : index + 1]), sink) for index in range(3)]
+        # Corrupt the stored chain: the second effect now names the third as
+        # its predecessor, so a walk back from the stream's tail never ends.
+        with db.engine.begin() as connection:
+            connection.execute(
+                update(sink_effects_table)
+                .where(sink_effects_table.c.effect_id == finalized[1].effect.effect_id)
+                .values(predecessor_effect_id=finalized[2].effect.effect_id)
+            )
+
+        with pytest.raises(LandscapeRecordError, match="predecessor chain is cyclic"):
+            coordinator.execute(_execution_request(run_id, sink_id, members[3:]), sink)
+
+        assert sink.commit_calls == 3
+        assert len(target.published_rows) == 3
     finally:
         db.close()
 
