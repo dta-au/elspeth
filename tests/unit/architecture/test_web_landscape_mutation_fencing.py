@@ -1248,8 +1248,11 @@ _EXPECTED_PRODUCTION_CALLER_SHA256 = "82c405727bae2b3396a7492a7878390626a874244f
 # The release uses its locked connection for holds, flush and quarantines. The scheduler event carries the follower result.
 # A refused payload reference records its decision under the caller's worker fence:
 # record_refused_references -> _insert_event_on. One arrival.
-# Inline payload registration: inline._register_on is called from settle and from _record_on,
-# and completes an open first install through transitions.transition_digest.
+# A temporary payload that no acquisition names records its decision and its outcome:
+# cleanup_orphan_temp -> _insert_event_on, twice. Measured by scripts/fencing_inventory.py
+# --baseline against 9f2e59b19d: one arrived edge of multiplicity two, none departed or moved.
+# Inline payload registration: inline._register_on is called from the settle phase and from
+# _record_on, and completes an open first install through transitions.transition_digest.
 # An item outcome writes its member losses inside its own fenced transaction:
 # record_token_outcome -> record_group_losses. The close of that claim marks such
 # a loss adopted: record_group_losses -> _adopt_committed_losses. Two arrivals.

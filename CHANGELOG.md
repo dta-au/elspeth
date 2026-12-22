@@ -478,6 +478,43 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 | Planner | `TOOL_CALLS_EXHAUSTED` | `tool_calls_exhausted` |
 | Planner | `VALIDATION_FAILED` | `validation_failed` |
 
+### Added
+
+- `elspeth --managed reconcile-payloads --settings settings.yaml` reports
+  payload files and temporary files in an enrolled local payload folder that
+  no ledger record accounts for. Such files can remain when a run stops
+  unexpectedly, and purge does not find them. The command changes nothing
+  unless `--delete` is given; removal asks for confirmation unless `--yes`
+  is added. It leaves any file changed within `--min-age-hours` (default 24),
+  any file that a run still live in the store may have written, any file a
+  run has recorded and any name it does not recognise. It never removes a
+  file whose time falls outside every period in which a run recorded in the
+  database was executing; it counts and explains such files. When any
+  unrecorded file is newer than every run recorded in the database, which is
+  how a folder looks to an older copy of its database, `--delete` removes
+  nothing and exits 1 unless `--database-is-current` is also given, and
+  `--yes` does not imply it. Known limit: on a restored or copied database,
+  payloads recorded by the newer copy in about the first 380 seconds after
+  the copy was made cannot be told from leftovers, so do not use `--delete`
+  there until the newer copy is given up. The
+  database and the payload folder must come from the same backup moment:
+  after a point-in-time recovery of the database alone, files recorded since
+  that point look unrecorded. Known limit: on shared network storage (Amazon
+  EFS, Azure Files) neither the managed purge nor this command removes
+  payload files yet, so expired and unrecorded files stay there. This is
+  planned for the next release. A run that stores the bytes of a file under
+  removal waits for the removal, for up to ten seconds, and then stores them
+  again; one attempt of the command is limited to less than that. If the
+  wait ends first, the run stops with an error. Resume it if it had finished
+  reading its source (as with `snapshot_for_resume: true`); otherwise start
+  it again. The
+  command finishes the one file it has begun before it returns, also after
+  contention or a commit it could not confirm, and otherwise names the file.
+  `purge` and `reconcile-payloads` now treat a lost terminal (SIGHUP) as a
+  request to stop at a safe boundary. Removals
+  are recorded in the audit as purge removals are. See
+  [Remove files that no record accounts for](docs/runbooks/database-maintenance.md#remove-files-that-no-record-accounts-for).
+
 ### Changed
 
 - A running pipeline registers each payload in the same transaction as the

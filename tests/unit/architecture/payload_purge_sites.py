@@ -34,6 +34,10 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("purge", "alias", "store = config.payload_store"),
         ("purge", "route", "FilesystemPayloadStore.open_existing(binding)"),
         ("purge", "construct value", "FilesystemPayloadStore.open_existing"),
+        ("reconcile_payloads", "import", "elspeth.core.payload_store.FilesystemPayloadStore"),
+        ("reconcile_payloads", "alias", "store = config.payload_store"),
+        ("reconcile_payloads", "route", "FilesystemPayloadStore.open_existing(binding)"),
+        ("reconcile_payloads", "construct value", "FilesystemPayloadStore.open_existing"),
         ("_execute_resume_with_instances", "capability", "PayloadStore | None"),
         ("_execute_resume_with_instances", "pass", "ctx.orchestrator.resume(payload_store=payload_store)"),
         ("_execute_resume_with_instances", "argument", "payload_policy[0] = config.payload_store"),
@@ -737,6 +741,7 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("_root", "route", "_open_root(binding.root)"),
         ("_mount_id", "filesystem", "Path(f'/proc/self/fdinfo/{fd}').open(encoding='ascii')"),
         ("cleanup_temp", "filesystem", "os.unlink(name, dir_fd=shard_fd)"),
+        ("cleanup_orphan_temp", "filesystem", "os.unlink(expected.name, dir_fd=shard_fd)"),
         ("JoinedIssuer", "construct value", "_issuer: PayloadIssuer = field(repr=False, compare=False)"),
         ("CertifiedUnsent", "construct value", "_issuer: PayloadIssuer = field(repr=False, compare=False)"),
         ("DefinitiveOutcome", "construct value", "_issuer: PayloadIssuer = field(repr=False, compare=False)"),
@@ -1246,6 +1251,30 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("_source_refusals", "construct value", "store: RunPayloadStore"),
         ("SourceRefusals.__init__", "construct value", "store: RunPayloadStore"),
         ("source_refusals", "construct value", "isinstance(store, RunPayloadStore)"),
+    ),
+    # Files that no ledger row accounts for. Canonical names take the reconcile route.
+    "core/payload_ledger/leftovers.py": (
+        ("LeftoverSweep.__init__", "construct value", "executor.PurgeQualification | None"),
+        ("LeftoverSweep.__init__", "construct value", "type(qualification) is not executor.PurgeQualification"),
+        (
+            "LeftoverSweep._batch",
+            "route",
+            "executor.execute_reconcile_batch(self._db, self._binding, candidates=window, cutoff=self._cutoff, actor_id=self._actor_id, policy=self._policy, qualification=self._qualification, cursor=self._cursor, stop=self._stop)",
+        ),
+        # The same route with no candidate: finish what was begun before the sweep returns.
+        (
+            "LeftoverSweep.settle",
+            "route",
+            "executor.execute_reconcile_batch(self._db, self._binding, candidates=(), cutoff=self._cutoff, actor_id=self._actor_id, policy=self._policy, qualification=self._qualification, cursor=PurgeCursor(), stop=self._stop)",
+        ),
+    ),
+    "core/retention/leftovers.py": (
+        ("", "import", "elspeth.core.payload_ledger.executor.PurgeQualification"),
+        (
+            "LeftoverManager.remove_leftovers",
+            "construct",
+            "PurgeQualification(db=self._db, binding=binding, storage=effects.StorageProfile.LOCAL, mount=effects.observe_mount(binding), activation_id=active.activation_id)",
+        ),
     ),
     "core/retention/purge.py": (
         ("", "import", "elspeth.core.payload_ledger.executor.PurgeQualification"),
