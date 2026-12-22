@@ -279,6 +279,41 @@ def test_permit_retry_and_dispatch_each_refuse(servers: _Pair, ledger_db: Landsc
         owner.join()
 
 
+def test_the_outcome_of_a_removal_under_way_is_recorded_after_a_standby_is_named(
+    servers: _Pair, ledger_db: LandscapeDB, tmp_path: Path
+) -> None:
+    """A permit from before the change is settled or certified unsent. Neither starts another removal."""
+    binding = provision_payload_root(ledger_db, tmp_path / "payload")
+    keys = [_orphan(binding, payload) for payload in (b"removed", b"unsent")]
+    with purge(ledger_db, binding) as scope:
+        owner = effects.PayloadIssuer(scope, storage=effects.StorageProfile.LOCAL, epoch_id="epoch", local=_local(scope))
+        removed, unsent = (
+            reserve_for_test(ledger_db, binding, owner.epoch, sha256=key, work_id=name) for name, key in zip(("a", "b"), keys, strict=True)
+        )
+        outcome = owner.dispatch(owner.issue(removed, issuance_id="removed"))
+        _require(servers, ledger_db)
+        try:
+            with scope.transaction() as conn:
+                issuance.settle_on(conn, binding, outcome, disposition_id="settled")
+        finally:
+            servers.standby_required(False)
+        _await(lambda: _names(ledger_db) == "", "Landscape connection missed the reload")
+        permit = owner.issue(unsent, issuance_id="unsent")
+        _require(servers, ledger_db)
+        try:
+            joined = owner.join()
+            certified = owner.certify_unsent(permit)
+            with scope.transaction() as conn:
+                issuance.certify_unsent_on(conn, binding, certified, disposition_id="stopped")
+                issuance.close_epoch_on(conn, binding, joined, close_id="close")
+        finally:
+            servers.standby_required(False)
+    with ledger_db.read_only_connection() as conn:
+        assert dict(conn.execute(select(permits.c.issuance_id, permits.c.state)).all()) == {"removed": "REMOVED", "unsent": "UNSENT"}
+        assert conn.scalars(select(epochs.c.state)).all() == ["CLOSED"]
+    assert [_file(binding, key).exists() for key in keys] == [False, True]
+
+
 def test_private_temp_cleanup_refuses(servers: _Pair, ledger_db: LandscapeDB, tmp_path: Path) -> None:
     store = _store(ledger_db, tmp_path)
     root = _Root(ledger_db, store.binding, store.authority)
