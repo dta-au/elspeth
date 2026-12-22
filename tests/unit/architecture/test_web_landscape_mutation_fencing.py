@@ -21405,7 +21405,10 @@ def test_optional_pin_page_is_inert_only_in_deferred_annotations(future: bool):
         ("arbitration.binding != payload_binding", "False"),
         ("self._engine, confirm=confirm, arbitration=arbitration", "self._engine, confirm=confirm"),
         ("                    arbitration.recheck_on(conn)", "                    arbitration.recheck_on(other)"),
-        ("from elspeth.core.payload_ledger.arbitration import ArbitrationScope", "from foreign import ArbitrationScope"),
+        (
+            "from elspeth.core.payload_ledger.arbitration import (\n    ArbitrationScope,",
+            "from foreign import ArbitrationScope\nfrom elspeth.core.payload_ledger.arbitration import (",
+        ),
         ("from elspeth.core.payload_ledger.seat import invalidate_displaced_on", "from foreign import invalidate_displaced_on"),
         ("invalidated.matches_on(conn)", "True"),
         ("invalidate_displaced_on(conn, token=token, binding=payload_binding)", "invalidate_displaced_on(conn, token=token, binding=None)"),
