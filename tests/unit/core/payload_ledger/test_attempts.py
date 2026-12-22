@@ -921,6 +921,17 @@ class TestSQLiteAttempts(AttemptCases):
             ledger.claim(X, supplied=False)
         assert type(damaged.value) is PayloadAttemptError
 
+    def test_digest_that_cleanup_removes_has_no_registration_to_adopt(self, ledger: _Ledger) -> None:
+        row = {"namespace": ledger.binding.namespace, "incarnation": 3, "protection_hint": 0}
+        with ledger.db.write_connection() as conn:
+            conn.execute(_EPOCH.values(namespace=ledger.binding.namespace))
+            conn.execute(digests.insert().values(sha256=X, state="DELETED", **row))
+            conn.execute(digests.insert().values(sha256=Z, state="DELETING", byte_receipt="verified", purge_epoch="epoch", **row))
+        for sha256 in (X, Z):
+            with pytest.raises(PayloadUnregisteredError) as absent:
+                ledger.claim(sha256, supplied=False)
+            assert absent.value.digests == {sha256}
+
     @pytest.mark.parametrize("operation", ["readback", "publication", "seal", "freeze"])
     def test_one_attempt_work_is_bounded_as_the_run_accumulates_claims(self, ledger: _Ledger, operation: str) -> None:
         """Use SQLite VM steps to distinguish one member lookup from a scan of unrelated claims or past closures."""

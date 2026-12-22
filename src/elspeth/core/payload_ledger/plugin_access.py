@@ -19,7 +19,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 
 from elspeth.contracts.hashing import is_lower_sha256_hex
-from elspeth.contracts.payload_store import PayloadNotFoundError
+from elspeth.contracts.payload_store import PayloadNotFoundError, PayloadStore
 from elspeth.core.payload_ledger.rejections import refused_references_on
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 
@@ -83,3 +83,8 @@ class PluginPayloadStore:
         except PayloadNotFoundError:
             return False
         return self._run.exists(content_hash)
+
+
+def plugin_payload_port(store: PayloadStore) -> PayloadStore:
+    """Give plugins the port over a RUN store. An audit-only store has no holds to acquire."""
+    return PluginPayloadStore(store) if isinstance(store, RunPayloadStore) else store

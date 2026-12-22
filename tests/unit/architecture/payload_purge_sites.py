@@ -966,6 +966,7 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("PluginPayloadStore.store", "store", "self._run.store(content)"),
         ("PluginPayloadStore.retrieve", "store", "self._run.retrieve(content_hash)"),
         ("PluginPayloadStore.retrieve_bounded", "store", "self._run.retrieve_bounded(content_hash, max_bytes=max_bytes)"),
+        ("plugin_payload_port", "construct value", "isinstance(store, RunPayloadStore)"),
     ),
     # Root, identity, lock and their exact provisioning temporary file.
     "core/payload_ledger/provisioning.py": (
@@ -1204,6 +1205,7 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("SourceBoundPayloadStore.exists", "exists", "self._source_store.exists(content_hash)"),
         ("_source_refusals", "construct value", "store: RunPayloadStore"),
         ("SourceRefusals.__init__", "construct value", "store: RunPayloadStore"),
+        ("source_refusals", "construct value", "isinstance(store, RunPayloadStore)"),
     ),
     "core/retention/purge.py": (
         ("", "import", "elspeth.core.payload_ledger.executor.PurgeQualification"),
@@ -1370,28 +1372,19 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("RunContextFactory.initialize_run_context", "pass", "SourceBoundPayloadStore(current_store=payload_store)"),
         ("RunContextFactory.initialize_run_context", "pass", "PluginContext(payload_store=plugin_payload_store)"),
         ("RunContextFactory.initialize_run_context", "pass", "self._processor_factory.build_processor(payload_store=payload_store)"),
-        ("", "import", "elspeth.core.payload_ledger.runtime.RunPayloadStore"),
+        ("RunContextFactory.initialize_run_context", "bind", "plugin_payload_store = plugin_payload_port(payload_store)"),
+        ("RunContextFactory.initialize_run_context", "argument", "plugin_payload_port[0] = payload_store"),
         (
             "RunContextFactory.initialize_run_context",
             "bind",
-            "plugin_payload_store: PayloadStore = PluginPayloadStore(payload_store) if isinstance(payload_store, RunPayloadStore) else payload_store",
-        ),
-        ("RunContextFactory.initialize_run_context", "argument", "isinstance[0] = payload_store"),
-        ("RunContextFactory.initialize_run_context", "construct value", "isinstance(payload_store, RunPayloadStore)"),
-        ("RunContextFactory.initialize_run_context", "argument", "PluginPayloadStore[0] = payload_store"),
-        ("RunContextFactory.initialize_run_context", "argument", "isinstance[0] = payload_store"),
-        ("RunContextFactory.initialize_run_context", "construct value", "isinstance(payload_store, RunPayloadStore)"),
-        (
-            "RunContextFactory.initialize_run_context",
-            "bind",
-            "plugin_payload_store = SourceBoundPayloadStore(mode=runtime_mode.mode, source_store=payload_store, current_store=payload_store, source_refs=refs.input_refs, output_refs=refs.output_refs, existence_refs=refs.existence_refs, refusals=SourceRefusals(payload_store, source_run_id) if isinstance(payload_store, RunPayloadStore) else None)",
+            "plugin_payload_store = SourceBoundPayloadStore(mode=runtime_mode.mode, source_store=payload_store, current_store=payload_store, source_refs=refs.input_refs, output_refs=refs.output_refs, existence_refs=refs.existence_refs, refusals=source_refusals(payload_store, source_run_id))",
         ),
         (
             "RunContextFactory.initialize_run_context",
             "construct",
-            "SourceBoundPayloadStore(mode=runtime_mode.mode, source_store=payload_store, current_store=payload_store, source_refs=refs.input_refs, output_refs=refs.output_refs, existence_refs=refs.existence_refs, refusals=SourceRefusals(payload_store, source_run_id) if isinstance(payload_store, RunPayloadStore) else None)",
+            "SourceBoundPayloadStore(mode=runtime_mode.mode, source_store=payload_store, current_store=payload_store, source_refs=refs.input_refs, output_refs=refs.output_refs, existence_refs=refs.existence_refs, refusals=source_refusals(payload_store, source_run_id))",
         ),
-        ("RunContextFactory.initialize_run_context", "argument", "SourceRefusals[0] = payload_store"),
+        ("RunContextFactory.initialize_run_context", "argument", "source_refusals[0] = payload_store"),
     ),
     "engine/orchestrator/run_lifecycle.py": (
         ("", "import", "elspeth.core.payload_ledger.runtime.RunPayloadContext"),

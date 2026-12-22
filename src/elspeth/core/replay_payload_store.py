@@ -221,6 +221,11 @@ class SourceRefusals:
         return bool(_source_refusals(self._store, self._source_run_id, source_rows, (content_hash,)))
 
 
+def source_refusals(store: PayloadStore, source_run_id: str) -> SourceRefusals | None:
+    """An audit-only store records no refusals."""
+    return SourceRefusals(store, source_run_id) if isinstance(store, RunPayloadStore) else None
+
+
 def _pdf_outputs(
     factory: RecorderFactory | LandscapeReadRepositories,
     source_run_id: str,

@@ -448,6 +448,33 @@ class SourcePublicationCases:
 class TestSQLiteSourcePublications(SourcePublicationCases):
     """Use a disposable local database backed by a real payload directory."""
 
+    def test_repeated_expansion_never_replaces_a_lost_decision(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        """The first commit decided this reference. Its missing record is damage, even if the same decision fits."""
+        factory, _, leader = _factory(ledger_db, tmp_path)
+        _source(factory, leader, "n/a", scheduled=False)
+
+        def expand() -> list[str]:
+            children, _ = factory.data_flow.expand_token(
+                TokenRef(token_id="first", run_id=leader.run_id),
+                "row",
+                [{"blob_ref": _REF}],
+                member_token=leader.membership,
+                node_id="expand",
+                output_contract=SchemaContract(mode="OBSERVED", fields=(), locked=True),
+                step_in_pipeline=2,
+            )
+            return [child.token_id for child in children]
+
+        assert expand() == expand()
+        events = payload_audit_events_table
+        with ledger_db.write_connection() as conn:
+            conn.exec_driver_sql("DROP TRIGGER trg_payload_audit_events_delete")
+            assert conn.execute(events.delete().where(events.c.operation_id.startswith("refuse:"), events.c.sha256 == _REF)).rowcount == 1
+        with pytest.raises(PayloadUnregisteredError):
+            expand()
+        with ledger_db.read_only_connection() as conn:
+            assert conn.execute(_REFUSALS.where(events.c.sha256 == _REF)).all() == []
+
     def test_unrelated_leadership_loss_is_never_reattributed(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         _, _, leader = _factory(ledger_db, tmp_path)
         for other, verb in (
