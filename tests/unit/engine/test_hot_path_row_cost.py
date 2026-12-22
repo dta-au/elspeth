@@ -100,8 +100,8 @@ _PINS: dict[str, dict[str, dict[str, object]]] = {
     "sqlite": {
         "linear": {
             "counters": {
-                "statements": (848, 176),
-                "commits": (84, 16),
+                "statements": (852, 186),
+                "commits": (86, 21),
                 "core.canonical.canonical_json": (20, 14),
                 "core.canonical.stable_hash": (17, 15),
                 "contracts.hashing.canonical_json": (133, 92),
@@ -147,7 +147,7 @@ INSERT token_work_items 0 1
 INSERT tokens 0 1
 PRAGMA foreign_keys 5 0
 PRAGMA journal_mode 5 0
-PRAGMA query_only 80 16
+PRAGMA query_only 84 26
 PRAGMA synchronous 15 4
 RELEASE <expression> 4 6
 SAVEPOINT <expression> 4 6
@@ -208,8 +208,8 @@ UPDATE token_work_items 1 2
         },
         "fork": {
             "counters": {
-                "statements": (885, 608),
-                "commits": (87, 60),
+                "statements": (889, 624),
+                "commits": (89, 68),
                 "core.canonical.canonical_json": (24, 36),
                 "core.canonical.stable_hash": (21, 27),
                 "contracts.hashing.canonical_json": (141, 194),
@@ -260,7 +260,7 @@ INSERT token_work_items 0 3
 INSERT tokens 0 3
 PRAGMA foreign_keys 5 0
 PRAGMA journal_mode 5 0
-PRAGMA query_only 80 78
+PRAGMA query_only 84 94
 PRAGMA synchronous 15 13
 RELEASE <expression> 4 19
 SAVEPOINT <expression> 4 19
@@ -327,8 +327,8 @@ UPDATE token_work_items 1 11
     "postgres": {
         "linear": {
             "counters": {
-                "statements": (738, 133),
-                "commits": (84, 16),
+                "statements": (740, 138),
+                "commits": (86, 21),
                 "core.canonical.canonical_json": (20, 14),
                 "core.canonical.stable_hash": (17, 15),
                 "contracts.hashing.canonical_json": (133, 92),
@@ -413,7 +413,7 @@ UPDATE token_work_items 1 11
                 "SELECT token_parents": (0, 1),
                 "SELECT token_work_items": (5, 8),
                 "SELECT tokens": (3, 4),
-                "SET <expression>": (57, 8),
+                "SET <expression>": (59, 13),
                 "UPDATE node_states": (1, 2),
                 "UPDATE nodes": (1, 0),
                 "UPDATE operations": (2, 0),
@@ -432,8 +432,8 @@ UPDATE token_work_items 1 11
         },
         "fork": {
             "counters": {
-                "statements": (766, 446),
-                "commits": (87, 60),
+                "statements": (768, 454),
+                "commits": (89, 68),
                 "core.canonical.canonical_json": (24, 36),
                 "core.canonical.stable_hash": (21, 27),
                 "contracts.hashing.canonical_json": (141, 194),
@@ -526,7 +526,7 @@ UPDATE token_work_items 1 11
                 "SELECT token_parents": (1, 4),
                 "SELECT token_work_items": (8, 33),
                 "SELECT tokens": (3, 20),
-                "SET <expression>": (57, 39),
+                "SET <expression>": (59, 47),
                 "UPDATE coalesce_effects": (0, 1),
                 "UPDATE node_states": (1, 3),
                 "UPDATE nodes": (1, 0),

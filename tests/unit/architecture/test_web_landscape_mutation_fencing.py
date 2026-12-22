@@ -10576,7 +10576,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/core/landscape/execution_repository.py",
             "ExecutionRepository",
-            "153b5d4f708ac5a903b2857239d60dfc084d891d820bdc692da33b1b2abbc37e",
+            "678675577b258ebb5bca187872ba8b694de6f21edaca530027d817a705da8ac3",
         ),
         (
             "src/elspeth/core/landscape/execution/sink_effects.py",
@@ -11098,7 +11098,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/core/payload_ledger/runtime.py",
             "RunPayloadStore",
-            "09eec3c1476a4f399965f6468d7e28c49cc0a329961002603b077ad9114c70a9",
+            "e797a40b1041e0fe3c43f9c7bce8219c8484f9b5cfbf1716ee4bbe17096ba225",
         ),
         (
             "src/elspeth/core/payload_ledger/runtime.py",
@@ -18932,7 +18932,7 @@ _FINALIZATION_PAYLOAD_MODULES = {
     # verified publication seals, and same-seat prior-epoch invalidation.
     f"{_PAYLOAD_LEDGER_PREFIX}admission.py": "a83f53853ec25e2b4fd8301a014371b670f5be02a4ad820590ae4e2ca36f6efa",
     f"{_PAYLOAD_LEDGER_PREFIX}authority.py": "865bc9e56ddbfd414d0ddf36166c4c1a62bf508362d83983903eb6f2e9d9c79d",
-    f"{_PAYLOAD_LEDGER_PREFIX}publication.py": "8972d6006d52ba46a954f4d661c3bb85e5044fcf5a822af0d1106ac61757acda",
+    f"{_PAYLOAD_LEDGER_PREFIX}publication.py": "1c3050c7d9dd0678f2728e6581d71f7538f2fd3440dde4e85cbb90b36951283b",
     f"{_PAYLOAD_LEDGER_PREFIX}seat.py": "ccfc0b50494f5a2019588923af2339277ee1122091b1f2ba49712c82f063aaf5",
 }
 _FINALIZATION_PAYLOAD_PATHS = frozenset({_PAYLOAD_DURABILITY_PATH, _PAYLOAD_ARBITRATION_PATH, *_FINALIZATION_PAYLOAD_MODULES})
@@ -22455,11 +22455,11 @@ _PREPARATION_TRANSACTIONS = {
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore._check_hold"): (
         "read_only_connection",
-        "d05d48b08e105cc05e51869e14e86c292bd06fb9f14d5caeb2543c35d4ae8a1f",
+        "4137c41f846ffe712b62f9a701b8d7794aefed46c8aa918ff56053b173fffbcd",
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}runtime.py", "RunPayloadStore._unheld"): (
         "_transaction",
-        "51fa5c54f4ddd98889dc7ac904f3e08ea3e15aecbc27da7c9f8a35aa41824ac9",
+        "9e0e159dc53f4059464ffca939fe06abf6abea513f2dee95a45a22a62c463c40",
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}runtime.py", "RunPayloadStore._check_pin"): (
         "_transaction",
@@ -22496,6 +22496,11 @@ _PREPARATION_TRANSACTIONS = {
     (f"{_PAYLOAD_LEDGER_PREFIX}runtime.py", "RunPayloadContext.retire_staging"): (
         "durable_transaction",
         "a65f2b2d28ee47186181143613508070a057bac8aeee42c75ab8ca2676fdf6f7",
+    ),
+    # Registers one staged attempt in its own transaction, under the caller's deadline.
+    (f"{_PAYLOAD_LEDGER_PREFIX}inline.py", "settle"): (
+        "durable_transaction",
+        "574306403283566903cdb3cc9089ddfa537a70ebf038619b6ed9c0fb7c7c6055",
     ),
 }
 
@@ -22542,7 +22547,7 @@ def _preparation_callback(node: ast.Call, argument: ast.expr, resolver: _Resolve
 
 def test_payload_preparation_proves_only_the_reviewed_private_transactions() -> None:
     """Discovery and publication use their own transactions before the business verb enters its fence."""
-    paths = [f"{_PAYLOAD_LEDGER_PREFIX}{name}.py" for name in ("store", "runtime", "rejections")]
+    paths = [f"{_PAYLOAD_LEDGER_PREFIX}{name}.py" for name in ("store", "runtime", "rejections", "inline")]
     paths.append(f"{_LANDSCAPE_PREFIX}scheduler/leases.py")
     observed = set()
     for path in paths:
@@ -22574,7 +22579,7 @@ def test_arbitration_transaction_callback_requires_exact_local_partial_and_consu
         _parse_source(path, (_repo_root() / path).read_text(encoding="utf-8"))
         for path in (_PAYLOAD_ARBITRATION_PATH, f"{_LANDSCAPE_PREFIX}database.py")
     )
-    for name in ("store", "runtime", "rejections"):
+    for name in ("store", "runtime", "rejections", "inline"):
         path = f"{_PAYLOAD_LEDGER_PREFIX}{name}.py"
         source = (_repo_root() / path).read_text(encoding="utf-8")
         unit = _parse_source(path, source)
@@ -22604,6 +22609,7 @@ def test_arbitration_transaction_callback_requires_exact_local_partial_and_consu
         "LedgerStore._record_miss",
         "RunPayloadContext.stage",
         "RunPayloadContext.retire_staging",
+        "settle",
     }
 
 

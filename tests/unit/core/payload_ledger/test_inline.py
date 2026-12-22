@@ -10,16 +10,18 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from hashlib import sha256
 from pathlib import Path
-from time import monotonic, sleep
+from threading import Event, get_ident
+from time import monotonic, sleep, time
 from typing import Any
 from unittest.mock import patch
 from uuid import UUID
 
 import pytest
 from sqlalchemy import Table, event, false, select
+from sqlalchemy.sql.util import find_tables
 
 from elspeth.contracts.coordination import CoordinationToken, mint_worker_id
-from elspeth.contracts.errors import RunLeadershipLostError, SchedulerLeaseLostError
+from elspeth.contracts.errors import RunLeadershipLostError, RunMembershipLostError, SchedulerLeaseLostError
 from elspeth.contracts.payload_admission import SealedAttempt
 from elspeth.contracts.payload_identity import (
     PayloadAssociation,
@@ -30,7 +32,7 @@ from elspeth.contracts.payload_identity import (
     PayloadUnregisteredError,
 )
 from elspeth.contracts.payload_store import IntegrityError
-from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.database import LandscapeDB, begin_write
 from elspeth.core.landscape.fenced_proofs import PROVEN_TABLES
 from elspeth.core.landscape.item_fencing import fenced_item_transaction
 from elspeth.core.landscape.run_coordination_repository import (
@@ -47,6 +49,7 @@ from elspeth.core.landscape.schema import (
     payload_digests_table,
     payload_holders_table,
     payload_members_table,
+    payload_namespaces_table,
     payload_publications_table,
     payload_quarantine_table,
     payload_work_table,
@@ -55,7 +58,7 @@ from elspeth.core.landscape.schema import (
     runs_table,
     token_work_items_table,
 )
-from elspeth.core.payload_ledger import files, inline
+from elspeth.core.payload_ledger import files, inline, protection
 from elspeth.core.payload_ledger.durability import PayloadDurabilityError
 from elspeth.core.payload_ledger.member import for_claim
 from elspeth.core.payload_ledger.protection import PayloadProtectionError
@@ -115,6 +118,30 @@ def _seal(store: RunPayloadStore, ref: str) -> SealedAttempt:
 
 def _path(store: RunPayloadStore, ref: str) -> Path:
     return store.binding.root / ref[:2] / ref
+
+
+def _unanchored(probes: Any) -> list[str]:
+    """Names of the witness queries that could find a row for a digest that has no digest row."""
+
+    def anchored(table: Table, seen: frozenset[str] = frozenset()) -> bool:
+        for key in table.foreign_key_constraints:
+            target = key.referred_table
+            if "sha256" not in {column.name for column in key.columns} or target.name in seen:
+                continue
+            if target is payload_digests_table or anchored(target, seen | {table.name}):
+                return True
+        return False
+
+    loose = []
+    for name, query in probes:
+        tables = [table for table in find_tables(query, include_joins=False) if "sha256" in table.c]
+        if not tables or not all(isinstance(table, Table) and anchored(table) for table in tables):
+            loose.append(name)
+    return loose
+
+
+def seal_ids(db: LandscapeDB, ref: str) -> list[str]:
+    return [row.attempt_id for row in _all(db, payload_claims_table) if row.sha256 == ref and row.state == "SEALED"]
 
 
 @contextmanager
@@ -497,7 +524,7 @@ class InlineCases:
             verified = _path(store, ref).stat()
             before = inline._verified
 
-            def unseen(root_fd: int, key: str, *, durable: bool, deadline: float) -> Any:
+            def unseen(root_fd: int, key: str, *, durable: bool, deadline: float, refresh: bool = False) -> Any:
                 # The second writer looked before the first one's rename, so it installs too.
                 return None if durable else before(root_fd, key, durable=durable, deadline=deadline)
 
@@ -535,6 +562,256 @@ class InlineCases:
         assert _attempts(ledger_db) == before and len(store._ledger.staging.naming([_KEY])) == 1
         _publish(store, token, ref)
         assert store.retrieve(ref) == _DATA
+
+    def test_two_writers_of_one_process_that_install_the_same_new_file_both_publish(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        leader, writer, member = _writers(ledger_db, tmp_path)
+        token = leader.authority.token
+        assert token is not None
+        existing = inline._existing
+        nested: list[str] = []
+
+        def racing(root_fd: int, key: str, *, durable: bool, refresh: bool = False) -> Any:
+            found = existing(root_fd, key, durable=durable, refresh=refresh)
+            if not nested:
+                # The other writer stages the same new bytes between this writer's look and its install.
+                nested.append("busy")
+                nested.append(writer.store(_DATA))
+            return found
+
+        with patch.object(inline, "_existing", racing):
+            ref = leader.store(_DATA)
+        assert nested == ["busy", ref]
+        # The hold check of each writer accepts the file the other one installed.
+        publication = _prepare(writer, ref, "member")
+        with fenced_member_transaction(ledger_db.engine, member_token=member, verb="payload_test") as conn:
+            publication.publish_on(conn)
+        _publish(leader, token, ref, "leader")
+        assert len([row for row in _all(ledger_db, payload_digests_table) if row.sha256 == ref]) == 1
+        claims = [row for row in _all(ledger_db, payload_claims_table) if row.sha256 == ref and row.state == "SEALED"]
+        assert len(claims) == 2
+        assert leader.retrieve(ref) == writer.retrieve(ref) == _DATA
+
+    @pytest.mark.parametrize("adopted", [False, True])
+    def test_a_hold_read_that_began_before_the_commit_does_not_decide_the_registration(
+        self, ledger_db: LandscapeDB, tmp_path: Path, adopted: bool
+    ) -> None:
+        store, token = _leader(ledger_db, tmp_path)
+        if adopted:
+            staged(ledger_db, tmp_path, run_id="other").store.store(_DATA)
+        ref = store.store(_DATA)
+        seal = _seal(store, ref)
+        publication = _prepare(store, ref)
+        owner = _leading(store, token)
+        conn = owner.__enter__()
+        publication.publish_on(conn)
+        reading = inline._outside
+
+        def before_the_commit(*args: Any) -> Any:
+            # Another thread's hold check reads while the transaction is open and goes on after its commit.
+            view = reading(*args)
+            owner.__exit__(None, None, None)
+            return view
+
+        with patch.object(inline, "_outside", before_the_commit):
+            store._ledger._check_hold(seal)
+        attempts = _attempts(ledger_db)
+        assert seal.attempt_id in attempts
+        # The next read began after the commit and finds the registration.
+        _publish(store, token, ref, "two")
+        _publish(store, token, ref, "three")
+        assert _attempts(ledger_db) == attempts
+        entry = store._ledger.staging.find(seal.attempt_id)
+        assert entry is not None and entry.registered and entry.pending is None
+
+    def test_rows_that_a_savepoint_rolled_back_are_inserted_again_in_the_same_transaction(
+        self, ledger_db: LandscapeDB, tmp_path: Path
+    ) -> None:
+        store, token = _leader(ledger_db, tmp_path)
+        ref = store.store(_DATA)
+        first, second = _prepare(store, ref, "one"), _prepare(store, ref, "two")
+        with _leading(store, token) as conn:
+            savepoint = conn.begin_nested()
+            first.publish_on(conn)
+            savepoint.rollback()
+            second.publish_on(conn)
+        assert [row.owner_key for row in _all(ledger_db, payload_publications_table) if row.owner_table == "rows"] == ["two"]
+        assert seal_ids(ledger_db, ref) == [_seal(store, ref).attempt_id]
+        assert store.retrieve(ref) == _DATA
+
+    @pytest.mark.parametrize("where", ["stat", "open"])
+    def test_a_stale_handle_on_a_shared_folder_is_looked_up_again(self, ledger_db: LandscapeDB, tmp_path: Path, where: str) -> None:
+        """Injected errors only: no network file system was mounted for this test."""
+        store, token = _leader(ledger_db, tmp_path)
+        ref = store.store(_DATA)
+        stat, opened = os.stat, files._open_entry
+        raised: list[str] = []
+
+        def stale_stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+            if str(path).endswith(ref) and not raised:
+                raised.append("stat")
+                raise OSError(errno.ESTALE, "Stale file handle")
+            return stat(path, *args, **kwargs)
+
+        def stale_open(*args: Any, **kwargs: Any) -> int:
+            if args[1] == ref and len(raised) == 1:
+                raised.append("open")
+                raise OSError(errno.ESTALE, "Stale file handle")
+            return opened(*args, **kwargs)
+
+        with patch.object(os, "stat", stale_stat), patch.object(files, "_open_entry", stale_open if where == "open" else opened):
+            _publish(store, token, ref)
+        assert raised == (["stat", "open"] if where == "open" else ["stat"])
+        assert store.retrieve(ref) == _DATA
+
+    def test_a_handle_that_stays_stale_is_refused_inside_the_budget(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        store, token = _leader(ledger_db, tmp_path)
+        before = _attempts(ledger_db)
+        ref = store.store(_DATA)
+        publication = _prepare(store, ref)
+        stat = os.stat
+
+        def stale(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+            if str(path).endswith(ref):
+                raise OSError(errno.ESTALE, "Stale file handle")
+            return stat(path, *args, **kwargs)
+
+        def gone(*args: Any, **kwargs: Any) -> int:
+            raise OSError(errno.ESTALE, "Stale file handle")
+
+        started = monotonic()
+        with (
+            patch.object(os, "stat", stale),
+            patch.object(files, "_open_entry", gone),
+            patch.object(inline, "_budget", lambda store: monotonic() + 0.5),
+            pytest.raises(inline.PayloadRegistrationRace),
+            _leading(store, token) as conn,
+        ):
+            publication.publish_on(conn)
+        assert 0.4 < monotonic() - started < 5
+        assert _attempts(ledger_db) == before
+
+    def test_staging_an_old_unregistered_file_gives_it_a_new_modification_time(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        store, token = _leader(ledger_db, tmp_path)
+        path = _path(store, _KEY)
+        path.parent.mkdir(mode=0o700)
+        path.write_bytes(_DATA)
+        old = time() - 2 * 86400
+        os.utime(path, (old, old))
+        ref = store.store(_DATA)
+        assert time() - path.stat().st_mtime < inline.STAGING_REFRESH_SECONDS == 60
+        # A file that was just written is left as it is, so that two writers do not change it under each other.
+        recent = path.stat()
+        with _another_process(ledger_db) as other:
+            context = staged(other, tmp_path, run_id="second")
+            assert context.activate(token=promoted(context)).store(_DATA) == ref
+        assert os.path.samestat(recent, path.stat()) and recent.st_mtime_ns == path.stat().st_mtime_ns
+        _publish(store, token, ref)
+        # Once a digest row names the file, staging no longer touches it.
+        os.utime(path, (old, old))
+        cold = RunPayloadStore.resume(ledger_db, binding=store.binding, token=token)
+        assert cold.store(_DATA) == ref and abs(path.stat().st_mtime - old) < 1
+
+    def test_a_member_seal_staged_before_a_takeover_is_refused_everywhere(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        _, writer, member = _writers(ledger_db, tmp_path)
+        before = _attempts(ledger_db)
+        ref = writer.store(b"prior epoch")
+        publication = _prepare(writer, ref)
+        expire_leader_seat(ledger_db, _RUN)
+        RunCoordinationRepository(ledger_db.engine).acquire_run_leadership(
+            run_id=_RUN, worker_id=mint_worker_id(_RUN), window_seconds=80, entry_point="resume", payload_binding=writer.binding
+        )
+        taken = _attempts(ledger_db)
+        with pytest.raises(PayloadLedgerError):
+            writer.retrieve(ref)
+        with (
+            pytest.raises((PayloadLedgerError, RunMembershipLostError)),
+            fenced_member_transaction(ledger_db.engine, member_token=member, verb="payload_test") as conn,
+        ):
+            publication.publish_on(conn)
+        with pytest.raises(PayloadLedgerError):
+            writer.store(b"stale")
+        assert _attempts(ledger_db) == taken and _seal(writer, ref).attempt_id not in taken - before
+
+    def test_no_witness_of_a_digest_can_exist_without_its_digest_row(self, ledger_db: LandscapeDB) -> None:
+        """Registration of a new digest reads no witness tables: the schema leaves none to find.
+
+        The witnesses are the ones the protection count itself consults. Each of
+        them reaches ``payload_digests`` through enforced foreign keys on the digest.
+        """
+        assert _unanchored(protection._source_probes("namespace", "digest")) == []
+        # A witness on a table with no such chain is noticed.
+        loose = select(payload_work_table.c.work_id).where(payload_work_table.c.work_id == "digest")
+        assert _unanchored((("loose", loose),)) == ["loose"]
+        assert _unanchored((("empty", select(payload_digests_table.c.sha256)),)) == ["empty"]
+        if ledger_db.engine.dialect.name != "sqlite":
+            return
+        # SQLite enforces foreign keys per connection. Every way to a Landscape connection has them on.
+        with ledger_db.write_connection() as conn:
+            assert conn.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+        with ledger_db.read_only_connection() as conn:
+            assert conn.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+        with begin_write(ledger_db.engine) as conn:
+            assert conn.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+        with ledger_db.engine.connect() as conn:
+            assert conn.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+        with _another_process(ledger_db) as other, other.engine.connect() as conn:
+            assert conn.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+
+    @pytest.mark.timing_sensitive
+    @pytest.mark.xfail(strict=True, reason="settle makes one bounded lock wait until the ledger's phase retry covers it")
+    def test_a_registration_of_its_own_outlasts_a_short_database_stall(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        leader, writer, _ = _writers(ledger_db, tmp_path)
+        ref = leader.store(b"shared between writers")
+        ready = Event()
+
+        def hold() -> None:
+            with _another_process(ledger_db) as other, other.write_connection() as conn:
+                conn.execute(select(payload_namespaces_table).with_for_update())
+                ready.set()
+                sleep(2.5)
+
+        with ThreadPoolExecutor(1) as pool:
+            stall = pool.submit(hold)
+            assert ready.wait(30)
+            # The second writer registers the first one's staged attempt before it stages the same digest.
+            assert writer.store(b"shared between writers") == ref
+            stall.result()
+
+    def test_a_hold_check_in_one_thread_and_a_commit_in_another_agree(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        store, token = _leader(ledger_db, tmp_path)
+        ref = store.store(_DATA)
+        seal = _seal(store, ref)
+        publication = _prepare(store, ref)
+        inserted, read, committed = Event(), Event(), Event()
+        reading = inline._outside
+        checker = get_ident()
+
+        def owner() -> None:
+            with _leading(store, token) as conn:
+                publication.publish_on(conn)
+                inserted.set()
+                assert read.wait(30)
+            committed.set()
+
+        def paused(*args: Any) -> Any:
+            view = reading(*args)
+            if get_ident() != checker and not committed.is_set():
+                # This thread has read while the other thread's transaction was open. Let it commit, then go on.
+                read.set()
+                assert committed.wait(30)
+            return view
+
+        def check() -> None:
+            assert inserted.wait(30)
+            store._ledger._check_hold(seal)
+
+        with patch.object(inline, "_outside", paused), ThreadPoolExecutor(2) as pool:
+            first, second = pool.submit(owner), pool.submit(check)
+            second.result(60)
+            first.result(60)
+        attempts = _attempts(ledger_db)
+        _publish(store, token, ref, "two")
+        assert _attempts(ledger_db) == attempts and seal.attempt_id in attempts
 
     def test_a_file_replaced_by_an_identical_install_is_read_under_its_unregistered_seal(
         self, ledger_db: LandscapeDB, tmp_path: Path

@@ -23,17 +23,18 @@ has ended is read back from the claims before it is trusted.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 from collections import OrderedDict
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import partial
 from random import uniform
 from threading import Lock, RLock
-from time import monotonic, sleep
+from time import monotonic, sleep, time
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 from weakref import WeakKeyDictionary
@@ -56,7 +57,7 @@ from elspeth.contracts.payload_identity import (
 )
 from elspeth.contracts.payload_store import IntegrityError
 from elspeth.contracts.scheduler import TokenWorkStatus
-from elspeth.core.landscape.database import WRITE_INTENT_OPTION, LandscapeDB, _maybe_serialize_shared_connection
+from elspeth.core.landscape.database import WRITE_INTENT_OPTION, LandscapeDB
 from elspeth.core.landscape.fenced_proofs import open_fenced_proofs, proofs_on
 from elspeth.core.landscape.journal import defer_journal_delivery
 from elspeth.core.landscape.lease_deadlines import has_issued_deadline
@@ -150,6 +151,10 @@ class Staged:
 
 
 _CAPACITY = 4096
+# An unregistered file older than this is given a new modification time when it is staged again.
+# A younger one keeps its time, so a file in use can be this much older than the acquisition that
+# uses it. Anything that judges such a file by its age must allow more than this.
+STAGING_REFRESH_SECONDS = 60.0
 
 
 @dataclass(slots=True, eq=False)
@@ -449,8 +454,7 @@ class _View:
     first: Row[Any]
 
     @classmethod
-    def read(cls, conn: Connection, statement: Executable, values: dict[str, object]) -> _View:
-        fetched = conn.execute(statement, values).all()
+    def of(cls, fetched: Sequence[Row[Any]]) -> _View:
         if not fetched:
             raise PayloadAttemptError("Expected one payload digest view")
         rows = {row.sha256: row for row in fetched if row.sha256 is not None}
@@ -496,12 +500,15 @@ class _View:
             raise PayloadRegistrationRace("Payload file changed after staging")
 
 
+def _read_outside(db: LandscapeDB, kind: str, values: dict[str, object]) -> Sequence[Row[Any]]:
+    with db.read_only_connection() as conn:
+        return conn.execute(_OUTSIDE[kind], values).all()
+
+
 def _outside(store: LedgerStore, keys: list[str], held: list[str]) -> _View:
     """One autocommit read. It holds no lock, so it only routes and refuses early."""
     values = _values(store.binding, store.authority) | {"keys": keys, "held": held}
-    engine = store.db.engine
-    with _maybe_serialize_shared_connection(engine), engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
-        return _View.read(conn, _OUTSIDE[_kind(store.authority)], values)
+    return _View.of(_read_outside(store.db, _kind(store.authority), values))
 
 
 def _decide(entry: Staged, view: _View) -> None:
@@ -531,13 +538,18 @@ def _identity(info: os.stat_result) -> _FileIdentity:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
 
-def _existing(root_fd: int, key: str, *, durable: bool) -> _FileIdentity | None:
-    """Verify the canonical file in place. None means no file has that name."""
+def _existing(root_fd: int, key: str, *, durable: bool, refresh: bool = False) -> _FileIdentity | None:
+    """Verify the canonical file in place. None means no file has that name.
+
+    ``refresh`` is for a file that no digest row names yet: an old one gets a
+    new modification time before it is verified, so that its age counts from
+    this use and not from the writer that left it.
+    """
     try:
-        shard_fd = files._open_entry(root_fd, key[:2], directory=True)
-    except FileNotFoundError:
-        return None
-    try:
+        try:
+            shard_fd = files._open_entry(root_fd, key[:2], directory=True)
+        except FileNotFoundError:
+            return None
         with _owned_fd(shard_fd):
             files._check_directory(shard_fd)
             try:
@@ -545,6 +557,8 @@ def _existing(root_fd: int, key: str, *, durable: bool) -> _FileIdentity | None:
             except FileNotFoundError:
                 return None
             with _owned_fd(fd):
+                if refresh and time() - files._regular_file(fd, canonical=True).st_mtime > STAGING_REFRESH_SECONDS:
+                    os.utime(fd)
                 info = files._regular_file(fd, canonical=True)
                 files._verify_bytes(fd, key)
                 if durable:
@@ -558,18 +572,25 @@ def _existing(root_fd: int, key: str, *, durable: bool) -> _FileIdentity | None:
                 return _identity(info)
     except (IntegrityError, FileNotFoundError) as exc:
         raise _Unrecognised from exc
+    except OSError as exc:
+        if exc.errno != errno.ESTALE:
+            raise
+        # A shared folder's handle for a name that another host has replaced. Look the name up again.
+        raise _Replaced from exc
 
 
-def _verified(root_fd: int, key: str, *, durable: bool, deadline: float) -> _FileIdentity | None:
+def _verified(root_fd: int, key: str, *, durable: bool, deadline: float, refresh: bool = False) -> _FileIdentity | None:
     """``_existing``, repeated while identical installs replace the name under it.
 
     Each writer installs a name at most once, so this ends. The budget bounds it anyway.
     """
+    delay = 0.01
     while True:
         try:
-            return _existing(root_fd, key, durable=durable)
+            return _existing(root_fd, key, durable=durable, refresh=refresh)
         except _Replaced:
-            if monotonic() >= deadline:
+            delay = _pause(deadline, delay)
+            if not delay:
                 raise
 
 
@@ -633,6 +654,12 @@ def _current(store: LedgerStore, entry: Staged, *, deadline: float) -> bool:
             info = os.stat(f"{root}/{member.sha256[:2]}/{member.sha256}", follow_symlinks=False)
         except FileNotFoundError:
             return False
+        except OSError as exc:
+            if exc.errno != errno.ESTALE:
+                raise
+            # A shared folder's cached name went stale. Opening the name again decides.
+            moved.append(index)
+            continue
         if _identity(info) != member.file:
             moved.append(index)
     if not moved:
@@ -733,7 +760,7 @@ def stage(store: LedgerStore, contents: dict[str, bytes | None], *, deadline: fl
                     continue
                 if content is None or temp_id is None:
                     return None
-                found = _verified(root_fd, key, durable=True, deadline=deadline)
+                found = _verified(root_fd, key, durable=True, deadline=deadline, refresh=True)
                 if found is None:
                     found = _install(root_fd, key, content, temp_id, staging.shards)
                 staged.append(_Member(key, True, temp_id, True, False, found))
@@ -763,25 +790,37 @@ def settle(store: LedgerStore, entry: Staged, *, deadline: float) -> bool:
     values = _values(binding, sealed.authority) | {"keys": keys, "held": [sealed.attempt_id], "operation_id": "", "publication_id": ""}
 
     def confirmed(conn: Connection) -> bool:
-        return bool(_View.read(conn, _OUTSIDE[_kind(sealed.authority)], values).holds(entry))
+        # The attempt id is this entry's alone, so its sealed claims exist only if this registration committed.
+        found = conn.scalar(
+            select(func.count())
+            .select_from(claims)
+            .where(
+                claims.c.namespace == binding.namespace,
+                claims.c.attempt_id == sealed.attempt_id,
+                claims.c.sha256.in_(keys),
+                claims.c.state == PayloadClaimState.SEALED.value,
+            )
+        )
+        return found == len(keys)
 
-    try:
-        with (
-            defer_journal_delivery(owner.db.engine),
-            durable_transaction(owner.db, transaction=partial(_transaction, owner.db, owner.limits, deadline), confirm=confirmed) as conn,
-        ):
-            owner._authorize(conn)
-            view = _View.read(conn, _INSIDE[conn.dialect.name], values)
-            _decide(entry, view)
-            if not entry.registered:
-                view.refuse_changed(owner, entry, deadline=deadline)
-                _register_on(conn, binding, entry, _clock(view), frozenset(view.rows))
-    except PayloadRegistrationRace:
-        store.staging.discard(entry)
-        raise
-    except (PayloadAuthorityError, RunLeadershipLostError, RunMembershipLostError, SchedulerLeaseLostError):
-        store.staging.discard(entry)
-        return False
+    # The journal is delivered after the transaction block has ended, so the block alone can be run again.
+    with defer_journal_delivery(store.db.engine):
+        try:
+            with durable_transaction(
+                store.db, transaction=partial(_transaction, store.db, store.limits, deadline), confirm=confirmed
+            ) as conn:
+                owner._authorize(conn)
+                view = _View.of(conn.execute(_INSIDE[conn.dialect.name], values).all())
+                _decide(entry, view)
+                if not entry.registered:
+                    view.refuse_changed(owner, entry, deadline=deadline)
+                    _register_on(conn, binding, entry, _clock(view), frozenset(view.rows))
+        except PayloadRegistrationRace:
+            store.staging.discard(entry)
+            raise
+        except (PayloadAuthorityError, RunLeadershipLostError, RunMembershipLostError, SchedulerLeaseLostError):
+            store.staging.discard(entry)
+            return False
     entry.registered = True
     entry.pending = None
     return True
@@ -814,8 +853,10 @@ def check_hold(store: LedgerStore, sealed: SealedAttempt, *, after_read: bool = 
         if not _current(store, entry, deadline=_budget(store)):
             raise PayloadAttemptError("No matching live payload seal")
         return True
+    # Only a read that began after the registering transaction ended can say how it ended.
+    decidable = entry.registered or entry.undecided
     view = _outside(store, [member.sha256 for member in sealed.members], [sealed.attempt_id])
-    if entry.registered or entry.undecided:
+    if decidable:
         _decide(entry, view)
     backed = all(map(view.backs, sealed.members)) if entry.registered else _current(store, entry, deadline=_budget(store))
     if not view.first.current or not backed:
@@ -946,14 +987,23 @@ def decide_on(
             written.append(entry)
         else:
             reading.append(entry)
-    keys = sorted({member.sha256 for entry in reading for member in entry.members})
+    keys = sorted({member.sha256 for entry in (*reading, *written) for member in entry.members})
     held = [entry.sealed.attempt_id for entry in reading if entry.registered or entry.pending is not None]
+    held.extend(entry.sealed.attempt_id for entry in written)
     values = _values(binding, authority) | {"keys": keys, "held": held, "operation_id": operation_id, "publication_id": publication_id}
-    view = _View.read(conn, _INSIDE[conn.dialect.name], values)
+    view = _View.of(conn.execute(_INSIDE[conn.dialect.name], values).all())
     if conn.dialect.name == "postgresql":
         first = view.first
         require_postgres_local(first.fsync, first.pages, first.sync, first.standbys, first.recovery)
     staged: list[Staged] = []
+    for entry in written:
+        kept = view.holds(entry)
+        if kept is None:
+            raise PayloadAttemptError("No complete current payload attempt")
+        if not kept:
+            # A savepoint of this transaction rolled the rows back. Insert them again.
+            entry.pending = None
+            staged.append(entry)
     for entry in reading:
         if entry.registered or entry.pending is not None:
             _decide(entry, view)
