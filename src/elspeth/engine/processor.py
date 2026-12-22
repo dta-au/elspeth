@@ -4001,6 +4001,7 @@ class RowProcessor:
         self._mark_staged_loss_applied(frame, coordination_token.leader_epoch)
 
         if outcome is None:
+            self._barrier_intake.note_loss_at_coalesce(coalesce_name=str(coalesce_name), group_id=frame.group_id)
             return []
 
         if outcome.merged_token is not None:

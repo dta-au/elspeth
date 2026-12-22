@@ -221,6 +221,9 @@ class RecordingCoalesceExecutor:
     def notify_branch_lost(self, **kwargs: object) -> CoalesceOutcome | None:
         return None
 
+    def closed_by_failure(self, coalesce_name: str, fork_group_id: str) -> bool:
+        return False
+
 
 class RecordingRowUnionExecutor:
     def __init__(self, outcome: RowUnionOutcome | None, *, accept_outcome: RowUnionOutcome | None = None) -> None:
@@ -1019,6 +1022,9 @@ class TestGroupLossReplayAndRestore:
             def notify_branch_lost(self, **kwargs: object) -> None:
                 notified.append(kwargs)
                 return None
+
+            def closed_by_failure(self, coalesce_name: str, fork_group_id: str) -> bool:
+                return False
 
         loss = SimpleNamespace(
             loss_id="loss-1",

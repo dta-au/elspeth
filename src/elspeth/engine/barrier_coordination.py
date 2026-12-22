@@ -1559,6 +1559,7 @@ class BarrierIntakeCoordinator:
                 reason=loss.reason,
             )
             if outcome is None:
+                self.note_loss_at_coalesce(coalesce_name=loss.closer_name, group_id=loss.group_id)
                 continue
             dispositions.append(self._dispose_coalesce_verdict(CoalesceName(loss.closer_name), loss.group_id, outcome))
         return dispositions
@@ -1608,6 +1609,19 @@ class BarrierIntakeCoordinator:
         it again from the audit record (``_repark_restored_group_failures``).
         Escalation staging is idempotent on the ledger's natural key."""
         self._park_enclosing_loss(closer_name, group_id, _EnclosingLoss(failure_reason=reason))
+
+    def note_loss_at_coalesce(self, *, coalesce_name: str, group_id: str) -> None:
+        """Park the group's failure again if the loss reached a group that had already failed.
+
+        A claim can fail its group, and commit that, before its own loss
+        commits. If the worker stops in between, the record shows a failed
+        group and no loss, so a restore cannot tell that the enclosing member
+        is owed one. The claim runs again and reports the same loss here. In
+        an uninterrupted run the verdict is still parked, because it waits
+        for the roster that this loss completes.
+        """
+        if self._coalesce_executor is not None and self._coalesce_executor.closed_by_failure(coalesce_name, group_id):
+            self.note_group_failed(closer_name=coalesce_name, group_id=group_id, reason=_RESTORED_GROUP_FAILURE_REASON)
 
     def _park_enclosing_loss(self, closer_name: str, group_id: str, note: _EnclosingLoss) -> None:
         # Restored evidence and live loss replay may describe the same close.

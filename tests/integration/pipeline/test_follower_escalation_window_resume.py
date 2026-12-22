@@ -779,3 +779,70 @@ def test_a_follower_that_fails_with_a_staged_loss_leaves_no_loss_behind(
         assert unadopted == 0
     finally:
         ended.db.close()
+
+
+def test_a_follower_repeats_a_loss_whose_groups_had_already_failed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The last leaf fails three groups at once, and the leader stops before that leaf's own loss is written.
+
+    Under resume a follower runs the leaf again and records the loss. The leader finds
+    its group closed, and must still carry the failure outwards, once.
+    """
+    monkeypatch.setattr(ValueTransform, "process", _lose(frozenset({"'y2'"}), ValueTransform.process))
+    control = _build(tmp_path / "control", SinkEffectExecutionPurpose.FRESH, pipeline=_FOUR_ROUTED_LEAVES)
+    try:
+        control.run()
+        expected = _record(control)
+    finally:
+        control.db.close()
+
+    stopped = _build(tmp_path / "stopped", SinkEffectExecutionPurpose.FRESH, pipeline=_FOUR_ROUTED_LEAVES)
+    close_claim = TokenSchedulerRepository.mark_pending_sink
+    interrupted: list[str] = []
+
+    def stop_before_the_loss_commits(scheduler: TokenSchedulerRepository, **kwargs: Any) -> Any:
+        if kwargs["group_losses"]:
+            interrupted.append(kwargs["work_item_id"])
+            raise _Cut("before the claim closes")
+        return close_claim(scheduler, **kwargs)
+
+    try:
+        with monkeypatch.context() as patch, pytest.raises(_Cut):
+            patch.setattr(TokenSchedulerRepository, "mark_pending_sink", stop_before_the_loss_commits)
+            stopped.run()
+        [work_item_id] = interrupted
+        with stopped.db.connection() as conn:
+            run_id = str(conn.execute(select(runs_table.c.run_id)).scalar_one())
+            assert conn.execute(select(func.count()).select_from(group_losses_table)).scalar_one() == 0
+        expire_lease(stopped.db.engine, work_item_id)
+    finally:
+        stopped.db.close()
+
+    resumed = _build(stopped.root, SinkEffectExecutionPurpose.RESUME, pipeline=_FOUR_ROUTED_LEAVES)
+    intake = RowProcessor._run_barrier_intake_pass
+    followers: list[str] = []
+
+    def interleave(processor: RowProcessor, ctx: PluginContext) -> tuple[list[RowResult], list[WorkItem]]:
+        with resumed.db.connection() as conn:
+            ready = _ready_leaves(conn, ctx.run_id)
+        if not followers and ready.keys() == {"deep_y2"}:
+            # The class-wide patch is also entered by the follower's own drain.
+            followers.append("handed off")
+            followers.append(resumed.drain_follower(ctx.run_id))
+        return intake(processor, ctx)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(RowProcessor, "_run_barrier_intake_pass", interleave)
+            admitted, cause = _resume(resumed, run_id)
+        assert admitted, cause
+        assert len(followers) == 2
+        # The middle group had failed before any member arrived and before its loss was written, so the record
+        # does not show it. It fails again with one member there, and its recorded cause names that member.
+        assert _record(resumed)[:-1] == expected[:-1]
+        with resumed.db.connection() as conn:
+            losses = conn.execute(select(group_losses_table)).all()
+        assert Counter(loss.closer_name for loss in losses) == {"merge_deep_y": 1, "merge_inner": 1, "merge_outer": 1}
+        assert [loss.closer_name for loss in losses if loss.recorded_by == followers[1]] == ["merge_deep_y"]
+        assert all(loss.adopted_epoch is not None for loss in losses)
+    finally:
+        resumed.db.close()

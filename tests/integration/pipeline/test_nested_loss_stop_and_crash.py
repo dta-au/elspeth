@@ -532,6 +532,8 @@ def _every_branch_below_outer_a(transform: ValueTransform, _row: object) -> bool
 
 
 _SHAPES["coalesce-depth-three-losing-all"] = (_THIRD_LEVEL, _every_branch_below_outer_a)
+# The deepest row is the last to run, so its loss fails all three groups in one claim.
+_SHAPES["coalesce-depth-three"] = (_THIRD_LEVEL, _writes("x2"))
 
 # Both inner branches fork once more, so every branch merge_inner waits for is itself the
 # member of a group: merge_inner has no loss of its own until a deeper failure reaches it.
