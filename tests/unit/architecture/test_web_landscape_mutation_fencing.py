@@ -10571,10 +10571,11 @@ def _reserve_sink_effect_disjoint_receipts(units):
         ("src/elspeth/core/landscape/factory.py", "RecorderFactory", "d352f6b584213b95e54b12b9648fad48d4d78ce3e1c11854a33691a1b6afabd9"),
         # The recorded transform reason flows through state completion, routing
         # and batch failure. The sink-effect reservation has a separate owner.
+        # The roster read refuses a stored member key no writer produces.
         (
             "src/elspeth/core/landscape/execution_repository.py",
             "ExecutionRepository",
-            "ca953240578d45d216aae2cff4bd623078334db56704dd1146b220d275db9a68",
+            "b1f2a6fc79fede65f076396b9d63327b3e0cc6bb89fe628903a0b177385c1dc1",
         ),
         (
             "src/elspeth/core/landscape/execution/sink_effects.py",

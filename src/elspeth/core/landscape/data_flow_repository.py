@@ -59,7 +59,6 @@ from elspeth.core.landscape.data_flow.serialization import (
     canonical_or_recorded_repr_payload,
 )
 from elspeth.core.landscape.data_flow.tokens import PreparedSourceRow
-from elspeth.core.landscape.database_clock import read_landscape_transaction_time
 from elspeth.core.landscape.model_loaders import (
     EdgeLoader,
     NodeLoader,
@@ -68,7 +67,6 @@ from elspeth.core.landscape.model_loaders import (
     ValidationErrorLoader,
 )
 from elspeth.core.landscape.ports import LandscapeConnectionProvider
-from elspeth.core.landscape.scheduler.group_losses import record_group_losses
 from elspeth.core.landscape.schema import token_lineage_frames_table
 
 if TYPE_CHECKING:
@@ -474,22 +472,7 @@ class DataFlowRepository:
         context: Mapping[str, object] | None = None,
         group_losses: tuple[GroupLossSpec, ...] = (),
     ) -> str:
-        """Record a token's (outcome, path) audit terminal in the audit trail.
-
-        ``group_losses`` are the bound groups' members this outcome loses. They
-        commit with it: a process that dies before its claim closes would
-        otherwise leave a finished member that no resume can account for.
-        """
-
-        def write_losses(conn: Connection) -> None:
-            record_group_losses(
-                conn,
-                run_id=member_token.run_id,
-                specs=group_losses,
-                recorded_by=member_token.worker_id,
-                now=read_landscape_transaction_time(conn),
-            )
-
+        """Record a token's (outcome, path) audit terminal, with the member losses it causes, in the audit trail."""
         return self.outcomes.record_token_outcome(
             ref,
             outcome,
@@ -502,7 +485,7 @@ class DataFlowRepository:
             batch_id=batch_id,
             error_hash=error_hash,
             context=context,
-            also_write=write_losses if group_losses else None,
+            group_losses=group_losses,
         )
 
     def record_token_outcome_leader(

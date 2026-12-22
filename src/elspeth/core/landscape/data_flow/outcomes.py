@@ -8,7 +8,7 @@ resume and explain.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -31,12 +31,13 @@ from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, 
 from elspeth.contracts.enums import BatchStatus, NodeStateStatus, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import freeze_fields
-from elspeth.contracts.scheduler import BarrierTerminalOutcomeSpec, TokenWorkItem
+from elspeth.contracts.scheduler import BarrierTerminalOutcomeSpec, GroupLossSpec, TokenWorkItem
 from elspeth.core.canonical import canonical_json
 from elspeth.core.ids import generate_id
 from elspeth.core.landscape._database_ops import DatabaseOps, ReadSnapshot
 from elspeth.core.landscape._helpers import now
 from elspeth.core.landscape.data_flow.ownership import RowTokenOwnership
+from elspeth.core.landscape.database_clock import read_landscape_transaction_time
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.item_fencing import fenced_item_transaction
 from elspeth.core.landscape.model_loaders import TokenOutcomeLoader
@@ -488,13 +489,17 @@ class TokenOutcomeRepository:
         batch_id: str | None = None,
         error_hash: str | None = None,
         context: Mapping[str, object] | None = None,
-        also_write: Callable[[Connection], None] | None = None,
+        group_losses: tuple[GroupLossSpec, ...] = (),
     ) -> str:
         """Record an item outcome only while the worker still owns its claim.
 
-        ``also_write`` runs in the same fenced transaction, for a fact that
-        must never be readable without this outcome or missing beside it.
+        ``group_losses`` are the bound groups' members this outcome loses. They
+        commit with it: a process that dies before its claim closes would
+        otherwise leave a finished member that no resume can account for.
         """
+        # The scheduler package imports this module through its barrier repository.
+        from elspeth.core.landscape.scheduler.group_losses import record_group_losses
+
         if ref.run_id != member_token.run_id or ref.token_id != work_item.token_id:
             raise AuditIntegrityError("record_token_outcome: token reference does not belong to the claimed work item")
         self._validate_outcome_fields(outcome, path, sink_name=sink_name, batch_id=batch_id, error_hash=error_hash)
@@ -503,8 +508,14 @@ class TokenOutcomeRepository:
             with fenced_item_transaction(
                 self._db.engine, member_token=member_token, work_item=work_item, verb="record_token_outcome"
             ) as conn:
-                if also_write is not None:
-                    also_write(conn)
+                if group_losses:
+                    record_group_losses(
+                        conn,
+                        run_id=member_token.run_id,
+                        specs=group_losses,
+                        recorded_by=member_token.worker_id,
+                        now=read_landscape_transaction_time(conn),
+                    )
                 return self.record_token_outcome_on(
                     ref,
                     outcome,
