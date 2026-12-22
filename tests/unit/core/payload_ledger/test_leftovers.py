@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
+import sqlite3
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta
 from hashlib import sha256
@@ -18,12 +20,13 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import Connection, select, update
+from sqlalchemy import Connection, create_engine, select, update
 
 from elspeth.contracts import ReproducibilityGrade
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.payload_admission import ClaimRequest
 from elspeth.contracts.payload_identity import PayloadBinding, PayloadHolderKind, PayloadLedgerError
+from elspeth.contracts.payload_store import IntegrityError as PayloadFolderError
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_decision_time, read_landscape_transaction_time
 from elspeth.core.landscape.run_coordination_repository import SeatReleaseOutcome
@@ -35,6 +38,7 @@ from elspeth.core.landscape.schema import payload_permits_table as permits
 from elspeth.core.landscape.schema import payload_reservations_table as reservations
 from elspeth.core.landscape.schema import payload_work_table as work
 from elspeth.core.landscape.schema import run_coordination_table as seats
+from elspeth.core.landscape.schema import run_workers_table as run_workers
 from elspeth.core.landscape.schema import runs_table as runs
 from elspeth.core.payload_ledger import arbitration, effects, executor, leftovers
 from elspeth.core.payload_ledger.attempts import claim_on, seal_on
@@ -65,9 +69,38 @@ def store(ledger_db: LandscapeDB, tmp_path: Path) -> LedgerStore:
     return _store(ledger_db, tmp_path)
 
 
+EARLIER_RUN = "earlier-run"
+
+
 @pytest.fixture
 def root(ledger_db: LandscapeDB, store: LedgerStore) -> _Root:
+    """A store in which a run started and then stopped without closing: the run that leaves files behind.
+
+    Its last heartbeat deadline is over a minute ahead, so a file written in
+    a test falls in the span in which the database knows that run was executing.
+    """
+    active_run_payload(ledger_db, store.binding.root, EARLIER_RUN)
     return _Root(ledger_db, store.binding, store.authority)
+
+
+def _database_copy(db: LandscapeDB, tmp_path: Path) -> str:
+    """A second database with the content of this one as it is now: what a restore to this moment gives."""
+    url = db.engine.url
+    if db.engine.dialect.name == "sqlite":
+        assert url.database is not None
+        copy = tmp_path / f"copy-{uuid4().hex}.db"
+        with closing(sqlite3.connect(url.database)) as source, closing(sqlite3.connect(copy)) as target:
+            source.backup(target)
+        return f"sqlite:///{copy}"
+    name = f"copy_{uuid4().hex}"
+    db.engine.dispose()
+    admin = create_engine(url.set(database="postgres"), isolation_level="AUTOCOMMIT")
+    try:
+        with admin.connect() as conn:
+            conn.exec_driver_sql(f'CREATE DATABASE {name} TEMPLATE "{url.database}"')
+    finally:
+        admin.dispose()
+    return url.set(database=name).render_as_string(hide_password=False)
 
 
 @pytest.fixture
@@ -95,7 +128,12 @@ def _heartbeat(db: LandscapeDB, run_id: str, *, seconds: float) -> None:
     """Set the leader seat's deadline on the database clock, as a renewing or a stopped leader leaves it."""
     with db.engine.begin() as conn:
         deadline = read_landscape_transaction_time(conn) + timedelta(seconds=seconds)
-        conn.execute(update(seats).where(seats.c.run_id == run_id).values(leader_heartbeat_expires_at=deadline))
+        conn.execute(
+            update(seats)
+            .where(seats.c.run_id == run_id, seats.c.leader_worker_id.is_not(None))
+            .values(leader_heartbeat_expires_at=deadline)
+        )
+        conn.execute(update(run_workers).where(run_workers.c.run_id == run_id).values(heartbeat_expires_at=deadline))
 
 
 def _reserve_holder(root: _Root, name: str, *, hours: float) -> None:
@@ -538,6 +576,113 @@ class LeftoverCases:
         after = _rows(root.db)
         for table in _LEDGER_WORK:
             assert after[table] == rows[table], table
+
+    @pytest.mark.parametrize("moment", ["after the run ended", "in the middle of the run"])
+    def test_files_recorded_after_the_moment_of_a_restored_database_are_never_removed(
+        self, root: _Root, tmp_path: Path, moment: str
+    ) -> None:
+        """A database restored to an earlier point does not know the payloads recorded since. They are not leftovers."""
+        run = active_run_payload(root.db, root.binding.root, "recording-run")
+        token = run.authority.token
+        assert token is not None
+        earlier = _orphan(root.binding, b"a true leftover from before the backup")
+        if moment == "after the run ended":
+            factory = make_factory(root.db, payload_store=run)
+            factory.run_lifecycle.complete_run(
+                RunStatus.COMPLETED, coordination_token=token, reproducibility_grade=ReproducibilityGrade.FULL_REPRODUCIBLE
+            )
+            assert factory.run_coordination.release_seat(token=token) is SeatReleaseOutcome.RELEASED
+        # The last heartbeats that the backup holds.
+        for run_id in (EARLIER_RUN, "recording-run"):
+            _heartbeat(root.db, run_id, seconds=0.2)
+        restored_url = _database_copy(root.db, tmp_path)
+        time.sleep(1.5)
+        # The store goes on working, and the folder is not restored with the database.
+        recorded = [_orphan(root.binding, f"recorded after the backup {index}".encode()) for index in range(5)]
+        for key in recorded:
+            assert _register_as_a_run_would(root.db, root, key, _file(root.binding, key).lstat())
+        later_temp = _orphan_temp(root.binding, recorded[0])
+        unlink = os.unlink
+
+        def checked_unlink(path: Any, *args: Any, **kwargs: Any) -> None:
+            assert str(path) == earlier, "a payload the restored database does not know"
+            unlink(path, *args, **kwargs)
+
+        with (
+            LandscapeDB.from_url(restored_url, create_tables=False) as restored,
+            patch.object(leftovers, "CLOCK_MARGIN_SECONDS", 0.25),
+            _aged(30),
+            patch.object(os, "unlink", side_effect=checked_unlink),
+        ):
+            report, _ = _run(restored, root.binding, remove=False)
+            removal, steps = _run(restored, root.binding, remove=True)
+        for totals in (report, removal):
+            assert (totals.registered, totals.unplaced, totals.unplaced_temps) == (0, 5, 1), "the restored database knows none of them"
+            assert totals.unexplained == 6 and totals.held == 0 and totals.young == 0
+            assert totals.complete
+        # The file from before the backup moment is a leftover and goes. The exit code still says to look.
+        assert (report.leftovers, removal.leftovers, removal.removed) == (1, 1, 1)
+        assert sorted(key for step in steps for key in step.unplaced) == sorted(recorded)
+        # Files that the command rightly leaves are explained, and are not a failure of a scheduled removal.
+        assert report.exit_code == 0 and removal.exit_code == 0
+        for key in recorded:
+            assert _file(root.binding, key).exists() and _digest(root.db, key) == ("ACTIVE", 1)
+        assert later_temp.exists() and not _file(root.binding, earlier).exists()
+
+    def test_file_written_when_no_run_was_on_record_is_never_removed(self, store: LedgerStore, ledger_db: LandscapeDB) -> None:
+        """A folder that holds files from a time this database has no run for: another store's, or a newer folder."""
+        key = _orphan(store.binding, b"nothing on record wrote this")
+        temp = _orphan_temp(store.binding, key)
+        with _aged(), patch.object(os, "unlink", side_effect=AssertionError("unexplained file")):
+            report, _ = _run(ledger_db, store.binding, remove=False)
+            removal, _ = _run(ledger_db, store.binding, remove=True)
+        for totals in (report, removal):
+            assert (totals.leftovers, totals.temps, totals.unplaced, totals.unplaced_temps) == (0, 0, 1, 1) and totals.complete
+            assert (totals.leftover_bytes, totals.oldest, totals.newest) == (0, None, None)
+        assert (report.exit_code, removal.exit_code) == (0, 0) and report.unexplained == removal.unexplained == 2
+        assert _file(store.binding, key).exists() and temp.exists()
+
+    def test_counts_bytes_and_times_of_what_a_removal_would_take(self, root: _Root) -> None:
+        first = _orphan(root.binding, b"one")
+        time.sleep(0.05)
+        second_key = _orphan(root.binding, b"three")
+        temp = _orphan_temp(root.binding, first, b"partial")
+        with _aged():
+            report, _ = _run(root.db, root.binding, remove=False)
+        assert (report.leftovers, report.temps, report.leftover_bytes) == (2, 1, len(b"one") + len(b"three") + len(b"partial"))
+        times = [effects.file_age_anchor(path.lstat()) for path in (_file(root.binding, first), _file(root.binding, second_key), temp)]
+        assert (report.oldest, report.newest) == (min(times), max(times))
+
+    def test_temporary_file_whose_removal_fails_is_reported_and_decided_again(self, root: _Root) -> None:
+        key = _orphan(root.binding, b"kept beside its temp")
+        _file(root.binding, key).unlink()
+        temp = _orphan_temp(root.binding, key)
+        unlink = os.unlink
+
+        def failing(path: Any, *args: Any, **kwargs: Any) -> None:
+            if str(path).endswith(".tmp"):
+                raise OSError(errno.EIO, "input/output error")
+            unlink(path, *args, **kwargs)
+
+        with _aged(), patch.object(os, "unlink", side_effect=failing):
+            failed, _ = _run(root.db, root.binding, remove=True)
+        assert (failed.failed_temps, failed.removed_temps) == (1, 0) and failed.exit_code == 1 and temp.exists()
+        with root.db.read_only_connection() as conn:
+            actions = [json.loads(row)["action"] for row in conn.scalars(select(events.c.evidence_json).where(events.c.sha256 == key))]
+        assert sorted(actions) == ["orphan_temp_failed", "remove_orphan_temp"], "the outcome is recorded, not left open"
+        with _aged():
+            again, _ = _run(root.db, root.binding, remove=True)
+        assert (again.failed_temps, again.removed_temps) == (0, 1) and again.exit_code == 0 and not temp.exists()
+
+    def test_shard_folder_open_to_others_is_named(self, root: _Root) -> None:
+        key = _orphan(root.binding, b"in a folder others can write to")
+        shard = _file(root.binding, key).parent
+        shard.chmod(0o770)
+        with _aged(), pytest.raises(PayloadFolderError, match="private payload directory"):
+            _run(root.db, root.binding, remove=True)
+        assert leftovers.open_shards(root.binding) == (shard.name,)
+        shard.chmod(0o700)
+        assert leftovers.open_shards(root.binding) == ()
 
     def test_clocks_that_differ_refuse_while_a_holder_is_live(self, root: _Root) -> None:
         _reserve_holder(root, "waiting", hours=5)

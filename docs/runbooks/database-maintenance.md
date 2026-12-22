@@ -192,6 +192,19 @@ find these files. `reconcile-payloads` lists them and, on request, removes
 them. It uses the enrolled environment and settings described above and
 requires local storage. Do not delete such files by hand.
 
+The database and the payload folder must come from the same backup moment.
+After a point-in-time recovery of the database alone, the database does not
+know the payloads recorded since that point, and their files look unrecorded.
+Restore both from one backup set before you use `--delete`. Before you
+resume or start runs on a restored database, be sure that you will not go
+back to the newer one: from then on the restored database is the one in use,
+and files of the lost period count as leftovers for it.
+
+Neither the report nor `--delete` is available for a payload folder on
+network storage, as with the managed purge: the command stops with a message
+that it needs local ext4, XFS or Btrfs storage. Unrecorded files in such a
+folder stay in place. They use space and do not affect results.
+
 ```bash
 elspeth --managed reconcile-payloads --settings settings.yaml
 ```
@@ -210,9 +223,11 @@ are printed; the counts cover every entry.
 - `Left for a live run`: the file is old enough, but a run or other holder
   that is still live in this store started before the file's time, less a
   six-minute margin (one minute because a run can reuse a file written up to
-  a minute before it started, five for clocks), and may have written it without recording it yet. A
-  provider batch job can hold such a file for hours. The file is listed and
-  left, and this is not a failure. Run the command again after the run ends.
+  a minute before it started, five for clocks), and may have written it
+  without recording it yet. A provider batch job can hold such a file for
+  hours. The file is listed and left, and this is not a failure. The summary
+  gives the time at which the oldest live run or holder started. Run the
+  command again after it ends.
   A run counts as live while it is running and its leader or another of its
   workers has renewed its heartbeat within the last five minutes; a staging
   reservation or share counts until five minutes after its expiry. A run
@@ -220,9 +235,21 @@ are printed; the counts cover every entry.
   about five minutes after its last heartbeat deadline, with no further
   action. If that worker was only stalled and later continues, the rows
   whose files were removed fail with an error and nothing false is recorded.
+- `No run on record at its time, left`: the file is old enough, but its time
+  falls in no period in which a run recorded in this database was executing
+  (from the start of the run to its end or its last heartbeat, with five
+  minutes on each side). Nothing that this database knows wrote the file, so
+  the command never removes it. It counts such files, says so in every
+  output, and does not treat them as a failure. Check that the database and
+  the payload folder come from the same backup moment. The same line appears for every file after the folder
+  alone is restored or copied, because that sets new file times.
 - `Not recognised, left`: any other name, including links, files with more
   than one name, and folders such as `shares/` and `library/`. These are
-  never opened, followed or removed.
+  never opened, followed or removed. The command covers the registered
+  payload folder only; it does not look inside `shares/` or `library/`.
+- A file is recognised by its name. A file that has a payload's name and
+  other content, and that no record names, is listed and removed as a
+  leftover file.
 - A file with a ledger record is counted and left to purge. A temporary file
   that a record names is counted and left to its own cleanup.
 
@@ -230,13 +257,16 @@ are printed; the counts cover every entry.
 elspeth --managed reconcile-payloads --settings settings.yaml --delete
 ```
 
-Confirm at the prompt or add `--yes`. `--yes` needs `--delete`. Removal can
-run with other clients connected. File times come from this host's clock and
-run times from the database clock. If the two differ by more than five
-minutes while a run or holder is live, the command stops and changes nothing:
-correct the clocks or wait for the run to end. Each file is decided again in the database
-when it is removed, with the lock, the recount and the records that purge
-uses. A file that a run has recorded since the listing is kept and counted
+The command first counts the folder and then prints one line with the
+database, the payload folder, the number of files that can be removed, their
+total size and their oldest and newest file time. Check that line, then
+confirm at the prompt or add `--yes` (the line is printed either way).
+`--yes` needs `--delete`. Removal can run with other clients connected. File
+times come from this host's clock and run times from the database clock. If
+the two differ by more than five minutes, the command stops and changes
+nothing: correct the clocks and run it again. Each file is decided again in
+the database when it is removed, with the lock, the recount and the records
+that purge uses. A file that a run has recorded since the listing is kept and counted
 under `Kept because a run recorded them`; this is not a failure. A run that
 tries to record the same bytes while their removal is in progress is refused
 until the removal ends, as during a purge.
@@ -253,6 +283,28 @@ until the removal ends, as during a purge.
   For quarantine or an unresolved issuance, follow the purge guidance above.
   A process that is killed after it records a removal request and before it
   records the result leaves an unresolved issuance, as a killed purge does.
+  So does a removal that the storage answers with an input/output, busy or
+  no-space error. What happened: the removal was requested and its result is
+  not known, so the file may or may not be there. The command then reports
+  `unresolved 1` and exits 1 on every run, does not decide that file again,
+  and a run that produces the same bytes is refused. What to do: do not
+  remove the file by hand; correct the storage fault and follow the purge
+  guidance above for an unresolved issuance.
+- A temporary file whose removal fails is counted under `failed`, its result
+  is recorded, and the next invocation decides it again.
+- A purge or a second `reconcile-payloads` on the same store at the same time
+  is safe: each file is removed once. One of the two can stop with a message
+  that a record changed while it was working. Nothing is wrong with the
+  store. Run that command again when the other has ended.
+- The live runs and the file's time are read just before each file's
+  removal is recorded, and not again at the removal itself, which follows
+  within the purge time limit of ten seconds and normally within a tenth of
+  a second. A run that starts, or reuses the file, inside that moment loses
+  the row that needed it: the row fails with an error and nothing false is
+  recorded.
+- A shard folder that a group or others can write to stops the command
+  before it enters that folder. The message names such folders. Make each
+  one private to the service user (mode 0700) and run the command again.
 
 ## Audit Database Retention
 

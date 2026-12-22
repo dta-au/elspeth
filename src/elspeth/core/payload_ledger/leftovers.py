@@ -9,7 +9,10 @@ A file in flight looks the same on disk, so nothing here decides by looking.
 The listing, the unlocked ledger read and the minimum age only choose what to
 nominate. A removal also leaves every file that is not older than the start
 of the oldest holder still live in this store, because a live run may have
-staged it. Each canonical nomination is then decided by the reconcile route
+staged it, and every file whose time falls in no span in which a run on
+record in this database was executing: nothing this database knows wrote it,
+so the database may be older than the folder. Such a file is counted and
+never removed. Each canonical nomination is then decided by the reconcile route
 that purge already has: its recount, freeze and DELETING reservation commit
 under the namespace lock before the unlink, so a registration that follows
 finds a frozen member or a digest row and refuses. A name this module does
@@ -21,11 +24,12 @@ from __future__ import annotations
 import math
 import os
 import re
+import stat
 import time
 from collections import deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from itertools import islice
 from threading import Event
 from time import monotonic
@@ -62,6 +66,11 @@ CLOCK_MARGIN_SECONDS = 300
 # now only when the file is more than this old. So a live run can hold a file whose time is up to this long
 # before the run's start. This copies the staging rule's limit until both can name one constant.
 STAGED_REUSE_SECONDS = 60
+# How many files one ledger window takes. The live holders and file times are read just before the window,
+# and the removal step does not read them again, so one file per window keeps the time in which a run that
+# starts or reuses a file goes unseen to one removal. Measured on SQLite: about 70 ms a file against 60 ms
+# with ten files per window.
+NOMINATIONS_PER_WINDOW = 1
 # A file is left for a live holder unless its time is earlier than the holder's start by more than this.
 HELD_MARGIN_SECONDS = STAGED_REUSE_SECONDS + CLOCK_MARGIN_SECONDS
 _STALL_LIMIT = 3
@@ -117,12 +126,54 @@ def _held_margin() -> float:
     return STAGED_REUSE_SECONDS + CLOCK_MARGIN_SECONDS
 
 
+def _aware(value: datetime, like: datetime) -> datetime:
+    return value if value.tzinfo is not None else value.replace(tzinfo=like.tzinfo)
+
+
+def _run_spans_on(conn: Connection, namespace: str, earliest: datetime, latest: datetime) -> tuple[tuple[datetime, datetime], ...]:
+    """When a run of this store was executing, for the runs whose span can contain a time in the given range.
+
+    Only an executing run writes a file before its record, so only a run
+    gives a span. It starts when the run's holder was created. It ends at
+    the last sign the database has of the run: its completion, a worker's
+    departure, or the latest heartbeat deadline of its seat or a worker.
+    A run that is still executing has no later end than that deadline, so
+    a database restored to an earlier point gives no span after that point.
+    """
+    h, r, seat, w = holders.c, runs.c, seats.c, workers.c
+    beat, left = func.max(w.heartbeat_expires_at), func.max(w.departed_at)
+    signs = (r.started_at, r.completed_at, seat.leader_heartbeat_expires_at, beat, left)
+    found = conn.execute(
+        select(func.min(h.created_at), *signs)
+        .select_from(
+            holders.join(runs, (r.run_id == h.holder_id) & (r.payload_holder_kind == h.kind))
+            .outerjoin(seats, seat.run_id == r.run_id)
+            .outerjoin(workers, w.run_id == r.run_id)
+        )
+        .where(h.namespace == namespace, h.kind == PayloadHolderKind.RUN)
+        .group_by(r.run_id, r.started_at, r.completed_at, seat.leader_heartbeat_expires_at)
+        .having(func.min(h.created_at) <= latest, or_(*(sign >= earliest for sign in signs)))
+    )
+    spans: list[tuple[datetime, datetime]] = []
+    for start, *ends in found:
+        if type(start) is not datetime or any(end is not None and type(end) is not datetime for end in ends):
+            raise PayloadLedgerError("Expected run times")
+        begin = _aware(start, earliest)
+        spans.append((begin, max([begin, *(_aware(end, earliest) for end in ends if end is not None)])))
+    return tuple(spans)
+
+
 @dataclass(frozen=True, slots=True)
 class _Limits:
-    """Host-clock bounds. A file changed after ``aged`` is too recent; one changed after ``unheld`` may belong to a live holder."""
+    """Host-clock bounds. A file changed after ``aged`` is too recent; one changed after ``unheld`` may belong to a live holder.
+
+    ``ahead`` is the database clock less the host clock, in seconds, as measured for this read.
+    """
 
     aged: float
     unheld: float
+    ahead: float = 0.0
+    live_since: datetime | None = None
 
     @property
     def removable(self) -> float:
@@ -146,9 +197,15 @@ class LeftoverProgress:
     leftovers: tuple[str, ...] = ()
     young: tuple[str, ...] = ()
     held: tuple[str, ...] = ()
+    unplaced: tuple[str, ...] = ()
     temps: tuple[effects.OrphanTemp, ...] = ()
     young_temps: tuple[effects.OrphanTemp, ...] = ()
     held_temps: tuple[effects.OrphanTemp, ...] = ()
+    unplaced_temps: tuple[effects.OrphanTemp, ...] = ()
+    leftover_bytes: int = 0
+    oldest: float | None = None
+    newest: float | None = None
+    held_since: datetime | None = None
     attributed_temps: int = 0
     unknown: tuple[effects.UnattributedName, ...] = ()
     vanished: int = 0
@@ -182,9 +239,15 @@ class _Page:
     leftovers: tuple[str, ...] = ()
     young: tuple[str, ...] = ()
     held: tuple[str, ...] = ()
+    unplaced: tuple[str, ...] = ()
     temps: tuple[effects.OrphanTemp, ...] = ()
     young_temps: tuple[effects.OrphanTemp, ...] = ()
     held_temps: tuple[effects.OrphanTemp, ...] = ()
+    unplaced_temps: tuple[effects.OrphanTemp, ...] = ()
+    leftover_bytes: int = 0
+    oldest: float | None = None
+    newest: float | None = None
+    held_since: datetime | None = None
     attributed_temps: int = 0
     unknown: tuple[effects.UnattributedName, ...] = ()
     vanished: int = 0
@@ -278,16 +341,32 @@ class LeftoverSweep:
         now = _database_clock(conn)
         start = _oldest_live_start_on(conn, self._binding.namespace, now)
         aged = host - self._min_age
-        if start is None:
-            return _Limits(aged=aged, unheld=math.inf)
         ahead = now.timestamp() - host
         if abs(ahead) > CLOCK_MARGIN_SECONDS:
             raise LeftoverClockError(
-                "The database clock and this host's clock differ by more than five minutes while a run or holder is live. "
-                "Leftover files cannot be told apart from that run's files. Correct the clocks or wait for the run to end."
+                "The database clock and this host's clock differ by more than five minutes. "
+                "File times cannot be compared with the times of the runs on record. Correct the clocks and run the command again."
             )
+        if start is None:
+            return _Limits(aged=aged, unheld=math.inf, ahead=ahead)
         # Strictly earlier than the start, less the margin, in host time.
-        return _Limits(aged=aged, unheld=math.nextafter(start.timestamp() - ahead - _held_margin(), -math.inf))
+        return _Limits(
+            aged=aged, unheld=math.nextafter(start.timestamp() - ahead - _held_margin(), -math.inf), ahead=ahead, live_since=start
+        )
+
+    def _placed(self, limits: _Limits, times: list[float]) -> Callable[[float], bool]:
+        """Whether a file time lies in a span in which a run on record was executing, with the clock margin on both sides."""
+        if not times:
+            return lambda _: False
+        margin = timedelta(seconds=CLOCK_MARGIN_SECONDS)
+        with self._db.read_only_connection() as conn:
+            zone = _database_clock(conn).tzinfo or UTC
+
+            def at(when: float) -> datetime:
+                return datetime.fromtimestamp(when + limits.ahead, tz=zone)
+
+            spans = _run_spans_on(conn, self._binding.namespace, at(min(times)) - margin, at(max(times)) + margin)
+        return lambda when: any(start - margin <= at(when) <= end + margin for start, end in spans)
 
     def _limits(self) -> _Limits:
         with self._db.read_only_connection() as conn:
@@ -346,30 +425,53 @@ class LeftoverSweep:
         old_keys: list[str] = []
         young_keys: list[str] = []
         held_keys: list[str] = []
+        unplaced_keys: list[str] = []
         old_temps: list[effects.OrphanTemp] = []
         young_temps: list[effects.OrphanTemp] = []
         held_temps: list[effects.OrphanTemp] = []
+        unplaced_temps: list[effects.OrphanTemp] = []
+        placed = self._placed(
+            limits,
+            [
+                effects.file_age_anchor(info)
+                for info in stats.values()
+                if info is not None and effects._regular(info) and effects.file_age_anchor(info) <= limits.aged
+            ],
+        )
+        times: list[float] = []
 
-        def sort[T](shard: str, name: str, item: T, old: list[T], young: list[T], held: list[T]) -> None:
+        def sort[T](shard: str, name: str, item: T, old: list[T], young: list[T], held: list[T], unplaced: list[T]) -> None:
             info = stats[shard, name]
             if info is None:
                 page.vanished += 1
             elif not effects._regular(info):
                 # A link, a folder or a second name is not a payload file, whatever it is called.
                 unknown.append(effects.UnattributedName(shard, name))
-            elif effects.file_age_anchor(info) > limits.aged:
+            elif (when := effects.file_age_anchor(info)) > limits.aged:
                 young.append(item)
-            else:
+            elif not placed(when):
+                # No run on record was executing at this file's time, so nothing this database knows wrote it.
+                unplaced.append(item)
+            elif when > limits.unheld:
                 # Old enough, but a holder that is still live started before this file's time and may have staged it.
-                (old if effects.file_age_anchor(info) <= limits.unheld else held).append(item)
+                held.append(item)
+            else:
+                old.append(item)
+                page.leftover_bytes += info.st_size
+                times.append(when)
 
         for key in absent:
-            sort(key[:2], key, key, old_keys, young_keys, held_keys)
+            sort(key[:2], key, key, old_keys, young_keys, held_keys, unplaced_keys)
         for temp in orphans:
-            sort(temp.sha256[:2], temp.name, temp, old_temps, young_temps, held_temps)
+            sort(temp.sha256[:2], temp.name, temp, old_temps, young_temps, held_temps, unplaced_temps)
         page.unknown = tuple(unknown)
-        page.leftovers, page.young, page.held = tuple(old_keys), tuple(young_keys), tuple(held_keys)
+        page.leftovers, page.young, page.held, page.unplaced = tuple(old_keys), tuple(young_keys), tuple(held_keys), tuple(unplaced_keys)
         page.temps, page.young_temps, page.held_temps = tuple(old_temps), tuple(young_temps), tuple(held_temps)
+        page.unplaced_temps = tuple(unplaced_temps)
+        if held_keys or held_temps:
+            page.held_since = limits.live_since
+        if times:
+            page.oldest, page.newest = min(times), max(times)
         return page
 
     def _batch(self) -> executor.PurgeProgress:
@@ -378,16 +480,18 @@ class LeftoverSweep:
         # The live holders and the age are read again just before nomination, so a name that was replaced
         # since the listing, or that a run starting since then may have staged, waits.
         newest = self._limits().removable
-        stats = self._stats((key[:2], key) for key in self._canonical)
-        self._canonical = tuple(
+        window, later = self._canonical[:NOMINATIONS_PER_WINDOW], self._canonical[NOMINATIONS_PER_WINDOW:]
+        stats = self._stats((key[:2], key) for key in window)
+        window = tuple(
             key
-            for key in self._canonical
+            for key in window
             if (info := stats[key[:2], key]) is not None and effects._regular(info) and effects.file_age_anchor(info) <= newest
         )
+        self._canonical = window + later
         ledger = executor.execute_reconcile_batch(
             self._db,
             self._binding,
-            candidates=self._canonical,
+            candidates=window,
             cutoff=self._cutoff,
             actor_id=self._actor_id,
             policy=self._policy,
@@ -474,9 +578,15 @@ class LeftoverSweep:
             leftovers=page.leftovers,
             young=page.young,
             held=page.held,
+            unplaced=page.unplaced,
             temps=page.temps,
             young_temps=page.young_temps,
             held_temps=page.held_temps,
+            unplaced_temps=page.unplaced_temps,
+            leftover_bytes=page.leftover_bytes,
+            oldest=page.oldest,
+            newest=page.newest,
+            held_since=page.held_since,
             attributed_temps=page.attributed_temps,
             unknown=page.unknown,
             vanished=page.vanished,
@@ -496,9 +606,15 @@ class LeftoverTotals:
     leftovers: int = 0
     young: int = 0
     held: int = 0
+    unplaced: int = 0
     temps: int = 0
     young_temps: int = 0
     held_temps: int = 0
+    unplaced_temps: int = 0
+    leftover_bytes: int = 0
+    oldest: float | None = None
+    newest: float | None = None
+    held_since: datetime | None = None
     attributed_temps: int = 0
     unknown: int = 0
     vanished: int = 0
@@ -513,6 +629,7 @@ class LeftoverTotals:
     pending: int = 0
     removed_temps: int = 0
     retained_temps: int = 0
+    failed_temps: int = 0
     absent_temps: int = 0
     blocked: bool = False
     finished: bool = False
@@ -523,9 +640,17 @@ class LeftoverTotals:
         self.leftovers += len(step.leftovers)
         self.young += len(step.young)
         self.held += len(step.held)
+        self.unplaced += len(step.unplaced)
         self.temps += len(step.temps)
         self.young_temps += len(step.young_temps)
         self.held_temps += len(step.held_temps)
+        self.unplaced_temps += len(step.unplaced_temps)
+        self.leftover_bytes += step.leftover_bytes
+        if step.held_since is not None:
+            self.held_since = step.held_since if self.held_since is None else min(self.held_since, step.held_since)
+        if step.oldest is not None and step.newest is not None:
+            self.oldest = step.oldest if self.oldest is None else min(self.oldest, step.oldest)
+            self.newest = step.newest if self.newest is None else max(self.newest, step.newest)
         self.attributed_temps += step.attributed_temps
         self.unknown += len(step.unknown)
         self.vanished += step.vanished
@@ -534,6 +659,8 @@ class LeftoverTotals:
                 self.removed_temps += 1
             elif result is effects.TempResult.RETAINED:
                 self.retained_temps += 1
+            elif result is effects.TempResult.FAILED:
+                self.failed_temps += 1
             else:
                 self.absent_temps += 1
         ledger = step.ledger
@@ -560,11 +687,30 @@ class LeftoverTotals:
     @property
     def complete(self) -> bool:
         """A report is complete when the listing ended. A removal also needs nothing left outstanding."""
-        return self.finished and not (self.removing and (self.blocked or self.pending or self.unresolved or self.failed))
+        return self.finished and not (
+            self.removing and (self.blocked or self.pending or self.unresolved or self.failed or self.failed_temps)
+        )
+
+    @property
+    def unexplained(self) -> int:
+        """Files whose time no run on record covers. They are left and explained, and are not a failure."""
+        return self.unplaced + self.unplaced_temps
 
     @property
     def exit_code(self) -> int:
         return 0 if self.complete else 1
+
+
+def open_shards(binding: PayloadBinding) -> tuple[str, ...]:
+    """The shard folders that a group or others can write to. The listing refuses to enter one."""
+    found: list[str] = []
+    with effects._root(binding) as root_fd, os.scandir(root_fd) as entries:
+        for entry in entries:
+            if re.fullmatch(r"[0-9a-f]{2}", entry.name) is None or not entry.is_dir(follow_symlinks=False):
+                continue
+            if entry.stat(follow_symlinks=False).st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                found.append(entry.name)
+    return tuple(sorted(found))
 
 
 def run_sweep(sweep: LeftoverSweep, observe: Callable[[LeftoverProgress], None]) -> LeftoverTotals:

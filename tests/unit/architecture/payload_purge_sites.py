@@ -1219,7 +1219,7 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         (
             "LeftoverSweep._batch",
             "route",
-            "executor.execute_reconcile_batch(self._db, self._binding, candidates=self._canonical, cutoff=self._cutoff, actor_id=self._actor_id, policy=self._policy, qualification=self._qualification, cursor=self._cursor, stop=self._stop)",
+            "executor.execute_reconcile_batch(self._db, self._binding, candidates=window, cutoff=self._cutoff, actor_id=self._actor_id, policy=self._policy, qualification=self._qualification, cursor=self._cursor, stop=self._stop)",
         ),
     ),
     "core/retention/leftovers.py": (

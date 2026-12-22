@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
+from datetime import UTC, datetime
 
 from elspeth.core.landscape.schema import PayloadPermitState
 from elspeth.core.payload_ledger.executor import CloseState, PurgePass, PurgeProgress
@@ -104,15 +105,25 @@ def leftover_summary(root_id: str, totals: LeftoverTotals) -> tuple[tuple[str, .
         f"Leftover files {totals.leftovers}, too recent {totals.young}. "
         f"Leftover temporary files {totals.temps}, too recent {totals.young_temps}, with a ledger record {totals.attributed_temps}. "
         f"Names not recognised {totals.unknown}.",
-        f"Left because a run that is still live started before them: files {totals.held}, temporary files {totals.held_temps}.",
+        f"Left because a run that is still live started before them: files {totals.held}, temporary files {totals.held_temps}."
+        + ("" if totals.held_since is None else f" The oldest live run or holder started at {_file_time(totals.held_since.timestamp())}."),
+        f"Left because no run recorded in this database was active at their time: files {totals.unplaced}, "
+        f"temporary files {totals.unplaced_temps}.",
     ]
+    unexplained = (
+        f"{totals.unexplained} files were written when no run recorded in this database was active, so this command never "
+        "removes them. Check that the database and the payload folder come from the same backup moment."
+        if totals.unexplained
+        else None
+    )
     if not totals.removing:
         lines.append("Report only. No changes made. Repeat with --delete to remove the leftover files.")
         warning = None if totals.complete else "The scan stopped before the end of the folder. Counts are partial."
-        return tuple(lines), warning
+        return tuple(lines), " ".join(text for text in (warning, unexplained) if text is not None) or None
     lines.append(
         f"Removed files {totals.removed}, bytes {totals.removed_bytes}, already absent {totals.already_absent}. "
-        f"Removed temporary files {totals.removed_temps}, kept {totals.retained_temps}, already absent {totals.absent_temps}."
+        f"Removed temporary files {totals.removed_temps}, kept {totals.retained_temps}, failed {totals.failed_temps}, "
+        f"already absent {totals.absent_temps}."
     )
     lines.append(
         f"Kept because a run recorded them {totals.now_referenced}, held by other cleanup {totals.occupied}, "
@@ -122,10 +133,27 @@ def leftover_summary(root_id: str, totals: LeftoverTotals) -> tuple[tuple[str, .
     warning = None
     if not totals.complete:
         if totals.unresolved:
-            action = "An earlier removal has no recorded outcome. Check the audit before continuing."
+            action = (
+                "A removal was requested and its result is not recorded, so that file may or may not be there. "
+                "It is not decided again and its bytes cannot be stored until this is resolved. "
+                "Do not remove it by hand. Follow the runbook guidance for an unresolved issuance."
+            )
         elif totals.quarantined:
             action = "Check the quarantine records in the audit before continuing."
         else:
             action = "Run the command again to continue."
         warning = f"Partial progress. {action}"
-    return tuple(lines), warning
+    return tuple(lines), " ".join(text for text in (warning, unexplained) if text is not None) or None
+
+
+def _file_time(when: float) -> str:
+    return datetime.fromtimestamp(when, tz=UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def leftover_removal_line(database: str, folder: str, found: LeftoverTotals) -> str:
+    """What a confirmed removal would take, from a full read-only pass. Counts, sizes and times only."""
+    count = found.leftovers + found.temps
+    text = f"Database {database}, payload folder {folder}: {count} files in no ledger record can be removed"
+    if found.oldest is None or found.newest is None:
+        return text + "."
+    return text + f", {found.leftover_bytes} bytes, changed between {_file_time(found.oldest)} and {_file_time(found.newest)}."

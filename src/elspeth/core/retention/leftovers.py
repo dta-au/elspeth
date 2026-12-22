@@ -17,6 +17,10 @@ from elspeth.core.payload_ledger.leftovers import LeftoverProgress, LeftoverSwee
 from elspeth.core.retention.purge import _POLICY, PurgeManager
 
 
+def _unobserved(step: LeftoverProgress) -> None:
+    """The counting pass prints nothing. The removal pass reports each file."""
+
+
 class LeftoverManager(PurgeManager):
     """Bind the sweep to the deployment's verified database and payload root."""
 
@@ -43,14 +47,24 @@ class LeftoverManager(PurgeManager):
         target: ActivationTarget,
         min_age_seconds: float,
         actor_id: str,
+        confirm: Callable[[LeftoverTotals], None],
         observe: Callable[[LeftoverProgress], None],
         stop: Event | None = None,
     ) -> LeftoverTotals:
-        """Remove them through the reconcile route. Each file is decided again under the namespace lock."""
+        """Count what would go, let the caller confirm it, then remove through the reconcile route.
+
+        ``confirm`` receives the counts of a full read-only pass and raises to
+        decline. Each file is decided again under the namespace lock.
+        """
         if not isinstance(target, ActivationTarget):
             raise PayloadBindingError("Expected an enrolled deployment")
         with target.launch() as active:
             binding, _ = self._admit(active, 1)
+            with LeftoverSweep(self._db, binding, min_age_seconds=min_age_seconds, policy=_POLICY, stop=stop) as survey:
+                found = run_sweep(survey, _unobserved)
+            if not found.complete:
+                return found
+            confirm(found)
             qualification = PurgeQualification(
                 db=self._db,
                 binding=binding,

@@ -153,6 +153,7 @@ class TempResult(Enum):
     REMOVED = auto()
     UNOBSERVED = auto()
     RETAINED = auto()
+    FAILED = auto()
 
 
 def _terminal_temp(conn: Connection, expected: TempCleanup) -> bool:
@@ -361,6 +362,9 @@ def cleanup_orphan_temp(
                     os.unlink(expected.name, dir_fd=shard_fd)
                 except FileNotFoundError:
                     pass
+                except OSError:
+                    # The request failed and the file may still be there. A later run decides it again.
+                    action = "orphan_temp_failed"
                 else:
                     os.fsync(shard_fd)
                     action = "orphan_temp_removed"
@@ -369,6 +373,8 @@ def cleanup_orphan_temp(
         _insert_event_on(conn, scope.binding, outcome, event)
     if action == "orphan_temp_removed":
         return TempResult.REMOVED
+    if action == "orphan_temp_failed":
+        return TempResult.FAILED
     return TempResult.RETAINED if action == "orphan_temp_kept" else TempResult.UNOBSERVED
 
 

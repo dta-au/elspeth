@@ -89,6 +89,10 @@ class LeftoverReport:
             self._line(f"Too recent, left {key}")
         for temp in step.young_temps:
             self._line(f"Too recent, left temporary file {temp.sha256} {temp.temp_id}")
+        for key in step.unplaced:
+            self._line(f"No run on record at its time, left {key}")
+        for temp in step.unplaced_temps:
+            self._line(f"No run on record at its time, left temporary file {temp.sha256} {temp.temp_id}")
         for key in step.held:
             self._line(f"Left for a live run {key}")
         for temp in step.held_temps:

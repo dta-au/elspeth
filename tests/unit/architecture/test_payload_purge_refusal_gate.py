@@ -63,6 +63,7 @@ _EXPECTED_REFERENCES = Counter(
         ("cli.py", "purge", "PurgeManager"): 1,
         ("cli.py", "purge", "manager.purge_payloads"): 1,
         ("cli.py", "reconcile_payloads", "from elspeth.core.retention.leftovers import LeftoverManager"): 1,
+        ("cli.py", "reconcile_payloads", "from elspeth.core.retention.report import leftover_removal_line"): 1,
         ("core/retention/leftovers.py", "<module>", "from elspeth.core.retention.purge import PurgeManager"): 1,
         ("core/retention/leftovers.py", "<module>", "from elspeth.core.retention.purge import _POLICY"): 1,
         ("core/retention/leftovers.py", "LeftoverManager", "PurgeManager"): 1,
@@ -267,14 +268,19 @@ def _check_leftovers(tree: ast.Module) -> None:
     assert len(remove) == 2
     _guard(remove[0], "not isinstance(target, ActivationTarget)")
     launched = _with(remove[1], "target.launch() as active")
-    assert len(launched) == 3
+    assert len(launched) == 6
     assert ast.unparse(launched[0]) == "binding, _ = self._admit(active, 1)"
-    assert ast.unparse(launched[1]) == (
+    # A full pass with no qualification changes nothing. The caller confirms its counts before any removal.
+    counted = _with(launched[1], "LeftoverSweep(self._db, binding, min_age_seconds=min_age_seconds, policy=_POLICY, stop=stop) as survey")
+    assert _single(counted) == "found = run_sweep(survey, _unobserved)"
+    assert ast.unparse(launched[2]) == "if not found.complete:\n    return found"
+    assert ast.unparse(launched[3]) == "confirm(found)"
+    assert ast.unparse(launched[4]) == (
         "qualification = PurgeQualification(db=self._db, binding=binding, storage=effects.StorageProfile.LOCAL, "
         "mount=effects.observe_mount(binding), activation_id=active.activation_id)"
     )
     removed = _with(
-        launched[2],
+        launched[5],
         "LeftoverSweep(self._db, binding, min_age_seconds=min_age_seconds, policy=_POLICY, actor_id=actor_id, "
         "qualification=qualification, stop=stop) as sweep",
     )
@@ -297,6 +303,9 @@ def test_leftover_manager_uses_the_purge_admission() -> None:
         ("storage=effects.StorageProfile.LOCAL,", "storage=other,"),
         ("activation_id=active.activation_id,", "activation_id=other,"),
         ("                qualification=qualification,\n", ""),
+        ("            confirm(found)\n", ""),
+        ("            if not found.complete:\n                return found\n", ""),
+        ("policy=_POLICY, stop=stop) as survey:", "policy=_POLICY, stop=stop, qualification=other) as survey:"),
         ("    def remove_leftovers(", "    def _admit(self, active, days):\n        return other\n\n    def remove_leftovers("),
     ],
 )

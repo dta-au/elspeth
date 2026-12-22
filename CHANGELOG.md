@@ -458,7 +458,12 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   unless `--delete` is given; removal asks for confirmation unless `--yes`
   is added. It leaves any file changed within `--min-age-hours` (default 24),
   any file that a run still live in the store may have written, any file a
-  run has recorded and any name it does not recognise. Removals
+  run has recorded and any name it does not recognise. It never removes a
+  file whose time falls outside every period in which a run recorded in the
+  database was executing; it counts and explains such files. The
+  database and the payload folder must come from the same backup moment:
+  after a point-in-time recovery of the database alone, files recorded since
+  that point look unrecorded. Removals
   are recorded in the audit as purge removals are. See
   [Remove files that no record accounts for](docs/runbooks/database-maintenance.md#remove-files-that-no-record-accounts-for).
 

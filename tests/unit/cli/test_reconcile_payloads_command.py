@@ -6,14 +6,20 @@ import hashlib
 from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 from uuid import uuid4
 
 import yaml
+from sqlalchemy.engine import make_url
 from typer.testing import CliRunner
 
 from elspeth.cli import app
 from elspeth.contracts import ReproducibilityGrade
 from elspeth.core.landscape import LandscapeDB
+from elspeth.core.payload_ledger.closure import PayloadClosureError
+from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
+from elspeth.core.payload_ledger.issuance import PayloadIssuanceError
+from elspeth.core.retention.leftovers import LeftoverManager
 from tests.fixtures.public_purge import PublicPurgeDeployment, enrolled_deployment
 from tests.unit.cli.test_purge_command import _database_rows, tree_listing
 from tests.unit.core.payload_ledger.test_leftovers import _aged
@@ -39,7 +45,8 @@ def assert_managed_reconcile(tmp_path: Path, landscape_url: str) -> None:
     """Refusals, the report and a cancelled prompt face the same files the confirmed command removes."""
     with ExitStack() as clients:
         case = clients.enter_context(enrolled_deployment(landscape_url, tmp_path))
-        case.published_run("finished", _KEPT, grade=ReproducibilityGrade.REPLAY_REPRODUCIBLE, critical=True, age_days=1)
+        # The run ends now, so the files below fall in the time in which the database knows it was executing.
+        case.published_run("finished", _KEPT, grade=ReproducibilityGrade.REPLAY_REPRODUCIBLE, critical=True, age_days=None)
         kept, left = hashlib.sha256(_KEPT).hexdigest(), hashlib.sha256(_LEFT).hexdigest()
         root = case.binding.root
         leftover = root / left[:2] / left
@@ -110,10 +117,17 @@ def assert_managed_reconcile(tmp_path: Path, landscape_url: str) -> None:
 
             cancelled = runner.invoke(app, _command(case, "--delete"), env=case.env, input="n\n")
             assert cancelled.exit_code == 1 and "Aborted" in cancelled.output, (cancelled.output, cancelled.exception)
+            # The question comes after the count and says what the answer removes, and where.
+            asked = " ".join(cancelled.output.split())
+            assert f"payload folder {root}: 2 files in no ledger record can be removed, {len(_LEFT) + 9} bytes, changed between 20" in asked
+            assert f"Database {_database_name(landscape_url)}, payload folder" in asked
+            assert asked.index("can be removed") < asked.index("Remove these files, each older than 24 hours")
+            assert "Removed file" not in cancelled.output
             unchanged()
 
             removed = runner.invoke(app, _command(case, "--delete", "--yes"), env=case.env)
             assert removed.exit_code == 0, (removed.output, removed.exception)
+            assert "2 files in no ledger record can be removed" in " ".join(removed.output.split()), "--yes still states it"
             assert f"Removed file {left}" in removed.output and f"Removed temporary file {left} {temp_id}" in removed.output
             assert f"Removed files 1, bytes {len(_LEFT)}, already absent 0. Removed temporary files 1" in removed.output
             assert not leftover.exists() and not temp.exists()
@@ -130,6 +144,64 @@ def assert_managed_reconcile(tmp_path: Path, landscape_url: str) -> None:
             case = replace(case, db=db)
         assert case.store.retrieve(kept) == _KEPT
         assert case.header("finished").payloads_purged_at is None
+
+
+def _plain(output: str) -> str:
+    """The text of a boxed error, without its frame and line breaks."""
+    return " ".join("".join(" " if char in "│╭╮╰╯─" else char for char in output).split())
+
+
+def _database_name(url: str) -> str:
+    parsed = make_url(url)
+    return "/".join(part for part in (parsed.host, parsed.database) if part)
+
+
+def test_file_from_a_time_with_no_run_on_record_is_reported_and_never_removed(tmp_path: Path) -> None:
+    with ExitStack() as clients:
+        case = clients.enter_context(enrolled_deployment(f"sqlite:///{tmp_path / 'landscape.db'}", tmp_path))
+        left = hashlib.sha256(_LEFT).hexdigest()
+        leftover = case.binding.root / left[:2] / left
+        leftover.parent.mkdir(mode=0o700)
+        leftover.write_bytes(_LEFT)
+        clients.close()
+        sentence = (
+            "1 files were written when no run recorded in this database was active, so this command never removes them. "
+            "Check that the database and the payload folder come from the same backup moment."
+        )
+        with _aged(30):
+            report = runner.invoke(app, _command(case), env=case.env)
+            removal = runner.invoke(app, _command(case, "--delete", "--yes"), env=case.env)
+        for result in (report, removal):
+            assert result.exit_code == 0, (result.output, result.exception)
+            text = " ".join(result.output.split())
+            assert f"No run on record at its time, left {left}" in text and sentence in text
+            assert "by hand" not in text
+        assert "0 files in no ledger record can be removed." in " ".join(removal.output.split())
+        assert leftover.read_bytes() == _LEFT
+
+
+def test_folder_and_concurrency_errors_say_what_to_do(tmp_path: Path) -> None:
+    with ExitStack() as clients:
+        case = clients.enter_context(enrolled_deployment(f"sqlite:///{tmp_path / 'landscape.db'}", tmp_path))
+        left = hashlib.sha256(_LEFT).hexdigest()
+        leftover = case.binding.root / left[:2] / left
+        leftover.parent.mkdir(mode=0o700)
+        leftover.write_bytes(_LEFT)
+        clients.close()
+        leftover.parent.chmod(0o770)
+        for args in ((), ("--delete", "--yes")):
+            result = runner.invoke(app, _command(case, *args), env=case.env)
+            text = _plain(result.output)
+            assert result.exit_code == 1 and isinstance(result.exception, SystemExit), (result.output, result.exception)
+            assert f"a group or others can write to: {left[:2]}. Make each one private" in text
+        leftover.parent.chmod(0o700)
+        for error in (PayloadClosureError("stale"), PayloadIssuanceError("stale"), PayloadCommitUnknown("unknown")):
+            with patch.object(LeftoverManager, "remove_leftovers", side_effect=error):
+                result = runner.invoke(app, _command(case, "--delete", "--yes"), env=case.env)
+            text = _plain(result.output)
+            assert result.exit_code == 1 and isinstance(result.exception, SystemExit), (result.output, result.exception)
+            assert "another reconcile-payloads runs on the same store at the same time" in text and "Run the command again." in text
+        assert leftover.read_bytes() == _LEFT
 
 
 def test_managed_reconcile_sqlite(tmp_path: Path) -> None:
