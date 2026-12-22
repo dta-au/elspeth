@@ -62,6 +62,7 @@ from elspeth.web.composer.source_demand import (
     sample_header_for_source,
 )
 from elspeth.web.composer.state import (
+    COMPOSER_NODE_TYPES,
     CandidateReviewReferenceFacts,
     CompositionState,
     EdgeSpec,
@@ -1584,6 +1585,16 @@ def _build_set_pipeline_candidate(
         node_id = node.id
         node_ref = f"node:{node_id}"
         node_type = node.node_type
+        if node_type not in COMPOSER_NODE_TYPES:
+            _record_component_rejection(
+                _failure_result(
+                    state,
+                    f"The node_type is not supported. Expected one of: {', '.join(sorted(COMPOSER_NODE_TYPES))}.",
+                    error_code="unknown_node_type",
+                    rejected_component=node_ref,
+                )
+            )
+            continue
         node_plugin = node.plugin
         node_options: Mapping[str, Any] = node.options
         if node_plugin == "llm":
@@ -2303,7 +2314,7 @@ def _build_set_pipeline_candidate(
                         state,
                         "The edge references an unknown endpoint (edge_unknown_node). "
                         "Correct its endpoints or remove it and resubmit set_pipeline.",
-                        error_code=reason,
+                        error_code="edge_unknown_node",
                         rejected_component=f"edge:{edge_id}",
                     )
                 )

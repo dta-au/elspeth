@@ -928,8 +928,9 @@ async def test_empty_native_thinking_uses_discovery_wire_repair(tmp_path: Path, 
     assert tool_reply["tool_call_id"] == "discarded-native-call"
     feedback = json.loads(tool_reply["content"])
     assert feedback["success"] is False
-    assert feedback["data"]["argument_error"]["error_category"] == "wire_envelope"
+    assert feedback["error_code"] == "invalid_wire_envelope"
     assert recorder.invocations[0].status.value == "arg_error"
+    assert recorder.invocations[0].error_category == "wire_envelope"
 
 
 @pytest.mark.asyncio

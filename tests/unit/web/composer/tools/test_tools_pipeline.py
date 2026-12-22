@@ -11,15 +11,15 @@ from unittest.mock import MagicMock
 from uuid import uuid4
 
 import pytest
-from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy import func, select
 
+from elspeth.contracts.composer_audit import SchemaViolation, SchemaViolationCode
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
 from elspeth.web.catalog.schemas import PluginSchemaInfo, PluginSummary
 from elspeth.web.composer.pipeline_planner import _allowlisted_candidate_feedback
 from elspeth.web.composer.protocol import ToolArgumentError
-from elspeth.web.composer.state import CompositionState
+from elspeth.web.composer.state import COMPOSER_NODE_TYPES, CompositionState
 from elspeth.web.composer.tools import ToolResult
 from elspeth.web.credential_guard import CredentialMaterialRefused
 from elspeth.web.interpretation_state import (
@@ -251,7 +251,8 @@ class TestSetPipeline:
                 _mock_catalog(),
             )
 
-        assert isinstance(exc_info.value.__cause__, PydanticValidationError)
+        assert exc_info.value.code == "schema_validation"
+        assert [violation.loc for violation in exc_info.value.schema_violations] == [("nodes", "index", "on_error")]
         assert state.nodes == ()
 
     def test_set_pipeline_accepts_named_sources_mapping(self) -> None:
@@ -1703,13 +1704,13 @@ class TestSetPipeline:
 
     def test_set_pipeline_unknown_source_plugin_fails(self) -> None:
         state = _empty_state()
-        catalog = _mock_catalog()
-        catalog.get_schema.side_effect = ValueError("Unknown plugin: nonexistent")
         args = _valid_pipeline_args()
         args["source"]["plugin"] = "nonexistent"
-        result = execute_tool("set_pipeline", args, state, catalog)
+        result = execute_tool("set_pipeline", args, state, _mock_catalog())
         assert result.success is False
-        assert "source" in result.validation.errors[0].message.lower()
+        assert result.updated_state is state
+        (entry,) = (error for error in result.validation.errors if error.component == "rejected_mutation")
+        assert (entry.error_code, entry.rejected_component) == ("plugin_not_installed", "source")
 
     def test_set_pipeline_unknown_node_plugin_fails(self) -> None:
         state = _empty_state()
@@ -1760,25 +1761,7 @@ class TestSetPipeline:
         assert "sink" in result.validation.errors[0].message.lower()
 
     def test_set_pipeline_missing_required_field_fails(self) -> None:
-        """Missing required field is now a Tier-3 ToolArgumentError.
-
-        Post Task 14 (set_pipeline manifest promotion):
-        :class:`SetPipelineArgumentsModel` / :class:`_SetPipelineSourceModel`
-        require ``source.on_success``; absence raises a structured
-        :class:`pydantic.ValidationError` that the handler re-raises as
-        :class:`ToolArgumentError` BEFORE any handler-side spec
-        construction.  Previously the omission fell through to the
-        ``try: SourceSpec(...)``/``except KeyError`` branch and was
-        reported via ``"Invalid pipeline spec"`` in ``result.validation.errors[0].message``;
-        that branch was removed in Task 14 because Pydantic now catches
-        the type errors upstream.
-
-        The compose-loop ARG_ERROR routing at ``service.py:2480`` builds
-        the LLM-facing error payload from the captured
-        :class:`ToolArgumentError`.  This unit-level test reaches the
-        handler directly via ``execute_tool``, so it observes the bare
-        exception class — not the wrapped LLM payload.
-        """
+        """A missing required field is refused by the declared schema, before any spec is built."""
         from elspeth.web.composer.protocol import ToolArgumentError
 
         state = _empty_state()
@@ -1788,7 +1771,8 @@ class TestSetPipeline:
         del args["source"]["on_success"]
         with pytest.raises(ToolArgumentError) as exc_info:
             execute_tool("set_pipeline", args, state, catalog)
-        assert isinstance(exc_info.value.__cause__, PydanticValidationError)
+        assert exc_info.value.code == "schema_validation"
+        assert exc_info.value.schema_violations == (SchemaViolation(("source", "on_success"), SchemaViolationCode.MISSING),)
 
     def test_set_pipeline_replaces_entire_state(self) -> None:
         # Build a state with 3 nodes first
@@ -1943,19 +1927,25 @@ class TestSetPipeline:
         assert contract.missing_fields == ("teal_pairing_rating",)
         assert contract.satisfied is False
 
-    def test_set_pipeline_unknown_node_type_invalidates_state(self) -> None:
-        """set_pipeline keeps enum parsing recoverable but Stage 1 must reject unknown node types."""
+    def test_set_pipeline_refuses_an_unknown_node_type_by_node_and_code(self) -> None:
+        """The refusal names the node and the accepted kinds, so one correction repairs it."""
         state = _empty_state()
-        catalog = _mock_catalog()
         args = _valid_pipeline_args()
+        node_id = args["nodes"][0]["id"]
         args["nodes"][0]["node_type"] = "bogus"
 
-        result = execute_tool("set_pipeline", args, state, catalog)
+        result = execute_tool("set_pipeline", args, state, _mock_catalog())
 
-        assert result.success is True
-        assert result.validation is not None
-        assert result.validation.is_valid is False
-        assert any("unknown node_type 'bogus'" in error.message for error in result.validation.errors)
+        assert result.success is False
+        assert result.updated_state is state
+        entry = result.validation.errors[0]
+        assert (entry.component, entry.error_code, entry.rejected_component) == (
+            "rejected_mutation",
+            "unknown_node_type",
+            f"node:{node_id}",
+        )
+        assert all(kind in entry.message for kind in COMPOSER_NODE_TYPES)
+        assert "bogus" not in entry.message
 
     def test_set_pipeline_gate_injection_rejected(self) -> None:
         """set_pipeline rejects gate nodes with injection in condition."""

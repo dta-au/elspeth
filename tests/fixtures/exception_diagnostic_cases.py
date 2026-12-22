@@ -602,6 +602,15 @@ DIAGNOSTIC_CASES = (
         {"service": ("service-alpha", "service-omega"), "wait_budget_seconds": (0.25, 2.75)},
     ),
     *_structured_cases(
+        errors.BatchDeliveryTimeout,
+        {"token_id": "fixed-token", "state_id": "fixed-state", "flight_id": "fixed-flight"},
+        {
+            "token_id": ("token-alpha", "token-omega"),
+            "state_id": ("state-alpha", "state-omega"),
+            "flight_id": ("flight-alpha", "flight-omega"),
+        },
+    ),
+    *_structured_cases(
         errors.BucketRegionRetryableError,
         {"code": "fixed-code", "flight_id": "fixed-flight", "inherited": False},
         {

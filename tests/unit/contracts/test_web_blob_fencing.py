@@ -227,7 +227,7 @@ _TRUSTED_IMPORTS = {
     "SessionOperationKind": "elspeth.web.coordination.contracts",
 }
 _TRUSTED_HELPER_AST_SHA256 = {
-    "_verify_session_and_get_blob_service": "b0fc32d53168fc347386727a7210e9249d6476184b3f3b96dc1c451136dc7c66",
+    "_verify_session_and_get_blob_service": "03b148ff652cf40ae0f77da22847415acb1e6aa539e4802fec6947a51f718842",
     "_get_owned_blob": "58fa61b145438691702b9589e7fd8b86e4334828e62c9b2948012825e71aa083",
 }
 _STATE_GUARD_AST_SHA256 = {
@@ -322,7 +322,7 @@ _PRODUCTION_ENDPOINT_PREAMBLE_AST_SHA256 = {
     # delete_blob: the docstring names the idempotent, cleanup-capable contract.
     "delete_blob": "24bded45619a8b1ff30e436119136e59b1a8e8427fd205cac69cd09d3a96a04e",
 }
-_PRODUCTION_IMPORTS_AST_SHA256 = "9d3cbda298cc4b5737847609fd19ec67dee343023b5223f884845595cb79230c"
+_PRODUCTION_IMPORTS_AST_SHA256 = "b454c1da1ae23b518a1f5000c8f01e07c8a341b274a86347741cb594bd93938b"
 _DOWNLOAD_REGISTRATION = '@router.get("/{blob_id}/content", response_class=Response, responses={200: BLOB_DOWNLOAD_RESPONSE})'
 _SYNTHETIC_IMPORTS_AST_SHA256 = "bf22ef9fa736a3b377459ffb25425e51850ed2d339a2c51f72351e5375010eff"
 _SYNTHETIC_WRITE_IMPORTS_AST_SHA256 = "0431decf9ad787dbcdc2524b11016fcf8d7ff4777c6ed4881ee1c8a977c4bdb5"

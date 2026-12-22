@@ -145,7 +145,7 @@ def test_narrow_and_splice_public_writes_refuse_long_prompt(tmp_path: Path, door
             "target": {"kind": "node_option", "node_id": "code_themes", "option": "prompt_template"},
             "expected_sha256": sha256(before.encode()).hexdigest(),
             "expected_state_id": "state-1",
-            "edits": [{"old": "Classify", "replacement": text}],
+            "edits": [{"old": "Classify", "replacement": text, "replace_all": False}],
         }
         kwargs = {"current_state_id": "state-1"}
     else:
