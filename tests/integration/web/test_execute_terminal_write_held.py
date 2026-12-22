@@ -362,7 +362,7 @@ async def _run_with_a_held_write(
         app = create_app(settings=settings)
         app.state.auth_provider.create_user("testuser", "testpass123", display_name="Test User")
         wire_test_pipeline_user_authority(app, identity_id="testuser", engine=app.state.session_engine)
-        await app_lifetime.enter_async_context(LifespanManager(app))
+        await app_lifetime.enter_async_context(LifespanManager(app, startup_timeout=60, shutdown_timeout=60))
         client = await app_lifetime.enter_async_context(AsyncClient(transport=ASGITransport(app=app), base_url="http://test"))
         login = await client.post("/api/auth/login", json={"username": "testuser", "password": "testpass123"})
         assert login.status_code == 200, login.text

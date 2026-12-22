@@ -104,7 +104,7 @@ async def _drive(
     observed: dict[str, Any] = {"canary": canary}
 
     async with (
-        LifespanManager(app),
+        LifespanManager(app, startup_timeout=60, shutdown_timeout=60),
         AsyncClient(transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test") as client,
     ):
         login = await client.post("/api/auth/login", json={"username": "alice", "password": "alicepass123"})

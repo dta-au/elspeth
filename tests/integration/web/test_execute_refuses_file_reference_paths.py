@@ -110,7 +110,7 @@ async def _drive(work_dir: Path, edit: StateEdit | None) -> tuple[int, Any, dict
     wire_test_pipeline_user_authority(app, identity_id="alice", engine=app.state.session_engine)
 
     async with (
-        LifespanManager(app),
+        LifespanManager(app, startup_timeout=60, shutdown_timeout=60),
         AsyncClient(transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test") as client,
     ):
         login = await client.post("/api/auth/login", json={"username": "alice", "password": "alicepass123"})

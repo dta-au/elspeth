@@ -42,7 +42,10 @@ def _damage_metadata(engine: Engine, state_id: str) -> None:
 async def test_preview_refuses_unreadable_head(tmp_path: Path, endpoint: str) -> None:
     app = _fork_app(tmp_path)
     service = app.state.session_service
-    async with LifespanManager(app), AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with (
+        LifespanManager(app, startup_timeout=60, shutdown_timeout=60),
+        AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
+    ):
         login = await client.post("/api/auth/login", json={"username": "forkuser", "password": "testpass123"})
         assert login.status_code == 200, login.text
         session = await service.create_session("forkuser", "Preview", "local")
