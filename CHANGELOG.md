@@ -667,6 +667,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   without its batch's result receipt. It still refuses two acceptances in one aggregation and two open holds.
 - Resume no longer takes the completed batch of an earlier passthrough aggregation for an unreleased result of the
   aggregation that holds the row now ("has divergent completion identity").
+- A run stopped while an aggregation holds rows that a row union released can be resumed. Resume refused it with
+  "lineage journal/table divergence", because the row union removes the fork frame from the rows it releases.
 
 ### Dependencies
 

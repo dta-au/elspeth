@@ -59,3 +59,9 @@ test_a_step_reads_only_its_own_acceptance_on_postgres = reader_suite.test_a_step
 test_a_step_owes_no_release_for_an_earlier_step_on_postgres = (
     reader_suite.test_a_step_owes_no_release_for_the_completed_batch_of_an_earlier_step
 )
+test_a_row_union_release_is_the_only_lineage_change_on_postgres = (
+    reader_suite.test_a_row_union_release_is_the_only_lineage_change_restore_accepts
+)
+test_a_token_no_row_union_released_keeps_its_lineage_on_postgres = (
+    reader_suite.test_a_token_no_row_union_released_keeps_its_recorded_lineage
+)

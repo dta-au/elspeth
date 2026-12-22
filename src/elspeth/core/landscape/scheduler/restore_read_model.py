@@ -50,8 +50,8 @@ from elspeth.contracts.enums import (
     TerminalPath,
 )
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.identity import LineageFrame, innermost_own_frame
-from elspeth.contracts.scheduler import GROUP_FAILED_REASON, CollectorGroupAwaitingVerdict, TokenWorkItem
+from elspeth.contracts.identity import LineageFrame, innermost_own_frame, pop_fork_frame
+from elspeth.contracts.scheduler import GROUP_FAILED_REASON, CollectorGroupAwaitingVerdict, TokenWorkItem, TokenWorkStatus
 from elspeth.core.canonical import stable_hash
 from elspeth.core.landscape._database_ops import DatabaseOps
 from elspeth.core.landscape.batch_lineage import batch_retry_lineage_ids, recorded_failure_verdict_condition
@@ -314,14 +314,42 @@ class BarrierRestoreReadModel:
         decoded lineage_path must equal the token's token_lineage_frames rows
         exactly (both directions — a frames row absent from the codec path
         and a codec frame absent from the table are BOTH AuditIntegrityError).
+
+        One divergence is sanctioned (ruling 27, as in
+        ``RowTokenRepository._assert_parent_lineage``): a row_union releases
+        the original token with its FORK frame popped, and the frames table
+        keeps the mint path, so a token a later barrier holds after that
+        release carries its mint frames minus that ONE FORK frame. The
+        durable witness is the token's own row_union work-item row having
+        left BLOCKED.
         """
         table_paths = self._load_lineage_paths(run_id, [item.token_id for item in items])
-        for item in items:
-            if item.lineage_path != table_paths[item.token_id]:
-                raise AuditIntegrityError(
-                    f"lineage journal/table divergence for token {item.token_id!r} (run {run_id!r}): "
-                    f"journal={item.lineage_path!r} table={table_paths[item.token_id]!r}"
+        divergent = [item for item in items if item.lineage_path != table_paths[item.token_id]]
+        if not divergent:
+            return
+        released: set[str] = set()
+        for chunk in bind_budget_chunks(sorted({item.token_id for item in divergent})):
+            released.update(
+                str(row.token_id)
+                for row in self._ops.execute_fetchall(
+                    select(token_work_items_table.c.token_id)
+                    .where(token_work_items_table.c.run_id == run_id)
+                    .where(token_work_items_table.c.token_id.in_(chunk))
+                    .where(token_work_items_table.c.row_union_name.is_not(None))
+                    .where(token_work_items_table.c.status != TokenWorkStatus.BLOCKED.value)
+                    .distinct()
                 )
+            )
+        for item in divergent:
+            mint = table_paths[item.token_id]
+            if item.token_id in released and any(
+                frame.kind is FrameKind.FORK and item.lineage_path == pop_fork_frame(mint, group_id=frame.group_id) for frame in mint
+            ):
+                continue
+            raise AuditIntegrityError(
+                f"lineage journal/table divergence for token {item.token_id!r} (run {run_id!r}): "
+                f"journal={item.lineage_path!r} table={mint!r}"
+            )
 
     def list_live_buffered_outcomes(self, ref: TokenRef, *, aggregation_node_id: str | None = None) -> list[TokenOutcome]:
         """All live BUFFERED outcomes for one token, or only those of one aggregation node.

@@ -10,6 +10,7 @@ held tokens only.
 
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 from typing import Any
 
@@ -17,8 +18,9 @@ import pytest
 from sqlalchemy import insert, select, update
 
 from elspeth.contracts.audit import TokenRef
-from elspeth.contracts.enums import AggregationMemberAction, BatchStatus, TerminalPath
+from elspeth.contracts.enums import AggregationMemberAction, BatchStatus, FrameKind, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError, GracefulShutdownError
+from elspeth.contracts.identity import LineageFrame, lineage_path_from_json
 from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.core.checkpoint import RecoveryManager
 from elspeth.core.landscape.factory import RecorderFactory
@@ -253,5 +255,76 @@ def test_a_step_owes_no_release_for_the_completed_batch_of_an_earlier_step(tmp_p
             )
             == ()
         )
+    finally:
+        env["db"].close()
+
+
+@dataclasses.dataclass(frozen=True)
+class _HeldItem:
+    """The fields of a held journal row that the lineage check reads."""
+
+    token_id: str
+    barrier_key: str
+    lineage_path: tuple[LineageFrame, ...]
+
+
+def _held_items(env: dict[str, Any]) -> list[Any]:
+    with env["db"].connection() as conn:
+        return [
+            _HeldItem(str(token_id), str(key), lineage_path_from_json(path))
+            for token_id, key, path in conn.execute(
+                select(token_work_items_table.c.token_id, token_work_items_table.c.barrier_key, token_work_items_table.c.lineage_path_json)
+                .where(token_work_items_table.c.status == TokenWorkStatus.BLOCKED.value)
+                .where(token_work_items_table.c.barrier_key.is_not(None))
+            )
+        ]
+
+
+def test_a_row_union_release_is_the_only_lineage_change_restore_accepts(tmp_path: Path, new_database: NewDatabase) -> None:
+    env, run_id, held = _stopped_with_the_second_step_holding(tmp_path, ("row_union", "passthrough"), new_database)
+    try:
+        reads = RecorderFactory(env["db"]).barrier_restore
+        items = [item for item in _held_items(env) if item.token_id in held]
+        assert len(items) == len(held) >= 2
+        # The union popped each held token's FORK frame; its recorded frames still carry it.
+        assert all(item.lineage_path == () for item in items)
+        assert all([frame.kind for frame in path] == [FrameKind.FORK] for path in reads._load_lineage_paths(run_id, held).values())
+        reads.verify_lineage_journal_consistency(run_id, items)
+        forged = dataclasses.replace(items[-1], lineage_path=(LineageFrame(FrameKind.EXPAND, "group", "0"),))
+        with pytest.raises(AuditIntegrityError, match="lineage journal/table divergence"):
+            reads.verify_lineage_journal_consistency(run_id, [*items[:-1], forged])
+        # A token whose row union entry is still held was not released by it.
+        with env["db"].engine.begin() as conn:
+            conn.execute(
+                update(token_work_items_table)
+                .where(token_work_items_table.c.token_id == items[0].token_id)
+                .where(token_work_items_table.c.row_union_name.is_not(None))
+                .values(status=TokenWorkStatus.BLOCKED.value)
+            )
+        reads.verify_lineage_journal_consistency(run_id, items[1:])
+        with pytest.raises(AuditIntegrityError, match=f"lineage journal/table divergence for token '{items[0].token_id}'"):
+            reads.verify_lineage_journal_consistency(run_id, items)
+    finally:
+        env["db"].close()
+
+
+def test_a_token_no_row_union_released_keeps_its_recorded_lineage(tmp_path: Path, new_database: NewDatabase) -> None:
+    """A fork branch held by a coalesce was released by nothing: a path without its FORK frame is refused."""
+    kinds = ("passthrough", "coalesce")
+    names = step_names(kinds)
+    env = build(tmp_path, pipeline_body(kinds), database_url=new_database())
+    try:
+        signal = CutAtRead(env, names, cut_when=lambda held: held[1][1] >= 1)
+        with pytest.raises(GracefulShutdownError):
+            run(env, signal)
+        with env["db"].connection() as conn:
+            run_id = str(conn.execute(select(runs_table.c.run_id)).scalar_one())
+        reads = RecorderFactory(env["db"]).barrier_restore
+        items = [item for item in _held_items(env) if item.barrier_key == names[1]]
+        assert items and all([frame.kind for frame in item.lineage_path] == [FrameKind.FORK] for item in items)
+        reads.verify_lineage_journal_consistency(run_id, items)
+        popped = [dataclasses.replace(item, lineage_path=()) for item in items]
+        with pytest.raises(AuditIntegrityError, match="lineage journal/table divergence"):
+            reads.verify_lineage_journal_consistency(run_id, popped)
     finally:
         env["db"].close()
