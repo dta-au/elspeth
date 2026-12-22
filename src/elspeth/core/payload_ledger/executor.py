@@ -38,7 +38,7 @@ from elspeth.core.payload_ledger import arbitration, cleanup, closure, discrepan
 from elspeth.core.payload_ledger.arbitration import ArbitrationScope, PayloadContentionError, PayloadDeadlineError
 from elspeth.core.payload_ledger.binding import PayloadBindingError
 from elspeth.core.payload_ledger.discovery import PurgeCursor, discover_on
-from elspeth.core.payload_ledger.durability import PayloadCommitUnknown, durable_transaction
+from elspeth.core.payload_ledger.durability import PayloadCommitUnknown, durable_transaction, require_removal_route
 from elspeth.core.payload_ledger.liveness import AdvisoryFallback, LockMode
 from elspeth.core.payload_ledger.supervision import LocalSupervisor
 
@@ -97,8 +97,11 @@ class PurgeQualification:
             raise PayloadBindingError("Expected external activation for this purge authority")
 
     def qualify(self, scope: ArbitrationScope) -> effects.LocalQualification:
+        """Every removal needs this result, so refuse here before any work is retired or reserved."""
         self.require_target(scope.db, scope.binding)
         effects._require_exclusive(scope)
+        with scope.transaction() as conn:
+            require_removal_route(conn)
         local = effects.LocalQualification(scope=scope, mount=self.mount)
         with effects._root(scope.binding) as fd:
             effects._require_local(scope, fd, local)

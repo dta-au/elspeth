@@ -37,7 +37,6 @@ class PayloadCommitUnknown(PayloadDurabilityError):
 class _CommitRoute(Enum):
     SQLITE_FULL = auto()
     POSTGRES_LOCAL = auto()
-    POSTGRES_SYNCHRONOUS = auto()
     AURORA_STORAGE = auto()
     UNQUALIFIED = auto()
 
@@ -52,6 +51,7 @@ POSTGRES_DURABILITY_SQL = (
     "OR current_setting('apg_enable_batch_mode_function_execution', true) IS NOT NULL"
 )
 _SWITCH = ("on", "off")
+_GUIDANCE = 'See docs/runbooks/database-maintenance.md, "Commit requirements".'
 _COMMIT_LEVELS = ("on", "off", "local", "remote_write", "remote_apply")
 
 
@@ -70,8 +70,9 @@ def _refused_settings(fsync: object, pages: object, sync: object, standbys: obje
     """Name every setting that leaves a commit unqualified on the recognised service.
 
     Aurora acknowledges a commit after its storage quorum has the log and never
-    flushes data pages, so the local disk settings do not describe it. A failover
-    there promotes an instance on the same volume, so standby names do not either.
+    flushes data pages, so the local disk settings do not describe it. Every
+    level but ``off`` flushes an ordinary primary's own log before the commit
+    returns, whatever the standbys do. Standby names therefore decide neither.
     """
     refused = []
     if type(aurora) is not bool:
@@ -81,15 +82,9 @@ def _refused_settings(fsync: object, pages: object, sync: object, standbys: obje
             refused.append(f"fsync={_shown(fsync, _SWITCH)} (required: on)")
         if pages != "on":
             refused.append(f"full_page_writes={_shown(pages, _SWITCH)} (required: on)")
-    accepted: tuple[str, ...] = ("on", "remote_apply")
-    if aurora is True:
-        accepted = ("on",)
-    elif standbys == "":
-        accepted = ("on", "local", "remote_apply", "remote_write")
+    accepted = ("on",) if aurora is True else ("on", "local", "remote_apply", "remote_write")
     if sync not in accepted:
         refused.append(f"synchronous_commit={_shown(sync, _COMMIT_LEVELS)} (required: on)")
-        if aurora is not True and standbys:
-            refused.append("synchronous_standby_names=set (required: empty)")
     if type(standbys) is not str:
         refused.append("synchronous_standby_names=unrecognised (required: text)")
     if recovery is not False:
@@ -98,12 +93,10 @@ def _refused_settings(fsync: object, pages: object, sync: object, standbys: obje
 
 
 def _postgres_route(fsync: object, pages: object, sync: object, standbys: object, recovery: object, aurora: object) -> _CommitRoute:
-    """Classify actual server settings. Standby names are never identity proof."""
+    """Classify actual server settings by what the primary itself keeps."""
     if _refused_settings(fsync, pages, sync, standbys, recovery, aurora):
         return _CommitRoute.UNQUALIFIED
-    if aurora:
-        return _CommitRoute.AURORA_STORAGE
-    return _CommitRoute.POSTGRES_SYNCHRONOUS if standbys else _CommitRoute.POSTGRES_LOCAL
+    return _CommitRoute.AURORA_STORAGE if aurora else _CommitRoute.POSTGRES_LOCAL
 
 
 def _observed(fsync: object, pages: object, sync: object, standbys: object, recovery: object, aurora: object) -> str:
@@ -119,15 +112,28 @@ def require_postgres_route(fsync: object, pages: object, sync: object, standbys:
     """Require a durable route from POSTGRES_DURABILITY_SQL on the target transaction."""
     settings = (fsync, pages, sync, standbys, recovery, aurora)
     route = _postgres_route(*settings)
-    if route in (_CommitRoute.POSTGRES_LOCAL, _CommitRoute.AURORA_STORAGE):
-        return route
-    if route is _CommitRoute.POSTGRES_SYNCHRONOUS:
-        # A cancelled replication wait can still return driver success.
-        # This deployment has no verifier for the exact standby commit.
-        problem = "Landscape database has synchronous standbys and this release has no qualified standby evidence for a commit."
-    else:
-        problem = f"Landscape database cannot confirm durable commits: {', '.join(_refused_settings(*settings))}."
-    raise PayloadDurabilityError(f'{problem} {_observed(*settings)} See docs/runbooks/database-maintenance.md, "Commit requirements".')
+    if route is _CommitRoute.UNQUALIFIED:
+        raise PayloadDurabilityError(
+            f"Landscape database cannot confirm durable commits: {', '.join(_refused_settings(*settings))}. {_observed(*settings)} {_GUIDANCE}"
+        )
+    return route
+
+
+def require_removal_route(conn: Connection) -> None:
+    """Refuse a payload removal while an ordinary server names synchronous standbys.
+
+    A removal cannot be undone. A cancelled standby wait still returns driver
+    success, so a failover can lose the record that permitted it. This release
+    has no verifier for the standby's copy. Every other write stays allowed.
+    """
+    if conn.dialect.name == "sqlite":
+        return
+    settings = conn.exec_driver_sql(POSTGRES_DURABILITY_SQL).one()
+    if require_postgres_route(*settings) is _CommitRoute.POSTGRES_LOCAL and settings[3]:
+        raise PayloadDurabilityError(
+            "Payload removal is refused while the Landscape database has synchronous standbys: synchronous_standby_names=set "
+            f"(required: empty). Runs are not affected. {_observed(*settings)} {_GUIDANCE}"
+        )
 
 
 def postgres_commit_profile(conn: Connection) -> str:

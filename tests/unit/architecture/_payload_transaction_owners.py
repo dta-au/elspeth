@@ -141,7 +141,7 @@ _OWNERS: dict[str, tuple[str, tuple[str, ...]]] = {
     "cleanup.expire_staging": ("55f77bf0f3cf9c73555ba74a", ("authority.retire_staging_on",)),
     "cleanup.reap_invalidated": ("ed4471ed8f49b685390c8a20", ("attempts.reap_on",)),
     "effects.PayloadIssuer.__init__": ("059e0363736498e932c3a3d4", ("issuance.open_epoch_on",)),
-    "effects.PayloadIssuer._record": ("640c3ee27ddcd03a0cdceb7a", ("issuance.issue_on", "issuance.retry_on")),
+    "effects.PayloadIssuer._record": ("fdba5814d3c6cc3364e5fb40", ("issuance.issue_on", "issuance.retry_on")),
     # A page retains admitted members. Close confirms their bounded return
     # on the fresh reader or leaves the corresponding authority unresolved.
     "executor._Batch._close": ("34d0aa20784c1a43eb7bce72", ("issuance.close_epoch_on",)),

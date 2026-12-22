@@ -6,7 +6,7 @@ from datetime import timedelta
 from functools import partial
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from sqlalchemy import Connection, event
@@ -22,6 +22,7 @@ from elspeth.core.payload_ledger.durability import (
     _postgres_route,
     durable_transaction,
     require_postgres_route,
+    require_removal_route,
 )
 from elspeth.core.payload_ledger.liveness import LockMode
 from elspeth.core.payload_ledger.provisioning import provision_payload_root
@@ -289,10 +290,14 @@ def test_postcommit_delivery_failure_is_not_swallowed(ledger_db: LandscapeDB) ->
     [
         ("on", "on", "on", "", False, _CommitRoute.POSTGRES_LOCAL),
         ("on", "on", "local", "", False, _CommitRoute.POSTGRES_LOCAL),
-        ("on", "on", "on", "ANY 1 (a,b)", False, _CommitRoute.POSTGRES_SYNCHRONOUS),
-        ("on", "on", "remote_apply", "*", False, _CommitRoute.POSTGRES_SYNCHRONOUS),
-        ("on", "on", "local", "*", False, _CommitRoute.UNQUALIFIED),
-        ("on", "on", "remote_write", "*", False, _CommitRoute.UNQUALIFIED),
+        ("on", "on", "on", "ANY 1 (a,b)", False, _CommitRoute.POSTGRES_LOCAL),
+        ("on", "on", "remote_apply", "*", False, _CommitRoute.POSTGRES_LOCAL),
+        ("on", "on", "local", "*", False, _CommitRoute.POSTGRES_LOCAL),
+        ("on", "on", "remote_write", "*", False, _CommitRoute.POSTGRES_LOCAL),
+        ("on", "on", "off", "*", False, _CommitRoute.UNQUALIFIED),
+        ("off", "on", "on", "*", False, _CommitRoute.UNQUALIFIED),
+        ("on", "off", "on", "*", False, _CommitRoute.UNQUALIFIED),
+        ("on", "on", "on", "*", True, _CommitRoute.UNQUALIFIED),
         ("on", "on", "off", "", False, _CommitRoute.UNQUALIFIED),
         ("off", "on", "on", "", False, _CommitRoute.UNQUALIFIED),
         ("on", "off", "on", "", False, _CommitRoute.UNQUALIFIED),
@@ -336,7 +341,7 @@ def test_aurora_route_does_not_read_local_disk_or_standby_settings(fsync: str, p
         (("on", "off", "on", "", False, False), "full_page_writes=off (required: on)"),
         (("on", "on", "off", "", False, False), "synchronous_commit=off (required: on)"),
         (("on", "on", "surprise", "", False, False), "synchronous_commit=unrecognised (required: on)"),
-        (("on", "on", "local", "*", False, False), "synchronous_standby_names=set (required: empty)"),
+        (("on", "on", "off", "*", False, False), "synchronous_commit=off (required: on)"),
         (("on", "on", "on", "", True, False), "in_recovery=true (required: false)"),
         (("on", "on", "on", None, False, False), "synchronous_standby_names=unrecognised (required: text)"),
     ],
@@ -364,8 +369,8 @@ def test_postgres_refusal_lists_every_failed_setting_and_the_whole_profile() -> 
 @pytest.mark.parametrize(
     "settings",
     [
-        ("on", "on", "on", "private_standby", False, False),
-        ("on", "on", "local", "private_standby", False, False),
+        ("on", "off", "on", "private_standby", False, False),
+        ("on", "on", "off", "private_standby", False, False),
         ("private_a", "private_b", "private_c", "private_d", "private_e", "private_f"),
         ("on", "on", "private_c", "private_d", True, True),
     ],
@@ -376,7 +381,35 @@ def test_postgres_refusal_never_prints_raw_values(settings: tuple[object, ...]) 
     assert "private" not in str(refused.value)
 
 
-def test_standby_refusal_states_the_missing_evidence() -> None:
-    with pytest.raises(PayloadDurabilityError, match="qualified standby evidence") as refused:
-        require_postgres_route("on", "on", "on", "*", False, False)
-    assert "synchronous_standby_names=set" in str(refused.value)
+def _reporting(settings: tuple[object, ...]) -> MagicMock:
+    conn = MagicMock(spec_set=("dialect", "exec_driver_sql"))
+    conn.dialect.name = "postgresql"
+    conn.exec_driver_sql.return_value.one.return_value = settings
+    return conn
+
+
+@pytest.mark.parametrize(
+    ("settings", "allowed"),
+    [
+        (("on", "on", "on", "", False, False), True),
+        (("on", "on", "local", "", False, False), True),
+        (("on", "on", "on", "private_standby", False, False), False),
+        (("on", "on", "local", "private_standby", False, False), False),
+        # A failover on Aurora keeps the same storage volume, so names there decide nothing.
+        (("on", "off", "on", "private_standby", False, True), True),
+    ],
+)
+def test_only_an_ordinary_server_with_standbys_refuses_a_removal(settings: tuple[object, ...], allowed: bool) -> None:
+    conn = _reporting(settings)
+    if allowed:
+        require_removal_route(conn)
+        return
+    with pytest.raises(PayloadDurabilityError, match=r"^Payload removal is refused while .*synchronous_standby_names=set") as refused:
+        require_removal_route(conn)
+    assert "private" not in str(refused.value)
+
+
+def test_a_removal_needs_every_requirement_of_a_run() -> None:
+    conn = _reporting(("on", "off", "on", "", False, False))
+    with pytest.raises(PayloadDurabilityError, match="full_page_writes=off"):
+        require_removal_route(conn)

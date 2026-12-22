@@ -18218,7 +18218,7 @@ _REVIEWED_REGISTRY_MODULES = {
     # The payload guard classifies Aurora storage commits as their own route. The
     # rechecks at commit and confirmation and the last-statement exemption still apply.
     "src/elspeth/core/landscape/database.py": "ff5fa8ffb569dc23947f41929b6811ddc46f5659876c487db7ed91cefaf41100",
-    _PAYLOAD_DURABILITY_PATH: "f0bd66ced74dd8b8c03e6b9066400b6da12374a54bdb85ed555311e2a40243a1",
+    _PAYLOAD_DURABILITY_PATH: "9c549d1922c23c062fe27a7be77f17d42c888bb64549cdee4c87a66db7b2221c",
     # Arbitration and purge preflight now share the same entry checks before checkout.
     _PAYLOAD_ARBITRATION_PATH: "ca7eeb79237ea0ab282a4d96a236c5b113d4dbc8662fd53f088a551e280eaa0b",
 }
@@ -29740,7 +29740,8 @@ def _retirement_writer_is_proven(units: tuple[SourceUnit, ...]) -> bool:
     exclusive windows. Each window still checks current ownership.
     The executor groups by holder, acquires the observed terminal subject,
     binds the exact scoped fence, confirms on a fresh reader and releases on
-    both the success and failure paths. Its alternative opener takes the
+    both the success and failure paths. The qualification step reads the
+    server's settings and can only refuse. The alternative opener takes the
     holder lock before the namespace and cannot mark a RUN without a token.
     """
     required = {_PAYLOAD_EXECUTOR_PATH, _PAYLOAD_RETIREMENT_PATH, _RUN_COORDINATION_PATH}
@@ -29749,7 +29750,7 @@ def _retirement_writer_is_proven(units: tuple[SourceUnit, ...]) -> bool:
         return False
     executor = next(u for u in selected if u.path == _PAYLOAD_EXECUTOR_PATH)
     if hashlib.sha256(_registry_executable_ast(executor.source).encode()).hexdigest() != (
-        "693019b1e410a4604cda8519a9a313a68e0703967d334250698b2f8aa13436d3"
+        "2c84f39b7ed85a5e3050231caa2866eeb82f990e87b5adc68adf3b85afd09eac"
     ):
         return False
     if any(stable_ast_dump(u.tree) != stable_ast_dump(ast.parse(u.source)) for u in selected):
