@@ -74,9 +74,10 @@ _INTERPOLATED = {
         ),
         "Page counts and offsets are integers. The kind is the local literal 'files' or 'ready files'.",
     ),
-    ("src/elspeth/web/composer/tools/sources.py", "_kept_description_hints"): (
-        ("source_name",),
-        "source_name, the name of a source in the session. A source name can spell a tool name while serving solely as a data identifier.",
+    ("src/elspeth/web/composer/tools/sources.py", "_rebind_hints"): (
+        ("source_name", "', '.join(sorted(kept.options))", "source_name"),
+        "source_name, the name of a source in the session. A source name can spell a tool name while serving solely as a data identifier. "
+        "The other expression lists the source's own option names, which its plugin admitted; no value is shown.",
     ),
     ("src/elspeth/web/composer/tools/state_inspection.py", "_summarized_validation"): (
         ("_plural(len(validation.errors), 'error')", "_plural(len(validation.warnings), 'warning')", "len(shown)"),
