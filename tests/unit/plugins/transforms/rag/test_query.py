@@ -26,6 +26,17 @@ def _builder(query_field: str, **kwargs: Any) -> QueryBuilder:
     return QueryBuilder(query_field, row_projection=ALL_FIELDS, **kwargs)
 
 
+def _open_handles() -> set[tuple[int, str]]:
+    """This process's open handles, each with what it refers to (path, ``pipe:[inode]``, ``socket:[inode]``)."""
+    handles = set()
+    for entry in os.listdir("/proc/self/fd"):
+        try:
+            handles.add((int(entry), os.readlink(f"/proc/self/fd/{entry}")))
+        except FileNotFoundError:
+            continue  # Closed since the listing, as is the handle of the listing itself.
+    return handles
+
+
 class _RegexPoolFake:
     def __init__(self, future: Future):
         self._future = future
@@ -443,24 +454,20 @@ class TestPoolLifecycle:
 
     @pytest.mark.skipif(not os.path.exists("/proc"), reason="Linux /proc required")
     def test_no_fd_leak_after_repeated_evaluations(self):
-        """FDs don't accumulate over many calls with pool reuse."""
+        """Handles don't accumulate over many calls with pool reuse."""
         builder = _builder(
             query_field="text",
             query_pattern=r"issue:\s*(.+)",
         )
-        pid = os.getpid()
-        fd_count_before = len(os.listdir(f"/proc/{pid}/fd"))
+        try:
+            # The first call starts the worker, whose pipes stay open for the pool's life.
+            assert builder.build(_row({"text": "issue: payment failed"})).query is not None
+            after_first = _open_handles()
+            for _ in range(19):
+                assert builder.build(_row({"text": "issue: payment failed"})).query is not None
+            opened = _open_handles() - after_first
+        finally:
+            builder.close()
 
-        for _ in range(20):
-            result = builder.build(_row({"text": "issue: payment failed"}))
-            assert result.query is not None
-
-        fd_count_after = len(os.listdir(f"/proc/{pid}/fd"))
-
-        fd_count_after = len(os.listdir(f"/proc/{pid}/fd"))
-        builder.close()
-
-        assert fd_count_after - fd_count_before < 10, (
-            f"File descriptor leak: {fd_count_after - fd_count_before} new FDs "
-            f"after 20 regex evaluations (before={fd_count_before}, after={fd_count_after})"
-        )
+        # Anything else in the test process may open a handle meanwhile; a leak opens one or more per call.
+        assert len(opened) < 10, f"{len(opened)} handles opened by 19 further regex evaluations: {sorted(opened)}"

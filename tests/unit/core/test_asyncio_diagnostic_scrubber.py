@@ -168,7 +168,8 @@ def test_loops_nothing_was_installed_on_are_covered(asyncio_log: _Capture, loop_
 
     thread = threading.Thread(target=_run, args=(_task_failure_never_retrieved, loop_factory))
     thread.start()
-    thread.join(timeout=10)
+    # Only so that a hung thread cannot hang the suite: its full collections grow with the whole test process.
+    thread.join(timeout=120)
     assert not thread.is_alive()
 
     rendered = "\n".join(asyncio_log.lines)

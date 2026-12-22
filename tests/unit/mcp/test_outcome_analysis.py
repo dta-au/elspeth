@@ -171,3 +171,42 @@ def test_outcome_analysis_fork_and_join_counts_read_lineage_frames_and_tokens() 
     assert outcome_analysis["summary"]["fork_operations"] == 2
     assert outcome_analysis["summary"]["join_operations"] == 1
     assert outcome_analysis["summary"]["expand_operations"] == 1
+
+
+def test_outcome_analysis_counts_a_finished_token_as_terminal_however_often_it_was_held() -> None:
+    """Five tokens: three finished after two holds, one finished unheld, one still held for the second time."""
+    setup = make_recorder_with_run(run_id="held-tokens-report-run", source_node_id="source-0")
+    leader = leader_token_for(setup.data_flow._db, setup.run_id)
+    batches = []
+    for name in ("first", "second"):
+        node_id = register_test_node(
+            setup.data_flow, setup.run_id, f"aggregation-{name}", node_type=NodeType.TRANSFORM, plugin_name="batch"
+        )
+        batches.append(setup.factory.execution.create_batch(node_id, coordination_token=leader))
+    for row_index in range(5):
+        _row, token = setup.data_flow.create_row_with_token(
+            source_node_id=setup.source_node_id,
+            row_index=row_index,
+            data={"row": row_index},
+            source_row_index=row_index,
+            ingest_sequence=row_index,
+            coordination_token=leader,
+        )
+        ref = TokenRef(token_id=token.token_id, run_id=setup.run_id)
+        if row_index != 3:
+            for batch in batches:
+                setup.data_flow.record_token_outcome_leader(
+                    ref=ref, outcome=None, path=TerminalPath.BUFFERED, batch_id=batch.batch_id, coordination_token=leader
+                )
+        if row_index != 4:
+            setup.data_flow.record_token_outcome_leader(
+                ref=ref, outcome=TerminalOutcome.SUCCESS, path=TerminalPath.FILTER_DROPPED, coordination_token=leader
+            )
+
+    report = get_outcome_analysis(setup.db, setup.factory, setup.run_id)
+
+    assert "error" not in report
+    buckets = {(entry["outcome"], entry["path"], entry["completed"]): entry["count"] for entry in report["outcome_distribution"]}
+    assert buckets == {("success", "filter_dropped", True): 4, (None, "buffered", False): 8}
+    assert report["summary"]["terminal_tokens"] == 4
+    assert report["summary"]["non_terminal_tokens"] == 1
