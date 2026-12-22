@@ -13,6 +13,9 @@ const TOKEN_KEY = "auth_token";
  *  A message only: no draft or prompt text is kept for after sign-in. */
 export const SESSION_EXPIRED_MESSAGE = "Your sign-in has expired. Sign in again to continue.";
 let pendingLogoutCleanup: Promise<void> | null = null;
+/** Counts sign-in attempts. A sign-out's notice compares it, not the auth
+ *  generation: the sign-in page's own start-up check advances that. */
+let signInAttempts = 0;
 
 /** Only a 401 says that the server rejected the credential. A network error, a
  *  restarting server or a proxy's own refusal says nothing about it. */
@@ -53,6 +56,7 @@ export const useAuthStore = create<AuthState>((set) => ({
 
   async login(username: string, password: string) {
     const generation = advanceAuthGeneration();
+    signInAttempts += 1;
     usePreferencesStore.getState().reset();
     if (pendingLogoutCleanup) await pendingLogoutCleanup;
     if (!isCurrentAuthGeneration(generation)) return false;
@@ -117,6 +121,7 @@ export const useAuthStore = create<AuthState>((set) => ({
 
   async loginWithToken(token: string) {
     const generation = advanceAuthGeneration();
+    signInAttempts += 1;
     usePreferencesStore.getState().reset();
     if (pendingLogoutCleanup) await pendingLogoutCleanup;
     if (!isCurrentAuthGeneration(generation)) return;
@@ -164,11 +169,14 @@ export const useAuthStore = create<AuthState>((set) => ({
     if (!options?.expired) purgeExecutionKeys();
     if (pendingLogoutCleanup) return pendingLogoutCleanup;
     const token = localStorage.getItem(TOKEN_KEY);
-    const generation = advanceAuthGeneration();
+    advanceAuthGeneration();
+    const attemptsAtLogout = signInAttempts;
     const revocation = options?.revoke !== false && token !== null
-      ? Promise.resolve().then(() => api.logoutSession(token)).catch(() => {
+      ? Promise.resolve().then(() => api.logoutSession(token)).catch((err: unknown) => {
           // A rejected credential has nothing left to revoke; keep the expiry reason.
-          if (isCurrentAuthGeneration(generation) && options?.expired !== true) set({ loginError: "Signed out locally. Server session revocation could not be confirmed." });
+          if (options?.expired === true || isCredentialRejected(err)) return;
+          // A sign-in attempt since then has its own message to show.
+          if (signInAttempts === attemptsAtLogout) set({ loginError: "Signed out locally. Server session revocation could not be confirmed." });
         })
       : Promise.resolve();
     usePreferencesStore.getState().reset();
