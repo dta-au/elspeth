@@ -118,6 +118,18 @@ class LinkAssessment:
     evidence: tuple[Retained | NotRetained, ...]
 
     @property
+    def audited(self) -> str:
+        """The field for the audit record: as received, without the fragment of any target."""
+        if not isinstance(self.header, LinkHeader):
+            return self.raw
+        written, end = "", 0
+        for item in self.header.values:
+            start, stop = item.span
+            written += self.raw[end:start] + _without_fragment(item)
+            end = stop
+        return written + self.raw[end:]
+
+    @property
     def exact(self) -> bool:
         return (
             isinstance(self.header, LinkHeader)
@@ -132,8 +144,16 @@ def is_capability_query_param(name: str) -> bool:
     return name.lower() in _CAPABILITY_QUERY_KEYS
 
 
+def _without_fragment(item: LinkValue) -> str:
+    target = item.target
+    if target.fragment is None:
+        return item.raw
+    # The value starts with "<" and its target.
+    return "<" + target.raw[: -len(target.fragment) - 1] + item.raw[1 + len(target.raw) :]
+
+
 def retain_link(item: LinkValue) -> Retained | NotRetained:
-    """A navigable target must survive audit unchanged, in either client mode."""
+    """A navigable target must survive audit without a hidden part, in either client mode."""
     # Only the first rel was screened. Never retain an ignored later parameter.
     if len(item.params) != 1 or item.params[0].name != "rel" or not item.ascii_only:
         return NotRetained(LinkRetention.LINK_PARAMETERS)
@@ -157,9 +177,10 @@ def retain_link(item: LinkValue) -> Retained | NotRetained:
         return NotRetained(LinkRetention.CAPABILITY_QUERY)
     if any(not key for key, _ in uri.fields):
         return NotRetained(LinkRetention.EMPTY_QUERY_KEY)
-    if uri.userinfo is not None or urlunsplit((uri.scheme.lower(), uri.authority or "", uri.path, urlencode(uri.fields), "")) != uri.raw:
-        return NotRetained(LinkRetention.REPLAY_UNSAFE, request_side=not uri.query_has_comma)
-    return Retained(item.raw)
+    # The last part that ``audited_url`` hides. The checks above cover the others.
+    if uri.userinfo is not None:
+        return NotRetained(LinkRetention.REPLAY_UNSAFE, request_side=True)
+    return Retained(_without_fragment(item))
 
 
 def assess_links(raw: str, response: httpx.Response | None = None, *, honor_development_mode: bool = True) -> LinkAssessment:
@@ -182,8 +203,9 @@ def assess_links(raw: str, response: httpx.Response | None = None, *, honor_deve
 
 
 def safe_link_header_for_audit(value: str, *, response: httpx.Response | None = None, honor_development_mode: bool = True) -> str:
-    if assess_links(value, response, honor_development_mode=honor_development_mode).exact:
-        return value
+    assessment = assess_links(value, response, honor_development_mode=honor_development_mode)
+    if assessment.exact:
+        return assessment.audited
     return "<redacted-http-link>" if value.isascii() else NOT_RETAINED_NON_ASCII_HEADER_VALUE
 
 

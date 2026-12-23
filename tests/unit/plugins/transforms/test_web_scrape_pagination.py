@@ -721,7 +721,7 @@ def test_discovery_rejects_ambiguous_links_and_strips_fragments() -> None:
         ("/next?" + "&".join(["a=1"] * 257), "not_retained.query_fields"),
         ("/next?cursor=abc", "link.not_allowed"),
         ("/next?token=abc", "link.not_allowed"),
-        ("/next?q=Acme%20Co", "link.not_allowed"),
+        ("https://user:word@example.com/next", "link.not_allowed"),
     ],
 )
 def test_link_target_policy_is_typed(href: str, reason: str) -> None:
@@ -760,7 +760,7 @@ def test_logical_url_requires_a_string() -> None:
     [
         ('</page-2?token=secret>; rel="next"', "link.not_allowed"),
         ('</page-2?cursor=opaque>; rel="next"', "link.not_allowed"),
-        ('</page-2?q=Acme%20Co>; rel="next"', "link.not_allowed"),
+        ('<https://user:word@example.com/next>; rel="next"', "link.not_allowed"),
         ('</page-2>; rel="next"; title="more"', "not_retained.link_parameters"),
         ('<https://example.com/page-2>; rel="foo-bar next"', "not_retained.link_relation"),
         ('<https://example.com/page-2>; rel="foo_1 next"', "content.invalid"),
@@ -843,7 +843,7 @@ def test_unsafe_or_unauditable_next_url_is_refused_before_second_dns(context: Pl
 
 
 @pytest.mark.parametrize("page", [1, 2], ids=["first", "later"])
-@pytest.mark.parametrize("target", ["/next?cursor=abc", "/next?q=Acme%20Co"], ids=["cursor", "noncanonical"])
+@pytest.mark.parametrize("target", ["/next?cursor=abc", "https://user:word@example.com/next"], ids=["cursor", "userinfo"])
 @respx.mock
 def test_header_policy_refusal_keeps_delivering_call_successful(context: PluginContext, page: int, target: str) -> None:
     headers = {"content-type": "text/html"}
@@ -1189,7 +1189,7 @@ def test_link_retained_at_join_bound(context: PluginContext, page: int) -> None:
         pytest.param("</n>; rel=ne\txt", "content.invalid", id="tab-token"),
         pytest.param('</n>; rel="next\tprev"', "content.invalid", id="tab-relation"),
         pytest.param('</n>; rel=" "; rel=next', "content.invalid", id="duplicate-after-spaces"),
-        pytest.param("</a?q=Acme%20Co>; rel=prev", "evidence.replay_unsafe", id="other-noncanonical"),
+        pytest.param("<https://user@example.com/a>; rel=prev", "evidence.replay_unsafe", id="other-userinfo"),
         pytest.param("</a?" + "&".join(["a=b"] * (MAX_AUDIT_QUERY_FIELDS + 1)) + ">; rel=prev", "evidence.query_fields", id="other-fields"),
         pytest.param("</a?cursor=x>; rel=prev, broken", "content.invalid", id="malformed-with-capability"),
         pytest.param("</a?cursor=x>; rel=prev, </n>; rel=next\xa0", "content.invalid", id="edge-with-capability"),
@@ -1207,7 +1207,6 @@ def test_link_retained_at_join_bound(context: PluginContext, page: int) -> None:
         pytest.param("</a>; rel=next, </b>; rel=next", "not_followed.multiple_next_targets", id="two-next"),
         pytest.param("</a>; rel=next, </b>; rel=next; title=x", "not_followed.multiple_next_targets", id="two-next-limited"),
         pytest.param("</a>; rel=next, </b>; rel=next, broken", "content.invalid", id="two-next-malformed"),
-        pytest.param("</p?ids=1,2>; rel=next", "not_retained.replay_unsafe", id="comma-query"),
         pytest.param('</n>; rel=next; title="a\tb"', "not_retained.link_parameters", id="title-tab"),
         pytest.param("\xa0</n>; rel=next", "content.invalid", id="leading-nbsp"),
         pytest.param("</n>; rel=next\xa0", "content.invalid", id="trailing-nbsp"),
@@ -2154,7 +2153,7 @@ def test_link_cpu_cap() -> None:
         ("</x?cursor=x>; rel=prev", "</x?page=2>; rel=prev", "CAPABILITY_QUERY"),
         ("</x?" + "&".join(["x=1"] * 257) + ">; rel=prev", "</x?" + "&".join(["x=1"] * 256) + ">; rel=prev", "QUERY_FIELDS"),
         ("</x?=2>; rel=prev", "</x?a=2>; rel=prev", "EMPTY_QUERY_KEY"),
-        ("</x?q=a%20b>; rel=prev", "</x?q=a+b>; rel=prev", "REPLAY_UNSAFE"),
+        ("<//user@example.com/x>; rel=prev", "</x?q=a%20b,c>; rel=prev", "REPLAY_UNSAFE"),
     ],
 )
 def test_per_value_retention(context: PluginContext, limited: str, control: str, limit: str) -> None:

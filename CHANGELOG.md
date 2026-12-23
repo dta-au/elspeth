@@ -986,6 +986,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - Replay goes on past an address in any valid spelling, for example `?q=a%20b`, `?t=10:30`, `?last`, an upper-case host or
   letters outside ASCII. It asks whether two addresses lead to the same request. The record keeps the address as given;
   it used to write the query anew.
+- `web_scrape` follows a next page from a `Link` header with an address such as `?q=a%20b` or `?ids=1,2`. It used to fail
+  the row.
 - A redirect that names more than one target fails its row. So does an answer of Document Intelligence or Content
   Understanding whose `Operation-Location` names more than one address. A fragment in that address is not used.
 - When Content Safety or Prompt Shield answers with a redirect, the reason of the row is now the status and "redirects

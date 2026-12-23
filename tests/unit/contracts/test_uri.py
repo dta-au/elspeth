@@ -12,7 +12,7 @@ def test_uri_components() -> None:
     assert (uri.scheme, uri.userinfo, uri.host_kind, uri.host, uri.port) == ("HTTP", "me", "ipv6", "::1", "0080")
     assert (uri.path, uri.query, uri.fragment) == ("/a%20b", "x=a,b&x=2", "")
     assert uri.fields == (("x", "a,b"), ("x", "2"))
-    assert uri.field_count == 2 and uri.query_has_comma
+    assert uri.field_count == 2
 
 
 def test_relative_and_empty_components() -> None:
