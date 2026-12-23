@@ -1104,7 +1104,7 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         (
             "_ledger",
             "construct",
-            "LedgerStore(db, binding, authority, limits=policy.limits, reopen_policy=policy.reopen_policy, max_members=policy.max_members, prepared_permit=prepared_permit, window_seconds=policy.window_seconds)",
+            "LedgerStore(db, binding, authority, limits=policy.limits, reopen_policy=policy.reopen_policy, max_members=policy.max_members, adopt_members=policy.adopt_members, prepared_permit=prepared_permit, window_seconds=policy.window_seconds)",
         ),
         ("_ledger", "returns", "LedgerStore"),
         ("_verify_root", "route", "_open_root(binding.root)"),
@@ -1161,10 +1161,11 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         (
             "RunPayloadContext.activate",
             "route",
-            "active._ledger.acquire_many(supplied=(), adopt=tuple((m.sha256 for m in seal.members)), deadline=effective.deadline())",
+            "active._ledger.acquire_many(supplied=(), adopt=missing[part], deadline=effective.adoption_deadline(part.stop - part.start))",
         ),
         ("RunPayloadContext.activate", "returns", "RunPayloadStore"),
         ("RunPayloadContext.inherit", "store value", "store = self.store"),
+        ("RunPayloadContext.inherit", "store value", "store.binding"),
         ("RunPayloadContext.inherit", "store value", "store._policy"),
         ("RunPayloadContext.inherit", "store value", "store._policy"),
         ("RunPayloadContext.inherit", "store value", "store._source_pin"),

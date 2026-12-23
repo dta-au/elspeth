@@ -11785,12 +11785,12 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/core/payload_ledger/runtime.py",
             "RunPayloadStore",
-            "fb2a4e6283ae79a4323fad831bb1fca5cbb666b18d02bdb423fbadd84521407c",
+            "30f6a62025980b45652877c1804647414f98513ee6db576671554fe523ac6829",
         ),
         (
             "src/elspeth/core/payload_ledger/runtime.py",
             "RunPayloadContext",
-            "1cc76819451a386e48ebc42f148e74dcf97d40486cd7394ba676ff513f8fe3a9",
+            "a25f7df48d08c1429d77c4ab8793c3183d268f455b51fcc5b5d538f8c664270a",
         ),
         (
             "src/elspeth/core/payload_ledger/permit.py",
@@ -19669,7 +19669,9 @@ _PAYLOAD_CONTRACTS = {
     # an authority, a holder or a storage class changed.
     # 4c3d1cb2… -> the value below: ArbitrationLimits gains completion_timeout_ms, the time
     # that a committed claim has for its seal or abort. Nothing else changed.
-    "src/elspeth/contracts/payload_policy.py": "3ecf89c2def709b91ddac41d8ebcadfe6aecf9210e554a004d6c9c4dbdcf4fbf",
+    # 3ecf89c2… -> the value below: RunPayloadPolicy gains adopt_members and adopt_bytes, the size of a page
+    # that takes over stored payloads, and adoption_deadline, its time. max_members and every check are as before.
+    "src/elspeth/contracts/payload_policy.py": "7f0cd485ed3da9425922f35ac0f3adb6e0647845d9fb065f9fcb50604bb6e9b3",
     "src/elspeth/contracts/row_data.py": "d961f98aaea1a8c8cb8fd932addf0dafc3b35aa845e83d518537bf55ef5b3ea3",
 }
 
