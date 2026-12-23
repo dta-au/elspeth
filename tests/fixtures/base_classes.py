@@ -7,7 +7,7 @@ and transforms. Migrated from tests/conftest.py with no behavioral changes.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, cast
 
@@ -36,7 +36,7 @@ from elspeth.contracts.diversion import RowDiversion, SinkWriteResult
 from elspeth.contracts.field_spelling import NO_SOURCE_RENAMES, SourceFieldRenames
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json, stable_hash
-from elspeth.plugins.infrastructure.base import BaseTransform
+from elspeth.plugins.infrastructure.base import BaseSink, BaseTransform
 
 if TYPE_CHECKING:
     from elspeth.contracts import (
@@ -164,7 +164,23 @@ class CallbackSource(_TestSourceBase):
 
 
 class _TestSinkBase(SinkEffectContract):
-    """Base class for test sinks implementing SinkProtocol."""
+    """Base class for test sinks implementing SinkProtocol.
+
+    Every output stand-in that the engine writes to inherits from this class.
+    The refusal rule, the diversion log and the lifecycle flags are the
+    functions of ``BaseSink`` itself, so a stand-in refuses a row as an output
+    does: one that must keep every row raises.
+    """
+
+    _divert_row = BaseSink._divert_row
+    _log_diversions = BaseSink._log_diversions
+    _reset_diversion_log = BaseSink._reset_diversion_log
+    _get_diversions = BaseSink._get_diversions
+    bind_original_header_contract = BaseSink.bind_original_header_contract
+    on_start = BaseSink.on_start
+    on_complete = BaseSink.on_complete
+    _on_start_called = False
+    _on_complete_called = False
 
     name: str
     input_schema: type[PluginSchema] = _TestSchema
@@ -189,7 +205,7 @@ class _TestSinkBase(SinkEffectContract):
 
     def __init__(self) -> None:
         self.config: dict[str, Any] = {"schema": {"mode": "observed"}}
-        self._diversion_log: list[Any] = []
+        self._diversion_log: list[RowDiversion] = []
         self._test_effect_plans: dict[str, SinkEffectPlan] = {}
         self._test_effect_rows: dict[str, tuple[dict[str, Any], ...]] = {}
         self._test_effect_ordinals: dict[str, tuple[int, ...]] = {}
@@ -212,15 +228,6 @@ class _TestSinkBase(SinkEffectContract):
         required_input_kind: SinkEffectInputKind,
     ) -> None:
         del mode, required_input_kind
-
-    def _log_diversions(self, diversions: Sequence[RowDiversion]) -> None:
-        self._diversion_log.extend(diversions)
-
-    def _reset_diversion_log(self) -> None:
-        self._diversion_log = []
-
-    def _get_diversions(self) -> tuple[RowDiversion, ...]:
-        return tuple(self._diversion_log)
 
     def inspect_effect(
         self,
@@ -340,12 +347,6 @@ class _TestSinkBase(SinkEffectContract):
             accepted_ordinals=committed.accepted_ordinals,
             diverted_ordinals=committed.diverted_ordinals,
         )
-
-    def on_start(self, ctx: Any) -> None:
-        pass
-
-    def on_complete(self, ctx: Any) -> None:
-        pass
 
     def flush(self) -> None:
         pass
