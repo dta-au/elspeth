@@ -653,6 +653,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - A Dataverse output refuses only the row that cannot be sent, with a recorded reason, and the row follows the output's
   `on_write_failure`: a row whose alternate key is missing, empty or not text, a row without a mapped field, a row with
   an invalid lookup value, and each later row of one write with the same alternate key. The first row with a key is sent.
+- **A web run continues after its server was stopped.** The next server of the same build continues it, and until then the run's page
+  says that it is running. Finished rows are written to the output before the server ends, unless many are waiting: then the next server
+  writes them. A run whose input was still being read, or was not kept, ends as failed and asks its user to run it again.
+- A web run that its server stopped and that cannot continue says what its output holds: rows that were already written stay there and a
+  new run writes them again, or no rows were written.
 
 ### Removed
 

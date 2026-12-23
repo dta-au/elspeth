@@ -246,6 +246,21 @@ async def test_the_second_early_look_at_an_undecided_run_outlives_the_periodic_p
     assert all(call.kwargs == {"early": True} for call in coordinator.recover.await_args_list)
 
 
+@pytest.mark.asyncio
+async def test_the_pass_at_start_up_is_followed_by_one_more_and_only_one() -> None:
+    """Also when that pass leaves a run undecided: the run of a server that lives is looked at once, not again and again."""
+    loop = asyncio.get_running_loop()
+    early_passes = EarlyRecoveryPasses()
+    coordinator = Mock(spec=RunRecoveryCoordinator)
+    coordinator.recover = AsyncMock(spec=RunRecoveryCoordinator.recover, return_value=frozenset({"run"}))
+    early_passes.retry_at[None] = loop.time() + 0.2
+
+    await app_module._early_recovery_passes_until(loop.time() + 1.0, coordinator, early_passes)
+
+    assert [call.kwargs for call in coordinator.recover.await_args_list] == [{"early": True}]
+    assert early_passes.retry_at == {}
+
+
 async def _run_periodic_passes(
     monkeypatch: pytest.MonkeyPatch, coordinator: RunRecoveryCoordinator, sessions: SessionServiceImpl, execution, *, passes: int
 ):

@@ -15,13 +15,14 @@ class EarlyRecoveryPasses:
 
     ``retry_at`` holds, by run, when a run that an early pass could not decide
     is looked at once more, on the loop's clock. It is kept here because that
-    moment can lie after the next periodic pass.
+    moment can lie after the next periodic pass. Under ``None`` it holds when
+    the pass at start-up is made once more, for whatever runs there are then.
     """
 
     def __init__(self) -> None:
         self._requested = asyncio.Event()
         self._run_ids: set[str] = set()
-        self.retry_at: dict[str, float] = {}
+        self.retry_at: dict[str | None, float] = {}
 
     def request(self, run_id: str) -> None:
         """Ask for a pass for ``run_id``."""

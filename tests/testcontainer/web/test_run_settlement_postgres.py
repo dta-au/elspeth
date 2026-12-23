@@ -92,6 +92,8 @@ _SAGA_CEILING_SECONDS = 900.0
 # Each poll reads the run row twice (for the condition and for the snapshot) and nine work counts; a 120 s
 # stall limit needs no finer sampling, and the polls must not add load to the host whose speed they measure.
 _SAGA_POLL_SECONDS = 1.0
+# A starting server looks at the runs again 85 s after its first pass; 15 s for the pass itself.
+_NEXT_LOOK_SECONDS = 100.0
 # The engine's default scheduler item lease (300 s) plus slack.
 _ITEM_LEASE_DEADLINE = 360.0
 _MID_READ_MESSAGE = "This run was interrupted while reading its input. Its output is missing or incomplete. Run it again."
@@ -575,6 +577,48 @@ def test_prepared_admission_restarts_after_owner_kill(harness: _Harness) -> None
     assert row.cancellation_source is None
     status, body = _request(harness, successor_pipe, "get", run_id)
     assert status == 200 and body["settlement"] is None
+
+
+def _leaderships(harness: _Harness, run_id: str) -> int:
+    with harness.landscape.connect() as conn:
+        return conn.execute(
+            select(func.count())
+            .select_from(run_coordination_events_table)
+            .where(run_coordination_events_table.c.run_id == run_id, run_coordination_events_table.c.event_type == "leader_acquire")
+        ).scalar_one()
+
+
+def test_a_server_started_right_after_a_kill_takes_the_run_before_its_periodic_pass(harness: _Harness) -> None:
+    """The dead server still counts as alive when the next one starts, so the pass at start-up leaves its run."""
+    owner, pipe = harness.spawn(_owner_process, sealed=True)
+    session_id, run_id = harness.receive(pipe, "started")
+    harness.wait(lambda: harness.landscape_view(run_id)["complete"])
+    harness.stop(owner, pipe, hard=True)
+    _process, _pipe = _successor(harness, changed=False)
+    serving = time.monotonic()
+    owner_id = harness.run(run_id).owner_instance_id
+    assert owner_id is not None and not harness.dead_owner_expired(session_id, owner_id, run_id)
+    assert _leaderships(harness, run_id) == 1
+
+    harness.wait(lambda: _leaderships(harness, run_id) == 2, deadline=_NEXT_LOOK_SECONDS)
+
+    # The periodic pass comes 300 s after the start.
+    assert time.monotonic() - serving < _NEXT_LOOK_SECONDS
+
+
+def test_a_server_that_starts_beside_a_living_one_leaves_its_run(harness: _Harness) -> None:
+    owner, pipe = harness.spawn(_owner_process, sealed=False, hold_prepared=True)
+    _session_id, run_id = harness.receive(pipe, "started")
+    assert harness.receive(pipe, "prepared") == run_id
+    before = harness.run(run_id)
+    process, _pipe = _successor(harness, changed=False)
+
+    time.sleep(_NEXT_LOOK_SECONDS)
+
+    after = harness.run(run_id)
+    assert (after.status, after.owner_instance_id) == (before.status, before.owner_instance_id) == ("running", before.owner_instance_id)
+    assert _leaderships(harness, run_id) == 1
+    assert owner.is_alive() and process.is_alive()
 
 
 @pytest.mark.parametrize("sealed", [True, False], ids=["sealed", "mid-read"])

@@ -486,7 +486,8 @@ async def _early_recovery_passes_until(due: float, coordinator: RunRecoveryCoord
 
     A run an early pass could not decide gets one more early pass, after
     ``_EARLY_PASS_RETRY_SECONDS``, also when a periodic pass comes between;
-    after that it waits for the periodic pass.
+    after that it waits for the periodic pass. The pass at start-up is
+    followed by one more after the same time.
     A failure the periodic task would retry is logged and left to that task,
     and does not count towards its limit; any other failure ends the task as
     it would in a periodic pass.
@@ -1283,6 +1284,9 @@ async def _service_lifespan(app: FastAPI) -> AsyncIterator[None]:
             audit_engine=share_grants.db.engine,
         )
         await recovery_coordinator.recover()
+        # That pass does not see the runs of a server that vanished shortly
+        # before: until one liveness window has passed, it counts as alive.
+        early_passes.retry_at[None] = asyncio.get_running_loop().time() + _EARLY_PASS_RETRY_SECONDS
         await app.state.composer_async_worker.reap_once()
 
         # Recover expired owners throughout process uptime, with the same
