@@ -3836,9 +3836,15 @@ results.
 
 | Frequency | Behavior | Trade-off |
 |-----------|----------|-----------|
-| `every_row` | Checkpoint after each row | Safest, higher I/O |
-| `every_n` | Checkpoint every N rows | Balance safety/performance |
-| `aggregation_only` | Checkpoint at aggregation flushes only | Fastest, lose up to batch on crash |
+| `every_row` | One checkpoint for each output write | Trigger times of open batches are saved at every write |
+| `every_n` | One checkpoint for each output write in which a multiple of N finished rows is reached | Fewer checkpoints when the writes are smaller than N rows |
+| `aggregation_only` | The same as `every_row` | None: the two values act alike today |
+
+A checkpoint is made when an output write is durable, at the first row that is
+due, and at most once for each write, however many rows it holds. It keeps the
+trigger times of open batches. Which rows are finished is recorded with the
+write itself, so no frequency loses a finished row after a crash. A run also
+makes one checkpoint at its start and one when it is stopped in order.
 
 ---
 

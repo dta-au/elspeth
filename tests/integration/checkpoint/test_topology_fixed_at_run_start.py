@@ -113,7 +113,7 @@ def test_self_mutating_plugin_checkpoints_store_run_start_topology(db: Landscape
 
     Maintainer ruling 2026-11-20: the checkpoint topology hash is fixed at run
     start. The plugin changes a hashed config leaf on every row; the run's
-    sequence-0, per-row and graceful-shutdown checkpoints must all carry the
+    run-start, output-write and graceful-shutdown checkpoints must all carry the
     digest computed when the graph was installed, and that digest must equal the
     topology rebuilt from the run's Landscape ``nodes`` and ``edges`` rows.
     Interruption behaves as for any run: ``GracefulShutdownError`` and
@@ -153,8 +153,8 @@ def test_self_mutating_plugin_checkpoints_store_run_start_topology(db: Landscape
         ).all()
     assert RunStatus(status) is RunStatus.INTERRUPTED
 
-    # Sequence 0 (run start), one per row written before the interrupt (3), then the shutdown checkpoint.
-    assert [row.sequence_number for row in stored] == [0, 1, 2, 3, 4]
+    # Run start, the one write of the 3 rows finished before the interrupt, then the shutdown checkpoint.
+    assert [row.sequence_number for row in stored] == [0, 1, 4]
     first_checkpoint_hash = stored[0].upstream_topology_hash
     assert first_checkpoint_hash == run_start_hash
     assert [row.upstream_topology_hash for row in stored] == [first_checkpoint_hash] * len(stored)
@@ -250,7 +250,8 @@ def test_resumed_segment_keeps_run_start_topology(
     assert compute_full_topology_hash(graph) != run_start_hash, "control: the plugin changed the live topology"
     status, segment_one = _stored_checkpoints(db, run_id)
     assert status is RunStatus.INTERRUPTED
-    assert segment_one == [(sequence, run_start_hash) for sequence in range(4)]
+    # Run start, the one write of the two rows, shutdown.
+    assert segment_one == [(sequence, run_start_hash) for sequence in (0, 1, 3)]
 
     # Segment 2: resume with a freshly built, original-valued plugin and graph; interrupted again.
     recovery = RecoveryManager(db, manager)
@@ -266,7 +267,7 @@ def test_resumed_segment_keeps_run_start_topology(
     assert compute_full_topology_hash(graph) != run_start_hash, "control: the plugin changed the live topology again"
     status, both_segments = _stored_checkpoints(db, run_id)
     assert status is RunStatus.INTERRUPTED
-    assert both_segments == [(sequence, run_start_hash) for sequence in range(7)]
+    assert both_segments == [(sequence, run_start_hash) for sequence in (0, 1, 3, 4, 6)]
     assert _topology_hash_from_landscape(db, run_id) == run_start_hash
 
     # A second resume against an original-valued graph is admitted.

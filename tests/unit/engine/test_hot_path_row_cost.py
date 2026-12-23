@@ -101,19 +101,19 @@ _PINS: dict[str, dict[str, dict[str, object]]] = {
     "sqlite": {
         "linear": {
             "counters": {
-                "statements": (874, 173),
-                "commits": (88, 21),
+                "statements": (883, 164),
+                "commits": (89, 20),
                 "core.canonical.canonical_json": (20, 14),
                 "core.canonical.stable_hash": (17, 15),
                 "contracts.hashing.canonical_json": (136, 92),
                 "contracts.hashing.stable_hash": (51, 51),
             },
             "sql_buckets": _bucket_pins("""
-BEGIN <expression> 99 21
+BEGIN <expression> 100 20
 DELETE checkpoints 1 0
 INSERT artifacts 1 0
 INSERT calls 3 0
-INSERT checkpoints 1 1
+INSERT checkpoints 2 0
 INSERT edges 5 0
 INSERT node_states 1 3
 INSERT nodes 4 0
@@ -152,10 +152,10 @@ PRAGMA query_only 88 26
 PRAGMA synchronous 15 4
 RELEASE <expression> 5 5
 SAVEPOINT <expression> 5 5
-SELECT <expression> 139 11
+SELECT <expression> 142 8
 SELECT artifacts 1 0
 SELECT calls 3 0
-SELECT checkpoints 1 1
+SELECT checkpoints 2 0
 SELECT collector_group_failures 1 0
 SELECT group_losses 2 0
 SELECT node_states 8 7
@@ -196,7 +196,7 @@ UPDATE nodes 1 0
 UPDATE operations 2 0
 UPDATE payload_holders 1 0
 UPDATE payload_namespaces 1 0
-UPDATE run_coordination 118 10
+UPDATE run_coordination 121 7
 UPDATE run_sources 3 0
 UPDATE run_workers 3 6
 UPDATE runs 1 0
@@ -209,19 +209,19 @@ UPDATE token_work_items 1 2
         },
         "fork": {
             "counters": {
-                "statements": (911, 609),
-                "commits": (91, 68),
+                "statements": (920, 600),
+                "commits": (92, 67),
                 "core.canonical.canonical_json": (24, 36),
                 "core.canonical.stable_hash": (21, 27),
                 "contracts.hashing.canonical_json": (144, 194),
                 "contracts.hashing.stable_hash": (55, 112),
             },
             "sql_buckets": _bucket_pins("""
-BEGIN <expression> 108 76
+BEGIN <expression> 109 75
 DELETE checkpoints 1 0
 INSERT artifacts 1 0
 INSERT calls 3 0
-INSERT checkpoints 1 1
+INSERT checkpoints 2 0
 INSERT coalesce_effect_members 0 1
 INSERT coalesce_effects 0 1
 INSERT edges 6 0
@@ -265,10 +265,10 @@ PRAGMA query_only 88 94
 PRAGMA synchronous 15 13
 RELEASE <expression> 5 18
 SAVEPOINT <expression> 5 18
-SELECT <expression> 148 40
+SELECT <expression> 151 37
 SELECT artifacts 1 0
 SELECT calls 3 0
-SELECT checkpoints 1 1
+SELECT checkpoints 2 0
 SELECT coalesce_effect_members 0 1
 SELECT coalesce_effects 0 3
 SELECT collector_group_failures 1 0
@@ -313,7 +313,7 @@ UPDATE nodes 1 0
 UPDATE operations 2 0
 UPDATE payload_holders 1 0
 UPDATE payload_namespaces 1 0
-UPDATE run_coordination 127 25
+UPDATE run_coordination 130 22
 UPDATE run_sources 3 0
 UPDATE run_workers 3 14
 UPDATE runs 1 0
@@ -328,8 +328,8 @@ UPDATE token_work_items 1 11
     "postgres": {
         "linear": {
             "counters": {
-                "statements": (756, 127),
-                "commits": (88, 21),
+                "statements": (764, 119),
+                "commits": (89, 20),
                 "core.canonical.canonical_json": (20, 14),
                 "core.canonical.stable_hash": (17, 15),
                 "contracts.hashing.canonical_json": (136, 92),
@@ -339,7 +339,7 @@ UPDATE token_work_items 1 11
                 "DELETE checkpoints": (1, 0),
                 "INSERT artifacts": (1, 0),
                 "INSERT calls": (3, 0),
-                "INSERT checkpoints": (1, 1),
+                "INSERT checkpoints": (2, 0),
                 "INSERT edges": (5, 0),
                 "INSERT node_states": (1, 3),
                 "INSERT nodes": (4, 0),
@@ -374,10 +374,10 @@ UPDATE token_work_items 1 11
                 "INSERT tokens": (0, 1),
                 "RELEASE <expression>": (2, 1),
                 "SAVEPOINT <expression>": (2, 1),
-                "SELECT <expression>": (171, 12),
+                "SELECT <expression>": (174, 9),
                 "SELECT artifacts": (1, 0),
                 "SELECT calls": (3, 0),
-                "SELECT checkpoints": (1, 1),
+                "SELECT checkpoints": (2, 0),
                 "SELECT collector_group_failures": (1, 0),
                 "SELECT group_losses": (2, 0),
                 "SELECT node_states": (9, 7),
@@ -420,7 +420,7 @@ UPDATE token_work_items 1 11
                 "UPDATE operations": (2, 0),
                 "UPDATE payload_holders": (1, 0),
                 "UPDATE payload_namespaces": (1, 0),
-                "UPDATE run_coordination": (118, 10),
+                "UPDATE run_coordination": (121, 7),
                 "UPDATE run_sources": (3, 0),
                 "UPDATE run_workers": (3, 6),
                 "UPDATE runs": (1, 0),
@@ -433,8 +433,8 @@ UPDATE token_work_items 1 11
         },
         "fork": {
             "counters": {
-                "statements": (784, 441),
-                "commits": (91, 68),
+                "statements": (792, 433),
+                "commits": (92, 67),
                 "core.canonical.canonical_json": (24, 36),
                 "core.canonical.stable_hash": (21, 27),
                 "contracts.hashing.canonical_json": (144, 194),
@@ -444,7 +444,7 @@ UPDATE token_work_items 1 11
                 "DELETE checkpoints": (1, 0),
                 "INSERT artifacts": (1, 0),
                 "INSERT calls": (3, 0),
-                "INSERT checkpoints": (1, 1),
+                "INSERT checkpoints": (2, 0),
                 "INSERT coalesce_effect_members": (0, 1),
                 "INSERT coalesce_effects": (0, 1),
                 "INSERT edges": (6, 0),
@@ -484,10 +484,10 @@ UPDATE token_work_items 1 11
                 "INSERT tokens": (0, 3),
                 "RELEASE <expression>": (2, 1),
                 "SAVEPOINT <expression>": (2, 1),
-                "SELECT <expression>": (180, 41),
+                "SELECT <expression>": (183, 38),
                 "SELECT artifacts": (1, 0),
                 "SELECT calls": (3, 0),
-                "SELECT checkpoints": (1, 1),
+                "SELECT checkpoints": (2, 0),
                 "SELECT coalesce_effect_members": (0, 1),
                 "SELECT coalesce_effects": (0, 3),
                 "SELECT collector_group_failures": (1, 0),
@@ -534,7 +534,7 @@ UPDATE token_work_items 1 11
                 "UPDATE operations": (2, 0),
                 "UPDATE payload_holders": (1, 0),
                 "UPDATE payload_namespaces": (1, 0),
-                "UPDATE run_coordination": (127, 25),
+                "UPDATE run_coordination": (130, 22),
                 "UPDATE run_sources": (3, 0),
                 "UPDATE run_workers": (3, 14),
                 "UPDATE runs": (1, 0),
@@ -1173,8 +1173,8 @@ def test_profile_window_counts_no_event_that_elapsed_time_drives(tmp_path: Path,
 
 
 @pytest.mark.parametrize("shape", ("linear", "fork"))
-def test_topology_hash_computed_once_for_fifty_checkpoints(shape: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A 50-row every-row run hashes its topology once and stores that digest 51 times.
+def test_topology_hash_computed_once_for_a_run_of_fifty_rows(shape: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 50-row run hashes its topology once and stores that digest at its start and at its output write.
 
     E-9a (maintainer ruling 2026-11-20: the checkpoint topology hash is fixed
     at run start). The expected digest is recomputed independently after the
@@ -1206,7 +1206,7 @@ def test_topology_hash_computed_once_for_fifty_checkpoints(shape: str, tmp_path:
 
     assert graphs
     expected = compute_full_topology_hash(graphs[0])
-    assert len(stored) == 51
+    assert len(stored) == 2
     assert calls == [expected]
     assert set(stored) == {expected}
 

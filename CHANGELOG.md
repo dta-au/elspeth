@@ -569,10 +569,19 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Changed
 
+- An output write makes at most one checkpoint, however many rows it holds.
+  Before, `checkpoint.frequency: every_row` made one after every row and
+  `every_n` one at every multiple of N, each with a commit of its own that
+  waits for the disk. The checkpoint is made at the first row of the write
+  that is due. A resume after a crash finishes the same rows as before,
+  because finished rows are recorded with the write and not in the
+  checkpoint. The settings and the stored form of a checkpoint do not
+  change. A run now stores fewer checkpoints, and their numbers, which go on
+  counting rows, have gaps.
 - A running pipeline registers each payload in the same transaction as the
   row or record that refers to it. On the pinned linear workload a row costs
-  173 statements and 21 commits on SQLite and 127 and 21 on PostgreSQL; on
-  the fork workload it costs 609 and 68 on SQLite and 441 and 68 on
+  164 statements and 20 commits on SQLite and 119 and 20 on PostgreSQL; on
+  the fork workload it costs 600 and 67 on SQLite and 433 and 67 on
   PostgreSQL. A row late in a long run costs what an early one does. A
   payload that the ledger holds for other runs only, as in a second run over
   the same data, takes one short transaction of its own when the run stores

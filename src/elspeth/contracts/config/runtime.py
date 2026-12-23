@@ -567,12 +567,12 @@ class RuntimeCheckpointConfig:
 
     Note on frequency type transformation:
         CheckpointSettings.frequency is a Literal["every_row", "every_n", "aggregation_only"].
-        RuntimeCheckpointConfig.frequency is an int (checkpoint every N rows).
+        RuntimeCheckpointConfig.frequency is an int (due every N rows, at most once per output write).
         This transformation happens in from_settings(), not through field name mapping.
     """
 
     enabled: bool
-    frequency: int  # checkpoint every N rows (1=every_row, 0=aggregation_only)
+    frequency: int  # a checkpoint is due every N rows, at most one per output write (1=every_row; 0=aggregation_only, which acts the same)
     checkpoint_interval: int | None  # preserved from Settings for reference
 
     def __post_init__(self) -> None:
