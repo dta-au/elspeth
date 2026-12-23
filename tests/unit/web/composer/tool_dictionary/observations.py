@@ -34,8 +34,15 @@ def _identifier(value: str) -> None:
         raise ValueError("expected nonempty identity")
 
 
+def _set_members(value: object) -> list[str]:
+    """A semantic requirement holds sets of names. Sort them, so that two captures of one run agree."""
+    if type(value) is not frozenset or any(not isinstance(item, str) for item in value):
+        raise TypeError(f"not recordable: {type(value).__name__}")
+    return sorted(value)
+
+
 def _json(value: object) -> str:
-    return json.dumps(value, allow_nan=False, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return json.dumps(value, allow_nan=False, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=_set_members)
 
 
 def _document(text: str) -> None:

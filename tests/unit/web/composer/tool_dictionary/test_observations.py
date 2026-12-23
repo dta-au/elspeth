@@ -27,6 +27,7 @@ from tests.helpers.tool_calls import execute_tool
 from tests.unit.web.composer.test_audit import _make_invocation
 from tests.unit.web.composer.test_output_rejection_contracts import _context
 from tests.unit.web.composer.test_tools import _empty_state
+from tests.unit.web.composer.tool_dictionary.carried_envelope import filled_result
 from tests.unit.web.composer.tool_dictionary.observations import (
     CrashObservation,
     EvidenceObservation,
@@ -257,3 +258,13 @@ def test_refused_frame_is_bound_to_the_path_that_refuses_it(surface: SurfaceKey,
     assert json.loads(case_bytes(_TOOL, "empty", "test", (variant,)))["variants"][0]["steps"][0]["actual"]["kind"] == "refused-frame"
     with pytest.raises(ValueError, match="never admitted"):
         replace(variant.steps[0], admitted_arguments_json="{}")
+
+
+def test_validation_with_semantic_requirements_is_recorded_in_a_stable_order() -> None:
+    result = filled_result()
+    members = json.loads(ReturnedObservation(result).members_json)
+    (contract,) = members["validation"]["semantic_contracts"]
+    requirement = result.validation.semantic_contracts[0].requirement
+    assert contract["requirement"]["accepted_content_kinds"] == sorted(requirement.accepted_content_kinds)
+    with pytest.raises(TypeError, match="not recordable: object"):
+        ReturnedObservation(replace(result, data={"item": object()}))

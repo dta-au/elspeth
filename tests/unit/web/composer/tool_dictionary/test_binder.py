@@ -1,0 +1,258 @@
+"""What a claim earns from its runs, and what takes it away again. The runs here are live Python calls."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from copy import deepcopy
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot, inventory_records
+from elspeth.web.composer.tool_dictionary.eligibility import EntryPath
+from elspeth.web.composer.tool_dictionary.floor import Presence
+from elspeth.web.composer.tool_dictionary.owners import PythonOwnerRef, SymbolRef, ToolId
+from elspeth.web.composer.tool_dictionary.records import FloorAssessment, InventoryRecord, ProofCell, RequirementKind, Scenario
+from elspeth.web.composer.tool_dictionary.yaml_contracts import (
+    CaseInputs,
+    EntryDocument,
+    ObservationBinding,
+    ReviewedCase,
+    ReviewedClaim,
+    parse_shared,
+)
+from tests.unit.web.composer.tool_dictionary import carried_envelope, facts
+from tests.unit.web.composer.tool_dictionary.binder import RULES, assess_tool
+from tests.unit.web.composer.tool_dictionary.case_groups import INPUTS
+from tests.unit.web.composer.tool_dictionary.evidence import Run, Step, decode_runs
+from tests.unit.web.composer.tool_dictionary.observations import case_bytes
+from tests.unit.web.composer.tool_dictionary.planner_cases import run_planner_case
+from tests.unit.web.composer.tool_dictionary.reference_cases import direct_observations, run_direct_case
+from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
+
+_TOOL = ToolId("get_expression_grammar")
+_SHARED = parse_shared(Path(__file__).parents[5] / "config/cicd/composer-tool-contracts/shared.yaml")
+_OWNER = PythonOwnerRef(SymbolRef("elspeth.web.composer.tools.generation", "get_expression_grammar"))
+_CLAIMS = {
+    "constraint": ("read", "extra", "array"),
+    "admitted_unchanged": ("read",),
+    "argument_refusal": ("extra",),
+    "reads_only": ("read", "extra"),
+    "recorded": ("read", "extra"),
+    "repeated_read": ("repeat",),
+    "carried_unchanged": ("read",),
+    "reference_returned": ("read",),
+    "read_fills_no_change_keys": ("read",),
+    "reference_is_taught": ("read",),
+}
+
+
+def _claim(assertion: str, cases: tuple[str, ...], runs: tuple[Run, ...]) -> ReviewedClaim:
+    rows = []
+    for case in cases:
+        text = INPUTS[_TOOL.value, case]
+        named = tuple(ObservationBinding(case, run.ref.variant_id) for run in runs if run.ref.case_id == case)
+        rows.append(ReviewedCase(case, "observe_case", assertion, CaseInputs(text, text, text), named))
+    kind = RULES[assertion].kind
+    return ReviewedClaim(f"{kind.value}.{assertion}", kind, "rule", "ruling", _OWNER, assertion, (), tuple(rows), ())
+
+
+def _entry(runs: tuple[Run, ...], claims: dict[str, tuple[str, ...]] | None = None) -> EntryDocument:
+    return EntryDocument(_TOOL, tuple(_claim(name, cases, runs) for name, cases in (_CLAIMS if claims is None else claims).items()))
+
+
+@pytest.fixture(scope="module")
+def live() -> RegistrarSnapshot:
+    return snapshot_live_registrars()
+
+
+@pytest.fixture(scope="module")
+def runs(live: RegistrarSnapshot) -> tuple[Run, ...]:
+    found: list[Run] = []
+    for case in ("read", "extra", "array", "repeat"):
+        rounds = tuple(run_direct_case(live, _TOOL, case, again=again) for again in ((False, True) if case == "repeat" else (False,)))
+        found.extend(decode_runs(case_bytes(_TOOL, case, "test", direct_observations(rounds)), _TOOL, case))
+    return tuple(found)
+
+
+def _record(live: RegistrarSnapshot, entry: EntryDocument) -> InventoryRecord:
+    others = tuple(EntryDocument(ToolId(name), entry.claims) for name in sorted(live.universe - {_TOOL.value}))
+    (record,) = (record for record in inventory_records(live, (entry, *others)) if record.tool == _TOOL)
+    return record
+
+
+def _assess(live: RegistrarSnapshot, runs: tuple[Run, ...], entry: EntryDocument | None = None) -> FloorAssessment:
+    entry = _entry(runs) if entry is None else entry
+    return assess_tool(live, _record(live, entry), entry, _SHARED, runs)
+
+
+def _owed(result: FloorAssessment) -> set[ProofCell]:
+    return {cell for cell in result.missing if cell.surface.member.path is EntryPath.DIRECT}
+
+
+def test_live_direct_runs_meet_every_direct_obligation_and_no_other(live: RegistrarSnapshot, runs: tuple[Run, ...]) -> None:
+    result = _assess(live, runs)
+    assert not _owed(result) and not result.divergent
+    assert not result.complete
+    # The other paths have no run here, and nothing is assumed about them.
+    others = {EntryPath.DISCOVERY, EntryPath.WEB, EntryPath.PLANNER, EntryPath.MCP, EntryPath.APPROVAL_REPLAY}
+    assert {cell.surface.member.path for cell in result.missing} == others
+
+
+@pytest.mark.parametrize("name", _CLAIMS)
+def test_a_removed_claim_takes_its_obligations_away(live: RegistrarSnapshot, runs: tuple[Run, ...], name: str) -> None:
+    kept = {other: cases for other, cases in _CLAIMS.items() if other != name}
+    owed = _owed(_assess(live, runs, _entry(runs, kept)))
+    assert owed and {cell.kind for cell in owed} == {RULES[name].kind}
+
+
+@pytest.mark.parametrize("kept", [("read",), ("extra", "array"), ("read", "extra")])
+def test_a_constraint_needs_its_own_refused_call_and_an_admitted_one(
+    live: RegistrarSnapshot, runs: tuple[Run, ...], kept: tuple[str, ...]
+) -> None:
+    owed = _owed(_assess(live, runs, _entry(runs, {**_CLAIMS, "constraint": kept})))
+    assert {cell.scenario for cell in owed} == {Scenario.CONSTRAINT}
+    expected = {"type"} if "read" in kept and "extra" in kept else {"type", "additionalProperties"}
+    assert {cell.subject[-1] for cell in owed} == expected
+
+
+def _altered(runs: tuple[Run, ...], case: str, variant: str, change: Callable[[dict[str, Any]], None]) -> tuple[Run, ...]:
+    """Change one approved run and leave everything else as it is."""
+    altered = []
+    for run in runs:
+        if (run.ref.case_id, run.ref.variant_id) == (case, variant):
+            first = deepcopy(run.steps[0])
+            step = {
+                "call_id": first.call_id,
+                "received": first.received,
+                "admitted": first.admitted,
+                "actual": first.actual,
+                "wire": first.wire,
+                "before": first.before,
+                "after": first.after,
+                "resources": first.resources,
+                "evidence": first.evidence,
+            }
+            change(step)
+            run = replace(run, steps=(Step(**step), *run.steps[1:]))
+        altered.append(run)
+    assert altered != list(runs)
+    return tuple(altered)
+
+
+def _reloaded(step: dict[str, Any], **changes: Any) -> None:
+    settled = step["evidence"]["settled"]
+    settled["reloaded_json"] = json.dumps({**json.loads(settled["reloaded_json"]), **changes})
+
+
+_ALTERATIONS: dict[str, tuple[str, str, Callable[[dict[str, Any]], None]]] = {
+    "reference-shortened": ("read", "direct.default", lambda s: s["actual"]["members"]["data"].update(grammar="Use Python.")),
+    "second-data-key": ("read", "direct.default", lambda s: s["actual"]["members"]["data"].update(more=1)),
+    "data-dropped": ("read", "direct.default", lambda s: s["actual"]["members"].pop("data")),
+    "schemas-sent": ("read", "direct.default", lambda s: s["actual"]["members"].update(plugin_schemas={"a": {"b": 1}})),
+    "hint-sent": ("read", "direct.default", lambda s: s["actual"]["members"].update(post_call_hints=[{"text": "x"}])),
+    "step-touched": ("read", "direct.default", lambda s: s["actual"]["members"].update(affected_nodes=["a"])),
+    "another-validation": ("read", "direct.default", lambda s: s["actual"]["members"]["validation"].update(is_valid=True)),
+    "draft-changed": ("read", "direct.default", lambda s: s["after"].update(version=99)),
+    "draft-changed-by-a-refusal": ("extra", "direct.default", lambda s: s["after"].update(version=99)),
+    "review-written": ("read", "direct.default", lambda s: s["resources"].update(review_writes=[0, 1])),
+    "argument-added": ("read", "direct.default", lambda s: s["admitted"].update(extra=True)),
+    "refused-value-admitted": ("extra", "direct.default", lambda s: s.update(admitted={"extra": True})),
+    "refusal-without-a-reason": ("extra", "direct.default", lambda s: s["actual"].update(safe_message=" ")),
+    "refusal-with-another-code": ("extra", "direct.schema-returning", lambda s: s["actual"]["members"]["data"].update(error_code="x")),
+    "record-of-another-call": ("read", "direct.audited", lambda s: _reloaded(s, tool_call_id="other")),
+    "record-of-another-draft": ("read", "direct.audited", lambda s: _reloaded(s, version_before=99)),
+    "record-hides-a-refusal": ("extra", "direct.audited", lambda s: _reloaded(s, status="success")),
+    "read-from-a-cache": ("repeat", "direct.audited", lambda s: _reloaded(s, cache_hit=True)),
+}
+
+
+@pytest.mark.parametrize("name", _ALTERATIONS)
+def test_an_approved_run_that_contradicts_a_claim_is_an_error(live: RegistrarSnapshot, runs: tuple[Run, ...], name: str) -> None:
+    case, variant, change = _ALTERATIONS[name]
+    with pytest.raises(ValueError, match=rf"contradicts [a-z_.]+: get_expression_grammar/{case}/{variant}: "):
+        _assess(live, _altered(runs, case, variant, change))
+
+
+def test_leaving_a_contradicting_run_out_of_the_claim_does_not_hide_it(live: RegistrarSnapshot, runs: tuple[Run, ...]) -> None:
+    case, variant, change = _ALTERATIONS["hint-sent"]
+    altered = _altered(runs, case, variant, change)
+    named = tuple(run for run in altered if run.ref.variant_id != variant)
+    with pytest.raises(ValueError, match=r"get_expression_grammar/read/direct\.default: result/post_call_hints"):
+        _assess(live, altered, _entry(named))
+
+
+def test_a_new_response_position_is_owed_until_a_run_shows_it(
+    live: RegistrarSnapshot, runs: tuple[Run, ...], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    derived = facts._envelope_leaves
+    for presence, owed in ((Presence.OPTIONAL, {Scenario.PRESENT}), (Presence.NEVER, set())):
+        monkeypatch.setattr(facts, "_envelope_leaves", lambda *a, p=presence, **k: {**derived(*a, **k), ("new_key",): p})
+        assert {cell.scenario for cell in _owed(_assess(live, runs))} == owed
+    monkeypatch.setattr(facts, "_envelope_leaves", lambda *a, **k: {**derived(*a, **k), ("new_key",): Presence.ALWAYS})
+    with pytest.raises(ValueError, match="new_key is missing"):
+        _assess(live, runs)
+
+
+def test_the_shared_sample_has_to_fill_every_nested_position(
+    live: RegistrarSnapshot, runs: tuple[Run, ...], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    derived = facts._nested
+    with monkeypatch.context() as patch:
+        patch.setattr(facts, "_nested", lambda schema, prefix=(): (*derived(schema, prefix), ("validation", "new_key")))
+        with pytest.raises(ValueError, match=r"leaves positions empty.*new_key"):
+            _assess(live, runs)
+    emptied = carried_envelope.filled_paths("result") - {("validation", "errors", "*", "contract", "producer")}
+    monkeypatch.setattr("tests.unit.web.composer.tool_dictionary.claim_rules.filled_paths", lambda projection: emptied)
+    with pytest.raises(ValueError, match=r"leaves positions empty.*producer"):
+        _assess(live, runs)
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (lambda claim: replace(claim, assertion_id="absent"), "unknown assertion"),
+        (lambda claim: replace(claim, kind=RequirementKind.TEACHING), "speak of different things"),
+        (lambda claim: replace(claim, cases=()), "has no cases"),
+        (lambda claim: replace(claim, cases=(replace(claim.cases[0], assertion_id="recorded"),)), "names another assertion"),
+        (lambda claim: replace(claim, cases=(replace(claim.cases[0], recipe="by_hand"),)), "unknown recipe"),
+        (
+            lambda claim: replace(claim, cases=(replace(claim.cases[0], inputs=CaseInputs('{"a":1}', "{}", None)),)),
+            "input differs from the approved run",
+        ),
+        (
+            lambda claim: replace(
+                claim, cases=(replace(claim.cases[0], observation_bindings=(ObservationBinding("read", "direct.other"),)),)
+            ),
+            "no approved run",
+        ),
+    ],
+    ids=["assertion", "kind", "no-case", "case-assertion", "recipe", "input", "run"],
+)
+def test_a_claim_that_does_not_fit_its_runs_is_refused(
+    live: RegistrarSnapshot, runs: tuple[Run, ...], change: Callable[[ReviewedClaim], ReviewedClaim], message: str
+) -> None:
+    entry = _entry(runs, {"reads_only": ("read",)})
+    with pytest.raises(ValueError, match=message):
+        _assess(live, runs, replace(entry, claims=tuple(change(claim) for claim in entry.claims if isinstance(claim, ReviewedClaim))))
+
+
+@pytest.mark.asyncio
+async def test_a_planner_reply_that_starts_to_answer_makes_the_shared_exception_stale(live: RegistrarSnapshot, tmp_path: Path) -> None:
+    observed = tuple(run.observation() for run in await run_planner_case(live, tmp_path, _TOOL, "array"))
+    discarded = decode_runs(case_bytes(_TOOL, "array", "test", observed), _TOOL, "array")
+    entry = _entry(discarded, {"constraint": ("array",)})
+    result = _assess(live, discarded, entry)
+    assert result.shared_framing and not result.divergent
+
+    def answer(step: dict[str, Any]) -> None:
+        block = {"role": "tool", "call_id": step["call_id"], "text": '{"error": "Send one object."}'}
+        step["wire"] = {"availability": "present", "blocks": [block], "sdk_is_error": None}
+
+    with pytest.raises(ValueError, match="stale divergence witness"):
+        _assess(live, _altered(discarded, "array", "planner.none", answer), entry)
+    with pytest.raises(ValueError, match="unexplained change"):
+        _assess(live, _altered(discarded, "array", "planner.none", lambda step: step["actual"].update(code="other")), entry)

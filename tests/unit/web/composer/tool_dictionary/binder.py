@@ -1,0 +1,214 @@
+"""Compute what a tool's reviewed claims prove, from the approved runs alone.
+
+Nothing here runs a tool. Another test holds the approved files byte for byte to live runs, so that this module may
+read them in an ordinary command. A claim gets no credit for naming a run: its assertions have to find the meaning.
+"""
+
+from __future__ import annotations
+
+import json
+from collections import defaultdict
+from collections.abc import Iterator, Mapping
+from pathlib import Path
+from types import MappingProxyType
+
+from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot, inventory_records
+from elspeth.web.composer.tool_dictionary.eligibility import (
+    EntryPath,
+    Lifecycle,
+    OfferProfile,
+    SurfaceCapability,
+    eligibility_for,
+)
+from elspeth.web.composer.tool_dictionary.floor import assess_floor, compile_floor
+from elspeth.web.composer.tool_dictionary.records import (
+    SHARED_EXCEPTION,
+    Binding,
+    CaseRef,
+    ClaimRef,
+    DivergenceWitness,
+    FloorAssessment,
+    InventoryRecord,
+    ObservationRef,
+    ProofCell,
+    ProofOutcome,
+    Requirement,
+    RequirementAssessment,
+    Scenario,
+    WitnessAssessment,
+)
+from elspeth.web.composer.tool_dictionary.yaml_contracts import (
+    ClaimSelector,
+    EntryDocument,
+    ReviewedCase,
+    ReviewedClaim,
+    SharedDocument,
+)
+from tests.unit.web.composer.tool_dictionary.claim_rules import OMITTED, SHARED_RULES, ClaimRule, Facet, Ground, facets_owed
+from tests.unit.web.composer.tool_dictionary.evidence import Run, approved_runs
+from tests.unit.web.composer.tool_dictionary.facts import surface_facts
+from tests.unit.web.composer.tool_dictionary.grammar_rules import GRAMMAR_RULES
+
+RULES: Mapping[str, ClaimRule] = MappingProxyType({**SHARED_RULES, **GRAMMAR_RULES})
+_RECIPE = "observe_case"
+_FRAMING = "array"
+_CALLS = frozenset({SurfaceCapability.CALLABLE, SurfaceCapability.STAGEABLE, SurfaceCapability.REPLAYABLE})
+
+
+def _speaks_for(run: Run, cell: ProofCell) -> bool:
+    """A run proves its own surface. An excluded surface has no runs, so that the call beside it speaks for it."""
+    target = cell.surface
+    if cell.scenario in (Scenario.EXCLUDED, Scenario.SIBLING):
+        if target.lifecycle is Lifecycle.STAGE:
+            return run.surface.member == target.member and run.surface.lifecycle is Lifecycle.CALL
+        # Only a Web turn makes proposals, and only a proposal can be replayed.
+        return target.member.path is EntryPath.APPROVAL_REPLAY and run.surface.member.path is EntryPath.WEB
+    if cell.scenario is Scenario.REVIEWED and cell.subject == (OMITTED,):
+        return run.surface.member == target.member and run.surface.offer_profile is OfferProfile.NARROWED
+    return run.surface == target
+
+
+def _case_runs(tool: str, case: ReviewedCase, runs: Mapping[ObservationRef, Run]) -> Iterator[Run]:
+    """The runs that a case names. Each of them has to make the call that the case declares."""
+    if case.recipe != _RECIPE:
+        raise ValueError(f"unknown recipe: {tool}/{case.id}: {case.recipe}")
+    for binding in case.observation_bindings:
+        found = [run for ref, run in runs.items() if (ref.case_id, ref.variant_id) == (binding.case_id, binding.variant_id)]
+        if len(found) != 1:
+            raise ValueError(f"no approved run: {tool}/{binding.case_id}/{binding.variant_id}")
+        (run,) = found
+        dialect = run.surface.member.dialect
+        inputs = case.inputs
+        declared = inputs.semantic_json if dialect is None else inputs.openai_strict_json if run.strict else inputs.none_json
+        if declared is None or json.loads(declared) not in [step.received for step in run.steps]:
+            raise ValueError(f"case input differs from the approved run: {tool}/{case.id}/{binding.variant_id}")
+        yield run
+
+
+def _rule(tool: str, claim: ReviewedClaim) -> ClaimRule:
+    if claim.assertion_id not in RULES:
+        raise ValueError(f"claim names an unknown assertion: {tool}/{claim.id}: {claim.assertion_id}")
+    rule = RULES[claim.assertion_id]
+    if rule.kind is not claim.kind:
+        raise ValueError(f"claim and assertion speak of different things: {tool}/{claim.id}")
+    if not claim.cases or any(case.assertion_id != claim.assertion_id for case in claim.cases):
+        raise ValueError(f"claim has no cases, or a case names another assertion: {tool}/{claim.id}")
+    return rule
+
+
+def _framing(claim: ReviewedClaim, cell: ProofCell, run: Run) -> tuple[Binding, RequirementAssessment, WitnessAssessment | None]:
+    """A call whose arguments are not an object: does the caller get an answer to this call?"""
+    case = CaseRef(SHARED_EXCEPTION, run.ref.case_id)
+    (step,) = run.steps
+    if not step.unread or step.admitted is not None or step.before != step.after:
+        raise ValueError(f"{run.ref.variant_id}: the call was read")
+    answered = step.wire["availability"] == "present" and bool(step.answer()["error"].strip())
+    requirement = Requirement(SHARED_EXCEPTION, cell.kind, cell.surface, case, claim.assertion_id, (run.ref,))
+    proof = RequirementAssessment(requirement, ProofOutcome.CONFORMS if answered else ProofOutcome.CONTRADICTS, (run.ref,))
+    if cell.surface.member.path is EntryPath.WEB:
+        if not answered:
+            raise ValueError(f"{run.ref.variant_id}: the call got no answer")
+        return Binding(cell, requirement), proof, None
+    witness = DivergenceWitness(
+        SHARED_EXCEPTION, case, (run.ref,), "planner_discards_the_reply", "planner_answers_the_call", claim.implementation_owner
+    )
+    reproduced = step.actual["boundary"] == "planner-reply" and step.actual["code"] == "malformed_response"
+    return Binding(cell, requirement), proof, WitnessAssessment(witness, reproduced, answered)
+
+
+def _shared_framing(shared: SharedDocument) -> ReviewedClaim:
+    (claim,) = (claim for claim in shared.claims if claim.applies is ClaimSelector.WEB_PLANNER_FRAMING)
+    if ClaimRef(shared.namespace, claim.id) != SHARED_EXCEPTION:
+        raise ValueError(f"the framing claim has another name: {claim.id}")
+    return claim
+
+
+def assess_tool(
+    snapshot: RegistrarSnapshot, record: InventoryRecord, entry: EntryDocument, shared: SharedDocument, runs: tuple[Run, ...]
+) -> FloorAssessment:
+    """Bind every obligation that an approved run meets. What no run meets stays owed."""
+    tool = record.tool.value
+    eligibility = eligibility_for(snapshot, tool)
+    facts = surface_facts(snapshot, record)
+    by_surface = {fact.surface: fact for fact in facts}
+    floor = compile_floor(record, eligibility, facts)
+    by_ref = {run.ref: run for run in runs}
+    if len(by_ref) != len(runs) or any(run.ref.tool != record.tool for run in runs):
+        raise ValueError(f"duplicate or foreign approved run: {tool}")
+
+    def ask(claim: ReviewedClaim, rule: ClaimRule, run: Run, cell: ProofCell) -> Facet | None:
+        ground = Ground(snapshot, tool, by_surface[cell.surface] if cell.surface in by_surface else None)
+        try:
+            return rule.check(run, cell, ground)
+        except AssertionError as error:
+            place = f"{tool}/{run.ref.case_id}/{run.ref.variant_id}"
+            raise ValueError(f"approved run contradicts {claim.id}: {place}: {'/'.join(cell.subject)[:120]}: {error}") from error
+
+    bindings: list[Binding] = []
+    met: dict[ProofCell, set[Facet]] = defaultdict(set)
+    callable_surfaces = {cell.surface: cell.capability for cell in floor if cell.capability in _CALLS and cell.surface in by_surface}
+    for claim in entry.claims:
+        if not isinstance(claim, ReviewedClaim):
+            continue
+        rule, ref = _rule(tool, claim), ClaimRef(entry.namespace, claim.id)
+        further = tuple(
+            ProofCell(record.tool, surface, capability, claim.kind, Scenario.REVIEWED, (subject,))
+            for surface, capability in callable_surfaces.items()
+            for subject in rule.reviewed(surface)
+        )
+        cells = (*(cell for cell in floor if cell.kind is claim.kind), *further)
+        # Every approved run is asked, so that a run which contradicts the claim cannot be left out of it.
+        answers = {(run.ref, cell): ask(claim, rule, run, cell) for cell in cells for run in runs if _speaks_for(run, cell)}
+        for case in claim.cases:
+            named = tuple(_case_runs(tool, case, by_ref))
+            for cell in cells:
+                shown = {run.ref: answers.get((run.ref, cell)) for run in named}
+                refs = tuple(run_ref for run_ref, facet in shown.items() if facet is not None)
+                if refs:
+                    met[cell] |= {facet for facet in shown.values() if facet is not None}
+                    # One claim meets many obligations with one run. The name of the assertion tells them apart.
+                    assertion = "/".join((case.assertion_id, cell.capability, cell.scenario, *cell.subject))
+                    requirement = Requirement(ref, cell.kind, cell.surface, CaseRef(ref, case.id), assertion, refs)
+                    bindings.append(Binding(cell, requirement))
+    proofs = [
+        RequirementAssessment(binding.requirement, ProofOutcome.CONFORMS, binding.requirement.observations)
+        if facets_owed(binding.cell) <= met[binding.cell]
+        else RequirementAssessment(binding.requirement, ProofOutcome.MISSING, ())
+        for binding in bindings
+    ]
+    witnesses: list[WitnessAssessment] = []
+    framed = {
+        surface: capability
+        for surface, capability in callable_surfaces.items()
+        if surface.member.path in (EntryPath.WEB, EntryPath.PLANNER)
+    }
+    claim = _shared_framing(shared)
+    for surface, capability in framed.items():
+        cell = ProofCell(record.tool, surface, capability, claim.kind, Scenario.REVIEWED, (claim.id,))
+        for run in runs:
+            if run.surface == surface and run.ref.case_id == _FRAMING:
+                binding, proof, witness = _framing(claim, cell, run)
+                bindings.append(binding)
+                proofs.append(proof)
+                witnesses.extend(() if witness is None else (witness,))
+    return assess_floor(
+        record,
+        eligibility,
+        facts,
+        tuple(bindings),
+        tuple(proofs),
+        tuple(witnesses),
+        shared_claims=(SHARED_EXCEPTION,) if framed else (),
+    )
+
+
+def assess_entries(
+    repo: Path, snapshot: RegistrarSnapshot, entries: tuple[EntryDocument, ...], shared: SharedDocument
+) -> tuple[FloorAssessment, ...]:
+    """Assess each tool that has a reviewed claim. A tool without one owes everything."""
+    records = {record.tool: record for record in inventory_records(snapshot, entries)}
+    return tuple(
+        assess_tool(snapshot, records[entry.namespace], entry, shared, approved_runs(repo, entry.namespace))
+        for entry in entries
+        if any(isinstance(claim, ReviewedClaim) for claim in entry.claims)
+    )

@@ -259,11 +259,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     root: Path = args.root.resolve()
     sys.path.insert(0, str(root))
+    from tests.unit.web.composer.tool_dictionary.binder import assess_entries
     from tests.unit.web.composer.tool_dictionary.capture import audit_observations
     from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
 
     from elspeth.web.composer.tool_dictionary.checker import check_inventory
-    from elspeth.web.composer.tool_dictionary.records import FloorAssessment, InventoryVerdict, evaluate_inventory
+    from elspeth.web.composer.tool_dictionary.records import InventoryVerdict, evaluate_inventory
     from elspeth.web.composer.tool_dictionary.yaml_contracts import parse_backlog, parse_entry, parse_shared
     from scripts.cicd.composer_tool_page import PAGE_PATH, render_block, with_block
 
@@ -273,9 +274,9 @@ def main(argv: list[str] | None = None) -> int:
         current = parse_backlog(current_path)
         shared = parse_shared(entries_dir / "shared.yaml")
         entries = tuple(parse_entry(path) for path in sorted(entries_dir.glob("*.yaml")) if path.name != "shared.yaml")
-        # No entry holds a reviewed claim yet, so there is no proof to compute and every tool owes all its claims.
-        assessments: tuple[FloorAssessment, ...] = ()
-        records = check_inventory(snapshot_live_registrars(), entries, current, assessments)
+        snapshot = snapshot_live_registrars()
+        assessments = assess_entries(root, snapshot, entries, shared)
+        records = check_inventory(snapshot, entries, current, assessments)
         proofs = {assessment.tool: assessment for assessment in assessments}
         verdicts = tuple(evaluate_inventory(record, proofs[record.tool] if record.tool in proofs else None) for record in records)
         discharged = frozenset(

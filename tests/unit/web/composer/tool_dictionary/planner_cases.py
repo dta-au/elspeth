@@ -212,9 +212,17 @@ async def _reload(sessions: Any, sid: UUID, context: Any, recorder: audit.Buffer
         assert visible.tool_call_id == inv.tool_call_id and visible.tool_name == inv.tool_name
         payload = json.loads(visible.payload_json)
         assert payload["effective_arguments"] == inv.arguments_canonical
-        assert payload["selected_result"] == _feedback(completion.requests[index + 1]["messages"], inv.tool_call_id)[0].text
+        assert _shown(payload["selected_result"]) == _feedback(completion.requests[index + 1]["messages"], inv.tool_call_id)[0].text
         received.append(payload["received_arguments"])
     return received
+
+
+def _shown(selected: str) -> str:
+    """The record keeps the tools that a hint requires. The model receives the sentence alone."""
+    result = json.loads(selected)
+    if "post_call_hints" not in result:
+        return selected
+    return json.dumps({**result, "post_call_hints": [hint["text"] for hint in result["post_call_hints"]]}, ensure_ascii=False)
 
 
 async def _execute(snapshot: RegistrarSnapshot, tmp_path: Path, ref: ObservationRef, surface: SurfaceKey) -> PlannerExecution:

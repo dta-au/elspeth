@@ -179,6 +179,11 @@ def _nested(schema: type, prefix: _Path = ()) -> tuple[_Path, ...]:
     return tuple(path for path in _payload_paths(schema, prefix) if len(path) > 1 and path[0] != "data")
 
 
+def _nested_on_wire(schema: type) -> tuple[_Path, ...]:
+    """A caller receives each hint as one sentence. The tools that the hint requires stay on the server."""
+    return (*(path for path in _nested(schema) if path[0] != "post_call_hints"), ("post_call_hints", "*"))
+
+
 def _result_leaves(
     surface: SurfaceKey, tool: ToolDeclaration, data: dict[_Path, Presence]
 ) -> tuple[tuple[ResultLeaf, ...], tuple[CarriedEnvelope, ...]]:
@@ -195,12 +200,12 @@ def _result_leaves(
     if path in (EntryPath.WEB, EntryPath.PLANNER):
         envelope = AdmittedDiscoveryPayload if tool.kind is ToolKind.DISCOVERY else ToolResultPayload
         projections[path.value] = {**_envelope_leaves(tool, envelope, wire=True), **data}
-        carried.append(CarriedEnvelope(path.value, _nested(envelope)))
+        carried.append(CarriedEnvelope(path.value, _nested_on_wire(envelope)))
     elif path is EntryPath.MCP:
         # _dispatch_tool adds state. The SDK adds a text block and independent operation flag.
         transport: tuple[_Path, ...] = (("state",), ("isError",), ("content", "*", "type"), ("content", "*", "text"))
         projections["mcp"] = {**result, **dict.fromkeys(transport, Presence.ALWAYS)}
-        carried.append(CarriedEnvelope("mcp", (*_nested(ToolResultPayload), *_payload_paths(CompositionStatePayload, ("state",)))))
+        carried.append(CarriedEnvelope("mcp", (*_nested_on_wire(ToolResultPayload), *_payload_paths(CompositionStatePayload, ("state",)))))
     elif path is EntryPath.APPROVAL_REPLAY:
         response = _presence(CompositionProposalResponse.model_json_schema())
         projections["approval"] = {key: presence for key, presence in response.items() if len(key) == 1}
