@@ -810,6 +810,12 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - The number of rows in one write of an output is not limited by the size of the write's audit record. Each accepted and
   each refused row is recorded.
 - A write of many rows to one output reserves its rows in pages of 100, with a fixed number of database statements per page.
+- A run can be resumed after one or more of its resumes were cut while they held rows rejected at the source, once the
+  item leases of the cut resume have expired. Each waiting row is written once and keeps its own error reference. The
+  first resume of a run with such rows also finishes when its source sets `snapshot_for_resume` and the run was cut
+  while it still read that source. Resume accepts the failed source state of a row only when the row's own record says
+  that the source rejected it and the error, its hash and the routing decision agree. Any other disagreement stops the
+  resume.
 
 ### Dependencies
 

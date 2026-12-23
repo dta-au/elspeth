@@ -52,6 +52,8 @@ _REVIEWED = {
     ),
     _STATE_REPO + "record_failed_source_quarantine_state_on": (_STATES,),
     _STATE_REPO + "validate_existing_source_completed_node_state_on": (_STATES,),
+    # Compares the exact recorded bytes with the work item's own message.
+    _STATE_REPO + "validate_existing_source_rejected_node_state_on": (_STATES,),
     _STATE_REPO + "get_node_state": (_STATES,),
     _STATE_REPO + "_completion_readback": (_STATES,),
     _STATE_REPO + "_complete_on": ("completion.error_json",),
