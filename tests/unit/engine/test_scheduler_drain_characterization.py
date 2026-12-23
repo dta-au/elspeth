@@ -44,11 +44,12 @@ from __future__ import annotations
 import ast
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Event
 from typing import Any, NoReturn, cast
 from unittest.mock import patch
 
 import pytest
-from sqlalchemy import delete, insert, select, update
+from sqlalchemy import delete, event, insert, select, update
 
 from elspeth.contracts import RowResult, TokenInfo
 from elspeth.contracts.audit import TokenRef
@@ -85,7 +86,7 @@ from elspeth.core.landscape.schema import (
 from elspeth.engine.clock import MockClock
 from elspeth.engine.processor import SCHEDULER_MAINTENANCE_INTERVAL, DAGTraversalContext, RowProcessor
 from elspeth.engine.retry import RetryManager
-from elspeth.engine.scheduler_drain import ProcessorMode
+from elspeth.engine.scheduler_drain import PENDING_SINK_SWEEP_SECONDS, ProcessorMode
 from elspeth.engine.spans import SpanFactory
 from elspeth.engine.work_items import WorkItem
 from tests.fixtures.audit_hashing import fake_sha256
@@ -94,6 +95,7 @@ from tests.fixtures.landscape import (
     RecorderSetup,
     expire_leader_seat,
     expire_lease,
+    expire_worker,
     leader_coordination_token,
     make_recorder_with_run,
     member_token_for,
@@ -446,6 +448,25 @@ def _park_pending_sink(
     return work_item_id, token
 
 
+def _lease_a_parked_row(setup: RecorderSetup, work_item_id: str, token: TokenInfo) -> None:
+    """Give a parked row to CRASHED_OWNER for its sink write, under a lease that still runs."""
+    setup.execution.record_completed_node_state(
+        token_id=token.token_id,
+        node_id=setup.source_node_id,
+        step_index=0,
+        input_data=token.row_data.to_dict(),
+        output_data=token.row_data.to_dict(),
+        duration_ms=0.0,
+        coordination_token=setup.coordination_token,
+    )
+    with setup.db.engine.begin() as conn:
+        conn.execute(
+            update(token_work_items_table)
+            .where(token_work_items_table.c.work_item_id == work_item_id)
+            .values(status=TokenWorkStatus.LEASED.value, lease_owner=CRASHED_OWNER, lease_expires_at=datetime.now(UTC) + timedelta(hours=1))
+        )
+
+
 def _row_status(setup: RecorderSetup, work_item_id: str) -> tuple[str, str | None]:
     with setup.db.engine.connect() as conn:
         return conn.execute(  # type: ignore[return-value]
@@ -598,22 +619,9 @@ def test_recovery_repairs_a_written_row_whose_dead_worker_loses_its_lease_during
     _register_worker(setup, CRASHED_OWNER)
     _waiting_id, waiting = _park_pending_sink(setup, spy, clock, sequence=0)
     written_id, written = _park_pending_sink(setup, spy, clock, sequence=1)
-    setup.execution.record_completed_node_state(
-        token_id=written.token_id,
-        node_id=setup.source_node_id,
-        step_index=0,
-        input_data={"id": 1},
-        output_data={"id": 1},
-        duration_ms=0.0,
-        coordination_token=setup.coordination_token,
-    )
+    _lease_a_parked_row(setup, written_id, written)
     items = token_work_items_table.c
     with setup.db.engine.begin() as conn:
-        conn.execute(
-            update(token_work_items_table)
-            .where(items.work_item_id == written_id)
-            .values(status=TokenWorkStatus.LEASED.value, lease_owner=CRASHED_OWNER, lease_expires_at=datetime.now(UTC) + timedelta(hours=1))
-        )
         conn.execute(
             insert(token_outcomes_table).values(
                 outcome_id="outcome-written",
@@ -647,6 +655,114 @@ def test_recovery_repairs_a_written_row_whose_dead_worker_loses_its_lease_during
 
     assert [result.token.token_id for result in results] == [waiting.token_id]
     assert _row_status(setup, written_id)[0] == TokenWorkStatus.TERMINAL.value
+
+
+@pytest.mark.parametrize("stopped", [False, True], ids=["running", "stopped-meanwhile"])
+@pytest.mark.parametrize("waiting", [1, 3])
+def test_recovery_takes_the_row_of_a_dead_worker_whose_lease_expires_during_the_last_claim(waiting: int, stopped: bool) -> None:
+    """After a stop nothing else sweeps, so the pass that claims the waiting rows must take this one too."""
+    processor, spy, setup, clock = _build(lease_owner=LEADER_OWNER, bind_leader_token=True)
+    _register_worker(setup, CRASHED_OWNER)
+    rows = [_park_pending_sink(setup, spy, clock, sequence=i) for i in range(waiting + 1)]
+    held_id, held = rows[-1]
+    _lease_a_parked_row(setup, held_id, held)
+    ctx = _ctx(setup)
+    ctx.shutdown_event = Event()
+    claim = spy.claim_pending_sink
+    claims = 0
+
+    def claim_then_lose_the_worker(**kwargs: Any) -> Any:
+        nonlocal claims
+        claimed = claim(**kwargs)
+        claims += 1
+        if claims == waiting:
+            expire_lease(setup.db.engine, held_id, seconds_ago=86_400)
+            expire_worker(setup.db.engine, CRASHED_OWNER, seconds_ago=86_400)
+            if stopped:
+                ctx.shutdown_event.set()
+        return claimed
+
+    with patch.object(spy, "claim_pending_sink", new=claim_then_lose_the_worker):
+        results = processor.drain_scheduled_work(ctx)
+
+    assert [result.token.token_id for result in results] == [token.token_id for _id, token in rows]
+
+
+@pytest.mark.parametrize(
+    ("waiting", "seconds_per_claim", "sweeps"),
+    [
+        (0, 0.0, 1),
+        (1, 0.0, 2),
+        (6, 0.0, 2),
+        (6, 1.0, 3),  # Before the first claim, after five seconds, and after the last claim.
+        (3, PENDING_SINK_SWEEP_SECONDS, 4),  # Never more than one before each look for a row.
+    ],
+)
+def test_recovery_sweeps_expired_leases_by_time_and_once_at_the_end(waiting: int, seconds_per_claim: float, sweeps: int) -> None:
+    processor, spy, setup, clock = _build(lease_owner=LEADER_OWNER, bind_leader_token=True)
+    _register_worker(setup, CRASHED_OWNER)
+    for i in range(waiting):
+        _park_pending_sink(setup, spy, clock, sequence=i)
+    claim = spy.claim_pending_sink
+
+    def slow_claim(**kwargs: Any) -> Any:
+        clock.advance(seconds_per_claim)
+        return claim(**kwargs)
+
+    spy.calls.clear()
+    results: list[RowResult] = []
+    with patch.object(spy, "claim_pending_sink", new=slow_claim):
+        processor._scheduler_drain._drain_preexisting_pending_sinks(results)
+
+    assert len(results) == waiting
+    assert len(spy.calls_for("recover_expired_leases")) == sweeps <= waiting + 1
+
+
+def test_recovery_statements_per_waiting_row() -> None:
+    """A quick waiting row costs its claim and its restore, and no sweep."""
+    counts = {}
+    for waiting in (2, 4, 6):
+        processor, spy, setup, clock = _build(lease_owner=LEADER_OWNER, bind_leader_token=True)
+        _register_worker(setup, CRASHED_OWNER)
+        for i in range(waiting):
+            _park_pending_sink(setup, spy, clock, sequence=i)
+        statements: list[str] = []
+
+        def note(_conn: Any, _cursor: Any, statement: str, *_rest: Any, into: list[str] = statements) -> None:
+            into.append(statement)
+
+        event.listen(setup.db.engine, "before_cursor_execute", note)
+        processor._scheduler_drain._drain_preexisting_pending_sinks([])
+        event.remove(setup.db.engine, "before_cursor_execute", note)
+        counts[waiting] = len(statements)
+
+    assert counts[6] - counts[4] == counts[4] - counts[2] == 2 * 20, counts
+
+
+def test_recovery_notices_a_lost_leadership_at_the_next_claim() -> None:
+    """No sweep runs between two quick claims, so the claim itself refuses a leader that was replaced."""
+    processor, spy, setup, clock = _build(lease_owner=LEADER_OWNER, bind_leader_token=True)
+    _register_worker(setup, CRASHED_OWNER)
+    for i in range(3):
+        _park_pending_sink(setup, spy, clock, sequence=i)
+    claim = spy.claim_pending_sink
+
+    def claim_then_lose_the_seat(**kwargs: Any) -> Any:
+        claimed = claim(**kwargs)
+        expire_leader_seat(setup.db, setup.run_id)
+        setup.factory.run_coordination.acquire_run_leadership(
+            run_id=setup.run_id, worker_id="successor", window_seconds=300, entry_point="resume"
+        )
+        return claimed
+
+    spy.calls.clear()
+    results: list[RowResult] = []
+    with patch.object(spy, "claim_pending_sink", new=claim_then_lose_the_seat), pytest.raises(RunLeadershipLostError):
+        processor._scheduler_drain._drain_preexisting_pending_sinks(results)
+
+    assert len(results) == 1
+    assert len(spy.calls_for("claim_pending_sink")) == 2
+    assert len(spy.calls_for("recover_expired_leases")) == 1
 
 
 def test_eof_claims_all_ready_continuations_without_recovering_pending_sinks() -> None:

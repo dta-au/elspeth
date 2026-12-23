@@ -685,6 +685,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- Resuming a run needs fewer database statements for each row that waits for its
+  output: it looks for expired leases by time, no longer before every row.
 - A pipeline with a step behind an inner join runs also when the inner branches
   have no step of their own. It passed validation, but its run did not start.
 - A run that stopped after an aggregation's result was saved and before its rows
