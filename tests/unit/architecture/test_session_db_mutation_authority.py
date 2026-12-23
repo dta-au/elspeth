@@ -18340,7 +18340,7 @@ def test_a_ledger_phase_proves_its_body_and_its_preflight_through_the_repeat(tmp
         assert findings(changed)[0] == 1, changed
     opened = "with durable_transaction(db, transaction=transaction, confirm=committed) as conn:"
     forwarded = "return _attempt(db, transaction, body, confirm)"
-    assert repeat.count(opened) == repeat.count(forwarded) == repeat.count("done.append(body(conn))") == 1
+    assert repeat.count(opened) == repeat.count(forwarded) == repeat.count("done.append(ledger_step(conn))") == 1
     for before, after, expected in (
         (opened, "with durable_transaction(other, transaction=transaction, confirm=committed) as conn:", (1, 1)),
         (opened, "with durable_transaction(db, transaction=other, confirm=committed) as conn:", (1, 0)),
@@ -18350,8 +18350,8 @@ def test_a_ledger_phase_proves_its_body_and_its_preflight_through_the_repeat(tmp
         (forwarded, "keep(transaction)\n            return _attempt(db, transaction, body, confirm)", (1, 0)),
         (forwarded, "return _attempt(db, transaction, other, confirm)", (0, 1)),
         (forwarded, "keep(body)\n            return _attempt(db, transaction, body, confirm)", (0, 1)),
-        ("done.append(body(conn))", "done.append(body(other))", (0, 1)),
-        ("done.append(body(conn))", "done.append(body(conn))\n        keep.append(body)", (0, 1)),
+        ("done.append(ledger_step(conn))", "done.append(ledger_step(other))", (0, 1)),
+        ("done.append(ledger_step(conn))", "done.append(ledger_step(conn))\n        keep.append(ledger_step)", (0, 1)),
     ):
         assert findings(caller, repeat.replace(before, after)) == expected, after
 

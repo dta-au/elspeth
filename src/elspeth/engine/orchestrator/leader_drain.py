@@ -409,6 +409,8 @@ class LeaderDrainCoordinator:
             cleanup_pending_exc = exc
             raise
         except LockWaitStopped as exc:
+            # The step that waited for the lock was work in hand.
+            record_work_prevented(loop_ctx.processor.work_prevented)
             interrupted = interrupted_run(run_id, loop_ctx.counters)
             cleanup_pending_exc = interrupted
             raise interrupted from exc

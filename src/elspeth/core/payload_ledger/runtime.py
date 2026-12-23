@@ -385,13 +385,13 @@ class RunPayloadStore:
         self._check(self._policy.deadline(), require_present)
         raise PayloadAuthorityError("No verified payload hold for this RUN")
 
-    def _check[T](self, deadline: float, body: Callable[[Connection], T]) -> T:
+    def _check[T](self, deadline: float, ledger_step: Callable[[Connection], T]) -> T:
         """Take the locks of one decision that writes nothing, and take them again in a new transaction after a wait."""
         waits = PhaseWaits(self.db, deadline, "check")
         while True:
             try:
                 with _transaction(self.db, self._policy.limits, deadline) as conn:
-                    return body(conn)
+                    return ledger_step(conn)
             except (PayloadDeadlineError, PayloadContentionError, DBAPIError) as exc:
                 waits.absorb(exc)
 

@@ -214,7 +214,8 @@ _REPORTERS = frozenset(
     {"record", "record_work_prevented", "_record_work_left_behind", "_record_cut_end_of_input_pass", "_preserve_unstarted_claim"}
 )
 _STOP_READERS = frozenset({"shutdown_requested", "source_shutdown_requested"})
-_SHUTDOWN_SIGNALS = frozenset({"GracefulShutdownError"})
+_SHUTDOWN_SIGNALS = frozenset({"GracefulShutdownError", "interrupted_run"})
+_REFUSALS = frozenset({"WorkAdmissionRefused", "LockWaitStopped"})
 _SHUTDOWN_FACTORIES = frozenset({"_make_shutdown_error", "make_shutdown_error"})
 
 _INSIDE_INTAKE = "inside the intake pass: its caller ends the pass, and the pass boundary records"
@@ -224,6 +225,8 @@ _CLAIM_DECIDES = "the claimed row is decided or handed back by its own claim, wh
 _FACTORY_RECORDS = "raises the signal its factory built; the factory records"
 _ON_THE_RECORD = "raised on the record its caller read"
 _ENTRY_SKIP = "skips an optional sweep; the loop's later check records owed work"
+_CALLERS_ARE_SITES = "builds the signal for its callers; each call of it is a site of its own"
+_OUTSIDE_THE_ROWS = "a lock wait stopped outside the row loop, whose own handler records: no row is in hand and no processor is in reach"
 _BEFORE_ANY_ROW = "whole-run refusal before any row is admitted (named exception: no processor exists yet)"
 
 _UNREPORTED_STOP_SITES: dict[tuple[str, str, str], tuple[int, str]] = {
@@ -251,6 +254,9 @@ _UNREPORTED_STOP_SITES: dict[tuple[str, str, str], tuple[int, str]] = {
     ("orchestrator/leader_follower_drain.py", "wait_for_peer_leases", "shutdown raise"): (1, _FACTORY_RECORDS),
     ("orchestrator/sink_flush.py", "flush_and_write_sinks", "shutdown raise"): (1, _ON_THE_RECORD),
     ("orchestrator/resume.py", "run_resume_processing_loop", "stop check"): (1, _ENTRY_SKIP),
+    ("orchestrator/run_state.py", "interrupted_run", "shutdown signal built"): (2, _CALLERS_ARE_SITES),
+    ("orchestrator/run_lifecycle.py", "run", "shutdown signal built"): (1, _OUTSIDE_THE_ROWS),
+    ("orchestrator/resume.py", "resume", "shutdown signal built"): (1, _OUTSIDE_THE_ROWS),
     ("orchestrator/runtime_preflight.py", "check_admission", "permit refused"): (1, _BEFORE_ANY_ROW),
     ("orchestrator/runtime_preflight.py", "check_admission", "shutdown raise"): (1, _BEFORE_ANY_ROW),
     ("orchestrator/runtime_preflight.py", "run_transform_runtime_preflights", "shutdown raise"): (1, _BEFORE_ANY_ROW),
@@ -335,7 +341,7 @@ def _unreported_stop_sites(tree: ast.Module) -> list[tuple[str, str]]:
 
         def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
             caught = [name.id for name in ast.walk(node.type) if isinstance(name, ast.Name)] if node.type is not None else []
-            if "WorkAdmissionRefused" in caught and not _reports(node.body):
+            if not _REFUSALS.isdisjoint(caught) and not _reports(node.body):
                 found.append((self._where(), "refusal handler"))
             self.generic_visit(node)
 
@@ -353,6 +359,14 @@ def _unreported_stop_sites(tree: ast.Module) -> list[tuple[str, str]]:
             built = node.value
             if isinstance(built, ast.Call) and _called_name(built.func) in _SHUTDOWN_SIGNALS and not self._function_reports():
                 found.append((self._where(), "shutdown signal built"))
+            self.generic_visit(node)
+
+        def visit_Assign(self, node: ast.Assign) -> None:
+            # A signal that is kept in a name is raised later, where the raise names no signal.
+            built = [node.value.body, node.value.orelse] if isinstance(node.value, ast.IfExp) else [node.value]
+            for value in built:
+                if isinstance(value, ast.Call) and _called_name(value.func) in _SHUTDOWN_SIGNALS and not self._function_reports():
+                    found.append((self._where(), "shutdown signal built"))
             self.generic_visit(node)
 
     Visitor().visit(tree)
@@ -396,6 +410,10 @@ def test_every_stop_site_reports_or_is_on_the_closed_list() -> None:
         ("    raise GracefulShutdownError(rows_processed=0, run_id=run_id)\n", "shutdown raise"),
         ("    raise self._make_shutdown_error()\n", "shutdown raise"),
         ("    return GracefulShutdownError(rows_processed=0, run_id=run_id)\n", "shutdown signal built"),
+        ("    return interrupted_run(run_id)\n", "shutdown signal built"),
+        ("    stopped = interrupted_run(run_id)\n    raise stopped\n", "shutdown signal built"),
+        ("    exc = interrupted_run(run_id) if queue else None\n    raise exc\n", "shutdown signal built"),
+        ("    try:\n        work()\n    except LockWaitStopped:\n        raise\n", "refusal handler"),
     ],
 )
 def test_stop_site_gate_finds_a_site_that_does_not_report(body: str, kind: str) -> None:

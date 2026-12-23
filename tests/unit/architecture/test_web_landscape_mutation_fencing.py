@@ -11728,7 +11728,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/core/payload_ledger/runtime.py",
             "RunPayloadStore",
-            "e499dcf1b668acda6deecd7115493d28676ebefd982087721e1b7a34b56a07a5",
+            "28f3a40d251eb83df835738ebd36a424d708271ef43e7240d418af16fc5785fa",
         ),
         (
             "src/elspeth/core/payload_ledger/runtime.py",
@@ -18288,7 +18288,7 @@ _REVIEWED_REGISTRY_MODULES = {
     # they were, and a failure at or after the commit is still never repeated.
     # The payload guard classifies Aurora storage commits as their own route. The
     # rechecks at commit and confirmation and the last-statement exemption still apply.
-    _PAYLOAD_DURABILITY_PATH: "0a4bac89342dd89fc2e574b822b83698a797dc2e620d50aaa0c8ffae9edb5c50",
+    _PAYLOAD_DURABILITY_PATH: "481997718d7442b3fd8a3780126371e651f733473bf96bf857c0cb36fe6f5a09",
     # Arbitration and purge preflight now share the same entry checks before checkout.
     # ca7eeb79… -> the value below: adds the classification of failures that precede COMMIT,
     # the bounded repeat of one whole transaction, its three counters and the confirmation
@@ -23169,7 +23169,7 @@ _PREPARATION_TRANSACTIONS = {
     # require_inherited) share one repeated transaction.
     (f"{_PAYLOAD_LEDGER_PREFIX}runtime.py", "RunPayloadStore._check"): (
         "_transaction",
-        "c008a78858d0235b390a0d839011c3f90a53539e1a4e9bb88e8b9f160b03c2f8",
+        "717be58718cf9de0cfe60e00737b20cf05225d875dd45e47668a257c5be2bc43",
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore._claim"): (
         "durable_phase",
