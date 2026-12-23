@@ -899,6 +899,12 @@ on_validation_failure: quarantine  # quarantine or discard
 | `flexible` | At least these fields must be present (extras allowed) |
 | `observed` | Infer schema from data (no explicit field definitions) |
 
+A rejected row that does not fit the schema of its quarantine sink, or lacks a
+field that sink requires, such as the `field` of a `text` sink, goes the way
+that the sink's `on_write_failure` names: to that output, or it is dropped and
+counted as failed. The audit record holds both reasons, and the run goes on. To
+keep every rejected row, give the quarantine sink `schema: {mode: observed}`.
+
 An `observed` or `flexible` schema infers its contract from the first valid
 row and holds at most 1024 fields in total. A `csv` source whose header (or
 `columns`) is wider is refused at header read, before any row is ingested: the
@@ -1030,6 +1036,16 @@ sinks:
 | `plugin` | string | **Yes** | Plugin name: `csv`, `json`, `text`, `document`, `aws_s3`, `database`, `azure_blob`, `dataverse` |
 | `on_write_failure` | string | **Yes** | Per-row write failure handling: `discard` to drop with audit record, or a sink name to divert to a failsink |
 | `options` | object | No | Plugin-specific configuration |
+
+A failsink can also be a normal target of the same run. All its rows go to one
+output, in every mode. In a CSV failsink, a diverted row adds the columns it
+needs at the right of the header (its own fields, `__diversion_reason`,
+`__diverted_from` and `__diversion_timestamp`), and all other records have
+empty cells there, including those of an earlier file in `mode: append`.
+
+A failsink's own `on_write_failure` is always `discard`. A row that it cannot
+write either, or that lacks a field its schema requires, is dropped and counted
+as failed. The audit record holds the reason of both sinks, and the run goes on.
 
 For local file sinks (`csv`, `json`, `text`), `options.collision_policy` can make output-path collisions explicit:
 
@@ -3157,7 +3173,9 @@ compatibility record rather than relying on a structural probe alone.
 `audit-export-v4` includes the decoded `rate_limit_policy` object on the run
 record. Both operation and state call records contain nullable `latency_ms`
 and `limiter_wait_ms` fields. Their meanings match the [Landscape
-columns](#landscape-schema-epoch-54). The extra fields change record hashes.
+columns](#landscape-schema-epoch-54). The `sink_effect_stream` record has no
+`role` field; the `sink_effect` and `sink_effect_member` records have it. These
+differences change record hashes.
 Use the earlier application to finish pending exports and verify archived
 bundles. This release refuses `audit-export-v3` settings, bundles and pending
 exports. For new runs, remove an explicit `landscape.export.serialization_version`

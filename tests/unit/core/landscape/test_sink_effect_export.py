@@ -50,6 +50,9 @@ def test_export_preserves_abandoned_intent_and_safe_effect_history(
     assert [record["stream_id"] for record in stream_records] == [effect.stream_id]
     assert [record["effect_id"] for record in effect_records] == [effect.effect_id]
     assert [record["ordinal"] for record in member_records] == [0]
+    # The stream is the output's; why a row went there is said by the effect and its members.
+    assert "role" not in stream_records[0]
+    assert [record["role"] for record in (*effect_records, *member_records)] == ["primary", "primary"]
     assert attempt_records == [
         {
             "record_type": "sink_effect_attempt",

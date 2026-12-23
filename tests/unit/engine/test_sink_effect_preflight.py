@@ -29,6 +29,7 @@ from elspeth.contracts.sink_effects import (
     AuditExportFormat,
     FreshMemberReconcileCapability,
     MemberSinkEffectCapability,
+    ReplanningSinkEffectCapability,
     ResolvedSinkEffectMode,
     RestagingSinkEffectCapability,
     SinkEffectCommitResult,
@@ -123,6 +124,12 @@ class _MemberEffectCapableSink(EffectCapableSink, MemberSinkEffectCapability):
 class _RestagingEffectCapableSink(EffectCapableSink, RestagingSinkEffectCapability):
     def restage_effect(self, *args: object) -> None:
         del args
+
+
+class _ReplanningEffectCapableSink(EffectCapableSink, ReplanningSinkEffectCapability):
+    def effect_needs_new_plan(self, *args: object, **named: object) -> bool:
+        del args, named
+        raise AssertionError("preflight must not ask for a new plan")
 
 
 class _FreshMemberEffectCapableSink(_MemberEffectCapableSink, FreshMemberReconcileCapability):
@@ -244,6 +251,7 @@ def test_preflight_rejects_instance_shadowed_effect_method(method_name: str) -> 
         pytest.param(_MemberEffectCapableSink, "commit_member_effect", id="commit_member_effect"),
         pytest.param(_MemberEffectCapableSink, "reconcile_member_effect", id="reconcile_member_effect"),
         pytest.param(_RestagingEffectCapableSink, "restage_effect", id="restage_effect"),
+        pytest.param(_ReplanningEffectCapableSink, "effect_needs_new_plan", id="effect_needs_new_plan"),
         pytest.param(_FreshMemberEffectCapableSink, "reconcile_fresh_member_effect", id="reconcile_fresh_member_effect"),
     ],
 )
