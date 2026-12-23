@@ -20,6 +20,8 @@ from sqlalchemy import select
 from typer.testing import CliRunner
 
 from elspeth.cli import app
+from elspeth.contracts.contexts import TransformContext
+from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.core.landscape.schema import (
     calls_table,
     node_states_table,
@@ -29,7 +31,9 @@ from elspeth.core.landscape.schema import (
     token_work_items_table,
     tokens_table,
 )
+from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.transforms.batch_rank import BatchRank
+from elspeth.plugins.transforms.web_scrape import WebScrapeTransform
 from tests.fixtures.generation import completion
 from tests.fixtures.landscape import expire_leader_seat, expire_lease, expire_worker
 from tests.integration.pipeline.test_replay_failed_rows import _BLOB_FETCH, _HTML, _IP, _WEB_SCRAPE, _dns, _Pipeline
@@ -143,6 +147,25 @@ def _pipeline(path: Path, plugin: str, cut: str) -> _Pipeline:
     return pipeline
 
 
+def _with_a_second_batch(path: Path) -> _Pipeline:
+    """The rows wait at another batch between the two fetches, and each goes on behind it as new work."""
+    pipeline = _pipeline(path, "web_scrape", "")
+    (first,) = pipeline.settings["aggregations"]
+    options = {**first["options"], "output_prefix": "again"}
+    pipeline.settings["aggregations"].append(
+        {**first, "name": "rank_again", "input": "first_done", "on_success": "ranked_again", "options": options}
+    )
+    pipeline.settings["transforms"][-1]["input"] = "ranked_again"
+    return pipeline
+
+
+def _run_two_batches_until_killed(path: str) -> None:
+    """What the killed process runs."""
+    with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        router.route().mock(side_effect=_answers("in-the-request", []))
+        _with_a_second_batch(Path(path)).live(_NAMES)
+
+
 def _run_until_killed(path: str, plugin: str, cut: str) -> None:
     """What the killed process runs."""
     with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
@@ -204,7 +227,7 @@ def _start_until_killed(path: str, start: int, run_id: str) -> None:
 
 def _killed(call: str) -> None:
     killed = subprocess.run(
-        [sys.executable, "-c", f"from {__name__} import _run_until_killed, _start_until_killed; {call}"],
+        [sys.executable, "-c", f"from {__name__} import _run_two_batches_until_killed, _run_until_killed, _start_until_killed; {call}"],
         cwd=Path(__file__).parents[3],
         capture_output=True,
         text=True,
@@ -337,6 +360,42 @@ def test_a_run_that_was_killed_and_resumed_replays_and_verifies(
             repeated = pipeline.last_run()
             assert repeated != run_id
             assert pipeline.failures(repeated) == failures
+
+
+def test_the_work_behind_a_batch_is_repeated_for_a_row_that_was_cut_before_it(tmp_path: Path) -> None:
+    """The row was taken up again before the batch. A repeating run that leaves out its request behind the batch is refused."""
+    _killed(f"_run_two_batches_until_killed({str(tmp_path)!r})")
+    pipeline = _with_a_second_batch(tmp_path)
+    run_id = pipeline.last_run()
+    _end_the_leases_of(pipeline, run_id)
+    fetch = WebScrapeTransform.process
+    known: list[TransformResult] = []
+
+    def remember(self: WebScrapeTransform, row: PipelineRow, ctx: TransformContext) -> TransformResult:
+        result = fetch(self, row, ctx)
+        if self._url_field == "next" and row["n"] == 1:
+            known.append(result)
+        return result
+
+    def leave_out(self: WebScrapeTransform, row: PipelineRow, ctx: TransformContext) -> TransformResult:
+        return known[-1] if self._url_field == "next" and row["n"] == 1 else fetch(self, row, ctx)
+
+    with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        router.route().mock(side_effect=_answer)
+        resumed = _resume(tmp_path, run_id)
+        assert resumed.exit_code == 0, resumed.output
+        assert _visits(pipeline, run_id, "fetch") == sorted([*_WHOLE, (1, 0, 0, "open", 0), (1, 1, 1, "completed", 1)])
+        # The first row was waiting at the second batch when the run was killed, so that batch gave it a new attempt.
+        assert _visits(pipeline, run_id, "again") == [(0, 1, 1, "completed", 1), (1, 0, 0, "completed", 1), (2, 0, 0, "completed", 1)]
+        pipeline.settings["replay_from"] = run_id
+        for repeat in (pipeline.replay, lambda: pipeline.verify(_NAMES)):
+            with patch.object(WebScrapeTransform, "process", remember):
+                _completed(repeat())
+            with patch.object(WebScrapeTransform, "process", leave_out):
+                refused = repeat()
+            assert refused.exit_code == 4, refused.output
+            assert "call verification incomplete: 1 unconsumed source calls" in refused.output
+        assert len(known) == 2
 
 
 def test_a_row_that_was_only_retried_is_repeated_with_its_retry(tmp_path: Path) -> None:

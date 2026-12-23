@@ -27,7 +27,7 @@ from elspeth.contracts import Call, CallStatus, CallType, FrameworkBugError
 from elspeth.contracts.audit import CallVerification, validate_approved_prompt_artifact_hash, validate_call_admission_outcome
 from elspeth.contracts.call_data import CallPayload, LLMCallResponse
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, WorkerMembershipToken
-from elspeth.contracts.enums import RunMode, RunStatus
+from elspeth.contracts.enums import NodeType, RunMode, RunStatus
 from elspeth.contracts.errors import AuditIntegrityError, RunLeadershipLostError, RunMembershipLostError, SchedulerLeaseLostError
 from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.payload_identity import PayloadAssociation, PayloadAuthorityError, PayloadLedgerError, PayloadRunMode
@@ -66,6 +66,7 @@ from elspeth.core.landscape.schema import (
     runs_table,
     token_lineage_frames_table,
     token_parents_table,
+    token_work_items_table,
     tokens_table,
 )
 from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
@@ -1854,12 +1855,22 @@ class CallAuditRepository:
         """The calls that a later start or claim of the run made again.
 
         For a row these are the calls of attempts whose claim lost the row. The
-        later claim began at the same node or before it, so it did the work
-        again, or it ended the row before it came to the node. A resumed run
-        also checks its services again, so an earlier check does not count once
-        a later start completed the same one.
+        later claim began at the same node, or it began before it and did that
+        piece of work again or ended the row on the way. A piece of work ends
+        where the row waits for others, and what follows begins at attempt 0
+        again: neither the node that waited nor the work behind it was lost
+        with a claim before it. A resumed run also checks its services again,
+        so an earlier check does not count once a later start completed the
+        same one.
         """
         later = node_states_table.alias("later")
+        # Another piece of work of the row, which began behind the later claim's node and not behind this one.
+        begun_between = exists().where(
+            token_work_items_table.c.run_id == later.c.run_id,
+            token_work_items_table.c.token_id == later.c.token_id,
+            token_work_items_table.c.step_index > later.c.step_index,
+            token_work_items_table.c.step_index <= node_states_table.c.step_index,
+        )
         checks = (
             select(calls_table.c.call_id)
             .join(operations_table, calls_table.c.operation_id == operations_table.c.operation_id)
@@ -1880,8 +1891,19 @@ class CallAuditRepository:
                     node_states_table.c.claim_first_attempt < later.c.claim_first_attempt,
                 ),
             )
+            .join(
+                nodes_table,
+                and_(nodes_table.c.node_id == node_states_table.c.node_id, nodes_table.c.run_id == node_states_table.c.run_id),
+            )
             .join(calls_table, calls_table.c.state_id == node_states_table.c.state_id)
-            .where(later.c.run_id == run_id, later.c.claim_first_attempt > 0)
+            .where(
+                later.c.run_id == run_id,
+                later.c.claim_first_attempt > 0,
+                or_(
+                    node_states_table.c.step_index == later.c.step_index,
+                    and_(nodes_table.c.node_type == NodeType.TRANSFORM.value, ~begun_between),
+                ),
+            )
             .union(checks)
         )
         return frozenset(row.call_id for row in rows)
