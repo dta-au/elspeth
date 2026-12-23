@@ -15,6 +15,7 @@ from typer.testing import CliRunner
 
 from elspeth.cli import app
 from elspeth.contracts.sink_effects import SinkEffectState
+from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.engine.executors.sink_effects import (
     SinkEffectCoordinator,
     SinkEffectExecutionRequest,
@@ -50,7 +51,7 @@ def setup() -> Iterator[RecorderSetup]:
         yield make_recorder_with_run(db=db)
 
 
-def _csv(tmp_path: Path, mode: str) -> _Output:
+def _csv(tmp_path: Path, mode: str, *, encoding: str = "utf-8") -> _Output:
     target, aside = tmp_path / "out.csv", tmp_path / "aside.csv"
     target.write_text("name\nold\n", encoding="utf-8")
 
@@ -59,7 +60,8 @@ def _csv(tmp_path: Path, mode: str) -> _Output:
         target.write_text("name\nother\n", encoding="utf-8")
 
     policy = "append_or_create" if mode == "append" else None
-    options = {"path": str(target), "mode": mode, "schema": {"mode": "observed"}, **({"collision_policy": policy} if policy else {})}
+    options = {"path": str(target), "mode": mode, "encoding": encoding, "schema": {"mode": "observed"}}
+    options |= {"collision_policy": policy} if policy else {}
     return _Output(
         {"name": "ann"},
         inject_write_failure(CSVSink(options)),
@@ -261,6 +263,94 @@ def test_a_later_write_of_a_replacing_output_is_never_planned_again(
         held = target.read_text(encoding="utf-8") if target.exists() else None
         assert held == found
         assert (held or "").split().count("bob") == bobs
+
+
+def test_a_target_that_changes_after_every_look_is_looked_at_twice_and_then_refused(setup: RecorderSetup, tmp_path: Path) -> None:
+    """One new look is the most, so another writer of the same file cannot keep the run busy. The next try goes on."""
+    target, output = tmp_path / "out.csv", _csv(tmp_path, "write")
+    request = _request(setup, output.sink.name, output.row, replacing_target=True)
+    looks = 0
+
+    def interfere(seam: SinkEffectExecutionSeam) -> None:
+        nonlocal looks
+        if seam is SinkEffectExecutionSeam.AFTER_PLAN_CAS:
+            looks += 1
+            target.unlink()
+            target.write_text(f"name\nother{looks}\n", encoding="utf-8")
+
+    token = setup.coordination_token
+    coordinator = SinkEffectCoordinator(factory=setup.factory, worker_id=token.worker_id, coordination_token=token, fault_hook=interfere)
+    with pytest.raises(SinkEffectUnknownError):
+        coordinator.execute(request, output.sink)
+    assert looks == 2
+    assert target.read_text(encoding="utf-8").split() == ["name", "other2"]
+
+    assert _execute(setup, output, request).effect.state is SinkEffectState.FINALIZED
+    assert target.read_text(encoding="utf-8").split() == ["name", "ann"]
+
+
+_EARLIER_ROWS = {"refused": "caf\u00e9", "written": "ann"}
+
+
+def _cut_behind(setup: RecorderSetup, output: _Output, earlier: tuple[str, ...]) -> SinkEffectExecutionRequest:
+    """Finalize one effect for each of ``earlier``, then plan the write of ``bob`` and cut the run there."""
+    before = None
+    for kind in earlier:
+        before = _request(setup, output.sink.name, {"name": _EARLIER_ROWS[kind]}, replacing_target=True, after=before)
+        effect = _execute(setup, output, before).effect
+        assert effect.state is SinkEffectState.FINALIZED
+        (member,) = setup.factory.execution.sink_effects.get_members(effect.effect_id)
+        assert member.prepared_disposition == ("diverted" if kind == "refused" else "accepted")
+    later = _request(setup, output.sink.name, {"name": "bob"}, replacing_target=True, after=before)
+    with pytest.raises(SinkEffectInjectedFault):
+        _execute(setup, output, later, cut=SinkEffectExecutionSeam.AFTER_PLAN_CAS)
+    effects = setup.factory.execution.sink_effects.get_effects_for_run(setup.run_id)
+    assert [effect.predecessor_effect_id for effect in effects] == [None, *(effect.effect_id for effect in effects[:-1])]
+    return later
+
+
+@pytest.mark.parametrize("found", ["name\nother\n", None], ids=["other_rows", "gone"])
+@pytest.mark.parametrize("earlier", [("refused",), ("refused", "refused")], ids="-".join)
+def test_a_write_behind_refused_rows_only_is_planned_again(
+    setup: RecorderSetup, tmp_path: Path, earlier: tuple[str, ...], found: str | None
+) -> None:
+    """Refused rows left the target as it was, so this is the first write to it."""
+    target, output = tmp_path / "out.csv", _csv(tmp_path, "write", encoding="ascii")
+    later = _cut_behind(setup, output, earlier)
+    target.unlink()
+    if found is not None:
+        target.write_text(found, encoding="utf-8")
+
+    for _ in range(2):
+        assert _execute(setup, output, later).effect.state is SinkEffectState.FINALIZED
+        assert target.read_text(encoding="utf-8").split() == ["name", "bob"]
+
+
+@pytest.mark.parametrize("found", ["name\nother\n", None], ids=["other_rows", "gone"])
+@pytest.mark.parametrize("asked", ["coordinator", "repository"])
+@pytest.mark.parametrize(
+    "earlier",
+    [("written",), ("refused", "written"), ("written", "refused"), ("refused", "written", "refused")],
+    ids="-".join,
+)
+def test_a_write_behind_a_written_one_is_never_planned_again(
+    setup: RecorderSetup, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, earlier: tuple[str, ...], asked: str, found: str | None
+) -> None:
+    """Wherever the refused rows of the output stand. The coordinator does not ask, and the repository refuses."""
+    target, output = tmp_path / "out.csv", _csv(tmp_path, "write", encoding="ascii")
+    later = _cut_behind(setup, output, earlier)
+    target.unlink()
+    if found is not None:
+        target.write_text(found, encoding="utf-8")
+    refusal: tuple[type[Exception], str] = (SinkEffectUnknownError, "refusing to commit")
+    if asked == "repository":
+        monkeypatch.setattr(SinkEffectCoordinator, "_needs_new_plan", lambda *_args: True)
+        refusal = (LandscapeRecordError, "only the first pipeline write of a chain")
+
+    for _ in range(2):
+        with pytest.raises(refusal[0], match=refusal[1]):
+            _execute(setup, output, later)
+        assert (target.read_text(encoding="utf-8") if target.exists() else None) == found
 
 
 def test_an_empty_ledger_after_a_lost_one_does_not_write_the_rows_again(tmp_path: Path) -> None:

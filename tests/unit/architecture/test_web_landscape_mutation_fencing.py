@@ -11032,9 +11032,10 @@ _reserve_SINK_OWNER_DIGESTS = {
     "RecorderFactory": "d352f6b584213b95e54b12b9648fad48d4d78ce3e1c11854a33691a1b6afabd9",
     # Reviewed: get_group_member_keys reads the same rows and checks each stored key's type. No sink effect use changed.
     "ExecutionRepository": "a5e7528d7a50255a2c4745f4a05fc8e912b7e50a48114bd84e621107652fad20",
-    "SinkEffectRepository": "11a27c6b8b74d75795ae2663e988b4c1494598d90c900427515c62d3680c020e",
+    # Reviewed: published_before reads the effects before one and their artifacts, and writes nothing.
+    "SinkEffectRepository": "2396ab1a2a96b95aebfbbf57ce6ba783bff1d8e251fbd0571377006707ae0d11",
     "SinkEffectReservation": "55f27e596bdd31da5dd223fc356abe780df025512eb734556e071b404a59e61b",
-    "SinkEffectCoordinator": "2a27ff703e4743f6c56312e935caeed0d80f1d4ef6ccc69369f19678207e8ed0",
+    "SinkEffectCoordinator": "7913076b2c756f071f11d2aed457e2d7ccd764ecf0bcb7f5ef74d49e94a3d6e9",
 }
 # Every member the coordinator keeps, with the value its constructor gives it.
 _reserve_SINK_COORDINATOR_MEMBERS = (
@@ -11178,7 +11179,7 @@ _reserve_SINK_COORDINATOR_USES = {
     "_prepared_partition": ("self._effects.get_members()",),
     "_context": ("self._factory.execution.get_operations_for_run()", "self._factory.run_lifecycle.get_run()"),
     "_require_predecessor": ("self._effects.get_effect()",),
-    "_predecessor_descriptor": ("self._effects.get_effect()", "self._factory.execution.get_artifacts()"),
+    "_predecessor_descriptor": ("self._effects.published_before()",),
     "_load_finalized": ("self._factory.execution.get_artifacts()",),
     "_require_effect": ("self._effects.get_effect()",),
 }

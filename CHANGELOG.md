@@ -686,7 +686,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - A resumed run replaces the earlier file of a `mode: write` output also when
   that file was changed, removed or put back after the run was cut. It no longer
   refuses, and it no longer reports rows as written when an earlier file with
-  the same content was removed.
+  the same content was removed. This also holds when the output had refused
+  rows that the source rejected before that write.
 - A payload that a run stored and never recorded, as a retried call leaves
   one, is registered when the run ends, so retention removes it with the
   run's other payloads.

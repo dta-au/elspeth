@@ -42,9 +42,9 @@ from elspeth.core.landscape.execution import sink_effect_lifecycle
 from elspeth.core.landscape.execution.sink_effect_attempt_results import encode_sink_effect_returned_result
 from elspeth.core.landscape.execution.sink_effect_finalization import SinkEffectFinalizationMember
 from elspeth.core.landscape.execution.sink_effect_identity import compute_pipeline_effect_identity, resolve_sink_effect_members
-from elspeth.core.landscape.execution.sink_effect_lifecycle import SinkEffectAttemptRequest, SinkEffectAttemptResult
+from elspeth.core.landscape.execution.sink_effect_lifecycle import SinkEffectAttemptRequest, SinkEffectAttemptResult, _plan_json
 from elspeth.core.landscape.factory import RecorderFactory
-from elspeth.core.landscape.schema import node_states_table, sink_effect_attempts_table, sink_effects_table
+from elspeth.core.landscape.schema import artifacts_table, node_states_table, sink_effect_attempts_table, sink_effects_table
 from elspeth.engine.clock import MockClock
 from elspeth.engine.executors.sink_effects import (
     SinkEffectCoordinator,
@@ -1230,17 +1230,14 @@ def test_every_predecessor_walk_ends_at_a_repeated_effect(monkeypatch: pytest.Mo
                 coordinator._target_snapshot_members(last, (), known_members={})
             else:
                 # This walk ends at the last effect that wrote to its target, so none of them did.
-                artifacts = [
-                    replace(item, publication_performed=False, publication_evidence_kind="virtual")
-                    for item in factory.execution.get_artifacts(run_id)
-                ]
-                monkeypatch.setattr(factory.execution, "get_artifacts", lambda *_args, **_kwargs: artifacts)
                 plan = replace(
                     coordinator._load_plan(last),
                     descriptor_mode=SinkEffectDescriptorMode.NO_PUBLICATION,
                     safe_evidence={"publication_kind": "virtual"},
                 )
-                monkeypatch.setattr(coordinator, "_load_plan", lambda _effect: plan)
+                with db.engine.begin() as connection:
+                    connection.execute(update(artifacts_table).values(publication_performed=False, publication_evidence_kind="virtual"))
+                    connection.execute(update(sink_effects_table).values(plan_json=_plan_json(plan)))
                 coordinator._predecessor_descriptor(last)
     finally:
         db.close()

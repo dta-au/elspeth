@@ -8,6 +8,7 @@ from contextlib import closing
 from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import patch
 
 import httpx
@@ -80,7 +81,7 @@ def _request(
 ) -> SinkEffectExecutionRequest:
     """The write of one row, for the first row of a new output or for the next row of the output of ``after``."""
     factory = setup.factory
-    index = 0 if after is None else 1
+    index = 0 if after is None else cast(SinkEffectPipelineMembersInput, after.effect_input).members[0].ingest_sequence + 1
     sink_id = (
         after.reservation.sink_node_id
         if after is not None

@@ -10,6 +10,7 @@ from sqlalchemy import select
 
 from elspeth.contracts.audit import SinkEffect, SinkEffectAttempt, SinkEffectMemberRecord, SinkEffectStream
 from elspeth.contracts.coordination import CoordinationToken
+from elspeth.contracts.results import ArtifactDescriptor
 from elspeth.contracts.sink_effect_timing import MemberCallTiming
 from elspeth.contracts.sink_effects import (
     SinkEffectAttemptRefusal,
@@ -194,6 +195,10 @@ class SinkEffectRepository:
 
     def reopen_plan(self, effect_id: str, *, lease: SinkEffectLease, coordination_token: CoordinationToken) -> SinkEffect:
         return self._lifecycle.reopen_plan(effect_id, lease=lease, coordination_token=coordination_token)
+
+    def published_before(self, effect_id: str, *, predecessor_effect_id: str | None) -> ArtifactDescriptor | None:
+        """Return what the latest earlier effect that published left at the target; None if none of them did."""
+        return self._lifecycle.published_before(effect_id, predecessor_effect_id=predecessor_effect_id)
 
     def takeover_expired(
         self,
