@@ -8,13 +8,16 @@ from types import MappingProxyType
 
 from sqlalchemy import select
 
+from elspeth.contracts.audit import SinkEffectAttempt
 from elspeth.contracts.export_records import (
     SinkEffectAttemptExportRecord,
     SinkEffectExportRecord,
     SinkEffectMemberExportRecord,
 )
 from elspeth.contracts.freeze import freeze_fields
+from elspeth.contracts.sink_effects import SinkEffectAttemptState, SinkEffectReconcileKind, SinkEffectReconcileResult
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.execution.sink_effect_attempt_results import decode_sink_effect_returned_result
 from elspeth.core.landscape.export_mappers import (
     sink_effect_attempt_to_export_record,
     sink_effect_member_to_export_record,
@@ -67,9 +70,10 @@ def load_sink_effect_recovery_history(db: LandscapeDB, effect_id: str) -> SinkEf
         member_progress[state] += 1
     response_lost_attempts = sum(attempt.state.value == "response_lost" for attempt in attempts)
 
-    if effect.reconcile_kind is not None and effect.reconcile_kind.value == "unknown":
+    if attempts and _ended_unknown(attempts[-1]):
         guidance = (
-            "Do not retry publication speculatively. Inspect the target out of band, then reconcile only with exact descriptor evidence."
+            "Do not retry publication speculatively. A resume does not ask the target again. Compare the target with the run's rows, "
+            "then start a new run to finish the work; it writes its rows again."
         )
     elif response_lost_attempts or effect.state.value == "in_flight":
         guidance = (
@@ -90,6 +94,14 @@ def load_sink_effect_recovery_history(db: LandscapeDB, effect_id: str) -> SinkEf
         response_lost_attempts=response_lost_attempts,
         operator_guidance=guidance,
     )
+
+
+def _ended_unknown(attempt: SinkEffectAttempt) -> bool:
+    """An UNKNOWN verdict stops the effect, so it is the last attempt of a blocked one."""
+    if attempt.state is not SinkEffectAttemptState.RETURNED or attempt.evidence_json is None:
+        return False
+    result = decode_sink_effect_returned_result(attempt.action, attempt.evidence_json)
+    return type(result) is SinkEffectReconcileResult and result.kind is SinkEffectReconcileKind.UNKNOWN
 
 
 __all__ = ["SinkEffectRecoveryHistory", "load_sink_effect_recovery_history"]

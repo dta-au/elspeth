@@ -46,6 +46,7 @@ from elspeth.contracts.errors import (
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.payload_identity import PayloadLedgerError
 from elspeth.contracts.preflight import PreflightResult
+from elspeth.contracts.sink_effects import SinkEffectTargetUnavailableError
 from elspeth.contracts.transform_failures import TransformFailureSummary
 from elspeth.contracts.types import AggregationName
 from elspeth.contracts.url import SQLiteFilenameError, require_sqlite_filename
@@ -1496,6 +1497,9 @@ def run(
     except WriteLockHeldError as e:
         _emit_write_lock_held(e, output_format)
         raise typer.Exit(1) from e
+    except SinkEffectTargetUnavailableError as e:
+        _emit_output_unavailable(e, run_id, output_format)
+        raise typer.Exit(1) from e
     except SchemaCompatibilityError as e:
         _emit_schema_compatibility_error(e, output_format, operation="pipeline execution")
         raise typer.Exit(1) from None
@@ -1987,6 +1991,7 @@ def _orchestrator_context(
         sink_effect_admission=sink_effect_admission,
         sink_effect_bindings=execution_sink_bindings_for_runtime(config, plugins.sink_effect_bindings),
         escalation_fixpoint_bound=graph.escalation_fixpoint_bound,
+        max_expand_group_width=config.max_expand_group_width,
     )
 
     # EventBus + formatters. Programmatic dependency execution uses the
@@ -3698,6 +3703,21 @@ class _WriteLockHeldEvent(TypedDict):
     guidance: str
 
 
+def _emit_output_unavailable(error: SinkEffectTargetUnavailableError, run_id: str, output_format: str) -> None:
+    """Say that an output gave no answer; the run stays resumable."""
+    if output_format == "json":
+        event = {
+            "event": "output_unavailable",
+            "run_id": run_id,
+            "plugin": error.plugin_name,
+            "cause": error.cause_type,
+            "message": str(error),
+        }
+        typer.echo(json.dumps(event), err=True)
+    else:
+        typer.echo(f"Run {run_id}: {error}", err=True)
+
+
 def _emit_write_lock_held(error: WriteLockHeldError, output_format: str) -> None:
     """Present registration candidates to the authorized local CLI operator.
 
@@ -4166,6 +4186,9 @@ def resume(
             raise typer.Exit(3)  # noqa: B904 — eviction is an interrupted-style exit
         except WriteLockHeldError as e:
             _emit_write_lock_held(e, output_format)
+            raise typer.Exit(1) from e
+        except SinkEffectTargetUnavailableError as e:
+            _emit_output_unavailable(e, run_id, output_format)
             raise typer.Exit(1) from e
         except contract_errors.TIER_1_ERRORS as e:
             # Tier 1 violations and framework bugs MUST be clearly distinguishable
@@ -4974,6 +4997,7 @@ def join(
             sink_effect_admission=sink_effect_admission,
             sink_effect_bindings=execution_sink_bindings,
             escalation_fixpoint_bound=execution_graph.escalation_fixpoint_bound,
+            max_expand_group_width=settings_config.max_expand_group_width,
         )
 
         import threading

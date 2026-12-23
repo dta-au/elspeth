@@ -781,7 +781,9 @@ def test_commit_publishes_once_and_exact_existing_converges(tmp_path: Path) -> N
     assert result.diverted_ordinals == ()
     assert target.is_dir()
     assert not stage.exists()
-    assert bundle_effects.reconcile_audit_export_bundle(plan).kind is SinkEffectReconcileKind.APPLIED_WITH_EXACT_DESCRIPTOR
+    assert (
+        bundle_effects.reconcile_audit_export_bundle(plan, plugin_name="csv").kind is SinkEffectReconcileKind.APPLIED_WITH_EXACT_DESCRIPTOR
+    )
 
 
 @pytest.mark.parametrize(
@@ -810,7 +812,7 @@ def test_each_crash_seam_reconciles_closed(
     monkeypatch.setattr(bundle_effects, seam, crash)
     with pytest.raises(InjectedCrash):
         bundle_effects.commit_audit_export_bundle(plan)
-    assert bundle_effects.reconcile_audit_export_bundle(plan).kind is expected
+    assert bundle_effects.reconcile_audit_export_bundle(plan, plugin_name="csv").kind is expected
 
 
 @pytest.mark.parametrize("seam", ["_before_rename", "_after_rename_before_bundle_fsync"])
@@ -836,7 +838,7 @@ def test_commit_parent_replacement_cannot_redirect_publication(
         bundle_effects.commit_audit_export_bundle(plan)
 
     assert not (victim / "audit").exists()
-    assert bundle_effects.reconcile_audit_export_bundle(plan).kind is SinkEffectReconcileKind.UNKNOWN
+    assert bundle_effects.reconcile_audit_export_bundle(plan, plugin_name="csv").kind is SinkEffectReconcileKind.UNKNOWN
 
 
 @pytest.mark.parametrize("mutation", ["extra", "missing", "changed_manifest", "symlink", "case_alias"])
@@ -858,7 +860,7 @@ def test_divergent_existing_tree_is_unknown_and_never_replaced(tmp_path: Path, m
 
     with pytest.raises(bundle_effects.AuditExportBundleCollisionError):
         bundle_effects.commit_audit_export_bundle(plan)
-    assert bundle_effects.reconcile_audit_export_bundle(plan).kind is SinkEffectReconcileKind.UNKNOWN
+    assert bundle_effects.reconcile_audit_export_bundle(plan, plugin_name="csv").kind is SinkEffectReconcileKind.UNKNOWN
 
 
 def test_reordered_durable_manifest_is_tier_one_corruption(tmp_path: Path) -> None:
@@ -868,7 +870,7 @@ def test_reordered_durable_manifest_is_tier_one_corruption(tmp_path: Path) -> No
     tampered = replace(plan, safe_evidence=changed)
 
     with pytest.raises(bundle_effects.AuditExportBundlePreconditionError):
-        bundle_effects.reconcile_audit_export_bundle(tampered)
+        bundle_effects.reconcile_audit_export_bundle(tampered, plugin_name="csv")
 
 
 @pytest.mark.parametrize(

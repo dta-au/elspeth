@@ -229,6 +229,31 @@ class RepositoryRunStartPermitAuthority:
         return RepositoryRunStartPermitAuthority._record(row)
 
     @staticmethod
+    def verify_for_recovery(connection_token: str, *, run_id: str, cancel_requested: bool) -> None:
+        """Read the permit that recovery is about to decide on, inside its fenced transaction."""
+        row = (
+            _resolve_mutation_connection(connection_token)
+            .execute(select(run_start_permits_table).where(run_start_permits_table.c.run_id == run_id))
+            .one_or_none()
+        )
+        RepositoryRunStartPermitAuthority.verify_row(row, cancel_requested=cancel_requested)
+
+    @staticmethod
+    def verify_row(row: Row[Any] | None, *, cancel_requested: bool) -> None:
+        """Check the stored permit of a run that recovery decides on; nothing is decided or written.
+
+        Admission stores a run and its permit in one transaction, and a cancel
+        settles a pending permit in the transaction that records the cancel. So
+        no crash leaves a run without its permit, or a cancelled run with a
+        pending one.
+        """
+        if row is None:
+            raise AuditIntegrityError("Admitted run has no start permit")
+        if cancel_requested and row.start_state == "pending":
+            raise AuditIntegrityError("Cancelled pending permit was not settled by cancellation authority")
+        RepositoryRunStartPermitAuthority._record(row)
+
+    @staticmethod
     def _record(row: Row[Any]) -> RunStartPermitRecord:
         decision = (
             ChargeableAdmissionDecision.model_validate_json(json.dumps(row.admission_decision), strict=True)

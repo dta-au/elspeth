@@ -31,7 +31,7 @@ from elspeth.core.security.web import (
     validate_url_for_ssrf,
 )
 from elspeth.core.url_validation import parse_credential_url_components
-from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_headers, fingerprint_url
+from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_headers, fingerprint_url, safe_http_error_text
 from elspeth.plugins.infrastructure.clients.http import HTTPResponseBodyRefused, ResponseParse
 from elspeth.plugins.infrastructure.clients.response_text import ResponseAdmissionError, decode_response_text, parse_response_json
 from elspeth.plugins.infrastructure.clients.retrieval.base import RetrievalError, RetrievalNotSentError
@@ -95,6 +95,11 @@ def _search_results(response: Mapping[str, object]) -> list[object]:
             f"Azure AI Search response 'value' must be an array, got {type(results).__name__}", reason=MalformedResponseReason.SEARCH_SHAPE
         )
     return results
+
+
+# azure-identity asks the managed identity endpoint up to six times, each with
+# 2 s to connect and azure-core's 300 s to read, and pauses 75 s in all.
+LONGEST_TOKEN_REQUEST_SECONDS = 6 * (2 + 300) + 75
 
 
 class _ManagedIdentityCredential(Protocol):
@@ -569,10 +574,13 @@ class AzureSearchProvider:
         except (RetrievalError, InterruptedError):
             # Cancellation is an OSError subclass. Keep it visible to the engine's shutdown path.
             raise
+        except SSRFBlockedError as exc:
+            # The answer has a redirect target which the client refuses, although it does not follow it.
+            raise RetrievalError(f"Azure AI Search answer refused: {exc}", retryable=False) from exc
         except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc:
-            raise RetrievalError(f"Search request failed: {exc}", retryable=True) from exc
+            raise RetrievalError(f"Search request failed: {safe_http_error_text(str(exc))}", retryable=True) from exc
         except httpx.HTTPError as exc:
-            raise RetrievalError(f"HTTP error during search: {exc}", retryable=True) from exc
+            raise RetrievalError(f"HTTP error during search: {safe_http_error_text(str(exc))}", retryable=True) from exc
         except (ConnectionError, TimeoutError, OSError) as exc:
             raise RetrievalError(f"Search request failed: {exc}", retryable=True) from exc
 
@@ -780,10 +788,12 @@ class AzureSearchProvider:
             )
         except HTTPResponseBodyRefused as exc:
             raise RetrievalError(str(exc), retryable=False, status_code=exc.response_payload.status_code) from exc
+        except SSRFBlockedError as exc:
+            raise RetrievalError(f"Azure AI Search readiness answer refused: {exc}", retryable=False) from exc
         except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc:
-            raise RetrievalError(f"Readiness probe failed: {exc}", retryable=True) from exc
+            raise RetrievalError(f"Readiness probe failed: {safe_http_error_text(str(exc))}", retryable=True) from exc
         except httpx.HTTPError as exc:
-            raise RetrievalError(f"HTTP error during readiness probe: {exc}", retryable=True) from exc
+            raise RetrievalError(f"HTTP error during readiness probe: {safe_http_error_text(str(exc))}", retryable=True) from exc
         finally:
             client.close()
 

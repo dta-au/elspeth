@@ -23,6 +23,7 @@ from elspeth.contracts.sink_effects import (
     RestagingSinkEffectCapability,
     RestrictedSinkEffectContext,
     SinkEffectAttemptAction,
+    SinkEffectAttemptState,
     SinkEffectCommitResult,
     SinkEffectDescriptorMode,
     SinkEffectInspection,
@@ -1953,7 +1954,7 @@ def test_retry_consumes_returned_commit_without_another_reconcile(
 
 
 @pytest.mark.parametrize("takeover", (False, True))
-def test_retry_consumes_returned_reconcile_before_commit(takeover: bool) -> None:
+def test_a_retry_looks_again_when_the_earlier_look_found_nothing_applied(takeover: bool) -> None:
     db = make_landscape_db()
     try:
         factory = make_factory(db)
@@ -2033,7 +2034,19 @@ def test_retry_consumes_returned_reconcile_before_commit(takeover: bool) -> None
             coordination_token=leader_token_for(db, run_id),
         ).execute(request, sink)
 
-        assert sink.reconcile_calls == 0
+        # Only "applied" stays true. The target can have changed since any other answer.
+        assert sink.reconcile_calls == 1
+        attempts = [
+            row
+            for row in factory.execution.sink_effects.get_attempts(reserved.effect_id)
+            if row.action in (SinkEffectAttemptAction.RECONCILE, SinkEffectAttemptAction.COMMIT)
+        ]
+        assert [(row.action, row.state) for row in attempts] == [
+            (SinkEffectAttemptAction.RECONCILE, SinkEffectAttemptState.RETURNED),
+            (SinkEffectAttemptAction.RECONCILE, SinkEffectAttemptState.RETURNED),
+            (SinkEffectAttemptAction.COMMIT, SinkEffectAttemptState.RETURNED),
+        ]
+        assert attempts[0].attempt_id == attempt.attempt_id
         assert sink.commit_calls == 1
         assert target.published_rows == [[{"ordinal": 0}]]
     finally:

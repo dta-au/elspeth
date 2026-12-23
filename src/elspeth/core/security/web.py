@@ -491,6 +491,23 @@ def parse_http_origin(origin: str) -> HTTPOrigin:
     return parsed.scheme.lower(), hostname.lower(), port or (443 if parsed.scheme.lower() == "https" else 80)
 
 
+_LONGEST_IP = ":".join(["ffff"] * 8)
+
+
+def _require_representable(url: str, pinned_url: str) -> None:
+    """Refuse an address which HTTPX cannot represent, for example one that is too long.
+
+    HTTPX raises ``InvalidURL`` for it, which is no transport error. A request
+    is sent to the IP address, so its path has to fit behind the longest one.
+    The check must not depend on the resolved address: replay resolves no name.
+    """
+    try:
+        httpx.URL(url)
+        httpx.URL(pinned_url)
+    except (httpx.InvalidURL, UnicodeError):
+        raise SSRFBlockedError(f"Malformed URL; {_safe_unparsed_url_diagnostic(url)}.", kind="malformed_url") from None
+
+
 def parse_http_target(source: str | UriReference) -> HttpTarget:
     """Perform all input-dependent checks before payload or environment access."""
     if isinstance(source, UriReference):
@@ -516,6 +533,7 @@ def parse_http_target(source: str | UriReference) -> HttpTarget:
         path += "?" + parsed.query
     if parsed.fragment:
         path += "#" + parsed.fragment
+    _require_representable(url, f"{scheme}://[{_LONGEST_IP}]:{port}{path}")
     return HttpTarget(url, scheme, hostname, port, path, host if port == default else f"{host}:{port}", "%" in parsed.netloc)
 
 

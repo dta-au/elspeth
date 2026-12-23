@@ -19,7 +19,7 @@ from functools import partial
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import and_, bindparam, func, select
+from sqlalchemy import CompoundSelect, and_, bindparam, func, select, union_all
 from sqlalchemy.engine import Connection, RowMapping
 
 from elspeth.contracts import AggregationParentDisposition, CoalesceParentCompletion, CommittedChild, CommittedCollect, Row, Token
@@ -58,7 +58,7 @@ from elspeth.core.landscape.reproducibility import _REPLAY_ONLY_DETERMINISM, _va
 from elspeth.core.landscape.run_coordination_repository import (
     fenced_leader_transaction,
     fenced_member_transaction,
-    verify_and_extend_leader_fence,
+    require_leader_fence_on,
 )
 from elspeth.core.landscape.schema import (
     batch_members_table,
@@ -222,6 +222,19 @@ def _expected_child_frames(
     return (*parent_path, LineageFrame(kind=kind, group_id=group_id, member_key=member_key))
 
 
+def _committed_release_ids(*, run_id: str, representative_token_id: str, closed_group_id: str) -> CompoundSelect[tuple[str]]:
+    """The ids of the releases that this representative opened or that closed this group.
+
+    Each condition finds its groups in an index of its own. Joined by OR,
+    SQLite would visit every group of the run for each release.
+    """
+    groups = group_records_table.c
+    in_run = select(groups.group_id).where(groups.run_id == run_id)
+    return union_all(
+        in_run.where(groups.opener_token_id == representative_token_id), in_run.where(groups.closes_group_id == closed_group_id)
+    )
+
+
 def is_release_group(conn: Connection, *, run_id: str, group_id: str) -> bool:
     """THE release-group predicate (META-38), defined once, read from the durable fact.
 
@@ -284,6 +297,8 @@ class RowTokenRepository:
         self._payload_store = payload_store
         self._outcomes = outcomes
         self._node_states = node_states
+        # The run whose source nodes were last asked for, and whether each needs its row payloads for a replay.
+        self._critical_sources: tuple[str, dict[str, bool]] = ("", {})
 
     def _load_lineage_frames(self, conn: Connection, *, token_id: str, run_id: str) -> tuple[LineageFrame, ...]:
         """Verify the token's durable mint path inside the current transaction."""
@@ -457,7 +472,17 @@ class RowTokenRepository:
         return store
 
     def _critical_for_source(self, run_id: str, *, row_id: str, source_node_id: str | None = None) -> bool:
-        """Apply the same source-node determinism rule as the reproducibility grade."""
+        """Apply the same source-node determinism rule as the reproducibility grade.
+
+        A node's determinism is written at its registration and never changed,
+        so one read for a named source node serves all its rows.
+        """
+        known_run, known = self._critical_sources
+        if known_run != run_id:
+            known = {}
+            self._critical_sources = (run_id, known)
+        if source_node_id is not None and source_node_id in known:
+            return known[source_node_id]
         query = select(nodes_table.c.determinism).where(nodes_table.c.run_id == run_id)
         if source_node_id is None:
             query = query.join_from(
@@ -470,7 +495,10 @@ class RowTokenRepository:
         node = self._ops.execute_fetchone(query)
         if node is None:
             raise AuditIntegrityError(f"Missing source node for row {row_id!r} in run {run_id!r}")
-        return _validate_node_determinism_values((node.determinism,), run_id=run_id)[0] in _REPLAY_ONLY_DETERMINISM
+        critical = _validate_node_determinism_values((node.determinism,), run_id=run_id)[0] in _REPLAY_ONLY_DETERMINISM
+        if source_node_id is not None:
+            known[source_node_id] = critical
+        return critical
 
     def _prepare_outputs(
         self,
@@ -709,7 +737,7 @@ class RowTokenRepository:
         """
         if not isinstance(coordination_token, CoordinationToken):
             raise TypeError("insert_row_with_token_on requires a CoordinationToken")
-        verify_and_extend_leader_fence(
+        require_leader_fence_on(
             conn, token=coordination_token, window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, verb="insert_row_with_token_on"
         )
         run_id = coordination_token.run_id
@@ -2232,9 +2260,9 @@ class RowTokenRepository:
         if run_id != coordination_token.run_id:
             raise AuditIntegrityError("collect_tokens: members do not belong to the authority's run")
         groups = group_records_table.c
+        found = _committed_release_ids(run_id=run_id, representative_token_id=representative.token_id, closed_group_id=group_id)
         release = select(groups.group_id, groups.member_count, groups.opener_token_id, groups.closes_group_id, groups.kind).where(
-            groups.run_id == run_id,
-            (groups.opener_token_id == representative.token_id) | (groups.closes_group_id == group_id),
+            groups.run_id == run_id, groups.group_id.in_(found)
         )
         store = self._run_store(run_id, leader=coordination_token)
         replay = self._ops.execute_fetchone(release) is not None

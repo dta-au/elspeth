@@ -634,6 +634,7 @@ scope, for the same reason its method name is not its owner (A6).
 | 75 | `reserve` | SinkEffectRepository | LEADER | `CoordinationToken` | leader epoch CAS | no authority fence of any kind today (ordering CAS only) |
 | 76 | `claim_preparation` | SinkEffectRepository | LEADER | `CoordinationToken` | leader epoch CAS |  |
 | 77 | `complete_plan` | SinkEffectRepository | LEADER | `CoordinationToken` | leader epoch CAS | the ONLY sink-effect verb with the lease in SQL |
+| 77a | `reopen_plan` | SinkEffectRepository | LEADER | `CoordinationToken` | leader epoch CAS | added 0.8.21: a first write whose target changed before the swap is planned again |
 | 78 | `acquire_lease` | SinkEffectRepository | LEADER | `CoordinationToken` | leader epoch CAS | no rowcount check |
 | 79 | `heartbeat_lease` | SinkEffectRepository | LEADER | `CoordinationToken` | leader epoch CAS | OWNER-KEYED: the scheduler verb is CLAIM; `SinkEffectRepository.heartbeat_lease` is LEADER |
 | 80 | `takeover_expired` | SinkEffectRepository | LEADER | `CoordinationToken` | leader epoch CAS | no rowcount check |

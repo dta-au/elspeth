@@ -498,3 +498,67 @@ def test_replacing_successor_cannot_prepare_before_predecessor_finalization(db_f
     with pytest.raises(LandscapeRecordError, match="predecessor must be finalized"):
         repo.claim_preparation(successor.effect_id, owner="worker-a", ttl=timedelta(seconds=30), coordination_token=token)
     assert _durable_state(db) == before
+
+
+def _unknown():
+    return SinkEffectReconcileResult.unknown(evidence={"target": "changed"})
+
+
+def _reconciled(factory, effect, lease):
+    attempt = _attempt(factory, effect, lease, action=SinkEffectAttemptAction.RECONCILE, member_ordinal=None)
+    _return(factory, effect, attempt, _unknown())
+
+
+def test_a_reopened_plan_leaves_a_reserved_effect_and_every_attempt(db_factory):
+    _db, factory = db_factory
+    effect, _members, lease = _prepared(factory, count=2)
+    repo = factory.execution.sink_effects
+    token = leader_coordination_token(factory, effect.run_id)
+    _reconciled(factory, effect, lease)
+    attempts = repo.get_attempts(effect.effect_id)
+
+    reopened = repo.reopen_plan(effect.effect_id, lease=lease, coordination_token=token)
+
+    assert (reopened.state, reopened.plan_json, reopened.plan_hash, reopened.target_json) == (SinkEffectState.RESERVED, None, None, "{}")
+    assert (reopened.lease_owner, reopened.generation) == (lease.owner, lease.generation)
+    assert [(m.prepared_disposition, m.reason_hash, m.member_state) for m in repo.get_members(effect.effect_id)] == [(None, None, None)] * 2
+    assert repo.get_attempts(effect.effect_id) == attempts
+    # The same worker prepares again, under the next generation.
+    claim = _claim(factory, effect.effect_id, run_id=effect.run_id, owner=lease.owner)
+    assert claim.generation == lease.generation + 1
+    planned = repo.complete_plan(effect.effect_id, _plan(effect.effect_id, plan_hash="b" * 64), claim=claim, coordination_token=token)
+    assert (planned.state, planned.plan_hash) == (SinkEffectState.PREPARED, "b" * 64)
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ("no_reconciliation", "requires a reconciliation"),
+        ("open_commit", "open or returned commit"),
+        ("returned_commit", "open or returned commit"),
+        ("other_owner", "owning execution lease"),
+        ("taken_over", "owning execution lease"),
+    ],
+)
+def test_a_plan_is_not_reopened_without_proof_and_authority(db_factory, change, message):
+    db, factory = db_factory
+    effect, _members, lease = _prepared(factory, count=1)
+    repo = factory.execution.sink_effects
+    token = leader_coordination_token(factory, effect.run_id)
+    if change != "no_reconciliation":
+        _reconciled(factory, effect, lease)
+    if change in {"open_commit", "returned_commit"}:
+        attempt = _attempt(factory, effect, lease, member_ordinal=None)
+        if change == "returned_commit":
+            _return(factory, effect, attempt, _commit_result())
+    elif change == "other_owner":
+        lease = replace(lease, owner="somebody-else")
+    elif change == "taken_over":
+        expire_sink_effect_lease(db.engine, effect.effect_id)
+        repo.takeover_expired(effect.effect_id, owner="new-worker", ttl=timedelta(seconds=30), coordination_token=token)
+    before = _durable_state(db)
+
+    with pytest.raises(LandscapeRecordError, match=message):
+        repo.reopen_plan(effect.effect_id, lease=lease, coordination_token=token)
+
+    assert _durable_state(db) == before

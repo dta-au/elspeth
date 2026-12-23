@@ -188,12 +188,14 @@ class SinkPayloads:
         writer = _writer(db, store, token)
         if writer is None:
             return None
-        holds: dict[str, JournalHold] = {}
-        for member in request.members:
-            digest = member.payload_hash
-            if digest not in holds:
-                supplied = () if digest in existing else (canonical_json(deep_thaw(member.row)).encode("utf-8"),)
-                holds[digest] = writer.journal_hold(refs=(digest,), supplied=supplied)
+        rows = {member.payload_hash: member.row for member in request.members}
+        holds = {digest: writer.journal_hold(refs=(digest,)) for digest in rows if digest in existing}
+        holds.update(
+            writer.journal_holds(
+                (digest for digest in rows if digest not in existing),
+                lambda digest: canonical_json(deep_thaw(rows[digest])).encode("utf-8"),
+            )
+        )
         return cls(writer, holds)
 
     def publish_on(self, conn: Connection, members: Sequence[SinkMemberPayload], *, prior: bool) -> None:

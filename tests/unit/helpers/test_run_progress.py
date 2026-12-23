@@ -23,7 +23,12 @@ def test_payload_preparation_advances_only_the_owning_run(tmp_path: Path) -> Non
         with db.engine.connect() as conn:
             before = landscape_work_counts(conn, "writing")
             other = landscape_work_counts(conn, "other")
+        # Files held for a sink write are recorded with that write, so the hold alone shows nothing yet.
         writer.journal_hold(refs=(), supplied=(b"one sink member",))
+        with db.engine.connect() as conn:
+            assert landscape_work_counts(conn, "writing") == before
+        # A payload that is claimed and sealed ahead of any row, as a replay takes them over, does show.
+        writer._ledger.acquire(b"one payload taken over", deadline=writer._policy.deadline())
         with db.engine.connect() as conn:
             assert landscape_work_counts(conn, "other") == other
             assert landscape_work_counts(conn, "writing") != before

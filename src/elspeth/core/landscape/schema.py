@@ -32,6 +32,7 @@ from sqlalchemy import (
     false,
     func,
     literal,
+    literal_column,
     or_,
     select,
     text,
@@ -512,6 +513,12 @@ def _optional_enum_in_check(column_name: str, enum_type: type[StrEnum]) -> str:
 #        Landscape and matching payload store.
 #   54 → pending sink failures retain the producing decision through
 #        terminalization. Earlier stores cannot identify it unambiguously.
+#        One sink effect stream orders all effects of an output, whatever
+#        role they have. No release had epoch 54 before this, so it carries
+#        no bump; the renamed stream index refuses an earlier 54 store.
+#        Waiting work items are indexed in the order of the two claims and
+#        held rows in the order of their intake. Groups without members and
+#        losses that no leader replayed have an index.
 SQLITE_SCHEMA_EPOCH = 54
 
 schema_identity_table = create_schema_identity_table(metadata)
@@ -2787,7 +2794,40 @@ token_work_items_table = Table(
     ForeignKeyConstraint(["coalesce_node_id", "run_id"], ["nodes.node_id", "nodes.run_id"]),
     CheckConstraint(_OptionalLowerHex16Check("pending_error_hash"), name="ck_token_work_items_pending_error_hash_hex"),
 )
-Index("ix_token_work_items_ready", token_work_items_table.c.run_id, token_work_items_table.c.status, token_work_items_table.c.available_at)
+
+
+def waiting_work_clause(status: TokenWorkStatus) -> ColumnElement[bool]:
+    """Items that wait for one of the two claims, READY or PENDING_SINK.
+
+    The status is written into the statement and not bound: PostgreSQL can use
+    the partial index below in a generic plan only when the query states the
+    index's condition itself.
+    """
+    if status not in _CLAIM_INDEXES:
+        raise ValueError(f"No claim serves items of status {status.value!r}")
+    return token_work_items_table.c.status == literal_column(_sql_string_literal(status.value))
+
+
+# Each claim takes the first waiting item in the order of
+# ``SchedulerLeaseRepository._candidate_on`` and reads it from an index that
+# holds the waiting items alone. An index over every status is not enough: when
+# PostgreSQL's statistics do not show the waiting items yet, it expects next to
+# none, takes another index and sorts them all.
+_CLAIM_INDEXES = {
+    TokenWorkStatus.READY: "ix_token_work_items_ready",
+    TokenWorkStatus.PENDING_SINK: "ix_token_work_items_pending_sink",
+}
+for _status, _name in _CLAIM_INDEXES.items():
+    Index(
+        _name,
+        token_work_items_table.c.run_id,
+        token_work_items_table.c.ingest_sequence,
+        token_work_items_table.c.step_index,
+        token_work_items_table.c.created_at,
+        token_work_items_table.c.work_item_id,
+        sqlite_where=waiting_work_clause(_status),
+        postgresql_where=waiting_work_clause(_status),
+    )
 Index(
     "ix_token_work_items_lease", token_work_items_table.c.run_id, token_work_items_table.c.status, token_work_items_table.c.lease_expires_at
 )
@@ -3026,12 +3066,29 @@ def blocked_barrier_hold_clause() -> ColumnElement[bool]:
     ``TokenSchedulerRepository.list_blocked_barrier_items`` and
     ``count_blocked_barrier_items``. The literal ``'blocked'`` MUST match
     ``TokenWorkStatus.BLOCKED.value`` (a lowercase ``StrEnum``), consistent
-    with the status literals in this module's CHECK constraints.
+    with the status literals in this module's CHECK constraints. It is written
+    into the statement and not bound: PostgreSQL can use the partial index below
+    in a generic plan only when the query states the index's condition itself.
     """
     return and_(
-        token_work_items_table.c.status == "blocked",
+        token_work_items_table.c.status == literal_column("'blocked'"),
         token_work_items_table.c.barrier_key.is_not(None),
     )
+
+
+# Barrier holds that no leader has adopted, in the order in which an intake pass
+# adopts them. Every pass asks for them; without the index it would visit every
+# row held in the run. A row has an entry only from its hold to its adoption.
+_awaiting_intake = and_(blocked_barrier_hold_clause(), token_work_items_table.c.barrier_adopted_epoch.is_(None))
+Index(
+    "ix_token_work_items_intake",
+    token_work_items_table.c.run_id,
+    token_work_items_table.c.barrier_key,
+    token_work_items_table.c.ingest_sequence,
+    token_work_items_table.c.work_item_id,
+    sqlite_where=_awaiting_intake,
+    postgresql_where=_awaiting_intake,
+)
 
 
 scheduler_events_table = Table(
@@ -3300,6 +3357,25 @@ Index(
 )
 Index("ix_group_records_closed", group_records_table.c.run_id, group_records_table.c.closes_group_id)
 
+
+def empty_group_clause() -> ColumnElement[bool]:
+    """Groups without members, with the condition of the partial index below written into the statement."""
+    return group_records_table.c.member_count == literal_column("0")
+
+
+# Every intake pass of a run with a collector asks for the empty groups that no
+# verdict has closed. Without the index it would visit every group of the run.
+# It has every column that the search reads.
+Index(
+    "ix_group_records_empty",
+    group_records_table.c.run_id,
+    group_records_table.c.kind,
+    group_records_table.c.closes_group_id,
+    group_records_table.c.group_id,
+    sqlite_where=empty_group_clause(),
+    postgresql_where=empty_group_clause(),
+)
+
 collector_group_failures_table = Table(
     "collector_group_failures",
     metadata,
@@ -3349,6 +3425,16 @@ Index(
     group_losses_table.c.group_id,
     group_losses_table.c.member_key,
     unique=True,
+)
+# The leader reads the losses it has not replayed before each claim. The index
+# holds only those, in the order of the replay, so adopted ones cost nothing.
+Index(
+    "ix_group_losses_unadopted",
+    group_losses_table.c.run_id,
+    group_losses_table.c.recorded_at,
+    group_losses_table.c.loss_id,
+    sqlite_where=group_losses_table.c.adopted_epoch.is_(None),
+    postgresql_where=group_losses_table.c.adopted_epoch.is_(None),
 )
 
 
@@ -3587,7 +3673,6 @@ sink_effect_streams_table = Table(
     Column("stream_id", String(64), primary_key=True),
     Column("run_id", String(64), nullable=False),
     Column("sink_node_id", String(NODE_ID_COLUMN_LENGTH), nullable=False),
-    Column("role", String(16), nullable=False),
     Column("requested_target_hash", String(64), nullable=False),
     Column("resolved_target", String(512)),
     Column("next_sequence", Integer, nullable=False),
@@ -3595,18 +3680,17 @@ sink_effect_streams_table = Table(
     Column("head_effect_id", String(64)),
     Column("head_descriptor_hash", String(64)),
     UniqueConstraint("stream_id", "run_id"),
-    CheckConstraint("role IN ('primary','failsink')", name="ck_sink_effect_streams_role"),
     CheckConstraint("next_sequence >= 0", name="ck_sink_effect_streams_next_sequence"),
     CheckConstraint(_LowerHex64Check("requested_target_hash"), name="ck_sink_effect_streams_requested_target_hash_hex"),
     CheckConstraint(_OptionalLowerHex64Check("head_descriptor_hash"), name="ck_sink_effect_streams_head_descriptor_hash_hex"),
     ForeignKeyConstraint(["run_id"], ["runs.run_id"]),
     ForeignKeyConstraint(["sink_node_id", "run_id"], ["nodes.node_id", "nodes.run_id"]),
 )
+# One stream per output of a run, whatever role its effects have.
 Index(
-    "uq_sink_effect_stream_identity",
+    "uq_sink_effect_stream_output",
     sink_effect_streams_table.c.run_id,
     sink_effect_streams_table.c.sink_node_id,
-    sink_effect_streams_table.c.role,
     sink_effect_streams_table.c.requested_target_hash,
     unique=True,
 )

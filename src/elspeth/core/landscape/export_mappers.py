@@ -106,7 +106,6 @@ def sink_effect_stream_to_export_record(stream: SinkEffectStream) -> SinkEffectS
         "run_id": stream.run_id,
         "stream_id": stream.stream_id,
         "sink_node_id": stream.sink_node_id,
-        "role": stream.role.value,
         "requested_target_hash": stream.requested_target_hash,
         "next_sequence": stream.next_sequence,
         "tail_effect_id": stream.tail_effect_id,

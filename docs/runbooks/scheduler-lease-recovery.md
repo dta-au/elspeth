@@ -81,8 +81,10 @@ heartbeat stays live. `recover_expired_leases` therefore reaps an expired item
 lease only when **both signals are stale** — the lease has expired **and** the
 owner's `run_workers` row is absent, `evicted`, `departed`, or `active` but
 heartbeat-expired past a grace window — **or** the lease has been expired
-longer than the hard stall budget (`item_stall_budget_seconds`, default
-`600s` = 2 × the 300s item lease). The stall-budget arm covers the
+longer than the hard stall budget: `600s` (2 × the 300s item lease) plus the
+longest time that a transform of the pipeline states for one row
+(`engine/item_stall.py`). An LLM transform states at least 3600 s. The
+stall-budget arm covers the
 heartbeat-thread-alive-but-drain-wedged pathology and writes a `worker_stalled`
 coordination event in the same transaction as the attempt rotation, so the
 rotation is reconstructable from the ledger.
@@ -96,8 +98,12 @@ O(workers²) sweep storm.
 #### Long plugin calls and the external replay boundary
 
 The hard stall budget is an intentional takeover boundary, even when the old
-worker's process heartbeat remains live. If a synchronous transform call is
-still running when the leader rotates its item, a replacement worker may run
+worker's process heartbeat remains live. It covers the longest call that the
+transforms state, so only a call that outlasts its own statement reaches it.
+At the end of input the leader waits as long as a live worker holds a row, and
+logs `The run waits for other workers that still process rows` every 15
+minutes. Stop such a worker only if it hangs; its rows then go to another one.
+If a synchronous transform call is still running when the leader rotates its item, a replacement worker may run
 the same logical transform attempt. When the old call later returns or raises,
 the drain performs a post-call item heartbeat: the missing/reassigned attempt
 records `lease_lost` and the old worker abandons both its result and scheduler
@@ -796,9 +802,9 @@ heartbeat**. Critically, under two-level liveness `scheduler_lease_seconds`
 **stops being a correctness bound and becomes a hygiene bound**: a live worker
 stuck in a long LLM call keeps its item via the registry even after the item
 lease lapses, because its next `heartbeat_lease` CAS revives it. The hard
-**stall budget** is `item_stall_budget_seconds = 600 s` (2 × the item lease;
-`contracts/coordination.py:66`, `scheduler/leases.py:444`) — past it, even
-a registry-live worker's item is rotated with a `worker_stalled` event.
+**stall budget** is 600 s (2 × the item lease) plus the longest time that a
+transform of the pipeline states for one row (`engine/item_stall.py`) — past
+it, even a registry-live worker's item is rotated with a `worker_stalled` event.
 
 ### Worker count: recommended 2–8 (the write-lock convoy)
 

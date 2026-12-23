@@ -11,7 +11,10 @@ lives here and nowhere else:
   prepared audit-row writers,
   ``RepositoryRunDiagnosticsAuditAuthority.append_audit_messages``), auto-title
   (``SessionServiceImpl.record_token_usage`` from ``_auto_title.py``) and run
-  finalisation (the same service method from ``execution/service.py``).
+  finalisation (the same service method from ``execution/service.py`` and
+  ``execution/recovery.py``, one page of calls per transaction). A run's calls
+  are settled as they return, so ``unsettled_run_usage_on_connection`` first
+  finds the few that are not.
 * ``RepositoryQuotaAuthority.daily_token_total`` sums one identity's UTC day,
   while ``container_daily_token_total`` sums all identity-attributed usage in
   the container. NULL measures mean the provider reported no usage: unknown,
@@ -36,10 +39,10 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
-from typing import Any, Literal, final
+from typing import Any, Final, Literal, final
 
 from sqlalchemy import BigInteger, and_, case, cast, func, insert, or_, select, update
-from sqlalchemy.engine import Connection
+from sqlalchemy.engine import Connection, Row
 from sqlalchemy.exc import SQLAlchemyError
 
 from elspeth.contracts.auth import AuthProviderType
@@ -548,6 +551,105 @@ def llm_call_usage_entries(tool_calls: Sequence[Mapping[str, Any]]) -> tuple[Tok
     return tuple(entries)
 
 
+#: Calls charged in one transaction when a run's token usage is brought up to
+#: date. A page holds the session lock for its own calls only, so the lease can
+#: be renewed between two pages however many calls the run made.
+RUN_TOKEN_USAGE_PAGE: Final[int] = 100
+
+
+def unsettled_run_usage_on_connection(
+    connection: Connection,
+    *,
+    session_id: str,
+    run_id: str,
+    entries: Sequence[TokenUsageEntry],
+) -> tuple[TokenUsageEntry, ...]:
+    """Check a run's complete LLM call list against the ledger; return the calls still to be charged.
+
+    One statement reads what the run has already charged, so a call that was
+    settled when it returned costs a comparison in memory and no statement of
+    its own. A call counts as settled only when its ledger row carries the same
+    evidence and is linked to the call's own dispatch attempt. Every other call
+    is returned for ``record_token_usage_on_connection``.
+    """
+    if any(type(entry) is not TokenUsageEntry for entry in entries):
+        raise TypeError("entries must contain exact TokenUsageEntry instances")
+    if any(entry.call_id is None or entry.recorded_at is None for entry in entries):
+        raise ValueError("Run token usage requires each call_id and recorded_at")
+    if len({entry.call_id for entry in entries}) != len(entries):
+        raise AuditIntegrityError("Run token usage repeats a call_id")
+    owner = connection.execute(select(sessions_table.c.user_id).where(sessions_table.c.id == session_id).with_for_update()).one_or_none()
+    if owner is None:
+        raise AuditIntegrityError("Token usage names a session that does not exist")
+    ledger = token_usage_ledger_table.c
+    attempts = quota_provider_attempts_table.c
+    # An attempt is linked to its ledger row only when it is settled, and the
+    # link's foreign keys bind owner, session, source and run to that row.
+    recorded = {
+        row.entry_id: row
+        for row in connection.execute(
+            select(token_usage_ledger_table, attempts.attempt_id)
+            .select_from(token_usage_ledger_table.outerjoin(quota_provider_attempts_table, attempts.ledger_entry_id == ledger.entry_id))
+            .where(ledger.run_id == run_id, ledger.source == "run")
+        )
+    }
+    if len(recorded) > len(entries):
+        raise AuditIntegrityError("Run token usage ledger holds more rows than the run has LLM calls")
+    unsettled: list[TokenUsageEntry] = []
+    matched = 0
+    for entry in entries:
+        assert entry.call_id is not None and entry.recorded_at is not None
+        entry_id = _usage_entry_id(session_id=session_id, source="run", run_id=run_id, call_id=entry.call_id)
+        if entry_id not in recorded:
+            unsettled.append(entry)
+            continue
+        previous = recorded[entry_id]
+        matched += 1
+        _require_same_usage(
+            previous,
+            entry,
+            identity_id=owner.user_id,
+            session_id=session_id,
+            source="run",
+            run_id=run_id,
+            charged_at=entry.recorded_at,
+        )
+        if previous.attempt_id != entry.call_id:
+            unsettled.append(entry)
+    if matched != len(recorded):
+        raise AuditIntegrityError("Run token usage omits previously recorded calls")
+    return tuple(unsettled)
+
+
+def _require_same_usage(
+    previous: Row[Any],
+    entry: TokenUsageEntry,
+    *,
+    identity_id: str,
+    session_id: str,
+    source: TokenUsageSource,
+    run_id: str | None,
+    charged_at: datetime,
+) -> None:
+    """Refuse a ledger row that does not carry exactly ``entry``'s evidence."""
+    previous_time = previous.recorded_at
+    if previous_time.tzinfo is None:
+        previous_time = previous_time.replace(tzinfo=UTC)
+    if (
+        previous.identity_id != identity_id
+        or previous.session_id != session_id
+        or previous.source != source
+        or previous.run_id != run_id
+        or previous.model != entry.model
+        or previous.prompt_tokens != entry.prompt_tokens
+        or previous.completion_tokens != entry.completion_tokens
+        or previous.cached_prompt_tokens != entry.cached_prompt_tokens
+        or previous.reasoning_tokens != entry.reasoning_tokens
+        or previous_time != charged_at
+    ):
+        raise AuditIntegrityError("Run token usage contradicts previously recorded call evidence")
+
+
 def record_token_usage_on_connection(
     connection: Connection,
     *,
@@ -562,8 +664,10 @@ def record_token_usage_on_connection(
     ``connection`` must be the transaction that wrote the evidence the entries
     were derived from, so the evidence and its accounting commit together.
 
-    For ``source='run'`` entries are the run's complete LLM call list. Stable
-    call IDs identify replayed entries; changing prior evidence is corruption.
+    For ``source='run'`` entries are calls that ``unsettled_run_usage_on_connection``
+    returned, which has checked the run's complete call list. Stable call IDs
+    identify replayed entries, so a repeated page changes nothing; changing
+    prior evidence is corruption.
     """
     if source not in _TOKEN_USAGE_SOURCES:
         raise ValueError(f"token usage source {source!r} is not one of composer, run, auto_title")
@@ -576,26 +680,14 @@ def record_token_usage_on_connection(
     owner = connection.execute(select(sessions_table.c.user_id).where(sessions_table.c.id == session_id).with_for_update()).one_or_none()
     if owner is None:
         raise AuditIntegrityError("Token usage names a session that does not exist")
-    existing_by_id = {}
-    if run_id is not None:
-        existing = connection.execute(
-            select(token_usage_ledger_table).where(token_usage_ledger_table.c.run_id == run_id, token_usage_ledger_table.c.source == "run")
-        ).all()
-        existing_by_id = {row.entry_id: row for row in existing}
-        if len(existing_by_id) > len(entries):
-            raise AuditIntegrityError("Run token usage ledger holds more rows than the run has LLM calls")
-        if any(entry.call_id is None or entry.recorded_at is None for entry in entries):
-            raise ValueError("Run token usage requires each call_id and recorded_at")
-        if len({entry.call_id for entry in entries}) != len(entries):
-            raise AuditIntegrityError("Run token usage repeats a call_id")
+    if run_id is not None and any(entry.call_id is None or entry.recorded_at is None for entry in entries):
+        raise ValueError("Run token usage requires each call_id and recorded_at")
     planned_ids = tuple(
         _usage_entry_id(session_id=session_id, source=source, run_id=run_id, call_id=entry.call_id)
         if entry.call_id is not None
         else str(uuid.uuid4())
         for entry in entries
     )
-    if set(existing_by_id) - set(planned_ids):
-        raise AuditIntegrityError("Run token usage omits previously recorded calls")
     entry_ids: list[str] = []
     for entry, entry_id in zip(entries, planned_ids, strict=True):
         if entry.call_id is not None:
@@ -606,31 +698,21 @@ def record_token_usage_on_connection(
                 settle_provider_attempt_on_connection(connection, session_id=session_id, attempt_id=entry.call_id, entry=entry)
                 continue
         charged_at = (entry.recorded_at if entry.recorded_at is not None else recorded_at).astimezone(UTC)
-        if entry.call_id is not None and run_id is None:
-            previous_row = connection.execute(
+        if entry.call_id is not None:
+            previous = connection.execute(
                 select(token_usage_ledger_table).where(token_usage_ledger_table.c.entry_id == entry_id)
             ).one_or_none()
-            if previous_row is not None:
-                existing_by_id[entry_id] = previous_row
-        if entry_id in existing_by_id:
-            previous = existing_by_id[entry_id]
-            previous_time = previous.recorded_at
-            if previous_time.tzinfo is None:
-                previous_time = previous_time.replace(tzinfo=UTC)
-            if (
-                previous.identity_id != owner.user_id
-                or previous.session_id != session_id
-                or previous.source != source
-                or previous.run_id != run_id
-                or previous.model != entry.model
-                or previous.prompt_tokens != entry.prompt_tokens
-                or previous.completion_tokens != entry.completion_tokens
-                or previous.cached_prompt_tokens != entry.cached_prompt_tokens
-                or previous.reasoning_tokens != entry.reasoning_tokens
-                or previous_time != charged_at
-            ):
-                raise AuditIntegrityError("Run token usage contradicts previously recorded call evidence")
-            continue
+            if previous is not None:
+                _require_same_usage(
+                    previous,
+                    entry,
+                    identity_id=owner.user_id,
+                    session_id=session_id,
+                    source=source,
+                    run_id=run_id,
+                    charged_at=charged_at,
+                )
+                continue
         connection.execute(
             insert(token_usage_ledger_table).values(
                 entry_id=entry_id,

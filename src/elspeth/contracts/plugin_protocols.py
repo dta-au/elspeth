@@ -12,7 +12,7 @@ Plugin Types:
 - Sink: Outputs data (one or more per run)
 """
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol, runtime_checkable
 
 from elspeth.contracts.enums import (
@@ -981,6 +981,10 @@ class SinkProtocol(_PluginReferenceContent, _PluginAssistanceHooks, Protocol):
     # (a stub override that forgets super() flips the flag, breaking the test).
     _on_start_called: bool
     _on_complete_called: bool
+
+    def _log_diversions(self, diversions: Sequence["RowDiversion"]) -> None:
+        """Log rows refused before the sink saw them; an output that must keep every row raises instead."""
+        ...
 
     def _reset_diversion_log(self) -> None:
         """Clear diversion log before each write() call."""
