@@ -13,6 +13,7 @@ from hashlib import sha256
 from pathlib import Path
 from threading import Event
 from time import monotonic
+from types import ModuleType
 from unittest.mock import DEFAULT, patch
 
 import pytest
@@ -247,7 +248,7 @@ def _connected(db: LandscapeDB, tmp_path: Path, *, outputs: int = 2) -> tuple[Pa
 
 
 @contextmanager
-def _killed(target: type, name: str) -> Iterator[None]:
+def _killed(target: type | ModuleType, name: str) -> Iterator[None]:
     """End the process at this call. Nothing is joined, certified or closed afterwards."""
     with (
         patch.object(target, name, autospec=True, side_effect=KeyboardInterrupt),

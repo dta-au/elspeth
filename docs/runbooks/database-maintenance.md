@@ -90,8 +90,13 @@ can differ from the server's setting:
 ```sql
 SELECT current_setting('fsync'), current_setting('full_page_writes'),
        current_setting('synchronous_commit'), current_setting('synchronous_standby_names'),
-       pg_is_in_recovery();
+       pg_is_in_recovery(),
+       pg_catalog.to_regprocedure('pg_catalog.aurora_version()') IS NOT NULL
+         OR current_setting('apg_enable_batch_mode_function_execution', true) IS NOT NULL AS aurora;
 ```
+
+The last column selects the rules: `true` means the Aurora PostgreSQL column of
+the table applies, `false` the PostgreSQL column.
 
 The web deployment checks of `elspeth doctor` report the same result as
 `landscape_commit_route`.
@@ -103,10 +108,12 @@ confirmed can be missing after a standby takes over:
 - With an asynchronous standby, or with `synchronous_commit=local` even when
   standby names are set, any of the most recent commits can be missing. They
   never waited for a standby.
-- With `remote_write`, the standby has received the commit but may not have
-  stored it. It can lose the commit if it fails as well.
-- With `on` or `remote_apply` and a synchronous standby, a commit can be
-  missing only if its wait for the standby was cut short.
+- With standby names set and `remote_write`, `on` or `remote_apply`, a commit
+  waits only for as many standbys as the setting asks for. It can be missing
+  on every other standby, and on all of them if its wait was cut short.
+- A standby that confirmed the commit has stored it with `on` or
+  `remote_apply`. With `remote_write` it has received the commit but may not
+  have stored it, and can lose it if it fails as well.
 
 The missing commits can hold run status and results, row, node and call
 records, payload ledger records and the receipts of change journal entries.
@@ -125,13 +132,18 @@ confirmed. On Aurora the setting has no effect on either command.
 An unfinished purge keeps content reserved. A run that writes the same bytes
 waits, and ends as failed when nothing works on the purge for about 30
 seconds. Finish a pending purge before you set standby names. If the names are
-already set, start purge once: before it refuses, it gives the reserved content back and removes nothing. The message
-says whether that is complete. Repeat the command if it says so.
+already set, start purge once: before it refuses, it gives the reserved
+content back and removes nothing. The message says whether that is complete.
+If it is not, repeat the command. If the second message is the same, use the
+steps below: a group with very large files may not fit into the time of one
+command.
 
 Some content cannot be given back: another part of its group was already
 removed, the result of a removal is not known, or its file is missing or
 changed after an earlier attempt. The message then counts the payloads that
-stay held. To release them:
+stay held.
+
+To release what is still held:
 
 1. Empty `synchronous_standby_names` and reload the server.
 2. Repeat purge until it exits 0. See
