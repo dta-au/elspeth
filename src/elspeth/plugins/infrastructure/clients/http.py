@@ -204,9 +204,15 @@ def _replayed_redirect_target(response: httpx.Response, logical_url: str) -> str
 
 
 def _is_same_address(recorded_url: str, url: str) -> bool:
-    """Whether a retained address is this one, whichever of both HTTPX has normalized. It has no fragment."""
+    """Whether both addresses lead to the same request on the wire. HTTPX writes one of them in its own spelling."""
     try:
-        return httpx.URL(recorded_url) == httpx.URL(audited_url(url).value)
+        recorded, given = (httpx.URL(address) for address in (recorded_url, audited_url(url).value))
+        return (recorded.raw_scheme, recorded.raw_host, recorded.port, recorded.raw_path) == (
+            given.raw_scheme,
+            given.raw_host,
+            given.port,
+            given.raw_path,
+        )
     except httpx.InvalidURL as exc:
         raise AuditIntegrityError("Invalid retained request address") from exc
 

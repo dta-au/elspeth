@@ -798,8 +798,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   a row does not have takes the column's default.
 - The MCP outcome analysis counts a token as non-terminal only while it has no completed outcome.
   `non_terminal_tokens` counted one for every hold of an aggregation, also for rows that had finished.
-- Replay goes on past an address such as `?q=a%20b`, `?t=10:30` or `?last`. The record and `fetch_url_final` now keep the
-  address as given; they used to write its query anew.
+- Replay goes on past an address in any valid spelling, for example `?q=a%20b`, `?t=10:30`, `?last`, an upper-case host or
+  letters outside ASCII. It asks whether two addresses lead to the same request. The record keeps the address as given;
+  it used to write the query anew.
 - A redirect that names more than one target fails its row.
 - When Content Safety or Prompt Shield answers with a redirect, the reason of the row is now the status and "redirects
   are not followed".

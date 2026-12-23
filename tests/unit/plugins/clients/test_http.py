@@ -49,7 +49,7 @@ from elspeth.engine.orchestrator.call_mode_session import AuditedCallModeSession
 from elspeth.plugins.infrastructure.clients.base import CallTiming
 from elspeth.plugins.infrastructure.clients.deadline import DeadlineBoundTransport, DeadlineHTTPTransport, GuardedClient
 from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_url
-from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient, HTTPResponseBodyRefused, ResponseParse
+from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient, HTTPResponseBodyRefused, ResponseParse, _is_same_address
 from tests.fixtures.factories import accept_http_response
 from tests.fixtures.landscape import make_recorder_with_run, register_test_node
 from tests.fixtures.mock_audit import mock_audit_authority
@@ -1183,6 +1183,52 @@ def test_ssrf_http_replay_uses_archived_pin_without_network_client(
     assert response.content == b"ok"
     assert final_url == f"https://{retained_authority}/raw"
     assert mock_execution.record_call.call_args[1]["source_call_id"] == "source-call"
+
+
+_GIVEN = "https://api.example.com/a/b?x=1&y=2"
+
+
+@pytest.mark.parametrize(
+    ("recorded", "given"),
+    [
+        (_GIVEN, _GIVEN),
+        (_GIVEN, "HTTPS://api.example.com/a/b?x=1&y=2"),
+        (_GIVEN, "https://API.Example.com/a/b?x=1&y=2"),
+        (_GIVEN, "https://api.example.com:443/a/b?x=1&y=2"),
+        (_GIVEN, "https://api.example.com/a/b?x=1&y=2#part"),
+        ("https://xn--bcher-kva.example/", "https://b\u00fccher.example"),
+        ("https://api.example.com/%D9%85%E2%80%8C?q=%C3%A9", "https://api.example.com/\u0645\u200c?q=\u00e9"),
+    ],
+)
+def test_two_spellings_of_one_request_are_the_same_address(recorded, given):
+    sent = [httpx.Request("GET", address).url for address in (recorded, given)]
+    assert len({(url.raw_scheme, url.raw_host, url.port, url.raw_path) for url in sent}) == 1
+    assert _is_same_address(recorded, given)
+    assert _is_same_address(given.partition("#")[0], recorded)
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        "https://api.example.com/a/c?x=1&y=2",
+        "https://api.example.com/A/b?x=1&y=2",
+        "https://api.example.com/a/b/?x=1&y=2",
+        "https://api.example.com/a%2Fb?x=1&y=2",
+        "https://api.example.com/%61/b?x=1&y=2",
+        "https://api.example.com/a/b?y=2&x=1",
+        "https://api.example.com/a/b?x=1&y=3",
+        "https://api.example.com/a/b?x=1&&y=2",
+        "https://api.example.com/a/b?x=1;y=2",
+        "https://api.example.com/a/b?x=1&y=%32",
+        "https://api.example.com/a/b",
+        "https://api.example.com:8443/a/b?x=1&y=2",
+        "https://api2.example.com/a/b?x=1&y=2",
+        "http://api.example.com/a/b?x=1&y=2",
+    ],
+)
+def test_another_request_is_another_address(other):
+    assert not _is_same_address(_GIVEN, other)
+    assert not _is_same_address(other, _GIVEN)
 
 
 @pytest.mark.parametrize("damaged", ["request_url", "logical_url"])
