@@ -5,9 +5,8 @@ from __future__ import annotations
 import errno
 from dataclasses import replace
 from types import GetSetDescriptorType, MemberDescriptorType
-from typing import cast
+from typing import Literal, NotRequired, TypedDict, cast
 
-from pydantic import JsonValue
 from rfc8785 import CanonicalizationError
 
 from elspeth.contracts.composer_audit import PrivateFailureFacts, PrivateReceivedDiagnostic
@@ -29,6 +28,59 @@ def safe_failure_text(value: object, limit: int) -> str | None:
     return REDACTED_CREDENTIAL_TEXT if find_credential_material(value, purpose="conservative") is not None else value
 
 
+class _FailureArgument(TypedDict):
+    """One exception argument; ``text_omitted`` stays only while its text does not fit."""
+
+    disposition: Literal["retained", "filtered", "unavailable"]
+    text: str | None
+    text_omitted: NotRequired[bool]
+
+
+class _OmittedRelations(TypedDict):
+    cause: int
+    context: int
+    group_member: int
+    argument: NotRequired[int]
+
+
+# Two keys, ``class`` and ``from``, are Python keywords.
+_FailureNode = TypedDict(
+    "_FailureNode",
+    {
+        "id": int,
+        "relation": str,
+        "class": str,
+        "arguments": NotRequired[list[_FailureArgument]],
+        "suppressed_context": NotRequired[bool],
+        "omitted_arguments": NotRequired[int],
+        "errno": NotRequired[int],
+        "errno_name": NotRequired[str],
+        "omitted_members": NotRequired[int],
+        "omitted_relations": NotRequired[_OmittedRelations],
+    },
+)
+_FailureEdge = TypedDict(
+    "_FailureEdge",
+    {
+        "from": int,
+        "to": int | None,
+        "relation": str,
+        "member_index": NotRequired[int],
+        "disposition": NotRequired[Literal["captured", "shared", "cycle", "depth_limit", "node_limit"]],
+    },
+)
+
+
+class _FailureFacts(TypedDict):
+    record_type: Literal["failure_facts"]
+    nodes: list[_FailureNode]
+    edges: list[_FailureEdge]
+    termination: str
+    termination_reasons: list[str]
+    omitted_edges: int
+    trimmed_arguments: int
+
+
 def capture_failure_facts(exc: BaseException, *, types_only: bool = False) -> PrivateFailureFacts:
     """Capture a bounded private graph from builtin exception storage only.
 
@@ -39,12 +91,12 @@ def capture_failure_facts(exc: BaseException, *, types_only: bool = False) -> Pr
     """
     if not types_only and type(exc) is ProviderTransportEncodingFailure:
         return exc.facts
-    nodes: list[JsonValue] = []
-    edges: list[JsonValue] = []
+    nodes: list[_FailureNode] = []
+    edges: list[_FailureEdge] = []
     seen: dict[int, int] = {}
     active: set[int] = set()
     reasons: set[str] = set()
-    text_slots: list[tuple[dict[str, JsonValue], str]] = []
+    text_slots: list[tuple[_FailureArgument, str]] = []
     omitted_edges = 0
 
     def visit(current: BaseException, relation: str, depth: int) -> None:
@@ -61,9 +113,9 @@ def capture_failure_facts(exc: BaseException, *, types_only: bool = False) -> Pr
         safe_name = safe_failure_text(name, 128) or "unavailable"
         if len(canonical_json(safe_name).encode("utf-8")) > 160:
             safe_name = "unavailable"
-        node: dict[str, JsonValue] = {"id": node_id, "relation": relation, "class": safe_name}
+        node: _FailureNode = {"id": node_id, "relation": relation, "class": safe_name}
         args = BaseException.__dict__["args"].__get__(current)
-        arguments: list[JsonValue] = []
+        arguments: list[_FailureArgument] = []
         if not types_only:
             node["arguments"] = arguments
             node["suppressed_context"] = BaseException.__dict__["__suppress_context__"].__get__(current)
@@ -71,12 +123,12 @@ def capture_failure_facts(exc: BaseException, *, types_only: bool = False) -> Pr
             for argument in args[:4]:
                 safe = safe_failure_text(argument, 2048)
                 # Filter the whole bounded original before fitting any text.
-                disposition = (
+                disposition: Literal["retained", "filtered", "unavailable"] = (
                     "unavailable"
                     if safe is None
                     else ("filtered" if find_credential_material(argument, purpose="conservative") is not None else "retained")
                 )
-                slot: dict[str, JsonValue] = {"disposition": disposition, "text": None}
+                slot: _FailureArgument = {"disposition": disposition, "text": None}
                 arguments.append(slot)
                 if safe is not None:
                     slot["text_omitted"] = True
@@ -115,7 +167,7 @@ def capture_failure_facts(exc: BaseException, *, types_only: bool = False) -> Pr
                         candidates.append(("argument", argument, None))
         for index, (edge_relation, target, member_index) in enumerate(candidates):
             if len(edges) == 16:
-                omitted: dict[str, JsonValue] = {
+                omitted: _OmittedRelations = {
                     "cause": sum(item[0] == "cause" for item in candidates[index:]),
                     "context": sum(item[0] == "context" for item in candidates[index:]),
                     "group_member": sum(item[0] == "group_member" for item in candidates[index:]),
@@ -126,7 +178,7 @@ def capture_failure_facts(exc: BaseException, *, types_only: bool = False) -> Pr
                 omitted_edges += len(candidates) - index
                 reasons.add("edge_limit")
                 break
-            edge: dict[str, JsonValue] = {"from": node_id, "to": None, "relation": edge_relation}
+            edge: _FailureEdge = {"from": node_id, "to": None, "relation": edge_relation}
             if member_index is not None:
                 edge["member_index"] = member_index
             target_identity = id(target)
@@ -161,12 +213,12 @@ def capture_failure_facts(exc: BaseException, *, types_only: bool = False) -> Pr
         termination = "group_member_limit"
     else:
         termination = "cycle" if "cycle" in reasons else "complete"
-    facts: dict[str, JsonValue] = {
+    facts: _FailureFacts = {
         "record_type": "failure_facts",
         "nodes": nodes,
         "edges": edges,
         "termination": termination,
-        "termination_reasons": cast("list[JsonValue]", sorted(reasons)),
+        "termination_reasons": sorted(reasons),
         "omitted_edges": omitted_edges,
         "trimmed_arguments": len(text_slots),
     }

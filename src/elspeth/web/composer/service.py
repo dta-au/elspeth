@@ -1368,11 +1368,11 @@ class ComposerServiceImpl:
                 advisor_history=advisor_history,
             )
             if self._session_engine is not None and session_id is not None and session_operation_context is not None:
-                from elspeth.web.composer.tools.blobs import _locked_read_ready_blob
+                from elspeth.web.composer.tools.blobs import BlobToolRecord, _locked_read_ready_blob
 
                 history_engine = self._session_engine
 
-                def read_advisor_history_blob(blob_id: str) -> tuple[Mapping[str, Any], bytes] | None:
+                def read_advisor_history_blob(blob_id: str) -> tuple[BlobToolRecord, bytes] | None:
                     record, raw = _locked_read_ready_blob(
                         history_engine,
                         session_id,

@@ -12,7 +12,7 @@ import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any, Final, Literal, NotRequired, TypedDict, cast, final, get_args
+from typing import TYPE_CHECKING, Any, Final, Literal, NotRequired, TypedDict, cast, final, get_args
 from uuid import UUID
 
 from pydantic import JsonValue
@@ -28,9 +28,10 @@ from elspeth.web.composer.context_budget import CONTEXT_BUDGET_FALLBACK_BYTES_PE
 from elspeth.web.composer.control_messages import replay_composer_control_message
 from elspeth.web.composer.prompt_guard_rendering import JsonPath, _json_inspection_text, json_content_parts
 from elspeth.web.composer.stored_tool_invocation import (
+    EarlierReleaseStoredToolInvocationError,
     StoredToolInvocation,
     is_stored_tool_invocation_envelope,
-    read_recorded_variant,
+    parse_recorded_variant,
 )
 from elspeth.web.composer.visible_tool_event import (
     VISIBLE_RESPONSE_GAP_KIND,
@@ -40,10 +41,13 @@ from elspeth.web.composer.visible_tool_event import (
 )
 from elspeth.web.composer.withheld_replies import COMPOSER_WITHHELD_REPLY_KIND, COMPOSER_WITHHELD_REPLY_SCHEMA, WithheldReplyOrigin
 from elspeth.web.credential_guard import CredentialMaterialRefused, require_no_credential_material
-from elspeth.web.sessions.protocol import ChatMessageRecord
+from elspeth.web.sessions.protocol import ChatMessageRecord, ChatMessageRole
 from elspeth.web.validation import _redact_sensitive_content
 
-type TranscriptBlobReader = Callable[[str], tuple[Mapping[str, Any], bytes] | None]
+if TYPE_CHECKING:
+    from elspeth.web.composer.tools.blobs import BlobToolRecord
+
+type TranscriptBlobReader = Callable[[str], tuple[BlobToolRecord, bytes] | None]
 
 
 def _json_object(text: str) -> dict[str, Any] | None:
@@ -64,13 +68,20 @@ def _redact_text(text: str) -> str:
     return _redact_sensitive_content(text)
 
 
+type _ArgumentProvenance = Literal[
+    "provider_received",
+    "persisted_effective_original_unavailable",
+    "provider_received_then_backend_finalized",
+    "ordinary_received_and_effective_event",
+]
+
+
+@final
 class _VisibleCall(TypedDict):
     tool_call_id: str
     tool_name: str
     received_arguments: str | None
-    argument_provenance: Literal[
-        "provider_received", "persisted_effective_original_unavailable", "provider_received_then_backend_finalized"
-    ]
+    argument_provenance: _ArgumentProvenance
     effective_arguments_ref: NotRequired[Literal["received_arguments"]]
     effective_arguments: NotRequired[str]
 
@@ -84,6 +95,7 @@ type _CurrentRole = Literal["assistant", "user", "system", "tool"]
 _CURRENT_ROLES: Final = literal_values(_CurrentRole)
 
 
+@final
 class _CurrentEvent(TypedDict):
     event_id: str
     source: Literal["current_request"]
@@ -98,6 +110,142 @@ class _CurrentEvent(TypedDict):
     provider_call_id: NotRequired[str]
     admission: NotRequired[Literal["admitted", "received_unadmitted"]]
     unavailable_visible_fields: NotRequired[list[str]]
+
+
+# Where the current request's full text lives; the event carrying one of these
+# as its ``content_ref`` stands for the current request.
+AdvisorRequestReference = Literal["complete_original_user_request_section", "initial_planner_request.intent"]
+_REQUEST_REFERENCES: Final[frozenset[str]] = frozenset(get_args(AdvisorRequestReference))
+
+
+@final
+class _TranscriptInvocation(TypedDict):
+    """A stored public invocation as its event shows it.
+
+    The last three keys arrive with the ordinary visible event of the same
+    call. Redaction writes ``None`` for a result or error text that is absent.
+    """
+
+    tool_call_id: str
+    tool_name: str
+    status: str
+    arguments_canonical: str
+    arguments_hash: str
+    result_canonical: NotRequired[str | None]
+    result_hash: NotRequired[str | None]
+    result_variant: NotRequired[str]
+    error_class: NotRequired[str]
+    error_message: NotRequired[str | None]
+    received_arguments: NotRequired[str | None]
+    effective_arguments: NotRequired[str]
+    argument_provenance: NotRequired[_ArgumentProvenance]
+
+
+class _ResponseCoverageGap(TypedDict):
+    provider_call_id: str | None
+    physical_call_identity: Literal["recorded", "unavailable"]
+    status: str | None
+    reason: str
+    operation_provenance: Literal[
+        "historical_operation_binding_unavailable", "write_time_COMPOSE_attested", "copied_source_session_not_child_authority"
+    ]
+
+
+class _RecoveredRead(TypedDict):
+    blob_id: str
+    content_hash: str
+    size_bytes: int
+    total_chars: int
+    start_char: int
+    end_char: int
+    content: str
+    created_by: str
+    creation_modality: str
+    origin_provenance: Literal["recorded_origin_verified", "current_blob_origin_historical_origin_unavailable"]
+    primary_delivery: Literal["historical_provider_delivery_not_reconstructed"]
+
+
+class _ShortenedRequest(TypedDict):
+    kept_head_chars: int
+    kept_tail_chars: int
+    original_chars: int
+
+
+@final
+class _StoredEvent(TypedDict):
+    """One event read from an authenticated stored row, as the Advisor sees it."""
+
+    event_id: str
+    source: Literal["persisted_session"]
+    sequence_no: int | None
+    role: ChatMessageRole
+    writer_principal: str
+    operation_id: str | None
+    created_at: str
+    authorship: Literal["human", "composer", "tool", "backend_control", "backend_public_call_metadata"]
+    content_ref: NotRequired[AdvisorRequestReference | Literal["legacy_invocations[0].result_canonical"]]
+    content: NotRequired[str]
+    shortened: NotRequired[_ShortenedRequest]
+    visible_response_coverage_gap: NotRequired[_ResponseCoverageGap]
+    response_coverage_record_id: NotRequired[str]
+    provider_visible_prose_char_range: NotRequired[list[int]]
+    provider_visible_prose_before_backend_augmentation: NotRequired[str]
+    tool_calls: NotRequired[list[_VisibleCall]]
+    publication_status: NotRequired[Literal["withheld_visible_provider_reply"]]
+    withheld_origin: NotRequired[str]
+    tool_call_id: NotRequired[str | None]
+    parent_assistant_id: NotRequired[str | None]
+    history_availability: NotRequired[
+        Literal["stored_projection_original_result_bytes_unavailable", "ordinary_visible_event_secret_redacted"]
+    ]
+    primary_delivery: NotRequired[Literal["historical_provider_delivery_not_reconstructed"]]
+    tool_name: NotRequired[str]
+    legacy_invocations: NotRequired[list[_TranscriptInvocation]]
+    invocation_provenance: NotRequired[Literal["public_canonical_audit_without_parent_protocol"]]
+    display_variant: NotRequired[str]
+    creator_operation_id: NotRequired[str]
+    # The recorded gaps of a visible event, or why it cannot be used.
+    visible_event_availability: NotRequired[
+        list[str] | Literal["unavailable_writer_custody", "unavailable_original_session_or_operation_binding"]
+    ]
+    selected_variant: NotRequired[str]
+    selected_result_retained: NotRequired[bool]
+    read_body_availability: NotRequired[str]
+    recovered_read: NotRequired[_RecoveredRead]
+
+
+# ``source`` tells the two apart.
+type _TranscriptEvent = _StoredEvent | _CurrentEvent
+
+
+type _EstimateSource = Literal["advisor_call", "composer_ratio", "fallback"]
+
+
+class _RequestSize(TypedDict):
+    estimated_prompt_tokens: int
+    estimate_source: _EstimateSource
+    declared_limit_tokens: int
+    over_estimate: bool
+
+
+class AdvisorHistoryAgeCounts(TypedDict):
+    earlier_turns: int
+    shown_whole_request_and_reply: int
+    shown_request_only: int
+    request_only_shortened: int
+    not_shown: int
+    request_size: NotRequired[_RequestSize]
+
+
+class _TranscriptDocument(TypedDict):
+    """What ``AdvisorVisibleTranscript.provider_json`` holds."""
+
+    events: list[_TranscriptEvent]
+    availability_gaps: list[str]
+    current_request_ref: AdvisorRequestReference
+    scope: str
+    earlier_turns_shown_by_age: NotRequired[AdvisorHistoryAgeCounts]
+    request_size: NotRequired[_RequestSize]
 
 
 def _visible_call(call_id: str, name: str, arguments: str, *, received: bool) -> _VisibleCall:
@@ -166,8 +314,8 @@ def _current_event(message: ComposerMessage, event_id: str) -> _CurrentEvent:
     return event
 
 
-def _transcript_invocation(invocation: StoredToolInvocation) -> dict[str, JsonValue]:
-    projected: dict[str, JsonValue] = {
+def _transcript_invocation(invocation: StoredToolInvocation) -> _TranscriptInvocation:
+    projected: _TranscriptInvocation = {
         "tool_call_id": invocation.tool_call_id,
         "tool_name": invocation.tool_name,
         "status": invocation.status.value,
@@ -310,11 +458,12 @@ class AdvisorTranscriptHistory:
         records: Sequence[ChatMessageRecord],
         row_being_read: list[ChatMessageRecord],
     ) -> AdvisorTranscriptHistory:
-        events: list[dict[str, Any]] = []
+        events: list[_StoredEvent] = []
         row_ids: set[str] = set()
         prior_sequence: int | None = None
         found_current = False
-        public_call_records: dict[str, tuple[Mapping[str, Any], dict[str, Any]]] = {}
+        # By physical call: the row whose only public call it is, and that row's event.
+        public_call_records: dict[str, tuple[ChatMessageRecord, _StoredEvent]] = {}
         anchor_calls: list[AdvisorAnchorCall] = []
         for row in records:
             if type(row) is ChatMessageRecord:
@@ -356,7 +505,7 @@ class AdvisorTranscriptHistory:
                         raise AuditIntegrityError("Visible response coverage lacks its physical call identity")
                     recorded = public_call_records.get(recorded_call_id)
                     if recorded is not None:
-                        public_calls = [recorded[0]]
+                        public_calls = [envelope for envelope in recorded[0].tool_calls or () if envelope.get("_kind") == "llm_call_audit"]
                         checkpointed_public_event = recorded[1]
                 if row.role != "audit" or row.writer_principal != "compose_loop" or len(response_gaps) != 1 or len(public_calls) != 1:
                     raise AuditIntegrityError("Visible response coverage lacks its exact public Composer audit")
@@ -383,7 +532,7 @@ class AdvisorTranscriptHistory:
                 # Private provider snapshots, native metadata and public call
                 # diagnostics are not visible conversation events.
                 continue
-            event: dict[str, Any] = {
+            event: _StoredEvent = {
                 "event_id": str(row.id),
                 "source": "persisted_session",
                 "sequence_no": row.sequence_no,
@@ -445,7 +594,7 @@ class AdvisorTranscriptHistory:
                 if public_metadata.get("call_id") is not None and public_metadata["call_id"] in public_call_records:
                     raise AuditIntegrityError("Advisor public call history repeats a physical identity")
                 if public_metadata.get("call_id") is not None:
-                    public_call_records[public_metadata["call_id"]] = (public_calls[0], event)
+                    public_call_records[public_metadata["call_id"]] = (row, event)
                 if all(key in public_metadata for key in _ANCHOR_CALL_FIELDS):
                     split = public_metadata["request_byte_split"]
                     if split is not None and "total_bytes" not in split:
@@ -475,9 +624,7 @@ class AdvisorTranscriptHistory:
                 event["parent_assistant_id"] = str(row.parent_assistant_id) if row.parent_assistant_id is not None else None
                 event["history_availability"] = "stored_projection_original_result_bytes_unavailable"
                 event["primary_delivery"] = "historical_provider_delivery_not_reconstructed"
-                parent = next(
-                    (item for item in events if isinstance(item, dict) and item["event_id"] == str(row.parent_assistant_id)), None
-                )
+                parent = next((item for item in events if item["event_id"] == str(row.parent_assistant_id)), None)
                 matches = (
                     [call for call in parent.get("tool_calls", []) if call["tool_call_id"] == row.tool_call_id]
                     if parent is not None and parent["writer_principal"] == "compose_loop"
@@ -528,6 +675,7 @@ class AdvisorTranscriptHistory:
                         # provenance, never live child-session authority.
                         event["visible_event_availability"] = "unavailable_original_session_or_operation_binding"
                     else:
+                        linked: _TranscriptInvocation | _VisibleCall
                         if invocation_envelopes:
                             if public_record is None:
                                 raise AuditIntegrityError("Visible invocation lacks its exact public canonical event")
@@ -536,7 +684,7 @@ class AdvisorTranscriptHistory:
                             call_id, name = public_record.tool_call_id, public_record.tool_name
                         elif len(matches) == 1 and row.tool_call_id is not None:
                             linked = matches[0]
-                            display_args = linked["effective_arguments"]
+                            display_args = matches[0]["effective_arguments"]
                             call_id, name = row.tool_call_id, linked["tool_name"]
                         else:
                             raise AuditIntegrityError("Visible tool evidence lacks its exact owned parent")
@@ -559,7 +707,8 @@ class AdvisorTranscriptHistory:
                         linked["effective_arguments"] = (
                             payload["effective_arguments"] if payload["effective_arguments"] is not None else display_args
                         )
-                        linked.pop("effective_arguments_ref", None)
+                        if "effective_arguments_ref" in linked:
+                            del linked["effective_arguments_ref"]
                         linked["argument_provenance"] = "ordinary_received_and_effective_event"
                         if payload["selected_result"] is not None:
                             event["content"] = payload["selected_result"]
@@ -593,42 +742,50 @@ class AdvisorTranscriptHistory:
             raise AuditIntegrityError("Advisor history belongs to another authenticated request")
 
 
-def _redacted_events(events: list[dict[str, Any]]) -> list[JsonValue]:
+def _redacted_events(events: Sequence[_TranscriptEvent]) -> list[_TranscriptEvent]:
     """Redact authored text only; preserve owned ordering and linkage metadata."""
-    projected: list[JsonValue] = []
+    projected: list[_TranscriptEvent] = []
     for event in events:
-        value = dict(event)
-        for key in ("content", "provider_visible_prose_before_backend_augmentation"):
-            if type(value.get(key)) is str:
-                value[key] = _redact_text(value[key])
+        value = event.copy()
+        content = value.get("content")
+        if content is not None:
+            value["content"] = _redact_text(content)
         if "tool_calls" in value:
-            value["tool_calls"] = [
-                dict(call)
-                | {
-                    key: _redact_text(call[key]) if type(call[key]) is str else call[key]
-                    for key in ("received_arguments", "effective_arguments")
-                    if key in call
-                }
-                for call in value["tool_calls"]
-            ]
-        if "legacy_invocations" in value:
-            value["legacy_invocations"] = [
-                dict(call)
-                | {
-                    key: _redact_text(call[key]) if type(call.get(key)) is str else call.get(key)
-                    for key in ("arguments_canonical", "result_canonical", "error_message")
-                }
-                for call in value["legacy_invocations"]
-            ]
-        if "recovered_read" in value:
-            value["recovered_read"] = dict(value["recovered_read"]) | {
-                "content": _redact_sensitive_content(value["recovered_read"]["content"])
-            }
-        projected.append(cast(JsonValue, value))
+            value["tool_calls"] = [_redacted_call(call) for call in value["tool_calls"]]
+        if value["source"] == "persisted_session":
+            if "provider_visible_prose_before_backend_augmentation" in value:
+                value["provider_visible_prose_before_backend_augmentation"] = _redact_text(
+                    value["provider_visible_prose_before_backend_augmentation"]
+                )
+            if "legacy_invocations" in value:
+                value["legacy_invocations"] = [_redacted_invocation(call) for call in value["legacy_invocations"]]
+            if "recovered_read" in value:
+                recovered = value["recovered_read"].copy()
+                recovered["content"] = _redact_sensitive_content(recovered["content"])
+                value["recovered_read"] = recovered
+        projected.append(value)
     return projected
 
 
-def _recover_read_bodies(events: list[dict[str, Any]], reader: TranscriptBlobReader | None, session_id: str | None) -> None:
+def _redacted_call(call: _VisibleCall) -> _VisibleCall:
+    value = call.copy()
+    if value["received_arguments"] is not None:
+        value["received_arguments"] = _redact_text(value["received_arguments"])
+    if "effective_arguments" in value:
+        value["effective_arguments"] = _redact_text(value["effective_arguments"])
+    return value
+
+
+def _redacted_invocation(call: _TranscriptInvocation) -> _TranscriptInvocation:
+    value = call.copy()
+    result, message = call.get("result_canonical"), call.get("error_message")
+    value["arguments_canonical"] = _redact_text(call["arguments_canonical"])
+    value["result_canonical"] = None if result is None else _redact_text(result)
+    value["error_message"] = None if message is None else _redact_text(message)
+    return value
+
+
+def _recover_read_bodies(events: list[_StoredEvent], reader: TranscriptBlobReader | None, session_id: str | None) -> None:
     """Recover only a recorded successful read, through current blob custody.
 
     Parent/request identity selects the blob. The stored result's hash and
@@ -636,14 +793,15 @@ def _recover_read_bodies(events: list[dict[str, Any]], reader: TranscriptBlobRea
     result-side blob ids never supply access authority.
     """
     assistants = {event["event_id"]: event for event in events if event["role"] == "assistant"}
-    cache: dict[str, tuple[Mapping[str, Any], bytes] | None] = {}
+    cache: dict[str, tuple[BlobToolRecord, bytes] | None] = {}
     for event in events:
         if event["role"] != "tool" or event["source"] != "persisted_session":
             continue
         if event.get("writer_principal") != "compose_loop":
             event["read_body_availability"] = "unavailable_tool_writer_custody"
             continue
-        selections: list[tuple[str, str, str, Mapping[str, JsonValue], str]] = []
+        # Tool name, arguments, result and the recorded variant of that result (``None``: not recorded).
+        selections: list[tuple[str, str, str, str | None]] = []
         legacy = event.get("legacy_invocations")
         if legacy is not None:
             selections = [
@@ -651,14 +809,14 @@ def _recover_read_bodies(events: list[dict[str, Any]], reader: TranscriptBlobRea
                     call["tool_name"],
                     call["arguments_canonical"],
                     call["result_canonical"],
-                    call,
-                    "result_variant",
+                    call["result_variant"] if "result_variant" in call else None,
                 )
                 for call in legacy
                 if call["status"] == "success" and "result_canonical" in call and call["result_canonical"] is not None
             ]
         else:
-            parent = assistants.get(event.get("parent_assistant_id"))
+            parent_id = event.get("parent_assistant_id")
+            parent = assistants.get(parent_id) if parent_id is not None else None
             if parent is not None and (
                 parent.get("writer_principal") != "compose_loop"
                 or parent.get("creator_operation_id", parent.get("operation_id")) is None
@@ -678,20 +836,20 @@ def _recover_read_bodies(events: list[dict[str, Any]], reader: TranscriptBlobRea
                         calls[0]["tool_name"],
                         calls[0]["effective_arguments"],
                         event["content"],
-                        event,
-                        "display_variant",
+                        event["display_variant"] if "display_variant" in event else None,
                     )
                 ]
             elif event.get("tool_call_id") is not None:
                 event["read_body_availability"] = "unavailable_parent_request_binding"
-        for name, arguments_text, result_text, variant_fields, variant_key in selections:
+        for name, arguments_text, result_text, variant in selections:
             if name not in {"get_blob_content", "read_attachment"}:
                 continue
             if event.get("selected_result_retained") is True:
                 event["read_body_availability"] = "ordinary_visible_result_secret_redacted_no_blob_reread"
                 continue
-            recorded_variant = read_recorded_variant(variant_fields, variant_key, name)
-            if recorded_variant is not ToolResultVariant.COMPLETED:
+            if variant is None:
+                raise EarlierReleaseStoredToolInvocationError
+            if parse_recorded_variant(variant, name) is not ToolResultVariant.COMPLETED:
                 continue
             arguments, result = _json_object(arguments_text), _json_object(result_text)
             if arguments is None or result is None or result.get("success") is not True:
@@ -764,8 +922,8 @@ def _recover_read_bodies(events: list[dict[str, Any]], reader: TranscriptBlobRea
                 "start_char": start,
                 "end_char": end,
                 "content": text[start:end],
-                "created_by": metadata.get("created_by"),
-                "creation_modality": metadata.get("creation_modality"),
+                "created_by": metadata["created_by"],
+                "creation_modality": metadata["creation_modality"],
                 "origin_provenance": (
                     "recorded_origin_verified"
                     if "created_by" in data and "creation_modality" in data
@@ -805,11 +963,6 @@ ADVISOR_HISTORY_REPLIES_GAP: Final[str] = "older_turn_replies_not_shown"
 ADVISOR_HISTORY_SHORTENED_GAP: Final[str] = "older_requests_shortened_in_the_middle"
 ADVISOR_HISTORY_TURNS_GAP: Final[str] = "oldest_turns_not_shown"
 
-# Where the current request's full text lives; the event carrying one of these
-# as its ``content_ref`` stands for the current request.
-AdvisorRequestReference = Literal["complete_original_user_request_section", "initial_planner_request.intent"]
-_REQUEST_REFERENCES: Final[frozenset[str]] = frozenset(get_args(AdvisorRequestReference))
-
 
 @final
 @dataclass(frozen=True, slots=True)
@@ -834,7 +987,7 @@ class AdvisorHistoryByAge:
     def not_shown(self) -> int:
         return self.earlier_turns - self.whole - self.request_only
 
-    def payload(self) -> dict[str, JsonValue]:
+    def payload(self) -> AdvisorHistoryAgeCounts:
         return {
             "earlier_turns": self.earlier_turns,
             "shown_whole_request_and_reply": self.whole,
@@ -856,7 +1009,7 @@ class AdvisorPromptEstimate:
     """
 
     tokens: int
-    source: Literal["advisor_call", "composer_ratio", "fallback"]
+    source: _EstimateSource
     request_bytes: int
 
     @property
@@ -901,7 +1054,7 @@ def estimate_advisor_prompt_tokens(
     )
 
 
-def _earlier_event_limit(events: Sequence[dict[str, JsonValue]]) -> int:
+def _earlier_event_limit(events: Sequence[_TranscriptEvent]) -> int:
     """Index of the current request's reference event: every event before it belongs to an earlier turn.
 
     The reference event, any persisted row after it (an interrupted prefix of
@@ -914,12 +1067,12 @@ def _earlier_event_limit(events: Sequence[dict[str, JsonValue]]) -> int:
     )
 
 
-def _event_wire_bytes(event: dict[str, JsonValue]) -> int:
+def _event_wire_bytes(event: _TranscriptEvent) -> int:
     """An event's escaped share of the transcript inside a request message, plus its separator."""
     return escaped_bytes(json.dumps(event, ensure_ascii=False)) + 1
 
 
-def _older_request_event(event: dict[str, JsonValue]) -> tuple[dict[str, JsonValue], bool]:
+def _older_request_event(event: _StoredEvent) -> tuple[_StoredEvent, bool]:
     """An older human request as sent: whole up to the kept length, else head and tail with the fixed mark.
 
     The event's text is already redacted (``snapshot`` redacts before any
@@ -927,23 +1080,28 @@ def _older_request_event(event: dict[str, JsonValue]) -> tuple[dict[str, JsonVal
     shortened event carries the server-written ``shortened`` counts.
     """
     content = event["content"] if "content" in event else None
-    if type(content) is not str or len(content) <= ADVISOR_HISTORY_REQUEST_WHOLE_CHARS:
+    if content is None or len(content) <= ADVISOR_HISTORY_REQUEST_WHOLE_CHARS:
         return event, False
     head, tail = content[:ADVISOR_HISTORY_REQUEST_HEAD_CHARS], content[-ADVISOR_HISTORY_REQUEST_TAIL_CHARS:]
-    shortened: dict[str, JsonValue] = {
+    shown = event.copy()
+    shown["content"] = head + ADVISOR_HISTORY_SHORTENED_MARK + tail
+    shown["shortened"] = {
         "kept_head_chars": ADVISOR_HISTORY_REQUEST_HEAD_CHARS,
         "kept_tail_chars": ADVISOR_HISTORY_REQUEST_TAIL_CHARS,
         "original_chars": len(content),
     }
-    return event | {"content": head + ADVISOR_HISTORY_SHORTENED_MARK + tail, "shortened": shortened}, True
+    return shown, True
 
 
-def _shown_reply(event: dict[str, JsonValue]) -> dict[str, JsonValue]:
+def _shown_reply(event: _TranscriptEvent) -> _TranscriptEvent:
     """A reply the user was shown, as prose only: its tool-call arguments are tool traffic."""
-    return {key: value for key, value in event.items() if key != "tool_calls"}
+    shown = event.copy()
+    if "tool_calls" in shown:
+        del shown["tool_calls"]
+    return shown
 
 
-def _is_shown_reply(event: dict[str, JsonValue]) -> bool:
+def _is_shown_reply(event: _TranscriptEvent) -> bool:
     """A published composer reply: never a withheld candidate (``publication_status``) or a backend control event."""
     return (
         event["role"] == "assistant"
@@ -968,15 +1126,19 @@ class AdvisorVisibleTranscript:
     # Earlier calls that price the request (see ``estimate_advisor_prompt_tokens``); never rendered.
     anchor_calls: tuple[AdvisorAnchorCall, ...] = field(default=(), repr=False, compare=False)
 
+    def _document(self) -> _TranscriptDocument:
+        document: _TranscriptDocument = json.loads(self.provider_json)
+        return document
+
     def with_request_reference(
         self,
         reference: AdvisorRequestReference,
     ) -> AdvisorVisibleTranscript:
         """Point to the existing full request in another owned entry path."""
-        payload = json.loads(self.provider_json)
+        payload = self._document()
         payload["current_request_ref"] = reference
         for event in payload["events"]:
-            if event.get("content_ref") == "complete_original_user_request_section":
+            if "content_ref" in event and event["content_ref"] == "complete_original_user_request_section":
                 event["content_ref"] = reference
         return AdvisorVisibleTranscript(
             self.request,
@@ -996,7 +1158,7 @@ class AdvisorVisibleTranscript:
         events while one remains removes at least these bytes, because each
         separator is two. Removing a lone last event over-counts by one.
         """
-        payload = json.loads(self.provider_json)
+        payload = self._document()
         return tuple(len(json.dumps(event, ensure_ascii=False).encode("utf-8")) + 1 for event in payload["events"])
 
     def event_wire_bytes(self) -> tuple[int, ...]:
@@ -1009,8 +1171,7 @@ class AdvisorVisibleTranscript:
         convention: a lower bound while one event remains, one over when the
         lone last event goes.
         """
-        payload = json.loads(self.provider_json)
-        return tuple(escaped_bytes(json.dumps(event, ensure_ascii=False)) + 1 for event in payload["events"])
+        return tuple(_event_wire_bytes(event) for event in self._document()["events"])
 
     def sheddable_event_indices(self) -> tuple[int, ...]:
         """Indices of the events of earlier turns: every event before the current request's reference.
@@ -1022,7 +1183,7 @@ class AdvisorVisibleTranscript:
         (``legacy_invocations[0].result_canonical``) points inside its own
         event, so dropping that event leaves no reference dangling.
         """
-        payload = json.loads(self.provider_json)
+        payload = self._document()
         return tuple(range(_earlier_event_limit(payload["events"])))
 
     def without_events(self, indices: frozenset[int]) -> AdvisorVisibleTranscript:
@@ -1037,7 +1198,7 @@ class AdvisorVisibleTranscript:
             raise ValueError("a transcript already shaped for an Advisor request cannot be reduced again")
         if not indices <= frozenset(self.sheddable_event_indices()):
             raise ValueError("only sheddable transcript events can be omitted")
-        payload = json.loads(self.provider_json)
+        payload = self._document()
         payload["events"] = [event for index, event in enumerate(payload["events"]) if index not in indices]
         if CONTEXT_BUDGET_TRANSCRIPT_OMISSION_GAP not in payload["availability_gaps"]:
             payload["availability_gaps"].append(CONTEXT_BUDGET_TRANSCRIPT_OMISSION_GAP)
@@ -1051,7 +1212,7 @@ class AdvisorVisibleTranscript:
 
     def earlier_turn_count(self) -> int:
         """How many earlier turns this transcript holds: one per human request before the current one."""
-        events = json.loads(self.provider_json)["events"]
+        events = self._document()["events"]
         return sum(1 for event in events[: _earlier_event_limit(events)] if event["authorship"] == "human")
 
     def by_age(self, *, older_left_out: int = 0, whole_left_out: int = 0) -> AdvisorVisibleTranscript:
@@ -1084,10 +1245,11 @@ class AdvisorVisibleTranscript:
         """
         if self.history_by_age is not None:
             raise ValueError("a transcript already shaped for an Advisor request cannot be shaped again")
-        payload = json.loads(self.provider_json)
-        events: list[dict[str, JsonValue]] = payload["events"]
+        payload = self._document()
+        events = payload["events"]
         limit = _earlier_event_limit(events)
-        starts = [index for index, event in enumerate(events[:limit]) if event["authorship"] == "human"]
+        requests = {index: event for index, event in enumerate(events[:limit]) if event["authorship"] == "human"}
+        starts = list(requests)
         turns = len(starts)
         if turns == 0:
             return self
@@ -1096,14 +1258,14 @@ class AdvisorVisibleTranscript:
         whole_turns = max(0, min(ADVISOR_HISTORY_WHOLE_TURNS, turns) - whole_left_out)
         # Older requests, newest first, while the unbroken run fits its budget.
         budget_bytes = ADVISOR_HISTORY_OLDER_REQUESTS_TOKENS * CONTEXT_BUDGET_FALLBACK_BYTES_PER_TOKEN
-        older: dict[int, tuple[dict[str, JsonValue], bool]] = {}
+        older: dict[int, tuple[_StoredEvent, bool]] = {}
         spent = 0
         for start in reversed(starts[: turns - min(ADVISOR_HISTORY_WHOLE_TURNS, turns)]):
-            shown, cut = _older_request_event(events[start])
-            spent += _event_wire_bytes(shown)
+            shortest, cut = _older_request_event(requests[start])
+            spent += _event_wire_bytes(shortest)
             if spent > budget_bytes:
                 break
-            older[start] = (shown, cut)
+            older[start] = (shortest, cut)
         if whole_left_out and older_left_out < len(older):
             raise ValueError("a whole earlier turn goes only after every older request")
         for start in sorted(older)[:older_left_out]:
@@ -1117,7 +1279,7 @@ class AdvisorVisibleTranscript:
             reply = next((index for index in range(end - 1, start, -1) if _is_shown_reply(events[index])), None)
             if reply is not None:
                 replies.add(reply)
-        sent: list[JsonValue] = []
+        sent: list[_TranscriptEvent] = []
         left_out: list[int] = []
         shortened: list[int] = []
         prose_only: list[int] = []
@@ -1125,8 +1287,8 @@ class AdvisorVisibleTranscript:
             if index >= limit or index in whole_starts:
                 sent.append(event)
             elif index in older:
-                shown, cut = older[index]
-                sent.append(shown)
+                older_request, cut = older[index]
+                sent.append(older_request)
                 if cut:
                     shortened.append(index)
             elif index in replies:
@@ -1178,8 +1340,8 @@ class AdvisorVisibleTranscript:
         over_estimate = estimate.tokens > limit_tokens
         if self.history_by_age is None and not over_estimate:
             raise ValueError("a transcript with no earlier turn carries a size record only when it is over its estimate")
-        payload = json.loads(self.provider_json)
-        record: dict[str, JsonValue] = {
+        payload = self._document()
+        record: _RequestSize = {
             "estimated_prompt_tokens": estimate.tokens,
             "estimate_source": estimate.source,
             "declared_limit_tokens": limit_tokens,
@@ -1282,14 +1444,14 @@ class AdvisorTranscriptOwner:
         # recovered history it was taken from. Every snapshot still decodes
         # the history and re-checks blob access; only an identical recovered
         # history reuses its redaction (a turn takes several snapshots).
-        self._history_redaction: tuple[str, list[JsonValue]] | None = None
+        self._history_redaction: tuple[str, list[_TranscriptEvent]] | None = None
 
     def prepare_history(self) -> None:
         """Take the history's redaction now; pure and blob-reading, so a worker thread may run it."""
         self._projected_history()
 
-    def _projected_history(self) -> tuple[list[JsonValue], str, list[JsonValue]]:
-        events = json.loads(self._history.events_json) if self._history is not None else []
+    def _projected_history(self) -> tuple[list[_StoredEvent], str, list[_TranscriptEvent]]:
+        events: list[_StoredEvent] = json.loads(self._history.events_json) if self._history is not None else []
         _recover_read_bodies(events, self._blob_reader, self._history.session_id if self._history is not None else None)
         history_facts = stable_hash(events)
         cached = self._history_redaction
@@ -1433,11 +1595,10 @@ class AdvisorTranscriptOwner:
 
     def snapshot(self) -> AdvisorVisibleTranscript:
         history_events, history_facts, redacted_history = self._projected_history()
-        events = history_events
-        current_events = [json.loads(json.dumps(entry.event, ensure_ascii=False)) for entry in self._observed]
-        events.extend(current_events)
-        gaps: list[JsonValue] = [] if self._history is not None else ["authenticated_persisted_history_not_supplied"]
-        payload = {
+        current_events: list[_CurrentEvent] = [json.loads(json.dumps(entry.event, ensure_ascii=False)) for entry in self._observed]
+        events: list[_TranscriptEvent] = [*history_events, *current_events]
+        gaps: list[str] = [] if self._history is not None else ["authenticated_persisted_history_not_supplied"]
+        payload: _TranscriptDocument = {
             # Redaction is per event, so the history's redaction is reused as is.
             "events": [*redacted_history, *_redacted_events(current_events)],
             "availability_gaps": gaps,
@@ -1450,7 +1611,7 @@ class AdvisorTranscriptOwner:
         facts: set[str] = set()
         files: dict[tuple[str, str, int], list[tuple[int, int]]] = {}
         for event in current_events:
-            if event["role"] != "tool" or type(event.get("content")) is not str:
+            if event["role"] != "tool" or event["content"] is None:
                 continue
             result = _json_object(event["content"])
             if result is None or result.get("success") is not True or "data" not in result:

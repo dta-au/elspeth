@@ -64,12 +64,16 @@ class AdvisorEndResponse(AdvisorCheckpointResponse):
     publication_verdict: Literal["ADMIT", "WITHHOLD"]
 
 
+# A plain name, not a ``type`` alias: an alias would change the response schema sent to the provider.
+AbandonmentDecision = Literal["STOP_CONFIRMED", "CONTINUE", "CONTINUE_WITH_LIMITATION"]
+
+
 class AdvisorAbandonmentResponse(BaseModel):
     """A request-scoped stop decision, independent of graph and prose clearance."""
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
-    decision: Literal["STOP_CONFIRMED", "CONTINUE", "CONTINUE_WITH_LIMITATION"]
+    decision: AbandonmentDecision
     reason: str = Field(min_length=1, max_length=2000)
     next_action: str | None = Field(max_length=2000)
     question: str | None = Field(max_length=2000)

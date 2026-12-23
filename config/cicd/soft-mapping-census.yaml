@@ -754,8 +754,8 @@ files:
     Mapping[str, object]: 1
     dict[str, object]: 3
   src/elspeth/web/composer/advisor_transcript.py:
-    Mapping[str, Any]: 3
-    dict[str, Any]: 6
+    Mapping[str, Any]: 1
+    dict[str, Any]: 1
   src/elspeth/web/composer/audit.py:
     Mapping[str, Any]: 5
     dict[str, Any]: 1
@@ -838,7 +838,7 @@ files:
   src/elspeth/web/composer/reviewed_source_authority.py:
     boundary: 1
   src/elspeth/web/composer/service.py:
-    Mapping[str, Any]: 2
+    Mapping[str, Any]: 1
     Mapping[str, object]: 1
     dict[str, object]: 1
   src/elspeth/web/composer/session_tool.py:
@@ -1050,10 +1050,10 @@ files:
   src/elspeth/web/shareable_reviews/service.py:
     dict[str, object]: 1
 totals:
-  Mapping[str, Any]: 681
+  Mapping[str, Any]: 678
   Mapping[str, object]: 320
   MutableMapping[str, Any]: 9
   boundary: 66
-  dict[str, Any]: 819
+  dict[str, Any]: 814
   dict[str, object]: 379
-  soft: 2208
+  soft: 2200

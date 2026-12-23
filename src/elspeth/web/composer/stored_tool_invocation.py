@@ -70,7 +70,11 @@ def read_recorded_variant(fields: Mapping[str, JsonValue], key: str, tool_name: 
     """Read the producing variant of a stored result or its delivery projection."""
     if key not in fields:
         raise EarlierReleaseStoredToolInvocationError
-    value = fields[key]
+    return parse_recorded_variant(fields[key], tool_name)
+
+
+def parse_recorded_variant(value: JsonValue, tool_name: JsonValue) -> ToolResultVariant:
+    """Read one recorded variant that the caller has found present."""
     if type(value) is not str or value not in ToolResultVariant or not ToolResultVariant(value).matches_tool(tool_name):
         raise AuditIntegrityError("Tool evidence has an invalid stored result variant")
     return ToolResultVariant(value)
