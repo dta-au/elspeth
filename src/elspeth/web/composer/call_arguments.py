@@ -52,6 +52,9 @@ class _HeldArguments:
         if seal is not _SEAL:
             raise AuditIntegrityError("Tool-call arguments are made by the named constructors of their type")
         object.__setattr__(self, "value", value)
+        self.__post_init__()
+
+    def __post_init__(self) -> None:
         freeze_fields(self, "value")
 
     def to_wire(self) -> dict[str, Any]:

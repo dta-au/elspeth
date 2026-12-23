@@ -60,6 +60,9 @@ class ReviewedPipelineArguments:
         if seal is not _SEAL:
             raise AuditIntegrityError("Reviewed pipeline arguments are made by the named constructors of their type")
         object.__setattr__(self, "value", value)
+        self.__post_init__()
+
+    def __post_init__(self) -> None:
         freeze_fields(self, "value")
 
     @classmethod
