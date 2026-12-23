@@ -276,6 +276,8 @@ def assess_floor(
     if missing and not outstanding:
         outstanding.update(record.claims)
     return FloorAssessment(
+        record.tool,
+        record.claims,
         tuple(cell for cell in required if cell in missing),
         tuple(claim for claim in claims if claim in outstanding),
         divergent,

@@ -50,6 +50,7 @@ from tests.unit.web.composer.test_pipeline_planner import (
 )
 from tests.unit.web.composer.test_planner_strict_dialect import _PLANNER_MODEL
 from tests.unit.web.composer.test_private_evidence_persistence import _private_rows
+from tests.unit.web.composer.tool_dictionary.case_groups import INPUTS as _INPUTS
 from tests.unit.web.composer.tool_dictionary.observations import (
     EvidenceObservation,
     Missing,
@@ -60,7 +61,6 @@ from tests.unit.web.composer.tool_dictionary.observations import (
     WireObservation,
     capture_step,
 )
-from tests.unit.web.composer.tool_dictionary.reference_cases import _INPUTS
 from tests.unit.web.composer.tool_dictionary.snapshot import _provider_names
 from tests.unit.web.composer.tool_dictionary.web_cases import _feedback, _instruction
 

@@ -9,6 +9,7 @@ from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
 from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tool_dictionary.records import ObservationRef
 from tests.unit.web.composer.tool_dictionary.approval_cases import assert_approval_meaning, run_approval_case
+from tests.unit.web.composer.tool_dictionary.case_groups import VARIANTS
 from tests.unit.web.composer.tool_dictionary.discovery_cases import assert_discovery_meaning, discovery_observation, run_discovery_case
 from tests.unit.web.composer.tool_dictionary.mcp_cases import McpDifference, assert_mcp_meaning, run_mcp_case
 from tests.unit.web.composer.tool_dictionary.observations import VariantObservation
@@ -16,47 +17,15 @@ from tests.unit.web.composer.tool_dictionary.planner_cases import assert_planner
 from tests.unit.web.composer.tool_dictionary.reference_cases import assert_direct_meaning, run_direct_case
 from tests.unit.web.composer.tool_dictionary.web_cases import assert_web_meaning, run_web_case
 
-_PYTHON = ("direct.default", "direct.schema-raising", "direct.schema-returning", "discovery")
-_WEB = ("web.none", "web.openai_strict")
-_PLANNER = ("planner.none", "planner.openai_strict")
-_COMMON = (*_PYTHON, *_WEB, "mcp")
-_FULL = (*_PYTHON, *_WEB, *_PLANNER, "mcp")
 _DIALECTS = (ToolContractDialect.NONE, ToolContractDialect.OPENAI_STRICT)
-_MATRIX: dict[ToolId, dict[str, tuple[str, ...]]] = {
-    ToolId("set_metadata"): {
-        "rename": _COMMON,
-        "extra": _COMMON,
-        "root-repair": _WEB,
-        "approval-accept": _WEB,
-        "approval-reject": _WEB,
-        "approval-stale": _WEB,
-        "approval-equal": _WEB,
-    },
-    ToolId("inspect_prompt_targets"): {
-        "multipart": _COMMON,
-        "missing": _COMMON,
-        "extra": _COMMON,
-        "root-repair": _WEB,
-        "empty": ("discovery",),
-        "malformed": ("discovery",),
-    },
-    ToolId("get_expression_grammar"): {
-        "read": _FULL,
-        "extra": _FULL,
-        "root-repair": (*_WEB, *_PLANNER),
-        "false-marker": _PLANNER,
-        "repeat": _PLANNER,
-        "omitted": _PLANNER,
-    },
-}
-REFERENCE_CASES: tuple[tuple[ToolId, str], ...] = tuple((tool, case) for tool, cases in _MATRIX.items() for case in cases)
+REFERENCE_CASES: tuple[tuple[ToolId, str], ...] = tuple((ToolId(tool), case) for tool, case in VARIANTS)
 
 
 async def observe_case(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, case_id: str) -> tuple[VariantObservation, ...]:
     """Assert meanings on live results before returning ordered observations for byte comparison."""
     if (tool, case_id) not in REFERENCE_CASES:
         raise ValueError(f"unknown reference case: {tool.value}/{case_id}")
-    expected = _MATRIX[tool][case_id]
+    expected = VARIANTS[tool.value, case_id]
     variants: list[VariantObservation] = []
 
     def scratch(name: str) -> Path:

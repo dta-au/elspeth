@@ -13,7 +13,7 @@ from scripts.cicd.check_composer_tool_dictionary import base_witness_reader, com
 
 from elspeth.web.composer.tool_dictionary.checker import BacklogMismatch, RegistrarSnapshot, check_inventory
 from elspeth.web.composer.tool_dictionary.owners import REGISTRAR_OWNERS, PythonOwnerRef, SymbolRef, ToolId
-from elspeth.web.composer.tool_dictionary.records import ClaimRef, InventoryVerdict, RequirementKind, evaluate_inventory
+from elspeth.web.composer.tool_dictionary.records import ClaimRef, FloorAssessment, InventoryVerdict, RequirementKind, evaluate_inventory
 from elspeth.web.composer.tool_dictionary.yaml_contracts import (
     EntryDocument,
     InventoryClaim,
@@ -599,7 +599,7 @@ def _assert_run_completes_outstanding(repo: Path, base: str, entry: EntryDocumen
     """A captured witness alone does not qualify an inventory claim."""
     snapshot = _metadata_snapshot()
     (record,) = check_inventory(snapshot, (entry,), parse_backlog_text(_REPLACED_BACKLOG.decode("utf-8")))
-    verdict = evaluate_inventory(record)
+    verdict = evaluate_inventory(record, None)
     assert verdict.verdict is InventoryVerdict.INVENTORY_ONLY
     assert ClaimRef(ToolId("set_metadata"), "effects.empty_patch") in verdict.outstanding
     comparison = compare_named_base(repo, base, _REPLACED_BACKLOG, current_entries=(entry,))
@@ -828,7 +828,8 @@ def test_g4_cross_tool_replacement_reads_old_entry_witness_from_base(tmp_path: P
         b"schema_version: 1\noutstanding:\n  - tool: list_sources\n    claim:\n      namespace: list_sources\n"
         b"      claim_id: effects.old_other\nadditions: []\n"
     )
-    repo, _ = _repo(tmp_path, baseline=base_backlog)
+    # The base backlog owes nothing for set_metadata, so its base entry holds no claim either.
+    repo, _ = _repo(tmp_path, baseline=base_backlog, entry_text="schema_version: 1\nnamespace: set_metadata\nclaims: []\n")
     (repo / "config/cicd/composer-tool-contracts/list_sources.yaml").write_text(old_entry, encoding="utf-8")
     witness = repo / "tests/fixtures/composer_tool_contracts/observed/list_sources/empty_patch.json"
     witness.parent.mkdir(parents=True)
@@ -929,3 +930,124 @@ def test_g4_claim_identity_laundering(tmp_path: Path) -> None:
     entry = EntryDocument(ToolId("set_metadata"), (InventoryClaim("qualification.complete", "changed meaning"),))
     with pytest.raises(ValueError, match="claim meaning changed"):
         compare_named_base(repo, base, _BACKLOG, current_entries=(entry,))
+
+
+_REPLACED_CLAIM = "set_metadata/effects.empty_patch"
+_EMPTY_BACKLOG = b"schema_version: 1\noutstanding: []\nadditions: []\n"
+
+
+def test_g4_claim_earned_in_place_leaves_the_backlog(tmp_path: Path) -> None:
+    repo, base = _repo(tmp_path, baseline=_REPLACED_BACKLOG, entry_text=_REPLACED_ENTRY)
+    entry = parse_entry_text(_REPLACED_ENTRY, "set_metadata")
+    with pytest.raises(ValueError, match="backlog members changed"):
+        compare_named_base(repo, base, _EMPTY_BACKLOG, current_entries=(entry,))
+    comparison = compare_named_base(repo, base, _EMPTY_BACKLOG, current_entries=(entry,), discharged=frozenset({_REPLACED_CLAIM}))
+    assert comparison.removed == comparison.earned == frozenset({_REPLACED_CLAIM})
+    assert comparison.added == frozenset()
+
+
+def test_g4_placeholder_leaves_only_through_a_replacement_that_is_owed_or_earned(tmp_path: Path) -> None:
+    repo, base = _repo(tmp_path)
+    entry = parse_entry_text(_REPLACED_ENTRY, "set_metadata")
+    with pytest.raises(ValueError, match="replacement must pair"):
+        compare_named_base(repo, base, _EMPTY_BACKLOG, current_entries=(entry,))
+    comparison = compare_named_base(repo, base, _EMPTY_BACKLOG, current_entries=(entry,), discharged=frozenset({_REPLACED_CLAIM}))
+    assert comparison.removed == frozenset({"set_metadata/qualification.complete"})
+    assert comparison.earned == frozenset({_REPLACED_CLAIM})
+
+
+def test_g4_one_earned_replacement_cannot_carry_an_unproved_sibling_out(tmp_path: Path) -> None:
+    repo, base = _repo(tmp_path)
+    old = "qualification.complete"
+    entry = parse_entry_text(_entry_text(_reviewed_row("effects.one", old), _reviewed_row("effects.two", old)), "set_metadata")
+    one = frozenset({"set_metadata/effects.one"})
+    with pytest.raises(ValueError, match=r"replacement must pair.*effects\.two"):
+        compare_named_base(repo, base, _EMPTY_BACKLOG, current_entries=(entry,), discharged=one)
+    comparison = compare_named_base(repo, base, _backlog_bytes("effects.two"), current_entries=(entry,), discharged=one)
+    assert comparison.earned == one and comparison.added == frozenset({"set_metadata/effects.two"})
+
+
+def _earned_base(tmp_path: Path) -> tuple[Path, str]:
+    """A base with two reviewed claims. The backlog names only the second, so the first is earned."""
+    return _repo(
+        tmp_path,
+        baseline=_backlog_bytes("effects.owed"),
+        entry_text=_entry_text(_reviewed_row("effects.earned"), _reviewed_row("effects.owed")),
+    )
+
+
+def _entry(*rows: str) -> EntryDocument:
+    return parse_entry_text(_entry_text(*rows), "set_metadata")
+
+
+def test_g4_earned_claim_cannot_be_deleted(tmp_path: Path) -> None:
+    repo, base = _earned_base(tmp_path)
+    earned, owed = _reviewed_row("effects.earned"), _reviewed_row("effects.owed")
+    proof = frozenset({"set_metadata/effects.earned"})
+    kept = compare_named_base(repo, base, _backlog_bytes("effects.owed"), current_entries=(_entry(earned, owed),), discharged=proof)
+    assert kept.added == kept.removed == kept.earned == frozenset()
+    with pytest.raises(ValueError, match=r"^base claims removed without a replacement: \['set_metadata/effects\.earned'\]$"):
+        compare_named_base(repo, base, _backlog_bytes("effects.owed"), current_entries=(_entry(owed),))
+    # An inventory placeholder states no rule, so it is not a replacement.
+    with pytest.raises(ValueError, match="base claims removed without a replacement"):
+        compare_named_base(repo, base, _backlog_bytes("effects.owed"), current_entries=(_entry(_INVENTORY_ROW, owed),))
+
+
+def test_g4_earned_claim_can_be_corrected_by_a_named_replacement(tmp_path: Path) -> None:
+    repo, base = _earned_base(tmp_path)
+    corrected, owed = _reviewed_row("effects.corrected", "effects.earned"), _reviewed_row("effects.owed")
+    entry, name = _entry(corrected, owed), "set_metadata/effects.corrected"
+    still_owed = compare_named_base(repo, base, _backlog_bytes("effects.corrected", "effects.owed"), current_entries=(entry,))
+    assert still_owed.added == frozenset({name}) and still_owed.removed == still_owed.earned == frozenset()
+    proven = compare_named_base(repo, base, _backlog_bytes("effects.owed"), current_entries=(entry,), discharged=frozenset({name}))
+    assert proven.earned == frozenset({name}) and proven.added == proven.removed == frozenset()
+    # Neither owed nor earned: the correction would leave no trace.
+    with pytest.raises(ValueError, match=r"replacement must pair.*effects\.earned -> set_metadata/effects\.corrected$"):
+        compare_named_base(repo, base, _backlog_bytes("effects.owed"), current_entries=(entry,))
+
+
+def test_g4_invalid_replacement_of_an_earned_claim_is_refused(tmp_path: Path) -> None:
+    repo, base = _earned_base(tmp_path)
+    earned, owed = _reviewed_row("effects.earned"), _reviewed_row("effects.owed")
+    backlog = _backlog_bytes("effects.corrected", "effects.owed")
+    with pytest.raises(ValueError, match="expected nonempty YAML string"):
+        _entry(_reviewed_row("effects.corrected", "effects.earned").replace("rule: Reviewed effects.corrected.", "rule: ' '"), owed)
+    with pytest.raises(ValueError, match=r"replacement must pair.*effects\.unknown -> set_metadata/effects\.corrected$"):
+        compare_named_base(
+            repo, base, backlog, current_entries=(_entry(earned, _reviewed_row("effects.corrected", "effects.unknown"), owed),)
+        )
+    # The old claim must be gone. Two rules for one name would leave open which of them holds.
+    with pytest.raises(ValueError, match=r"replacement must pair.*effects\.earned -> set_metadata/effects\.corrected$"):
+        compare_named_base(
+            repo, base, backlog, current_entries=(_entry(earned, _reviewed_row("effects.corrected", "effects.earned"), owed),)
+        )
+    # A claim that the base already has cannot take over the earned one.
+    with pytest.raises(ValueError, match="claim meaning changed"):
+        compare_named_base(
+            repo, base, _backlog_bytes("effects.owed"), current_entries=(_entry(_reviewed_row("effects.owed", "effects.earned")),)
+        )
+
+
+@pytest.mark.parametrize("identity", ["set_metadata/no.such_claim", "set_metadata/qualification.complete"])
+def test_g4_discharge_must_name_a_current_reviewed_claim(tmp_path: Path, identity: str) -> None:
+    repo, base = _repo(tmp_path)
+    placeholder = parse_entry_text(_entry_text(_INVENTORY_ROW), "set_metadata")
+    with pytest.raises(ValueError, match="discharged claim is not a current reviewed claim"):
+        compare_named_base(repo, base, _EMPTY_BACKLOG, current_entries=(placeholder,), discharged=frozenset({identity}))
+
+
+def test_g4_backlog_equals_what_the_proof_still_owes() -> None:
+    snapshot = _metadata_snapshot()
+    entry = parse_entry_text(_REPLACED_ENTRY, "set_metadata")
+    owed, empty = parse_backlog_text(_REPLACED_BACKLOG.decode()), parse_backlog_text(_EMPTY_BACKLOG.decode())
+    claims = (ClaimRef(ToolId("set_metadata"), "effects.empty_patch"),)
+    complete = FloorAssessment(ToolId("set_metadata"), claims, (), (), False, False)
+    check_inventory(snapshot, (entry,), owed)
+    check_inventory(snapshot, (entry,), empty, (complete,))
+    for backlog, assessments in ((empty, ()), (owed, (complete,)), (empty, (replace(complete, outstanding=claims),))):
+        with pytest.raises(BacklogMismatch):
+            check_inventory(snapshot, (entry,), backlog, assessments)
+    with pytest.raises(ValueError, match="duplicate or unknown assessment"):
+        check_inventory(snapshot, (entry,), empty, (complete, complete))
+    with pytest.raises(ValueError, match="duplicate or unknown assessment"):
+        check_inventory(snapshot, (entry,), owed, (replace(complete, tool=ToolId("other")),))

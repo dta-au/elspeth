@@ -3,7 +3,8 @@
 Reference for the composer-facing tools and export surfaces available to the
 LLM pipeline composer. Composer uses a tool-use loop where the LLM translates
 natural-language pipeline descriptions into valid ELSPETH pipeline
-configurations.
+configurations. [All Tools](#all-tools) lists every tool with its paths and
+arguments. The sections before it explain the tools that need more words.
 
 ---
 
@@ -18,6 +19,7 @@ configurations.
 - [Secret Tools](#secret-tools)
 - [Tool Result Format](#tool-result-format)
 - [Expression Syntax Quick Reference](#expression-syntax-quick-reference)
+- [All Tools](#all-tools)
 
 ---
 
@@ -56,8 +58,9 @@ live under `tests/unit/scripts/`, `tests/unit/web/composer/`, and the frontend
 tests. Tool responses have their own owned shape and redaction checks; an
 argument check does not certify a response.
 
-The 55 tools are listed in `config/cicd/composer-tool-contracts/`, one file per
-tool. No tool has a tested contract yet: all 55 are open in
+[All Tools](#all-tools) shows which tools have a verified contract. The rules of
+each tool are in `config/cicd/composer-tool-contracts/`, one file per tool, and
+the rules still without a complete proof are in
 `config/cicd/composer-tool-contract-backlog.yaml`.
 
 A tool call runs only when its tool was in the list sent with that provider
@@ -737,3 +740,471 @@ row.get('optional_field') is not None
 row['score'] > 0.5 and row['status'] != 'rejected'
 len(row['name']) > 0
 ```
+
+---
+
+## All Tools
+
+<!-- BEGIN GENERATED: every Composer tool (check_composer_tool_dictionary.py --write-page) -->
+
+The Composer has 55 tools. 0 of them have a verified contract: every rule of the tool is shown by an
+executed test on every path that can call it. For the others this proof is not complete. That alone does not mean that
+a fault is known.
+
+| Tool | First sentence of what a model is told | Effect | Paths | Contract |
+|---|---|---|---|---|
+| `change_substring` | Change exact text in one LLM prompt target. | Changes the draft | direct, web.none, web.openai_strict, mcp, approval-replay | Not yet verified: its rules are not reviewed |
+| `clear_source` | Clear a source. | Changes the draft | direct, web.none, web.openai_strict, mcp, approval-replay | Not yet verified: its rules are not reviewed |
+| `create_blob` | Create a new file (blob) from inline content. | Changes files or their use | direct, web.none, web.openai_strict | Not yet verified: its rules are not reviewed |
+| `delete_blob` | Delete a blob (file) and its storage. | Changes files or their use | direct, web.none, web.openai_strict, approval-replay | Not yet verified: its rules are not reviewed |
+| `delete_session` | Delete a saved composition session. | Changes saved sessions | mcp | Not yet verified: its rules are not reviewed |
+| `diff_pipeline` | Compare with the newest validated state other than the working state. | Reads | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict, mcp | Not yet verified: its rules are not reviewed |
+| `emit_pipeline_proposal` | Return one complete canonical pipeline proposal for server validation, alone in its tool-call turn. | Ends the turn | planner.none, planner.openai_strict | Not yet verified: its rules are not reviewed |
+| `explain_validation_error` | Get a human-readable explanation of a validation error with suggested fixes. | Reads | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict, mcp | Not yet verified: its rules are not reviewed |
+| `generate_yaml` | Generate ELSPETH pipeline YAML from the current composition state. | Reads | mcp | Not yet verified: its rules are not reviewed |
+| `get_audit_info` | Return facts about ELSPETH's Landscape audit trail. | Reads | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict, mcp | Not yet verified: its rules are not reviewed |
+| `get_blob_content` | Retrieve a blob for inspection: `blob_id`, `filename`, `mime_type`, and UTF-8 decoded `content`. | Reads files | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict | Not yet verified: its rules are not reviewed |
+| `get_blob_metadata` | Get metadata for a specific blob (file) by ID: `id`, `filename`, `mime_type`, `size_bytes`, `content_hash`, and `status`. | Reads files | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict | Not yet verified: its rules are not reviewed |
+| `get_expression_grammar` | Get the expression syntax reference for gate conditions, value_transform expressions and LLM result_checks. | Reads | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict, mcp | Not yet verified: its rules are not reviewed |
+| `get_pipeline_state` | Inspect graph or since_start changes. | Reads | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict, mcp | Not yet verified: its rules are not reviewed |
+| `get_plugin_assistance` | Retrieve plugin-owned guidance for a source, transform, or sink. | Reads | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict, mcp | Not yet verified: its rules are not reviewed |
+| `get_plugin_schema` | Get a plugin's configuration schema. | Reads | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict, mcp | Not yet verified: its rules are not reviewed |
+| `handoff_to_user` | End authoring immediately and talk to the user. | Ends the turn | web.none, web.openai_strict, planner.none, planner.openai_strict | Not yet verified: its rules are not reviewed |
+| `inspect_prompt_targets` | Inspect an LLM node's inline prompt text targets. | Reads | direct, discovery, web.none, web.openai_strict, mcp | Not yet verified: its rules are not reviewed |
+| `inspect_source` | Return bounded structural facts about a blob-backed source: `source_kind`, `observed_headers`, `runtime_headers`, `field_name_mapping` (raw CSV labels to runtime row keys), `sample_row_count`, `inferred_types` (lexical scalar-type observations per column, not runtime coercions), `url_candidates`, and `warnings`, plus `byte_range_inspected` (the byte window inspected) and `redacted_identity` (`filename`, `mime_type`, `byte_size`, `blob_id`, `content_hash_prefix` — nothing secret). | Reads files | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict | Not yet verified: its rules are not reviewed |
+| `list_blobs` | List uploaded/created files (blobs) in this session with metadata: each entry carries `id`, `filename`, `mime_type`, `size_bytes`, `status`, `created_by`, and `creation_modality`. | Reads files | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict | Not yet verified: its rules are not reviewed |
+| `list_composer_blobs` | List ready blobs available for audited inline-content authoring. | Reads files | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict | Not yet verified: its rules are not reviewed |
+| `list_models` | List available LLM model identifiers. | Reads | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict, mcp | Not yet verified: its rules are not reviewed |
+| `list_secret_refs` | List available secret references (API keys, credentials). | Reads secret names | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict | Not yet verified: its rules are not reviewed |
+| `list_sessions` | List all saved composition sessions. | Reads | mcp | Not yet verified: its rules are not reviewed |
+| `list_sinks` | List available sink plugins. | Reads | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict, mcp | Not yet verified: its rules are not reviewed |
+| `list_sources` | List available source plugins. | Reads | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict, mcp | Not yet verified: its rules are not reviewed |
+| `list_transforms` | List available transform plugins as a selection index: each entry carries only `name`, `description`, `capability_tags`, `web_config_authority` and `policy_capabilities` (`capability`, `control_role`, `blocks_positive_detection`), with no configuration. | Reads | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict, mcp | Not yet verified: its rules are not reviewed |
+| `load_session` | Load a previously saved composition session. | Changes the draft | mcp | Not yet verified: its rules are not reviewed |
+| `new_session` | Create a new empty composition session. | Changes saved sessions and the draft | mcp | Not yet verified: its rules are not reviewed |
+| `patch_node_options` | Apply a shallow merge-patch to a node's options. | Changes the draft | direct, web.none, web.openai_strict, mcp, approval-replay | Not yet verified: its rules are not reviewed |
+| `patch_output_options` | Apply a shallow merge-patch to an output's options. | Changes the draft | direct, web.none, web.openai_strict, mcp, approval-replay | Not yet verified: its rules are not reviewed |
+| `patch_source_options` | Apply a shallow merge-patch to a named source's options. | Changes the draft | direct, web.none, web.openai_strict, mcp, approval-replay | Not yet verified: its rules are not reviewed |
+| `preview_pipeline` | Preview the current pipeline without executing it. | Reads | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict, mcp | Not yet verified: its rules are not reviewed |
+| `read_attachment` | Read ONE authorized session attachment's complete UTF-8 text in ONE tool call. | Reads files | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict | Not yet verified: its rules are not reviewed |
+| `remove_edge` | Remove an edge by ID. | Changes the draft | direct, web.none, web.openai_strict, mcp, approval-replay | Not yet verified: its rules are not reviewed |
+| `remove_node` | Remove a node and all its edges. | Changes the draft | direct, web.none, web.openai_strict, mcp, approval-replay | Not yet verified: its rules are not reviewed |
+| `remove_output` | Remove a pipeline output (sink) by name. | Changes the draft | direct, web.none, web.openai_strict, mcp, approval-replay | Not yet verified: its rules are not reviewed |
+| `report_composer_bug` | Record a suspected Composer bug: the skill or a tool description says one thing and a tool call did another. | Changes files or their use | direct, web.none, web.openai_strict | Not yet verified: its rules are not reviewed |
+| `request_advisor_hint` | ESCAPE HATCH — use cannot_complete as soon as missing or contradictory information, an unavailable capability, or an unreasonable requirement prevents a faithful result. | Asks an advisor or the user | web.none, web.openai_strict | Not yet verified: its rules are not reviewed |
+| `request_interpretation_review` | Ask the user to review an LLM-authored assumption before it is finalised into the pipeline. | Asks an advisor or the user | web.none, web.openai_strict | Not yet verified: its rules are not reviewed |
+| `restore_parked_graph` | Restore the exact advertised parked graph and end this turn with your message. | Ends the turn | web.none, web.openai_strict, planner.none, planner.openai_strict | Not yet verified: its rules are not reviewed |
+| `save_session` | Save the current composition state to a session file. | Changes saved sessions | mcp | Not yet verified: its rules are not reviewed |
+| `set_metadata` | Update pipeline metadata (name and description only). | Changes the draft | direct, web.none, web.openai_strict, mcp, approval-replay | Not yet verified: its rules are not reviewed |
+| `set_output` | Add or replace a pipeline output (sink). | Changes the draft | direct, web.none, web.openai_strict, mcp, approval-replay | Not yet verified: its rules are not reviewed |
+| `set_pipeline` | Atomically create or fully rebuild a pipeline. | Changes the draft | direct, web.none, web.openai_strict, mcp, approval-replay, canonical-commit, frozen-retry | Not yet verified: its rules are not reviewed |
+| `set_source` | Set or replace a named pipeline source. | Changes the draft | direct, web.none, web.openai_strict, mcp, approval-replay | Not yet verified: its rules are not reviewed |
+| `set_source_from_blob` | Wire a blob as the pipeline source. | Changes files or their use | direct, web.none, web.openai_strict, approval-replay | Not yet verified: its rules are not reviewed |
+| `set_source_from_blobs` | Wire one or more READY session blobs as a blob_rows source: one blob becomes one row carrying its payload hash and bounded metadata, in the given order. | Changes files or their use | direct, web.none, web.openai_strict, approval-replay | Not yet verified: its rules are not reviewed |
+| `splice_transform` | Insert one transform between a predecessor and successor on an existing direct linear on_success path. | Changes the draft | direct, web.none, web.openai_strict, mcp, approval-replay | Not yet verified: its rules are not reviewed |
+| `update_blob` | Update the content of an existing blob (file). | Changes files or their use | direct, web.none, web.openai_strict, approval-replay | Not yet verified: its rules are not reviewed |
+| `upsert_edge` | Add or update a connection between nodes. | Changes the draft | direct, web.none, web.openai_strict, mcp, approval-replay | Not yet verified: its rules are not reviewed |
+| `upsert_node` | Add or update a pipeline node. | Changes the draft | direct, web.none, web.openai_strict, mcp, approval-replay | Not yet verified: its rules are not reviewed |
+| `validate_secret_ref` | Check if a secret reference exists and is accessible to the current user. | Reads secret names | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict | Not yet verified: its rules are not reviewed |
+| `wire_blob_inline_ref` | Author a widened blob_ref inline_content marker at a canonical field_path. | Changes files or their use | direct, web.none, web.openai_strict, approval-replay | Not yet verified: its rules are not reviewed |
+| `wire_secret_ref` | Place a secret reference marker in the pipeline config. | Changes the draft | direct, web.none, web.openai_strict, approval-replay | Not yet verified: its rules are not reviewed |
+
+The paths are:
+
+- `direct`: Python call
+- `discovery`: Python read
+- `web`: Web Composer
+- `planner`: Pipeline planner
+- `mcp`: MCP server
+- `approval-replay`: Approved proposal
+- `canonical-commit`: Pipeline commit
+- `frozen-retry`: Retry of a commit
+
+`none` and `openai_strict` are the two forms in which the arguments are offered to a model.
+
+The shared difference: when a model sends a call whose arguments are not a readable JSON object, the Web Composer
+answers that call, while the pipeline planner drops the reply and asks again, up to twice. Nothing runs in either case.
+
+### Arguments of Every Tool
+
+**`change_substring`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `target` | object | Yes | One inline prompt text target. |
+| `expected_sha256` | string | Yes | SHA-256 of the selected text's UTF-8 bytes from inspection. |
+| `expected_state_id` | string or null | Yes | Current composition state ID from inspection; required for inline targets. |
+| `edits` | array of object | Yes | One to 32 exact substring replacements, applied in order to this one target. |
+
+**`clear_source`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `source_name` | string | No | Source root name to clear. Defaults to 'source'. |
+
+**`create_blob`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `filename` | string | Yes | Filename for the blob (e.g. 'urls.csv', 'seed.json'). |
+| `mime_type` | `application/json` or `application/jsonl` or `application/x-jsonlines` or `text/csv` or `text/jsonl` or `text/plain` | Yes | MIME type of the content. |
+| `content` | string | Yes | The file content as a string. |
+| `description` | string | No | Optional description of the file's purpose. |
+
+**`delete_blob`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `blob_id` | string | Yes | ID of the blob to delete. |
+
+**`delete_session`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `session_id` | string | Yes | Session ID to delete. |
+
+**`diff_pipeline`** takes no arguments.
+
+**`emit_pipeline_proposal`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `pipeline` | object | Yes |  |
+
+**`explain_validation_error`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `error_text` | string | Yes | The validation error message to explain. |
+
+**`generate_yaml`** takes no arguments.
+
+**`get_audit_info`** takes no arguments.
+
+**`get_blob_content`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `blob_id` | string | Yes | ID of the blob to read. |
+| `offset_chars` | integer | No | Start offset in original Unicode code points. |
+| `expected_content_hash` | string or null | No | Verified original-byte SHA256. Use null at offset 0 for no expected identity constraint; a canonical non-null hash is required after offset 0. Every non-null hash is checked, even at offset 0. |
+
+**`get_blob_metadata`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `blob_id` | string | Yes | Blob ID. |
+
+**`get_expression_grammar`** takes no arguments.
+
+**`get_pipeline_state`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `field_path` | string | No | Exact JSON pointer: node /input or /options/system_prompt; output /options/<key>. Wrapper /node/input works. Source /sources/<name>/on_success or /on_success. Empty reads bounded pages. |
+| `offset_chars` | integer | No | Page `offset_chars` (default 0) within `total_chars`. Follow `next_offset_chars`; supply the returned `sha256` as expected_sha256. |
+| `expected_sha256` | string | No | Content identity returned by the previous page; required when offset_chars is greater than zero. |
+| `since_start` | boolean | No | Return `changes` from `baseline_kind` request_start and `from_version`: each `operation` has a `path` and optional `value`. The `projection` keys components by ID. Do not combine with component; default false. |
+| `component` | string | No | Optional: return only one component — 'source', a node ID, or an output name. Accepted full-state aliases: omit component, pass 'full', 'all', 'pipeline', or pass the empty string. Use 'set_pipeline_arguments' for the flat authoring document; the web set_pipeline call requires {"pipeline": <document>}. That document is refused when a source bound with set_source_from_blob is named other than 'source' or sits beside other sources; then read the node or output by its id instead. Ordinary inspection output is diagnostic only. |
+
+**`get_plugin_assistance`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `plugin_type` | `source` or `transform` or `sink` | Yes | Plugin family. 'source', 'transform', or 'sink'. |
+| `plugin_name` | string | Yes | Plugin name (e.g. 'csv', 'web_scrape', 'database'). |
+| `issue_code` | string or null | No | Optional. Stable issue identifier owned by the plugin for failure-time guidance. Omit or pass null for discovery-time guidance. |
+
+**`get_plugin_schema`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `plugin_type` | `source` or `transform` or `sink` | Yes | Plugin type. |
+| `name` | string | Yes | Plugin name (e.g. 'csv'). |
+
+**`handoff_to_user`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `action` | `park` or `reset_to_turn_start` or `reset_to_safe_checkpoint` | Yes |  |
+| `message` | string | Yes |  |
+
+**`inspect_prompt_targets`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `node_id` | string | Yes | ID of the LLM node whose prompt text targets should be inspected. |
+
+**`inspect_source`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `blob_id` | string | Yes | ID of the blob to inspect. |
+| `encoding` | string or null | No | Explicit CSV/TSV text encoding for this bounded inspection only. Use null for default blob inspection. |
+
+**`list_blobs`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `offset` | integer | No |  |
+
+**`list_composer_blobs`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `offset` | integer | No |  |
+
+**`list_models`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `provider` | string | No | Provider prefix to filter by (e.g. 'openrouter/', 'azure/'). Omit to get a provider summary instead of individual models. |
+| `limit` | integer | No | Max models to return (default 50). |
+
+**`list_secret_refs`** takes no arguments.
+
+**`list_sessions`** takes no arguments.
+
+**`list_sinks`** takes no arguments.
+
+**`list_sources`** takes no arguments.
+
+**`list_transforms`** takes no arguments.
+
+**`load_session`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `session_id` | string | Yes | Session ID to load. |
+
+**`new_session`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | No | Pipeline name (default: 'Untitled Pipeline'). |
+
+**`patch_node_options`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `node_id` | string | Yes | ID of the node to patch. |
+| `patch` | object | Yes | Merge-patch to apply to plugin options only. Node-level routing fields such as on_success, on_error, input, routes, and fork_to are siblings of options; edit them with upsert_edge or upsert_node (routing_only=true for a transform). For a gate, edit on_error only with upsert_node. If prompt_template_parts exists, edit that structure, preserving interpretation_ref entries, to change the prompt's wording; a changed prompt_template sent without prompt_template_parts is refused. To REPLACE the whole prompt with new text, send prompt_template with prompt_template_parts: null; that removes the old prompt's term reviews. A patched schema declares arriving types for consumed fields and output types for created fields. To convert an arriving value, change the source contract (patch_source_options) or insert a type_coerce upstream; a declaration does not convert. Runtime-owned LLM option fields are not settable: approved_prompt_artifact_hash. Omit them; ELSPETH re-derives them during review reconciliation or execution. Inside interpretation_requirements, only kind, user_term, and draft, with optional display_title (a non-empty string of at most 200 characters) are authorable. display_title is a concise human-readable approval name. Resolver-owned fields are not settable: accepted_artifact_hash, accepted_value, event_id, id, resolved_prompt_template_hash, status. Omit those fields. Author only vague_term and registered pipeline_decision rows; never author invented_source, llm_prompt_template, llm_model_choice or source_data_contract rows, which the server stages. Where request_interpretation_review is offered, call it as the review ownership rules direct; on a proposal-only surface the rows you author ride in the proposal and there is no review call. |
+
+**`patch_output_options`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `sink_name` | string | Yes | Name of the output (sink) to patch. |
+| `patch` | object | Yes | Merge-patch to apply to output options. The interpretation_requirements option root is not settable on outputs. Stage an authorable review on its source or node instead. |
+
+**`patch_source_options`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `source_name` | string | No | Source root name to patch. Defaults to 'source'. |
+| `patch` | object | Yes | Merge-patch to apply to source options. Server/resolver-owned source option roots are not settable: blob_ref, blobs, source_authoring. Bind blobs through set_source_from_blob, set_source_from_blobs, source.blob_id, or source.inline_blob. Inside interpretation_requirements, only kind, user_term, and draft, with optional display_title (a non-empty string of at most 200 characters) are authorable. display_title is a concise human-readable approval name. Resolver-owned fields are not settable: accepted_artifact_hash, accepted_value, event_id, id, resolved_prompt_template_hash, status. Omit those fields. Author only vague_term and registered pipeline_decision rows; never author invented_source, llm_prompt_template, llm_model_choice or source_data_contract rows, which the server stages. Where request_interpretation_review is offered, call it as the review ownership rules direct; on a proposal-only surface the rows you author ride in the proposal and there is no review call. |
+
+**`preview_pipeline`** takes no arguments.
+
+**`read_attachment`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `blob_id` | string | Yes | ID of the single attachment to read completely. |
+| `expected_content_hash` | string or null | No | Expected original-byte SHA256, or null for no expected identity constraint. Every supplied hash is checked. |
+
+**`remove_edge`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `id` | string | Yes | Edge ID to remove. |
+
+**`remove_node`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `id` | string | Yes | Node ID to remove. |
+
+**`remove_output`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `sink_name` | string | Yes | Sink name to remove. |
+
+**`report_composer_bug`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `summary` | string | Yes | One-line summary of the suspected mismatch. |
+| `expected_behavior` | string | Yes | What the skill or tool description says should happen. |
+| `observed_behavior` | string | Yes | What the tool call actually did, with any error described in your own words. |
+| `guidance_reference` | string | No | The skill section or tool description being contradicted. |
+| `related_tool` | string | No | Name of the composer tool involved, if any. |
+
+**`request_advisor_hint`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `trigger` | `proactive_security_safety` or `proactive_red_listed_plugin` or `cannot_complete` | Yes | Why this advisor call is allowed. Use cannot_complete for an early-return review of a specific suspected blocker, without requiring a formal impossibility proof. Use proactive_security_safety before set_pipeline for security/safety-sensitive flows. Use proactive_red_listed_plugin before set_pipeline when the plan uses a red-listed plugin such as llm, database, dataverse, Azure safety transforms, or Azure AI Search retrieval. |
+| `problem_summary` | string | Yes | Your own statement of what you are trying to do and why you are stuck, with secrets and PII removed. One or two sentences. Be specific: 'I cannot get llm transform options to validate against the Azure provider schema' is useful; 'help' is not. |
+| `recent_errors` | array of string | Yes | Redacted summaries of the last validator errors, most recent first. Include up to 5; remove secrets and PII. |
+| `attempted_actions` | array of string | Yes | What you have already tried, one item per attempt. Include the tool name and a one-line summary of the argument shape. The advisor uses this to avoid suggesting things you have already ruled out. |
+| `schema_excerpt` | string | No | Optional — the relevant, redacted plugin schema snippet you are working against, as returned by `get_plugin_schema`. Including this lets the advisor give field-level guidance grounded in the exact contract. |
+
+**`request_interpretation_review`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `affected_node_id` | string | Yes | Component id. Use 'source' or 'source:<name>' for invented source data and source data contracts; use the LLM node id for vague terms and model choices. |
+| `kind` | `vague_term` or `invented_source` or `pipeline_decision` or `llm_model_choice` or `source_data_contract` | Yes | Class of assumption being surfaced for review. source_data_contract asks the user to acknowledge the data contract for an uploaded/path-bound source the pipeline requires fields from: target 'source' or 'source:<name>', set user_term='source_data_contract', and OMIT llm_draft — the server computes the demanded field set from the graph. |
+| `user_term` | string | Yes | Stable user-facing label for the assumption being reviewed; for kind='pipeline_decision', copy exactly one of drop_raw_html_fields, gate_condition_authored, prompt_injection_shield_recommendation, or web_scrape_http_identity and never mint a decision term. |
+| `llm_draft` | string | No | OMIT this when the review site already carries a staged interpretation_requirements draft (the normal case): the server resolves the staged draft verbatim, which is more reliable than re-transmitting multi-line text. Provide it only for a site with no staged draft, or to assert an exact match; if provided it must byte-match the staged draft. |
+
+**`restore_parked_graph`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `park_id` | string | Yes |  |
+| `message` | string | Yes |  |
+
+**`save_session`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `session_id` | string | Yes | Session ID to save to. |
+
+**`set_metadata`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `patch` | object | Yes | Partial metadata update. Only included fields are changed. |
+
+**`set_output`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `sink_name` | string | Yes | Sink name: BOTH the sink's identifier (used by patch_output_options/remove_output) AND the connection-name the sink consumes. Something upstream must send rows to it: a source's `on_success` or `on_validation_failure`, a step's `on_success`, `on_error`, `routes` or `fork_to`, or another output's `on_write_failure`. It need not match any node id. |
+| `plugin` | string | Yes | Sink plugin name (e.g. 'csv', 'json'). |
+| `options` | object | Yes | Plugin-specific config. For csv/document/json/text file sinks in runnable web pipelines, include path, schema, and explicit collision_policy. Sink schema.fields and custom header keys use the carried row names, normally normalized source headers or mapping targets. The interpretation_requirements option root is not settable on outputs. Stage an authorable review on its source or node instead. |
+| `on_write_failure` | string or null | No | Explicit non-empty write-failure choice required for new sinks: 'discard' records the drop; an eligible sink name diverts failed rows. Omit only to preserve this existing sink's choice. Null/empty is invalid. |
+| `description` | string or null | No | One short sentence of plain prose saying what this step does, shown to reviewers on the Spec tab. Supply it for new steps. Preserve it during routing-only edits or explicit content-preservation requests; refresh it only when the requested change includes the step's purpose or description. Informational only — never affects validation or execution. |
+
+**`set_pipeline`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `source` | object | No | Bind with blob_id or create a blob atomically with inline_blob. Two non-null bindings are ambiguous and rejected. Supply a source or sources object. A null source never preserves the current source. On rebuild, repeat the full source block including any existing blob_id. |
+| `sources` | object | No | Named source roots keyed by stable source name; use instead of source for multi-source pipelines. Values share source's shape minus blob_id/inline_blob. null carries NO meaning; every call must supply source or sources as a real object. |
+| `nodes` | array of object | Yes | Node specs. A queue node is a structural fan-in point: node_type='queue', id == input == the shared connection name, plugin and every routing field omitted, options at most an optional description; multiple producers may publish that name precisely because the queue is declared. A row_union is plugin-free require_all fork reconvergence: at least two ordered branches, input set to the first branch connection, on_success published to downstream processing (not a sink), no options/routing/policy/merge fields, optional timeout_seconds. A collector closes a declared EXPAND scope: node_type='collector', a batch-aware plugin, and the scope binding authored on the node — scope_name, scope_opener (the multi-row transform that opens the group), and scope_policy ('require_all' or 'best_effort', no default). |
+| `edges` | array of object | Yes | Edge specs. edge_type='on_error' is supported for transform/aggregation sink wiring only; a gate's evaluation-error policy is the node's on_error field. Advisory display records: node connection fields are the authoritative runtime wiring, and [] is complete for a fully-wired topology. |
+| `outputs` | array of object | Yes | Output specs. For csv/document/json/text file sinks in runnable web pipelines, options must include path, schema, explicit mode ('write' or 'append'), and explicit collision_policy. Sink schema.fields and custom header keys use carried row names, normally normalized source headers or mapping targets. |
+| `metadata` | object or null | No | Pipeline metadata: {name?, description?} |
+
+**`set_source`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `source_name` | string | No | Stable source root name. Defaults to 'source' for legacy single-source pipelines. |
+| `plugin` | string | Yes | Source plugin name. |
+| `on_success` | string | Yes | Connection-name string this source PUBLISHES. Some downstream consumer (transform 'input' or output 'sink_name') MUST equal this value — the runtime matches strings, not graph topology. |
+| `options` | object | Yes | Plugin-specific config. Server/resolver-owned source option roots are not settable: blob_ref, blobs, source_authoring. Bind blobs through set_source_from_blob, set_source_from_blobs, source.blob_id, or source.inline_blob. Inside interpretation_requirements, only kind, user_term, and draft, with optional display_title (a non-empty string of at most 200 characters) are authorable. display_title is a concise human-readable approval name. Resolver-owned fields are not settable: accepted_artifact_hash, accepted_value, event_id, id, resolved_prompt_template_hash, status. Omit those fields. Author only vague_term and registered pipeline_decision rows; never author invented_source, llm_prompt_template, llm_model_choice or source_data_contract rows, which the server stages. Where request_interpretation_review is offered, call it as the review ownership rules direct; on a proposal-only surface the rows you author ride in the proposal and there is no review call. |
+| `on_validation_failure` | string or null | No | Explicit non-empty failure choice required for new sources. 'discard' records the drop; Any other value, including 'quarantine', must match a configured output/sink name. a named route must satisfy sink and required-control policy. Omit only to preserve the same existing source's choice. Null/empty is invalid; no server default is supplied. |
+| `description` | string or null | No | One short sentence of plain prose saying what this step does, shown to reviewers on the Spec tab. Supply it for new steps. Preserve it during routing-only edits or explicit content-preservation requests; refresh it only when the requested change includes the step's purpose or description. Informational only — never affects validation or execution. |
+
+**`set_source_from_blob`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `blob_id` | string | Yes | Blob ID to use as source. |
+| `source_name` | string | No | Source root name to bind. Defaults to 'source' for legacy single-source pipelines. |
+| `plugin` | string | No | Source plugin override (e.g. 'csv'). Inferred from MIME type if omitted. |
+| `on_success` | string | Yes | Connection-name string the source PUBLISHES. Some downstream consumer (node 'input' or output 'sink_name') MUST equal this value. Despite the field name, this is NOT a node id — connections match by string, not by topology. |
+| `on_validation_failure` | string or null | No | Explicit non-empty failure choice required for new sources. 'discard' records the drop; Any other value, including 'quarantine', must match a configured output/sink name. a named route must satisfy sink and required-control policy. Omit only to preserve the same existing source's choice. Null/empty is invalid; no server default is supplied. |
+| `options` | object | No | Plugin-specific config (merged with blob path). Required fields vary by plugin: text sources need 'column' (output field name) and 'schema' (e.g., {mode: 'observed'}). Server/resolver-owned source option roots are not settable: blob_ref, blobs, source_authoring. Bind blobs through set_source_from_blob, set_source_from_blobs, source.blob_id, or source.inline_blob. Inside interpretation_requirements, only kind, user_term, and draft, with optional display_title (a non-empty string of at most 200 characters) are authorable. display_title is a concise human-readable approval name. Resolver-owned fields are not settable: accepted_artifact_hash, accepted_value, event_id, id, resolved_prompt_template_hash, status. Omit those fields. Author only vague_term and registered pipeline_decision rows; never author invented_source, llm_prompt_template, llm_model_choice or source_data_contract rows, which the server stages. Where request_interpretation_review is offered, call it as the review ownership rules direct; on a proposal-only surface the rows you author ride in the proposal and there is no review call. |
+
+**`set_source_from_blobs`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `blob_ids` | array of string | Yes | Blob IDs in authoring order (becomes source-row order). No duplicates. |
+| `source_name` | string | No | Source root name to bind. Defaults to 'source' for legacy single-source pipelines. |
+| `on_success` | string | Yes | Connection-name string the source PUBLISHES. Some downstream consumer (node 'input' or output 'sink_name') MUST equal this value. |
+| `on_validation_failure` | string or null | No | Explicit non-empty failure choice required for new sources. 'discard' records the drop; Any other value, including 'quarantine', must match a configured output/sink name. a named route must satisfy sink and required-control policy. Omit only to preserve the same existing source's choice. Null/empty is invalid; no server default is supplied. |
+| `options` | object | No | Optional blob_rows config (e.g. schema). Server/resolver-owned source option roots are not settable: blob_ref, blobs, source_authoring. Bind blobs through set_source_from_blob, set_source_from_blobs, source.blob_id, or source.inline_blob. Inside interpretation_requirements, only kind, user_term, and draft, with optional display_title (a non-empty string of at most 200 characters) are authorable. display_title is a concise human-readable approval name. Resolver-owned fields are not settable: accepted_artifact_hash, accepted_value, event_id, id, resolved_prompt_template_hash, status. Omit those fields. Author only vague_term and registered pipeline_decision rows; never author invented_source, llm_prompt_template, llm_model_choice or source_data_contract rows, which the server stages. Where request_interpretation_review is offered, call it as the review ownership rules direct; on a proposal-only surface the rows you author ride in the proposal and there is no review call. |
+
+**`splice_transform`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `predecessor_id` | string | Yes | Existing source or transform immediately before the insertion point. |
+| `successor_id` | string | Yes | Existing transform immediately after the insertion point. |
+| `node` | object | Yes | The single transform to insert: provide id, plugin, options, and an explicit non-empty on_error choice for a NEW insertion. An exact already-applied replay may omit on_error to preserve its existing choice. Description is optional. Do not supply node_type, input, or on_success: the tool authors the transform kind and derives routing from the insertion point. |
+
+**`update_blob`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `blob_id` | string | Yes | ID of the blob to update. |
+| `content` | string | Yes | New file content. |
+
+**`upsert_edge`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `id` | string | Yes | Unique edge identifier. |
+| `from_node` | string | Yes | Source node ID or 'source'. |
+| `to_node` | string | Yes | Destination node ID or sink name. |
+| `edge_type` | `on_success` or `on_error` or `route_true` or `route_false` or `fork` | Yes | Connection kind. Use on_success for a direct success relationship; on_error only from a transform or aggregation to a sink; route_true or route_false for gate routes; fork for a gate fan-out relationship. Gate expression errors use the gate node's on_error field instead. Edges targeting sinks also update the producer's corresponding runtime routing field; other edges are display relationships and do not replace node connection fields. |
+| `label` | string or null | No | Display label. |
+
+**`upsert_node`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `id` | string | Yes | Unique node identifier. |
+| `node_type` | `transform` or `gate` or `aggregation` or `coalesce` or `row_union` or `queue` or `collector` | Yes | Node kind. Choose transform for a per-row plugin, aggregation for a batch-aware plugin with optional triggers, collector for a batch-aware plugin closing a declared EXPAND scope, gate for conditional routing or fan-out, queue for explicit fan-in, coalesce to merge branch fields, or row_union to release original branch rows without merging. Supply only fields supported by the chosen kind. |
+| `plugin` | string or null | No | Plugin name. Required for transform/aggregation/collector. Explicitly supply it when replacing an existing configured plugin node; leave it out with routing_only=true. Null for gate/coalesce/row_union/queue. |
+| `input` | string | Yes | Connection-name string this node CONSUMES: must equal an upstream's on_success (or routes value or fork_to connection), NOT the upstream node's id — connections match by string, not by graph topology. For queue use its shared connection name; for coalesce and row_union use the first branch connection as the required placeholder, while branches provide the actual consuming bindings. |
+| `routing_only` | boolean | No | Set true to change only input, on_success and on_error of an existing transform; its plugin, options (file-held prompts included) and description stay as stored. Send id, node_type 'transform', input (the current one when it does not change) and only the routes that change. A null route is refused. Default false. |
+| `on_success` | string or null | No | Output connection, consumed by a downstream input/sink_name (matched by string). Required for transform/collector/row_union. Aggregation may omit it to publish under its own node id. Gates use routes/fork_to; queues omit it. A row_union MUST publish to a processing connection, never directly to a sink. A coalesce normally publishes under its own node id; its optional on_success may name only a sink. |
+| `on_error` | string or null | No | Node-level error policy (transform/aggregation/gate): 'discard' or an eligible named sink. New transforms/aggregations require an explicit non-empty choice; omission on an update preserves the same node kind's existing choice. Null/empty is invalid for transforms/aggregations. For a gate it covers row expression-evaluation errors and is authored here, never as an edge; omit it to preserve fail-fast behavior. A failed aggregation batch applies this policy to every buffered row; discard records quarantine outcomes. |
+| `options` | object | No | Complete author-owned plugin config for transform, aggregation, and collector nodes. Explicitly supply it when replacing an existing configured plugin node; omitted options are not merged. With routing_only=true leave options out; the stored options are kept. A queue permits only its optional description. Other structural kinds do not take plugin configuration. The schema: block declares what ARRIVES for consumed fields and the OUTPUT type for fields the node creates. Convert arriving values at the source or with an upstream type_coerce; an output declaration checks values but does not convert them. An int satisfies float. Row-column options use the field name carried by upstream rows, normally a normalized header or source field_mapping target. Runtime-owned LLM option fields are not settable: approved_prompt_artifact_hash. Omit them; ELSPETH re-derives them during review reconciliation or execution. Inside interpretation_requirements, only kind, user_term, and draft, with optional display_title (a non-empty string of at most 200 characters) are authorable. display_title is a concise human-readable approval name. Resolver-owned fields are not settable: accepted_artifact_hash, accepted_value, event_id, id, resolved_prompt_template_hash, status. Omit those fields. Author only vague_term and registered pipeline_decision rows; never author invented_source, llm_prompt_template, llm_model_choice or source_data_contract rows, which the server stages. Where request_interpretation_review is offered, call it as the review ownership rules direct; on a proposal-only surface the rows you author ride in the proposal and there is no review call. |
+| `condition` | string or null | No | Boolean expression (gate only). Evaluated per row. |
+| `routes` | object or null | No | Gate route mapping {true: ..., false: ...}; each value is a sink, a connection, or 'discard' for an audited gate_discarded terminal drop. Mutually exclusive with fork_to. |
+| `fork_to` | array or null | No | Fork destinations — row is copied to all listed paths (gate only, mutually exclusive with routes). |
+| `branches` | array or object or null | No | Branch inputs for coalesce or row_union — list form, or {branch_name: input_connection} when a branch flows through transforms. A row_union consumes EVERY branches value as a real input and releases the original rows without merging fields. |
+| `policy` | string or null | No | Arrival policy (coalesce only). Omitting it means 'require_all', the runtime default — every branch must arrive. |
+| `merge` | string or null | No | Field merge strategy (coalesce only). Omitting it means 'union', the runtime default. A shared union field needs one compatible actual type on every branch; any counts as a type. |
+| `trigger` | object or null | No | Optional early batch trigger config (aggregation only). Omit, null, or {} for end-of-source-only aggregation. |
+| `output_mode` | `passthrough` or `transform` or null | No | Aggregation output mode (aggregation only). Defaults to 'transform'. Passthrough keeps the same row tokens and admits only a batch plugin that flushes exactly one row per buffered row; check its catalogue aggregation_output_modes. Otherwise use transform. |
+| `expected_output_count` | integer or null | No | Expected aggregation output row count for output_mode='transform' (the default); omit for 'passthrough'. Also omit when output count depends on group_by distinct values. |
+| `timeout_seconds` | number or null | No | A finite positive structural-barrier timeout in seconds (coalesce/row_union only). |
+| `description` | string or null | No | One short sentence of plain prose saying what this step does, shown to reviewers on the Spec tab. Supply it for new steps. Preserve it during routing-only edits or explicit content-preservation requests; refresh it only when the requested change includes the step's purpose or description. Informational only — never affects validation or execution. Leave it out with routing_only=true; the stored one is kept. |
+| `scope_name` | string or null | No | Scope identifier for the EXPAND group this collector closes (collector only). |
+| `scope_opener` | string or null | No | Node id of the multi-row transform that opens the collector's EXPAND group (collector only). |
+| `scope_policy` | `require_all` or `best_effort` or null | No | Group arrival policy (collector only). REQUIRED for collectors — no default; the author decides whether a lost member fails the group. |
+
+**`validate_secret_ref`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | Yes | Secret reference name (e.g. 'OPENROUTER_API_KEY'). |
+
+**`wire_blob_inline_ref`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `field_path` | string | Yes | Canonical path: source.options.<field>, source:<name>.options.<field>, node:<node_id>.options.<field> for a transform, aggregation, or collector, or output:<name>.options.<field>. Address an existing list item by its 0-based position, e.g. node:<node_id>.options.queries.0.template; a position never creates an item or a key. The interpretation_requirements option root is not settable on any source, node, or output path. On source paths, these server/resolver-owned roots are also not settable: blob_ref, blobs, source_authoring. Bind sources with set_source_from_blob or set_source_from_blobs instead. When field_path targets an LLM node, its runtime-owned top-level option is also not settable: approved_prompt_artifact_hash. For author-owned LLM option edits use patch_node_options, or upsert_node for a full node edit; blob wiring cannot author those values. |
+| `blob_id` | string | Yes | Ready inline-text blob ID; binary MIME is refused. For a prompt, upload or create plain text (.txt or .md). |
+| `encoding` | `latin-1` or `utf-16` or `utf-8` or `utf-8-sig` | No | Text decoder used at runtime. Defaults to utf-8. |
+
+**`wire_secret_ref`**
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | Yes | Secret reference name. |
+| `target` | `source` or `node` or `output` | Yes | Which component to wire the secret into. |
+| `target_id` | string | No | Node ID or output name (required for node/output targets). |
+| `option_key` | string | Yes | Top-level config option key to set (e.g. 'api_key'). |
+
+<!-- END GENERATED: every Composer tool -->

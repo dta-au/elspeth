@@ -28,6 +28,10 @@ class ClaimRef:
     claim_id: str
 
 
+SHARED_EXCEPTION = ClaimRef(SharedNamespace.SHARED, "framing.q1b_i")
+"""The one ruled difference a verified tool may carry. Any other contradiction makes its tool divergent."""
+
+
 @dataclass(frozen=True, slots=True)
 class CaseRef:
     claim: ClaimRef
@@ -132,7 +136,7 @@ class DivergenceWitness:
 
     @property
     def shared_framing(self) -> bool:
-        return self.claim == ClaimRef(SharedNamespace.SHARED, "framing.q1b_i")
+        return self.claim == SHARED_EXCEPTION
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,6 +162,7 @@ class ToolContractRecord:
 
 
 class InventoryVerdict(StrEnum):
+    VERIFIED = "verified"
     INVENTORY_ONLY = "inventory-only"
     DIVERGENT = "divergent"
 
@@ -221,8 +226,10 @@ class WitnessAssessment:
 
 @dataclass(frozen=True, slots=True)
 class FloorAssessment:
-    """Coverage of the submitted evidence only. No production qualification authority."""
+    """Coverage of the submitted evidence for one tool and exactly the claims it was computed over."""
 
+    tool: ToolId
+    claims: tuple[ClaimRef, ...]
     missing: tuple[ProofCell, ...]
     outstanding: tuple[ClaimRef, ...]
     divergent: bool
@@ -237,9 +244,9 @@ class FloorAssessment:
 class ComputedInventoryVerdict:
     tool: ToolId
     verdict: InventoryVerdict
-    assessments: tuple[RequirementAssessment, ...]
     outstanding: tuple[ClaimRef, ...]
     entry_members: tuple[EntryMember, ...]
+    shared_exception: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -251,6 +258,19 @@ class InventoryRecord:
     members: tuple[EntryMember, ...]
 
 
-def evaluate_inventory(record: InventoryRecord) -> ComputedInventoryVerdict:
-    """Until the mandatory floor lands, no return type or branch admits verified."""
-    return ComputedInventoryVerdict(record.tool, InventoryVerdict.INVENTORY_ONLY, (), record.claims, record.members)
+def evaluate_inventory(record: InventoryRecord, assessment: FloorAssessment | None) -> ComputedInventoryVerdict:
+    """Compute one tool's verdict from its proof. Without a proof the tool owes every claim."""
+    if assessment is None:
+        return ComputedInventoryVerdict(record.tool, InventoryVerdict.INVENTORY_ONLY, record.claims, record.members, False)
+    if assessment.tool != record.tool:
+        raise ValueError(f"assessment belongs to another tool: {assessment.tool.value} != {record.tool.value}")
+    if assessment.claims != record.claims:
+        raise ValueError(f"assessment was computed over other claims: {record.tool.value}")
+    outstanding = tuple(claim for claim in record.claims if claim in assessment.outstanding)
+    if assessment.complete:
+        verdict = InventoryVerdict.VERIFIED
+    else:
+        verdict = InventoryVerdict.DIVERGENT if assessment.divergent else InventoryVerdict.INVENTORY_ONLY
+        # A gap no single claim owns, such as an unproved shared claim, keeps the whole tool in the backlog.
+        outstanding = outstanding or record.claims
+    return ComputedInventoryVerdict(record.tool, verdict, outstanding, record.members, assessment.shared_framing)

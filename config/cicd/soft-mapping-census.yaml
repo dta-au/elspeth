@@ -13,7 +13,7 @@ files:
   src/elspeth/cli_plugins.py:
     dict[str, object]: 2
   src/elspeth/composer_mcp/server.py:
-    dict[str, Any]: 6
+    dict[str, Any]: 5
   src/elspeth/config_loading.py:
     Mapping[str, object]: 2
     boundary: 2
@@ -1064,6 +1064,6 @@ totals:
   Mapping[str, object]: 320
   MutableMapping[str, Any]: 9
   boundary: 67
-  dict[str, Any]: 882
+  dict[str, Any]: 881
   dict[str, object]: 386
-  soft: 2327
+  soft: 2326
