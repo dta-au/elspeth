@@ -311,12 +311,10 @@ On shared network storage (`payload_store.shared: true`), a file that one
 server wrote can become visible to another server late. ELSPETH looks again
 for up to a second. If the file still does not show, the step that reads it
 fails for that row only. The row follows the step's `on_error`, and the error
-names the file and, if the file was late when the row was recorded, the row
-field. The run continues with the other rows.
+names the file and the row field. The run continues with the other rows.
 
 Wait a few minutes, then run the affected rows again. A resume or a replay of
-the same run keeps the error of a row whose file was late when the row was
-recorded.
+the same run gives the step the same error, also if the file shows by then.
 
 - A `blob_rows` source checks its files before its first row. If one is not
   visible, the run stops before any row. Start it again.
@@ -326,8 +324,12 @@ recorded.
 - A late file that holds the run's own records, or that is late when another
   worker or a resume takes over a recorded row, still stops the run. Resume the
   run after a few minutes.
-- If the file never shows, check the mount. A file that is missing from local
-  storage, or that holds other bytes, still stops the run.
+- If the same file is late in every run, it is probably gone. Look for it on
+  the storage server itself. If it is not there, store the same file again, for
+  example with a new upload, and run the rows again. If it is there, check the
+  mount.
+- A file that is missing from local storage, or that holds other bytes, still
+  stops the run.
 
 ---
 

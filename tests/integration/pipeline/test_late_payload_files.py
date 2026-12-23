@@ -16,6 +16,7 @@ from elspeth.core.payload_ledger.rejections import record_refused_references
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.transforms.blob_text_expand import BlobTextExpand
+from elspeth.plugins.transforms.value_transform import ValueTransform
 from tests.integration.pipeline.payload_reference_harness import PayloadPipeline, SimulatedCrash
 from tests.integration.pipeline.test_payload_row_references import _LATE as LATE_IN_GROUP
 from tests.integration.pipeline.test_payload_row_references import _grouped
@@ -99,8 +100,9 @@ def test_the_decision_about_a_late_file_stays_with_its_row_after_a_crash(
         assert pipeline.refusals() == []
 
 
+@pytest.mark.parametrize("refused_step", ["the same step", "a later step"])
 def test_an_envelope_that_was_published_with_the_file_keeps_it_after_a_later_refusal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refused_step: str
 ) -> None:
     """A later envelope of the row can find the file late. The earlier publications of that row still hold."""
     pipeline, late, _ = _pipeline(tmp_path)
@@ -111,10 +113,12 @@ def test_an_envelope_that_was_published_with_the_file_keeps_it_after_a_later_ref
         assert isinstance(port, PluginPayloadStore)
         if row["blob_ref"] == late:
             (row_id,) = port._row_ids
+            assert port._node_id is not None
+            step = port._node_id if refused_step == "the same step" else "later"
             record_refused_references(
                 port.run._ledger,
                 row_id=row_id,
-                unreadable={late: (DependencyRejection("expand", "blob_ref", DependencyKind.SCALAR, DependencyFailure.NOT_YET_VISIBLE),)},
+                unreadable={late: (DependencyRejection(step, "blob_ref", DependencyKind.SCALAR, DependencyFailure.NOT_YET_VISIBLE),)},
                 owner_table="token_work_items",
                 owner_key="a-later-envelope",
                 envelope_sha256=late,
@@ -128,10 +132,40 @@ def test_an_envelope_that_was_published_with_the_file_keeps_it_after_a_later_ref
     before = pipeline.associated(late)
     assert before > 0
     result = pipeline.resume(run_id)
-    assert (result.exit_code, pipeline.status()) == (1, "completed_with_failures"), (result.output, result.exception)
-    assert [row["name"] for row in pipeline.rows()] == ["good"]
-    assert "has not shown this file yet" in pipeline.errors()[0]["error"]
+    if refused_step == "the same step":
+        assert (result.exit_code, pipeline.status()) == (1, "completed_with_failures"), (result.output, result.exception)
+        assert [row["name"] for row in pipeline.rows()] == ["good"]
+        assert "has not shown this file yet" in pipeline.errors()[0]["error"]
+    else:
+        assert (result.exit_code, pipeline.status()) == (0, "completed"), (result.output, result.exception)
+        assert [row["name"] for row in pipeline.rows()] == ["late", "good"]
     assert pipeline.associated(late) >= before
+
+
+def _replays_as_recorded(pipeline: PayloadPipeline, mode: str) -> None:
+    """Run the latest run again from its record, and compare every outcome and error."""
+    recorded, original = (pipeline.outcomes(), pipeline.errors()), pipeline.run_id()
+    for sink in ("out", "failed"):
+        (pipeline.root / f"{sink}.jsonl").unlink(missing_ok=True)
+    pipeline.config.update(run_mode=mode, replay_from=original, concurrency={"max_workers": 1})
+    result = pipeline.run()
+    assert pipeline.run_id() != original, (result.output, result.exception)
+    assert (result.exit_code, pipeline.status()) == (1, "completed_with_failures"), (result.output, result.exception)
+    assert (pipeline.outcomes(), pipeline.errors()) == recorded
+
+
+def test_a_resume_that_finds_the_file_of_a_recorded_row_late_stops_and_refuses_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pipeline, late, _ = _pipeline(tmp_path)
+    run_id = pipeline.crash_in(monkeypatch, BlobTextExpand)
+    _file(pipeline, late).rename(tmp_path / "held-back")
+    assert pipeline.resume(run_id).exit_code != 0
+    assert pipeline.refusals() == pipeline.errors() == []
+    (tmp_path / "held-back").rename(_file(pipeline, late))
+    result = pipeline.resume(run_id)
+    assert (result.exit_code, pipeline.status()) == (0, "completed"), (result.output, result.exception)
+    assert [row["name"] for row in pipeline.rows()] == ["late", "good"]
 
 
 @pytest.mark.parametrize("mode", ["replay", "verify"])
@@ -161,7 +195,10 @@ def test_a_group_delivers_every_row_but_the_one_with_the_late_file(tmp_path: Pat
     assert {item["failure"] for item in pipeline.refusals()} == {"not_yet_visible"}
 
 
-def test_a_file_that_goes_out_of_sight_before_the_step_reads_it_is_one_row_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("mode", ["replay", "verify"])
+def test_a_file_that_goes_out_of_sight_before_the_step_reads_it_is_one_row_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
     pipeline, late, _ = _pipeline(tmp_path)
     read: Callable[..., bytes | None] = RunPayloadStore.retrieve_bounded
 
@@ -170,12 +207,17 @@ def test_a_file_that_goes_out_of_sight_before_the_step_reads_it_is_one_row_error
             _file(pipeline, late).rename(tmp_path / "held-back")
         return read(store, content_hash, max_bytes=max_bytes)
 
-    monkeypatch.setattr(RunPayloadStore, "retrieve_bounded", hide)
-    result = pipeline.run()
+    with monkeypatch.context() as patched:
+        patched.setattr(RunPayloadStore, "retrieve_bounded", hide)
+        result = pipeline.run()
     assert (result.exit_code, pipeline.status()) == (1, "completed_with_failures"), (result.output, result.exception)
     assert [(row["name"], row["line"]) for row in pipeline.rows()] == [("good", "usable text")]
     assert [error["reason"] for error in pipeline.errors()] == ["permanent_error"]
-    assert "has not shown" in pipeline.errors()[0]["error"]
+    assert "has not shown" in pipeline.errors()[0]["error"] and "Field: blob_ref." in pipeline.errors()[0]["error"]
+    # The step's late read is on record, so the replay gives the step the same error.
+    assert [(item["owner_table"], item["failure"]) for item in pipeline.refusals()] == [("node_states", "not_yet_visible")]
+    (tmp_path / "held-back").rename(_file(pipeline, late))
+    _replays_as_recorded(pipeline, mode)
 
 
 def test_a_file_that_appears_during_the_look_again_is_adopted_normally(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -210,3 +252,70 @@ def test_a_file_with_other_bytes_still_ends_the_run_on_shared_storage(tmp_path: 
     assert pipeline.run().exit_code != 0
     assert pipeline.status() == "failed"
     assert pipeline.errors() == pipeline.refusals() == []
+
+
+def _read_twice(root: Path, between: str) -> tuple[PayloadPipeline, str]:
+    """One step reads the file. Its rows then name the same file for a second reader, in a field that a step between them sets."""
+    pipeline = PayloadPipeline.create(root, sinks=("out", "failed"))
+    pipeline.config["payload_store"]["shared"] = True
+    late, present = pipeline.register(b"late text\n"), pipeline.register(b"usable text\n")
+    rows = [
+        {"name": name, "blob_ref": ref, "again": ref, "score": score}
+        for score, (name, ref) in enumerate([("late", late), ("good", present)])
+    ]
+    pipeline.source_rows(*rows)
+    pipeline.transform("first", "blob_text_expand", source="rows", on_success="lines", on_error="failed", include_index=False)
+    copy = [{"target": "second_ref", "expression": "row['again']"}]
+    pipeline.transform("copy", "value_transform", source="lines", on_success="copied", operations=copy)
+    readers = {"batch": ("ranked",), "fork": ("left", "right")}[between]
+    if between == "batch":
+        pipeline.config["aggregations"] = [
+            {
+                "name": "rank",
+                "plugin": "batch_rank",
+                "input": "copied",
+                "on_success": "ranked",
+                "on_error": "discard",
+                "trigger": {"count": 2},
+                "output_mode": "passthrough",
+                "options": {"schema": {"mode": "observed"}, "value_field": "score", "output_prefix": "score"},
+            }
+        ]
+    else:
+        pipeline.config["gates"] = [
+            {"name": "both", "input": "copied", "condition": "True", "routes": {"true": "fork", "false": "fork"}, "fork_to": list(readers)}
+        ]
+    for source in readers:
+        pipeline.transform(
+            f"second_{source}",
+            "blob_text_expand",
+            source=source,
+            on_success="out",
+            on_error="failed",
+            include_index=False,
+            blob_ref_field="second_ref",
+            output_field="second_line",
+        )
+    return pipeline, late
+
+
+@pytest.mark.parametrize("mode", ["replay", "verify"])
+@pytest.mark.parametrize("between", ["batch", "fork"])
+def test_replay_gives_the_file_to_the_step_that_read_it_before_a_resume_found_it_late(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, between: str, mode: str
+) -> None:
+    pipeline, late = _read_twice(tmp_path, between)
+    run_id = pipeline.crash_in(monkeypatch, ValueTransform)
+    # The first reader is done. The worker that resumes has no hold on the file yet.
+    _file(pipeline, late).rename(tmp_path / "held-back")
+    result = pipeline.resume(run_id)
+    assert (result.exit_code, pipeline.status()) == (1, "completed_with_failures"), (result.output, result.exception)
+    readers = 1 if between == "batch" else 2
+    assert [(row["name"], row["line"], row["second_line"]) for row in pipeline.rows()] == [("good", "usable text", "usable text")] * readers
+    assert [(row["name"], row["line"]) for row in pipeline.rows("failed")] == [("late", "late text")] * readers
+    assert [error["error"].count("Field: second_ref.") for error in pipeline.errors()] == [1] * readers
+    # Every step that got the refusal is on record, and the first reader is not.
+    refused = [reference["node_id"] for item in pipeline.refusals() for reference in item["references"]]
+    assert len(refused) == len(set(refused)) == readers and all("second" in node for node in refused), refused
+    (tmp_path / "held-back").rename(_file(pipeline, late))
+    _replays_as_recorded(pipeline, mode)

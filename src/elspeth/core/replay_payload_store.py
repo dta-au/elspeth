@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import Connection, and_, or_, select
 
 from elspeth.contracts.audit import NodeStateCompleted, NodeStateFailed
 from elspeth.contracts.enums import CallStatus, CallType, RunMode
@@ -35,7 +35,7 @@ from elspeth.core.landscape.schema import payload_publications_table as publicat
 from elspeth.core.landscape.schema import rows_table
 from elspeth.core.landscape.schema import runs_table as runs
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
-from elspeth.core.payload_ledger.rejections import RefusedReference, refused_references_on
+from elspeth.core.payload_ledger.rejections import RefusedReference, refusal_for_step_on, refused_references_on
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 
 if TYPE_CHECKING:
@@ -171,18 +171,22 @@ def _require_declaration(
     return refused
 
 
+def _source_holder_on(conn: Connection, source_run_id: str) -> HolderKey:
+    generation = conn.scalar(select(runs.c.payload_generation).where(runs.c.run_id == source_run_id))
+    if generation is None:
+        raise AuditIntegrityError(f"Source run {source_run_id} has no payload generation")
+    return HolderKey(PayloadHolderKind.RUN, source_run_id, generation)
+
+
 def _source_refusals(
     store: RunPayloadStore, source_run_id: str, row_ids: Collection[str], refs: Collection[str]
 ) -> dict[str, RefusedReference]:
     """Return the source RUN's decision about each digest that it refused for any of its own rows."""
     with store.db.read_only_connection() as conn:
-        generation = conn.scalar(select(runs.c.payload_generation).where(runs.c.run_id == source_run_id))
-        if generation is None:
-            raise AuditIntegrityError(f"Source run {source_run_id} has no payload generation")
         found = refused_references_on(
             conn,
             namespace=store.binding.namespace,
-            holder=HolderKey(PayloadHolderKind.RUN, source_run_id, generation),
+            holder=_source_holder_on(conn, source_run_id),
             references=[(row_id, ref) for row_id in row_ids for ref in sorted(refs)],
         )
     return {ref: refusal for (_, ref), refusal in found.items()}
@@ -199,9 +203,11 @@ class SourceRefusals:
         self._store = store
         self._source_run_id = source_run_id
 
-    def refused(self, row_ids: tuple[str, ...], content_hash: str) -> RefusedReference | None:
+    def refused(self, row_ids: tuple[str, ...], content_hash: str, *, node_id: str | None) -> RefusedReference | None:
+        """The refusal that this step got in the source run. A node has the same ID in both runs."""
         if not row_ids:
             return None
+        plan = self._store.dependencies
         current, source = rows_table.alias("current_rows"), rows_table.alias("source_rows")
         same_row = and_(
             source.c.run_id == self._source_run_id,
@@ -218,10 +224,16 @@ class SourceRefusals:
                     .where(current.c.run_id == self._store.run_id, current.c.row_id.in_(chunk))
                 )
             ]
-        if len(source_rows) != len(row_ids):
-            raise AuditIntegrityError("A replayed row has no matching row in the source run")
-        found = _source_refusals(self._store, self._source_run_id, source_rows, (content_hash,))
-        return found[content_hash] if content_hash in found else None
+            if len(source_rows) != len(row_ids):
+                raise AuditIntegrityError("A replayed row has no matching row in the source run")
+            return refusal_for_step_on(
+                conn,
+                namespace=self._store.binding.namespace,
+                holder=_source_holder_on(conn, self._source_run_id),
+                row_ids=tuple(source_rows),
+                sha256=content_hash,
+                step=None if plan is None else plan.reading_step(node_id),
+            )
 
 
 def source_refusals(store: PayloadStore, source_run_id: str) -> SourceRefusals | None:
@@ -441,22 +453,24 @@ class SourceBoundPayloadStore:
         self._output_refs = frozenset(output_refs)
         self._existence_refs = frozenset(existence_refs)
         self._refusals = refusals
+        self._node_id: str | None = None
         self._row_ids: tuple[str, ...] = ()
 
     @contextmanager
-    def reading_rows(self, row_ids: tuple[str, ...]) -> Iterator[None]:
-        """Scope reads to the rows of one plugin call. A plugin's own threads share the scope."""
-        previous, self._row_ids = self._row_ids, row_ids
+    def reading_rows(self, row_ids: tuple[str, ...], *, node_id: str | None) -> Iterator[None]:
+        """Scope reads to the step and the rows of one plugin call. A plugin's own threads share the scope."""
+        previous = self._row_ids, self._node_id
+        self._row_ids, self._node_id = row_ids, node_id
         try:
             yield
         finally:
-            self._row_ids = previous
+            self._row_ids, self._node_id = previous
 
     def _refused(self, content_hash: str) -> RefusedReference | None:
-        return None if self._refusals is None else self._refusals.refused(self._row_ids, content_hash)
+        return None if self._refusals is None else self._refusals.refused(self._row_ids, content_hash, node_id=self._node_id)
 
     def _require_source_ref(self, content_hash: str) -> None:
-        """A reference that the source run refused for this row gives the same error again, not foreign evidence."""
+        """A reference that the source run refused for this row and step gives the same error again, not foreign evidence."""
         if _HASH.fullmatch(content_hash) is None:
             raise PayloadNotFoundError(content_hash or "(empty reference)")
         refused = self._refused(content_hash)

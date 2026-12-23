@@ -173,10 +173,10 @@ class _RefusedForOneRow(SourceRefusals):
     def __init__(self, row_id: str, ref: str) -> None:
         self._refusal = (row_id, ref)
 
-    def refused(self, row_ids: tuple[str, ...], content_hash: str) -> RefusedReference | None:
+    def refused(self, row_ids: tuple[str, ...], content_hash: str, *, node_id: str | None) -> RefusedReference | None:
         if not any((row_id, content_hash) == self._refusal for row_id in row_ids):
             return None
-        return RefusedReference(content_hash, DependencyFailure.UNREGISTERED_PAYLOAD, ("blob_ref",))
+        return RefusedReference(content_hash, DependencyFailure.UNREGISTERED_PAYLOAD, ("blob_ref",), ("expand",))
 
 
 def test_refused_reference_is_missing_only_while_its_own_row_is_read() -> None:
@@ -187,14 +187,14 @@ def test_refused_reference_is_missing_only_while_its_own_row_is_read() -> None:
         mode=RunMode.REPLAY, source_store=source, current_store=_MemoryStore(), source_refs=(ref,), refusals=_RefusedForOneRow("early", ref)
     )
     for rows in (("early",), ("late", "early")):
-        with store.reading_rows(rows):
+        with store.reading_rows(rows, node_id="expand"):
             assert not store.exists(ref)
             with pytest.raises(PayloadNotFoundError):
                 store.retrieve(ref)
             with pytest.raises(PayloadNotFoundError):
                 store.retrieve_bounded(ref, max_bytes=100)
     assert source.reads == []
-    with store.reading_rows(("late",)):
+    with store.reading_rows(("late",), node_id="expand"):
         assert store.exists(ref)
         assert store.retrieve(ref) == store.retrieve_bounded(ref, max_bytes=100) == content
     for malformed in ("", "not-a-digest"):

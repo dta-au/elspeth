@@ -1,4 +1,4 @@
-"""Tell the plugin payload port which rows the current plugin call works on."""
+"""Tell the plugin payload port which step and which rows the current plugin call works on."""
 
 from __future__ import annotations
 
@@ -18,5 +18,11 @@ def payload_row_scope(ctx: PluginContext, tokens: Sequence[TokenInfo]) -> Iterat
     if not isinstance(store, (PluginPayloadStore, SourceBoundPayloadStore)):
         yield
         return
-    with store.reading_rows(tuple(dict.fromkeys(token.row_id for token in tokens))):
+    row_ids = tuple(dict.fromkeys(token.row_id for token in tokens))
+    if isinstance(store, PluginPayloadStore):
+        state = (ctx.state_id, tokens[0].row_data) if len(tokens) == 1 and ctx.state_id is not None else None
+        scope = store.reading_rows(row_ids, node_id=ctx.node_id, state=state)
+    else:
+        scope = store.reading_rows(row_ids, node_id=ctx.node_id)
+    with scope:
         yield

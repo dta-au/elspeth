@@ -119,7 +119,11 @@ def prepare_field(
         return PreparedField(ref, _Failure("integrity", str(exc)))
     except PayloadNotFoundError as exc:
         return PreparedField(ref, _Failure("missing", str(exc)))
-    except (OSError, PayloadUnavailableError) as exc:
+    except OSError as exc:
+        return PreparedField(ref, _Failure("io", str(exc)))
+    except PayloadUnavailableError as exc:
+        if exc.observation is None:
+            raise
         return PreparedField(ref, _Failure("io", str(exc)))
     except UnicodeDecodeError as exc:
         return PreparedField(ref, _Failure("decode", str(exc), (exc.encoding, exc.object, exc.start, exc.end, exc.reason)))

@@ -8,22 +8,26 @@ finds the file gone: that outcome is a quarantine, as before.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
+from threading import Barrier
 from time import monotonic
+from typing import Any
 
 import pytest
 from sqlalchemy import select
 
+from elspeth.contracts.payload_dependencies import DependencyFailure, DependencyKind, DependencyRejection
 from elspeth.contracts.payload_identity import PayloadAssociation, PayloadAttemptError, PayloadBinding
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import PayloadAuditEventKind
 from elspeth.core.landscape.schema import payload_attempts_table as attempts
 from elspeth.core.landscape.schema import payload_audit_events_table as events
 from elspeth.core.landscape.schema import payload_quarantine_table as quarantine
-from elspeth.core.payload_ledger import discrepancy, files
+from elspeth.core.payload_ledger import discrepancy, files, rejections
 from elspeth.core.payload_ledger.publication import matches_publication_on
 from elspeth.core.payload_ledger.store import LedgerStore
 from tests.fixtures.run_payload_admission import active_run_payload
@@ -140,6 +144,44 @@ class LateFileCases:
             assert (member.quarantine_ids, _quarantined(ledger_db), len(repairs)) == ((), [], 0)
         else:
             assert (len(member.quarantine_ids), _quarantined(ledger_db), len(repairs)) == (1, [KEY], 1)
+
+    @pytest.mark.parametrize("steps", [("left", "right"), ("left", "left")], ids=["two-readers", "one-reader-twice"])
+    def test_two_workers_name_readers_of_one_late_file_at_the_same_moment(
+        self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, steps: tuple[str, str]
+    ) -> None:
+        """Each reader has its own record, and the lock on the run's holder puts the two decisions in order."""
+        store = _shared(_writer(ledger_db, tmp_path, "run"))
+        both_looked = Barrier(2, timeout=30)
+        begin: Callable[..., Any] = rejections.durable_transaction
+
+        def together(*args: Any, **options: Any) -> Any:
+            # Neither worker has found a record when it opens its transaction.
+            both_looked.wait()
+            return begin(*args, **options)
+
+        monkeypatch.setattr(rejections, "durable_transaction", together)
+
+        def name(worker: int) -> None:
+            reader = DependencyRejection(steps[worker], "blob_ref", DependencyKind.SCALAR, DependencyFailure.NOT_YET_VISIBLE)
+            rejections.record_refused_references(
+                store,
+                row_id="row",
+                unreadable={},
+                further_steps={KEY: (reader,)},
+                owner_table="tokens",
+                owner_key=f"branch-{worker}",
+                envelope_sha256=KEY,
+            )
+
+        with ThreadPoolExecutor(2) as workers:
+            for done in [workers.submit(name, worker) for worker in range(2)]:
+                done.result(timeout=60)
+        expected = {("row", KEY, step) for step in steps}
+        with ledger_db.read_only_connection() as conn:
+            found = rejections.refused_references_on(
+                conn, namespace=store.binding.namespace, holder=store.authority.holder, references=expected
+            )
+        assert {reference: refusal.steps for reference, refusal in found.items()} == {key: (key[2],) for key in expected}
 
 
 class TestSQLiteLateFiles(LateFileCases):

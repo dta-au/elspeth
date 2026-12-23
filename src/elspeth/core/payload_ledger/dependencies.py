@@ -324,6 +324,12 @@ class PayloadDependencyPlan:
         """Only configured PDF renderers declare PDF call receipts."""
         return self._node(node_id).pdf is not None
 
+    def reading_step(self, node_id: str | None) -> str | None:
+        """The node, if its own declared reads are in the envelopes that lead to it."""
+        if node_id is None or all(read.node_id != node_id for read in self._node(node_id).inputs):
+            return None
+        return node_id
+
     def source_dependencies(self, source_node_id: str) -> DependencyManifest:
         """blob_rows checks every configured payload before emitting its first row."""
         source = self._node(source_node_id).source

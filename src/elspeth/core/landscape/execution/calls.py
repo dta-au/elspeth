@@ -1870,10 +1870,10 @@ class CallAuditRepository:
             payload_bytes = self._payload_store.retrieve(row.request_ref)
         except PayloadNotFoundError:
             return CallDataResult(state=CallDataState.PURGED, data=None)
-        except PayloadUnavailableError:
-            # Storage did not answer for this file. That is no statement about the recorded bytes.
-            raise
         except (PayloadIntegrityError, PayloadLedgerError, OSError) as exc:
+            if isinstance(exc, PayloadUnavailableError) and exc.observation is not None:
+                # Storage has not shown the file yet. That is no statement about the recorded bytes.
+                raise
             raise AuditIntegrityError(f"Call request payload retrieval failed for call_id={call_id}") from exc
         try:
             decoded = canonical_json_loads(payload_bytes.decode("utf-8"))
@@ -1924,9 +1924,9 @@ class CallAuditRepository:
             payload_bytes = self._payload_store.retrieve(row.response_ref)
         except PayloadNotFoundError:
             return CallDataResult(state=CallDataState.PURGED, data=None)
-        except PayloadUnavailableError:
-            raise
         except (PayloadIntegrityError, PayloadLedgerError) as e:
+            if isinstance(e, PayloadUnavailableError) and e.observation is not None:
+                raise
             raise AuditIntegrityError(f"Payload integrity check failed for call_id={call_id} (ref={row.response_ref}): {e}") from e
         except OSError as e:
             logger.warning(

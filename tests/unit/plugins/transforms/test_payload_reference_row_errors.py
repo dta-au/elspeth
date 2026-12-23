@@ -135,11 +135,11 @@ def test_reader_returns_a_row_error_for_an_unusable_reference(name: str, tmp_pat
             envelope_sha256=digest,
         )
         assert run.store.store(_CONTENT) == digest
-        with port.reading_rows(("other-row", "refused-row")):
+        with port.reading_rows(("other-row", "refused-row"), node_id="transform"):
             refused = _READERS[name](port, digest)
         assert refused.status == "error" and refused.reason is not None
         assert refused.reason["reason"] == "blob_not_found"
-        with port.reading_rows(("other-row",)):
+        with port.reading_rows(("other-row",), node_id="transform"):
             assert port.retrieve(digest) == _CONTENT
 
 

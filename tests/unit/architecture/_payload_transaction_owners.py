@@ -193,7 +193,7 @@ _OWNERS: dict[str, tuple[str, tuple[str, ...]]] = {
     "inheritance.prepare_source_pin": ("1092cdd822720b50a3311e05", ("pins.issue_source_pin_on",)),
     "inheritance.release_source_pin": ("71c2f8a032dcbc825c58162f", ("pins.release_pin_on",)),
     "rejections.record_rejection": ("0ee2b45127dec52b2c55adbc", ("discrepancy._insert_event_on",)),
-    "rejections.record_refused_references": ("af59f998540366d06e5d01a7", ("discrepancy._insert_event_on",)),
+    "rejections.record_refused_references": ("47774d33e2bcde9464c1ade8", ("discrepancy._insert_event_on",)),
     "runtime.RunPayloadContext.retire_staging": ("0ada05fdbae1317741619f27", ("authority.retire_staging_on",)),
     "runtime.RunPayloadContext.stage": ("919038bfcf5e8aaaa0d8e68a", ("authority.reserve_holder_on",)),
     # The three phases of an acquisition are bounded repeats. Each hands a local

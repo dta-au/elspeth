@@ -120,6 +120,32 @@ def test_a_stale_handle_is_looked_up_again_from_the_first_byte(
         assert seen
 
 
+def test_a_file_that_goes_away_after_a_stale_read_is_late_and_not_missing_on_local_storage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The stale handle shows that the storage is shared, whatever the setting says."""
+    policy = ReopenPolicy(shared=False, max_reopens=2, retry_seconds=0, budget_seconds=1)
+    with _run(f"sqlite:///{tmp_path / 'run.db'}", tmp_path, journal=False) as run:
+        run.store.store(_CONTENT)
+        store = _shared(run)
+        (member,) = store._ledger.adopt(_DIGEST, deadline=files.monotonic() + 10).members
+        path = _file(tmp_path, _DIGEST)
+        target = path.stat()
+        read = os.read
+
+        def stale(fd: int, count: int) -> bytes:
+            if path.exists() and os.path.samestat(target, os.fstat(fd)):
+                path.rename(path.with_name("gone"))
+                raise OSError(errno.ESTALE, "stale during read")
+            return read(fd, count)
+
+        monkeypatch.setattr(os, "read", stale)
+        with pytest.raises(files.PayloadUnavailableError) as refused:
+            files.read_held(store.binding, member, policy=policy)
+        assert refused.value.observation is not None
+        assert refused.value.observation.kind is files.MissKind.VISIBILITY
+
+
 def test_a_handle_that_stays_stale_ends_as_not_shown_yet_inside_the_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     policy = ReopenPolicy(shared=True, max_reopens=2, retry_seconds=0, budget_seconds=1)
     with _run(f"sqlite:///{tmp_path / 'run.db'}", tmp_path, journal=False) as run:

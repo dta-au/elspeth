@@ -113,11 +113,12 @@ _REFUSED_DIGEST = frozenset({DependencyFailure.UNREGISTERED_PAYLOAD.value, Depen
 
 @dataclass(frozen=True, slots=True)
 class RefusedReference:
-    """The RUN's one decision about a digest in a row, and the fields that carried it."""
+    """The RUN's one decision about a digest in a row, with the fields that carried it and the steps that read them."""
 
     sha256: str
     failure: DependencyFailure
     fields: tuple[str, ...]
+    steps: tuple[str, ...]
 
     def error(self) -> PayloadNotFoundError | PayloadNotYetVisibleError:
         """What the step that reads the reference reports, in this run and in its replay."""
@@ -131,19 +132,20 @@ def _refused_reference(sha256: str, evidence_json: str) -> RefusedReference:
     if evidence["action"] != _REFUSED or evidence["failure"] not in _REFUSED_DIGEST:
         raise AuditIntegrityError("Payload reference refusal carries another decision")
     fields = tuple(sorted({reference["field"] for reference in evidence["references"]}))
-    return RefusedReference(sha256, DependencyFailure(evidence["failure"]), fields)
+    steps = tuple(sorted({reference["node_id"] for reference in evidence["references"]}))
+    return RefusedReference(sha256, DependencyFailure(evidence["failure"]), fields, steps)
 
 
-def _refused_digest_event(namespace: str, holder: HolderKey, row_id: str, digest: str) -> str:
-    return stable_hash((_REFUSED, namespace, holder.holder_id, str(holder.generation), row_id, digest))
+def _refused_digest_event(namespace: str, holder: HolderKey, reference: tuple[str, ...]) -> str:
+    return stable_hash((_REFUSED, namespace, holder.holder_id, str(holder.generation), *reference))
 
 
 def refused_references_on(
-    conn: Connection, *, namespace: str, holder: HolderKey, references: Collection[tuple[str, str]]
-) -> dict[tuple[str, str], RefusedReference]:
-    """Return the decision for each (row ID, digest) pair that this RUN has already refused."""
-    expected = {_refused_digest_event(namespace, holder, row_id, digest): (row_id, digest) for row_id, digest in references}
-    found: dict[tuple[str, str], RefusedReference] = {}
+    conn: Connection, *, namespace: str, holder: HolderKey, references: Collection[tuple[str, ...]]
+) -> dict[tuple[str, ...], RefusedReference]:
+    """Return the decision for each (row ID, digest) that this RUN has refused, or for each (row ID, digest, step) named later."""
+    expected = {_refused_digest_event(namespace, holder, reference): reference for reference in references}
+    found: dict[tuple[str, ...], RefusedReference] = {}
     for chunk in bind_budget_chunks(tuple(expected)):
         rows = conn.execute(
             select(events.c.event_id, events.c.namespace, events.c.sha256, events.c.event_kind, events.c.evidence_json).where(
@@ -156,6 +158,29 @@ def refused_references_on(
                 raise AuditIntegrityError("Payload reference refusal differs from its row and digest")
             found[reference] = _refused_reference(reference[1], row.evidence_json)
     return found
+
+
+def refusal_for_step_on(
+    conn: Connection, *, namespace: str, holder: HolderKey, row_ids: tuple[str, ...], sha256: str, step: str | None
+) -> RefusedReference | None:
+    """Return the refusal that one step gets when it reads a digest for these rows.
+
+    A late file is refused only to the steps that the record names, because an
+    earlier step of the row may have read it. A step can also be named alone,
+    by a later envelope or by its own late read. ``step`` is None for a caller
+    whose reads no envelope declares. It gets each decision about the row.
+    """
+    named = () if step is None else ((row_id, sha256, step) for row_id in row_ids)
+    references = [*((row_id, sha256) for row_id in row_ids), *named]
+    found = refused_references_on(conn, namespace=namespace, holder=holder, references=references)
+    for row_id in row_ids:
+        if step is not None and (row_id, sha256, step) in found:
+            return found[row_id, sha256, step]
+        if (row_id, sha256) in found:
+            decision = found[row_id, sha256]
+            if step is None or decision.failure is not DependencyFailure.NOT_YET_VISIBLE or step in decision.steps:
+                return decision
+    return None
 
 
 def _present_on(conn: Connection, event_ids: Iterable[str]) -> frozenset[str]:
@@ -176,6 +201,7 @@ def record_refused_references(
     row_id: str,
     malformed: tuple[DependencyRejection, ...] = (),
     unreadable: Mapping[str, tuple[DependencyRejection, ...]],
+    further_steps: Mapping[str, tuple[DependencyRejection, ...]] | None = None,
     owner_table: str,
     owner_key: str,
     envelope_sha256: str,
@@ -184,8 +210,11 @@ def record_refused_references(
 
     The first envelope that carries the reference is retained as evidence. A
     later one, or another worker, finds that decision and does not replace it.
+    ``further_steps`` names readers of a late file one by one: those that the
+    first envelope did not lead to, or the step whose own read was late.
     """
-    if not ledger.authority.active_run or not (malformed or unreadable):
+    further_steps = {} if further_steps is None else further_steps
+    if not ledger.authority.active_run or not (malformed or unreadable or further_steps):
         raise AuditIntegrityError("Expected refused payload references for an active run")
     _check_digest(envelope_sha256)
     _validate_id(owner_table, 64)
@@ -217,8 +246,12 @@ def record_refused_references(
         (failure,) = {r.failure for r in refused}
         if failure.value not in _REFUSED_DIGEST:
             raise AuditIntegrityError("Expected a reference that no step can read")
-        event_id = _refused_digest_event(namespace, holder, row_id, digest)
+        event_id = _refused_digest_event(namespace, holder, (row_id, digest))
         planned[event_id] = event(event_id, digest, failure, refused)
+    for digest, refused in further_steps.items():
+        for step in dict.fromkeys(r.node_id for r in refused):
+            event_id = _refused_digest_event(namespace, holder, (row_id, digest, step))
+            planned[event_id] = event(event_id, digest, DependencyFailure.NOT_YET_VISIBLE, tuple(r for r in refused if r.node_id == step))
     for r in malformed:
         identity = (_REFUSED, namespace, holder.holder_id, str(holder.generation), row_id, r.node_id, r.kind, r.field, r.index, r.failure)
         event_id = stable_hash(identity)

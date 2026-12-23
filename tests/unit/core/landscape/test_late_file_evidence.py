@@ -77,6 +77,31 @@ def test_the_journal_records_a_late_file_as_a_read_failure(tmp_path: Path) -> No
             field.resolve(strict=True)
 
 
+def _failing(*_: object, **__: object) -> bytes:
+    raise files.PayloadUnavailableError("Payload filesystem operation failed")
+
+
+def test_a_storage_failure_without_a_lookup_result_is_not_called_late(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with _run(f"sqlite:///{tmp_path / 'run.db'}", tmp_path, journal=False) as run:
+        call = run.factory.execution.record_operation_call(
+            run.operation_id,
+            CallType.HTTP,
+            CallStatus.SUCCESS,
+            RawCallPayload({"prompt": 1}),
+            RawCallPayload({"answer": 2}),
+            coordination_token=run.token,
+        )
+        monkeypatch.setattr(RunPayloadStore, "retrieve", _failing)
+        with pytest.raises(AuditIntegrityError, match="Call request payload retrieval failed"):
+            run.factory.execution.get_call_request_data(call.call_id)
+        with pytest.raises(AuditIntegrityError, match="Payload integrity check failed"):
+            run.factory.execution.get_call_response_data(call.call_id)
+        reader = FilesystemPayloadStore(tmp_path / "payloads")
+        monkeypatch.setattr(reader, "retrieve_bounded", _failing)
+        with pytest.raises(files.PayloadUnavailableError, match="operation failed"):
+            prepare_field(reader, _DIGEST, supplied=None, hold=None, max_bytes=1024)
+
+
 def test_a_recorded_call_whose_file_is_gone_from_local_storage_is_still_damage(tmp_path: Path) -> None:
     with _run(f"sqlite:///{tmp_path / 'run.db'}", tmp_path, journal=False) as run:
         call = run.factory.execution.record_operation_call(

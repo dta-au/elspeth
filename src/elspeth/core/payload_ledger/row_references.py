@@ -19,7 +19,7 @@ from elspeth.contracts.payload_identity import PayloadAssociation, PayloadUnregi
 from elspeth.core.landscape.schema import payload_associations_table as associations
 from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
 from elspeth.core.payload_ledger.files import PayloadUnavailableError
-from elspeth.core.payload_ledger.rejections import record_refused_references, refused_references_on
+from elspeth.core.payload_ledger.rejections import RefusedReference, record_refused_references, refused_references_on
 from elspeth.core.payload_ledger.runtime import RunPayloadPublication, RunPayloadStore
 
 
@@ -60,7 +60,7 @@ class RowReferences:
         self._settled = settled
         self._batch_rows = tuple(sorted(set(batch_rows) - {row_id}))
         self._known: set[str] = set()
-        self._refused: dict[str, DependencyFailure] = {}
+        self._refused: dict[str, RefusedReference] = {}
         self._inherited: dict[str, DependencyFailure] = {}
 
     def load(self, manifests: Iterable[DependencyManifest]) -> None:
@@ -78,16 +78,29 @@ class RowReferences:
                 references=[(row_id, digest) for row_id in (self._row_id, *self._batch_rows) for digest in sorted(wanted)],
             )
         for (row_id, digest), refusal in found.items():
-            (self._refused if row_id == self._row_id else self._inherited)[digest] = refusal.failure
+            if row_id == self._row_id:
+                self._refused[digest] = refusal
+            else:
+                self._inherited[digest] = refusal.failure
         self._known.update(wanted)
 
     def _decided(self, publication_id: str) -> Mapping[str, DependencyFailure]:
         """The refusals of this envelope. One that was published with a file keeps it when a later envelope finds the file late."""
-        if not self._settled or DependencyFailure.NOT_YET_VISIBLE not in self._refused.values():
-            return self._refused
+        refused = {digest: refusal.failure for digest, refusal in self._refused.items()}
+        if not self._settled or DependencyFailure.NOT_YET_VISIBLE not in refused.values():
+            return refused
         with self._store.db.read_only_connection() as conn:
             published = set(conn.scalars(select(associations.c.sha256).where(associations.c.publication_id == publication_id)))
-        return {digest: failure for digest, failure in self._refused.items() if digest not in published}
+        return {digest: failure for digest, failure in refused.items() if digest not in published}
+
+    def _further_steps(self, manifest: DependencyManifest) -> dict[str, tuple[DependencyRejection, ...]]:
+        """Readers of a late file that the first refusal did not name, because its envelope did not lead to them."""
+        late = {digest: r for digest, r in self._refused.items() if r.failure is DependencyFailure.NOT_YET_VISIBLE}
+        steps = {
+            digest: tuple(r for r in manifest.refuse({digest: decision.failure}).rejections if r.node_id not in decision.steps)
+            for digest, decision in late.items()
+        }
+        return {digest: refused for digest, refused in steps.items() if refused}
 
     def prepare(
         self,
@@ -103,18 +116,25 @@ class RowReferences:
         """Bind every readable reference. ``refused`` gives the key and digest of an envelope that may have no ID yet."""
         store = self._store
 
-        def refuse(unreadable: Mapping[str, tuple[DependencyRejection, ...]], malformed: tuple[DependencyRejection, ...] = ()) -> None:
+        def refuse(
+            unreadable: Mapping[str, tuple[DependencyRejection, ...]],
+            malformed: tuple[DependencyRejection, ...] = (),
+            further_steps: Mapping[str, tuple[DependencyRejection, ...]] | None = None,
+        ) -> None:
             refused_key, envelope_sha256 = refused()
             record_refused_references(
                 store._ledger,
                 row_id=self._row_id,
                 malformed=malformed,
                 unreadable=unreadable,
+                further_steps=further_steps,
                 owner_table=owner_table,
                 owner_key=refused_key,
                 envelope_sha256=envelope_sha256,
             )
-            self._refused.update({digest: refusals[0].failure for digest, refusals in unreadable.items()})
+            # Another worker may have decided first, for other steps.
+            self._known.difference_update(unreadable)
+            self.load((manifest,))
 
         store.require_row_reads(manifest, owner_table=owner_table, refused=refused)
         if manifest.rejections and not self._settled:
@@ -126,6 +146,8 @@ class RowReferences:
             if decided is not None:
                 refuse(decided)
         while True:
+            if not self._settled and (further := self._further_steps(manifest)):
+                refuse({}, further_steps=further)
             accepted = manifest.refuse(self._decided(publication_id))
             try:
                 return store.prepare(
