@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -26,7 +27,7 @@ from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.prompt_guard import PromptGuardContentPart
 from elspeth.web.composer.context_budget import CONTEXT_BUDGET_FALLBACK_BYTES_PER_TOKEN, escaped_bytes
 from elspeth.web.composer.control_messages import replay_composer_control_message
-from elspeth.web.composer.prompt_guard_rendering import JsonPath, _json_inspection_text, json_content_parts
+from elspeth.web.composer.prompt_guard_rendering import JsonPath, json_content_parts
 from elspeth.web.composer.stored_tool_invocation import (
     StoredToolInvocation,
     is_stored_tool_invocation_envelope,
@@ -52,6 +53,46 @@ def _json_object(text: str) -> dict[str, Any] | None:
     except (ValueError, TypeError, RecursionError):
         return None
     return value if type(value) is dict else None
+
+
+# Within JSON text a backslash stands only inside a string, so its escapes can be read in order.
+_JSON_ESCAPE: Final = re.compile(r'(?:\\u[0-9a-fA-F]{4})+|\\["\\/bfnrt]')
+_UNICODE_ESCAPE: Final = re.compile(r"(?:\\u[0-9a-fA-F]{4})+")
+_LETTER_ESCAPES: Final = MappingProxyType(
+    {'\\"': '"', "\\\\": "\\", "\\/": "/", "\\b": "\b", "\\f": "\f", "\\n": "\n", "\\r": "\r", "\\t": "\t"}
+)
+
+
+def _is_json(text: str) -> bool:
+    try:
+        json.loads(text)
+    except (ValueError, RecursionError):
+        return False
+    return True
+
+
+def _decoded_escape(escape: re.Match[str]) -> str:
+    spelled = escape[0]
+    if spelled in _LETTER_ESCAPES:
+        return _LETTER_ESCAPES[spelled]
+    # Half of a surrogate pair is no character and has no UTF-8 form: it keeps its escape.
+    decoded: str = json.loads(f'"{spelled}"')
+    return decoded.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def _sent_text_parts(sent: str) -> tuple[PromptGuardContentPart, ...]:
+    """Cover the sent text and build, from that text alone, the copy the guard reads.
+
+    JSON text is read with its escapes decoded, including Unicode-escaped
+    authored instructions. In any other text, such as prose or JSON that is cut
+    off, only Unicode escapes are decoded: there a backslash before a letter can
+    be part of a word. Everything else is read as it is sent, and the sent text
+    itself never changes. Decoding only shortens, so the copy is never longer.
+    """
+    copy = sent
+    if "\\" in sent:
+        copy = (_JSON_ESCAPE if _is_json(sent) else _UNICODE_ESCAPE).sub(_decoded_escape, sent)
+    return tuple(PromptGuardContentPart(sent[i : i + 8_000], inspection_text=copy[i : i + 8_000]) for i in range(0, len(sent), 8_000))
 
 
 def _redact_text(text: str) -> str:
@@ -1204,28 +1245,7 @@ class AdvisorVisibleTranscript:
 
         def walk(value: JsonValue, path: JsonPath = ()) -> None:
             if type(value) is str:
-                # Tool results/arguments are serialized JSON strings inside
-                # this review DTO. Inspect their decoded bodies, including
-                # Unicode-escaped authored instructions, without changing the
-                # exact visible string or relaxing guard trust.
-                nested = (
-                    _json_object(value)
-                    if path
-                    and path[-1]
-                    in {
-                        "content",
-                        "received_arguments",
-                        "effective_arguments",
-                        "arguments_canonical",
-                        "result_canonical",
-                    }
-                    else None
-                )
-                inspection = _json_inspection_text(json.dumps(nested, ensure_ascii=False)) if nested is not None else value
-                extent = max(len(value), len(inspection))
-                partitions[path] = tuple(
-                    PromptGuardContentPart(value[i : i + 8_000], inspection_text=inspection[i : i + 8_000]) for i in range(0, extent, 8_000)
-                )
+                partitions[path] = _sent_text_parts(value)
             elif isinstance(value, dict):
                 for key, child in value.items():
                     walk(child, (*path, key))
