@@ -1112,7 +1112,10 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # digest moves in 15 node records and in the reopen-resume full-history
 # projection (fbe295fc... -> 2d9412da...). Captured from this file's parity
 # failure (previous pin ef409ba0...).
-EXPECTED_CASE_REGISTRY_SHA256 = "0e65357a4af5f1e66ffe7280843ec5ba8b4de55bc26ed5d343957aa04ba8e07d"
+# JSON source hint names snapshot_for_resume: its source digest moves in the one
+# node record of json-explode-parent-child. Putting the old digest back
+# reproduces the previous pin (0e65357a...).
+EXPECTED_CASE_REGISTRY_SHA256 = "1e05db7cc9c47004488598893132139f31b4e31732bf757dbfb50639779e49fc"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",
