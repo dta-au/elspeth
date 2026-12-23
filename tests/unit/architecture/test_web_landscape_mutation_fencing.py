@@ -5453,7 +5453,9 @@ _TERMINAL_RECOVERY_CALLER = ("src/elspeth/web/execution/recovery.py", "RunRecove
 # takeover or reconciliation seat returns its cause from the lease-owned task,
 # never raised, and is logged as a deferral: d1623029… -> 753ee1a1….
 # Both seats now share the payload binding verified after the missing-run check.
-_ADMISSION_REFUSAL_RECIPE_SHA256 = "5d0a2b05b71d4d40de6f668648b33e7598eb62dfd25dc65fb88d8ca3220efaeb"
+# The lease-owned task moved into run_lease_owned_in_thread, whose own recipe
+# is required below: 5d0a2b05… -> 163540af….
+_ADMISSION_REFUSAL_RECIPE_SHA256 = "163540af0fbae0d031a23220e9c2719a0b018313dd495a5de45f62a7f38bf355"
 _EXACT_ESTABLISHMENT_CALLERS = {
     "acquire_reconciliation_leadership": frozenset(
         {
@@ -5591,6 +5593,30 @@ def _admission_refusal_establishment_is_proven(owner: ast.FunctionDef | ast.Asyn
     outer = outers[0]
     if hashlib.sha256(_finalization_recipe_dump(outer).encode()).hexdigest() != _ADMISSION_REFUSAL_RECIPE_SHA256:
         return False
+    # The work runs once, in a thread of its own; its task belongs to the lease,
+    # is shielded from the caller's cancellation, and its failure is raised here.
+    runners = [
+        node
+        for node in ast.walk(resolver.unit.tree)
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name == "run_lease_owned_in_thread"
+    ]
+    if len(runners) != 1 or _finalization_recipe_dump(runners[0]) != _finalization_recipe_dump(
+        ast.parse(
+            "async def run_lease_owned_in_thread[T](lease: SessionOperationLease, work: Callable[[], T], *, name: str) -> T:\n"
+            "    failures: list[Exception] = []\n"
+            "    def keep_failure() -> T | None:\n"
+            "        try:\n"
+            "            return work()\n"
+            "        except Exception as failure:\n"
+            "            failures.append(failure)\n"
+            "            return None\n"
+            "    value = await asyncio.shield(lease.create_task(asyncio.to_thread(keep_failure), name=name))\n"
+            "    if failures:\n"
+            "        raise failures.pop()\n"
+            "    return cast(T, value)"
+        ).body[0]
+    ):
+        return False
     suppliers = [
         node
         for node in ast.walk(resolver.unit.tree)
@@ -5649,7 +5675,17 @@ def _admission_refusal_establishment_is_proven(owner: ast.FunctionDef | ast.Asyn
         ("release_seat(token=reconciliation_token)", "release_seat(token=transition_token)"),
         ("transaction.runs.complete_admission_refusal(run_id=run_id)", "transaction.runs.complete_admission_refusal(run_id=UUID(int=0))"),
         ("if expected_status not in {RunStatus.FAILED, RunStatus.INTERRUPTED}:", "if False:"),
-        ("await asyncio.shield(task)", "await task"),
+        ("await run_lease_owned_in_thread(lease, reconcile_landscape,", "await other(lease, reconcile_landscape,"),
+        (
+            "await asyncio.shield(lease.create_task(asyncio.to_thread(keep_failure), name=name))",
+            "await lease.create_task(asyncio.to_thread(keep_failure), name=name)",
+        ),
+        ("shield(lease.create_task(asyncio.to_thread(keep_failure)", "shield(asyncio.create_task(asyncio.to_thread(keep_failure)"),
+        ("        raise failures.pop()", "        failures.pop()"),
+        (
+            "async def close_execute_lease_before_transfer(",
+            "async def run_lease_owned_in_thread(lease, work, *, name):\n    return work()\n\n\nasync def close_execute_lease_before_transfer(",
+        ),
         ("from uuid import UUID", "from uuid import uuid4 as UUID"),
     ],
 )
