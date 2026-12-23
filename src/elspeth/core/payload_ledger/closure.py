@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import ColumnElement, Connection, RowMapping, Select, and_, exists, func, literal, or_, select, tuple_
+from sqlalchemy import ColumnElement, Connection, FromClause, RowMapping, Select, and_, exists, func, literal, or_, select, tuple_
 
 from elspeth.contracts import ReproducibilityGrade, RunStatus
 from elspeth.contracts.payload_identity import PayloadBinding, PayloadHolderKind, PayloadLedgerError, PayloadRunMode
@@ -42,6 +42,7 @@ from elspeth.core.landscape.schema import payload_retirements_table as retiremen
 from elspeth.core.landscape.schema import payload_topology_table as topology
 from elspeth.core.landscape.schema import payload_work_table as work
 from elspeth.core.payload_ledger.binding import PayloadBindingError, recheck_payload_binding
+from elspeth.core.payload_ledger.live_holders import CLOCK_MARGIN_SECONDS, oldest_live_start_on
 from elspeth.core.payload_ledger.protection import (
     PayloadProtectionError,
     ProtectionState,
@@ -51,12 +52,7 @@ from elspeth.core.payload_ledger.protection import (
 )
 from elspeth.core.payload_ledger.provisioning import require_ready_registration_on
 from elspeth.core.payload_ledger.publication import neighbors_on, provenance_on
-from elspeth.core.payload_ledger.retirement import (
-    CLOCK_MARGIN_SECONDS,
-    matches_retirement_decision_on,
-    oldest_live_start_on,
-    retired_holder_predicate,
-)
+from elspeth.core.payload_ledger.retirement import matches_retirement_decision_on, retired_holder_predicate
 
 if TYPE_CHECKING:
     from elspeth.core.payload_ledger.issuance import PurgeEpoch, Reservation
@@ -132,12 +128,13 @@ class ClosurePlan:
         return WorkCursor(self.created_at, self.work_id)
 
 
-def _owned(query: Select[Any]) -> Select[Any]:
-    """Join each retirement to its exact holder generation, and to that holder's run or grant."""
+def _owned() -> FromClause:
+    """Each retirement with its exact holder generation, and that holder's run or grant."""
     r, h, run, g = retirements.c, holders.c, runs_table.c, grants.c
     return (
-        query.select_from(retirements)
-        .join(holders, and_(h.namespace == r.namespace, h.kind == r.kind, h.holder_id == r.holder_id, h.generation == r.generation))
+        retirements.join(
+            holders, and_(h.namespace == r.namespace, h.kind == r.kind, h.holder_id == r.holder_id, h.generation == r.generation)
+        )
         .outerjoin(runs_table, and_(h.kind == PayloadHolderKind.RUN, run.run_id == h.holder_id, run.payload_generation == h.generation))
         .outerjoin(grants, and_(g.namespace == h.namespace, g.kind == h.kind, g.holder_id == h.holder_id, g.generation == h.generation))
     )
@@ -160,9 +157,9 @@ def _held_back(conn: Connection, namespace: str, key: str, version: int) -> bool
     """Whether a live run can still hold this content without a record. See ``_settled_before_on``."""
     r = retirements.c
     latest = conn.scalar(
-        _owned(select(func.max(holders.c.retired_at))).where(
-            r.namespace == namespace, r.sha256 == key, r.incarnation == version, retired_holder_predicate()
-        )
+        select(func.max(holders.c.retired_at))
+        .select_from(_owned())
+        .where(r.namespace == namespace, r.sha256 == key, r.incarnation == version, retired_holder_predicate())
     )
     if latest is None:
         return False
@@ -187,7 +184,7 @@ def _eligible(namespace: str, cutoff: datetime, settled_before: datetime | None 
     settled = retired_holder_predicate()
     if settled_before is not None:
         settled = and_(settled, holders.c.retired_at < settled_before)
-    return _owned(select(retirements)).where(r.namespace == namespace, r.state == PayloadDueState.DUE, or_(settled, terminal))
+    return select(retirements).select_from(_owned()).where(r.namespace == namespace, r.state == PayloadDueState.DUE, or_(settled, terminal))
 
 
 def _seed(row: RowMapping, cutoff: datetime) -> ClosureSeed:

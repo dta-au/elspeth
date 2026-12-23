@@ -57,8 +57,8 @@ from elspeth.core.payload_ledger.arbitration import PayloadContentionError, Payl
 from elspeth.core.payload_ledger.binding import PayloadBindingError
 from elspeth.core.payload_ledger.discovery import PurgeCursor
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
+from elspeth.core.payload_ledger.live_holders import CLOCK_MARGIN_SECONDS, oldest_live_start_on
 from elspeth.core.payload_ledger.liveness import LockMode
-from elspeth.core.payload_ledger.retirement import CLOCK_MARGIN_SECONDS, oldest_live_start_on
 
 MIN_AGE_FLOOR_SECONDS = 3600
 # File times come from the host clock and holder times from the database clock. The measured difference is

@@ -19719,7 +19719,7 @@ def _payload_contract_argument(unit, resolver, node, argument_name):
             and argument_name == f"elspeth.contracts.payload_identity.PayloadHolderKind.{kind}"
             and callee == "elspeth.core.payload_ledger.closure._due_page"
             and ast.unparse(node) == f"_due_page(conn, binding, PayloadHolderKind.{kind}, cutoff, after, limit, snapshot=snapshot)"
-            and _payload_value_consumer(unit, "_due_page", "fa0e7aea81431e60ca404125f4ea68a1e273006da65a505075265dff6252fa94")
+            and _payload_value_consumer(unit, "_due_page", "36768d5decfeb7cc51679acc95e6dae3b0307781b677a889c0a8861fa16f6dce")
         )
     if unit.path == f"{_PAYLOAD_LEDGER_PREFIX}grants.py":
         parent = next(_ancestors(node), None)
