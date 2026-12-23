@@ -454,7 +454,7 @@ def test_reopen_budget_exhaustion_cannot_confirm_absence(root: _Root, monkeypatc
     assert waits == [0.25, 0.125]
 
 
-def test_no_retry_after_consuming_partial_bounded_read(root: _Root, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_bounded_read_that_went_stale_before_its_bound_starts_again(root: _Root, monkeypatch: pytest.MonkeyPatch) -> None:
     root.plant()
     target = root.path.stat()
     read = os.read
@@ -465,14 +465,62 @@ def test_no_retry_after_consuming_partial_bounded_read(root: _Root, monkeypatch:
             calls.append(count)
             if len(calls) == 1:
                 return read(fd, 2)
-            raise OSError(errno.ESTALE, "stale during read")
+            if len(calls) == 2:
+                raise OSError(errno.ESTALE, "stale during read")
         return read(fd, count)
 
     monkeypatch.setattr(os, "read", partial)
+    # The two bytes of the first try are dropped: the second one reads the whole file under the whole bound.
+    assert files.read_held(root.binding, _held(), max_bytes=len(DATA), policy=SHARED) == DATA
+    assert calls[:3] == [len(DATA) + 1, len(DATA) - 1, len(DATA) + 1]
+
+
+def test_a_read_that_stopped_at_its_bound_is_not_repeated_for_a_stale_handle(root: _Root, monkeypatch: pytest.MonkeyPatch) -> None:
+    root.plant()
+    target = root.path.stat()
+    read, stat = os.read, os.stat
+    calls: list[int] = []
+
+    def count_reads(fd: int, count: int) -> bytes:
+        if os.path.samestat(target, os.fstat(fd)):
+            calls.append(count)
+        return read(fd, count)
+
+    def stale(path: Any, **options: Any) -> os.stat_result:
+        if path == KEY:
+            raise OSError(errno.ESTALE, "stale after the bound")
+        return stat(path, **options)
+
+    monkeypatch.setattr(os, "read", count_reads)
+    monkeypatch.setattr(os, "stat", stale)
     with pytest.raises(files.PayloadUnavailableError) as refused:
         files.read_held(root.binding, _held(), max_bytes=4, policy=SHARED)
     assert refused.value.observation is None
-    assert calls == [5, 3]
+    assert calls == [5]
+
+
+@pytest.mark.parametrize("step", ["file", "shard", "root"])
+def test_an_installation_that_goes_stale_during_its_sync_is_verified_and_synced_again(
+    root: _Root, monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    sync = os.fsync
+    synced: list[str] = []
+
+    def stale(fd: int) -> None:
+        info = os.fstat(fd)
+        places = {"file": root.path, "shard": root.path.parent, "root": root.binding.root}
+        for name, path in places.items():
+            if path.exists() and os.path.samestat(info, path.stat()) and root.path.exists():
+                synced.append(name)
+                if name == step and synced.count(name) == 1:
+                    raise OSError(errno.ESTALE, "stale during sync")
+        sync(fd)
+
+    monkeypatch.setattr(os, "fsync", stale)
+    proof = files.verify_member(root.binding, (pending := root.pending()), pending.members[0], policy=SHARED, content=DATA)
+    assert files.read_held(root.binding, proof, policy=LOCAL) == DATA
+    order = ["file", "shard", "root"]
+    assert synced == [*order[: order.index(step) + 1], *order]
 
 
 def test_repair_requires_new_committed_discrepancy_and_fresh_attempt(root: _Root) -> None:

@@ -1968,6 +1968,25 @@ class PluginRetryableError(Exception):
         return {"reason": reason, "error": render_exception_for_audit(self)}
 
 
+# TIER-2: Shared storage has not shown a recorded file to this server yet. The row that needs it fails, never the run.
+class PayloadNotYetVisibleError(PluginRetryableError):
+    """A step read a file that the audit record names and storage does not show yet.
+
+    The lookup already waited as long as it may, so the engine does not repeat
+    the call. This is not a wrong reference: the same row can succeed later.
+    """
+
+    message: ClassVar[str] = (
+        "The storage has not shown this file yet, although the audit record says that it exists. Try again in a few minutes."
+    )
+
+    def __init__(self, sha256: str, *, fields: tuple[str, ...] = ()) -> None:
+        self.sha256 = sha256
+        self.fields = fields
+        named = f" Field: {', '.join(fields)}." if fields else ""
+        super().__init__(f"{self.message}{named} File: {sha256}.", retryable=False)
+
+
 # TIER-2: The caller stopped a local permit wait before dispatch.
 class LimiterWaitInterrupted(InterruptedError):
     """Cancellation before acquiring a permit. Other interruptions may follow a send."""

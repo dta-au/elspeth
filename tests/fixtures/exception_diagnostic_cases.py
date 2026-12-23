@@ -598,6 +598,13 @@ DIAGNOSTIC_CASES = (
         "Actual pool timeout result preserves exact status or absence.",
         exercise_plugin_status_code,
     ),
+    *_text_cases(errors.PayloadNotYetVisibleError, {"fields": ("fixed_field",)}, "sha256"),
+    _message_case(
+        errors.PayloadNotYetVisibleError,
+        {"sha256": "fixed-file"},
+        "fields",
+        ((("field_alpha",), "Field: field_alpha."), (("field_omega",), "Field: field_omega.")),
+    ),
     DiagnosticCase(
         errors.LimiterWaitInterrupted,
         frozenset(),

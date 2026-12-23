@@ -21,6 +21,7 @@ from pathlib import Path
 from time import monotonic, sleep
 from uuid import uuid4
 
+from elspeth.contracts.errors import PayloadNotYetVisibleError
 from elspeth.contracts.payload_admission import AcquiredMember, PendingAttempt, VerifiedMember
 from elspeth.contracts.payload_identity import PayloadAttemptError, PayloadBinding, PayloadLedgerError
 from elspeth.contracts.payload_policy import ReopenPolicy
@@ -59,9 +60,6 @@ class MissingPayloadError(IntegrityError):
     def __init__(self, observation: PayloadObservation) -> None:
         self.observation = observation
         super().__init__("Receipted payload absent from the local store")
-
-
-NOT_SHOWN_YET = "The storage has not shown this file yet, although the audit record says that it exists. Try again in a few minutes."
 
 
 class PayloadUnavailableError(PayloadLedgerError):
@@ -213,7 +211,13 @@ def _canonical(
     durable: bool = False,
     preinstall_shard: int | None = None,
 ) -> bytes | None:
-    """Bound shard and file reopens together. Never restart a bounded read."""
+    """Bound shard and file reopens together, and return only one complete read.
+
+    A handle that went stale during the read, the sync or the check says that
+    the file changed on the server, not that it is damaged. What was read is
+    dropped and the next look starts from the first byte. A bounded read that
+    stopped at its bound is an answer and is never repeated.
+    """
     failure: OSError | PayloadUnavailableError
     while True:
         with ExitStack() as stack:
@@ -239,21 +243,28 @@ def _canonical(
                 budget.visibility = budget.visibility or exc.errno == errno.ESTALE
                 failure = exc
             else:
-                result = _verify_bytes(fd, key, collect=collect, max_bytes=max_bytes)
-                if durable:
-                    os.fsync(fd)
-                    os.fsync(shard_fd)
-                    os.fsync(root_fd)
-                _check_shard(root_fd, key, shard_fd)
-                if _still_verified(shard_fd, key, original):
-                    return result
-                if max_bytes is not None and result is None:
+                result, stopped = None, False
+                try:
+                    result = _verify_bytes(fd, key, collect=collect, max_bytes=max_bytes)
+                    stopped = max_bytes is not None and result is None
+                    if durable:
+                        os.fsync(fd)
+                        os.fsync(shard_fd)
+                        os.fsync(root_fd)
+                    _check_shard(root_fd, key, shard_fd)
+                    if _still_verified(shard_fd, key, original):
+                        return result
+                    failure = PayloadUnavailableError("Concurrent payload installation")
+                except OSError as exc:
+                    if exc.errno != errno.ESTALE:
+                        raise
+                    failure = exc
+                if stopped:
                     # The read stopped at its bound, so nothing was verified that could be read again.
-                    raise PayloadUnavailableError("Payload replaced during held read")
+                    raise PayloadUnavailableError("Payload replaced during held read") from failure
                 # Discard the old bytes before collecting the replacement.
                 del result
                 budget.visibility = True
-                failure = PayloadUnavailableError("Concurrent payload installation")
         budget.retry(failure)
 
 
@@ -284,7 +295,7 @@ def _read_receipted(
         )
         if exc.kind is MissKind.MISSING:
             raise MissingPayloadError(observation) from exc
-        raise PayloadUnavailableError(NOT_SHOWN_YET, observation) from exc
+        raise PayloadUnavailableError(PayloadNotYetVisibleError.message, observation) from exc
 
 
 def read_held(binding: PayloadBinding, member: VerifiedMember, *, policy: ReopenPolicy, max_bytes: int | None = None) -> bytes | None:
