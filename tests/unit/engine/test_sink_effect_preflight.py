@@ -958,6 +958,7 @@ def test_non_run_pipeline_assembly_does_not_enforce_effect_capability(
     settings = SimpleNamespace(
         gates=(),
         coalesce=(),
+        max_expand_group_width=None,
         landscape=SimpleNamespace(export=SimpleNamespace(enabled=False, sink=None)),
     )
     graph = SimpleNamespace(

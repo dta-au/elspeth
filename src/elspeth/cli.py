@@ -1986,6 +1986,7 @@ def _orchestrator_context(
         sink_effect_admission=sink_effect_admission,
         sink_effect_bindings=execution_sink_bindings_for_runtime(config, plugins.sink_effect_bindings),
         escalation_fixpoint_bound=graph.escalation_fixpoint_bound,
+        max_expand_group_width=config.max_expand_group_width,
     )
 
     # EventBus + formatters. Programmatic dependency execution uses the
@@ -4798,6 +4799,7 @@ def join(
             sink_effect_admission=sink_effect_admission,
             sink_effect_bindings=execution_sink_bindings,
             escalation_fixpoint_bound=execution_graph.escalation_fixpoint_bound,
+            max_expand_group_width=settings_config.max_expand_group_width,
         )
 
         import threading

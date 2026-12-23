@@ -484,10 +484,8 @@ def build_row_processor(
         sink_names=frozenset(config.sinks),
         sink_ids={str(name): str(node_id) for name, node_id in graph.get_sink_id_map().items()},
         coalesce_on_success_map=coalesce_on_success_map,
-        # The expand-width fence (elspeth-258bd49d81). settings is None only on
-        # repository-level direct constructions; the width stays unfenced there
-        # exactly like the other settings-derived maps above.
-        max_expand_group_width=settings.max_expand_group_width if settings is not None else None,
+        # The expand-width fence (elspeth-258bd49d81), the same in every mode.
+        max_expand_group_width=config.max_expand_group_width,
         barrier_restore=barrier_restore,
         barrier_restore_reads=factory.barrier_restore,
         payload_store=payload_store,

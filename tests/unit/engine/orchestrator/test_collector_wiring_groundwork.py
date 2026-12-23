@@ -446,7 +446,6 @@ class TestFactoryWiring:
             # The leader's authority. A follower has its own, `member_token`.
             "coordination_token",
             "run_coordination",
-            "max_expand_group_width",
         }
 
     @pytest.mark.parametrize("complete", ["coalesce", "row_union", "collector"])

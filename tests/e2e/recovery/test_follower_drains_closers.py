@@ -138,7 +138,10 @@ _SHAPES: dict[str, str] = {
 transforms:"""
         + _mark("mark", "fork_input", "marked", "b")
     ),
+    # The second document has three items: its expansion is refused and the document fails.
+    "expansion-over-the-width-limit": (_scope(gated=False, on_success="out") + _INNER_SCOPE_DECLARED + "\nmax_expand_group_width: 2\n"),
 }
+_FAILS_A_ROW = {"expansion-over-the-width-limit"}
 
 
 def _pipeline(root: Path, shape: str) -> dict[str, Any]:
@@ -250,14 +253,15 @@ def test_a_follower_that_claims_every_ready_row_changes_nothing(tmp_path: Path, 
     _run(alone, threading.Event())
     expected = _signature(alone, tmp_path / "alone")
     alone["db"].close()
-    assert expected[0] == "completed"
+    ending = "completed_with_failures" if shape in _FAILS_A_ROW else "completed"
+    assert expected[0] == ending
 
     root = tmp_path / "shared"
     env = _pipeline(root, shape)
     try:
         exitcode, worker_id = _run_with_a_follower(env, root, shape, monkeypatch)
         assert exitcode == 0
-        assert _status(env) == "completed"
+        assert _status(env) == ending
         assert _signature(env, root) == expected
         # The leader claims a source row as it reads it, for the first buffer. Every later claim is the follower's.
         events = scheduler_events_table.c
