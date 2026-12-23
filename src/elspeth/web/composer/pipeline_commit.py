@@ -7,7 +7,7 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any, Literal, TypedDict, cast
 from uuid import UUID
@@ -540,7 +540,7 @@ async def prepare_pipeline_proposal_commit(
 
     deadline = asyncio.get_running_loop().time() + float(config.timeout_seconds)
 
-    async def bounded(func: Any, *args: Any, **kwargs: Any) -> Any:
+    async def bounded[**P, T](func: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
         remaining = deadline - asyncio.get_running_loop().time()
         if remaining <= 0:
             raise PipelineCommitError("pipeline commit preparation timed out", code="TIMEOUT")
@@ -663,40 +663,37 @@ async def prepare_pipeline_proposal_commit(
     before_count = len(recorder.invocations)
 
     async def execute_exact() -> ToolResult:
-        return cast(
-            ToolResult,
-            await bounded(
-                execute_tool,
-                "set_pipeline",
-                reviewed_arguments,
-                current_state,
-                policy_catalog,
-                admission=execution,
-                plugin_snapshot=plugin_snapshot,
-                data_dir=config.data_dir,
-                require_explicit_file_sink_policy=True,
-                session_engine=config.session_engine,
-                session_operation_context=config.session_operation_context,
-                session_operation_authority=config.session_operation_authority,
-                session_id=str(authority.row.session_id),
-                secret_service=config.secret_service,
-                secret_wiring_policy=config.secret_wiring_policy,
-                user_id=config.user_id,
-                baseline=current_state,
-                baseline_kind="request_start",
-                prior_validation=prior_validation,
-                runtime_preflight=config.runtime_preflight,
-                max_blob_storage_per_session_bytes=config.max_blob_storage_per_session_bytes,
-                user_message_id=str(authority.row.user_message_id) if authority.row.user_message_id is not None else None,
-                user_message_content=config.user_message_content,
-                composer_model_identifier=authority.row.composer_model_identifier,
-                composer_model_version=authority.row.composer_model_version,
-                composer_provider=authority.row.composer_provider,
-                composer_skill_hash=authority.row.composer_skill_hash,
-                tool_arguments_hash=authority.row.tool_arguments_hash,
-                reviewed_source_authority=context.reviewed_source_authority,
-                raise_schema_argument_errors=True,
-            ),
+        return await bounded(
+            execute_tool,
+            "set_pipeline",
+            reviewed_arguments,
+            current_state,
+            policy_catalog,
+            admission=execution,
+            plugin_snapshot=plugin_snapshot,
+            data_dir=config.data_dir,
+            require_explicit_file_sink_policy=True,
+            session_engine=config.session_engine,
+            session_operation_context=config.session_operation_context,
+            session_operation_authority=config.session_operation_authority,
+            session_id=str(authority.row.session_id),
+            secret_service=config.secret_service,
+            secret_wiring_policy=config.secret_wiring_policy,
+            user_id=config.user_id,
+            baseline=current_state,
+            baseline_kind="request_start",
+            prior_validation=prior_validation,
+            runtime_preflight=config.runtime_preflight,
+            max_blob_storage_per_session_bytes=config.max_blob_storage_per_session_bytes,
+            user_message_id=str(authority.row.user_message_id) if authority.row.user_message_id is not None else None,
+            user_message_content=config.user_message_content,
+            composer_model_identifier=authority.row.composer_model_identifier,
+            composer_model_version=authority.row.composer_model_version,
+            composer_provider=authority.row.composer_provider,
+            composer_skill_hash=authority.row.composer_skill_hash,
+            tool_arguments_hash=authority.row.tool_arguments_hash,
+            reviewed_source_authority=context.reviewed_source_authority,
+            raise_schema_argument_errors=True,
         )
 
     try:

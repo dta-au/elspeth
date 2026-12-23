@@ -61,6 +61,7 @@ from elspeth.web.composer.state import CompositionState, ValidationSummary
 from elspeth.web.composer.tool_offer import ToolOffer
 from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.credential_guard import CredentialMaterialRefused
+from elspeth.web.execution.schemas import ValidationResult
 from elspeth.web.sessions._persist_payload import AuditOutcome, RedactedToolRow
 
 if TYPE_CHECKING:
@@ -383,7 +384,7 @@ class _DispatchOutcome:
     # State at end of dispatch
     state: CompositionState
     last_validation: ValidationSummary | None
-    last_runtime_preflight: Any  # ValidationResult | None — avoid extra L1 import
+    last_runtime_preflight: ValidationResult | None
 
     # Tool outcomes (already deep-frozen by _ToolOutcome.__post_init__)
     tool_outcomes: tuple[_ToolOutcome, ...]

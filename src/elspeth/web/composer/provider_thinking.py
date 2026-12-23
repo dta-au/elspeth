@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from dataclasses import replace
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from elspeth.contracts.composer_messages import AssistantMessage, ProviderThinking
 from elspeth.contracts.prompt_guard import (
@@ -15,6 +15,9 @@ from elspeth.contracts.prompt_guard import (
 from elspeth.web.composer.prompt_guard_rendering import JsonPath, json_content_parts
 from elspeth.web.composer.protocol import ComposerAdmissionRefused
 from elspeth.web.credential_guard import require_no_credential_material_in_native_thinking
+
+if TYPE_CHECKING:
+    from elspeth.web.composer._compose_loop_carriers import _AdmittedThinkingArtifact
 
 _INSPECTION_UNIT_CHARACTERS = 8_000
 _INSPECTION_OVERLAP_CHARACTERS = 1_000
@@ -59,7 +62,7 @@ def native_thinking_blocks(value: object) -> list[dict[str, str]]:
     return blocks
 
 
-def attach_provider_thinking(message: AssistantMessage, value: object) -> AssistantMessage:
+def attach_provider_thinking(message: AssistantMessage, value: _AdmittedThinkingArtifact) -> AssistantMessage:
     """Attach exact blocks and owned untrusted inspection evidence to a tool turn."""
     if value is None:
         return message

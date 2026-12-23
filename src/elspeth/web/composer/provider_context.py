@@ -18,6 +18,7 @@ from pydantic import JsonValue
 from rfc8785 import CanonicalizationError
 
 from elspeth.contracts.composer_provider_context import PrivateProviderContext, ProviderContextUnavailableReason
+from elspeth.contracts.composer_provider_request import FunctionTool
 from elspeth.contracts.credential_material import find_credential_material, is_secret_field
 from elspeth.contracts.hashing import canonical_json
 from elspeth.web.composer.bounded_json import JSON_MAX_TOTAL_UTF8_BYTES, JsonBoundaryError, JsonTraversalBudget
@@ -271,7 +272,7 @@ def _check_tools_memoized(tools: JsonValue) -> None:
             _TOOLS_PASS_MEMO[key] = None
 
 
-def capture_provider_context(*, messages: object, tools: object) -> PrivateProviderContext:
+def capture_provider_context(*, messages: object, tools: list[FunctionTool] | None) -> PrivateProviderContext:
     """Snapshot only explicitly supplied ordered messages/tools before await.
 
     ``None`` means tools omitted; an empty list means an explicitly empty list.

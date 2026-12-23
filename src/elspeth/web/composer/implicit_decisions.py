@@ -56,7 +56,7 @@ class ImplicitDecisionEntry(TypedDict, total=False):
     value: object
     category: DecisionCategory
     provenance: DecisionProvenance
-    candidate_alternatives: list[object]
+    candidate_alternatives: list[str]
     note: str
 
 
@@ -271,7 +271,7 @@ def _entry(
     *,
     category: DecisionCategory,
     provenance: DecisionProvenance,
-    candidate_alternatives: Sequence[object] | None = None,
+    candidate_alternatives: Sequence[str] | None = None,
     note: str | None = None,
 ) -> ImplicitDecisionEntry:
     entry: ImplicitDecisionEntry = {
@@ -468,7 +468,7 @@ def _routing_provenance(value: object) -> DecisionProvenance:
     return "composer_selected"
 
 
-def _candidate_alternatives(field_path: str) -> list[object] | None:
+def _candidate_alternatives(field_path: str) -> list[str] | None:
     if field_path == "format":
         return list(_FORMAT_ALTERNATIVES)
     if field_path.endswith("allowed_hosts"):

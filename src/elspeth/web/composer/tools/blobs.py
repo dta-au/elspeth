@@ -34,7 +34,7 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from pydantic import ValidationError as PydanticValidationError
-from sqlalchemy import Engine, func, select, true
+from sqlalchemy import Connection, Engine, func, select, true
 
 from elspeth.contracts.blobs import ALLOWED_MIME_TYPES, BlobCreator, BlobStatus, names_same_blob
 from elspeth.contracts.blobs_inline import (
@@ -1831,7 +1831,7 @@ class _PreparedBlobCreate:
     content_bytes: bytes = field(repr=False)
     content_hash: str
     storage_path: Path
-    description: Any | None
+    description: str | None
     creation_modality: CreationModality
     created_from_message_id: str | None
     creating_model_identifier: str | None
@@ -2017,7 +2017,7 @@ def _blob_storage_path(data_dir: str, session_id: str, blob_id: str, filename: s
 
 
 def _check_blob_quota(
-    conn: Any,
+    conn: Connection,
     session_id: str,
     additional_bytes: int,
     *,
@@ -2033,7 +2033,7 @@ def _check_blob_quota(
         _lock_session_for_blob_quota(conn, session_id)
     current_total = conn.execute(
         select(func.coalesce(func.sum(blobs_table.c.size_bytes), 0)).where(blobs_table.c.session_id == session_id)
-    ).scalar()
+    ).scalar_one()
     current_total = int(current_total)
     resolved_quota = _resolve_blob_quota_bytes(quota_bytes)
     if current_total + additional_bytes > resolved_quota:

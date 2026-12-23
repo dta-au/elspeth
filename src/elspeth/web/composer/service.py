@@ -1058,17 +1058,26 @@ class ComposerServiceImpl:
         cls,
         catalog: CatalogService,
         settings: ComposerSettings,
-        **kwargs: Any,
+        *,
+        sessions_service: SessionServiceProtocol | None = None,
+        session_engine: Engine | None = None,
+        secret_service: WebSecretResolver | None = None,
+        blob_service: BlobServiceProtocol | None = None,
+        runtime_preflight_coordinator: RuntimePreflightCoordinator | None = None,
     ) -> ComposerServiceImpl:
         """Explicit non-web composition root with unrestricted local catalog access."""
         snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
         return cls(
             catalog=catalog,
             settings=settings,
+            sessions_service=sessions_service,
+            session_engine=session_engine,
+            secret_service=secret_service,
+            blob_service=blob_service,
+            runtime_preflight_coordinator=runtime_preflight_coordinator,
             plugin_snapshot_factory=lambda _user_id: snapshot,
             operator_profile_registry=None,
             _composition_root=_TRAINED_OPERATOR_COMPOSITION_ROOT,
-            **kwargs,
         )
 
     async def _run_one_turn_for_test(
@@ -4244,8 +4253,7 @@ class ComposeLoopTestResult:
 
     assistant_message: str
     raw_assistant_content: str | None = None
-    tool_outcomes: tuple[Any, ...] = ()
-    persisted_assistant_row: Any | None = None
+    tool_outcomes: tuple[_ToolOutcome, ...] = ()
     # What the compose loop already committed for the turn's assistant row,
     # threaded off ``ComposerResult.persisted_assistant_content``. Exposed so
     # compose-loop tests can pin the threading the turn-end writers depend on
@@ -4255,13 +4263,13 @@ class ComposeLoopTestResult:
     # Whether that row was persisted from the terminal model turn itself.
     persisted_assistant_matches_terminal_model_turn: bool = False
     persisted_assistant_tool_calls: tuple[Any, ...] = ()
-    persisted_tool_row_content: tuple[Any, ...] = ()
+    persisted_tool_row_content: tuple[str, ...] = ()
     audit_outcome: AuditOutcome | None = None
     pre_state_id: str | None = None
     # Buffered per-call audit invocations so dispatch-branch tests can
     # assert recorder state without
     # touching the persistence machinery directly.
-    tool_invocations: tuple[Any, ...] = ()
+    tool_invocations: tuple[ComposerToolInvocation, ...] = ()
     # Final-gate ValidationResult carried on the returned ComposerResult.
     # Exposed so compose-loop tests can assert on the turn's readiness
     # (e.g. the fail-closed orphaned-interpretation gate) without bypassing
@@ -4270,7 +4278,7 @@ class ComposeLoopTestResult:
     advisor_gate_decision: AdvisorGateDecision | None = None
 
     @property
-    def tool_outcomes_for_assertion(self) -> tuple[Any, ...]:
+    def tool_outcomes_for_assertion(self) -> tuple[_ToolOutcome, ...]:
         """Backward-compatible assertion surface for compose-loop tests."""
 
         return self.tool_outcomes

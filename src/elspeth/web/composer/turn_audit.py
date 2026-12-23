@@ -50,7 +50,7 @@ from elspeth.web.sessions.protocol import SessionServiceProtocol
 def _serialize_response_via_walker(
     outcome: _ToolOutcome,
     *,
-    telemetry: Any,
+    telemetry: RedactionTelemetry,
     failure_status: ComposerToolStatus | None = None,
 ) -> str:
     """Serialize one Step 1 outcome through the redaction response walker."""
