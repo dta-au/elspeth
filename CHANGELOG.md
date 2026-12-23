@@ -1045,6 +1045,12 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - Replay goes on past a row whose response body was refused while it was read, for example because it was larger than
   `max_body_bytes`, and gives the row the same failure. The recorded call error has the number of bytes in
   `refused_body_size` and an exceeded size limit in `body_limit`; replay needs both.
+- Replay and verify of a run with a row that ended with `retry_timeout` or `poll_timeout` could stop, or record another
+  reason. They now end the row where the source run ended it, from the recorded calls and the recorded reason, and
+  never by their own clock. This holds for the Azure safety, Document Intelligence and Content Understanding
+  transforms, the Bedrock guardrails, `llm` with several queries and `aws_textract_document_analysis`. If the calls
+  and the reason do not agree, the run stops.
+- Replay and verify stop if the source run published the payloads of a call that it no longer records.
 
 ### Dependencies
 

@@ -44,6 +44,7 @@ from pydantic import Field, field_validator, model_validator
 from elspeth.contracts import Determinism
 from elspeth.contracts.audit_protocols import PluginAuditWriter
 from elspeth.contracts.contexts import LifecycleContext, TransformContext
+from elspeth.contracts.enums import CallType
 from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded, PluginRetryableError, TransformErrorReason, is_capacity_error
 from elspeth.contracts.events import TelemetryEvent
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
@@ -70,6 +71,7 @@ from elspeth.plugins.infrastructure.clients.http import (
 from elspeth.plugins.infrastructure.clients.response_text import ResponseAdmissionError, decode_response_text
 from elspeth.plugins.infrastructure.config_base import TransformDataConfig
 from elspeth.plugins.infrastructure.results import TransformResult
+from elspeth.plugins.infrastructure.row_time_limit import RowTimeLimit
 from elspeth.plugins.infrastructure.telemetry import make_warn_telemetry_before_start
 from elspeth.plugins.transforms.azure.analyze_result import (
     AnalyzeStatus,
@@ -444,8 +446,9 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
                 def elapsed() -> float:
                     return time.monotonic() - started_at - waits.waited_seconds()
 
-                operation_url, retry_after = self._submit(request, state_id, token_id=token_id, elapsed=elapsed, ctx=ctx)
-                analyzed = self._poll(operation_url, state_id, ctx=ctx, token_id=token_id, retry_after=retry_after, elapsed=elapsed)
+                limit = RowTimeLimit(elapsed, session=ctx.call_mode_session, state_id=state_id, call_type=CallType.HTTP)
+                operation_url, retry_after = self._submit(request, state_id, token_id=token_id, limit=limit, ctx=ctx)
+                analyzed = self._poll(operation_url, state_id, ctx=ctx, token_id=token_id, retry_after=retry_after, limit=limit)
         except LimiterWaitExceeded as exc:
             return TransformResult.error(exc.to_transform_error_reason(), retryable=False)
         except _RowFailed as failed:
@@ -530,7 +533,7 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
         do_call: Callable[[], Any],
         *,
         deadline: float,
-        elapsed: Callable[[], float],
+        limit: RowTimeLimit,
         error_type: str,
         network_retry_deadline: float | None = None,
     ) -> Any:
@@ -557,7 +560,7 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
         delay = self._CAPACITY_RETRY_INITIAL_DELAY_SECONDS
         while True:
             if self._shutdown.is_set():
-                raise _RowFailed(self._shutdown_result(elapsed()))
+                raise _RowFailed(self._shutdown_result(limit.elapsed()))
             try:
                 response = do_call()
                 response.raise_for_status()
@@ -570,32 +573,28 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
                 status_code = e.response.status_code
                 if not is_capacity_error(status_code):
                     raise _RowFailed(self._api_error_result(error_type=error_type, response=e.response)) from e
-                now = elapsed()
-                if now >= deadline:
-                    raise _RowFailed(self._retry_timeout_result(status_code, now)) from e
+                if limit.reached(deadline):
+                    raise _RowFailed(self._retry_timeout_result(status_code, limit)) from e
                 retry_after = self._parse_retry_after(e.response.headers["retry-after"] if "retry-after" in e.response.headers else None)
                 wait = delay if retry_after is None else max(delay, retry_after)
-                if retry_after is not None and retry_after > deadline - now:
-                    raise _RowFailed(self._retry_timeout_result(status_code, now)) from e
-                sleep_seconds = min(wait, deadline - now)
+                if retry_after is not None and limit.exceeded_by(retry_after, deadline):
+                    raise _RowFailed(self._retry_timeout_result(status_code, limit)) from e
+                sleep_seconds = limit.pause(wait, deadline)
                 if sleep_seconds > 0 and self._shutdown.wait(timeout=sleep_seconds):
-                    raise _RowFailed(self._shutdown_result(elapsed())) from e
-                now = elapsed()
-                if now >= deadline:
-                    raise _RowFailed(self._retry_timeout_result(status_code, now)) from e
+                    raise _RowFailed(self._shutdown_result(limit.elapsed())) from e
+                if limit.reached(deadline):
+                    raise _RowFailed(self._retry_timeout_result(status_code, limit)) from e
                 delay = min(delay * 2.0, self._CAPACITY_RETRY_MAX_DELAY_SECONDS)
             except httpx.RequestError as e:
                 if network_retry_deadline is None:
                     raise PluginRetryableError(f"{self.service_label} network error: {safe_http_error_text(str(e))}", retryable=True) from e
-                now = elapsed()
-                if now >= network_retry_deadline:
+                if limit.retryable(network_retry_deadline):
                     raise PluginRetryableError(f"{self.service_label} network error: {safe_http_error_text(str(e))}", retryable=True) from e
-                sleep_seconds = min(delay, network_retry_deadline - now)
+                sleep_seconds = limit.pause(delay, network_retry_deadline)
                 if sleep_seconds > 0 and self._shutdown.wait(timeout=sleep_seconds):
-                    raise _RowFailed(self._shutdown_result(elapsed())) from e
-                now = elapsed()
-                if now >= network_retry_deadline:
-                    raise _RowFailed(self._poll_timeout_result(now)) from e
+                    raise _RowFailed(self._shutdown_result(limit.elapsed())) from e
+                if limit.reached(network_retry_deadline):
+                    raise _RowFailed(self._poll_timeout_result(limit)) from e
                 delay = min(delay * 2.0, self._CAPACITY_RETRY_MAX_DELAY_SECONDS)
 
     def _submit(
@@ -605,7 +604,7 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
         *,
         token_id: str | None,
         ctx: TransformContext,
-        elapsed: Callable[[], float],
+        limit: RowTimeLimit,
     ) -> tuple[str, float | None]:
         client = self._get_http_client(state_id, token_id=token_id, ctx=ctx)
         url = self._analyze_url()
@@ -619,7 +618,7 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
             )
 
         resp = self._http_call_with_capacity_retry(
-            do_call, deadline=float(self._max_capacity_retry_seconds), elapsed=elapsed, error_type="submit_rejected"
+            do_call, deadline=float(self._max_capacity_retry_seconds), limit=limit, error_type="submit_rejected"
         )
         try:
             return parse(resp)
@@ -655,7 +654,7 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
         token_id: str | None,
         ctx: TransformContext,
         retry_after: float | None,
-        elapsed: Callable[[], float],
+        limit: RowTimeLimit,
     ) -> AnalyzeProjection:
         client = self._get_http_client(state_id, token_id=token_id, ctx=ctx)
         poll_deadline = self._poll_timeout_seconds
@@ -665,11 +664,10 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
             retry_after = min(retry_after, _MAX_HONOURED_POLL_RETRY_AFTER_SECONDS)
         first_delay = max(retry_after or 0.0, self._poll_interval_seconds)
         if first_delay > 0:
-            now = elapsed()
-            if now >= poll_deadline:
-                raise _RowFailed(self._poll_timeout_result(now))
-            if self._shutdown.wait(timeout=min(first_delay, poll_deadline - now)):
-                raise _RowFailed(self._shutdown_result(elapsed()))
+            if limit.reached(poll_deadline):
+                raise _RowFailed(self._poll_timeout_result(limit))
+            if self._shutdown.wait(timeout=limit.pause(first_delay, poll_deadline)):
+                raise _RowFailed(self._shutdown_result(limit.elapsed()))
 
         # Floor subsequent intervals at poll_interval_seconds so a Tier-3
         # Retry-After: 0 cannot spin a hot poll loop; cap our backoff at poll_max.
@@ -678,27 +676,25 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
 
         while True:
             if self._shutdown.is_set():
-                raise _RowFailed(self._shutdown_result(elapsed()))
-            now = elapsed()
-            if now >= poll_deadline:
-                raise _RowFailed(self._poll_timeout_result(now))
+                raise _RowFailed(self._shutdown_result(limit.elapsed()))
+            if limit.reached(poll_deadline):
+                raise _RowFailed(self._poll_timeout_result(limit))
 
             parse = ResponseParse(self._parse_poll_response)
 
             def do_call(current_parse: ResponseParse[PollParse] = parse) -> Any:
                 return client.get(operation_url, timeout=self._request_timeout_seconds, response_classifier=current_parse.classify)
 
-            call_capacity_deadline = now + float(self._max_capacity_retry_seconds)
+            call_capacity_deadline = limit.now + float(self._max_capacity_retry_seconds)
             resp = self._http_call_with_capacity_retry(
                 do_call,
                 deadline=min(call_capacity_deadline, poll_deadline),
-                elapsed=elapsed,
+                limit=limit,
                 error_type="poll_request_failed",
                 network_retry_deadline=poll_deadline,
             )
-            now = elapsed()
-            if now >= poll_deadline:
-                raise _RowFailed(self._poll_timeout_result(now))
+            if limit.reached(poll_deadline):
+                raise _RowFailed(self._poll_timeout_result(limit))
 
             try:
                 poll = parse(resp)
@@ -722,16 +718,15 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
                 if poll.projection is None:
                     raise FrameworkBugError(f"{self.name}: succeeded poll has no result projection")
                 return poll.projection
-            now = elapsed()
-            if now >= poll_deadline:
-                raise _RowFailed(self._poll_timeout_result(now))
+            if limit.reached(poll_deadline):
+                raise _RowFailed(self._poll_timeout_result(limit))
             # A running poll's own Retry-After may ask for a longer wait than our
             # backoff; honour it up to the cap (and the poll deadline), never a shorter one.
             poll_retry_after = poll.retry_after
             wait = interval if poll_retry_after is None else max(interval, min(poll_retry_after, _MAX_HONOURED_POLL_RETRY_AFTER_SECONDS))
-            sleep_seconds = min(wait, poll_deadline - now)
+            sleep_seconds = limit.pause(wait, poll_deadline)
             if sleep_seconds > 0 and self._shutdown.wait(timeout=sleep_seconds):
-                raise _RowFailed(self._shutdown_result(elapsed()))
+                raise _RowFailed(self._shutdown_result(limit.elapsed()))
             interval = min(interval * self._poll_backoff_multiplier, self._poll_max_interval_seconds)
 
     def _parse_poll_response(self, response: httpx.Response) -> PollParse:
@@ -776,18 +771,20 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
     def _shutdown_result(self, elapsed: float) -> TransformResult:
         return TransformResult.error({"reason": "shutdown_requested", "elapsed_seconds": elapsed}, retryable=False)
 
-    def _poll_timeout_result(self, elapsed: float) -> TransformResult:
-        return TransformResult.error({"reason": "poll_timeout", "elapsed_seconds": elapsed}, retryable=False)
+    def _poll_timeout_result(self, limit: RowTimeLimit) -> TransformResult:
+        return limit.confirm(TransformResult.error({"reason": "poll_timeout", "elapsed_seconds": limit.spent()}, retryable=False))
 
-    def _retry_timeout_result(self, status_code: int, elapsed: float) -> TransformResult:
-        return TransformResult.error(
-            {
-                "reason": "retry_timeout",
-                "status_code": status_code,
-                "elapsed_seconds": elapsed,
-                "max_seconds": float(self._max_capacity_retry_seconds),
-            },
-            retryable=False,
+    def _retry_timeout_result(self, status_code: int, limit: RowTimeLimit) -> TransformResult:
+        return limit.confirm(
+            TransformResult.error(
+                {
+                    "reason": "retry_timeout",
+                    "status_code": status_code,
+                    "elapsed_seconds": limit.spent(),
+                    "max_seconds": float(self._max_capacity_retry_seconds),
+                },
+                retryable=False,
+            )
         )
 
     # ── ADR-009 forward invariant probe ──────────────────────────────────

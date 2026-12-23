@@ -188,6 +188,17 @@ class CallModeSession(Protocol):
         """The number of calls of this type which the source row recorded."""
         ...
 
+    def source_has_further_call(self, *, call_type: CallType, current_state_id: str) -> bool:
+        """Whether the same attempt of the source row made a call of this type which this run has not repeated yet.
+
+        An adapter whose live run compares the clock with a limit asks this instead.
+        """
+        ...
+
+    def row_has_mismatch(self, *, current_state_id: str) -> bool:
+        """Whether verify has already found a difference in a call or the outcome of this row."""
+        ...
+
     def record_row_mismatch(self, *, current_state_id: str) -> None:
         """Count a verify row whose outcome differs without a call to compare.
 

@@ -25,6 +25,7 @@ from pydantic import Field, field_validator
 from elspeth.contracts import Determinism
 from elspeth.contracts.audit_protocols import PluginAuditWriter
 from elspeth.contracts.contexts import LifecycleContext, LimiterProtocol, TransformContext
+from elspeth.contracts.enums import CallType
 from elspeth.contracts.errors import (
     CapacityError,
     FrameworkBugError,
@@ -49,6 +50,7 @@ from elspeth.plugins.infrastructure.clients.http import HTTPResponseBodyRefused
 from elspeth.plugins.infrastructure.clients.response_text import ResponseAdmissionError, decode_response_text
 from elspeth.plugins.infrastructure.config_base import TransformDataConfig
 from elspeth.plugins.infrastructure.results import TransformResult
+from elspeth.plugins.infrastructure.row_time_limit import RowTimeLimit
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.infrastructure.telemetry import make_warn_telemetry_before_start
 from elspeth.plugins.transforms.azure.errors import MalformedResponseError
@@ -408,15 +410,13 @@ class BaseAzureSafetyTransform(BaseTransform, BatchTransformMixin):
             def elapsed() -> float:
                 return time.monotonic() - started_at - waits.waited_seconds()
 
+            limit = RowTimeLimit(elapsed, session=ctx.call_mode_session, state_id=state_id, call_type=CallType.HTTP)
             for field_name, value in validated_fields:
                 # All fields share one row budget. Only the last in-flight call
                 # may run beyond it, up to its own HTTP timeout.
-                now = elapsed()
-                if now >= self._max_capacity_retry_seconds:
-                    return self._row_deadline_result(field_name, now)
-                violation = self._analyze_field_with_capacity_retry(
-                    value, field_name, state_id, token_id=token_id, elapsed=elapsed, ctx=ctx
-                )
+                if limit.reached(self._max_capacity_retry_seconds):
+                    return self._row_deadline_result(field_name, limit)
+                violation = self._analyze_field_with_capacity_retry(value, field_name, state_id, token_id=token_id, limit=limit, ctx=ctx)
                 if violation is not None:
                     return violation
 
@@ -497,7 +497,7 @@ class BaseAzureSafetyTransform(BaseTransform, BatchTransformMixin):
         *,
         token_id: str | None = None,
         ctx: TransformContext,
-        elapsed: Callable[[], float],
+        limit: RowTimeLimit,
     ) -> TransformResult | None:
         """Retry Azure capacity responses within the row-scoped retry budget."""
         deadline = self._max_capacity_retry_seconds
@@ -505,24 +505,22 @@ class BaseAzureSafetyTransform(BaseTransform, BatchTransformMixin):
 
         while True:
             if self._capacity_retry_shutdown.is_set():
-                return self._capacity_retry_shutdown_result(elapsed())
+                return self._capacity_retry_shutdown_result(limit.elapsed())
 
             try:
                 return self._analyze_field_once(value, field_name, state_id, token_id=token_id, ctx=ctx)
             except CapacityError as e:
                 if self._capacity_retry_shutdown.is_set():
-                    return self._capacity_retry_shutdown_result(elapsed())
+                    return self._capacity_retry_shutdown_result(limit.elapsed())
 
-                now = elapsed()
-                if now >= deadline:
-                    return self._capacity_retry_timeout_result(e, now)
+                if limit.reached(deadline):
+                    return self._capacity_retry_timeout_result(e, limit)
 
-                sleep_seconds = min(retry_delay, deadline - now)
+                sleep_seconds = limit.pause(retry_delay, deadline)
                 if sleep_seconds > 0 and self._capacity_retry_shutdown.wait(timeout=sleep_seconds):
-                    return self._capacity_retry_shutdown_result(elapsed())
-                now = elapsed()
-                if now >= deadline:
-                    return self._capacity_retry_timeout_result(e, now)
+                    return self._capacity_retry_shutdown_result(limit.elapsed())
+                if limit.reached(deadline):
+                    return self._capacity_retry_timeout_result(e, limit)
 
                 retry_delay = min(retry_delay * 2.0, _CAPACITY_RETRY_MAX_DELAY_SECONDS)
 
@@ -538,36 +536,40 @@ class BaseAzureSafetyTransform(BaseTransform, BatchTransformMixin):
             retryable=False,
         )
 
-    def _row_deadline_result(self, field_name: str, elapsed: float) -> TransformResult:
+    def _row_deadline_result(self, field_name: str, limit: RowTimeLimit) -> TransformResult:
         """Build the row result for a field left unscanned because the row deadline passed."""
-        return TransformResult.error(
-            {
-                "reason": "retry_timeout",
-                "error": "Azure safety row deadline passed before this field was scanned",
-                "error_type": "row_deadline_exceeded",
-                "field": field_name,
-                "elapsed_seconds": elapsed,
-                "max_seconds": self._max_capacity_retry_seconds,
-            },
-            retryable=False,
+        return limit.confirm(
+            TransformResult.error(
+                {
+                    "reason": "retry_timeout",
+                    "error": "Azure safety row deadline passed before this field was scanned",
+                    "error_type": "row_deadline_exceeded",
+                    "field": field_name,
+                    "elapsed_seconds": limit.spent(),
+                    "max_seconds": self._max_capacity_retry_seconds,
+                },
+                retryable=False,
+            )
         )
 
     def _capacity_retry_timeout_result(
         self,
         capacity_error: CapacityError,
-        elapsed: float,
+        limit: RowTimeLimit,
     ) -> TransformResult:
         """Build the same retry_timeout row result shape as the pooled executor."""
-        return TransformResult.error(
-            {
-                "reason": "retry_timeout",
-                "error": str(capacity_error),
-                "error_type": type(capacity_error).__name__,
-                "elapsed_seconds": elapsed,
-                "max_seconds": self._max_capacity_retry_seconds,
-                "status_code": capacity_error.status_code,
-            },
-            retryable=False,
+        return limit.confirm(
+            TransformResult.error(
+                {
+                    "reason": "retry_timeout",
+                    "error": str(capacity_error),
+                    "error_type": type(capacity_error).__name__,
+                    "elapsed_seconds": limit.spent(),
+                    "max_seconds": self._max_capacity_retry_seconds,
+                    "status_code": capacity_error.status_code,
+                },
+                retryable=False,
+            )
         )
 
     def _analyze_field(
