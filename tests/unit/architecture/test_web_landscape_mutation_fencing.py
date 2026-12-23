@@ -3758,6 +3758,7 @@ def _startup_payload_scope(owner, resolver):
     for symbol, digest in (
         ("_source_payloads", "901189d8aea19d3f193b62bb63f38b1374087797bace62afbbffbf8e16753b1b"),
         ("_release_startup_seat", "4960e43aebe48c836755bc8c61f85591891735407fcbfdb7f3b9bbf3e2c45338"),
+        ("_seat_kept_during_activation", "2a92a2aaee2729944746b41daf7d49147bcf129b70611e6b8dcfa44becf9d9ae"),
         ("run.begin_plugin_effects", "3e8ddfb1d907b221af7ca63a9581db356a81fce1ba1066906c503924b2f0e756"),
     ):
         target = methods.get((path, f"RunLifecycleCoordinator.{symbol}"))
@@ -3773,7 +3774,7 @@ def _startup_payload_scope(owner, resolver):
         or not any(
             isinstance(n, ast.Try)
             and hashlib.sha256(stable_ast_dump(n).encode()).hexdigest()
-            == "ad63b761aa1d82a6c7fedccdb6dcfee91f9855fa0649d8e69c2ba5ad10184990"
+            == "015d938486bcfedf80bce339e621df8e0c3e370c58d93904ea742abf7f823c23"
             for n in _walk_same_scope(initialize)
         )
     ):
@@ -3805,6 +3806,9 @@ def test_startup_payload_scope_preserves_the_exact_token_and_both_release_routes
         ("context = context.inherit(pin)", "pass"),
         ("startup_failure.callback(self._release_startup_seat, factory, coordination_token)", "pass"),
         ("self._release_startup_seat(header_factory, coordination_token)", "self._release_startup_seat(header_factory, other)"),
+        ("with self._seat_kept_during_activation(header_factory, coordination_token):", "if True:"),
+        ("            with suppress(TimeoutError):\n                heartbeat.stop()", "            pass"),
+        ("        heartbeat.check_and_raise()\n\n", "\n"),
         ("startup_failure.pop_all()", "pass"),
         ("factory.run_coordination.release_seat(token=token)", "factory.run_coordination.release_seat(token=other)"),
         ("nonlocal factory, payload_store", "nonlocal factory, payload_store, coordination_token"),
@@ -11975,7 +11979,8 @@ def _reserve_sink_effect_disjoint_receipts(units):
         and ast.unparse(node)
         == (
             "if payload_context is not None:\n"
-            "    active = payload_context.activate(token=coordination_token, prepared_permit=run_start_permit, dependencies=payload_dependencies)\n"
+            "    with self._seat_kept_during_activation(header_factory, coordination_token):\n"
+            "        active = payload_context.activate(token=coordination_token, prepared_permit=run_start_permit, dependencies=payload_dependencies)\n"
             "    factory = RecorderFactory(self._db, payload_store=active)\n"
             "else:\n"
             "    factory = header_factory"
@@ -11985,7 +11990,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         len(headers) != 1
         or len(activations) != 1
         or _reserve_named_stores(init_method, "header_factory") != [headers[0].targets[0]]
-        or _reserve_named_stores(init_method, "active") != [activations[0].body[0].targets[0]]
+        or _reserve_named_stores(init_method, "active") != [activations[0].body[0].body[0].targets[0]]
         or _reserve_named_stores(init_method, "factory") != [activations[0].body[1].targets[0], activations[0].orelse[0].targets[0]]
     ):
         return ["sink-effect fresh factory producer binding changed"], {}

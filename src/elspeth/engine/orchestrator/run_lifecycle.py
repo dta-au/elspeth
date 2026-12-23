@@ -25,7 +25,7 @@ import json
 import sys
 import time
 from collections.abc import Mapping
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -317,6 +317,26 @@ class RunLifecycleCoordinator:
         with best_effort("Release run seat after pre-effect refusal", run_id=token.run_id):
             factory.run_coordination.release_seat(token=token)
 
+    @staticmethod
+    @contextmanager
+    def _seat_kept_during_activation(factory: RecorderFactory, token: CoordinationToken) -> Iterator[None]:
+        """Renew the new run's seat while it takes over its payloads.
+
+        That lasts as long as there are payloads, and the heartbeat of the run
+        starts only after it. However this block is left, the thread is told to
+        end. If its last beat waits for the database longer than the stop does,
+        it ends after that beat. A beat renews only this worker's own seat, so
+        the caller may release the seat, and a start that succeeded goes on.
+        """
+        heartbeat = RunHeartbeatThread(factory.run_coordination, member_token=token.membership)
+        heartbeat.start()
+        try:
+            yield
+        finally:
+            with suppress(TimeoutError):
+                heartbeat.stop()
+        heartbeat.check_and_raise()
+
     def initialize_database_phase(
         self,
         config: PipelineConfig,
@@ -449,9 +469,10 @@ class RunLifecycleCoordinator:
                 if payload_context is not None:
                     # Activation resolves the promoted generation under the leader
                     # fence before a prepared restart resets initialization state.
-                    active = payload_context.activate(
-                        token=coordination_token, prepared_permit=run_start_permit, dependencies=payload_dependencies
-                    )
+                    with self._seat_kept_during_activation(header_factory, coordination_token):
+                        active = payload_context.activate(
+                            token=coordination_token, prepared_permit=run_start_permit, dependencies=payload_dependencies
+                        )
                     factory = RecorderFactory(self._db, payload_store=active)
                 else:
                     factory = header_factory
