@@ -43,7 +43,7 @@ ELSPETH keeps four kinds of record. Only the first two are evidence.
 | **Landscape** | Landscape audit database (`landscape_url`) | Authoritative audit record of pipeline runs, authentication and administrative events, and secret resolution | Synchronously, before the operation it records is treated as done; a failed write fails the operation (§ 3.1) |
 | **Session audit** | Sessions database (`session_db_url`) | Composer transcripts, proposals, review and approval decisions, session operations, audit-grade access log | Synchronously, in the same transaction as the change it records |
 | **Telemetry** | Configured exporters and the web `/metrics` endpoint | Operational visibility: dashboards and alerts | After the audit write; delivery failure follows the configured policy (§ 3) |
-| **Operational logs** | Process stdout/stderr (structlog; JSON with `--json-logs`) | Diagnostics, and the channel of last resort when audit or telemetry is itself failing | As events occur |
+| **Operational logs** | Process stdout/stderr (structlog; JSON with `--json-logs` or a command's `--format json`) | Diagnostics, and the channel of last resort when audit or telemetry is itself failing | As events occur |
 
 The stores themselves are described in
 [01 § 5](01-system-overview-and-boundary.md#5-data-stores-and-data-handled)
@@ -295,8 +295,8 @@ one [EV-310].
 ### 1.7 Operational logs
 
 Logs are written with structlog to stdout/stderr, as JSON when
-`--json-logs` is set (`src/elspeth/core/logging.py`); the container platform
-collects them. The logging policy
+`--json-logs` is set or a command runs with `--format json`
+(`src/elspeth/core/logging.py`); the container platform collects them. The logging policy
 (`.claude/skills/logging-telemetry-policy/SKILL.md`) limits the logger to
 transitory debugging and to reporting failures of the audit or telemetry
 systems themselves. Row-level decisions, call results and outcomes are not

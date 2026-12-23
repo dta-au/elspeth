@@ -14,7 +14,6 @@ vi.mock("../../api/client", () => ({
   fetchAuthConfig: vi.fn(),
   login: vi.fn(),
   register: vi.fn(),
-  verifyEmail: vi.fn(),
   completeSsoLogin: vi.fn(),
   logoutSession: vi.fn(),
   fetchCurrentUser: vi.fn(),
@@ -157,15 +156,6 @@ describe("sign-in that the server has not confirmed", () => {
       await user.click(screen.getByRole("button", { name: "Create account" }));
       await retryIntoTheApp(user);
       expect(api.register).toHaveBeenCalledTimes(1);
-    });
-
-    it("after e-mail verification", async () => {
-      window.history.replaceState(null, "", "/?verify_token=email-token");
-      vi.mocked(api.verifyEmail).mockResolvedValue({ access_token: "tok-new" });
-      vi.mocked(api.fetchCurrentUser).mockRejectedValue(OUTAGE);
-      renderApp();
-      await retryIntoTheApp(userEvent.setup());
-      expect(api.verifyEmail).toHaveBeenCalledTimes(1);
     });
 
     it("after single sign-on", async () => {

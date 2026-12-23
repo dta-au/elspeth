@@ -8,6 +8,7 @@ import { usePluginCatalogStore } from "./pluginCatalogStore";
 import * as shareableReviewsApi from "../api/shareableReviews";
 import * as apiClient from "@/api/client";
 import { resetStore } from "@/test/store-helpers";
+import { signThisPageIn } from "@/test/signedInPage";
 import { SESSION_OPERATION_RETRY_STORAGE_KEY } from "./sessionOperationRetry";
 
 vi.mock("@/api/client", () => ({
@@ -35,8 +36,7 @@ describe("authStore interactive login", () => {
   });
 
   it("revokes the captured token once before completing explicit logout", async () => {
-    localStorage.setItem("auth_token", "old-token");
-    useAuthStore.setState({ token: "old-token" });
+    signThisPageIn("old-token");
     const first = useAuthStore.getState().logout();
     const duplicate = useAuthStore.getState().logout();
     expect(localStorage.getItem("auth_token")).toBeNull();
@@ -58,14 +58,14 @@ describe("authStore interactive login", () => {
   });
 
   it("cleans a rejected credential without recursively calling logout", async () => {
-    localStorage.setItem("auth_token", "rejected-token");
+    signThisPageIn("rejected-token");
     await useAuthStore.getState().logout({ revoke: false });
     expect(apiClient.logoutSession).not.toHaveBeenCalled();
     expect(localStorage.getItem("auth_token")).toBeNull();
   });
 
   it("shows when server revocation failed while completing local cleanup", async () => {
-    localStorage.setItem("auth_token", "old-token");
+    signThisPageIn("old-token");
     vi.mocked(apiClient.logoutSession).mockRejectedValueOnce(new Error("offline"));
     await useAuthStore.getState().logout();
     expect(useAuthStore.getState().token).toBeNull();
@@ -80,8 +80,7 @@ describe("authStore interactive login", () => {
     vi.mocked(apiClient.fetchCurrentUser).mockResolvedValueOnce({
       user_id: "new-user", username: "bob", display_name: "Bob", email: null, groups: [], dev_admin: false,
     });
-    localStorage.setItem("auth_token", "old-token");
-    useAuthStore.setState({ token: "old-token" });
+    signThisPageIn("old-token");
     const logout = useAuthStore.getState().logout();
     const login = useAuthStore.getState().login("bob", "new-password");
     await Promise.resolve();

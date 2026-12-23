@@ -545,8 +545,7 @@ def scenario_quarantine_storm_resumes_every_parked_handoff(tmp_path: Path, monke
 
     Every quarantined row is a parked PENDING_SINK handoff, so the resume's
     pending-sink recovery drain takes one iteration per row plus the final
-    empty claim: the ``MAX_WORK_QUEUE_ITERATIONS`` cap binds at that many
-    parked handoffs (measured in the QR evidence).
+    empty claim. The number of parked handoffs is not limited.
     """
     data = "".join(json.dumps({"id": f"x{i}", "line": "z"}) + "\n" for i in range(rows))
     kind = QuarantineKind("d.jsonl", data, "json", {"format": "jsonl", "schema": _FIXED}, good_ids=())
