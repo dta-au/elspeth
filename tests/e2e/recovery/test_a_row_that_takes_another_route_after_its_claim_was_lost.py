@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from sqlalchemy import select
 
-from elspeth.contracts import PipelineRow, RunStatus
+from elspeth.contracts import NodeStateStatus, PipelineRow, RunStatus
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.schema import node_states_table, nodes_table, runs_table, token_outcomes_table
 from elspeth.plugins.transforms.passthrough import PassThrough
@@ -143,7 +143,7 @@ def _states(db: LandscapeDB) -> list[tuple[str, int, str]]:
             )
             .order_by(node_states_table.c.step_index, node_states_table.c.attempt)
         ).all()
-    return [(str(name), int(attempt), str(getattr(status, "value", status))) for name, attempt, status in rows]
+    return [(str(name), int(attempt), NodeStateStatus(status).value) for name, attempt, status in rows]
 
 
 def _kill_inside_the_step(database_url: str, action: Callable[..., None], action_args: tuple[object, ...]) -> None:
@@ -213,7 +213,7 @@ def test_a_row_that_takes_another_route_after_its_claim_was_lost_completes(
             finished = conn.execute(
                 select(token_outcomes_table.c.outcome, token_outcomes_table.c.path).where(token_outcomes_table.c.completed == 1)
             ).all()
-    assert str(getattr(status, "value", status)) == RunStatus.COMPLETED.value
+    assert RunStatus(status) is RunStatus.COMPLETED
     assert _output_rows(work_dir / "out.jsonl") == [{"id": 1, "said": "held", "answer": "held"}]
     assert [(str(outcome), str(path)) for outcome, path in finished] == [("success", "default_flow")]
     at_the_last_step = [(attempt, status) for name, attempt, status in states if name == _LAST_STEP]
