@@ -574,7 +574,7 @@ class _JudgedURL:
     """
 
     address: SplitResult
-    fields: list[tuple[tuple[int, int], str, str]] | None
+    fields: tuple[tuple[tuple[int, int], str, str], ...] | None
     withheld: frozenset[tuple[int, int]]
     rewritten: bool
 
@@ -599,7 +599,7 @@ def _judge_url(url: str) -> _JudgedURL:
     if fields is None or _too_many_sensitive_query_params([name for _place, name, _value in fields]):
         return _JudgedURL(parsed, None, frozenset({*withheld, _WHOLE_QUERY}), rewritten)
     withheld |= {place for place, name, _value in fields if is_sensitive_query_param(name)}
-    return _JudgedURL(parsed, fields, frozenset(withheld), rewritten)
+    return _JudgedURL(parsed, tuple(fields), frozenset(withheld), rewritten)
 
 
 def audited_url(url: str, *, honor_development_mode: bool = True) -> AuditedURL:
