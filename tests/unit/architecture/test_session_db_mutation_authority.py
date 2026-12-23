@@ -6629,7 +6629,8 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         None,
     ),
     # How long another worker's rows of an unfinished output write stay leased: one
-    # read-only SELECT and one clock read under the same lock. No connection leaves it.
+    # read-only SELECT under the same lock, then the one database-clock read, which
+    # is the only call that receives the connection.
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/read_model.py",
         "SchedulerReadModel.seconds_until_open_write_rows_are_free",
@@ -6638,6 +6639,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "3e0febaaf0ad1fda",
         1,
         None,
+        connection_escape=True,
     ),
     # The workers behind failed rows that still owe work: one read-only SELECT under
     # the same lock. It exposes no connection.
