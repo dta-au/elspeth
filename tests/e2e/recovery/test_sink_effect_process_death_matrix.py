@@ -294,11 +294,11 @@ def _build_pipeline(
     )
 
 
-def _install_short_sink_lease() -> None:
+def _install_short_sink_lease(seconds: float = _LEASE_SECONDS) -> None:
     original_init = SinkEffectCoordinator.__init__
 
     def short_init(self: SinkEffectCoordinator, *args: object, **kwargs: object) -> None:
-        kwargs.setdefault("lease_ttl", timedelta(seconds=_LEASE_SECONDS))
+        kwargs.setdefault("lease_ttl", timedelta(seconds=seconds))
         kwargs.setdefault("poll_interval", 0.02)
         original_init(self, *args, **kwargs)
 
