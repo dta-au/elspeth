@@ -11,12 +11,14 @@ from uuid import UUID
 
 from pydantic import JsonValue
 
+from elspeth.contracts.composer_admission import require_admission_reference
 from elspeth.contracts.composer_audit import (
     ComposerToolInvocation,
     ComposerToolStatus,
     PublicResultVariants,
     ToolArgumentErrorCategory,
     public_result_variants,
+    require_staged_proposal,
 )
 from elspeth.contracts.composer_result_origin import ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
@@ -32,6 +34,7 @@ class EarlierReleaseStoredToolInvocationError(EarlierReleaseStoredDataError):
 
 
 class _StoredToolInvocationWire(TypedDict):
+    admission_reference: str | None
     tool_call_id: str
     tool_name: str
     arguments_canonical: str
@@ -50,6 +53,7 @@ class _StoredToolInvocationWire(TypedDict):
     cache_hit: bool
     authority_arguments_canonical: NotRequired[str]
     authority_arguments_hash: NotRequired[str]
+    staged_proposal_id: NotRequired[str]
     error_category: str | None
     strict_sent: bool | None
     wire_conformant: bool | None
@@ -128,6 +132,20 @@ def require_readable_stored_tool_invocations(messages: Iterable[ChatMessageRecor
                 StoredToolInvocation.from_envelope(envelope)
 
 
+def _verified_reference(reference: str | None, status: ComposerToolStatus) -> str | None:
+    """Require the name of the admitted operation on every call that was admitted.
+
+    A call that succeeded was admitted. Only a call refused before its
+    arguments were bound, or one that never completed, has no operation.
+    The private evidence of the call describes the operation this names.
+    """
+    if reference is not None:
+        return require_admission_reference(reference)
+    if status is ComposerToolStatus.SUCCESS:
+        raise AuditIntegrityError("A successful tool call has no admitted operation")
+    return None
+
+
 @final
 @dataclass(frozen=True, slots=True)
 class StoredToolInvocation:
@@ -156,6 +174,8 @@ class StoredToolInvocation:
     wire_conformant: bool | None
     session_id: str | None
     variants: PublicResultVariants
+    admission_reference: str | None
+    staged_proposal_id: str | None
 
     @property
     def display_variant(self) -> ToolResultVariant:
@@ -177,11 +197,16 @@ class StoredToolInvocation:
         error_message: str | None,
     ) -> StoredToolInvocation:
         """Bind the writer's already-redacted fields to their exact bytes."""
+        operation = invocation.admission
+        arguments_hash = _hash(arguments_canonical)
+        authority_hash = _hash(authority_arguments_canonical) if authority_arguments_canonical is not None else None
         return cls(
+            admission_reference=_verified_reference(operation.reference if operation is not None else None, invocation.status),
+            staged_proposal_id=invocation.staged_proposal_id,
             tool_call_id=invocation.tool_call_id,
             tool_name=invocation.tool_name,
             arguments_canonical=arguments_canonical,
-            arguments_hash=_hash(arguments_canonical),
+            arguments_hash=arguments_hash,
             result_canonical=result_canonical,
             result_hash=_hash(result_canonical) if result_canonical is not None else None,
             status=invocation.status,
@@ -195,7 +220,7 @@ class StoredToolInvocation:
             actor=invocation.actor,
             cache_hit=invocation.cache_hit,
             authority_arguments_canonical=authority_arguments_canonical,
-            authority_arguments_hash=_hash(authority_arguments_canonical) if authority_arguments_canonical is not None else None,
+            authority_arguments_hash=authority_hash,
             error_category=invocation.error_category.value if invocation.error_category is not None else None,
             strict_sent=invocation.strict_sent,
             wire_conformant=invocation.wire_conformant,
@@ -205,12 +230,13 @@ class StoredToolInvocation:
 
     @classmethod
     def from_envelope(cls, envelope: object) -> StoredToolInvocation:
-        """Decode the required fields, both canonical hash bindings and variant pair."""
+        """Verify the receipt. A fork keeps the original session's receipts and the references in them."""
         return _parse_fields(_invocation_fields(envelope), source="stored")
 
     def to_envelope(self) -> StoredToolInvocationEnvelope:
         """Serialize the current public wire shape for chat storage."""
         payload: _StoredToolInvocationWire = {
+            "admission_reference": self.admission_reference,
             "tool_call_id": self.tool_call_id,
             "tool_name": self.tool_name,
             "arguments_canonical": self.arguments_canonical,
@@ -237,6 +263,8 @@ class StoredToolInvocation:
         if self.authority_arguments_canonical is not None and self.authority_arguments_hash is not None:
             payload["authority_arguments_canonical"] = self.authority_arguments_canonical
             payload["authority_arguments_hash"] = self.authority_arguments_hash
+        if self.staged_proposal_id is not None:
+            payload["staged_proposal_id"] = self.staged_proposal_id
         if self.variants.canonical is not None:
             payload["result_variant"] = self.variants.canonical.value
         return {"_kind": "audit", "invocation": payload}
@@ -246,6 +274,9 @@ def project_tool_invocation_listing(envelope: dict[str, JsonValue], rendered_res
     """Serialize the listing's detached, admitted invocation with stored hash references."""
     payload = envelope["invocation"]
     assert type(payload) is dict
+    del payload["admission_reference"]
+    if "staged_proposal_id" in payload:
+        del payload["staged_proposal_id"]
     payload["result_canonical"] = rendered_result
     payload["stored_arguments_hash"] = payload.pop("arguments_hash")
     payload["stored_result_hash"] = payload.pop("result_hash")
@@ -316,9 +347,16 @@ def _parse_fields(payload: Mapping[str, JsonValue], *, source: Literal["stored",
     except ValueError as exc:
         raise AuditIntegrityError("Historical tool audit status is malformed") from exc
 
+    unexpected: tuple[str, ...]
     if source == "listed":
         arguments_key, result_key, authority_key = "stored_arguments_hash", "stored_result_hash", "stored_authority_arguments_hash"
-        unexpected = ("arguments_hash", "result_hash", "authority_arguments_hash")
+        unexpected = (
+            "arguments_hash",
+            "result_hash",
+            "authority_arguments_hash",
+            "admission_reference",
+            "staged_proposal_id",
+        )
     else:
         arguments_key, result_key, authority_key = "arguments_hash", "result_hash", "authority_arguments_hash"
         unexpected = ("stored_arguments_hash", "stored_result_hash", "stored_authority_arguments_hash")
@@ -371,7 +409,12 @@ def _parse_fields(payload: Mapping[str, JsonValue], *, source: Literal["stored",
             finished_at=required("finished_at", str),
             latency_ms=required("latency_ms", int),
         )
+    admission_reference = _verified_reference(nullable("admission_reference", str), status)
+    staged_proposal_id = required("staged_proposal_id", str) if "staged_proposal_id" in payload else None
+    require_staged_proposal(staged_proposal_id, status)
     return StoredToolInvocation(
+        admission_reference=admission_reference,
+        staged_proposal_id=staged_proposal_id,
         tool_call_id=required("tool_call_id", str),
         tool_name=required("tool_name", str),
         arguments_canonical=arguments,

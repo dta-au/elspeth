@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from hashlib import sha256
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, NoReturn, NotRequired, TypedDict, cast, final
+from typing import TYPE_CHECKING, Final, Literal, NamedTuple, NoReturn, NotRequired, TypedDict, cast, final
 from urllib.parse import parse_qsl, urlsplit
 
 from elspeth.contracts.credential_material import CredentialTraversalPolicy, find_credential_material
@@ -310,6 +310,112 @@ def _freeze_bounded_evidence(evidence: Mapping[str, object], field_name: str) ->
     return frozen
 
 
+_ATTRIBUTION_FIELDS: Final = frozenset({"error_hash", "ordinal", "reason_hash"})
+_MEMBER_LIST_FIELDS: Final = frozenset({"accepted_ordinals", "diverted_ordinals", "diversion_attribution"})
+_LOWER_HEX_16 = re.compile(r"[0-9a-f]{16}\Z")
+
+
+class _MemberPartition(NamedTuple):
+    """The accepted and the refused members of one write, each in ascending order."""
+
+    accepted: tuple[int, ...]
+    diverted: tuple[int, ...]
+
+
+class _EffectEvidence(NamedTuple):
+    """Frozen effect-level evidence, and the members it names.
+
+    ``rest`` is the evidence without the lists that hold one fact per member;
+    ``members`` is None when the evidence names no members.
+    """
+
+    frozen: Mapping[str, object]
+    rest: Mapping[str, object]
+    members: _MemberPartition | None
+
+    @classmethod
+    def read(cls, evidence: Mapping[str, object], field_name: str) -> _EffectEvidence:
+        """Read the members that effect evidence names.
+
+        The two lists must place every ordinal from zero exactly once, and an
+        attribution must hold exactly one closed entry per diverted member, in
+        order. Evidence that names members in any other way is refused.
+        """
+        frozen = deep_freeze(evidence)
+        if not isinstance(frozen, Mapping):
+            raise TypeError(f"{field_name} must be a mapping")
+        if "accepted_ordinals" not in frozen and "diverted_ordinals" not in frozen:
+            return cls(frozen, frozen, None)
+        if "accepted_ordinals" not in frozen or "diverted_ordinals" not in frozen:
+            raise ValueError(f"{field_name} must name accepted_ordinals and diverted_ordinals together")
+        accepted = _exact_ascending_ordinals(frozen["accepted_ordinals"], f"{field_name} accepted_ordinals")
+        diverted = _exact_ascending_ordinals(frozen["diverted_ordinals"], f"{field_name} diverted_ordinals")
+        if sorted((*accepted, *diverted)) != list(range(len(accepted) + len(diverted))):
+            raise ValueError(f"{field_name} accepted_ordinals and diverted_ordinals must name every member from zero exactly once")
+        if "diversion_attribution" in frozen:
+            _require_exact_attribution(frozen["diversion_attribution"], diverted, field_name)
+        rest = {key: value for key, value in frozen.items() if key not in _MEMBER_LIST_FIELDS}
+        return cls(frozen, rest, _MemberPartition(accepted, diverted))
+
+
+def _exact_ascending_ordinals(value: object, field_name: str) -> tuple[int, ...]:
+    if type(value) is not tuple:
+        raise TypeError(f"{field_name} must be a list of ordinals")
+    previous = -1
+    for ordinal in value:
+        if type(ordinal) is not int or ordinal <= previous:
+            raise ValueError(f"{field_name} must be unique ascending non-negative exact ints")
+        previous = ordinal
+    return value
+
+
+def _require_exact_attribution(value: object, diverted: tuple[int, ...], field_name: str) -> None:
+    if type(value) is not tuple or len(value) != len(diverted):
+        raise ValueError(f"{field_name} diversion_attribution must hold one entry per diverted member")
+    for ordinal, item in zip(diverted, value, strict=True):
+        if type(item) is not MappingProxyType or item.keys() != _ATTRIBUTION_FIELDS:
+            raise ValueError(f"{field_name} diversion_attribution entries must have the exact closed field set")
+        if type(item["ordinal"]) is not int or item["ordinal"] != ordinal:
+            raise ValueError(f"{field_name} diversion_attribution must cover the diverted members in order")
+        reason_hash, error_hash = item["reason_hash"], item["error_hash"]
+        if (
+            type(reason_hash) is not str
+            or _LOWER_HEX_64.fullmatch(reason_hash) is None
+            or type(error_hash) is not str
+            or _LOWER_HEX_16.fullmatch(error_hash) is None
+        ):
+            raise ValueError(f"{field_name} diversion_attribution hashes must be lowercase hexadecimal")
+
+
+def _freeze_effect_evidence(evidence: Mapping[str, object], field_name: str, *, stated: _MemberPartition | None = None) -> _EffectEvidence:
+    """Freeze effect-level evidence and return it with the members it names.
+
+    The lists that hold one fact per member grow with the effect's rows, so a
+    byte limit on them would be a limit on the rows of one write. They are
+    bounded by the members instead: their exact shape is checked here, and
+    their length against the effect's members wherever those are known. All
+    other evidence stays within the 64 KiB bound, and the credential scan
+    still reads the lists.
+    """
+    read = _EffectEvidence.read(evidence, field_name)
+    _freeze_bounded_evidence(read.rest, field_name)
+    if read.members is None:
+        return read
+    if stated is not None and read.members != stated:
+        raise ValueError(f"{field_name} names other accepted or diverted members than the result it belongs to")
+    accepted, diverted = read.members
+    # Three mapping levels: the evidence, one list per field, and one entry
+    # of three fields per diverted member.
+    policy = CredentialTraversalPolicy(
+        max_nodes=1 + len(_MEMBER_LIST_FIELDS) + len(accepted) + len(diverted) * (2 + len(_ATTRIBUTION_FIELDS)),
+        max_width=max(len(_MEMBER_LIST_FIELDS), len(accepted), len(diverted)),
+    )
+    member_lists = {key: value for key, value in read.frozen.items() if key in _MEMBER_LIST_FIELDS}
+    if find_credential_material(member_lists, policy, purpose="conservative") is not None:
+        raise ValueError(f"{field_name} must be credential-free (known secret form detected)")
+    return read
+
+
 SINK_EFFECT_COMMIT_RESULT_SCHEMA: Final = "sink-effect-commit-result-v1"
 SINK_EFFECT_RECONCILE_RESULT_SCHEMA_V1: Final = "sink-effect-reconcile-result-v1"
 SINK_EFFECT_RECONCILE_RESULT_SCHEMA_V2: Final = "sink-effect-reconcile-result-v2"
@@ -361,8 +467,12 @@ def _require_returned_result_record_within_bound(
     field_name: str,
 ) -> None:
     body = sink_effect_returned_result_body(result, schema=schema, kind=kind)
+    evidence = _EffectEvidence.read(result.evidence, field_name)
+    if evidence.members is not None:
+        body["evidence"] = deep_thaw(evidence.rest)
     # The same check, over the same body, that the effect-level attempt record
-    # runs: the 64 KiB bound, credential material, and the scan's limits.
+    # runs: the 64 KiB bound, credential material, and the scan's limits. Both
+    # leave out the per-member lists, which the effect's members bound.
     _freeze_bounded_evidence(body, field_name)
 
 
@@ -812,6 +922,16 @@ class SinkEffectAttemptResult:
             if not isinstance(frozen_evidence, Mapping):
                 raise TypeError("evidence must be a mapping")
             bounded_evidence = {key: value for key, value in frozen_evidence.items() if key not in _EFFECT_LEVEL_ORDINAL_KEYS}
+            nested = bounded_evidence["evidence"] if "evidence" in bounded_evidence else None
+            if type(nested) is MappingProxyType:
+                returned = _freeze_effect_evidence(nested, "effect-level returned evidence")
+                if returned.members is not None:
+                    self._require_effect_members(returned.members)
+                    for key, ordinals in returned.members._asdict().items():
+                        list_name = f"{key}_ordinals"
+                        if list_name in frozen_evidence and frozen_evidence[list_name] != ordinals:
+                            raise ValueError(f"effect-level returned evidence {list_name} differs from the record's own list")
+                    bounded_evidence["evidence"] = returned.rest
             _freeze_bounded_evidence(bounded_evidence, "effect-level evidence excluding top-level ordinals")
             claimed: set[int] = set()
             for key in sorted(_EFFECT_LEVEL_ORDINAL_KEYS & frozen_evidence.keys()):
@@ -824,6 +944,14 @@ class SinkEffectAttemptResult:
             canonical_json(deep_thaw(frozen_evidence))
         object.__setattr__(self, "evidence", frozen_evidence)
         freeze_fields(self, "evidence")
+
+    def _require_effect_members(self, members: _MemberPartition) -> None:
+        """Bound the member lists inside the returned evidence by the effect's members."""
+        if self.effect_member_ordinals is None:
+            raise ValueError("effect-level returned evidence naming members requires effect_member_ordinals")
+        for key, ordinals in members._asdict().items():
+            if not self.effect_member_ordinals.issuperset(ordinals):
+                raise ValueError(f"effect-level returned evidence {key}_ordinals names an ordinal outside the effect's members")
 
 
 _EFFECT_LEVEL_ORDINAL_KEYS: Final[frozenset[str]] = frozenset({"accepted_ordinals", "diverted_ordinals"})
@@ -957,7 +1085,8 @@ class SinkEffectFinalizeRequest:
         object.__setattr__(self, "accepted_ordinals", accepted)
         object.__setattr__(self, "diverted_ordinals", diverted)
         object.__setattr__(self, "members", finalization_members)
-        object.__setattr__(self, "evidence", _freeze_bounded_evidence(self.evidence, "evidence"))
+        evidence = _freeze_effect_evidence(self.evidence, "evidence", stated=_MemberPartition(accepted, diverted))
+        object.__setattr__(self, "evidence", evidence.frozen)
         object.__setattr__(self, "operation_duration_ms", float(self.operation_duration_ms))
         freeze_fields(self, "accepted_ordinals", "diverted_ordinals", "evidence", "members")
 
@@ -1598,6 +1727,8 @@ class SinkEffectPrepareRequest:
             raise ValueError("plan effect_id must equal request effect_id")
         if plan.input_kind is not self.input_kind:
             raise ValueError("plan input kind must equal the request-derived input kind")
+        if type(self.effect_input) is SinkEffectPipelineMembersInput:
+            plan.require_member_count(len(self.effect_input.members))
 
 
 @dataclass(frozen=True, slots=True)
@@ -1631,7 +1762,10 @@ class SinkEffectPlan:
                 raise ValueError(f"{self.descriptor_mode.value} descriptor_mode requires an exact expected_descriptor")
         elif self.expected_descriptor is not None:
             raise ValueError(f"{self.descriptor_mode.value} descriptor_mode must not claim an expected_descriptor")
-        frozen_evidence = _freeze_bounded_evidence(self.safe_evidence, "safe_evidence")
+        evidence = _freeze_effect_evidence(self.safe_evidence, "safe_evidence")
+        frozen_evidence = evidence.frozen
+        if evidence.members is not None and any(evidence.members) and self.input_kind is not SinkEffectInputKind.PIPELINE_MEMBERS:
+            raise ValueError("only a pipeline-members plan may name accepted or diverted members")
         if self.descriptor_mode is SinkEffectDescriptorMode.NO_PUBLICATION:
             if "publication_kind" not in frozen_evidence:
                 raise ValueError("NO_PUBLICATION safe_evidence requires publication_kind inherited, virtual, or reaffirmed")
@@ -1639,6 +1773,16 @@ class SinkEffectPlan:
             if publication_kind not in {"inherited", "virtual", "reaffirmed"}:
                 raise ValueError("NO_PUBLICATION safe_evidence requires publication_kind inherited, virtual, or reaffirmed")
         object.__setattr__(self, "safe_evidence", deep_freeze(frozen_evidence))
+
+    def require_member_count(self, member_count: int) -> None:
+        """Refuse a plan whose member lists do not cover exactly the effect's members.
+
+        The lists are bounded by the members, not by bytes, so the writer and
+        every reader that knows the members makes this check.
+        """
+        members = _EffectEvidence.read(self.safe_evidence, "safe_evidence").members
+        if members is not None and len(members.accepted) + len(members.diverted) != member_count:
+            raise ValueError("safe_evidence accepted_ordinals and diverted_ordinals must cover exactly the effect's members")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1651,8 +1795,14 @@ class SinkEffectCommitResult:
     def __post_init__(self) -> None:
         if not isinstance(self.descriptor, ArtifactDescriptor):
             raise TypeError("descriptor must be ArtifactDescriptor")
-        frozen_evidence = _freeze_bounded_evidence(self.evidence, "evidence")
-        object.__setattr__(self, "evidence", deep_freeze(frozen_evidence))
+        accepted = _freeze_ordinal_sequence(self.accepted_ordinals, "accepted_ordinals")
+        diverted = _freeze_ordinal_sequence(self.diverted_ordinals, "diverted_ordinals")
+        object.__setattr__(self, "accepted_ordinals", accepted)
+        object.__setattr__(self, "diverted_ordinals", diverted)
+        if set(accepted) & set(diverted):
+            raise ValueError("accepted_ordinals and diverted_ordinals must not overlap")
+        evidence = _freeze_effect_evidence(self.evidence, "evidence", stated=_MemberPartition(accepted, diverted))
+        object.__setattr__(self, "evidence", evidence.frozen)
         # Every effect-level record this result can be written as (its commit
         # record, and both applied reconcile records a resume writes from the
         # same descriptor and evidence) passes, here, the same evidence check
@@ -1668,12 +1818,7 @@ class SinkEffectCommitResult:
             (SINK_EFFECT_RECONCILE_RESULT_SCHEMA_V2, SinkEffectReconcileKind.APPLIED_WITH_EXACT_DESCRIPTOR),
         ):
             _require_returned_result_record_within_bound(self, schema=schema, kind=kind, field_name="commit result record")
-        accepted = _freeze_ordinal_sequence(self.accepted_ordinals, "accepted_ordinals")
-        diverted = _freeze_ordinal_sequence(self.diverted_ordinals, "diverted_ordinals")
-        object.__setattr__(self, "accepted_ordinals", tuple(accepted))
-        object.__setattr__(self, "diverted_ordinals", tuple(diverted))
-        if set(accepted) & set(diverted):
-            raise ValueError("accepted_ordinals and diverted_ordinals must not overlap")
+        freeze_fields(self, "evidence", "accepted_ordinals", "diverted_ordinals")
 
     def member_limiter_refusal(self, ordinal: int) -> LimiterWaitExceeded | None:
         """A valid diversion may close a member even when dispatch was refused."""
@@ -1705,6 +1850,7 @@ class SinkEffectReconcileResult:
             raise ValueError(f"{self.kind.value} must not carry a descriptor")
         if (self.accepted_ordinals is None) != (self.diverted_ordinals is None):
             raise ValueError("accepted_ordinals and diverted_ordinals must both be present or both be absent")
+        stated: _MemberPartition | None = None
         if self.accepted_ordinals is not None and self.diverted_ordinals is not None:
             if self.kind is not SinkEffectReconcileKind.APPLIED_WITH_EXACT_DESCRIPTOR:
                 raise ValueError(f"{self.kind.value} must not carry a result-derived ordinal partition")
@@ -1714,10 +1860,12 @@ class SinkEffectReconcileResult:
                 raise ValueError("accepted_ordinals and diverted_ordinals must not overlap")
             object.__setattr__(self, "accepted_ordinals", tuple(accepted))
             object.__setattr__(self, "diverted_ordinals", tuple(diverted))
-        frozen_evidence = _freeze_bounded_evidence(self.evidence, "evidence")
-        object.__setattr__(self, "evidence", deep_freeze(frozen_evidence))
+            stated = _MemberPartition(accepted, diverted)
+        evidence = _freeze_effect_evidence(self.evidence, "evidence", stated=stated)
+        object.__setattr__(self, "evidence", evidence.frozen)
         schema = SINK_EFFECT_RECONCILE_RESULT_SCHEMA_V1 if self.accepted_ordinals is None else SINK_EFFECT_RECONCILE_RESULT_SCHEMA_V2
         _require_returned_result_record_within_bound(self, schema=schema, kind=self.kind, field_name="reconcile result record")
+        freeze_fields(self, "evidence", "accepted_ordinals", "diverted_ordinals")
 
     @property
     def may_commit(self) -> bool:

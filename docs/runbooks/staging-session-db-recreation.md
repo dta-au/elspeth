@@ -9,15 +9,18 @@ The current guidance below supersedes every legacy reset procedure later in
 this document. Those procedures are historical reference only and do not
 apply to the current candidate. They do not authorize a deployment or a reset.
 
-## Current Cutover: 0.8.21 candidate (session epoch 83, Landscape epoch 54)
+## Current Cutover: 0.8.21 candidate (session epoch 84, Landscape epoch 54)
 
-Sessions epoch 83 records the tools required by each post-call hint and
-omits hints from source and sink inventories. Epoch 82 records shared pipeline
+Sessions epoch 84 records the operation that every completed web Composer
+tool call was admitted as. Epoch 83 records the tools required
+by each post-call hint and omits hints from source and sink inventories.
+Epoch 82 records shared pipeline
 imports, their files and publication attempts. It retains the Composer tool
 effect receipts from epoch 80 and the private replay indexes from epoch 81.
 ELSPETH refuses Sessions stores from earlier releases and epoch-80,
-epoch-81 and epoch-82 stores from earlier 0.8.21 builds. Preserve each old store
-with its compatible application. Provision a new epoch-83 Sessions store.
+epoch-81, epoch-82 and epoch-83 stores from earlier 0.8.21 builds. Preserve
+each old store with its compatible application. Provision a new epoch-84
+Sessions store.
 There is no migration. Preserve epoch-51, epoch-52 and epoch-53 Landscape stores and
 finish pending exports with the earlier application. Use a separate epoch-54
 Landscape target and an empty payload directory for staging. Keep each
@@ -75,12 +78,12 @@ store automatically.
    create a database:
 
 ```bash
-sqlite3 -readonly "$DB_PATH" 'PRAGMA user_version;'         # expect 83 (== SESSION_SCHEMA_EPOCH)
+sqlite3 -readonly "$DB_PATH" 'PRAGMA user_version;'         # expect 84 (== SESSION_SCHEMA_EPOCH)
 sqlite3 -readonly "$LANDSCAPE_PATH" 'PRAGMA user_version;'  # expect 54 (== SQLITE_SCHEMA_EPOCH)
 ```
 
 These epoch probes supplement exact shape admission; they do not replace it.
-Record the session-epoch-83/Landscape-epoch-54 result for the candidate. On a
+Record the session-epoch-84/Landscape-epoch-54 result for the candidate. On a
 mismatch, preserve both stores and refuse candidate startup against them.
 After separately authorized startup, a fresh test session can complete the
 freeform Build step, run the pipeline, and inspect its recorded audit story.

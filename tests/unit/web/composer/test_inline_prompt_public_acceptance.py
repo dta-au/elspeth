@@ -9,12 +9,13 @@ from pathlib import Path
 import pytest
 from sqlalchemy import select
 
-from elspeth.web.composer.tools import build_set_pipeline_candidate, execute_tool
+from elspeth.web.composer.tools import build_set_pipeline_candidate
 from elspeth.web.composer.tools.schema_contract import canonical_set_pipeline_schema
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.sessions.models import blobs_table
 from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.tool_calls import execute_tool
 from tests.unit.web.composer.test_prompt_patch_reviews import _approved_state
 from tests.unit.web.composer.test_set_pipeline_candidate import (
     _empty_state,

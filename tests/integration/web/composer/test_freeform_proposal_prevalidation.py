@@ -57,7 +57,6 @@ from elspeth.web.composer.provider_quota import ProviderInvocationOwner
 from elspeth.web.composer.service import ComposerAvailability, ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, PipelineMetadata, SourceSpec, ValidationEntry, ValidationSummary
 from elspeth.web.composer.tools import ToolResult
-from elspeth.web.composer.tools import execute_tool as real_execute_tool
 from elspeth.web.composer.tools._common import ToolContext
 from elspeth.web.composer.tools._registry import _REGISTERED_TOOLS, resolve_tool_effects
 from elspeth.web.composer.tools.declarations import EffectDomain, ToolKind
@@ -115,6 +114,7 @@ from tests.helpers.composer_effect_receipts import (
 )
 from tests.helpers.session_fences import ensure_session_fence, fenced_operation_context, seed_session_operation_fence
 from tests.helpers.stage_entry import require_stage_entry
+from tests.helpers.tool_calls import execute_tool as real_execute_tool
 from tests.unit.web.audit_readiness.test_service import _OK, _ExecutionServiceDouble
 from tests.unit.web.composer.conftest import (
     _fake_llm_response as _raw_fake_llm_response,
@@ -1217,21 +1217,20 @@ async def test_new_provider_attempt_cannot_reuse_id_owned_only_by_effect_receipt
     assert await harness.sessions.list_interpretation_events(UUID(harness.session_id), status="all") == []
     wire = encode_semantic_arguments("create_blob", harness.service._planner_dialect, {**args, "filename": "other.txt"})
     returned_batch: list[str] = []
+    requests: list[list[dict[str, Any]]] = []
 
-    async def completion(**_kwargs: Any) -> Any:
+    async def completion(**kwargs: Any) -> Any:
+        requests.append(kwargs["messages"])
         if not returned_batch:
             returned_batch.append(admitted_provider_attempt(harness.engine, context))
             return _raw_fake_llm_response(tool_calls=({"id": call_id, "name": "create_blob", "arguments": wire},))
         return _raw_fake_llm_response(content="Done.")
 
     monkeypatch.setattr("litellm.acompletion", completion)
-    with (
-        fenced_operation_context(
-            harness.engine, harness.session_id, owner_instance_id=harness.sessions.session_operation_owner_instance_id
-        ) as context,
-        pytest.raises(AuditIntegrityError, match="reuses a provider tool-call ID"),
-    ):
-        await harness.service.compose(
+    with fenced_operation_context(
+        harness.engine, harness.session_id, owner_instance_id=harness.sessions.session_operation_owner_instance_id
+    ) as context:
+        result = await harness.service.compose(
             "Save another file.",
             [],
             _incremental_base_state(tmp_path),
@@ -1242,6 +1241,10 @@ async def test_new_provider_attempt_cannot_reuse_id_owned_only_by_effect_receipt
         )
     (second_attempt,) = returned_batch
     assert second_attempt != first_attempt
+    # The call is discarded unread and the model is asked again.
+    assert len(requests) == 2 and result.tool_invocations == ()
+    assert requests[1][:-1] == requests[0] and requests[1][-1]["role"] == "user"
+    assert "other.txt" not in json.dumps(requests[1][-1])
     assert _effect_resources(harness, {"notes.txt": b"Session notes.\n"}) == resources
 
 
@@ -1357,8 +1360,8 @@ async def test_turn_reraises_original_retained_inline_custody_error(
             preparations.append((custody, prepared, kwargs["prompt_blobs"]))
             return custody
 
-        def retain_preparation(arguments, state, context):
-            candidate = build(arguments, state, context)
+        def retain_preparation(arguments, state, context, **admitted):
+            candidate = build(arguments, state, context, **admitted)
             if not preparations:
                 return candidate
             ((custody, prepared, prompts),) = preparations
@@ -2039,7 +2042,9 @@ def _assert_repaired_inline_builder_stages(builder: Any, *, first_valid_call: in
     """Prove public draft, canonical review and physical blob-backed rebuild."""
     calls = builder.call_args_list[first_valid_call:]
     assert len(calls) == 3
-    assert all(not call.kwargs and len(call.args) == 3 and call.args[1] is state for call in calls)
+    assert all(len(call.args) == 3 and call.args[1] is state for call in calls)
+    # Only the first build admits what the model sent. The rebuilds prepare that same call.
+    assert [set(call.kwargs) for call in calls] == [{"admission"}, set(), set()]
     initial, canonical, custody = calls
     initial_arguments, _initial_state, initial_context = initial.args
     canonical_arguments, _canonical_state, canonical_context = canonical.args
@@ -3285,7 +3290,7 @@ async def test_successful_noop_preserves_standing_invalid_validation_and_preflig
 
 @pytest.mark.asyncio
 async def test_equal_incremental_edit_does_not_stage_a_proposal_for_standing_control_gaps(tmp_path: Path) -> None:
-    from elspeth.web.composer.tools import execute_tool
+    from tests.helpers.tool_calls import execute_tool
     from tests.integration.web.composer.test_freeform_required_controls import _incremental_textract_state, _required_textract_policy
 
     harness = _harness(tmp_path)

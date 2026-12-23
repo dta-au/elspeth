@@ -1348,6 +1348,7 @@ def _write_pending_collector_output(factory: RecorderFactory) -> list[dict[str, 
         ),
         effect_mode="write",
         join_group_id_by_token={sink_token.token_id: pending.join_group_id},
+        error_hash_by_token={sink_token.token_id: None},
     )
     assert artifact is not None and diversions.total == 0
     assert (

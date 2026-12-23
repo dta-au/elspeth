@@ -22,7 +22,7 @@ from elspeth.contracts.composer_effect_receipts import (
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.blobs.service import BlobServiceImpl
-from elspeth.web.composer.audit import begin_dispatch, finish_success
+from elspeth.web.composer.audit import finish_success
 from elspeth.web.composer.audit_storage import private_tool_invocation_draft
 from elspeth.web.composer.authority_hashing import composer_authority_hash
 from elspeth.web.composer.diagnostic_evidence import build_private_tool_evidence
@@ -47,7 +47,9 @@ from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity, grant_test_pipeline_user
 from tests.helpers.composer_effect_origins import composer_origin
 from tests.helpers.composer_effect_receipts import seed_create_effect_receipts
+from tests.helpers.proposal_admission import stand_in_admission
 from tests.helpers.session_fences import acquire_compose_context, acquire_operation_context
+from tests.helpers.tool_calls import begin_dispatch
 from tests.unit.web.audit_readiness.test_service import _readiness_with_receipts
 from tests.unit.web.sessions.test_composer_proposals import _pipeline_plan_result
 from tests.unit.web.sessions.test_service import _admit_durable_ingress
@@ -289,9 +291,10 @@ async def _publish_approval_with_unlocated_evidence(
             )
 
         actor = f"composer-web:user:{owner}"
-        audit = begin_dispatch(binding.tool_call_id, binding.tool_name, pipeline, version_before=0, actor=actor)
+        admission = stand_in_admission(binding.tool_name, session_id)
+        audit = begin_dispatch(binding.tool_call_id, binding.tool_name, pipeline, version_before=1, actor=actor)
         draft = private_tool_invocation_draft(
-            finish_success(audit, result_payload={"success": True}, version_after=1),
+            replace(finish_success(audit, result_payload={"success": True}, version_after=2), admission=admission),
             session_id=str(session_id),
             session_operation_context=context,
         )
@@ -319,7 +322,9 @@ async def _publish_approval_with_unlocated_evidence(
                 == 1
             )
 
-        plan = replace(_pipeline_plan_result(tool_call_id=binding.tool_call_id, pipeline=pipeline), custody_result="ready")
+        plan = replace(
+            _pipeline_plan_result(tool_call_id=binding.tool_call_id, pipeline=pipeline), custody_result="ready", admission=admission
+        )
         proposal = await service.create_pipeline_composition_proposal(
             session_id=session_id,
             plan=plan,

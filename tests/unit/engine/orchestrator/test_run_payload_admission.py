@@ -7,7 +7,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Event
-from time import monotonic
+from time import monotonic, tzset
 from unittest.mock import create_autospec, patch
 
 import pytest
@@ -20,6 +20,7 @@ from elspeth.contracts.checkpoint import ResumePoint
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import RunMode, RunStatus
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.events import RunStarted
 from elspeth.contracts.hashing import CANONICAL_VERSION
 from elspeth.contracts.payload_admission import AuditOnlyAdmission, PayloadAdmissionError, RunPayloadAdmission
 from elspeth.contracts.payload_identity import PayloadAssociation, PayloadRunMode
@@ -29,6 +30,7 @@ from elspeth.contracts.run_start import RunStartPermitBinding
 from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.config import ElspethSettings
 from elspeth.core.dag import ExecutionGraph
+from elspeth.core.events import EventBus
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import LandscapeReadRepositories, RecorderFactory
 from elspeth.core.landscape.run_start_admission import RunStartAdmissionRepository, RunStartAdmissionState
@@ -79,9 +81,10 @@ def _initialize(
     *,
     permit: RunStartPermitBinding | None = _PERMIT,
     associations: tuple[PayloadAssociation, ...] = (),
+    event_bus: EventBus | None = None,
 ) -> tuple[RecorderFactory, CoordinationToken]:
     config, _ = _pipeline()
-    factory, run, token = Orchestrator(db)._initialize_database_phase(
+    factory, run, token = Orchestrator(db, event_bus=event_bus)._initialize_database_phase(
         config,
         FilesystemPayloadStore(admission.binding.root),
         None,
@@ -139,6 +142,31 @@ def test_first_admission_publishes_exact_staged_receipts_and_rebinds_prepared_re
     with db.read_only_connection() as conn:
         assert conn.scalar(select(runs_table.c.payload_generation)) == admission.staging.holder.generation
     restart.run_coordination.release_seat(token=second)
+
+
+def test_prepared_restart_reports_the_stored_start_as_the_same_instant(
+    db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The restart reads its start time back from SQLite, which returns it without a zone."""
+    monkeypatch.setenv("TZ", "Pacific/Kiritimati")
+    tzset()
+    try:
+        admission = _reserve(db, tmp_path, run_id=_RUN, permit=_PERMIT)
+        first_bus, second_bus = EventBus(), EventBus()
+        started: list[RunStarted] = []
+        for bus in (first_bus, second_bus):
+            bus.subscribe(RunStarted, started.append)
+        initial, first = _initialize(db, admission, event_bus=first_bus)
+        initial.run_coordination.release_seat(token=first)
+        restart, second = _initialize(db, admission, event_bus=second_bus)
+        restart.run_coordination.release_seat(token=second)
+        instants = [event.timestamp.timestamp() for event in started]
+    finally:
+        monkeypatch.undo()
+        tzset()
+
+    assert len(instants) == 2
+    assert instants[0] == instants[1]
 
 
 def test_exact_no_permit_retry_cannot_borrow_a_committed_seat(db: LandscapeDB, tmp_path: Path) -> None:

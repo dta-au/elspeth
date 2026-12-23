@@ -25,6 +25,7 @@ from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata, SourceSpec, ValidationSummary
 from elspeth.web.composer.tools import ToolResult
 from elspeth.web.credential_guard import CredentialMaterialRefused
+from tests.helpers.tool_calls import admit_stand_in
 from tests.unit.web.composer._helpers import _clean_advisor_checkpoint, _composer_service_with_session
 from tests.unit.web.composer._large_graph import (
     LARGE_GRAPH_NODE_COUNT,
@@ -87,7 +88,8 @@ async def _compose(
 ) -> Any:
     results = iter(range(2, 100))
 
-    def _execute(tool_name: str, arguments: dict[str, Any], current: CompositionState, *_args: Any, **_kwargs: Any) -> ToolResult:
+    def _execute(tool_name: str, arguments: dict[str, Any], current: CompositionState, *_args: Any, **kwargs: Any) -> ToolResult:
+        admit_stand_in(kwargs["admission"])
         version = next(results)
         updated = replace(current, metadata=PipelineMetadata(name=f"v{version}"), version=version)
         return ToolResult(
@@ -659,7 +661,7 @@ async def test_control_inline_worst_case_a_turn_carrying_a_32_query_500_kb_llm_s
         budget = call.context_budget
         assert budget is not None
         assert budget.request_wire_bytes == _wire_bytes(request)
-        assert 760_000 <= budget.request_wire_bytes <= 802_209
+        assert 760_000 <= budget.request_wire_bytes <= 802_427
         assert budget.request_wire_bytes <= service._context_budget_policy.max_request_bytes
         assert budget.max_prompt_tokens == _SETTING
         assert budget.estimated_tokens_after > _SETTING

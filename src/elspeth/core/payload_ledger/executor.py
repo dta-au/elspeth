@@ -1057,7 +1057,11 @@ class _Batch:
             complete = False
         notes = []
         if not complete:
-            notes.append("Unfinished removals were not all given back: repeat this command until it no longer says so.")
+            # A group is verified as a whole within one batch, so a very large one may never fit.
+            notes.append(
+                "Unfinished removals were not all given back. Repeat this command. If it says so again, "
+                "empty synchronous_standby_names, finish the purge, then set the names again."
+            )
         if held:
             notes.append(
                 f"{held} payload(s) stay held by an unfinished removal, and a run that writes the same content is refused. "

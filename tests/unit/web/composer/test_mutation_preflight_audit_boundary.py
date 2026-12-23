@@ -31,6 +31,7 @@ from elspeth.web.composer.tools import ToolResult
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.execution.schemas import ValidationError, ValidationReadiness, ValidationResult
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from tests.unit.web.composer._helpers import with_loop_offer
 from tests.unit.web.execution.test_validation_complaint_triage import complaint_triage_state
 
 from .conftest import _fake_llm_response
@@ -141,7 +142,7 @@ async def test_applied_mutation_is_audited_before_preflight(
 
     async def dispatch():
         return await service._dispatch_tool_batch(
-            call_model=_CallModelOutcome(completion=completion),
+            call_model=_CallModelOutcome(completion=with_loop_offer(completion)),
             state=state,
             last_validation=None,
             last_runtime_preflight=None,

@@ -26,15 +26,10 @@ import pytest
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ToolArgumentErrorCategory
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointOwner
 from elspeth.web.composer.advisor_transcript import AdvisorTranscriptHistory
-from elspeth.web.composer.audit import (
-    begin_dispatch,
-    finish_arg_error,
-    finish_cancelled,
-    finish_plugin_crash,
-    finish_success,
-)
+from elspeth.web.composer.audit import finish_arg_error, finish_cancelled, finish_plugin_crash, finish_success
 from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
 from elspeth.web.sessions.protocol import ChatMessageRecord
+from tests.helpers.tool_calls import begin_dispatch
 from tests.unit.web.composer import test_tool_batch_exit_contract as exit_contract
 from tests.unit.web.composer import test_visible_tool_event_persistence as visible_persistence
 from tests.unit.web.composer._helpers import (

@@ -265,7 +265,7 @@ def test_build_hint_refuses_a_non_triggering_window() -> None:
     Regression for elspeth-aa459b4dd0. ``build_hint`` used to fall through
     to ``build_anti_anchor_hint``, which only rejects windows shorter than
     the threshold, so three failures across three different tools yielded
-    a "byte-identical arguments" hint describing a pattern that never
+    an "identical effective arguments" hint describing a pattern that never
     happened. Now the only source of hint text is a firing predicate.
     """
     tracker = AntiAnchorTracker()

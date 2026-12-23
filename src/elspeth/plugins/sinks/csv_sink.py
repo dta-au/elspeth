@@ -220,7 +220,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
     name = "csv"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:6d9f440d9b280a34"
+    source_file_hash: str | None = "sha256:4b697480069d5086"
     config_model = CSVSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -258,11 +258,9 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
         cfg = CSVSinkConfig.from_dict(dict(config), plugin_name=cls.name)
         if purpose is SinkEffectExecutionPurpose.AUDIT_EXPORT:
             cls._validate_audit_export_config(cfg)
-        if purpose is SinkEffectExecutionPurpose.RESUME:
-            # configure_for_resume() switches the live sink to canonical
-            # append before admission is issued; the resolved mode must claim
-            # the mode resume actually executes (elspeth-fc9906e398).
-            return ResolvedSinkEffectMode("append")
+        # Every purpose but the audit export runs the configured mode. A
+        # resumed run does too: the effect chain in the Landscape carries the
+        # rows this run already delivered, so resume never needs "append".
         return ResolvedSinkEffectMode(cfg.mode)
 
     @classmethod
@@ -302,7 +300,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
 
     # determinism inherited from BaseSink (IO_WRITE)
 
-    # Resume capability: CSV can append to existing files
+    # The command line resumes a CSV output in its configured mode.
     supports_resume: bool = True
     _collision_policy: OutputCollisionPolicy | None
 
@@ -324,13 +322,14 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
         return (*_AUDIT_CONTEXT_FIELDS, "error_reason") if self._include_error_reason else _AUDIT_CONTEXT_FIELDS
 
     def configure_for_resume(self) -> None:
-        """Configure CSV sink for resume mode.
+        """Configure CSV sink for resume: nothing to switch.
 
-        Switches from truncate mode to append mode so resume operations
-        add to existing output instead of overwriting.
+        A resumed run keeps the configured mode and collision policy. The
+        rows this run already delivered come back from its effect chain, so
+        a write-mode sink rebuilds exactly this run's rows and an append-mode
+        sink keeps the earlier content once. Switching a write-mode sink to
+        append here would keep another run's bytes under this run's rows.
         """
-        self._mode = "append"
-        self._collision_policy = "append_or_create"
 
     def validate_output_target(self) -> OutputValidationResult:
         """Validate existing CSV file headers against configured schema.
@@ -361,15 +360,6 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
         # Empty file = valid (will write headers on first write)
         if not existing:
             return OutputValidationResult.success()
-
-        if self._include_audit_context:
-            if existing != list(self._audit_context_fields()):
-                return OutputValidationResult.failure(
-                    message="CSV audit-context envelope headers do not match",
-                    target_fields=existing,
-                    schema_fields=list(self._audit_context_fields()),
-                )
-            return OutputValidationResult.success(target_fields=existing)
 
         # Dynamic schema = no validation needed
         if self._schema_config.is_observed:
@@ -763,7 +753,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
                         requires_tools=frozenset(),
                     ),
                     ComposerHint(
-                        "To guarantee column order, set schema.mode='fixed' and order schema.fields explicitly, including quarantine sinks. 'observed' infers order from first-row keys. headers changes display names only. Resume appends must preserve established order.",
+                        "To guarantee column order, set schema.mode='fixed' and order schema.fields explicitly, including quarantine sinks. 'observed' infers order from first-row keys. headers changes display names only. Appends must preserve established order.",
                         requires_tools=frozenset(),
                     ),
                     ComposerHint(

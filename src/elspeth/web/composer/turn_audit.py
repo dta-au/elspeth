@@ -6,7 +6,13 @@ import json
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, cast
 
-from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, PrivateToolAuthoring, display_variant_for
+from elspeth.contracts.composer_audit import (
+    ComposerToolInvocation,
+    ComposerToolStatus,
+    PrivateToolAuthoring,
+    ToolArgumentErrorCategory,
+    display_variant_for,
+)
 from elspeth.contracts.composer_result_origin import ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata
 from elspeth.contracts.freeze import deep_thaw
@@ -25,6 +31,7 @@ from elspeth.web.composer.tool_error_payloads import (
     INVALID_TOOL_ARGUMENTS_REDACTION_STATUS,
     unknown_tool_arguments_redaction,
 )
+from elspeth.web.composer.tool_offer import refused_call_arguments
 from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.composer.turn_effects import TurnEvidence
 from elspeth.web.composer.visible_tool_event import VisibleToolEvent
@@ -318,7 +325,9 @@ async def persist_turn_audit(
         else:
             decoded_args = {"_raw_arguments": tc.function.arguments}
         is_arg_error = tool_outcome.error_class is not None and not (crash_pending and index == len(tool_outcomes) - 1)
-        if is_arg_error:
+        if tool_outcome.error_category is ToolArgumentErrorCategory.TOOL_NOT_OFFERED:
+            persisted_arguments = refused_call_arguments()
+        elif is_arg_error:
             arg_error_projection = redact_arg_error_response(
                 error_class=tool_outcome.error_class,
                 error_category=tool_outcome.error_category,
@@ -479,6 +488,8 @@ async def persist_turn_audit(
             invocation = invocations[outcome.call.id]
             if invocation.tool_name != outcome.call.function.name:
                 raise AuditIntegrityError("private tool checkpoint invocation names another tool")
+            if invocation.admission is not None and invocation.version_before != outcome.pre_version:
+                raise AuditIntegrityError("private tool checkpoint admission names another input revision")
             if invocation.private_authoring is not None and invocation.private_authoring != authoring:
                 raise AuditIntegrityError("private tool checkpoint receipt differs from its invocation")
             if invocation.status is ComposerToolStatus.FAILED:
@@ -502,6 +513,7 @@ async def persist_turn_audit(
                     tool_call_id=outcome.call.id,
                     tool_name=outcome.call.function.name,
                     status=invocation.status.value,
+                    admission=invocation.admission,
                     arguments_canonical=authoring.arguments_canonical,
                     authority_arguments_canonical=authoring.authority_arguments_canonical,
                     raw_arguments=authoring.raw_arguments,

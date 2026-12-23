@@ -1981,7 +1981,6 @@ _EXPECTED_SURFACE_CLASSIFICATIONS: dict[ComposerPlannerCode, tuple[ComposerProgr
     ComposerPlannerCode.DISCOVERY_CYCLE: ("provider_unavailable", "invalid_provider_response", 502),
     ComposerPlannerCode.DISCOVERY_EXHAUSTED: ("convergence_discovery_budget", "invalid_provider_response", 502),
     ComposerPlannerCode.DISCOVERY_NO_GAIN: ("provider_unavailable", "operation_failed", 500),
-    ComposerPlannerCode.DISCOVERY_ONLY: ("provider_unavailable", "invalid_provider_response", 502),
     ComposerPlannerCode.MALFORMED_RESPONSE: ("provider_unavailable", "invalid_provider_response", 502),
     ComposerPlannerCode.PROSE_REPLY: ("provider_unavailable", "operation_failed", 500),
     ComposerPlannerCode.PROVIDER_CALLS_EXHAUSTED: ("provider_unavailable", "invalid_provider_response", 502),

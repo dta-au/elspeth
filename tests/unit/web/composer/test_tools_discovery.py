@@ -23,11 +23,11 @@ from elspeth.web.composer.service import ComposerAvailability
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools import generation, get_expression_grammar, get_tool_definitions
 from elspeth.web.composer.tools._common import ToolContext, ToolResult, normalize_tool_result_validation
-from elspeth.web.composer.tools._dispatch import execute_discovery_tool_with_context
-from elspeth.web.composer.tools._dispatch import execute_tool as dispatch_tool
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginId, PluginUnavailableReason
 from tests.helpers.composer_tool_calls import call_declared_tool
+from tests.helpers.tool_calls import execute_discovery_tool_with_context
+from tests.helpers.tool_calls import execute_tool as dispatch_tool
 from tests.unit.web.composer._helpers import _composer_service_with_session, _persisted_tool_responses
 from tests.unit.web.composer.test_compose_loop_audit_wiring import _make_llm_response, _make_settings
 from tests.unit.web.composer.test_output_rejection_contracts import _context, _saved_state

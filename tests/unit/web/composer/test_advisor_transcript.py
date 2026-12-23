@@ -30,6 +30,7 @@ from elspeth.web.composer.visible_tool_event import VisibleToolEvent
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.sessions.protocol import ChatMessageRecord
 from elspeth.web.validation import _redact_sensitive_content
+from tests.helpers.proposal_admission import stored_admission
 from tests.helpers.session_fences import make_compose_context
 
 _CURRENT_INVOCATION_FIELDS = {
@@ -44,6 +45,10 @@ _CURRENT_INVOCATION_FIELDS = {
     "strict_sent": None,
     "wire_conformant": None,
 }
+
+
+def _admission_fields(invocation: dict) -> dict:
+    return {**invocation, **stored_admission(invocation["tool_name"])}
 
 
 def _row(session, role, content, *, writer="compose_loop", **kwargs):
@@ -442,6 +447,7 @@ def test_audit_recovery_requires_variant_tags_and_canonical_hashes_before_disclo
     }
     if tagged:
         invocation.update(result_variant="completed", display_result_variant="completed")
+        invocation = _admission_fields(invocation)
     tool = _row(sid, stored_role, canonical_result, sequence_no=1, tool_calls=[{"_kind": "audit", "invocation": invocation}])
     current = _row(sid, "user", "Continue", writer="route_user_message", sequence_no=2)
     if not tagged:
@@ -514,7 +520,7 @@ def test_invocation_only_history_refuses_impossible_public_variants(status, has_
         "result_hash": hashlib.sha256(result.encode()).hexdigest() if result is not None else None,
         **variants,
     }
-    tool = _row(sid, "audit", result or "{}", sequence_no=1, tool_calls=[{"_kind": "audit", "invocation": invocation}])
+    tool = _row(sid, "audit", result or "{}", sequence_no=1, tool_calls=[{"_kind": "audit", "invocation": _admission_fields(invocation)}])
     current = _row(sid, "user", "Continue", writer="route_user_message", sequence_no=2)
 
     def read_history():
@@ -560,7 +566,7 @@ def test_legacy_audit_admits_owned_tool_statuses_and_refuses_unknown(status: str
         "version_before": 1,
         "version_after": 1 if status in {"success", "failed"} else None,
     }
-    tool = _row(sid, "audit", "", sequence_no=1, tool_calls=[{"_kind": "audit", "invocation": invocation}])
+    tool = _row(sid, "audit", "", sequence_no=1, tool_calls=[{"_kind": "audit", "invocation": _admission_fields(invocation)}])
     current = _row(sid, "user", "Continue", writer="route_user_message", sequence_no=2)
 
     def read_history() -> AdvisorTranscriptHistory:
@@ -688,7 +694,7 @@ def test_only_events_of_earlier_turns_are_sheddable():
 def _legacy_invocation(call_id: str, arguments: dict, result: dict) -> dict:
     arguments_canonical = json.dumps(arguments, separators=(",", ":"), sort_keys=True)
     result_canonical = json.dumps(result, separators=(",", ":"), sort_keys=True)
-    return {
+    invocation = {
         **_CURRENT_INVOCATION_FIELDS,
         "tool_call_id": call_id,
         "tool_name": "get_blob_content",
@@ -702,6 +708,7 @@ def _legacy_invocation(call_id: str, arguments: dict, result: dict) -> dict:
         "result_variant": "completed",
         "display_result_variant": "completed",
     }
+    return _admission_fields(invocation)
 
 
 def legacy_history_transcript(*, reference: str | None = "initial_planner_request.intent"):

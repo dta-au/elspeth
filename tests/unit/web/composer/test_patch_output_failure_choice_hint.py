@@ -18,11 +18,11 @@ from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.plugins.sinks.json_sink import JSONSink
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata
-from elspeth.web.composer.tools import execute_tool
 from elspeth.web.composer.tools._common import ToolContext, ToolResult
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from tests.helpers.composer_tool_calls import call_declared_tool
+from tests.helpers.tool_calls import execute_tool
 
 _SINK = "battery_out"
 

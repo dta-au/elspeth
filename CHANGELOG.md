@@ -17,7 +17,7 @@ store, Composer conversations with tool calls recorded by an earlier release
 cannot show their transcript or continue in this release; the pipeline, its
 YAML export and its runs stay readable. Composer reads saved graphs only in the
 current snapshot format, and this release does not migrate stored graphs.
-Payload purge requires explicit enrollment. The session epoch moves to 83
+Payload purge requires explicit enrollment. The session epoch moves to 84
 and the Landscape epoch moves to 54. Preserve both old stores with the
 application that recorded them and provision new stores. Earlier releases
 refuse stores created by 0.8.21. Resuming a run
@@ -45,6 +45,9 @@ or an image.
   pending purge before you set the names, because content it reserved refuses
   the runs that write the same bytes. See
   [Commit requirements](docs/runbooks/database-maintenance.md#commit-requirements).
+- **Send the times of `PATCH /api/composer-preferences` with a zone.**
+  `freeform_intro_dismissed_at` and `tutorial_completed_at` need `Z` or an
+  offset. A time without one receives HTTP 422.
 - **Expect the Composer MCP server to keep running past a damaged session.**
   The server used to refuse every call after one session's stored data
   proved damaged. It now refuses that session alone, with the code
@@ -194,7 +197,23 @@ or an image.
   formatting. It keeps destinations even for links inside code.
   Pages exceeding the tree or conversion limits produce a row error. Request
   a smaller page, or choose text output for a Markdown conversion limit.
-- **Sessions epoch 83 and Landscape epoch 54.** Sessions epoch 83 records
+- **Sessions epoch 84 and Landscape epoch 54.** Sessions epoch 84 records
+  the operation that every completed web Composer tool call was admitted as.
+  Private tool records use `composer.private-tool-evidence.v2` and describe
+  that operation in `admission`. Stored tool records, pipeline dispatch
+  records and `composer_tool_effect_receipts` name it with the new
+  `admission_reference`. Every successful call has a reference. It is null
+  for a call that was refused before its arguments were read, or that never
+  completed. A stored call that only staged a proposal carries
+  `staged_proposal_id`.
+  A pending proposal keeps the admission of the call that made it
+  (`tool_proposal_created.v2`) or its reference
+  (`pipeline_proposal_created.v4`). Accepting an ordinary proposal runs only
+  that same change, and its accepted or automatically rejected record keeps
+  the operation the acceptance ran. The proposal events API omits this
+  evidence. Keep earlier private evidence with the application that recorded
+  it for reinspection.
+  Do not reconstruct admission from old arguments. Epoch 83 records
   the tools required by each post-call hint and omits hints from stored
   source and sink inventories. Epoch 82 records shared pipeline imports,
   their files and publication attempts in `shared_imports`,
@@ -203,9 +222,10 @@ or an image.
   (`composer_tool_effect_receipts`) introduced in epoch 80 and the two
   indexed keys for replaying private Composer evidence introduced in epoch 81.
   ELSPETH refuses Sessions stores from earlier releases on open. It also
-  refuses epoch-80, epoch-81 and epoch-82 stores from earlier 0.8.21 builds.
+  refuses epoch-80, epoch-81, epoch-82 and epoch-83 stores from earlier
+  0.8.21 builds.
   Preserve the old store with the application that recorded it and provision
-  a new epoch-83 Sessions store. There is no migration. Start new conversations
+  a new epoch-84 Sessions store. There is no migration. Start new conversations
   in the new store.
 - **Update Composer clients and custom plugins.** The `list_sources` and
   `list_sinks` tools omit `composer_hints`. Request hints for the chosen
@@ -476,7 +496,7 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 | Scope | Previous value | 0.8.21 value |
 |---|---|---|
 | Tool | `SCHEMA_VALIDATION` | `schema_validation` |
-| Tool and planner | `DISCOVERY_ONLY` | `discovery_only` |
+| Tool | `DISCOVERY_ONLY` | `discovery_only` |
 | Tool | `DUPLICATE_RESOLVED_INTERPRETATION` | `duplicate_resolved_interpretation` |
 | Tool | `RATE_CAP_PER_TERM` | `rate_cap_per_term` |
 | Tool | `RATE_CAP_PER_SESSION_DAY` | `rate_cap_per_session_day` |
@@ -526,6 +546,10 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - Scripts: `scripts/worktree-cleanup.sh --execute --delete-branches` now refuses to run (exit 2) unless `--branch` or `--path` names what to delete; an unfiltered dry run still previews worktree removals and notes that branch deletion needs a filter. An IGNORED worktree shows `-` under AHEAD and its item count on the holds line, and an ignored directory that contains only directories no longer holds a tree.
 - Scripts: `scripts/worktree-cleanup.sh` now counts a branch as landed only when its tip is reachable from the base and off the base's first-parent chain. A branch cut from the line with no commits of its own (or landed by fast-forward) now classifies FRESH and is kept; a fast-forward landing is removed only with a `--superseded` verdict. Merged local branches with no worktree are listed as LANDED-REF and are deleted only when named with `--branch` together with `--delete-branches --execute`.
 - Scripts: the contracts check refuses to run unless given a census base (`--census-base REF`) or told to skip the increase-reason ratchet (`--no-census-base`). The full-suite gate's contracts stage passes the merge base with `refs/remotes/origin/main`, as CI does, and fails if it cannot resolve it. The pre-commit hook skips the ratchet explicitly.
+- The 55 Composer tools are listed in `config/cicd/composer-tool-contracts/`, one file per tool, and CI refuses a tool
+  that is not in the list. No tool has a tested contract yet: all 55 are open in
+  `config/cicd/composer-tool-contract-backlog.yaml`.
+- A Composer tool call runs only when its tool was in the list sent with that provider request. A call to any other name, including a name that does not exist, is answered with `error_code: "tool_not_offered"` and the tools offered in that request; it is recorded as an argument error in the new `tool_not_offered` category, changes nothing, and the turn or the planning continues within its existing limits; for the planner, identical refused calls in one answer count once towards them. Its arguments are stored as the marker `tool_not_offered`. The planner code `DISCOVERY_ONLY` is removed. Update saved filters that look for such calls under the status `failed` or that planner code: the record is `arg_error` with that category on both paths.
 - Composer plugin hints now carry the tools they depend on. Model and MCP tool results include only the hints whose tools the request offers, as plain text; the catalog API and the `elspeth plugins` commands return every hint as text.
 - Knob schemas report defaults in their field's type (a float default authored as `90` is reported as `90.0`).
 - **Read CLI diagnostics from stderr in JSON mode.** Standard output carries
@@ -563,6 +587,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   variable name.
 - Composer: a targeted plugin-schema read always returns the compact planner contract, and repair feedback no longer
   resends a contract already delivered in the same request.
+- A database output refuses only the row that has a field its table has no column for. The recorded reason names the
+  fields, and the row follows the output's `on_write_failure`.
+- A Dataverse output refuses only the row that cannot be sent, with a recorded reason, and the row follows the output's
+  `on_write_failure`: a row whose alternate key is missing, empty or not text, a row without a mapped field, a row with
+  an invalid lookup value, and each later row of one write with the same alternate key. The first row with a key is sent.
 
 ### Removed
 
@@ -572,6 +601,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 - Two outputs of one run with the same path no longer replace each other's rows. Such settings are refused before the
   run starts, in the CLI and in the Web Composer.
+- `elspeth resume` writes each CSV, text and JSON Lines output in its configured
+  mode and with its configured collision policy, so the files are those of an
+  uninterrupted run.
 - The Composer MCP server has about a second less to do when it exits, so a slow or busy machine no longer reaches the
   2 second exit limit in normal use. The limit itself stays, and a server that passes it is still ended.
 - The Composer MCP server now has 30 seconds to start instead of 2. One that does not complete its start in that time is
@@ -762,8 +794,13 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - The LLM-audit messages view now shows stored END advisor review passes that made three provider attempts (a
   size resend after two ordinary attempts). The view's accepted values now come from the same definitions the
   pass record and response schema use.
-- Composer: the Composer asks the model again, up to twice, when its reply is malformed (a duplicate call ID, invalid
-  arguments or an unusable control call), instead of ending the turn at once.
+- Composer: the Composer asks the model again, up to twice, when its reply is malformed (a duplicate or already used
+  call ID, invalid arguments or an unusable control call), instead of ending the turn at once. This now covers
+  ordinary editing turns as well as the planner.
+- Composer: a pipeline proposed for approval can be accepted after the turn that proposed it was interrupted.
+  Accepting it used to fail with a server error each time.
+- Composer: a file named by a pending change is kept until the change is accepted or rejected, whichever tool
+  proposed the change.
 - Composer: on an escape-hatch turn, a refused admission (a credential in the model's reply, an invalid thinking
   state, or a refused chargeable admission) is reported as that refusal instead of as an exhausted repair budget.
 - Composer: persisted tool responses keep the error codes `connection_label_invalid` and `contract_probe_failed` in
@@ -802,6 +839,41 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   a row does not have takes the column's default.
 - The MCP outcome analysis counts a token as non-terminal only while it has no completed outcome.
   `non_terminal_tokens` counted one for every hold of an aggregation, also for rows that had finished.
+- A database output needs INSERT and not SELECT on its target table, also when it inserts a single row.
+- Rows that an output receives from `on_validation_failure` or from a transform's `on_error` are written together,
+  whatever their error messages are. Each row keeps its own error reference in the audit trail, and within one route the
+  rows are in source order. Rows that reach one output by different routes are written route by route.
+- The number of rows in one write of an output is not limited by the size of the write's audit record. Each accepted and
+  each refused row is recorded.
+- A write of many rows to one output reserves its rows in pages of 100, with a fixed number of database statements per page.
+- A run can be resumed after one or more of its resumes were cut while they held rows rejected at the source, once the
+  item leases of the cut resume have expired. Each waiting row is written once and keeps its own error reference. The
+  first resume of a run with such rows also finishes when its source sets `snapshot_for_resume` and the run was cut
+  while it still read that source. Resume accepts the failed source state of a row only when the row's own record says
+  that the source rejected it and the error, its hash and the routing decision agree. Any other disagreement stops the
+  resume.
+- On SQLite stores, the Web API now gives the times of run outputs, run diagnostics, the audit story and Composer
+  preferences with their zone (UTC). They came without one, so a browser outside UTC showed the time of an output, or
+  the start of a run in the audit story, wrong by its own offset.
+- When a run starts again before its first step, the start event carries the stored start time in UTC. On SQLite stores
+  the Datadog exporter placed that event wrong by the machine's offset from UTC.
+- `PATCH /api/composer-preferences` stores a time that a client sends with an offset as the right instant on SQLite too.
+  A time without a zone is refused.
+- Replay and verify go on past a row that failed before it sent a request, for example because its host name did not
+  resolve. This holds for `web_scrape` (also for a later page of a paginated row), `blob_fetch` and `azure_ai_search`,
+  and for Azure rows without a managed identity token. Replay gives the row its recorded failure without a lookup.
+  Verify looks the name up as it does for any other row, and reports a mismatch at the end of the run, after all rows,
+  if the row could now send its request or fails for another reason. A row with neither a request nor such a failure
+  on record still stops the run, and so does a row whose recorded pages do not agree with its recorded calls. For
+  these Azure failures the recorded reason has `error_type: RetrievalNotSentError` and a fixed code in `cause`, such
+  as `blocked_range` or `token_unavailable`; the text stays in `error`.
+- Replay repeats the failure of a `web_scrape` or `blob_fetch` row that failed while it followed a redirect: the target
+  was refused or did not resolve, the connection failed, or there were too many redirects. The recorded call error has
+  the kind of refusal in `url_refusal`, and the recorded call keeps every redirect. Verify follows the redirect again; it
+  stops the run if the refused target is allowed now or a target does not resolve now.
+- Replay and verify stop a `web_scrape` row that reached `pagination.max_elapsed_seconds` at the page where the source
+  run stopped it, and never by their own clock. The recorded reason of a pagination limit names it in `cause`:
+  `elapsed_time`, `body_size` or `output_size`.
 
 ### Dependencies
 

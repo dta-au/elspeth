@@ -56,6 +56,15 @@ live under `tests/unit/scripts/`, `tests/unit/web/composer/`, and the frontend
 tests. Tool responses have their own owned shape and redaction checks; an
 argument check does not certify a response.
 
+The 55 tools are listed in `config/cicd/composer-tool-contracts/`, one file per
+tool. No tool has a tested contract yet: all 55 are open in
+`config/cicd/composer-tool-contract-backlog.yaml`.
+
+A tool call runs only when its tool was in the list sent with that provider
+request. In the Composer loop and the planner, any other call changes nothing
+and is answered with
+`error_code: "tool_not_offered"` and the tools offered in that request.
+
 ---
 
 ## Discovery Tools

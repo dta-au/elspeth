@@ -19,6 +19,7 @@ from elspeth.web.composer.pipeline_planner import PipelinePlannerError
 from elspeth.web.composer.planning_application import _freeform_planner_conversation_context
 from elspeth.web.composer.protocol import ComposerHistoryMessage
 from elspeth.web.composer.state import CompositionState
+from elspeth.web.composer.tool_admission import AdmissionCapture
 from elspeth.web.composer.tools._common import ToolContext, ToolResult
 from elspeth.web.credential_guard import CredentialMaterialRefused
 from tests.unit.web.composer.test_pipeline_planner import _budget, _invalid_pipeline, _pipeline, _plan, _response, _ScriptedCompletion
@@ -105,8 +106,10 @@ async def test_schema_read_can_be_repeated_with_or_without_compact_projection(
     original = pipeline_planner.execute_discovery_tool_with_context
     sentinel = "schema-tail-remains-available"
 
-    def schema_with_large_value(name: str, arguments: Mapping[str, Any], state: CompositionState, context: ToolContext) -> ToolResult:
-        result = original(name, arguments, state, context)
+    def schema_with_large_value(
+        name: str, arguments: Mapping[str, Any], state: CompositionState, context: ToolContext, *, admission: AdmissionCapture
+    ) -> ToolResult:
+        result = original(name, arguments, state, context, admission=admission)
         if name != "get_plugin_schema":
             return result
         return replace(
@@ -193,8 +196,10 @@ async def test_schema_not_marked_loaded_when_whole_request_refuses_delivery(
     initial_bytes = len(canonical_json({"messages": probe.requests[0]["messages"], "tools": probe.requests[0]["tools"]}).encode("utf-8"))
     original = pipeline_planner.execute_discovery_tool_with_context
 
-    def large_schema(name: str, arguments: Mapping[str, Any], state: CompositionState, context: ToolContext) -> ToolResult:
-        result = original(name, arguments, state, context)
+    def large_schema(
+        name: str, arguments: Mapping[str, Any], state: CompositionState, context: ToolContext, *, admission: AdmissionCapture
+    ) -> ToolResult:
+        result = original(name, arguments, state, context, admission=admission)
         return replace(
             result,
             data=PluginSchemaInfo(
@@ -209,6 +214,7 @@ async def test_schema_not_marked_loaded_when_whole_request_refuses_delivery(
     monkeypatch.setattr(pipeline_planner, "execute_discovery_tool_with_context", large_schema)
     loaded: list[tuple[str, str]] = []
     completion = _ScriptedCompletion(_response(("get_plugin_schema", {"plugin_type": "source", "name": "csv"})))
+    recorder = BufferingRecorder()
     with pytest.raises(PipelinePlannerError) as failure:
         await _plan(
             tmp_path=tmp_path,
@@ -216,10 +222,13 @@ async def test_schema_not_marked_loaded_when_whole_request_refuses_delivery(
             completion=completion,
             budget=replace(_budget(), max_request_bytes=initial_bytes + 10_000),
             mark_schema_loaded=lambda kind, name: loaded.append((kind, name)),
+            recorder=recorder,
         )
     assert failure.value.code == "request_bytes_exhausted"
     assert len(completion.requests) == 1
     assert loaded == []
+    (attempt,) = recorder.planner_attempts
+    assert attempt.requested_information and attempt.new_information == ()
 
 
 @pytest.mark.asyncio
@@ -248,8 +257,10 @@ async def test_full_schema_fallback_does_not_bypass_credential_refusal(
     original = pipeline_planner.execute_discovery_tool_with_context
     credential = "ghp_" + "a" * 36
 
-    def schema_with_credential(name: str, arguments: Mapping[str, Any], state: CompositionState, context: ToolContext) -> ToolResult:
-        result = original(name, arguments, state, context)
+    def schema_with_credential(
+        name: str, arguments: Mapping[str, Any], state: CompositionState, context: ToolContext, *, admission: AdmissionCapture
+    ) -> ToolResult:
+        result = original(name, arguments, state, context, admission=admission)
         return replace(
             result,
             data=PluginSchemaInfo(
@@ -264,13 +275,17 @@ async def test_full_schema_fallback_does_not_bypass_credential_refusal(
     monkeypatch.setattr(pipeline_planner, "execute_discovery_tool_with_context", schema_with_credential)
     loaded: list[tuple[str, str]] = []
     completion = _ScriptedCompletion(_response(("get_plugin_schema", {"plugin_type": "source", "name": "csv"})))
+    recorder = BufferingRecorder()
     with pytest.raises(CredentialMaterialRefused):
         await _plan(
             tmp_path=tmp_path,
             tool_context=tool_context,
             completion=completion,
             mark_schema_loaded=lambda kind, name: loaded.append((kind, name)),
+            recorder=recorder,
         )
     assert len(completion.requests) == 1
     assert credential not in canonical_json(completion.requests)
     assert loaded == []
+    (attempt,) = recorder.planner_attempts
+    assert attempt.requested_information and attempt.new_information == ()

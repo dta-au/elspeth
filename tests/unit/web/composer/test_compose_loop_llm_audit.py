@@ -28,6 +28,7 @@ from elspeth.web.composer.state import CompositionState, PipelineMetadata, Valid
 from elspeth.web.composer.tools import ToolResult
 from elspeth.web.config import WebSettings
 from elspeth.web.execution.schemas import ValidationReadiness, ValidationResult
+from tests.helpers.tool_calls import answering
 from tests.unit.web.composer._helpers import (
     _composer_service_with_session,
     _stub_advisor_end_gate_clean,  # noqa: F401  (autouse end-gate CLEAN stub)
@@ -596,7 +597,7 @@ async def test_tool_call_then_final_response_records_both_llm_calls() -> None:
 
     with (
         patch("litellm.acompletion", new_callable=AsyncMock, side_effect=complete) as mock_acomp,
-        patch("elspeth.web.composer.tool_batch.execute_tool", return_value=tool_result),
+        patch("elspeth.web.composer.tool_batch.execute_tool", side_effect=answering(tool_result)),
         patch.object(service._preflight, "cached_runtime_preflight", new_callable=AsyncMock, return_value=_passing_preflight()),
     ):
         result = await service.compose("Set a name", [], state, session_id=session_id)
@@ -758,10 +759,11 @@ async def test_malformed_nonempty_response_records_malformed_not_success(case: s
         await service.compose("Hello", [], _empty_state(), session_id=session_id)
 
     llm_calls = _captured_llm_calls(exc_info.value)
-    assert len(llm_calls) == 1
-    call = llm_calls[0]
-    assert call.status is ComposerLLMCallStatus.MALFORMED_RESPONSE, case
-    assert call.error_message == "malformed_response"
+    # The model can repair an unusable tool call, so that request is sent twice more.
+    assert len(llm_calls) == (3 if case in {"tool-call-missing-id", "tool-call-non-string-function-metadata"} else 1)
+    for call in llm_calls:
+        assert call.status is ComposerLLMCallStatus.MALFORMED_RESPONSE, case
+        assert call.error_message == "malformed_response"
 
 
 @pytest.mark.asyncio

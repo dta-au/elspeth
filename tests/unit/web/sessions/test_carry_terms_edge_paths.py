@@ -7,7 +7,6 @@ from __future__ import annotations
 
 from hashlib import sha256
 from pathlib import Path
-from typing import Any
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -15,7 +14,6 @@ from httpx import ASGITransport, AsyncClient
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.service import ComposerServiceImpl
-from elspeth.web.composer.tools import execute_tool as production_execute_tool
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
     PROMPT_SURFACE_REVIEW_MAX_CHARS,
@@ -25,8 +23,8 @@ from elspeth.web.interpretation_state import (
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.protocol import CompositionStateData, InterpretationEventAlreadyResolvedError
-from elspeth.web.sessions.routes.composer import proposals as proposal_routes
 from elspeth.web.sessions.service import SessionServiceImpl
+from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
 from tests.unit.web.composer.test_prompt_patch_reviews import _approved_state
 from tests.unit.web.composer.test_service import _make_settings
 from tests.unit.web.composer.test_tools import _mock_catalog, execute_tool
@@ -252,15 +250,13 @@ async def test_a_wording_edit_accepted_as_a_proposal_carries_the_term_like_the_d
     app, sessions = _make_app(tmp_path)
     catalog = _mock_catalog()
     snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
-    policy_catalog = PolicyCatalogView.for_trained_operator(catalog, snapshot)
+    PolicyCatalogView.for_trained_operator(catalog, snapshot)
     composer = ComposerServiceImpl.for_trained_operator(
         catalog=catalog, settings=_make_settings(data_dir=tmp_path), sessions_service=sessions, session_engine=sessions._engine
     )
 
-    def trained_dispatch(name: str, arguments: dict[str, object], state: object, _route_catalog: object, **kwargs: Any) -> object:
-        return production_execute_tool(name, arguments, state, policy_catalog, **{**kwargs, "plugin_snapshot": snapshot})
-
-    monkeypatch.setattr(proposal_routes, "execute_tool", trained_dispatch)
+    app.state.catalog_service = catalog
+    app.state.plugin_snapshot_factory = StaticPluginSnapshotFactory(snapshot)
     session = await sessions.create_session("alice", "Carry through proposal accept", "local")
     await sessions.update_composer_preferences(session.id, trust_mode="explicit_approve", density_default="high", actor="user:alice")
     state = _approved_state(structured=True)
@@ -291,7 +287,7 @@ async def test_a_wording_edit_accepted_as_a_proposal_carries_the_term_like_the_d
     assert direct.success, _errors(direct)
     direct_options = direct.updated_state.nodes[0].options
 
-    proposal = await _preview_proposal(composer, sessions, session.id, state, saved.id, arguments, "carry-edit")
+    proposal = await _preview_proposal(composer, sessions, session.id, state_from_record(saved), saved.id, arguments, "carry-edit")
     assert (await sessions.get_current_state(session.id)).id == saved.id
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         accepted = await client.post(f"/api/sessions/{session.id}/proposals/{proposal.id}/accept")
