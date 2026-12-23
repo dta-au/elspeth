@@ -25,6 +25,7 @@ from elspeth.plugins.infrastructure.clients.fingerprinting import (
     MAX_AUDIT_QUERY_FINGERPRINTS,
     SENSITIVE_HEADERS_EXACT,
     SENSITIVE_QUERY_PARAM_WORDS,
+    AuditedURL,
     audited_url,
     fingerprint_url,
     is_sensitive_query_param,
@@ -66,6 +67,17 @@ def test_answers_for_the_recorded_cases(monkeypatch: pytest.MonkeyPatch, kind: s
             answer = {"value": found.value}
             assert found.hidden is (kind != "shown"), case["name"]
         assert answer == expected, case["name"]
+
+
+@pytest.mark.parametrize("char", ["\u200c", "\u200d", "\u200b", "\u00a0", "\x1b", "\x7f"])
+@pytest.mark.parametrize("form", ["https://a.example/p{}q", "https://a.example/p{}?a=x%20y", "https://a{}b.example/p", "/p{}"])
+def test_an_unprintable_character_that_stays_hides_nothing(form: str, char: str) -> None:
+    url = form.format(char)
+    assert audited_url(url) == AuditedURL(url, False)
+    more = "&" if "?" in url else "?"
+    for hidden in (f"{url}{more}a={char}", f"\n{url}", f"{url}{more}token={_VALUE}"):
+        found = audited_url(hidden)
+        assert found.hidden and _VALUE not in found.value
 
 
 def test_each_sensitive_name_has_its_cases() -> None:

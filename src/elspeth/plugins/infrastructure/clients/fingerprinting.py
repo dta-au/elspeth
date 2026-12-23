@@ -503,6 +503,10 @@ def fingerprint_url(url: str, *, honor_development_mode: bool = True) -> str:
     return audited_url(url, honor_development_mode=honor_development_mode).value
 
 
+def _unprintable(text: str) -> int:
+    return 0 if text.isprintable() else sum(not char.isprintable() for char in text)
+
+
 def audited_url(url: str, *, honor_development_mode: bool = True) -> AuditedURL:
     """Hide what the audit record must not hold, and say whether there was anything.
 
@@ -516,9 +520,9 @@ def audited_url(url: str, *, honor_development_mode: bool = True) -> AuditedURL:
     """
     url = url.partition("#")[0]
     parsed = urlsplit(url)
-    # A control or format character must not reach a page or a log line. The
-    # URL is then written anew, which removes or escapes it.
-    hidden = not url.isprintable()
+    # A line break or tab is removed, and a query is written with each control
+    # or format character escaped. In the host or path such a character stays.
+    hidden = _unprintable(url) != _unprintable(parsed.netloc + parsed.path)
     # urlsplit().netloc includes ``userinfo@`` while hostname/port parsing can
     # raise for malformed external input.  The last ``@`` is the RFC 3986
     # authority delimiter, so removing the prefix is both bounded and preserves
