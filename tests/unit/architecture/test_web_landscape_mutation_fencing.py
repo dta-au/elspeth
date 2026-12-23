@@ -21387,7 +21387,8 @@ def test_finalization_binds_admission_publication_and_displaced_epoch(finalizati
         ("authority", "h.namespace == binding.namespace,", "True,"),
         ("authority", "_executing(run_id),", "True,"),
         ("authority", "expire_unadmitted=kind is PayloadHolderKind.RUN and permit is None,", "expire_unadmitted=True,"),
-        ("publication", "admission.require_staging_on(conn, binding, authority, seals)", "pass"),
+        ("publication", "admission.require_staging_on(conn, binding, authority, publication.seals)", "pass"),
+        ("publication", "len(stored) != 1 or not _same_header(stored[0], publication.header)", "False"),
         ("publication", "if prior and not matches_publication_page_on(conn, tuple(prior.values())):", "if False:"),
         (
             "publication",
@@ -21397,7 +21398,7 @@ def test_finalization_binds_admission_publication_and_displaced_epoch(finalizati
         ("publication", "not matches_publication_page_on(conn, prior)", "False"),
         ("publication", "for receipt in receipts\n    )\n    if not matches", "for receipt in receipts[:1]\n    )\n    if not matches"),
         ("publication", "len(recorded) != len(keys)", "False"),
-        ("publication", "not _same_header(recorded[receipt.publication_id], receipt)", "False"),
+        ("publication", "not _same_header(recorded[receipt.publication_id], _header(receipt))", "False"),
         ("publication", "PUBLICATION_RECEIPT_PAGE_SIZE = 100", "PUBLICATION_RECEIPT_PAGE_SIZE = 101"),
         ("seat", "a.seat_epoch == receipt.epoch", "True"),
         ("seat", "if namespace != binding.namespace:", "if False:"),
@@ -22459,7 +22460,7 @@ _NULL_DEADLINE_IMPORT_RECIPES = {
         "Import(names=[alias(name='hashlib')])",
         "ImportFrom(module='collections.abc', names=[alias(name='Mapping')], level=0)",
         "ImportFrom(module='datetime', names=[alias(name='UTC'), alias(name='datetime')], level=0)",
-        "ImportFrom(module='sqlalchemy', names=[alias(name='select')], level=0)",
+        "ImportFrom(module='sqlalchemy', names=[alias(name='ColumnElement'), alias(name='exists'), alias(name='select')], level=0)",
         "ImportFrom(module='sqlalchemy.dialects.postgresql', names=[alias(name='insert', asname='postgresql_insert')], level=0)",
         "ImportFrom(module='sqlalchemy.dialects.sqlite', names=[alias(name='insert', asname='sqlite_insert')], level=0)",
         "ImportFrom(module='sqlalchemy.engine', names=[alias(name='Connection'), alias(name='RowMapping')], level=0)",
@@ -31308,9 +31309,15 @@ def test_callback_all_source_callers_and_class_replacements_checked(source):
 def _work_item_codec_contract(proof, function, resolver):
     if function.decorator_list:
         return False
-    parameters = [*function.args.posonlyargs, *function.args.args, *function.args.kwonlyargs]
+    parameters = [*function.args.posonlyargs, *function.args.args]
     if len(parameters) != 1 or function.args.vararg or function.args.kwarg:
         return False
+    # The claim may name one fact beside the row. It has a default and goes unchanged into its own field.
+    beside_row = [parameter.arg for parameter in function.args.kwonlyargs]
+    if beside_row:
+        defaults = [default.value if isinstance(default, ast.Constant) else None for default in function.args.kw_defaults]
+        if beside_row != ["earlier_claim_lost"] or defaults != [False] or _parameter_rebound(function, "earlier_claim_lost"):
+            return False
     row_name = parameters[0].arg
     body = [
         s for s in function.body if not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant) and isinstance(s.value.value, str))
@@ -31397,6 +31404,10 @@ except ValueError as exc:
                 if stable_ast_dump(argument) != stable_ast_dump(expected):
                     return False
             continue
+        elif keyword.arg in beside_row:
+            if not isinstance(keyword.value, ast.Name) or keyword.value.id != keyword.arg:
+                return False
+            continue
         else:
             value = keyword.value
         expected = ast.Subscript(value=ast.Name(id="data", ctx=ast.Load()), slice=ast.Constant(keyword.arg), ctx=ast.Load())
@@ -31447,7 +31458,35 @@ def _claimed_non_none(name, use):
     return False
 
 
-def _claimed_sql_row(node, resolver, connection):
+def _claimed_row_note_is_proven(call, resolver, authority):
+    """``add_columns`` with the one reviewed column, under a name that hides no column of the row."""
+    if len(call.args) != 1 or call.keywords or not isinstance(call.args[0], ast.Starred) or not isinstance(call.args[0].value, ast.Call):
+        return False
+    columns = call.args[0].value
+    producer = authority.called_function(columns, resolver, call)
+    if producer is None:
+        return False
+    function, source = producer
+    if source.unit.path != _NULL_WORK_ITEMS_PATH or function.decorator_list or len(function.args.args) != 1:
+        return False
+    expected = ast.parse(
+        f"(earlier_claim_lost_clause().label(EARLIER_CLAIM_LOST_COLUMN),) if {function.args.args[0].arg} else ()", mode="eval"
+    ).body
+    returned = function.body[-1]
+    if not isinstance(returned, ast.Return) or returned.value is None or stable_ast_dump(returned.value) != stable_ast_dump(expected):
+        return False
+    if len(function.body) != 2 or not isinstance(function.body[0], ast.Expr) or not isinstance(function.body[0].value, ast.Constant):
+        return False
+    names = [
+        part
+        for part in ast.walk(source.unit.tree)
+        if isinstance(part, ast.Name) and part.id == "EARLIER_CLAIM_LOST_COLUMN" and isinstance(part.ctx, ast.Store)
+    ]
+    assigned = next(_ancestors(names[0]), None) if len(names) == 1 else None
+    return isinstance(assigned, ast.Assign) and isinstance(assigned.value, ast.Constant) and assigned.value.value == "_earlier_claim_lost"
+
+
+def _claimed_sql_row(node, resolver, connection, authority):
     """A complete durable row fetched on the supplied connection; no annotation inference."""
     if not isinstance(node, ast.Call) or node.args or node.keywords or not isinstance(node.func, ast.Attribute):
         return None
@@ -31478,8 +31517,10 @@ def _claimed_sql_row(node, resolver, connection):
     while (
         isinstance(statement, ast.Call)
         and isinstance(statement.func, ast.Attribute)
-        and statement.func.attr == "where"
-        and not statement.keywords
+        and (
+            (statement.func.attr == "where" and not statement.keywords)
+            or (statement.func.attr == "add_columns" and _claimed_row_note_is_proven(statement, resolver, authority))
+        )
     ):
         statement = statement.func.value
     if not isinstance(statement, ast.Call) or len(statement.args) != 1 or statement.keywords:
@@ -31527,7 +31568,7 @@ class _ClaimedRowReturnProof:
             return True, nullable
         if not isinstance(node, ast.Call):
             return False, False
-        nullable = _claimed_sql_row(node, resolver, connection)
+        nullable = _claimed_sql_row(node, resolver, connection, self.authority)
         if nullable is not None:
             return True, nullable
         if any(keyword.arg is None for keyword in node.keywords):
@@ -31664,6 +31705,14 @@ def _claimed_control_source_change(sources, path, function_name, before, after):
         ("unknown_decorator", False),
         ("sql_other_table", False),
         ("sql_projection", False),
+        ("sql_unknown_column", False),
+        ("sql_second_column", False),
+        ("note_shadows_a_column", False),
+        ("note_name_assigned_twice", False),
+        ("note_builder_forged", False),
+        ("note_replaced_in_codec", False),
+        ("note_into_another_field", False),
+        ("note_without_default", False),
         ("nullable_unguarded", False),
         ("constructor_mutator", False),
     ],
@@ -31763,6 +31812,31 @@ def test_claimed_work_item_source_return_controls(fault, admitted):
             "claimed = (\n            conn.execute(\n                select(token_work_items_table)",
             "claimed = (\n            conn.execute(\n                select(token_work_items_table.c.work_item_id)",
         )
+    elif fault == "sql_unknown_column":
+        _claimed_control_source_change(
+            sources, leases, "claim_ready_row", "*earlier_claim_columns(names_earlier_claims)", "tokens_table.c.token_id"
+        )
+    elif fault == "sql_second_column":
+        _claimed_control_source_change(
+            sources, leases, "claim_ready_row", "*earlier_claim_columns(names_earlier_claims)", "*earlier_claim_columns(True), unknown()"
+        )
+    elif fault == "note_shadows_a_column":
+        sources[codec] = sources[codec].replace(
+            'EARLIER_CLAIM_LOST_COLUMN = "_earlier_claim_lost"', 'EARLIER_CLAIM_LOST_COLUMN = "token_id"'
+        )
+        assert 'EARLIER_CLAIM_LOST_COLUMN = "token_id"' in sources[codec]
+    elif fault == "note_name_assigned_twice":
+        sources[codec] += '\nEARLIER_CLAIM_LOST_COLUMN = "token_id"\n'
+    elif fault == "note_builder_forged":
+        _claimed_control_source_change(sources, codec, "earlier_claim_columns", "earlier_claim_lost_clause()", "unknown()")
+    elif fault == "note_replaced_in_codec":
+        _claimed_control_source_change(
+            sources, codec, "item_from_mapping", "data = dict(row)", "data = dict(row)\n    earlier_claim_lost = unknown()"
+        )
+    elif fault == "note_into_another_field":
+        _claimed_control_source_change(sources, codec, "item_from_mapping", 'run_id=data["run_id"]', "run_id=earlier_claim_lost")
+    elif fault == "note_without_default":
+        _claimed_control_source_change(sources, codec, "item_from_mapping", "earlier_claim_lost: bool = False", "earlier_claim_lost: bool")
     elif fault == "nullable_unguarded":
         _claimed_control_source_change(
             sources, queue, "enqueue_ready_claimed_on", "if claimed is not None:\n                row = claimed", "row = claimed"

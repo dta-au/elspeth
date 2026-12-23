@@ -100,6 +100,11 @@ def earlier_claim_lost_clause() -> ColumnElement[bool]:
     )
 
 
+def earlier_claim_columns(named: bool) -> tuple[ColumnElement[bool], ...]:
+    """The one column a claim adds to its own row; its name is no column of the table."""
+    return (earlier_claim_lost_clause().label(EARLIER_CLAIM_LOST_COLUMN),) if named else ()
+
+
 def item_from_mapping(row: RowMapping, *, earlier_claim_lost: bool = False) -> TokenWorkItem:
     data = dict(row)
     for key in ("available_at", "created_at", "updated_at", "lease_expires_at", "barrier_blocked_at"):
@@ -209,10 +214,10 @@ def ready_work_item_values(
 def validate_node_cursor(conn: Connection, *, run_id: str, node_id: str | None, label: str) -> None:
     if node_id is None:
         return
-    exists = conn.execute(
+    owned_node = conn.execute(
         select(nodes_table.c.node_id).where(nodes_table.c.run_id == run_id, nodes_table.c.node_id == node_id)
     ).scalar_one_or_none()
-    if exists is None:
+    if owned_node is None:
         raise AuditIntegrityError(
             f"Scheduler work item references {label}={node_id!r} outside run_id={run_id!r}; "
             "node cursors must be owned by the scheduled run."

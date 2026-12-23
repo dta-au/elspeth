@@ -52,7 +52,7 @@ from elspeth.core.landscape.scheduler.payloads import PreparedRotation, Schedule
 from elspeth.core.landscape.scheduler.pending_decisions import validate_pending_decisions
 from elspeth.core.landscape.scheduler.work_items import (
     EARLIER_CLAIM_LOST_COLUMN,
-    earlier_claim_lost_clause,
+    earlier_claim_columns,
     item_from_mapping,
     work_item_id,
 )
@@ -361,12 +361,11 @@ class SchedulerLeaseRepository:
             to_lease_expires_at=lease_expires_at,
             caller_owner=lease_owner,
         )
-        claimed_row = select(token_work_items_table)
-        if names_earlier_claims:
-            claimed_row = claimed_row.add_columns(earlier_claim_lost_clause().label(EARLIER_CLAIM_LOST_COLUMN))
         claimed = (
             conn.execute(
-                claimed_row.where(token_work_items_table.c.work_item_id == row["work_item_id"])
+                select(token_work_items_table)
+                .add_columns(*earlier_claim_columns(names_earlier_claims))
+                .where(token_work_items_table.c.work_item_id == row["work_item_id"])
                 .where(token_work_items_table.c.run_id == run_id)
                 .where(token_work_items_table.c.status == TokenWorkStatus.LEASED.value)
                 .where(token_work_items_table.c.lease_owner == lease_owner)
