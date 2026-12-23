@@ -123,6 +123,10 @@ _REVIEWED_ORIGINS: dict[tuple[str, str, str], str] = {
     ("tool_batch.py", "run_tool_batch", "type(canonicalization_failed)"): (
         "unpacked from begin_dispatch_or_arg_error, which returns the ValueError/TypeError it caught (audit.py)"
     ),
+    ("tool_batch.py", "run_tool_batch", "type(offer_refusal)"): (
+        "ToolOffer.refusal returns the owned ToolArgumentError it builds (tool_offer.py). "
+        "test_loop_refuses_a_registered_tool_that_its_request_did_not_offer checks the recorded class."
+    ),
     ("tool_batch.py", "run_tool_batch", "type(first_party_exc)"): (
         "advisor_outcome.original_exc is the exception the advisor dispatch caught"
     ),
