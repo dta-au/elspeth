@@ -717,7 +717,7 @@ def _resume_point(crashed: _CrashedRun) -> Any:
     return _recovery_manager(crashed).get_resume_point(crashed.run_id, crashed.graph)
 
 
-def _run_to_interrupted_checkpoint(tmp_path: Path, clock: MockClock) -> _CrashedRun:
+def _run_to_interrupted_checkpoint(tmp_path: Path, clock: MockClock, *, db: LandscapeDB | None = None) -> _CrashedRun:
     """Run the REAL pipeline to an interrupted, checkpointed state.
 
     The source requests the graceful shutdown once its final row has been
@@ -725,8 +725,11 @@ def _run_to_interrupted_checkpoint(tmp_path: Path, clock: MockClock) -> _Crashed
     post-sink checkpoints) and the run lands FAILED-with-checkpoint — the
     production precondition for resume. The crash instant is then crafted on
     top via :func:`_craft_crashed_lease`.
+
+    Without ``db`` the run gets a SQLite audit database under ``tmp_path``.
     """
-    db = LandscapeDB(f"sqlite:///{tmp_path / 'audit.db'}")
+    if db is None:
+        db = LandscapeDB(f"sqlite:///{tmp_path / 'audit.db'}")
     payload_store = FilesystemPayloadStore(tmp_path / "payloads")
     checkpoint_mgr = CheckpointManager(db)
     checkpoint_config = RuntimeCheckpointConfig.from_settings(CheckpointSettings(enabled=True, frequency="every_row"))

@@ -50,6 +50,20 @@ class RunFinalization:
             self._stop_attempted = True
 
     @staticmethod
+    def heartbeat_failure(heartbeat: RunHeartbeatThread | None) -> BaseException | None:
+        """The fatal error that the beat thread stored and nobody has raised yet, if any.
+
+        It is on no error chain of the run's own thread, so an ending that
+        depends on what went wrong has to ask for it.
+        """
+        if heartbeat is not None:
+            try:
+                heartbeat.raise_fatal_failure()
+            except BaseException as exc:
+                return exc
+        return None
+
+    @staticmethod
     def check_final_heartbeat(heartbeat: RunHeartbeatThread | None) -> None:
         if heartbeat is None:
             return

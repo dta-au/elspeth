@@ -984,7 +984,11 @@ class RunLifecycleCoordinator:
                 # states are this process's own, since that database is away.
                 caller_authority.ask_before_stamp(pending)
                 left_for_successor = leaves_run_for_successor(
-                    store_unanswered, pending, self._source_progress.states(run.run_id, config.sources), run_id=run.run_id
+                    store_unanswered,
+                    pending,
+                    self._source_progress.states(run.run_id, config.sources),
+                    run_id=run.run_id,
+                    heartbeat_failure=finalization.heartbeat_failure(_heartbeat),
                 )
             if not left_for_successor:
                 with best_effort("Report fresh run failure", run_id=run.run_id):

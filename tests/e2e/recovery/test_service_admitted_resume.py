@@ -14,6 +14,7 @@ import pytest
 from sqlalchemy import select
 
 from elspeth.contracts import RunStatus
+from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
 from elspeth.contracts.errors import GracefulShutdownError
 from elspeth.contracts.run_start import RunStartPermitBinding
@@ -32,9 +33,6 @@ from elspeth.engine.orchestrator import Orchestrator
 from elspeth.engine.orchestrator.abandon import abandon_leaderless_run
 from tests.e2e.recovery.harness import _SOURCE_ROWS, _T0, _build_pipeline, _coordination_events, _run_to_interrupted_checkpoint
 from tests.fixtures.plugins import CollectSink
-
-# Given by value so that this module also collects on a tree without the cause.
-_OWNED_BY_SERVICE = "run_owned_by_admitting_service"
 
 
 @dataclass(frozen=True)
@@ -72,7 +70,7 @@ class _ServiceRun:
 
 
 def _service_admitted_run(tmp_path: Path, status: RunStatus) -> _ServiceRun:
-    """A run started under a start permit, every row read and checkpointed, left at ``status`` with no leader.
+    """A run started under a start permit, every row read, written and checkpointed, left at ``status`` with no leader.
 
     The real pipeline runs to a requested stop after its last row. The source
     had finished at that instant, so its lifecycle is set to the value a
@@ -85,7 +83,7 @@ def _service_admitted_run(tmp_path: Path, status: RunStatus) -> _ServiceRun:
     payload_root = payload.binding.root
     checkpoint_config = RuntimeCheckpointConfig.from_settings(CheckpointSettings(enabled=True, frequency="every_row"))
     stop = threading.Event()
-    config, graph, _sink, _source = _build_pipeline(_SOURCE_ROWS, shutdown_event=stop, interrupt_after=len(_SOURCE_ROWS))
+    config, graph, sink, _source = _build_pipeline(_SOURCE_ROWS, shutdown_event=stop, interrupt_after=len(_SOURCE_ROWS))
     orchestrator = Orchestrator(
         db, checkpoint_manager=CheckpointManager(db), checkpoint_config=checkpoint_config, clock=MockClock(start=_T0)
     )
@@ -101,6 +99,8 @@ def _service_admitted_run(tmp_path: Path, status: RunStatus) -> _ServiceRun:
             openrouter_catalog_sha256="0" * 64,
             openrouter_catalog_source="bundled",
         )
+    # Every row is written once already, so a resume that writes any row writes it twice.
+    assert sink.results == _SOURCE_ROWS
     admission = RunStartAdmissionRepository(db).observe(permit)
     assert admission is not None and admission.state is RunStartAdmissionState.EXECUTING
     assert RecorderFactory(db).run_coordination.seat_holder(run_id=permit.run_id) is None
@@ -126,7 +126,7 @@ def test_resume_of_a_running_service_run_is_refused_with_nothing_written(tmp_pat
     with pytest.raises(NonResumableRunError) as refused:
         run.resume()
 
-    assert refused.value.cause.value == _OWNED_BY_SERVICE
+    assert refused.value.cause is ResumeRefusalCause.RUN_OWNED_BY_ADMITTING_SERVICE
     assert "elspeth abandon" in refused.value.reason
     assert run.status() == RunStatus.RUNNING
     assert run.seat() == seat_before
@@ -136,9 +136,10 @@ def test_resume_of_a_running_service_run_is_refused_with_nothing_written(tmp_pat
 def test_the_admitting_service_resumes_its_own_running_run(tmp_path: Path) -> None:
     run = _service_admitted_run(tmp_path, RunStatus.RUNNING)
 
-    status, _sink = run.resume(resumed_by_admitting_service=True)
+    status, sink = run.resume(resumed_by_admitting_service=True)
 
     assert status is RunStatus.COMPLETED
+    assert sink.results == []
     assert run.status() == RunStatus.COMPLETED
 
 
@@ -146,9 +147,10 @@ def test_the_admitting_service_resumes_its_own_running_run(tmp_path: Path) -> No
 def test_an_ended_service_run_is_open_to_any_resume(tmp_path: Path, ended: RunStatus) -> None:
     run = _service_admitted_run(tmp_path, ended)
 
-    status, _sink = run.resume()
+    status, sink = run.resume()
 
     assert status is RunStatus.COMPLETED
+    assert sink.results == []
     assert run.status() == RunStatus.COMPLETED
 
 
@@ -162,8 +164,9 @@ def test_abandon_ends_a_running_service_run_and_resume_then_takes_it(tmp_path: P
     assert outcome.run_status is RunStatus.INTERRUPTED
     assert run.status() == RunStatus.INTERRUPTED
     assert run.seat()[1] is None
-    status, _sink = run.resume()
+    status, sink = run.resume()
     assert status is RunStatus.COMPLETED
+    assert sink.results == []
     assert run.status() == RunStatus.COMPLETED
 
 
@@ -180,6 +183,7 @@ def test_a_running_run_without_a_start_permit_is_resumable_as_before(tmp_path: P
         db=crashed.db, run_id=crashed.run_id, payload_root=crashed.payload_store.base_path, checkpoint_config=crashed.checkpoint_config
     )
 
-    status, _sink = run.resume()
+    status, sink = run.resume()
 
     assert status is RunStatus.COMPLETED
+    assert sink.results == []

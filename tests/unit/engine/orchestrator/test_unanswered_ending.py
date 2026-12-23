@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from elspeth.contracts.coordination import StoreUnansweredPolicy
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.landscape.database import SQLiteBeginBusy
 from elspeth.core.landscape.schema import RunSourceLifecycleState
 from elspeth.core.landscape.source_lifecycle import incomplete_sources
@@ -34,6 +35,15 @@ def test_a_run_is_not_left_by_default_or_for_another_error() -> None:
     assert leaves_run_for_successor(StoreUnansweredPolicy.FAIL, _BLIP, read, run_id="run") is False
     assert leaves_run_for_successor(StoreUnansweredPolicy.LEAVE, RuntimeError("a plugin failed"), read, run_id="run") is False
     assert leaves_run_for_successor(StoreUnansweredPolicy.LEAVE, _BLIP, read, run_id="run") is True
+
+
+def test_another_fatal_error_of_the_heartbeat_thread_keeps_the_run_from_being_left() -> None:
+    read = {"a": "exhausted"}
+
+    for finding in (AuditIntegrityError("the worker's registration is gone"), RuntimeError("the clock failed")):
+        assert leaves_run_for_successor(StoreUnansweredPolicy.LEAVE, _BLIP, read, run_id="run", heartbeat_failure=finding) is False
+    same_outage = SQLiteBeginBusy("the write lock was not obtained")
+    assert leaves_run_for_successor(StoreUnansweredPolicy.LEAVE, _BLIP, read, run_id="run", heartbeat_failure=same_outage) is True
 
 
 def test_leaving_a_run_is_said_once(caplog: pytest.LogCaptureFixture) -> None:

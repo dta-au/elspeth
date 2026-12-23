@@ -27,18 +27,20 @@ from sqlalchemy.exc import SQLAlchemyError
 from elspeth.contracts import CallStatus, CallType, PipelineRow, RunStatus
 from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
-from elspeth.contracts.coordination import StoreUnansweredPolicy
-from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, LeaderInfo, StoreUnansweredPolicy
+from elspeth.contracts.errors import AuditIntegrityError, GracefulShutdownError
 from elspeth.contracts.payload_identity import PayloadLedgerError
 from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
+from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.config import CheckpointSettings
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_transaction_time
 from elspeth.core.landscape.errors import LandscapePostCommitError, LandscapeRecordError
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import RunSourceLifecycleState, token_work_items_table
 from elspeth.core.payload_ledger.arbitration import PayloadContentionError, PayloadDeadlineError
@@ -62,6 +64,7 @@ from tests.e2e.recovery.harness import (
     _PassthroughTransform,
     _run_to_interrupted_checkpoint,
 )
+from tests.fixtures.landscape import expire_leader_seat, expire_worker
 from tests.fixtures.landscape_outage import HeldWriteLock, SqliteFault, StatementFault, real_sqlite_error
 from tests.fixtures.plugins import CollectSink
 
@@ -116,10 +119,10 @@ def _successor(crashed: _CrashedRun) -> Iterator[_Successor]:
         db.close()
 
 
-def _crashed_with_one_pending_row(tmp_path: Path) -> _CrashedRun:
+def _crashed_with_one_pending_row(tmp_path: Path, *, db: LandscapeDB | None = None) -> _CrashedRun:
     """Three rows written, every source read to its end, and a fourth row that a dead worker had claimed."""
     clock = MockClock(start=_T0)
-    crashed = _run_to_interrupted_checkpoint(tmp_path, clock)
+    crashed = _run_to_interrupted_checkpoint(tmp_path, clock, db=db)
     _craft_crashed_lease(crashed, ingest_sequence=3, lease_owner="crashed-worker-1", lease_seconds=_DEFAULT_LEASE_SECONDS)
     clock.advance(_DEFAULT_LEASE_SECONDS + 60)
     return crashed
@@ -144,7 +147,7 @@ def _status(crashed: _CrashedRun) -> RunStatus:
     return run.status
 
 
-def _seat_holder(crashed: _CrashedRun) -> object:
+def _seat_holder(crashed: _CrashedRun) -> LeaderInfo | None:
     return RecorderFactory(crashed.db).run_coordination.seat_holder(run_id=crashed.run_id)
 
 
@@ -203,6 +206,15 @@ def _claims_of_the_departed_leader_run_out(crashed: _CrashedRun) -> None:
         )
 
 
+def _time_of_the_departed_leader_runs_out(crashed: _CrashedRun) -> None:
+    """Pass the time of everything the leader could not give back: its seat, its registration and its claims."""
+    holder = _seat_holder(crashed)
+    if holder is not None:
+        expire_leader_seat(crashed.db, crashed.run_id)
+        expire_worker(crashed.db.engine, holder.leader_worker_id, seconds_ago=2 * DEFAULT_RUN_LIVENESS_WINDOW_SECONDS)
+    _claims_of_the_departed_leader_run_out(crashed)
+
+
 @pytest.mark.parametrize("statements", [2, 3, 4, 10_000])
 def test_an_outage_that_outlasts_the_failure_handling_leaves_the_run_for_a_successor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, statements: int
@@ -224,6 +236,58 @@ def test_an_outage_that_outlasts_the_failure_handling_leaves_the_run_for_a_succe
 
     _claims_of_the_departed_leader_run_out(crashed)
     _complete_and_check_output(crashed)
+
+
+def test_an_outage_that_outlasts_the_leader_leaves_a_seat_that_lapses(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The seat cannot be given up either. It keeps a successor out until its time has run out, and no longer."""
+    crashed = _crashed_with_one_pending_row(tmp_path)
+    with _successor(crashed) as first:
+        fault = first.fault("busy", tmp_path / "faults")
+        _during_first_transform_call(monkeypatch, lambda: fault.arm(1_000_000))
+
+        with pytest.raises((*_DATABASE_FAILURE, AuditIntegrityError)) as ended:
+            first.resume(store_unanswered=_LEAVE)
+
+        assert first.sink.results == []
+    assert _status(crashed) is RunStatus.RUNNING, repr(ended.value)
+    holder = _seat_holder(crashed)
+    assert holder is not None and holder.seat_live
+
+    with pytest.raises(NonResumableRunError, match="live leader"), _successor(crashed):
+        pass
+
+    _time_of_the_departed_leader_runs_out(crashed)
+    _complete_and_check_output(crashed)
+
+
+def test_a_finding_of_the_heartbeat_thread_still_fails_the_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The heartbeat found damage and the run's own thread met an outage before it could hear of it."""
+    crashed = _crashed_with_one_pending_row(tmp_path)
+    beat = RunCoordinationRepository.worker_heartbeat
+    damaged: list[bool] = []
+
+    def beat_or_find_damage(self: RunCoordinationRepository, **arguments: Any) -> Any:
+        if damaged:
+            raise AuditIntegrityError("the worker's registration is gone")
+        return beat(self, **arguments)
+
+    monkeypatch.setattr(RunCoordinationRepository, "worker_heartbeat", beat_or_find_damage)
+    with _successor(crashed) as first:
+        fault = first.fault("busy", tmp_path / "faults")
+
+        def damage_then_outage() -> None:
+            damaged.append(True)
+            fault.arm()
+
+        _during_first_transform_call(monkeypatch, damage_then_outage)
+
+        # The heartbeat beats once more when it is stopped: that beat finds it.
+        with pytest.raises((*_DATABASE_FAILURE, AuditIntegrityError)):
+            first.resume(store_unanswered=_LEAVE)
+
+        assert fault.raised == 1
+    assert _status(crashed) is RunStatus.FAILED
+    assert _seat_holder(crashed) is None
 
 
 @pytest.mark.parametrize("statements", [1, 10_000])
@@ -382,48 +446,96 @@ def test_a_blip_while_resume_rebuilds_its_state_leaves_the_run_for_a_successor(t
     _complete_and_check_output(crashed)
 
 
-def test_a_blip_after_a_fresh_run_has_read_its_input_leaves_the_run_for_a_successor(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@dataclass
+class FreshRun:
+    """A run that starts here, not one that is resumed."""
+
+    db: LandscapeDB
+    checkpoints: CheckpointManager
+    checkpoint_config: RuntimeCheckpointConfig
+    clock: MockClock
+    payload_store: FilesystemPayloadStore
+    config: PipelineConfig
+    graph: ExecutionGraph
+    sink: CollectSink
+
+    @classmethod
+    def on(cls, db: LandscapeDB, tmp_path: Path, **source_arguments: Any) -> FreshRun:
+        config, graph, sink, _source = _build_pipeline(_SOURCE_ROWS, **source_arguments)
+        return cls(
+            db=db,
+            checkpoints=CheckpointManager(db),
+            checkpoint_config=RuntimeCheckpointConfig.from_settings(CheckpointSettings(enabled=True, frequency="every_row")),
+            clock=MockClock(start=_T0),
+            payload_store=FilesystemPayloadStore(tmp_path / "payloads"),
+            config=config,
+            graph=graph,
+            sink=sink,
+        )
+
+    def start(self, **arguments: Any) -> RunStatus:
+        orchestrator = Orchestrator(
+            self.db, checkpoint_manager=self.checkpoints, checkpoint_config=self.checkpoint_config, clock=self.clock
+        )
+        return orchestrator.run(self.config, graph=self.graph, payload_store=self.payload_store, **arguments).status
+
+    def recorded(self) -> _CrashedRun:
+        """The run as the audit database holds it, for the same checks as a resumed one."""
+        (run,) = RecorderFactory(self.db).run_lifecycle.list_runs()
+        return _CrashedRun(
+            db=self.db,
+            payload_store=self.payload_store,
+            checkpoint_mgr=self.checkpoints,
+            checkpoint_config=self.checkpoint_config,
+            clock=self.clock,
+            run_id=run.run_id,
+            graph=self.graph,
+            repo=TokenSchedulerRepository(self.db.engine),
+            factory=RecorderFactory(self.db, payload_store=self.payload_store),
+            source_node_id="",
+            journal_node_id="",
+            journal_step_index=0,
+            crashed_token_ids={},
+        )
+
+
+@pytest.fixture
+def audit_db(tmp_path: Path) -> Iterator[LandscapeDB]:
+    with LandscapeDB(f"sqlite:///{tmp_path / 'audit.db'}") as db:
+        yield db
+
+
+def around_the_end_of_input(
+    monkeypatch: pytest.MonkeyPatch, *, before: Callable[[], None] = lambda: None, after: Callable[[], None] = lambda: None
 ) -> None:
-    """The run that started here knows from its own memory that its source was read to its end."""
-    db = LandscapeDB(f"sqlite:///{tmp_path / 'audit.db'}")
-    checkpoints = CheckpointManager(db)
-    checkpoint_config = RuntimeCheckpointConfig.from_settings(CheckpointSettings(enabled=True, frequency="every_row"))
-    clock = MockClock(start=_T0)
-    payload_store = FilesystemPayloadStore(tmp_path / "payloads")
-    config, graph, sink, _source = _build_pipeline(_SOURCE_ROWS)
-    orchestrator = Orchestrator(db, checkpoint_manager=checkpoints, checkpoint_config=checkpoint_config, clock=clock)
-    fault = StatementFault(db.engine, real_sqlite_error("busy", tmp_path / "faults"))
+    """Act right before or right after the write that says the source was read to its end."""
     record = SourceLifecycleRecorder.record_run_source_lifecycle
 
-    def record_then_arm(self: SourceLifecycleRecorder, *args: Any, **arguments: Any) -> None:
+    def record_run_source_lifecycle(self: SourceLifecycleRecorder, *args: Any, **arguments: Any) -> None:
+        at_the_end = RunSourceLifecycleState.EXHAUSTED in args
+        if at_the_end:
+            before()
         record(self, *args, **arguments)
-        if RunSourceLifecycleState.EXHAUSTED in args:
-            fault.arm()
+        if at_the_end:
+            after()
 
-    monkeypatch.setattr(SourceLifecycleRecorder, "record_run_source_lifecycle", record_then_arm)
+    monkeypatch.setattr(SourceLifecycleRecorder, "record_run_source_lifecycle", record_run_source_lifecycle)
+
+
+def test_a_blip_after_a_fresh_run_has_read_its_input_leaves_the_run_for_a_successor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, audit_db: LandscapeDB
+) -> None:
+    """The run that started here knows from its own memory that its source was read to its end."""
+    fresh = FreshRun.on(audit_db, tmp_path)
+    fault = StatementFault(audit_db.engine, real_sqlite_error("busy", tmp_path / "faults"))
+    around_the_end_of_input(monkeypatch, after=fault.arm)
 
     with pytest.raises(_DATABASE_FAILURE) as ended:
-        orchestrator.run(config, graph=graph, payload_store=payload_store, store_unanswered=_LEAVE)
+        fresh.start(store_unanswered=_LEAVE)
 
     assert fault.raised == 1, ended.value
-    assert sink.results == []
-    (run,) = RecorderFactory(db).run_lifecycle.list_runs()
-    left = _CrashedRun(
-        db=db,
-        payload_store=payload_store,
-        checkpoint_mgr=checkpoints,
-        checkpoint_config=checkpoint_config,
-        clock=clock,
-        run_id=run.run_id,
-        graph=graph,
-        repo=TokenSchedulerRepository(db.engine),
-        factory=RecorderFactory(db, payload_store=payload_store),
-        source_node_id="",
-        journal_node_id="",
-        journal_step_index=0,
-        crashed_token_ids={},
-    )
+    assert fresh.sink.results == []
+    left = fresh.recorded()
     assert _status(left) is RunStatus.RUNNING, repr(ended.value)
     assert _seat_holder(left) is None
 
@@ -432,6 +544,49 @@ def test_a_blip_after_a_fresh_run_has_read_its_input_leaves_the_run_for_a_succes
         assert successor.sink.results == _SOURCE_ROWS
     assert _status(left) is RunStatus.COMPLETED
     assert _duplicate_terminal_outcome_tokens(left.db, left.run_id) == []
+
+
+def test_a_fresh_run_records_the_same_blip_as_failed_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, audit_db: LandscapeDB
+) -> None:
+    fresh = FreshRun.on(audit_db, tmp_path)
+    fault = StatementFault(audit_db.engine, real_sqlite_error("busy", tmp_path / "faults"))
+    around_the_end_of_input(monkeypatch, after=fault.arm)
+
+    with pytest.raises(_DATABASE_FAILURE):
+        fresh.start()
+
+    assert fault.raised == 1
+    assert _status(fresh.recorded()) is RunStatus.FAILED
+
+
+def test_a_run_whose_end_of_input_could_not_be_written_is_recorded_as_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, audit_db: LandscapeDB
+) -> None:
+    """The process saw the end of its input, the record did not. No resume would take such a run, so it is not left."""
+    fresh = FreshRun.on(audit_db, tmp_path)
+    fault = StatementFault(audit_db.engine, real_sqlite_error("busy", tmp_path / "faults"))
+    around_the_end_of_input(monkeypatch, before=fault.arm)
+
+    with pytest.raises(_DATABASE_FAILURE):
+        fresh.start(store_unanswered=_LEAVE)
+
+    assert fault.raised == 1
+    ended = fresh.recorded()
+    assert _status(ended) is RunStatus.FAILED
+    assert _seat_holder(ended) is None
+
+
+def test_a_users_stop_is_recorded_as_interrupted_even_when_asked_to_leave(tmp_path: Path, audit_db: LandscapeDB) -> None:
+    stop = threading.Event()
+    fresh = FreshRun.on(audit_db, tmp_path, shutdown_event=stop, interrupt_after=len(_SOURCE_ROWS))
+
+    with pytest.raises(GracefulShutdownError):
+        fresh.start(store_unanswered=_LEAVE, shutdown_event=stop)
+
+    stopped = fresh.recorded()
+    assert _status(stopped) is RunStatus.INTERRUPTED
+    assert _seat_holder(stopped) is None
 
 
 def test_by_default_a_blip_records_the_run_as_failed_and_resume_accepts_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -538,3 +693,59 @@ def test_a_caller_that_lost_its_authority_is_asked_before_a_plugin_error_is_reco
     assert _seat_holder(crashed) is None
 
     _complete_and_check_output(crashed)
+
+
+def _the_replaced_error_is_named(caplog: pytest.LogCaptureFixture, error: str) -> bool:
+    guard = "elspeth.engine.orchestrator.authority_guard"
+    return [record.args for record in caplog.records if record.name == guard] == [("_LeaseLost", error)]
+
+
+def test_the_caller_is_asked_when_the_state_could_not_be_rebuilt(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """No row was reached yet, so nothing on the way has asked the caller."""
+    crashed = _crashed_with_one_pending_row(tmp_path)
+    lost: list[bool] = []
+
+    def caller_authority() -> None:
+        if lost:
+            raise _LeaseLost
+
+    with _successor(crashed) as first:
+        fault = first.fault("full", tmp_path / "faults")
+
+        def lose_the_lease_and_the_disk() -> None:
+            lost.append(True)
+            fault.arm()
+
+        with pytest.raises(_LeaseLost):
+            first.resume(pre_effect_guard=lose_the_lease_and_the_disk, check_coordination_latch=caller_authority)
+
+        assert fault.raised == 1
+    assert _status(crashed) is RunStatus.RUNNING
+    assert _seat_holder(crashed) is None
+    assert _the_replaced_error_is_named(caplog, "OperationalError")
+
+    _complete_and_check_output(crashed)
+
+
+def test_the_caller_is_asked_before_a_fresh_run_is_recorded_as_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, audit_db: LandscapeDB
+) -> None:
+    fresh = FreshRun.on(audit_db, tmp_path)
+    lost: list[bool] = []
+
+    def lose_the_lease_and_fail() -> None:
+        lost.append(True)
+        raise RuntimeError("the call failed because the caller's lease was gone")
+
+    def caller_authority() -> None:
+        if lost:
+            raise _LeaseLost
+
+    _during_first_transform_call(monkeypatch, lose_the_lease_and_fail)
+    with pytest.raises(_LeaseLost):
+        fresh.start(check_coordination_latch=caller_authority)
+
+    left = fresh.recorded()
+    assert _status(left) is RunStatus.RUNNING
+    assert _seat_holder(left) is None
+    assert _the_replaced_error_is_named(caplog, "RuntimeError")

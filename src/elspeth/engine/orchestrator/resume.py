@@ -1340,7 +1340,13 @@ class ResumeCoordinator:
                 # leave the run for a successor (unanswered_ending.py). The
                 # states were read at the takeover: a resume opens no source.
                 caller_authority.ask_before_stamp(pending)
-                left_for_successor = leaves_run_for_successor(store_unanswered, pending, state.source_lifecycle_by_source, run_id=run_id)
+                left_for_successor = leaves_run_for_successor(
+                    store_unanswered,
+                    pending,
+                    state.source_lifecycle_by_source,
+                    run_id=run_id,
+                    heartbeat_failure=finalization.heartbeat_failure(_heartbeat),
+                )
             if finalization.status is RunStatus.RUNNING and not left_for_successor:
                 if isinstance(exc, GracefulShutdownError):
                     with best_effort("Interrupted ceremony on resume", run_id=run_id):

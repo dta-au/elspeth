@@ -5,11 +5,13 @@ different ending for one kind of error: when the audit database did not
 answer, the leader records nothing, gives up its seat and leaves the run
 RUNNING, and the caller provides a successor that continues it.
 
-That ending is taken only when all three hold:
+That ending is taken only when all four hold:
 
 - the caller asked for it (``StoreUnansweredPolicy.LEAVE``);
 - the error is the database not answering, as
   ``core.landscape.unanswered`` names it;
+- the heartbeat thread holds no other fatal error. What it found is raised
+  after the ending is decided, so it is asked for here;
 - every source of the run was read to its end. A resume never opens a
   source again, so a run that is still reading cannot be continued and is
   recorded as failed, as before.
@@ -36,6 +38,7 @@ def leaves_run_for_successor[SourceKey](
     lifecycle_by_source: Mapping[SourceKey, str],
     *,
     run_id: str,
+    heartbeat_failure: BaseException | None = None,
 ) -> bool:
     """Decide the ending for ``error``, and say so once when the run is left.
 
@@ -49,9 +52,13 @@ def leaves_run_for_successor[SourceKey](
     reason = store_unanswered_reason(error)
     if reason is None:
         return False
-    # The audit database is the thing that failed, so it cannot hold this.
+    if heartbeat_failure is not None and store_unanswered_reason(heartbeat_failure) is None:
+        return False
+    # The audit database is the thing that failed, so it cannot hold this. A
+    # pool that had no free connection does not say whose it was, so the text
+    # names no database.
     logger.warning(
-        "Audit database gave no answer (%s) to run %r; the run is left RUNNING for a successor and nothing is recorded as failed",
+        "A database gave no answer (%s) to run %r; the run is left RUNNING for a successor and nothing is recorded as failed",
         reason,
         run_id,
     )

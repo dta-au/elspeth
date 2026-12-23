@@ -1,8 +1,11 @@
 """Preserve caller ownership refusal across pipeline error wrapping."""
 
+import logging
 from collections.abc import Callable
 
 from elspeth.engine._tier_1_chain import raise_keeping_own_links, tier_1_error_in_chain
+
+logger = logging.getLogger(__name__)
 
 
 class CallerAuthorityGuard:
@@ -49,4 +52,12 @@ class CallerAuthorityGuard:
                 self._callback()
             except BaseException as exc:
                 self._failure = exc
+                # The refusal is raised instead of the pending error, and the
+                # run's record is no longer this caller's to write. Classes
+                # only: an error text may quote row data.
+                logger.warning(
+                    "The caller no longer owns this run (%s), so the error that was ending it is not recorded: %s",
+                    type(exc).__name__,
+                    type(pending).__name__,
+                )
         self.raise_on_loss(pending)

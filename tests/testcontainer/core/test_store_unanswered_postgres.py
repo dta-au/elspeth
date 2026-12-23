@@ -6,15 +6,30 @@ from collections.abc import Iterator
 from pathlib import Path
 from threading import Event
 from time import monotonic
+from typing import Any
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import create_engine, make_url, text
-from sqlalchemy.exc import DBAPIError, OperationalError
+from sqlalchemy import Connection, Engine, create_engine, event, make_url, text
+from sqlalchemy.exc import DBAPIError, OperationalError, SQLAlchemyError
+from tests.e2e.recovery.test_store_unanswered_ending import (
+    _complete_and_check_output,
+    _crashed_with_one_pending_row,
+    _during_first_transform_call,
+    _status,
+    _successor,
+    _time_of_the_departed_leader_runs_out,
+)
 from tests.helpers.postgres_target import postgres_test_target
+from tests.testcontainer.core import test_payload_arbitration_postgres as ledger_postgres
 from tests.unit.core.payload_ledger.test_phase_retry import hold_database
 from tests.unit.core.payload_ledger.test_store import _DATA, _store
 
+from elspeth.contracts import RunStatus
+from elspeth.contracts.coordination import StoreUnansweredPolicy
+from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.payload_identity import PayloadLedgerError
+from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.core.landscape._database_ops import DatabaseOps
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.errors import LandscapePostCommitError, LandscapeRecordError
@@ -23,6 +38,7 @@ from elspeth.core.landscape.unanswered import store_unanswered_reason, watch_eng
 from elspeth.core.payload_ledger.arbitration import PayloadContentionError, PayloadDeadlineError
 
 pytestmark = pytest.mark.testcontainer
+ledger_db = ledger_postgres.ledger_db
 
 # The server ends the session that runs this, so the statement in progress
 # loses its connection.
@@ -105,3 +121,49 @@ def test_a_payload_step_that_gave_up_on_a_held_lock_is_no_answer(audit: Landscap
         with pytest.raises(wrapper) as wrapped:
             raise wrapper("the payload step failed") from given_up.value
         assert store_unanswered_reason(wrapped.value) == reason
+
+
+class _SessionCuts:
+    """End the server session of each of the next statements of one engine, right before the statement is sent."""
+
+    def __init__(self, engine: Engine, admin: Engine) -> None:
+        self._admin = admin
+        self._remaining = 0
+        self.cut = 0
+        event.listen(engine, "before_cursor_execute", self._before)
+
+    def arm(self, statements: int) -> None:
+        self._remaining = statements
+
+    def _before(self, conn: Connection, cursor: Any, *rest: object) -> None:
+        del conn, rest
+        if self._remaining > 0:
+            self._remaining -= 1
+            self.cut += 1
+            with self._admin.connect() as admin:
+                admin.execute(text("SELECT pg_terminate_backend(:pid)"), {"pid": cursor.connection.info.backend_pid})
+
+
+@pytest.mark.parametrize("statements", [3, 1_000_000])
+def test_a_session_that_stays_cut_leaves_the_run_for_a_successor(
+    postgres_url: str, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, statements: int
+) -> None:
+    """A resumed row is in work when the sessions begin to end, so the engine's own failure handling meets the outage too."""
+    crashed = _crashed_with_one_pending_row(tmp_path, db=ledger_db)
+    admin = create_engine(postgres_url, isolation_level="AUTOCOMMIT")
+    try:
+        with _successor(crashed) as first:
+            cuts = _SessionCuts(first.db.engine, admin)
+            _during_first_transform_call(monkeypatch, lambda: cuts.arm(statements))
+
+            with pytest.raises((SQLAlchemyError, AuditIntegrityError, PayloadLedgerError)) as ended:
+                first.resume(store_unanswered=StoreUnansweredPolicy.LEAVE, payload_policy=RunPayloadPolicy(operation_seconds=1))
+
+            assert cuts.cut >= 2, ended.value
+            assert first.sink.results == []
+    finally:
+        admin.dispose()
+    assert _status(crashed) is RunStatus.RUNNING, repr(ended.value)
+
+    _time_of_the_departed_leader_runs_out(crashed)
+    _complete_and_check_output(crashed)
