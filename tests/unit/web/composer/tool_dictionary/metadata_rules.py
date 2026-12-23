@@ -299,6 +299,23 @@ def _edited(step: Step) -> bool:
     return step.succeeded and bool(_changed(step))
 
 
+def _only_metadata(step: Step) -> bool:
+    """An edit that changed something, and nothing but the two fields and the version."""
+    if not _edited(step):
+        return False
+    assert step.before["metadata"].keys() == step.after["metadata"].keys() == set(_FIELDS)
+    apart = {"metadata", "version"}
+    assert {key: value for key, value in step.after.items() if key not in apart} == {
+        key: value for key, value in step.before.items() if key not in apart
+    }
+    return True
+
+
+def _partial(step: Step) -> bool:
+    """An edit that changed one field while the other one was left out and stayed."""
+    return _edited(step) and any(_kept(field)(step) for field in _FIELDS)
+
+
 def _listed(step: Step) -> bool:
     if not _edited(step):
         return False
@@ -321,13 +338,13 @@ def _nothing_changed(step: Step) -> bool:
 # Every sentence that a model gets about this tool, and the kind of call that shows it to be true.
 _SENTENCES: Mapping[str, Callable[[Step], bool]] = MappingProxyType(
     {
-        "Update pipeline metadata (name and description only).": _edited,
+        "Update pipeline metadata (name and description only).": _only_metadata,
         "Omit description to leave it unchanged.": _kept("description"),
         "Pass an empty string to clear it.": _cleared,
         "Name can only be replaced with a nonblank string.": _blank_refused,
         "When the change is applied, `changed_fields` lists the fields whose values changed.": _listed,
         "When nothing changed it is empty, and `message` says so.": _nothing_changed,
-        "Partial metadata update.": _edited,
+        "Partial metadata update.": _partial,
         "Only included fields are changed.": lambda step: _kept("name")(step) or _kept("description")(step),
         "Pipeline name.": lambda step: _edited(step) and "name" in _changed(step),
         "Cannot be cleared; a pipeline always has a name.": _blank_refused,
