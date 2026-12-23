@@ -11,6 +11,7 @@ from sqlalchemy.exc import OperationalError
 
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.execution_repository import ExecutionRepository
 from elspeth.core.operations import track_operation
 from tests.fixtures.factories import make_context
@@ -446,3 +447,31 @@ def test_track_operation_tier1_error_chains_original_exception() -> None:
     assert exc_info.value.__cause__ is not None
     assert isinstance(exc_info.value.__cause__, ValueError)
     assert str(exc_info.value.__cause__) == "original cause"
+
+
+@pytest.mark.parametrize("operation_failed", [False, True])
+def test_an_operation_that_could_not_be_closed_says_why(operation_failed: bool) -> None:
+    """The record error keeps the database error as its cause, whether or not the operation itself had failed."""
+    database_error = OperationalError("UPDATE operations", {}, Exception("database is locked"))
+    original = RuntimeError("the source broke off")
+
+    class LockedFactory(_FakeFactory):
+        def complete_operation(self, **kwargs: Any) -> None:
+            raise LandscapeRecordError("the operation could not be completed") from database_error
+
+    with (
+        pytest.raises(LandscapeRecordError) as raised,
+        track_operation(
+            recorder=cast(ExecutionRepository, LockedFactory()),
+            run_id="run-001",
+            node_id="node-001",
+            operation_type="source_load",
+            ctx=make_context(run_id="run-001"),
+        ),
+    ):
+        if operation_failed:
+            raise original
+
+    assert raised.value.__cause__ is database_error
+    # What the operation itself failed with is not lost.
+    assert (raised.value.__context__ is original) is operation_failed

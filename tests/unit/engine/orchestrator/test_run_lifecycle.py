@@ -106,6 +106,7 @@ def test_run_validates_export_resources_before_any_irreversible_work(omitted: st
             openrouter_catalog_source="catalog-source",
             initialize_database_phase=initialize_database_phase,
             execute_run=execute_run,
+            check_coordination_latch=None,
             **resources,  # type: ignore[arg-type]
         )
 
@@ -134,6 +135,7 @@ def test_run_with_export_disabled_does_not_require_export_resources() -> None:
             openrouter_catalog_source="catalog-source",
             initialize_database_phase=initialize_database_phase,
             execute_run=execute_run,
+            check_coordination_latch=None,
         )
 
     initialize_database_phase.assert_called_once()

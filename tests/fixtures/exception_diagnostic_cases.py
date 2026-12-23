@@ -258,7 +258,9 @@ def _exercise_preflight_cause() -> None:
 
         waits: list[float] = []
         with patch.object(retry, "time", new=SimpleNamespace(sleep=waits.append)):
-            assert manager.execute_with_retry(dispatch, is_retryable=_runtime_preflight_is_retryable) == "ready"
+            assert (
+                manager.execute_with_retry(dispatch, is_retryable=_runtime_preflight_is_retryable, check_coordination_latch=None) == "ready"
+            )
         return waits
 
     # Both causes are retryable and have identical text. Only the rejected

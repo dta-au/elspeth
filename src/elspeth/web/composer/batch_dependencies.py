@@ -119,7 +119,16 @@ def referenced_resources(tool: str, arguments: Mapping[str, JsonValue]) -> froze
     elif tool == "change_substring":
         target_record = _object(arguments.get("target"))
         _add(resources, "node", target_record.get("node_id"))
-    elif tool in ("wire_secret_ref", "wire_blob_inline_ref"):
+    elif tool == "wire_blob_inline_ref":
+        field_path = arguments.get("field_path")
+        if type(field_path) is str:
+            kind, separator, component = field_path.partition(".options.")[0].partition(":")
+            match kind:
+                case ("node" | "output" | "source") as named if separator:
+                    _add(resources, named, component)
+                case "source":
+                    _add(resources, "source", "source")
+    elif tool == "wire_secret_ref":
         target = arguments.get("target")
         if type(target) is str:
             match target:

@@ -804,6 +804,7 @@ def test_recovered_http_envelope_keeps_each_semantic_receipt_and_reported_usage(
             ),
             is_retryable=lambda exc: isinstance(exc, LLMClientError) and exc.retryable,
             on_retry=lambda _index, error: retried.append(error),
+            check_coordination_latch=None,
         )
         [rejection] = retried
         assert isinstance(rejection, MalformedGenerationError) and rejection.reason == "malformed_response"

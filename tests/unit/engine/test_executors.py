@@ -193,7 +193,14 @@ class TestTransformExecutor:
     def test_no_node_id_raises_orchestration_invariant_error(self) -> None:
         """Transform without node_id must raise OrchestrationInvariantError."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform(node_id=None)
         token = _make_token()
         ctx = make_context()
@@ -218,6 +225,8 @@ class TestTransformExecutor:
             _make_step_resolver(),
             data_flow=factory.data_flow,
             before_terminal_audit=before_terminal_audit,
+            check_coordination_latch=None,
+            stop_cause=None,
         )
         transform = _make_transform(on_error="discard")
         transform.process.return_value = TransformResult.success(
@@ -242,7 +251,9 @@ class TestTransformExecutor:
         events: list[EngineSpanCompleted] = []
         spans = SpanFactory(telemetry_emit=events.append)
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, spans, _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution, spans, _make_step_resolver(), data_flow=factory.data_flow, check_coordination_latch=None, stop_cause=None
+        )
         transform = _make_transform()
         transform.output_schema = StrictOutputSchema
         transform.process.return_value = TransformResult.success(
@@ -266,7 +277,9 @@ class TestTransformExecutor:
         events: list[EngineSpanCompleted] = []
         spans = SpanFactory(telemetry_emit=events.append)
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, spans, _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution, spans, _make_step_resolver(), data_flow=factory.data_flow, check_coordination_latch=None, stop_cause=None
+        )
         transform = _make_transform(on_error="discard")
         transform.process.return_value = TransformResult.error(reason={"reason": "invalid_input"})
 
@@ -289,7 +302,14 @@ class TestTransformExecutor:
     def test_unconditional_input_validation_rejects_wrong_type(self) -> None:
         """Executor rejects row that fails input schema validation (Tier 2)."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform()
         # Create a schema that expects int — give it a string
         from elspeth.contracts import PluginSchema
@@ -314,7 +334,14 @@ class TestTransformExecutor:
         (``contracts.safe_validation_errors``).
         """
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform()
         from elspeth.contracts import PluginSchema
 
@@ -336,7 +363,14 @@ class TestTransformExecutor:
     def test_input_schema_validation_rejects_coercible_wrong_runtime_type(self) -> None:
         """Transform input validation must not coerce Tier 2 runtime row values."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform()
 
         from elspeth.contracts import PluginSchema
@@ -372,7 +406,14 @@ class TestTransformExecutor:
         directly below, which is the paired control.
         """
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform()
 
         from elspeth.contracts import PluginSchema
@@ -403,6 +444,8 @@ class TestTransformExecutor:
             _make_step_resolver(),
             data_flow=factory.data_flow,
             declared_input_proof={"node_1": frozenset({"customer_id"})},
+            check_coordination_latch=None,
+            stop_cause=None,
         )
         transform = _make_transform(declared_input_fields=frozenset({"customer_id"}))
 
@@ -437,7 +480,14 @@ class TestTransformExecutor:
         the proven ones that expose engine defects.
         """
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform(declared_input_fields=frozenset({"customer_id"}))
         token = TokenInfo(row_id="row_proofless", token_id="tok_proofless", row_data=make_row({"customer_id": "c-1"}))
 
@@ -455,6 +505,8 @@ class TestTransformExecutor:
             _make_step_resolver(),
             data_flow=factory.data_flow,
             declared_input_proof={"node_1": frozenset()},
+            check_coordination_latch=None,
+            stop_cause=None,
         )
         transform = _make_transform(declared_input_fields=frozenset({"customer_id"}))
         token = TokenInfo(row_id="row_unproven", token_id="tok_unproven", row_data=make_row({"account_id": "acc-1"}))
@@ -482,6 +534,8 @@ class TestTransformExecutor:
             _make_step_resolver(),
             data_flow=factory.data_flow,
             declared_input_proof={"tidy_output": frozenset()},
+            check_coordination_latch=None,
+            stop_cause=None,
         )
         transform = FieldMapper(
             {
@@ -537,6 +591,8 @@ class TestTransformExecutor:
             _make_step_resolver(),
             data_flow=factory.data_flow,
             declared_input_proof={"type_coerce_1": frozenset({"quantity"})},
+            check_coordination_latch=None,
+            stop_cause=None,
         )
         transform = TypeCoerce(
             {
@@ -577,7 +633,14 @@ class TestTransformExecutor:
     def test_successful_transform_returns_result_token_none(self) -> None:
         """Successful transform returns (result, updated_token, None)."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         contract = _make_contract()
         token = _make_token(contract=contract)
         transform = _make_transform()
@@ -602,7 +665,12 @@ class TestTransformExecutor:
         """Node state creation carries the admitted member and row identity."""
         factory = _make_factory()
         executor = TransformExecutor(
-            factory.execution, _make_span_factory(), _make_step_resolver({"node_1": 3}), data_flow=factory.data_flow
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver({"node_1": 3}),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
         )
         contract = _make_contract()
         token = _make_token(contract=contract)
@@ -627,7 +695,14 @@ class TestTransformExecutor:
     def test_complete_node_state_called_completed_on_success(self) -> None:
         """On success, complete_node_state is called with COMPLETED status."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         contract = _make_contract()
         token = _make_token(contract=contract)
         transform = _make_transform()
@@ -647,7 +722,14 @@ class TestTransformExecutor:
     def test_result_hashes_bind_to_input_and_output_payloads(self) -> None:
         """Result hashes bind to the exact input and output payloads."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         contract = _make_contract()
         token = _make_token(contract=contract)
         output_row = make_row({"value": "out"}, contract=contract)
@@ -673,7 +755,14 @@ class TestTransformExecutor:
     def test_updated_token_has_new_row_data(self) -> None:
         """Updated token has row_data from the result, preserving lineage."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         contract = _make_contract()
         token = _make_token(data={"value": "original"}, contract=contract)
         transform = _make_transform()
@@ -698,7 +787,14 @@ class TestTransformExecutor:
     def test_ctx_state_id_set_for_external_call_recording(self) -> None:
         """ctx.state_id and ctx.node_id are set before transform.process()."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         contract = _make_contract()
         token = _make_token(contract=contract)
 
@@ -726,7 +822,14 @@ class TestTransformExecutor:
     def test_output_schema_validation_rejects_success_row_before_completed(self) -> None:
         """Schema-invalid emitted rows must fail the producing transform node."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         token = _make_token()
         transform = _make_transform()
 
@@ -760,7 +863,14 @@ class TestTransformExecutor:
     def test_output_schema_validation_rejects_coercible_wrong_runtime_type_before_completed(self) -> None:
         """Transform output validation must reject coercible schema-wrong values before audit completion."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         token = _make_token()
         transform = _make_transform()
 
@@ -789,7 +899,14 @@ class TestTransformExecutor:
     def test_output_validation_message_and_failed_state_never_carry_the_emitted_value(self) -> None:
         """An emitted row's value stays out of the violation and the FAILED node_state error."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         token = _make_token()
         transform = _make_transform()
 
@@ -822,7 +939,13 @@ class TestTransformExecutor:
         factory = _make_factory()
         edge_ids = {NodeID("node_1"): "divert_edge_1"}
         executor = TransformExecutor(
-            factory.execution, _make_span_factory(), _make_step_resolver(), error_edge_ids=edge_ids, data_flow=factory.data_flow
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            error_edge_ids=edge_ids,
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
         )
         transform = _make_transform(on_error="quarantine_sink")
         transform.process.return_value = TransformResult.error(
@@ -848,7 +971,14 @@ class TestTransformExecutor:
     def test_error_result_with_on_error_discard_returns_discard(self) -> None:
         """Error result with on_error='discard' returns 'discard'."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform(on_error="discard")
         transform.process.return_value = TransformResult.error(
             reason={"reason": "test_error"},
@@ -869,7 +999,14 @@ class TestTransformExecutor:
     def test_error_path_records_failed_state(self) -> None:
         """Error result records FAILED node_state."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform(on_error="discard")
         transform.process.return_value = TransformResult.error(
             reason={"reason": "test_error"},
@@ -887,7 +1024,14 @@ class TestTransformExecutor:
     def test_error_path_records_transform_error(self) -> None:
         """Error result calls ctx.record_transform_error."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform(on_error="discard")
         transform.process.return_value = TransformResult.error(
             reason={"reason": "test_error"},
@@ -905,7 +1049,13 @@ class TestTransformExecutor:
         factory = _make_factory()
         edge_ids = {NodeID("node_1"): "divert_edge_1"}
         executor = TransformExecutor(
-            factory.execution, _make_span_factory(), _make_step_resolver(), error_edge_ids=edge_ids, data_flow=factory.data_flow
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            error_edge_ids=edge_ids,
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
         )
         transform = _make_transform(on_error="quarantine_sink")
         transform.process.return_value = TransformResult.error(
@@ -926,7 +1076,14 @@ class TestTransformExecutor:
         """Non-discard error without DIVERT edge raises OrchestrationInvariantError."""
         factory = _make_factory()
         # No error_edge_ids registered
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform(on_error="quarantine_sink")
         transform.process.return_value = TransformResult.error(
             reason={"reason": "test_error"},
@@ -945,7 +1102,13 @@ class TestTransformExecutor:
         factory = _make_factory()
         edge_ids = {NodeID("node_1"): "divert_edge_1"}
         executor = TransformExecutor(
-            factory.execution, _make_span_factory(), _make_step_resolver(), error_edge_ids=edge_ids, data_flow=factory.data_flow
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            error_edge_ids=edge_ids,
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
         )
         transform = _make_transform(on_error="quarantine_sink")
         transform.process.return_value = TransformResult.error(
@@ -978,7 +1141,14 @@ class TestTransformExecutor:
         from elspeth.core.landscape.errors import LandscapeRecordError
 
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform(on_error="discard")
         transform.process.return_value = TransformResult.error(
             reason={"reason": "test_error"},
@@ -1004,7 +1174,14 @@ class TestTransformExecutor:
     def test_exception_from_process_records_failed_and_reraises(self) -> None:
         """Exception from transform.process() records FAILED and re-raises."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform()
         transform.process.side_effect = ValueError("plugin bug")
         token = _make_token()
@@ -1021,7 +1198,14 @@ class TestTransformExecutor:
     def test_exception_from_process_scrubs_secret_message_in_failed_state(self) -> None:
         """Secret-bearing plugin exception text must not be persisted in audit errors."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform()
         secret = "sk-" + ("a" * 32)
         transform.process.side_effect = RuntimeError(f"Authorization: Bearer {secret}")
@@ -1042,7 +1226,14 @@ class TestTransformExecutor:
     def test_exception_path_captures_duration(self) -> None:
         """Duration is captured even when exception is raised."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform()
         transform.process.side_effect = RuntimeError("crash")
         token = _make_token()
@@ -1063,7 +1254,14 @@ class TestTransformExecutor:
         so recording a DIVERT event would misrepresent the audit trail.
         """
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform(on_error="discard")
         transform.process.return_value = TransformResult.error(
             reason={"reason": "test_error"},
@@ -1079,7 +1277,14 @@ class TestTransformExecutor:
     def test_error_reason_propagated_to_node_state_error_field(self) -> None:
         """TransformResult.error() reason dict stored as node_state error."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform(on_error="discard")
         error_reason: TransformErrorReason = {"reason": "content_filtered", "provider": "azure", "code": "CF-01"}  # type: ignore[typeddict-unknown-key]
         transform.process.return_value = TransformResult.error(reason=error_reason)
@@ -1102,7 +1307,13 @@ class TestTransformExecutor:
         factory = _make_factory()
         edge_ids = {NodeID("node_1"): "divert_edge_1"}
         executor = TransformExecutor(
-            factory.execution, _make_span_factory(), _make_step_resolver(), error_edge_ids=edge_ids, data_flow=factory.data_flow
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            error_edge_ids=edge_ids,
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
         )
         transform = _make_transform(on_error="error_sink")
         transform.process.return_value = TransformResult.error(
@@ -1133,7 +1344,14 @@ class TestTransformExecutor:
         the routing path, not here.
         """
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         # passes_through_input=True models the enricher class truthfully (the
         # real llm transform passes input through): the collision gate is
         # capability-keyed — it arms only for a transform whose write path
@@ -1164,7 +1382,14 @@ class TestTransformExecutor:
         a select_only field_mapper).
         """
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         contract = SchemaContract(
             mode="OBSERVED",
             fields=(
@@ -1202,7 +1427,14 @@ class TestTransformExecutor:
         pin kills that mutation.
         """
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform(
             declared_output_fields=frozenset({"item"}),
             passes_through_input=False,
@@ -1236,6 +1468,8 @@ class TestTransformExecutor:
             _make_step_resolver(),
             data_flow=factory.data_flow,
             declared_input_proof={"fm_select_only": frozenset({"a"})},
+            check_coordination_latch=None,
+            stop_cause=None,
         )
         transform = FieldMapper(
             {
@@ -1279,7 +1513,14 @@ class TestTransformExecutor:
         from elspeth.plugins.transforms.field_mapper import FieldMapper
 
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = FieldMapper(
             {
                 "mapping": {"a": "c"},
@@ -1315,7 +1556,14 @@ class TestTransformExecutor:
         from elspeth.plugins.transforms.field_mapper import FieldMapper
 
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = FieldMapper(
             {
                 "mapping": {"email": "username"},
@@ -1349,7 +1597,14 @@ class TestTransformExecutor:
         from elspeth.plugins.transforms.field_mapper import FieldMapper
 
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = FieldMapper(
             {
                 "mapping": {"a": "c"},
@@ -1385,7 +1640,14 @@ class TestTransformExecutor:
         from elspeth.plugins.transforms.field_mapper import FieldMapper
 
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = FieldMapper(
             {
                 "mapping": {"Name": "full_name"},
@@ -1426,6 +1688,8 @@ class TestTransformExecutor:
             _make_step_resolver(),
             data_flow=factory.data_flow,
             declared_input_proof={"fm_required_source": frozenset()},
+            check_coordination_latch=None,
+            stop_cause=None,
         )
         transform = FieldMapper(
             {
@@ -1492,7 +1756,14 @@ class TestTransformExecutor:
         declared_output_fields = frozenset(). The executor skips the check entirely.
         """
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         contract = _make_contract()
         transform = _make_transform(declared_output_fields=frozenset())
         transform.process.return_value = TransformResult.success(
@@ -1514,7 +1785,14 @@ class TestTransformExecutor:
         are never made when we already know the output will collide with the input.
         """
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform(
             declared_output_fields=frozenset({"value"}),
             passes_through_input=True,
@@ -1531,7 +1809,14 @@ class TestTransformExecutor:
     def test_no_collision_when_declared_fields_disjoint_from_input(self) -> None:
         """No collision raised when declared output fields don't overlap with input."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         output_contract = SchemaContract(
             mode="FLEXIBLE",
             fields=(
@@ -1564,7 +1849,14 @@ class TestTransformExecutor:
     def test_passes_pipeline_row_to_plugin(self) -> None:
         """TransformExecutor should pass PipelineRow (not dict) to transform.process()."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         contract = _make_contract()
         transform = _make_transform()
         transform.process.return_value = TransformResult.success(
@@ -1584,7 +1876,14 @@ class TestTransformExecutor:
     def test_extracts_dict_for_landscape_recording(self) -> None:
         """Landscape recording should receive plain dict, not PipelineRow."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         contract = _make_contract()
         transform = _make_transform()
         transform.process.return_value = TransformResult.success(
@@ -1605,7 +1904,14 @@ class TestTransformExecutor:
     def test_sets_ctx_contract_from_token(self) -> None:
         """TransformExecutor should set ctx.contract from token.row_data.contract."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         contract = _make_contract()
 
         captured_contract = None
@@ -1632,7 +1938,14 @@ class TestTransformExecutor:
     def test_restores_ctx_execution_metadata_after_success(self, outer_state: str | None, outer_operation: str | None) -> None:
         """Per-token execution metadata must not leak after a successful transform."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         previous_contract = _make_output_contract()
         previous_token = _make_token(data={"value": "previous"}, token_id="tok_previous", contract=previous_contract)
         input_contract = _make_contract()
@@ -1675,7 +1988,14 @@ class TestTransformExecutor:
     def test_restores_ctx_execution_metadata_after_error_result(self) -> None:
         """Per-token execution metadata must not leak after TransformResult.error."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         previous_contract = _make_output_contract()
         previous_token = _make_token(data={"value": "previous"}, token_id="tok_previous", contract=previous_contract)
         input_contract = _make_contract()
@@ -1699,7 +2019,14 @@ class TestTransformExecutor:
     def test_restores_ctx_execution_metadata_after_exception(self) -> None:
         """Per-token execution metadata must not leak when transform.process crashes."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         previous_contract = _make_output_contract()
         previous_token = _make_token(data={"value": "previous"}, token_id="tok_previous", contract=previous_contract)
         input_contract = _make_contract()
@@ -1737,7 +2064,14 @@ class TestTransformExecutor:
         that actually failed.
         """
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         token = _make_token(contract=_make_contract())
 
         def crash(row_data: Any, call_ctx: Any) -> TransformResult:
@@ -1762,7 +2096,14 @@ class TestTransformExecutor:
 
     def test_plugin_contract_violation_keeps_structured_failure_evidence(self) -> None:
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform()
         violation = PluginContractViolation("plugin rejected row")
         transform.process.side_effect = violation
@@ -1777,7 +2118,14 @@ class TestTransformExecutor:
     def test_creates_pipeline_row_from_result(self) -> None:
         """Updated token should have PipelineRow with output contract."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         input_contract = _make_contract()
         output_contract = SchemaContract(
             fields=(
@@ -1805,7 +2153,14 @@ class TestTransformExecutor:
     def test_error_preserves_original_token(self) -> None:
         """When transform returns error, token should be unchanged."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         contract = _make_contract()
         transform = _make_transform(on_error="discard")
         transform.process.return_value = TransformResult.error(
@@ -1835,7 +2190,14 @@ class TestTransformExecutor:
         so the run crashes instead.
         """
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform()
         transform._on_start_called = False  # Simulate missing lifecycle call
         token = _make_token(token_id="tok_lifecycle")
@@ -1853,7 +2215,14 @@ class TestTransformExecutor:
     def test_on_error_none_raises_orchestration_invariant_error(self) -> None:
         """on_error=None invariant: last-line defense if config layer regresses."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform(on_error=None)  # Simulate config regression
         transform.process.return_value = TransformResult.error(
             reason={"reason": "test_error"},
@@ -1868,7 +2237,14 @@ class TestTransformExecutor:
     def test_error_reason_none_raises_orchestration_invariant_error(self) -> None:
         """reason=None invariant: prevents incomplete audit records from error results."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform(on_error="discard")
         # Construct a valid error result, then corrupt it to bypass __post_init__
         # This simulates a hypothetical bug in TransformResult construction.
@@ -1885,7 +2261,14 @@ class TestTransformExecutor:
     def test_success_with_no_output_data_raises_runtime_error(self) -> None:
         """Success with no output data: prevents empty results entering audit trail."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform()
         # Construct a valid success result, then strip output to bypass __post_init__
         result = TransformResult.success(
@@ -1905,7 +2288,14 @@ class TestTransformExecutor:
     def test_success_empty_requires_pass_through_declaration(self, can_drop_rows: bool) -> None:
         """``success_empty()`` is reserved for pass-through filters only."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform(passes_through_input=False, can_drop_rows=can_drop_rows)
         transform.process.return_value = TransformResult.success_empty(success_reason={"action": "filtered"})
         token = _make_token()
@@ -2097,7 +2487,14 @@ class TestTransformExecutorTerminality:
         leaving the state OPEN.
         """
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform()
 
         # Make transform return a row that will fail hashing
@@ -2167,7 +2564,14 @@ class TestTransformExecutorTerminality:
 
         bigint = 2**60 + 12345
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform()
         if declared:
             transform.output_schema = DeclaredOutput
@@ -2199,7 +2603,14 @@ class TestTransformExecutorTerminality:
         from elspeth.core.canonical import stable_hash as real_stable_hash
 
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform()
         transform.process.return_value = TransformResult.success(
             make_row({"value": bad_value}, contract=_make_contract()), success_reason={"action": "test"}
@@ -2228,7 +2639,14 @@ class TestTransformExecutorTerminality:
         from elspeth.core.canonical import stable_hash as real_stable_hash
 
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         contract = _make_contract()
         token = _make_token(contract=contract)
         output_row = make_row({"value": "out"}, contract=contract)
@@ -2256,7 +2674,14 @@ class TestTransformExecutorTerminality:
         Now evolution happens BEFORE complete(), so the guard catches it.
         """
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform(declared_output_fields=frozenset({"new_field"}))
 
         output_contract = SchemaContract(
@@ -2292,7 +2717,14 @@ class TestTransformExecutorTerminality:
     def test_successful_transform_still_completes_normally(self) -> None:
         """Sanity: guard does not interfere with normal success path."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform()
         contract = _make_contract()
         transform.process.return_value = TransformResult.success(
@@ -2643,7 +3075,14 @@ class TestTransformExecutorBatchPath:
     def test_batch_path_invoked_for_mixin_transform(self) -> None:
         """When transform implements batch runtime protocol, accept() is called instead of process()."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         contract = _make_contract()
         transform = self._make_batch_transform()
 
@@ -2683,7 +3122,14 @@ class TestTransformExecutorBatchPath:
     def test_timed_out_batch_keeps_original_claim_context(self) -> None:
         """Late batch work retains its claim after the scheduler restores ctx."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         contract = _make_contract()
         transform = self._make_batch_transform()
         waiter = _BatchWaiterDouble(side_effect=TimeoutError("timed out"))
@@ -2709,7 +3155,14 @@ class TestTransformExecutorBatchPath:
     def test_non_batch_transform_uses_process(self) -> None:
         """A regular transform (no batch runtime protocol) uses process(), not accept()."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         contract = _make_contract()
         transform = _make_transform()
         transform.process.return_value = TransformResult.success(
@@ -2731,7 +3184,14 @@ class TestTransformExecutorBatchPath:
         from elspeth.engine.batch_adapter import SharedBatchAdapter
 
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = self._make_batch_transform(node_id="node_A")
 
         adapter1 = executor._get_batch_adapter(transform)
@@ -2745,7 +3205,14 @@ class TestTransformExecutorBatchPath:
     def test_get_batch_adapter_separate_per_node_id(self) -> None:
         """Different node_ids get different adapters."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform_a = self._make_batch_transform(node_id="node_A")
         transform_b = self._make_batch_transform(node_id="node_B")
 
@@ -2757,7 +3224,14 @@ class TestTransformExecutorBatchPath:
     def test_get_batch_adapter_raises_without_node_id(self) -> None:
         """_get_batch_adapter raises OrchestrationInvariantError if node_id is None."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = self._make_batch_transform(node_id=None)
 
         with pytest.raises(OrchestrationInvariantError, match="node_id must be set"):
@@ -2772,6 +3246,8 @@ class TestTransformExecutorBatchPath:
             _make_step_resolver(),
             max_workers=3,
             data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
         )
         transform = self._make_batch_transform(pool_size=10)
 
@@ -2785,7 +3261,14 @@ class TestTransformExecutorBatchPath:
     def test_get_batch_adapter_uses_pool_size_when_no_max_workers(self) -> None:
         """Without max_workers, adapter max_pending equals transform pool_size."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = self._make_batch_transform(pool_size=7)
 
         executor._get_batch_adapter(transform)
@@ -2800,7 +3283,14 @@ class TestTransformExecutorBatchPath:
         from elspeth.contracts.plugin_context import PluginContext
 
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         contract = _make_contract()
         transform = self._make_batch_transform()
 
@@ -2848,7 +3338,14 @@ class TestTransformExecutorBatchPath:
     def test_timeout_triggers_evict_submission(self, message: str) -> None:
         """TimeoutError from waiter.wait() calls evict_submission() on the batch runtime."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         contract = _make_contract()
         transform = self._make_batch_transform()
 
@@ -2876,7 +3373,14 @@ class TestTransformExecutorBatchPath:
     def test_eviction_failure_wraps_in_runtime_error(self) -> None:
         """If evict_submission() fails, the error is wrapped in RuntimeError."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         contract = _make_contract()
         transform = self._make_batch_transform()
 
@@ -2902,7 +3406,14 @@ class TestTransformExecutorBatchPath:
         from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
 
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = self._make_batch_transform()
         refusal = LeaseDeadlineExpiredError("completion reserve exhausted")
         _install_batch_adapter(executor, _BatchAdapterDouble(_BatchWaiterDouble(side_effect=refusal)))
@@ -2917,7 +3428,14 @@ class TestTransformExecutorBatchPath:
     def test_non_timeout_exception_does_not_evict(self) -> None:
         """Non-TimeoutError exceptions do NOT trigger eviction."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         contract = _make_contract()
         transform = self._make_batch_transform()
 
@@ -2938,7 +3456,14 @@ class TestTransformExecutorBatchPath:
     def test_batch_error_result_routes_to_error_sink(self) -> None:
         """Batch transform returning TransformResult.error() routes via on_error."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = self._make_batch_transform(on_error="discard")
 
         error_result = TransformResult.error(reason={"reason": "batch_failed"})
@@ -2960,7 +3485,14 @@ class TestTransformExecutorBatchPath:
     def test_batch_result_hashes_bind_to_input_and_output_payloads(self) -> None:
         """Batch transform hashes bind to the exact input batch and output payload."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         contract = _make_contract()
         transform = self._make_batch_transform()
         output_row = make_row({"value": "out"}, contract=contract)
@@ -3156,7 +3688,14 @@ class TestPassThroughCrossCheck:
     def test_cross_check_passes_when_output_superset_of_input(self) -> None:
         """Happy path: emitted row contract ⊇ input contract → no exception."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
 
         input_contract = _make_passthrough_contract()
         output_contract = _make_superset_contract()
@@ -3175,7 +3714,14 @@ class TestPassThroughCrossCheck:
     def test_cross_check_raises_on_dropped_field(self) -> None:
         """Emitted row missing a field present on input → PassThroughContractViolation."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
 
         input_contract = _make_passthrough_contract()
         dropping_contract = _make_dropping_contract()
@@ -3223,7 +3769,14 @@ class TestPassThroughCrossCheck:
         so runtime_observed={value} and the dropped ``extra`` is the divergence.
         """
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
 
         input_contract = _make_passthrough_contract()
         transform = _make_transform(passes_through_input=True, node_id="node_evil")
@@ -3259,7 +3812,14 @@ class TestPassThroughCrossCheck:
     def test_cross_check_crashes_when_emitted_row_contract_is_none(self) -> None:
         """Emitted row with contract=None is a framework invariant violation."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
 
         input_contract = _make_passthrough_contract()
         transform = _make_transform(passes_through_input=True)
@@ -3277,7 +3837,14 @@ class TestPassThroughCrossCheck:
     def test_cross_check_crashes_when_input_row_contract_is_none(self) -> None:
         """Input row with contract=None is a framework invariant violation."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
 
         transform = _make_transform(passes_through_input=True)
         # Process wouldn't normally get called since we crash on the input check,
@@ -3297,7 +3864,14 @@ class TestPassThroughCrossCheck:
     def test_cross_check_skipped_for_non_pass_through_transforms(self) -> None:
         """passes_through_input=False → cross-check is bypassed even on field drops."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
 
         input_contract = _make_passthrough_contract()
         dropping_contract = _make_dropping_contract()
@@ -3316,7 +3890,14 @@ class TestPassThroughCrossCheck:
     def test_cross_check_handles_empty_emission(self) -> None:
         """Transform returning no rows (filter semantics) is compatible with pass-through."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
 
         input_contract = _make_passthrough_contract()
         transform = _make_transform(
@@ -3406,6 +3987,8 @@ class TestPassThroughCrossCheck:
                 _make_span_factory(),
                 _make_step_resolver(),
                 data_flow=factory.data_flow,
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
             input_contract = _make_passthrough_contract()

@@ -202,10 +202,10 @@ async def test_a_users_cancel_that_arrives_while_a_plugin_thread_waits_for_the_s
 
 @pytest.mark.integration
 @_bounded
-async def test_a_connection_cut_at_the_commit_of_an_admitted_model_call_fails_the_run_and_admits_it_once(
+async def test_a_connection_cut_at_the_commit_of_an_admitted_model_call_leaves_the_run_and_admits_it_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The one statement that is not tried again: the attempt may be stored, so the run ends, the same in both records."""
+    """The one statement that is not tried again: the attempt may be stored, so the worker leaves the run to recovery."""
     calls = _ModelCallAdmissions(monkeypatch)
     armed = threading.Event()
     # The driver connection of each attempt written once ``armed``; the first loses its commit's reply.
@@ -231,14 +231,18 @@ async def test_a_connection_cut_at_the_commit_of_an_admitted_model_call_fails_th
                 raise sqlite3.OperationalError("disk I/O error")
 
         monkeypatch.setattr(dialect, "do_commit", commit_whose_reply_is_lost)
+        # Recovery is only asked for, so the records stay as the worker left them.
+        left: list[str] = []
+        monkeypatch.setattr(run.app.state.execution_service._early_recovery_passes, "request", left.append)
         asked_before = calls.asked
         armed.set()
         run.release.set()
         await run.until(run.thread_has_left_the_run)
-        await run.until(lambda: run.stored_terminal_events() != [])
+        await run.until(lambda: left != [])
 
         assert (len(cut), len(written_on), calls.asked - asked_before) == (1, 1, 1)
         with run.session_engine.connect() as connection:
             attempts = connection.execute(select(quota_provider_attempts_table)).all()
         assert [attempt.settled_at for attempt in attempts] == [None] * calls.asked
-        assert (run.audit_status(), run.stored_status(), run.stored_terminal_events()) == ("failed", "failed", ["failed"])
+        assert left == [run.run_id]
+        assert (run.audit_status(), run.stored_status(), run.stored_terminal_events()) == ("running", "running", [])

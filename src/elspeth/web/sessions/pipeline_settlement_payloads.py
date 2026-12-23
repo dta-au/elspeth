@@ -152,6 +152,14 @@ class PipelineDispatchEvidence(_ClosedEvidence):
     status: Literal["success"]
     arguments_hash: Hash
     result_hash: Hash
+    admission_reference: str
+
+    @field_validator("admission_reference")
+    @classmethod
+    def canonical_uuid(cls, value: str) -> str:
+        if str(UUID(value)) != value:
+            raise ValueError("noncanonical admission reference")
+        return value
 
 
 class PipelineAcceptedEvidence(_ClosedEvidence):

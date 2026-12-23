@@ -1640,7 +1640,7 @@ approvals, not invented evidence:
   "rollback_doctor_task_definition": "",
   "previous_package_version": "",
   "schema_facts": {
-    "candidate": {"session_epoch": 83, "landscape_epoch": 54, "run_web_plugin_policy_present": true},
+    "candidate": {"session_epoch": 84, "landscape_epoch": 54, "run_web_plugin_policy_present": true},
     "previous": null,
     "structural_changes": "initial_create",
     "semantics_only_changes": "none",
@@ -1670,7 +1670,7 @@ v2 records/receipts do not satisfy the current v3 contract.
 
 The controller binds the record to the manifest, image digest, exact task
 and doctor definitions, candidate and previous package/image identities,
-session epoch 83, Landscape epoch 54 and `run_web_plugin_policy` presence,
+session epoch 84, Landscape epoch 54 and `run_web_plugin_policy` presence,
 change/reset facts, decision, two distinct approvals, and expiry. It
 stores only a sanitized receipt and document hash. Reopen and revalidate the
 raw record before init-capable doctor, ordinary doctor, candidate deploy, and
@@ -2136,8 +2136,13 @@ before the web service is enabled:
 - `rds_trust_root`
 - `session_tls`
 - `landscape_tls`
+- `landscape_commit_route`
 - `session_schema`
 - `landscape_schema`
+
+`landscape_commit_route` applies the
+[commit requirements](database-maintenance.md#commit-requirements) that every run applies.
+Aurora PostgreSQL needs `synchronous_commit=on` and a connection to the writer.
 
 `session_tls` and `landscape_tls` attest only the connection that inspected
 each schema: TLS is proven on the same connection the schema probe ran over,

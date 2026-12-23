@@ -7,7 +7,7 @@ Values can contain unredacted user material and must stay off public surfaces.
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import cast
 
@@ -20,20 +20,19 @@ from elspeth.web.composer.redaction import (
     GetBlobContentArgumentsModel,
     ReadAttachmentArgumentsModel,
     SetPipelineArgumentsModel,
-    SetSourceArgumentsModel,
     SetSourceFromBlobArgumentsModel,
     SetSourceFromBlobsArgumentsModel,
-    SpliceTransformArgumentsModel,
     UpdateBlobArgumentsModel,
 )
 from elspeth.web.resource_identity import canonical_resource_uuid
 
 type _Path = tuple[str | int, ...]
+type _Supplied = JsonValue | BaseModel | Sequence[BaseModel] | Mapping[str, BaseModel]
 
 
 @dataclass(frozen=True, slots=True)
 class AdmittedArguments:
-    """Detached effective values and only the supplied paths that affect interpretation."""
+    """Detached effective values and the path of every model field the call supplied."""
 
     values: Mapping[str, FrozenResponseJSON] = field(repr=False)
     supplied_paths: tuple[_Path, ...]
@@ -46,49 +45,19 @@ class AdmittedArguments:
         return {"values": encode_response_json(self.values), "supplied_paths": encode_response_json(self.supplied_paths)}
 
 
-def _supplied_paths(model: BaseModel) -> Iterator[_Path]:
-    # These planes import the binding factories during registration.
-    from elspeth.web.composer.tools.outputs import _SetOutputArgumentsModel
-    from elspeth.web.composer.tools.transforms import _SetMetadataArgumentsModel, _UpsertNodeArgumentsModel
-
-    if isinstance(model, _SetMetadataArgumentsModel):
-        for key in sorted(model.patch.model_fields_set):
-            yield ("patch", key)
-    elif isinstance(model, (SetSourceArgumentsModel, SetSourceFromBlobArgumentsModel, SetSourceFromBlobsArgumentsModel)):
-        if "on_validation_failure" in model.model_fields_set:
-            yield ("on_validation_failure",)
-    elif isinstance(model, _SetOutputArgumentsModel):
-        if "on_write_failure" in model.model_fields_set:
-            yield ("on_write_failure",)
-    elif isinstance(model, SpliceTransformArgumentsModel):
-        if "on_error" in model.node.model_fields_set:
-            yield ("node", "on_error")
-    elif isinstance(model, _UpsertNodeArgumentsModel):
-        if model.routing_only:
-            # Supplying even a default-valued non-routing option rejects this edit.
-            keys = model.model_fields_set - {"id", "node_type", "input", "routing_only"}
-        else:
-            keys = set()
-            if model.node_type in ("transform", "aggregation", "collector"):
-                keys.update({"plugin", "options"})
-            if model.node_type in ("transform", "aggregation", "gate"):
-                keys.add("on_error")
-            keys.intersection_update(model.model_fields_set)
-        for key in sorted(keys):
-            yield (key,)
-        if model.trigger is not None:
-            for key in sorted(model.trigger.model_fields_set):
-                yield ("trigger", key)
-    elif isinstance(model, SetPipelineArgumentsModel):
-        # Pipeline sources and outputs require an explicit route in the model.
-        # Nodes conditionally require a route and outputs distinguish omitted
-        # options from an explicit empty object for the repair response.
-        for index, node in enumerate(model.nodes):
-            if node.node_type in ("transform", "aggregation") and "on_error" in node.model_fields_set:
-                yield ("nodes", index, "on_error")
-        for index, output in enumerate(model.outputs):
-            if "options" in output.model_fields_set:
-                yield ("outputs", index, "options")
+def _supplied_paths(value: _Supplied, prefix: _Path = ()) -> Iterator[_Path]:
+    """Name every supplied model field, however deep. A default that was sent differs from one that was not."""
+    if isinstance(value, BaseModel):
+        for name, item in value:
+            if name in value.model_fields_set:
+                yield (*prefix, name)
+                yield from _supplied_paths(item, (*prefix, name))
+    elif isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            yield from _supplied_paths(item, (*prefix, index))
+    elif isinstance(value, Mapping):
+        for key, item in value.items():
+            yield from _supplied_paths(item, (*prefix, key))
 
 
 def _selector(value: str) -> str:

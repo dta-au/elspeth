@@ -38,9 +38,11 @@ from datetime import datetime
 from enum import StrEnum
 from types import MappingProxyType
 from typing import Any, Final, Literal, NotRequired, Protocol, TypedDict, final
+from uuid import UUID
 
 from pydantic import JsonValue
 
+from elspeth.contracts.composer_admission import AdmittedOperation
 from elspeth.contracts.composer_result_origin import ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
 
@@ -53,6 +55,7 @@ class PipelineDispatchAuditPayload(TypedDict):
     status: str
     arguments_hash: str
     result_hash: str
+    admission_reference: str
 
 
 CanonicalValidationCode = Literal[
@@ -206,6 +209,18 @@ def public_result_variants(status: ComposerToolStatus, has_canonical: bool) -> P
     return PublicResultVariants(display if has_canonical else None, display)
 
 
+def require_staged_proposal(staged_proposal_id: str | None, status: ComposerToolStatus) -> None:
+    """Only a successful call can have staged a proposal, named by its canonical UUID."""
+    if staged_proposal_id is None:
+        return
+    try:
+        canonical = type(staged_proposal_id) is str and str(UUID(staged_proposal_id)) == staged_proposal_id
+    except ValueError:
+        canonical = False
+    if not canonical or status is not ComposerToolStatus.SUCCESS:
+        raise AuditIntegrityError("Tool invocation has an invalid staged proposal")
+
+
 class ToolArgumentErrorCategory(StrEnum):
     """Closed, value-free reason an ``ARG_ERROR`` dispatch was rejected.
 
@@ -232,6 +247,11 @@ class ToolArgumentErrorCategory(StrEnum):
     SCHEMA_BOUND          — the schema failed on a keyword no provider
                             grammar expresses (length, ``not``, ...).
     MODEL_VALIDATION      — the pydantic arguments model rejected them.
+
+    Call stage — the call itself was refused before its arguments were read:
+
+    TOOL_NOT_OFFERED   — the tool was not in the list sent with the request
+                         that this call answers.
 
     Value stage — the arguments were well-formed but not acceptable:
 
@@ -261,6 +281,7 @@ class ToolArgumentErrorCategory(StrEnum):
     RATE_CAP_PER_TERM = "rate_cap_per_term"
     SEMANTIC_RULE = "semantic_rule"
     CREDENTIAL_MATERIAL = "credential_material"
+    TOOL_NOT_OFFERED = "tool_not_offered"
 
 
 @dataclass(frozen=True, slots=True)
@@ -397,6 +418,13 @@ class ComposerToolInvocation:
         facts: a decoded call on the ``none`` dialect has
         ``strict_sent=None`` and a boolean ``wire_conformant``.
 
+    ``staged_proposal_id``
+        The proposal a successful call recorded for approval instead of
+        applying its change; ``None`` on every other call. The later commit
+        of a pipeline proposal reuses the call ID, so this field is what
+        separates the staged call from the executed one. Omitted from
+        :meth:`to_dict` when absent.
+
     Immutability and the cross-field check
     --------------------------------------
     Public fields are scalars, ``StrEnum``, or ``datetime``; the optional
@@ -434,8 +462,20 @@ class ComposerToolInvocation:
     wire_conformant: bool | None = None
     private_authoring: PrivateToolAuthoring | None = field(default=None, repr=False)
     private_failure: PrivateFailureFacts | None = field(default=None, repr=False)
+    admission: AdmittedOperation | None = None
+    staged_proposal_id: str | None = None
 
     def __post_init__(self) -> None:
+        require_staged_proposal(self.staged_proposal_id, self.status)
+        if self.admission is not None:
+            if type(self.admission) is not AdmittedOperation:
+                raise TypeError("invocation admission must be an owned operation")
+            if (
+                self.admission.tool_name != self.tool_name
+                or type(self.version_before) is not int
+                or self.admission.scope.version != self.version_before
+            ):
+                raise ValueError("invocation admission names another tool or revision")
         if self.private_failure is not None and type(self.private_failure) is not PrivateFailureFacts:
             raise TypeError("invocation private failure facts must be owned")
         if self.private_authoring is not None:
@@ -473,6 +513,7 @@ class ComposerToolInvocation:
         raw = asdict(self)
         del raw["private_authoring"]
         del raw["private_failure"]
+        del raw["admission"]
         raw["status"] = self.status.value
         raw["error_category"] = self.error_category.value if self.error_category is not None else None
         raw["started_at"] = self.started_at.isoformat()
@@ -480,6 +521,8 @@ class ComposerToolInvocation:
         if self.authority_arguments_canonical is None and self.authority_arguments_hash is None:
             del raw["authority_arguments_canonical"]
             del raw["authority_arguments_hash"]
+        if self.staged_proposal_id is None:
+            del raw["staged_proposal_id"]
         return raw
 
 

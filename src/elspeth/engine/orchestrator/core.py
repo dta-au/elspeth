@@ -33,10 +33,12 @@ from typing import TYPE_CHECKING, Any
 
 from elspeth.contracts import hashing
 from elspeth.contracts.call_governance import LLMCallGovernance
+from elspeth.contracts.coordination import StoreUnansweredPolicy
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import OrchestrationInvariantError
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.sink_effects import SinkEffectInputKind
+from elspeth.core.landscape.unanswered import watch_engine_errors
 from elspeth.engine.orchestrator.bootstrap import prepare_for_run as prepare_for_run
 from elspeth.engine.orchestrator.ceremony import RunCeremony
 from elspeth.engine.orchestrator.checkpointing import CheckpointCoordinator
@@ -54,6 +56,7 @@ from elspeth.engine.orchestrator.run_state import (
 )
 from elspeth.engine.orchestrator.sink_flush import SinkFlushCoordinator
 from elspeth.engine.orchestrator.source_iteration import SourceIterationDriver
+from elspeth.engine.orchestrator.source_lifecycle_recorder import SourceReadProgress
 from elspeth.engine.spans import SpanFactory
 
 if TYPE_CHECKING:
@@ -66,7 +69,7 @@ if TYPE_CHECKING:
     from elspeth.contracts.audit_export import AuditExportContentStore, AuditExportContentStoreResolver
     from elspeth.contracts.call_mode import CallModeSession
     from elspeth.contracts.config.runtime import RuntimeCheckpointConfig, RuntimeConcurrencyConfig
-    from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
+    from elspeth.contracts.coordination import CoordinationToken, StopCause, WorkerMembershipToken
     from elspeth.contracts.payload_admission import AuditOnlyAdmission, RunPayloadAdmission
     from elspeth.contracts.payload_identity import PayloadAssociation, PayloadBinding
     from elspeth.contracts.payload_policy import RunPayloadPolicy
@@ -145,7 +148,12 @@ class Orchestrator:
         self._telemetry = telemetry_manager  # Optional, disabled by default
         self._ceremony = RunCeremony(events=self._events, telemetry=self._telemetry)
         self._checkpoints = CheckpointCoordinator(checkpoint_manager=checkpoint_manager, checkpoint_config=checkpoint_config)
-        self._source_driver = SourceIterationDriver(events=self._events, span_factory=self._span_factory, ceremony=self._ceremony)
+        # What this process has recorded about each source's reading, kept for
+        # the ending that cannot ask the audit database (unanswered_ending.py).
+        self._source_progress = SourceReadProgress()
+        self._source_driver = SourceIterationDriver(
+            events=self._events, span_factory=self._span_factory, ceremony=self._ceremony, source_progress=self._source_progress
+        )
         self._processor_factory = ProcessorFactory(
             span_factory=self._span_factory,
             clock=self._clock,
@@ -199,6 +207,7 @@ class Orchestrator:
             checkpoints=self._checkpoints,
             span_factory=self._span_factory,
             canonical_version=self._canonical_version,
+            source_progress=self._source_progress,
         )
         self._join_admission = JoinAdmissionService(db=self._db, rate_limit_policy=rate_limit_policy)
 
@@ -264,11 +273,13 @@ class Orchestrator:
         web_plugin_policy_evidence: WebPluginPolicyEvidence | None = None,
         run_prompt_inputs: tuple[RunPromptInputEvidence, ...] = (),
         check_coordination_latch: Callable[[], None] | None = None,
+        stop_cause: Callable[[], StopCause] | None = None,
         pre_effect_guard: Callable[[], None] | None = None,
         run_start_permit: RunStartPermitBinding | None = None,
         payload_admission: RunPayloadAdmission | AuditOnlyAdmission | None = None,
         payload_associations: tuple[PayloadAssociation, ...] = (),
         payload_context: RunPayloadContext | None = None,
+        store_unanswered: StoreUnansweredPolicy = StoreUnansweredPolicy.FAIL,
     ) -> RunResult:
         """Execute a pipeline run.
 
@@ -307,6 +318,18 @@ class Orchestrator:
                 Landscape authority and before plugin effects.
             check_coordination_latch: Revalidates caller ownership at execution
                 admission points throughout the run.
+            stop_cause: Names the cause of the stop in hand, for a caller that
+                sets ``shutdown_event`` for more than one reason (see
+                ``StopCause``). The engine asks it only after it has seen the
+                event set. Without it every stop is a user's stop.
+            store_unanswered: What this leader does when the audit database
+                gives no answer. ``FAIL`` (the default) records the run as
+                failed, as any other error does. ``LEAVE`` records nothing and
+                gives up the seat, so the run stays RUNNING for a successor
+                that the caller provides; it applies only once every source
+                has been read to its end, and a run that is still reading is
+                recorded as failed. Pass ``LEAVE`` only if you continue your
+                own runs.
 
         Raises:
             OrchestrationInvariantError: If graph or payload_store is not provided
@@ -324,6 +347,8 @@ class Orchestrator:
             runtime_bindings=config.sink_effect_bindings,
             run_mode=runtime_mode.mode,
         )
+        if store_unanswered is StoreUnansweredPolicy.LEAVE:
+            watch_engine_errors(self._db.engine)
         return self._run_lifecycle.run(
             config,
             graph,
@@ -345,11 +370,13 @@ class Orchestrator:
             web_plugin_policy_evidence=web_plugin_policy_evidence,
             run_prompt_inputs=run_prompt_inputs,
             check_coordination_latch=check_coordination_latch,
+            stop_cause=stop_cause,
             pre_effect_guard=pre_effect_guard,
             run_start_permit=run_start_permit,
             payload_admission=payload_admission,
             payload_associations=payload_associations,
             payload_context=payload_context,
+            store_unanswered=store_unanswered,
             # Bound AT CALL TIME (not construction) so monkeypatch.setattr on
             # the class and patch.object on this instance keep intercepting.
             initialize_database_phase=self._initialize_database_phase,
@@ -380,6 +407,7 @@ class Orchestrator:
         shutdown_event: threading.Event,
         coordination_token: CoordinationToken,
         check_coordination_latch: Callable[[], None] | None = None,
+        stop_cause: Callable[[], StopCause] | None = None,
         before_plugin_effects: Callable[[], RecorderFactory | None] | None = None,
     ) -> RunResult:
         """Run-body delegator (test seam — see LeaderDrainCoordinator).
@@ -400,6 +428,7 @@ class Orchestrator:
                 shutdown_event=shutdown_event,
                 coordination_token=coordination_token,
                 check_coordination_latch=check_coordination_latch,
+                stop_cause=stop_cause,
                 before_plugin_effects=before_plugin_effects,
                 register_graph_nodes_and_edges=self._register_graph_nodes_and_edges,
             )
@@ -418,6 +447,9 @@ class Orchestrator:
         shutdown_event: threading.Event | None = None,
         pre_effect_guard: Callable[[], None] | None = None,
         check_coordination_latch: Callable[[], None] | None = None,
+        stop_cause: Callable[[], StopCause] | None = None,
+        resumed_by_admitting_service: bool = False,
+        store_unanswered: StoreUnansweredPolicy = StoreUnansweredPolicy.FAIL,
     ) -> RunResult:
         """Resume a failed run from a checkpoint.
 
@@ -429,6 +461,15 @@ class Orchestrator:
         repair writes. ``check_coordination_latch`` checks caller authority
         throughout processing. Refusal releases the seat without declaring
         the pipeline failed.
+
+        ``resumed_by_admitting_service`` is passed as True only by the service
+        that admitted the run with a start permit. Without it, a resume of
+        such a run that is still RUNNING is refused: the service continues
+        that run by itself, and ``elspeth abandon`` ends it first for anyone else.
+
+        ``stop_cause`` names the cause of the stop in hand, and
+        ``store_unanswered`` says what this leader does when the audit
+        database gives no answer: see ``run``.
         """
         runtime_mode = resolve_runtime_run_mode(config, settings)
         if runtime_mode.mode is not RunMode.LIVE:
@@ -441,6 +482,8 @@ class Orchestrator:
             runtime_bindings=config.sink_effect_bindings,
             run_mode=runtime_mode.mode,
         )
+        if store_unanswered is StoreUnansweredPolicy.LEAVE:
+            watch_engine_errors(self._db.engine)
         return self._resume_coordinator.resume(
             resume_point,
             config,
@@ -451,6 +494,9 @@ class Orchestrator:
             shutdown_event=shutdown_event,
             pre_effect_guard=pre_effect_guard,
             check_coordination_latch=check_coordination_latch,
+            stop_cause=stop_cause,
+            resumed_by_admitting_service=resumed_by_admitting_service,
+            store_unanswered=store_unanswered,
         )
 
     def join_run(

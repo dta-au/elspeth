@@ -5280,6 +5280,7 @@ class ExecutionServiceImpl:
                         shutdown_event=shutdown_event,
                         pre_effect_guard=session_operation_lease.guard_running_pipeline,
                         check_coordination_latch=partial(self._check_run_may_go_on, run_id, session_operation_lease),
+                        resumed_by_admitting_service=True,
                     )
                 else:
                     handed_to_engine = True

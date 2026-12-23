@@ -89,7 +89,7 @@ def test_payload_identity_refusal_precedes_takeover(tmp_path: Path, mismatch: st
         supplied = MockPayloadStore() if mismatch == "ephemeral" else FilesystemPayloadStore(tmp_path / "other")
         before = _image(db)
         with pytest.raises(PayloadBindingError if mismatch == "wrong-root" else PayloadAdmissionError):
-            coordinator.reconstruct_resume_state(point, supplied)
+            coordinator.reconstruct_resume_state(point, supplied, check_coordination_latch=None)
         assert _image(db) == before
         if isinstance(supplied, FilesystemPayloadStore):
             assert list(supplied.base_path.iterdir()) == []
@@ -110,12 +110,14 @@ def test_checkpoint_resume_requires_an_executing_permit(tmp_path: Path, executin
         if not executing:
             before = _image(db)
             with pytest.raises(PayloadAdmissionError, match="executable run"):
-                coordinator.reconstruct_resume_state(point, store)
+                coordinator.reconstruct_resume_state(point, store, check_coordination_latch=None)
             assert _image(db) == before
             return
         plan = PayloadDependencyPlan.from_graph(ExecutionGraph())
         policy = RunPayloadPolicy.for_storage(shared=True)
-        state = coordinator.reconstruct_resume_state(point, store, payload_dependencies=plan, payload_policy=policy)
+        state = coordinator.reconstruct_resume_state(
+            point, store, payload_dependencies=plan, payload_policy=policy, check_coordination_latch=None
+        )
         token = state.coordination_token
         assert token is not None
         try:
@@ -139,7 +141,7 @@ def test_resume_rebinds_the_generation_and_invalidates_displaced_claims(tmp_path
                 claim_on(conn, original.binding, original.authority, attempt_id=attempt_id, members=(ClaimRequest("d" * 64, True),))
         point = _interrupt(db, manager, "resume")
         coordinator = Orchestrator(db, checkpoint_manager=manager)._resume_coordinator
-        state = coordinator.reconstruct_resume_state(point, FilesystemPayloadStore(original.binding.root))
+        state = coordinator.reconstruct_resume_state(point, FilesystemPayloadStore(original.binding.root), check_coordination_latch=None)
         token = state.coordination_token
         assert token is not None and token.leader_epoch == 2
         try:

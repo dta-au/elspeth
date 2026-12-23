@@ -286,7 +286,9 @@ def executor(factory: RecorderFactory) -> TransformExecutor:
     """Create TransformExecutor for testing."""
     spans = SpanFactory()
     step_resolver = lambda node_id: 0  # noqa: E731
-    return TransformExecutor(factory.execution, spans, step_resolver, data_flow=factory.data_flow)
+    return TransformExecutor(
+        factory.execution, spans, step_resolver, data_flow=factory.data_flow, check_coordination_latch=None, stop_cause=None
+    )
 
 
 @pytest.fixture

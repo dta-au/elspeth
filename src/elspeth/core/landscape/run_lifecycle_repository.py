@@ -69,7 +69,6 @@ from elspeth.core.landscape.run_coordination_repository import (
 )
 from elspeth.core.landscape.run_start_admission import RunStartAdmissionRepository, RunStartAdmissionState
 from elspeth.core.landscape.schema import (
-    SOURCE_COMPLETE_LIFECYCLE_STATES,
     RunSourceLifecycleState,
     calls_table,
     checkpoints_table,
@@ -90,6 +89,7 @@ from elspeth.core.landscape.schema import (
     token_work_items_table,
     tokens_table,
 )
+from elspeth.core.landscape.source_lifecycle import incomplete_sources as _incomplete_sources
 from elspeth.core.payload_ledger.admission import admit_run_on, matches_admission_on, run_header_publication_keys
 from elspeth.core.payload_ledger.durability import durable_transaction
 from elspeth.core.payload_ledger.publication import matches_publication_on, prepare_receipt, publish_staging_on
@@ -1221,11 +1221,7 @@ class RunLifecycleRepository:
         source_states = conn.execute(
             select(run_sources_table.c.source_name, run_sources_table.c.lifecycle_state).where(run_sources_table.c.run_id == run_id)
         ).fetchall()
-        incomplete_sources = {
-            str(row.source_name): str(row.lifecycle_state)
-            for row in source_states
-            if str(row.lifecycle_state) not in SOURCE_COMPLETE_LIFECYCLE_STATES
-        }
+        incomplete_sources = _incomplete_sources({str(row.source_name): str(row.lifecycle_state) for row in source_states})
         checkpoint = select(checkpoints_table.c.checkpoint_id).where(checkpoints_table.c.run_id == run_id).exists()
         mode, checkpoint_exists = conn.execute(select(runs_table.c.run_mode, checkpoint).where(runs_table.c.run_id == run_id)).one()
         non_resumable_arms: list[str] = []

@@ -16,6 +16,7 @@ from elspeth.contracts import (
     TransformResult,
 )
 from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.coordination import StopCause
 from elspeth.contracts.declaration_contracts import (
     AggregateDeclarationContractViolation,
     DeclarationContractViolation,
@@ -59,7 +60,14 @@ from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.execution_repository import ExecutionRepository
 from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
 from elspeth.engine._error_hash import compute_error_hash
-from elspeth.engine.admission import AdmissionPermit, WorkAdmissionRefused, admit_work
+from elspeth.engine.admission import (
+    AdmissionPermit,
+    WorkAdmissionRefused,
+    admit_work,
+    confirm_user_stop,
+    hand_back_on_host_stop,
+    shutdown_requested,
+)
 from elspeth.engine.executors.declaration_dispatch import (
     run_post_emission_checks,
     run_pre_emission_checks,
@@ -230,6 +238,9 @@ class TransformExecutor:
         before_terminal_audit: Callable[[], None] | None = None,
         declared_input_proof: Mapping[NodeID, frozenset[str]] = MappingProxyType({}),
         member_loss_specs: Callable[[TokenInfo, str], tuple[GroupLossSpec, ...]] = _no_bound_member,
+        *,
+        check_coordination_latch: Callable[[], None] | None,
+        stop_cause: Callable[[], StopCause] | None,
     ) -> None:
         """Initialize executor.
 
@@ -254,6 +265,12 @@ class TransformExecutor:
                 outcome this executor records itself
                 (``RowProcessor.member_loss_specs``). The default serves
                 executors whose tokens belong to no group and refuses any other.
+            check_coordination_latch: The caller's authority check, asked when
+                a stop is in hand and before it refuses a transform
+                (``engine.admission.confirm_user_stop``).
+            stop_cause: Names the cause of a stop in hand
+                (``contracts.coordination.StopCause``); None for a run
+                whose stops are all its user's.
         """
         self._execution = execution
         self._data_flow = data_flow
@@ -263,6 +280,8 @@ class TransformExecutor:
         self._error_edge_ids = error_edge_ids or {}
         self._before_terminal_audit = before_terminal_audit
         self._member_loss_specs = member_loss_specs
+        self._check_coordination_latch = check_coordination_latch
+        self._stop_cause = stop_cause
         # Adapter storage keyed by node_id — one SharedBatchAdapter per
         # row-pipelined batch transform, owned by the executor (not monkey-patched
         # onto the transform instance).
@@ -880,6 +899,10 @@ class TransformExecutor:
         """
         permit = admit_work(ctx.shutdown_event)
         if permit is None:
+            # This refusal can decide the row. A caller that lost its
+            # authority raises the same signal as a user's stop, so the
+            # latch says which it is first.
+            confirm_user_stop(self._check_coordination_latch)
             raise WorkAdmissionRefused("shutdown requested before transform admission")
         if transform.node_id is None:
             raise OrchestrationInvariantError(f"Transform '{transform.name}' executed without node_id - orchestrator bug")
@@ -1000,6 +1023,14 @@ class TransformExecutor:
                     raise
 
                 self._verify_ownership_before_terminal_audit()
+                if result.status == "error" and shutdown_requested(ctx.shutdown_event):
+                    # A plugin that sees the stop while it waits returns it as
+                    # an error result. This row's error is about to be
+                    # recorded, and a lost authority is never a row error.
+                    # Nor is a host's stop: the attempt ends here, as failed,
+                    # and the row stays undecided.
+                    confirm_user_stop(self._check_coordination_latch)
+                    hand_back_on_host_stop(ctx.shutdown_event, stop_cause=self._stop_cause)
 
                 # -- Post-processing (GUARDED by NodeStateGuard) --
                 # If any of the following steps raise before guard.complete() is

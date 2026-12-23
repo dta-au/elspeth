@@ -54,6 +54,8 @@ def _make_processor() -> RowProcessor:
         traversal=traversal,
         scheduler=setup.factory.scheduler,
         coordination_token=setup.coordination_token,
+        check_coordination_latch=None,
+        stop_cause=None,
     )
 
 

@@ -28,6 +28,7 @@ from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer.pipeline_custody import prompt_call_arguments_hash
 from elspeth.web.composer.prompts import build_system_prompt
 from elspeth.web.composer.redaction import MANIFEST
+from elspeth.web.composer.tool_admission import admit_intercepted
 from elspeth.web.composer.tools._common import _validate_mutation_arguments
 from elspeth.web.composer.tools._dispatch import get_tool_definitions, require_schema_valid_arguments
 from elspeth.web.composer.tools._registry import _REGISTERED_TOOLS
@@ -446,7 +447,7 @@ def _advisor_admission_handler() -> FunctionType:
     assert isinstance(call.func, ast.Attribute)
     if (
         ast.unparse(call.func.value) != "ctx.advisor_checkpoint"
-        or call.keywords
+        or [ast.unparse(keyword) for keyword in call.keywords] != ["admission=capture"]
         or len(call.args) != 1
         or not _input_expression(call.args[0], "arguments")
     ):
@@ -835,6 +836,9 @@ def _reads_for_handler(
             if target is require_schema_valid_arguments:
                 # The closed-root S gate validates the whole input against the
                 # flat schema and raises; it extracts no field for use.
+                return None
+            if target is admit_intercepted:
+                # Admission records a digest of the validated model and exposes no field.
                 return None
             if target is _custody_arguments:
                 # Raw-path custody copies establish no fields either.

@@ -423,6 +423,7 @@ def test_resume_calls_prepare_for_run() -> None:
     from typing import Never
 
     from elspeth.contracts import Checkpoint, ResumePoint
+    from elspeth.contracts.coordination import StoreUnansweredPolicy
     from elspeth.contracts.payload_policy import RunPayloadPolicy
     from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
     from elspeth.engine.orchestrator import PipelineConfig
@@ -453,6 +454,9 @@ def test_resume_calls_prepare_for_run() -> None:
         payload_policy: RunPayloadPolicy | None = None,
         pre_effect_guard: Callable[[], None] | None = None,
         on_resume_point_refreshed: Callable[[ResumePoint], None] | None = None,
+        resumed_by_admitting_service: bool = False,
+        check_coordination_latch: Callable[[], None] | None,
+        store_unanswered: StoreUnansweredPolicy = StoreUnansweredPolicy.FAIL,
     ) -> Never:
         assert calls == ["prepare_for_run"], (
             "Orchestrator.resume() must invoke prepare_for_run() before reconstructing resume state (ADR-010 §Decision 3)"

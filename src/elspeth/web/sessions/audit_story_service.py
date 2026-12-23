@@ -8,6 +8,7 @@ from elspeth.core.canonical import stable_hash
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import nodes_table, rows_table, runs_table
 from elspeth.web.sessions.audit_story_models import RunAuditStoryResponse
+from elspeth.web.sessions.time_normalization import restore_utc
 
 
 class AuditStoryIntegrityError(RuntimeError):
@@ -83,7 +84,7 @@ class AuditStoryService:
             session_id=session_id,
             llm_call_count=run.llm_call_count,
             source_data_hash=source_data_hash,
-            started_at=run.started_at,
+            started_at=restore_utc(run.started_at),
             plugin_versions={row.plugin_name: row.plugin_version for row in node_rows},
             seeded_from_cache=seeded_from_cache,
             cache_key=run.cache_key,

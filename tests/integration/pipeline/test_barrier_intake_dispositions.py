@@ -1106,6 +1106,7 @@ class TestBranchLossReplay:
             pending_tokens={},
             coalesce_executor=executor_b,
             coalesce_node_map={MERGE: COALESCE_NODE},
+            check_coordination_latch=None,
         )
 
         # Same disposition as the no-crash run: held branch a FAILED out.

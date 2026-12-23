@@ -211,6 +211,7 @@ def test_search_cancellation_preserves_one_attempt_shutdown(stage: str) -> None:
             manager.execute_with_retry(
                 lambda: transform.process(make_pipeline_row({"question": "q"}), ctx),
                 is_retryable=lambda exc: isinstance(exc, RetrievalError) and exc.retryable,
+                check_coordination_latch=None,
             )
     limiter.acquire.assert_called_once()
     recorder.record_call.assert_called_once()

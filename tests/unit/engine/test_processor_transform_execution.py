@@ -17,6 +17,7 @@ from unittest.mock import Mock, create_autospec, patch
 import pytest
 
 from elspeth.contracts import NodeType, RowResult, TokenInfo, TransformResult
+from elspeth.contracts.coordination import StopCause
 from elspeth.contracts.enums import FrameKind, NodeStateStatus, RoutingMode, RunStatus, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import (
     AuditIntegrityError,
@@ -41,14 +42,14 @@ from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_ledger.inspection import DiagnosticPayloadStore
-from elspeth.engine.admission import work_was_prevented
+from elspeth.engine.admission import StartedWorkHandedBack, WorkAdmissionRefused, work_was_prevented
 from elspeth.engine.coalesce_executor import CoalesceExecutor
 from elspeth.engine.executors.state_guard import stamp_node_state_id
 from elspeth.engine.orchestrator.ports import TelemetryManagerProtocol
 from elspeth.engine.processor import RowProcessor, _TransformTerminal
 from elspeth.engine.retry import RetryManager
 from elspeth.engine.row_union_executor import RowUnionExecutor, RowUnionOutcome
-from elspeth.engine.scheduler_drain import ClaimProgress
+from elspeth.engine.scheduler_drain import ClaimProgress, UnstartedWorkInterrupted
 from elspeth.plugins.infrastructure.clients.llm import LLMClientError
 from elspeth.testing import make_row, make_token_info
 from tests.fixtures.factories import make_context
@@ -2182,3 +2183,82 @@ def test_single_rejections_survive_a_different_final_failure(last_error: Excepti
     _assert_recorded_rejections(result, [{"call_id": "first", "reason": "json_parse_failed"}])
     if isinstance(last_error, CapacityError):
         assert result.reason["attempts"] == 2
+
+
+class TestAHostsStopWithoutARetryManager:
+    """A processor that is built directly has no retry manager; a host's stop hands its row back there too."""
+
+    @staticmethod
+    def _stopped(cause: StopCause | None) -> tuple[RowProcessor, PluginContext]:
+        _, factory = _make_factory()
+        processor = _make_processor(factory, retry_manager=None, stop_cause=None if cause is None else lambda: cause)
+        ctx = make_context()
+        ctx.shutdown_event = threading.Event()
+        return processor, ctx
+
+    @staticmethod
+    def _the_stop_arrives_then(ctx: PluginContext, error: Exception) -> Any:
+        """The call is out when the stop is set, and ends with ``error``."""
+
+        def call(**_arguments: Any) -> Any:
+            assert ctx.shutdown_event is not None
+            ctx.shutdown_event.set()
+            raise error
+
+        return call
+
+    @pytest.mark.parametrize("claim_progress", [ClaimProgress.STARTED, ClaimProgress.UNSTARTED])
+    def test_a_stop_seen_inside_the_call_hands_the_row_back(self, claim_progress: ClaimProgress) -> None:
+        processor, ctx = self._stopped(StopCause.HOST)
+        gave_up = InterruptedError("stop seen while the call was waiting")
+        stamp_node_state_id(gave_up, "state-attempt-0")
+
+        with (
+            patch.object(processor._transform_executor, "execute_transform", side_effect=self._the_stop_arrives_then(ctx, gave_up)),
+            pytest.raises(StartedWorkHandedBack),
+        ):
+            processor._execute_transform_with_retry(
+                transform=_make_mock_transform(node_id="t1", on_error="discard"),
+                token=make_token_info(data={"value": 42}),
+                ctx=ctx,
+                attempt_offset=0,
+                claim_progress=claim_progress,
+            )
+
+    def test_a_claim_that_never_began_is_still_handed_back_as_unstarted(self) -> None:
+        processor, ctx = self._stopped(StopCause.HOST)
+
+        with (
+            patch.object(
+                processor._transform_executor,
+                "execute_transform",
+                side_effect=self._the_stop_arrives_then(ctx, WorkAdmissionRefused("not admitted")),
+            ),
+            pytest.raises(UnstartedWorkInterrupted),
+        ):
+            processor._execute_transform_with_retry(
+                transform=_make_mock_transform(node_id="t1", on_error="discard"),
+                token=make_token_info(data={"value": 42}),
+                ctx=ctx,
+                attempt_offset=0,
+                claim_progress=ClaimProgress.UNSTARTED,
+            )
+
+    @pytest.mark.parametrize("cause", [StopCause.USER, None])
+    def test_a_users_stop_at_the_same_place_still_fails_the_row(self, cause: StopCause | None) -> None:
+        processor, ctx = self._stopped(cause)
+
+        gave_up = InterruptedError("stop seen while the call was waiting")
+        with patch.object(processor._transform_executor, "execute_transform", side_effect=self._the_stop_arrives_then(ctx, gave_up)):
+            result, _token, error_sink = processor._execute_transform_with_retry(
+                transform=_make_mock_transform(node_id="t1", on_error="discard"),
+                token=make_token_info(data={"value": 42}),
+                ctx=ctx,
+                attempt_offset=0,
+                claim_progress=ClaimProgress.STARTED,
+            )
+
+        assert result.status == "error"
+        assert result.reason is not None
+        assert result.reason["reason"] == "cancelled_after_partial_work"
+        assert error_sink == "discard"

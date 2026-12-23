@@ -4,6 +4,8 @@
 Tests that CLI resume properly uses the polymorphic sink resume capability
 instead of blindly injecting mode=append into all sinks.
 
+A resumed sink keeps its configured mode and collision policy.
+
 BUG-CLI-02 FIX: The old code injected mode=append into sink options before
 instantiation. This crashed for sinks that don't have a 'mode' field
 (DatabaseSink, AzureBlobSink). The fix uses sink.supports_resume and
@@ -23,8 +25,7 @@ class TestCLIResumeCallsConfigureForResume:
     """Tests that CLI resume properly calls configure_for_resume on sinks."""
 
     def test_resume_calls_configure_for_resume_on_resumable_sinks(self):
-        """Resume should call configure_for_resume on each sink."""
-        # Create sink and verify configure_for_resume changes mode
+        """configure_for_resume leaves a write-mode sink in write mode."""
         sink = inject_write_failure(
             CSVSink(
                 {
@@ -40,7 +41,8 @@ class TestCLIResumeCallsConfigureForResume:
 
         sink.configure_for_resume()
 
-        assert sink._mode == "append"
+        assert sink._mode == "write"
+        assert sink._collision_policy is None
 
     def test_non_resumable_sink_detected(self):
         """Non-resumable sinks should be detectable before resume."""
@@ -76,9 +78,10 @@ class TestCLIResumeCallsConfigureForResume:
 
         sink.configure_for_resume()
 
-        assert sink._mode == "append"
+        assert sink._mode == "write"
+        assert sink._collision_policy is None
 
-    def test_text_sink_is_resumable_and_switches_to_append(self, tmp_path):
+    def test_text_sink_is_resumable_and_keeps_its_mode(self, tmp_path):
         sink = inject_write_failure(
             TextSink(
                 {
@@ -92,8 +95,8 @@ class TestCLIResumeCallsConfigureForResume:
         assert sink.supports_resume is True
         assert sink._mode == "write"
         sink.configure_for_resume()
-        assert sink._mode == "append"
-        assert sink._collision_policy == "append_or_create"
+        assert sink._mode == "write"
+        assert sink._collision_policy is None
 
 
 class TestDatabaseSinkResumeCapability:
@@ -149,7 +152,7 @@ class TestCSVSinkResumeCapability:
         assert sink.supports_resume is True
 
     def test_csv_sink_configure_for_resume(self):
-        """configure_for_resume should switch mode to append."""
+        """configure_for_resume keeps the configured mode."""
         sink = inject_write_failure(
             CSVSink(
                 {
@@ -164,7 +167,8 @@ class TestCSVSinkResumeCapability:
 
         sink.configure_for_resume()
 
-        assert sink._mode == "append"
+        assert sink._mode == "write"
+        assert sink._collision_policy is None
 
 
 class TestJSONSinkResumeCapability:
@@ -216,7 +220,7 @@ class TestJSONSinkResumeCapability:
         assert "JSON array format rewrites" in str(exc_info.value)
 
     def test_jsonl_configure_for_resume(self):
-        """configure_for_resume should switch JSONL mode to append."""
+        """configure_for_resume keeps the configured JSONL mode."""
         sink = inject_write_failure(
             JSONSink(
                 {
@@ -232,7 +236,8 @@ class TestJSONSinkResumeCapability:
 
         sink.configure_for_resume()
 
-        assert sink._mode == "append"
+        assert sink._mode == "write"
+        assert sink._collision_policy is None
 
     def test_json_format_autodetected_from_extension(self):
         """Format should be autodetected from file extension."""

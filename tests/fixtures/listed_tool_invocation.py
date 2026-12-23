@@ -12,13 +12,14 @@ from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
 from elspeth.contracts.composer_result_origin import ToolResultVariant
 from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationFence, SessionOperationKind
-from elspeth.web.composer.audit import begin_dispatch, finish_arg_error, finish_cancelled, finish_success
+from elspeth.web.composer.audit import finish_arg_error, finish_cancelled, finish_success
 from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.state import CompositionState, PipelineMetadata, ValidationSummary
 from elspeth.web.composer.tools import ToolResult
 from elspeth.web.composer.visible_tool_event import VisibleToolEvent
 from elspeth.web.sessions.protocol import ChatMessageRecord
 from elspeth.web.sessions.routes._helpers import _message_response
+from tests.helpers.tool_calls import begin_dispatch
 
 
 def completed_result(version: int, *, success: bool = True) -> dict[str, Any]:

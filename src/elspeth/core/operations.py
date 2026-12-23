@@ -218,6 +218,10 @@ def track_operation(
             # exception — audit corruption is categorically worse than any
             # operation-level error.
             if isinstance(db_error, contract_errors.TIER_1_ERRORS):
+                # Its own cause says why the record could not be written, and
+                # stays. The operation's error is in its context either way.
+                if db_error.__cause__ is not None:
+                    raise
                 raise db_error from original_exception
             # If there was an original exception, let it propagate (DB error is logged).
             # If the operation succeeded but audit failed, we MUST raise the DB error.

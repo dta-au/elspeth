@@ -10,10 +10,10 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import ColumnElement, Connection, RowMapping, Select, and_, exists, literal, or_, select, tuple_
+from sqlalchemy import ColumnElement, Connection, FromClause, RowMapping, Select, and_, exists, func, literal, or_, select, tuple_
 
 from elspeth.contracts import ReproducibilityGrade, RunStatus
 from elspeth.contracts.payload_identity import PayloadBinding, PayloadHolderKind, PayloadLedgerError, PayloadRunMode
@@ -42,6 +42,7 @@ from elspeth.core.landscape.schema import payload_retirements_table as retiremen
 from elspeth.core.landscape.schema import payload_topology_table as topology
 from elspeth.core.landscape.schema import payload_work_table as work
 from elspeth.core.payload_ledger.binding import PayloadBindingError, recheck_payload_binding
+from elspeth.core.payload_ledger.live_holders import CLOCK_MARGIN_SECONDS, oldest_live_start_on
 from elspeth.core.payload_ledger.protection import (
     PayloadProtectionError,
     ProtectionState,
@@ -127,10 +128,48 @@ class ClosurePlan:
         return WorkCursor(self.created_at, self.work_id)
 
 
-def _eligible(namespace: str, cutoff: datetime) -> Select[Any]:
+def _owned() -> FromClause:
+    """Each retirement with its exact holder generation, and that holder's run or grant."""
+    r, h, run, g = retirements.c, holders.c, runs_table.c, grants.c
+    return (
+        retirements.join(
+            holders, and_(h.namespace == r.namespace, h.kind == r.kind, h.holder_id == r.holder_id, h.generation == r.generation)
+        )
+        .outerjoin(runs_table, and_(h.kind == PayloadHolderKind.RUN, run.run_id == h.holder_id, run.payload_generation == h.generation))
+        .outerjoin(grants, and_(g.namespace == h.namespace, g.kind == h.kind, g.holder_id == h.holder_id, g.generation == h.generation))
+    )
+
+
+def _settled_before_on(conn: Connection, namespace: str) -> datetime | None:
+    """Before when a holder without a retention period must have given up to be decided now, or None if none is live.
+
+    A live run can hold content that it stored before the digest had a row and has not recorded yet.
+    No row shows that. A holder that registers and gives up the same content meanwhile has no retention
+    period, so its retirement alone would let purge take the file. Only a run that started before that
+    holder gave up can be in that position, because a later install finds the row and registers at once.
+    So the time to compare is the holder's, not that of the receipt which purge writes when it finds it.
+    """
+    start = oldest_live_start_on(conn, namespace, read_landscape_decision_time(conn))
+    return None if start is None else start - timedelta(seconds=CLOCK_MARGIN_SECONDS)
+
+
+def _held_back(conn: Connection, namespace: str, key: str, version: int) -> bool:
+    """Whether a live run can still hold this content without a record. See ``_settled_before_on``."""
+    r = retirements.c
+    latest = conn.scalar(
+        select(func.max(holders.c.retired_at))
+        .select_from(_owned())
+        .where(r.namespace == namespace, r.sha256 == key, r.incarnation == version, retired_holder_predicate())
+    )
+    if latest is None:
+        return False
+    before = _settled_before_on(conn, namespace)
+    return before is not None and _utc(latest) >= _utc(before)
+
+
+def _eligible(namespace: str, cutoff: datetime, settled_before: datetime | None = None) -> Select[Any]:
     """The cutoff applies to the completed run, even for a newly committed retirement."""
-    r, h, run = retirements.c, holders.c, runs_table.c
-    g = grants.c
+    r, run = retirements.c, runs_table.c
     terminal = and_(
         run.payload_mode == PayloadRunMode.RUNNABLE,
         run.status.in_((RunStatus.COMPLETED, RunStatus.COMPLETED_WITH_FAILURES, RunStatus.FAILED, RunStatus.EMPTY)),
@@ -142,17 +181,10 @@ def _eligible(namespace: str, cutoff: datetime) -> Select[Any]:
             and_(r.critical.is_(False), run.reproducibility_grade == ReproducibilityGrade.REPLAY_REPRODUCIBLE),
         ),
     )
-    return (
-        select(retirements)
-        .join(holders, and_(h.namespace == r.namespace, h.kind == r.kind, h.holder_id == r.holder_id, h.generation == r.generation))
-        .outerjoin(runs_table, and_(h.kind == PayloadHolderKind.RUN, run.run_id == h.holder_id, run.payload_generation == h.generation))
-        .outerjoin(grants, and_(g.namespace == h.namespace, g.kind == h.kind, g.holder_id == h.holder_id, g.generation == h.generation))
-        .where(
-            r.namespace == namespace,
-            r.state == PayloadDueState.DUE,
-            or_(retired_holder_predicate(), terminal),
-        )
-    )
+    settled = retired_holder_predicate()
+    if settled_before is not None:
+        settled = and_(settled, holders.c.retired_at < settled_before)
+    return select(retirements).select_from(_owned()).where(r.namespace == namespace, r.state == PayloadDueState.DUE, or_(settled, terminal))
 
 
 def _seed(row: RowMapping, cutoff: datetime) -> ClosureSeed:
@@ -220,7 +252,8 @@ def _due_page(
         recheck_payload_binding(conn, binding)
     _cutoff(conn, cutoff)
     r = retirements.c
-    query = _eligible(binding.namespace, cutoff).where(
+    # Whatever must wait is skipped here, so it does not keep later retirements from their turn.
+    query = _eligible(binding.namespace, cutoff, _settled_before_on(conn, binding.namespace)).where(
         r.kind == kind,
         r.work_id.is_(None),
         ~_occupied(binding.namespace, r.sha256, r.incarnation),
@@ -610,7 +643,18 @@ def _discrepancy(conn: Connection, binding: PayloadBinding, plan: ClosurePlan, r
     return _withdraw(plan)
 
 
-def _release(conn: Connection, plan: ClosurePlan, limit: int) -> ClosurePlan:
+def withdraw_closure_on(conn: Connection, binding: PayloadBinding, plan: ClosurePlan) -> ClosurePlan:
+    """Stop a closure before full admission. Its reservations are given back page by page."""
+    _locked(conn, binding, plan)
+    if plan.state not in (PayloadWorkState.DISCOVERING, PayloadWorkState.FROZEN, PayloadWorkState.APPROVED):
+        raise PayloadClosureError("Expected a closure before full admission")
+    with conn.begin_nested():
+        return _save(conn, plan, _withdraw(plan))
+
+
+def _release_page(conn: Connection, binding: PayloadBinding, plan: ClosurePlan, limit: int) -> ClosurePlan:
+    from elspeth.core.payload_ledger.issuance import return_page_on
+
     remaining = limit
     for state in (PayloadMemberState.FROZEN, PayloadMemberState.VERIFIED, PayloadMemberState.DISCOVERED, PayloadMemberState.QUEUED):
         page = _member_page(conn, plan, state, remaining + 1)
@@ -619,8 +663,43 @@ def _release(conn: Connection, plan: ClosurePlan, limit: int) -> ClosurePlan:
         if len(page) > remaining:
             return plan
         remaining -= len(page)
+    if remaining:
+        return_page_on(conn, binding, work_id=plan.work_id, verified=frozenset(), limit=remaining)
     if _member_page(conn, plan, PayloadMemberState.RESERVED, 1):
-        raise PayloadClosureError("A reserved closure cannot be withdrawn")
+        return plan
+    _unassign_seed(conn, plan)
+    return replace(plan, state=PayloadWorkState.WITHDRAWN)
+
+
+def returning_on(conn: Connection, plan: ClosurePlan) -> bool:
+    """A released member of an admitted closure shows an interrupted return. It can only continue."""
+    return plan.state is PayloadWorkState.ADMITTED and bool(_member_page(conn, plan, PayloadMemberState.RELEASED, 1))
+
+
+def return_closure_on(conn: Connection, binding: PayloadBinding, plan: ClosurePlan, *, verified: frozenset[str], limit: int) -> ClosurePlan:
+    """Give back one page of a fully admitted closure which removed nothing.
+
+    An admitted singleton ends WITHDRAWN. The work table allows an admitted
+    group to end only as COMPLETE: its released members, returned reservations
+    and return decisions record that no content was removed.
+    """
+    from elspeth.core.payload_ledger.issuance import return_page_on
+
+    _page(limit)
+    _locked(conn, binding, plan)
+    if plan.state is not PayloadWorkState.ADMITTED:
+        raise PayloadClosureError("Expected a fully admitted closure")
+    with conn.begin_nested():
+        return_page_on(conn, binding, work_id=plan.work_id, verified=verified, limit=limit)
+        updated = plan
+        if not _member_page(conn, plan, PayloadMemberState.RESERVED, 1):
+            _unassign_seed(conn, plan)
+            updated = replace(plan, state=PayloadWorkState.WITHDRAWN if plan.member_count == 1 else PayloadWorkState.COMPLETE)
+        return _save(conn, plan, updated)
+
+
+def _unassign_seed(conn: Connection, plan: ClosurePlan) -> None:
+    """Make the nominated retirement due again for a later purge."""
     if plan.kind is PayloadWorkKind.PURGE:
         r = retirements.c
         assigned = (
@@ -641,7 +720,6 @@ def _release(conn: Connection, plan: ClosurePlan, limit: int) -> ClosurePlan:
             != 1
         ):
             raise PayloadClosureError("Missing closure retirement during withdrawal")
-    return replace(plan, state=PayloadWorkState.WITHDRAWN)
 
 
 def _reachable(conn: Connection, plan: ClosurePlan, row: RowMapping) -> bool:
@@ -702,6 +780,8 @@ def _gate(conn: Connection, binding: PayloadBinding, plan: ClosurePlan, row: Row
             return _withdraw(plan)
     elif current is None or current.incarnation != version or current.state != PayloadDigestState.ACTIVE:
         return _discrepancy(conn, binding, plan, "closure_member_incarnation", row)
+    elif _held_back(conn, plan.namespace, key, version):
+        return _withdraw(plan)
     return _inspect(conn, binding, plan, row)
 
 
@@ -888,7 +968,7 @@ def advance_closure_on(conn: Connection, binding: PayloadBinding, plan: ClosureP
         elif plan.state is PayloadWorkState.FROZEN:
             updated = _verify(conn, binding, plan, limit)
         elif plan.state is PayloadWorkState.WITHDRAWING:
-            updated = _release(conn, plan, limit)
+            updated = _release_page(conn, binding, plan, limit)
         else:
             raise PayloadClosureError("Expected a closure in preparation or withdrawal")
         return _save(conn, plan, updated)

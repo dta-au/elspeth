@@ -190,6 +190,7 @@ class TestFinalizeFieldResolutionRerecord:
             flush_end_of_input=False,
             active_source=source,
             coordination_token=_TOKEN,
+            check_coordination_latch=None,
         )
         return factory
 
@@ -262,6 +263,7 @@ class TestFinalizeSourceIterationContext:
             flush_end_of_input=False,
             active_source=_make_active_source(),
             coordination_token=_TOKEN,
+            check_coordination_latch=None,
         )
 
         assert ctx.node_id == source_id, (
@@ -297,6 +299,7 @@ class TestFinalizeSourceIterationContext:
             flush_end_of_input=True,
             active_source=_make_active_source(),
             coordination_token=_TOKEN,
+            check_coordination_latch=None,
         )
 
         assert ctx.node_id == source_id
@@ -330,6 +333,7 @@ class TestFinalizeSourceIterationContext:
                 flush_end_of_input=False,
                 active_source=_make_active_source(),
                 coordination_token=_TOKEN,
+                check_coordination_latch=None,
             )
 
         flush_coalesce.assert_not_called()
@@ -362,6 +366,7 @@ class TestFinalizeSourceIterationContext:
                 flush_end_of_input=True,
                 active_source=_make_active_source(),
                 coordination_token=_TOKEN,
+                check_coordination_latch=None,
             )
 
         flush_coalesce.assert_called_once()
@@ -393,6 +398,7 @@ class TestFinalizeSourceIterationContext:
                 flush_end_of_input=True,
                 active_source=_make_active_source(),
                 coordination_token=_TOKEN,
+                check_coordination_latch=None,
             )
 
         flush_row_union.assert_called_once()
@@ -432,6 +438,7 @@ class TestFinalizeSourceIterationContext:
                 flush_end_of_input=False,
                 active_source=_make_active_source(),
                 coordination_token=_TOKEN,
+                check_coordination_latch=None,
             )
 
         flush_aggregation.assert_not_called()
@@ -465,6 +472,7 @@ class TestFinalizeSourceIterationContext:
                 flush_end_of_input=True,
                 active_source=_make_active_source(),
                 coordination_token=_TOKEN,
+                check_coordination_latch=None,
             )
 
         flush_aggregation.assert_called_once()

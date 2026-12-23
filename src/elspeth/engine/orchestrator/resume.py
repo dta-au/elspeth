@@ -41,6 +41,7 @@ from elspeth.contracts.config import RuntimeRetryConfig
 from elspeth.contracts.coordination import (
     DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
     CoordinationToken,
+    StoreUnansweredPolicy,
     mint_worker_id,
 )
 from elspeth.contracts.errors import (
@@ -57,6 +58,7 @@ from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.payload_store import EphemeralPayloadStore
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY, RateLimitPolicy
 from elspeth.contracts.runtime_val_manifest import build_runtime_val_manifest
+from elspeth.contracts.sink import OutputValidationResult
 from elspeth.contracts.types import NodeID, SinkName
 from elspeth.core.canonical import canonical_json
 from elspeth.core.checkpoint.compatibility import CheckpointCompatibilityValidator
@@ -85,14 +87,15 @@ from elspeth.core.landscape.group_settlement import GroupSettlementReads
 # takeover CAS and the run_lifecycle conditional UPDATEs).
 from elspeth.core.landscape.run_lifecycle_repository import _IMMUTABLE_SUCCESS_RUN_STATUSES
 from elspeth.core.landscape.run_start_admission import RunStartAdmissionState
-from elspeth.core.landscape.schema import SOURCE_COMPLETE_LIFECYCLE_STATES, rows_table, run_start_admissions_table, runs_table
+from elspeth.core.landscape.schema import rows_table, run_start_admissions_table, runs_table
+from elspeth.core.landscape.source_lifecycle import incomplete_sources as incomplete_source_states
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine._best_effort import best_effort
 from elspeth.engine._tier_1_chain import raise_keeping_own_links
-from elspeth.engine.admission import record_work_prevented, shutdown_requested, work_was_prevented
+from elspeth.engine.admission import record_work_prevented, user_stop_requested, work_was_prevented
 from elspeth.engine.barrier_coordination import BarrierJournalRestoreContext
 from elspeth.engine.executors.replay_sink_effect import verify_virtual_sink_members
 from elspeth.engine.executors.sink import validate_original_header_target
@@ -129,12 +132,15 @@ from elspeth.engine.orchestrator.source_snapshot import load_committed_source_sn
 from elspeth.engine.orchestrator.types import (
     ExecutionCounters,
 )
+from elspeth.engine.orchestrator.unanswered_ending import leaves_run_for_successor
 from elspeth.engine.orchestrator.validation import (
     validate_pipeline_route_targets,
 )
 from elspeth.engine.retry import RetryManager
 
 if TYPE_CHECKING:
+    from elspeth.contracts import SinkProtocol
+    from elspeth.contracts.coordination import StopCause
     from elspeth.contracts.payload_store import PayloadStore
     from elspeth.contracts.scheduler import CollectorGroupAwaitingVerdict, FollowerResultFact
     from elspeth.core.checkpoint import CheckpointManager
@@ -152,6 +158,25 @@ if TYPE_CHECKING:
     from elspeth.engine.spans import SpanFactory
 
 logger = logging.getLogger(__name__)
+
+
+def check_original_header_output_for_resume(
+    factory: RecorderFactory, run_id: str, node_id: str, sink: SinkProtocol, *, effect_mode: str, graph: ExecutionGraph
+) -> OutputValidationResult:
+    """Restore a ``headers: original`` sink's recorded names; check its target only if it appends.
+
+    A sink in any other mode never reads a file that was there before the run,
+    so that file's columns are no reason to refuse: a run that was not
+    interrupted does not look at them either. The recorded names are bound in
+    every mode, because the sink writes the rows this run already delivered
+    again.
+    """
+    if effect_mode == "append":
+        return validate_original_header_target(factory, run_id, node_id, sink, graph=graph)
+    _, contract = factory.data_flow.get_node_contracts(run_id, node_id)
+    if contract is not None:
+        sink.bind_original_header_contract(contract)
+    return OutputValidationResult.success()
 
 
 def setup_resume_context(
@@ -250,6 +275,7 @@ def run_resume_processing_loop(
     *,
     shutdown_event: threading.Event | None = None,
     flush_end_of_input: bool = True,
+    check_coordination_latch: Callable[[], None] | None,
 ) -> bool:
     """Re-drive a resumed run's durable scheduler work, then flush barriers at end of input.
 
@@ -284,7 +310,7 @@ def run_resume_processing_loop(
     # A stop already requested is honoured before any sweep or end-of-input
     # flush, so restored barrier state stays pending for the next checkpoint
     # instead of being failed or flushed to sinks.
-    stop_at_entry = shutdown_requested(shutdown_event)
+    stop_at_entry = user_stop_requested(shutdown_event, check_coordination_latch=check_coordination_latch)
 
     # elspeth-0bffbd1af1 / elspeth-321f335ff2: restored pending groups carry
     # backdated arrival anchors, so a group whose timeout expired during
@@ -301,7 +327,11 @@ def run_resume_processing_loop(
             pending_tokens=pending_tokens,
         )
 
-    if not stop_at_entry and not shutdown_requested(shutdown_event) and row_union_executor is not None:
+    if (
+        not stop_at_entry
+        and not user_stop_requested(shutdown_event, check_coordination_latch=check_coordination_latch)
+        and row_union_executor is not None
+    ):
         handle_row_union_timeouts(
             row_union_executor=row_union_executor,
             processor=processor,
@@ -326,7 +356,7 @@ def run_resume_processing_loop(
     # recorded rows it left waiting, and barrier state the skipped sweeps and
     # end-of-input flush would have resolved is read here. A stop that
     # prevented nothing does not interrupt.
-    if shutdown_requested(shutdown_event) and processor.owed_barrier_work().any:
+    if user_stop_requested(shutdown_event, check_coordination_latch=check_coordination_latch) and processor.owed_barrier_work().any:
         record_work_prevented(processor.work_prevented)
     interrupted_by_shutdown = work_was_prevented(processor.work_prevented)
     if not interrupted_by_shutdown and flush_end_of_input:
@@ -343,6 +373,7 @@ def run_resume_processing_loop(
             pending_tokens=pending_tokens,
             coalesce_executor=coalesce_executor,
             coalesce_node_map=coalesce_node_map,
+            check_coordination_latch=check_coordination_latch,
         )
 
         if work_was_prevented(processor.work_prevented):
@@ -526,6 +557,9 @@ class ResumeCoordinator:
         payload_policy: RunPayloadPolicy | None = None,
         pre_effect_guard: Callable[[], None] | None = None,
         on_resume_point_refreshed: Callable[[ResumePoint], None] | None = None,
+        resumed_by_admitting_service: bool = False,
+        check_coordination_latch: Callable[[], None] | None,
+        store_unanswered: StoreUnansweredPolicy = StoreUnansweredPolicy.FAIL,
     ) -> ResumeState:
         """Reconstruct state needed to process resumed rows.
 
@@ -577,7 +611,7 @@ class ResumeCoordinator:
         # ADR-030 §B.4 — TOCTOU closure). A CAS loser raises NonResumableRunError
         # with zero mutation. See _acquire_resume_leadership.
         reconstruction_start_time = time.perf_counter()
-        coordination_token = self._acquire_resume_leadership(snapshot)
+        coordination_token = self._acquire_resume_leadership(snapshot, resumed_by_admitting_service=resumed_by_admitting_service)
 
         if pre_effect_guard is not None:
             try:
@@ -648,23 +682,42 @@ class ResumeCoordinator:
                 batch_id_remap=batch_id_remap,
                 coordination_token=coordination_token,
             )
-        except BaseException:
+        except BaseException as exc:
             # resume() cannot own this cleanup: no ResumeState has returned to
             # it yet. Direct reconstruction callers have the same obligation.
             # No heartbeat or trace scope has started during reconstruction.
             finalization = RunFinalization()
+            caller_authority = CallerAuthorityGuard(check_coordination_latch)
+            left_for_successor = False
             try:
                 try:
-                    with best_effort("Failure ceremony during resume reconstruction", run_id=snapshot.run_id):
-                        self._ceremony.emit_failed_ceremony(
-                            snapshot.run_id,
-                            snapshot.factory,
-                            reconstruction_start_time,
-                            finalization=finalization,
-                            coordination_token=coordination_token,
-                        )
+                    # The same two questions as in resume()'s own handler,
+                    # before anything is recorded: does the caller still own
+                    # the run, and did the audit database give no answer.
+                    caller_authority.ask_before_stamp(exc)
+                    left_for_successor = leaves_run_for_successor(
+                        store_unanswered,
+                        exc,
+                        snapshot.source_lifecycle_by_source,
+                        run_id=snapshot.run_id,
+                        heartbeat_failure=None,
+                    )
+                    if not left_for_successor:
+                        with best_effort("Failure ceremony during resume reconstruction", run_id=snapshot.run_id):
+                            self._ceremony.emit_failed_ceremony(
+                                snapshot.run_id,
+                                snapshot.factory,
+                                reconstruction_start_time,
+                                finalization=finalization,
+                                coordination_token=coordination_token,
+                            )
                 finally:
-                    finalization.release(snapshot.factory, coordination_token=coordination_token)
+                    finalization.release(
+                        snapshot.factory,
+                        coordination_token=coordination_token,
+                        authority_lost=caller_authority.lost,
+                        left_for_successor=left_for_successor,
+                    )
             finally:
                 self._ceremony.safe_flush_telemetry()
             raise
@@ -771,7 +824,7 @@ class ResumeCoordinator:
             return require_ready_payload_root(self._db, payload_store.base_path)
         raise PayloadAdmissionError("Checkpoint resume requires the payload store admitted for this run")
 
-    def _acquire_resume_leadership(self, snapshot: _ResumeAuditSnapshot) -> CoordinationToken:
+    def _acquire_resume_leadership(self, snapshot: _ResumeAuditSnapshot, *, resumed_by_admitting_service: bool) -> CoordinationToken:
         """THE FIRST DURABLE ACT of resume (epoch 21, ADR-030 §B.4 — TOCTOU
         closure): the seat-acquisition CAS. One BEGIN IMMEDIATE transaction =
         seat takeover (leader_epoch+1) + the FAILED/INTERRUPTED→RUNNING
@@ -789,6 +842,7 @@ class ResumeCoordinator:
             window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
             entry_point="resume",
             payload_binding=snapshot.payload_binding,
+            resumed_by_admitting_service=resumed_by_admitting_service,
         )
 
     def _repair_resume_batches(
@@ -884,7 +938,10 @@ class ResumeCoordinator:
         settings: ElspethSettings | None = None,
         shutdown_event: threading.Event | None = None,
         pre_effect_guard: Callable[[], None] | None = None,
-        check_coordination_latch: Callable[[], None] | None = None,
+        check_coordination_latch: Callable[[], None] | None,
+        stop_cause: Callable[[], StopCause] | None,
+        resumed_by_admitting_service: bool = False,
+        store_unanswered: StoreUnansweredPolicy = StoreUnansweredPolicy.FAIL,
     ) -> RunResult:
         """Resume a failed run from a checkpoint.
 
@@ -1024,8 +1081,13 @@ class ResumeCoordinator:
 
         for sink_name, sink in config.sinks.items():
             if sink.needs_resume_field_resolution:
-                target = validate_original_header_target(
-                    resume_factory, guarded_run_id, graph.get_sink_id_map()[SinkName(sink_name)], sink, graph=graph
+                target = check_original_header_output_for_resume(
+                    resume_factory,
+                    guarded_run_id,
+                    graph.get_sink_id_map()[SinkName(sink_name)],
+                    sink,
+                    effect_mode=config.sink_effect_modes[sink_name],
+                    graph=graph,
                 )
                 if not target.valid:
                     raise ValueError(f"Cannot resume with sink {sink_name!r}: {target.error_message}")
@@ -1071,6 +1133,9 @@ class ResumeCoordinator:
             payload_policy=payload_policy,
             pre_effect_guard=pre_effect_guard,
             on_resume_point_refreshed=accept_current_resume_point,
+            resumed_by_admitting_service=resumed_by_admitting_service,
+            check_coordination_latch=check_coordination_latch,
+            store_unanswered=store_unanswered,
         )
         run_id = state.run_id
         factory = state.factory
@@ -1087,6 +1152,7 @@ class ResumeCoordinator:
             )
         resume_start_time = time.perf_counter()
         finalization = RunFinalization()
+        left_for_successor = False
         _heartbeat: RunHeartbeatThread | None = None
         resume_failure_counter_baseline: ExecutionCounters | None = None
         prior_follower_results: Counter[FollowerResultFact] = Counter()
@@ -1123,8 +1189,7 @@ class ResumeCoordinator:
             trace_stack.enter_context(self._span_factory.trace_scope(run_id, durable_run.started_at))
             incomplete_sources = {
                 state.source_names_by_source[source_node_id]: lifecycle_state
-                for source_node_id, lifecycle_state in state.source_lifecycle_by_source.items()
-                if lifecycle_state not in SOURCE_COMPLETE_LIFECYCLE_STATES
+                for source_node_id, lifecycle_state in incomplete_source_states(state.source_lifecycle_by_source).items()
             }
             if incomplete_sources:
                 raise IncompleteSourceResumeError(run_id, incomplete_sources)
@@ -1242,6 +1307,7 @@ class ResumeCoordinator:
                     shutdown_event=active_event,
                     coordination_token=coordination_token,
                     check_coordination_latch=check_combined_coordination_latch,
+                    stop_cause=stop_cause,
                     source_snapshot_rows=snapshot_rows,
                     next_ingest_sequence=next_ingest_sequence,
                 )
@@ -1299,8 +1365,22 @@ class ResumeCoordinator:
         except BaseException as exc:
             with best_effort("Stop resume heartbeat during failure", run_id=run_id):
                 finalization.stop_heartbeat(_heartbeat)
-            caller_authority.raise_on_loss(exc.original_error if isinstance(exc, _RunFailedWithPartialResultError) else exc)
+            pending = exc.original_error if isinstance(exc, _RunFailedWithPartialResultError) else exc
+            caller_authority.raise_on_loss(pending)
             if finalization.status is RunStatus.RUNNING:
+                # An ending is about to be recorded. The caller is asked once
+                # more first. Then an audit database that gave no answer may
+                # leave the run for a successor (unanswered_ending.py). The
+                # states were read at the takeover: a resume opens no source.
+                caller_authority.ask_before_stamp(pending)
+                left_for_successor = leaves_run_for_successor(
+                    store_unanswered,
+                    pending,
+                    state.source_lifecycle_by_source,
+                    run_id=run_id,
+                    heartbeat_failure=finalization.heartbeat_failure(_heartbeat),
+                )
+            if finalization.status is RunStatus.RUNNING and not left_for_successor:
                 if isinstance(exc, GracefulShutdownError):
                     with best_effort("Interrupted ceremony on resume", run_id=run_id):
                         self._ceremony.emit_interrupted_ceremony(
@@ -1334,7 +1414,12 @@ class ResumeCoordinator:
             try:
                 with best_effort("Stop resume heartbeat during cleanup", run_id=run_id):
                     finalization.stop_heartbeat(_heartbeat)
-                finalization.release(factory, coordination_token=coordination_token, authority_lost=caller_authority.lost)
+                finalization.release(
+                    factory,
+                    coordination_token=coordination_token,
+                    authority_lost=caller_authority.lost,
+                    left_for_successor=left_for_successor,
+                )
             finally:
                 try:
                     self._ceremony.safe_flush_telemetry()
@@ -1356,7 +1441,8 @@ class ResumeCoordinator:
         payload_store: PayloadStore,
         shutdown_event: threading.Event,
         coordination_token: CoordinationToken,
-        check_coordination_latch: Callable[[], None] | None = None,
+        check_coordination_latch: Callable[[], None] | None,
+        stop_cause: Callable[[], StopCause] | None,
         source_snapshot_rows: tuple[tuple[str, NodeID, int, SourceRow], ...] = (),
         next_ingest_sequence: int = 0,
     ) -> RunResult:
@@ -1403,6 +1489,8 @@ class ResumeCoordinator:
                 barrier_restore=barrier_restore,
                 shutdown_event=shutdown_event,
                 coordination_token=coordination_token,
+                check_coordination_latch=check_coordination_latch,
+                stop_cause=stop_cause,
             )
 
             loop_ctx = LoopContext(
@@ -1458,12 +1546,13 @@ class ResumeCoordinator:
                         loop_ctx,
                         shutdown_event=shutdown_event,
                         flush_end_of_input=False,
+                        check_coordination_latch=check_coordination_latch,
                     )
                     snapshot_aggregations = dict(run_ctx.agg_transform_lookup)
                     snapshot_coalesce_nodes = dict(run_ctx.coalesce_node_map)
                 quarantine_router = QuarantineRouter(ceremony=self._ceremony)
                 for source_name, source_id, row_index, source_row in source_snapshot_rows:
-                    if shutdown_requested(shutdown_event):
+                    if user_stop_requested(shutdown_event, check_coordination_latch=check_coordination_latch):
                         # This snapshot row and any after it are not ingested.
                         record_work_prevented(run_ctx.processor.work_prevented)
                         break
@@ -1494,6 +1583,7 @@ class ResumeCoordinator:
                             ctx=run_ctx.ctx,
                             pending_tokens=loop_ctx.pending_tokens,
                             agg_transform_lookup=snapshot_aggregations,
+                            check_coordination_latch=check_coordination_latch,
                         )
                         loop_ctx.counters.accumulate_flush_result(timeout_result)
                         results = run_ctx.processor.process_row(
@@ -1517,6 +1607,7 @@ class ResumeCoordinator:
                             ctx=run_ctx.ctx,
                             pending_tokens=loop_ctx.pending_tokens,
                             agg_transform_lookup=snapshot_aggregations,
+                            check_coordination_latch=check_coordination_latch,
                         )
                         loop_ctx.counters.accumulate_flush_result(timeout_result)
                     if run_ctx.coalesce_executor is not None:
@@ -1538,6 +1629,7 @@ class ResumeCoordinator:
                 interrupted = run_resume_processing_loop(
                     loop_ctx,
                     shutdown_event=shutdown_event,
+                    check_coordination_latch=check_coordination_latch,
                 )
 
                 # 4. Flush + write sinks with checkpoint advancement

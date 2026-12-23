@@ -35,6 +35,7 @@ from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.tools import _CACHEABLE_DISCOVERY_TOOL_NAMES, blobs
 from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.sessions.models import blobs_table, sessions_table
+from tests.unit.web.composer.test_admitted_arguments import _bind
 from tests.unit.web.composer.test_tools import (
     _STUB_SHA256,
     _empty_state,
@@ -148,7 +149,9 @@ def _planner_call(tool: str) -> Any:
 
 def _closed_keys(tool: str, result: ToolResult) -> tuple[str, ...]:
     """The inventory keys the planner marks supplied for this listing result."""
-    return planner._resolved_discovery_information_keys(_planner_call(tool), admit_discovery_result(tool, result))
+    projection = _bind(tool, {}).admitted_arguments
+    assert projection is not None
+    return planner._resolved_discovery_information_keys(tool, projection, admit_discovery_result(tool, result))
 
 
 @pytest.mark.parametrize("path", sorted(_VISIBLE))

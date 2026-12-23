@@ -1881,7 +1881,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl._settle_pipeline_composition_proposal._sync",
         table="proposal_events",
         operation="insert",
-        fingerprint="1cee5fc835f0f484",
+        fingerprint="63e1ddd365255e3e",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
         connection_escape=False,
@@ -1891,7 +1891,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl._settle_pipeline_composition_proposal._sync",
         table="composition_proposals",
         operation="update",
-        fingerprint="1cee5fc835f0f484",
+        fingerprint="63e1ddd365255e3e",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
         connection_escape=False,
@@ -3381,7 +3381,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="insert_composer_effect_receipt",
         table="composer_tool_effect_receipts",
         operation="insert",
-        fingerprint="988bf3863482211f",
+        fingerprint="5de2930023b7a9a4",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
         connection_escape=False,
@@ -4504,7 +4504,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="_SessionComposerMutations.accept_pending_ordinary_proposal",
         table="proposal_events",
         operation="insert",
-        fingerprint="f381d823a069aec1",
+        fingerprint="e26027f7eed5234b",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
         connection_escape=False,
@@ -4524,7 +4524,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="_SessionComposerMutations.create_composition_proposal",
         table="proposal_events",
         operation="insert",
-        fingerprint="55c8854837524a3f",
+        fingerprint="30416797be493c70",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
         connection_escape=False,
@@ -4564,7 +4564,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="_SessionComposerMutations.reject_pending_proposal",
         table="proposal_events",
         operation="insert",
-        fingerprint="4edca25f17ba8d46",
+        fingerprint="f545b4d36769ae3b",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
         connection_escape=False,
@@ -6431,10 +6431,12 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "check_source_lifecycle_resumable",
         "<non-session-write-connection>",
         "write_connection",
-        "4a125a85b3de2efa",
+        "6ecbf04c54666c79",
         1,
         None,
-        # A shared canonical-version resume check was added above.
+        # A shared canonical-version resume check was added above. The states
+        # it reads are judged by source_lifecycle.incomplete_sources; the
+        # connection and its one SELECT are as reviewed.
     ),
     # MEMBER-FENCE (elspeth-43ddb79074): the three entries below moved by LINE
     # ONLY -- same symbol, same fingerprint, same domain -- because the
@@ -6668,6 +6670,17 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "<non-session-write-connection>",
         "write_connection",
         "162a10c17730aa7b",
+        1,
+        None,
+    ),
+    # The drain guard's progress measure: two read-only SELECTs over the journal
+    # under the same shared-connection lock. It exposes no connection.
+    WriterIdentity(
+        "src/elspeth/core/landscape/scheduler/read_model.py",
+        "SchedulerReadModel.remaining_work",
+        "<non-session-write-connection>",
+        "write_connection",
+        "e4318ce8ee77c43d",
         1,
         None,
     ),
@@ -10826,7 +10839,7 @@ class _ProductionWriterCollector(ast.NodeVisitor):
                     # loop in _confirm, and again when durable_phase was added
                     # beside it. _require_local itself is unchanged.
                     and hashlib.sha256(stable_ast_dump(peer.tree).encode()).hexdigest()
-                    == "c105eaf648e76c33edc5ca75010e19e7299527fdc0d76f31a50ae14e0c29b482"
+                    == "d76e391ced5a633a73e6ab81cdc95ad242eec4a698495e4a28d5db54233545a9"
                 )
             return (
                 peer.path == "src/elspeth/core/schema_shape.py"
@@ -18176,7 +18189,11 @@ def test_enrollment_read_requires_both_reviewed_helpers(tmp_path: Path) -> None:
     assert live[0].authority is None and not live[0].connection_escape
 
     for path, marker, replacement in (
-        (durability, "SELECT current_setting('fsync')", "DELETE FROM sessions RETURNING current_setting('fsync')"),
+        (
+            durability,
+            "SELECT pg_catalog.current_setting('fsync')",
+            "DELETE FROM sessions RETURNING pg_catalog.current_setting('fsync')",
+        ),
         (durability, "if driver.autocommit is not False:", "if store(driver):"),
         (schema, "return _connection_target_is_empty(bind)", "return store(bind)"),
         (schema, "SELECT 1 FROM pg_catalog.pg_namespace", "DELETE FROM sessions"),
@@ -22109,7 +22126,7 @@ def test_live_connection_domain_classification_is_exact() -> None:
         None,
         connection_escape=True,
     )
-    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 64
+    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 65
     assert export_read_transaction in _REVIEWED_NON_SESSION_CONNECTIONS
     expected_session_reachable: tuple[WriterIdentity, ...] = (
         WriterIdentity(
@@ -22164,7 +22181,7 @@ def test_live_connection_domain_classification_is_exact() -> None:
             "_inspect_via_engine",
             "<sessions-write-connection>",
             "write_connection",
-            "cf7552be36f88c44",
+            "ad2ab72d9d62e206",
             1,
             None,
             connection_escape=True,
@@ -22975,14 +22992,6 @@ _KNOWN_SESSIONS_WRITER_DRIFT: tuple[KnownDrift, ...] = (
     KnownDrift(
         "unexpected_writer",
         "src/elspeth/web/auth/local.py",
-        "LocalAuthProvider._restore_retryable_verification",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        3,
-    ),
-    KnownDrift(
-        "unexpected_writer",
-        "src/elspeth/web/auth/local.py",
         "LocalAuthProvider.create_email_verification_token",
         "<unresolved-session-write>",
         "unknown_execute",
@@ -23031,10 +23040,10 @@ _KNOWN_SESSIONS_WRITER_DRIFT: tuple[KnownDrift, ...] = (
     KnownDrift(
         "unexpected_writer",
         "src/elspeth/web/auth/local.py",
-        "LocalAuthProvider.verify_email_and_issue_token",
+        "LocalAuthProvider.verify_email",
         "<unresolved-session-write>",
         "unknown_execute",
-        3,
+        2,
     ),
     KnownDrift(
         "unexpected_writer",
@@ -23376,14 +23385,6 @@ _KNOWN_SESSIONS_WRITER_DRIFT: tuple[KnownDrift, ...] = (
     KnownDrift(
         "unresolved_write",
         "src/elspeth/web/auth/local.py",
-        "LocalAuthProvider._restore_retryable_verification",
-        "<unresolved-session-write>",
-        "unknown_execute",
-        3,
-    ),
-    KnownDrift(
-        "unresolved_write",
-        "src/elspeth/web/auth/local.py",
         "LocalAuthProvider.create_email_verification_token",
         "<unresolved-session-write>",
         "unknown_execute",
@@ -23432,10 +23433,10 @@ _KNOWN_SESSIONS_WRITER_DRIFT: tuple[KnownDrift, ...] = (
     KnownDrift(
         "unresolved_write",
         "src/elspeth/web/auth/local.py",
-        "LocalAuthProvider.verify_email_and_issue_token",
+        "LocalAuthProvider.verify_email",
         "<unresolved-session-write>",
         "unknown_execute",
-        3,
+        2,
     ),
     KnownDrift(
         "writer_under_wrong_authority",

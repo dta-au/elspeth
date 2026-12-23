@@ -11,6 +11,7 @@ from jsonschema import Draft202012Validator
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.web.composer import service as service_module
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointVerdict
+from elspeth.web.composer.protocol import ComposerServiceError
 from elspeth.web.composer.recovery_controls import recovery_tool_definitions
 from elspeth.web.composer.state import OutputSpec, SourceSpec
 from elspeth.web.execution.schemas import ValidationResult
@@ -121,7 +122,9 @@ async def test_primary_recovery_probe_detects_protocol_regressions(defect: str) 
             return [tool for tool in original(dialect) if tool["function"]["name"] != "handoff_to_user"]
 
         mutation = patch.object(service_module, "composer_loop_tool_definitions", side_effect=without_handoff)
-        expected_message = "Provider palette omitted recovery controls"
+        # A control the request did not offer is not a control: the call goes
+        # to ordinary dispatch, which the probe reports first.
+        expected_message = "Recovery reached ordinary dispatch"
     else:
         mutation = patch.object(service_module.ComposerServiceImpl, "_terminal_recovery_result", return_value=None)
         expected_message = "Recovery reached ordinary dispatch"
@@ -143,12 +146,12 @@ async def test_mixed_primary_control_batch_executes_neither_call(control_first: 
         calls.reverse()
     state = _empty_state()
     with (
-        patch("litellm.acompletion", side_effect=[_make_raw_llm_response(tool_calls=calls)]) as provider,
+        patch("litellm.acompletion", side_effect=lambda **_kwargs: _make_raw_llm_response(tool_calls=calls)) as provider,
         patch.object(service, "_dispatch_tool_batch", side_effect=AssertionError("Mixed control batch dispatched")) as dispatch,
-        pytest.raises(ValueError, match="sole tool call"),
+        pytest.raises(ComposerServiceError, match="handoff_to_user must be the only tool call"),
     ):
         await service.compose("Please pause and ask me about the report.", [], state, session_id=session_id)
-    assert provider.call_count == 1
+    assert provider.call_count == 3
     dispatch.assert_not_called()
     assert state.metadata.name != "must-not-apply"
 

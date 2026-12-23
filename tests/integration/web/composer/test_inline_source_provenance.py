@@ -40,7 +40,7 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
-from elspeth.web.composer.tools import _prepare_blob_create, execute_tool
+from elspeth.web.composer.tools import _prepare_blob_create
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
@@ -54,6 +54,7 @@ from elspeth.web.sessions.schema import initialize_session_schema
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers.composer_effect_origins import composer_origin, effect_binder
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.tool_calls import execute_tool
 
 # ─────────────────────────────────────────────────────────────────────────
 # Test fixtures

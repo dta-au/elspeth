@@ -911,29 +911,32 @@ class ExecutionRepository:
         (a detected receipt divergence) propagates; it is never an outcome.
         """
         try:
-            with self._db.read_only_connection() as conn:
-                state = conn.execute(
-                    select(
-                        node_states_table.c.status,
-                        node_states_table.c.output_hash,
-                        node_states_table.c.duration_ms,
-                        node_states_table.c.success_reason_json,
-                        node_states_table.c.context_after_json,
-                    ).where(node_states_table.c.state_id == state_id)
-                ).one_or_none()
-                batch = conn.execute(
-                    select(
-                        batches_table.c.status,
-                        batches_table.c.aggregation_state_id,
-                        batches_table.c.trigger_type,
-                        batches_table.c.trigger_reason,
-                    ).where(batches_table.c.batch_id == batch_id)
-                ).one_or_none()
-                if state is not None and batch is not None and receipt_is_exact(conn, state=state, batch=batch):
-                    return _ReceiptProbeOutcome.MATCH
-                return _ReceiptProbeOutcome.NO_MATCH
+            exact = self._aggregation_receipt_is_recorded(state_id=state_id, batch_id=batch_id, receipt_is_exact=receipt_is_exact)
         except SQLAlchemyError:
             return _ReceiptProbeOutcome.PROBE_UNAVAILABLE
+        return _ReceiptProbeOutcome.MATCH if exact else _ReceiptProbeOutcome.NO_MATCH
+
+    def _aggregation_receipt_is_recorded(self, *, state_id: str, batch_id: str, receipt_is_exact: Callable[..., bool]) -> bool:
+        """Whether the store holds this exact receipt. A store that cannot be read raises its own error."""
+        with self._db.read_only_connection() as conn:
+            state = conn.execute(
+                select(
+                    node_states_table.c.status,
+                    node_states_table.c.output_hash,
+                    node_states_table.c.duration_ms,
+                    node_states_table.c.success_reason_json,
+                    node_states_table.c.context_after_json,
+                ).where(node_states_table.c.state_id == state_id)
+            ).one_or_none()
+            batch = conn.execute(
+                select(
+                    batches_table.c.status,
+                    batches_table.c.aggregation_state_id,
+                    batches_table.c.trigger_type,
+                    batches_table.c.trigger_reason,
+                ).where(batches_table.c.batch_id == batch_id)
+            ).one_or_none()
+            return state is not None and batch is not None and receipt_is_exact(conn, state=state, batch=batch)
 
     def complete_aggregation_result(
         self,
@@ -1094,10 +1097,11 @@ class ExecutionRepository:
                 exact_header and exact_completion and output_rows == tuple(enumerate(expected_refs)) and member_rows == expected_member_rows
             ):
                 raise AuditIntegrityError(f"aggregation result receipt retry diverges for batch_id={batch_id}")
+            if locked:
+                # The fenced caller validates each publication on its own transaction.
+                return True
             for publication in publications:
-                if locked:
-                    publication.require_prior_on(conn)
-                elif wrote_publications:
+                if wrote_publications:
                     if not publication.matches_on(conn):
                         raise PayloadPublicationDiscrepancy("Unconfirmed aggregation result payload publication")
                 else:
@@ -1164,7 +1168,11 @@ class ExecutionRepository:
                 member_ids = tuple(str(row.token_id) for row in batch_member_rows)
                 if member_ids != member_token_ids:
                     raise AuditIntegrityError("aggregation result receipt members do not match exact ordered batch membership")
-                if not existing_receipt_is_exact(conn, state=state, batch=batch, locked=True):
+                exact = existing_receipt_is_exact(conn, state=state, batch=batch, locked=True)
+                if exact:
+                    for publication in publications:
+                        publication.require_prior_on(conn)
+                if not exact:
                     if (
                         state.status != NodeStateStatus.OPEN.value
                         or batch.status != BatchStatus.EXECUTING.value
@@ -1284,12 +1292,7 @@ class ExecutionRepository:
             error_type = LandscapePostCommitError if write_body_completed else LandscapeRecordError
             raise error_type(f"complete_aggregation_result failed for batch_id={batch_id}: {type(exc).__name__}") from exc
         try:
-            probe = self._probe_existing_aggregation_receipt(
-                state_id=state_id,
-                batch_id=batch_id,
-                receipt_is_exact=existing_receipt_is_exact,
-            )
-            if probe is not _ReceiptProbeOutcome.MATCH:
+            if not self._aggregation_receipt_is_recorded(state_id=state_id, batch_id=batch_id, receipt_is_exact=existing_receipt_is_exact):
                 raise AuditIntegrityError("aggregation result receipt could not be read after commit")
         except (SQLAlchemyError, AuditIntegrityError, PayloadPublicationDiscrepancy) as exc:
             raise LandscapePostCommitError(f"aggregation result receipt {batch_id!r} failed exact post-commit readback") from exc

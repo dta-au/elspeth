@@ -7,12 +7,25 @@ from typing import TYPE_CHECKING
 
 import elspeth.contracts.errors as contract_errors
 from elspeth.contracts.enums import RunStatus
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.engine._best_effort import best_effort
 
 if TYPE_CHECKING:
     from elspeth.contracts.coordination import CoordinationToken
     from elspeth.core.landscape.factory import RecorderFactory
     from elspeth.engine.orchestrator.heartbeat import RunHeartbeatThread
+
+
+def settle_staged_payloads(factory: RecorderFactory, *, run_id: str) -> None:
+    """Register the payloads this process staged for the run and never recorded, while its authority holds.
+
+    A row whose transaction never ran (a retried or cancelled call, a failed plugin) leaves such a
+    payload. A failure here is logged and never replaces the error or the status in flight.
+    """
+    store = factory.payload_store
+    if isinstance(store, RunPayloadStore):
+        with best_effort("Register staged payloads at an orderly end", run_id=run_id):
+            store.settle_staged()
 
 
 class RunFinalization:
@@ -23,6 +36,7 @@ class RunFinalization:
         self._heartbeat_stopped = True
 
     def finalize(self, factory: RecorderFactory, status: RunStatus, *, coordination_token: CoordinationToken) -> None:
+        settle_staged_payloads(factory, run_id=coordination_token.run_id)
         try:
             factory.run_lifecycle.finalize_run(status, coordination_token=coordination_token)
             self.status = status
@@ -50,6 +64,15 @@ class RunFinalization:
             self._stop_attempted = True
 
     @staticmethod
+    def heartbeat_failure(heartbeat: RunHeartbeatThread | None) -> BaseException | None:
+        """The fatal error that the beat thread stored and nobody has raised yet, if any.
+
+        It is on no error chain of the run's own thread, so an ending that
+        depends on what went wrong has to ask for it.
+        """
+        return None if heartbeat is None else heartbeat.fatal_failure()
+
+    @staticmethod
     def check_final_heartbeat(heartbeat: RunHeartbeatThread | None) -> None:
         if heartbeat is None:
             return
@@ -60,11 +83,25 @@ class RunFinalization:
         else:
             heartbeat.raise_fatal_failure()
 
-    def release(self, factory: RecorderFactory, *, coordination_token: CoordinationToken, authority_lost: bool = False) -> None:
-        """Release at most once, after heartbeat quiescence and a durable terminal status or caller refusal."""
+    def release(
+        self,
+        factory: RecorderFactory,
+        *,
+        coordination_token: CoordinationToken,
+        authority_lost: bool = False,
+        left_for_successor: bool = False,
+    ) -> None:
+        """Release at most once, after heartbeat quiescence and one of three endings.
+
+        A durable terminal status; a caller that no longer owns the run
+        (``authority_lost``); or a run that this leader leaves RUNNING for a
+        successor because the audit database gave no answer
+        (``left_for_successor``). The last two record no status: the seat is
+        vacated so that the successor need not wait for it to lapse.
+        """
         if self.release_attempted or not self._heartbeat_stopped:
             return
-        if not authority_lost and (self.status is None or self.status is RunStatus.RUNNING):
+        if not (authority_lost or left_for_successor) and (self.status is None or self.status is RunStatus.RUNNING):
             return
         with best_effort("Release run leader seat", run_id=coordination_token.run_id):
             self.release_attempted = True

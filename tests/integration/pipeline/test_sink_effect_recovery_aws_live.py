@@ -553,6 +553,7 @@ def _write(
         pending_outcome=_pending_success(),
         effect_mode="write",
         join_group_id_by_token={t.token_id: None for t in tokens},
+        error_hash_by_token={t.token_id: None for t in tokens},
     )
 
 
@@ -987,6 +988,8 @@ def test_ts14_scheduler_callback_loss_repairs_without_republishing_s3_effect(
         scheduler=recovered_factory.scheduler,
         scheduler_lease_owner=leader.worker_id,
         coordination_token=leader,
+        check_coordination_latch=None,
+        stop_cause=None,
     )
     assert resumed.drain_scheduled_work(ctx) == []
 

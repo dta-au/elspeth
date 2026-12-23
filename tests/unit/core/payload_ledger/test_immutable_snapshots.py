@@ -69,8 +69,10 @@ def test_duplicate_sink_members_share_one_seal_and_keep_its_identity(tmp_path: P
         acquired = SinkPayloads.acquire(db, store, token, request, existing=frozenset())
         assert acquired is not None
         hold = acquired.holds[digest]
+        # One attempt covers both members. It is registered when the sink effect is published, so no row names it yet.
+        assert list(store._ledger.staging.entries) == [hold.sealed.attempt_id]
         with db.read_only_connection() as conn:
-            assert conn.scalars(select(payload_attempts_table.c.attempt_id)).all() == [hold.sealed.attempt_id]
+            assert conn.scalars(select(payload_attempts_table.c.attempt_id)).all() == []
         original = {digest: hold}
         prepared = SinkPayloads(store, original)
         original.clear()

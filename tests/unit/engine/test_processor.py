@@ -15,6 +15,7 @@ This avoids the anti-pattern of testing mocks instead of behavior."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -34,7 +35,7 @@ from elspeth.contracts import (
     TransformResult,
 )
 from elspeth.contracts.audit import TokenRef
-from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
+from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, StopCause
 from elspeth.contracts.data import PluginSchema as _PermissiveSchema
 from elspeth.contracts.enums import (
     FrameKind,
@@ -82,7 +83,6 @@ from elspeth.engine.processor import (
 from elspeth.engine.retry import RetryManager
 from elspeth.engine.spans import SpanFactory
 from elspeth.engine.work_items import WorkItem
-from elspeth.plugins.transforms.batch_replicate import BatchReplicateConfig
 from elspeth.testing import make_contract, make_pipeline_row, make_row, make_source_row, make_token_info
 from tests.fixtures.factories import make_context
 from tests.fixtures.group_lineage import ensure_expand_group_record, ensure_fork_group_record
@@ -496,6 +496,7 @@ def _make_processor(
     stamp_blocked_rows_adopted: bool = True,
     structural_node_ids: frozenset[NodeID] | None = None,
     mode: ProcessorMode = ProcessorMode.LEADER,
+    stop_cause: Callable[[], StopCause] | None = None,
 ) -> RowProcessor:
     """Create a RowProcessor with sensible defaults.
 
@@ -655,6 +656,8 @@ def _make_processor(
         scheduler=factory.scheduler if scheduler is _DEFAULT_SCHEDULER else scheduler,
         scheduler_lease_owner=scheduler_lease_owner,
         clock=clock,
+        check_coordination_latch=None,
+        stop_cause=stop_cause,
     )
 
 
@@ -1341,8 +1344,53 @@ class TestDrainWorkQueueIterationGuard:
             )
         assert produced == 3
 
-    def test_iteration_guard_allows_supported_batch_replicate_fanout(self) -> None:
-        """The outer queue guard must not reject the largest supported legal fan-out."""
+    @pytest.mark.parametrize("children", [1, 2], ids=["level", "growing"])
+    def test_iteration_guard_ends_a_loop_that_starts_after_legal_work(self, children: int) -> None:
+        """Progress at the first check does not excuse a later loop, nor does a growing backlog."""
+        limit, legal = 4, 7
+        _db, factory = _make_factory()
+        processor = _make_processor(factory, node_step_map={NodeID("source-0"): 0, NodeID("later"): 1})
+        ctx = make_context(
+            landscape=factory.plugin_audit_writer(),
+            coordination_token=leader_coordination_token(factory, "test-run"),
+        )
+        token = make_token_info(data={"value": 1})
+        _persist_token_for_scheduler(factory, token)
+        calls = 0
+        made = 0
+
+        def make_items(row_id: str, count: int) -> list[WorkItem]:
+            nonlocal made
+            items = []
+            for _ in range(count):
+                made += 1
+                child = make_token_info(row_id=row_id, token_id=f"made-{made}", data={"value": 1})
+                _persist_token_for_scheduler(factory, child)
+                items.append(WorkItem(token=child, current_node_id=NodeID("later")))
+            return items
+
+        def fan_out_then_loop(token, ctx, current_node_id, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls > 100:
+                pytest.fail("the guard did not end a loop that never advances")
+            if calls == 1:
+                return (None, make_items(token.row_id, legal))
+            if calls > legal:
+                return (None, make_items(token.row_id, children))
+            done = RowResult(token=token, final_data=token.row_data, outcome=TerminalOutcome.SUCCESS, path=TerminalPath.GATE_DISCARDED)
+            return (done, [])
+
+        with (
+            patch("elspeth.engine.scheduler_drain.MAX_WORK_QUEUE_ITERATIONS", limit),
+            patch.object(processor, "_process_single_token", side_effect=fan_out_then_loop),
+            pytest.raises(RuntimeError, match=r"Work queue exceeded 4 iterations"),
+        ):
+            processor._drain_work_queue(WorkItem(token=token, current_node_id=NodeID("source-0")), ctx=ctx)
+        assert calls > legal
+
+    def test_iteration_guard_allows_a_chain_within_its_interval(self) -> None:
+        """A short chain at one node ends before the guard asks for progress."""
         _db, factory = _make_factory()
         processor = _make_processor(factory)
         ctx = make_context(
@@ -1381,8 +1429,6 @@ class TestDrainWorkQueueIterationGuard:
     def test_max_iterations_constant_is_reasonable(self) -> None:
         """MAX_WORK_QUEUE_ITERATIONS should be at least 1000."""
         assert MAX_WORK_QUEUE_ITERATIONS >= 1000
-        max_supported_copies = BatchReplicateConfig.model_json_schema()["properties"]["max_copies"]["maximum"]
-        assert max_supported_copies < MAX_WORK_QUEUE_ITERATIONS
 
 
 class TestDurableSchedulerResumeDrain:

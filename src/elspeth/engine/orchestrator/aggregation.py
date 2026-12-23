@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING
 from elspeth.contracts.enums import TriggerType
 from elspeth.contracts.errors import OrchestrationInvariantError
 from elspeth.contracts.types import NodeID
-from elspeth.engine.admission import shutdown_requested
+from elspeth.engine.admission import user_stop_requested
 from elspeth.engine.orchestrator.outcomes import accumulate_row_outcomes
 from elspeth.engine.orchestrator.ports import AggregationProcessorPort
 from elspeth.engine.orchestrator.run_state import AggNodeEntry, PendingTokenMap
@@ -29,7 +29,7 @@ from elspeth.engine.orchestrator.types import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from elspeth.contracts import TransformProtocol
     from elspeth.contracts.plugin_context import PluginContext
@@ -109,6 +109,8 @@ def check_aggregation_timeouts(
     ctx: PluginContext,
     pending_tokens: PendingTokenMap,
     agg_transform_lookup: Mapping[str, AggNodeEntry] | None = None,
+    *,
+    check_coordination_latch: Callable[[], None] | None,
 ) -> AggregationFlushResult:
     """Check and flush any aggregations whose timeout has expired.
 
@@ -132,6 +134,8 @@ def check_aggregation_timeouts(
         agg_transform_lookup: Pre-computed dict mapping node_id_str ->
             AggNodeEntry(transform, node_id).
             If None, lookup is computed on each call (less efficient).
+        check_coordination_latch: The caller's authority check, asked before a
+            stop is acted on (``engine.admission.user_stop_requested``).
 
     Returns:
         AggregationFlushResult with counts for succeeded, failed, routed,
@@ -140,7 +144,7 @@ def check_aggregation_timeouts(
     counters: ExecutionCounters | None = None
 
     for agg_node_id_str, agg_settings in config.aggregation_settings.items():
-        if shutdown_requested(ctx.shutdown_event):
+        if user_stop_requested(ctx.shutdown_event, check_coordination_latch=check_coordination_latch):
             break
         agg_node_id = NodeID(agg_node_id_str)
 
@@ -199,6 +203,8 @@ def flush_remaining_aggregation_buffers(
     processor: EndOfInputBarrierProcessorPort,
     ctx: PluginContext,
     pending_tokens: PendingTokenMap,
+    *,
+    check_coordination_latch: Callable[[], None] | None,
 ) -> AggregationFlushResult:
     """Flush remaining aggregation buffers at end-of-source.
 
@@ -221,6 +227,8 @@ def flush_remaining_aggregation_buffers(
         processor: RowProcessor-compatible handle with public aggregation facades
         ctx: Plugin context for transform execution
         pending_tokens: Dict of sink_name -> tokens to append results to
+        check_coordination_latch: The caller's authority check, asked before a
+            stop is acted on (``engine.admission.user_stop_requested``).
 
     Returns:
         AggregationFlushResult with counts for succeeded, failed, routed,
@@ -235,7 +243,7 @@ def flush_remaining_aggregation_buffers(
 
     released = False
     for agg_node_id_str, agg_settings in config.aggregation_settings.items():
-        if shutdown_requested(ctx.shutdown_event):
+        if user_stop_requested(ctx.shutdown_event, check_coordination_latch=check_coordination_latch):
             break
         if released:
             # A peer can claim the previous node's output and feed this
@@ -246,7 +254,10 @@ def flush_remaining_aggregation_buffers(
                 break
             generation = processor.scheduler_drain_generation
             accumulate_row_outcomes(processor.run_barrier_intake(ctx), counters, pending_tokens)
-            if shutdown_requested(ctx.shutdown_event) or generation != processor.scheduler_drain_generation:
+            if (
+                user_stop_requested(ctx.shutdown_event, check_coordination_latch=check_coordination_latch)
+                or generation != processor.scheduler_drain_generation
+            ):
                 break
             released = False
         agg_node_id = NodeID(agg_node_id_str)

@@ -35,7 +35,12 @@ from elspeth.contracts import (
     SecretResolutionInput,
 )
 from elspeth.contracts.checkpoint import ResumeRefusalCause
-from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, mint_worker_id
+from elspeth.contracts.coordination import (
+    DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
+    CoordinationToken,
+    StoreUnansweredPolicy,
+    mint_worker_id,
+)
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import (
     GracefulShutdownError,
@@ -89,13 +94,17 @@ from elspeth.engine.orchestrator.run_status import (
 )
 from elspeth.engine.orchestrator.shutdown import shutdown_handler_context
 from elspeth.engine.orchestrator.source_compatibility import admit_source_configuration
+from elspeth.engine.orchestrator.source_lifecycle_recorder import SourceReadProgress
 from elspeth.engine.orchestrator.source_replay import prepare_audited_sources
+from elspeth.engine.orchestrator.unanswered_ending import leaves_run_for_successor
+from elspeth.engine.spans import _canonical_trace_started_at
 
 if TYPE_CHECKING:
     import threading
     from collections.abc import Callable, Iterator
 
     from elspeth.contracts.audit_export import AuditExportContentStore, AuditExportContentStoreResolver
+    from elspeth.contracts.coordination import StopCause
     from elspeth.contracts.payload_identity import PayloadAssociation
     from elspeth.contracts.payload_store import PayloadStore
     from elspeth.contracts.plugin_policy_audit import WebPluginPolicyEvidence
@@ -181,7 +190,8 @@ class ExecuteRun(Protocol):
         payload_store: PayloadStore,
         shutdown_event: threading.Event,
         coordination_token: CoordinationToken,
-        check_coordination_latch: Callable[[], None] | None = None,
+        check_coordination_latch: Callable[[], None] | None,
+        stop_cause: Callable[[], StopCause] | None,
         before_plugin_effects: Callable[[], RecorderFactory | None] | None = None,
     ) -> RunResult: ...
 
@@ -200,8 +210,10 @@ class RunLifecycleCoordinator:
         canonical_version: str,
         rate_limit_policy: RateLimitPolicy = NO_RATE_LIMIT_REGISTRY,
         issued_runs: Mapping[int, AdmittedRun] | None = None,
+        source_progress: SourceReadProgress | None = None,
     ) -> None:
         self._issued_runs = issued_runs if issued_runs is not None else {}
+        self._source_progress = source_progress if source_progress is not None else SourceReadProgress()
         self._db = db
         self._events = events
         self._ceremony = ceremony
@@ -463,7 +475,7 @@ class RunLifecycleCoordinator:
             try:
                 self._record_deferred_secret_resolutions(factory, secret_resolutions, coordination_token=coordination_token)
                 started = RunStarted(
-                    timestamp=run.started_at,
+                    timestamp=_canonical_trace_started_at(run.started_at),
                     run_id=run.run_id,
                     config_hash=run.config_hash,
                     source_plugin=first_source.name,
@@ -473,6 +485,9 @@ class RunLifecycleCoordinator:
                 self._events.emit(started)
                 self._events.emit(PhaseCompleted(phase=PipelinePhase.DATABASE, duration_seconds=time.perf_counter() - phase_start))
             except BaseException:
+                # No source has been read in this phase, so nothing could
+                # continue this run: it is recorded as failed whatever the
+                # caller asked for when the audit database gives no answer.
                 finalization = RunFinalization()
                 try:
                     with best_effort("Finalize failed database initialization", run_id=run.run_id):
@@ -628,13 +643,15 @@ class RunLifecycleCoordinator:
         openrouter_catalog_source: str | None = None,
         web_plugin_policy_evidence: WebPluginPolicyEvidence | None = None,
         run_prompt_inputs: tuple[RunPromptInputEvidence, ...] = (),
-        check_coordination_latch: Callable[[], None] | None = None,
+        check_coordination_latch: Callable[[], None] | None,
+        stop_cause: Callable[[], StopCause] | None,
         initialize_database_phase: InitializeDatabasePhase,
         pre_effect_guard: Callable[[], None] | None = None,
         run_start_permit: RunStartPermitBinding | None = None,
         payload_admission: RunPayloadAdmission | AuditOnlyAdmission | None = None,
         payload_associations: tuple[PayloadAssociation, ...] = (),
         payload_context: RunPayloadContext | None = None,
+        store_unanswered: StoreUnansweredPolicy = StoreUnansweredPolicy.FAIL,
         execute_run: ExecuteRun,
     ) -> RunResult:
         """Execute a pipeline run (see ``Orchestrator.run`` for the public contract).
@@ -793,6 +810,7 @@ class RunLifecycleCoordinator:
         _heartbeat: RunHeartbeatThread | None = None
         caller_authority = CallerAuthorityGuard(check_coordination_latch)
         finalization = RunFinalization()
+        left_for_successor = False
         completed_result: RunResult | None = None
         run_start_time = time.perf_counter()
         run_span_stack = ExitStack()
@@ -847,6 +865,7 @@ class RunLifecycleCoordinator:
                     # epoch/membership fences — both independently refuse the same
                     # writes — but the latch surfaces the condition proactively.
                     check_coordination_latch=_check_combined_coordination_latch,
+                    stop_cause=stop_cause,
                     before_plugin_effects=begin_plugin_effects,
                 )
 
@@ -961,24 +980,39 @@ class RunLifecycleCoordinator:
         except BaseException as exc:
             with best_effort("Stop fresh run heartbeat during failure", run_id=run.run_id):
                 finalization.stop_heartbeat(_heartbeat)
-            caller_authority.raise_on_loss(exc.original_error if isinstance(exc, _RunFailedWithPartialResultError) else exc)
-            with best_effort("Report fresh run failure", run_id=run.run_id):
-                if finalization.status is RunStatus.RUNNING:
-                    if isinstance(exc, GracefulShutdownError):
-                        self._ceremony.emit_interrupted_ceremony(
-                            run.run_id, factory, exc, run_start_time, finalization=finalization, coordination_token=coordination_token
-                        )
-                    else:
-                        self._ceremony.emit_failed_ceremony(
-                            run.run_id,
-                            factory,
-                            run_start_time,
-                            exc.partial_result if isinstance(exc, _RunFailedWithPartialResultError) else None,
-                            finalization=finalization,
-                            coordination_token=coordination_token,
-                        )
-                elif finalization.status is not None and completed_result is not None and not finalization.release_attempted:
-                    self._ceremony.emit_partial_summary(run_id=run.run_id, result=completed_result, start_time=run_start_time)
+            pending = exc.original_error if isinstance(exc, _RunFailedWithPartialResultError) else exc
+            caller_authority.raise_on_loss(pending)
+            if finalization.status is RunStatus.RUNNING:
+                # An ending is about to be recorded. The caller is asked once
+                # more first. Then an audit database that gave no answer may
+                # leave the run for a successor (unanswered_ending.py); the
+                # states are this process's own, since that database is away.
+                caller_authority.ask_before_stamp(pending)
+                left_for_successor = leaves_run_for_successor(
+                    store_unanswered,
+                    pending,
+                    self._source_progress.states(run.run_id, config.sources),
+                    run_id=run.run_id,
+                    heartbeat_failure=finalization.heartbeat_failure(_heartbeat),
+                )
+            if not left_for_successor:
+                with best_effort("Report fresh run failure", run_id=run.run_id):
+                    if finalization.status is RunStatus.RUNNING:
+                        if isinstance(exc, GracefulShutdownError):
+                            self._ceremony.emit_interrupted_ceremony(
+                                run.run_id, factory, exc, run_start_time, finalization=finalization, coordination_token=coordination_token
+                            )
+                        else:
+                            self._ceremony.emit_failed_ceremony(
+                                run.run_id,
+                                factory,
+                                run_start_time,
+                                exc.partial_result if isinstance(exc, _RunFailedWithPartialResultError) else None,
+                                finalization=finalization,
+                                coordination_token=coordination_token,
+                            )
+                    elif finalization.status is not None and completed_result is not None and not finalization.release_attempted:
+                        self._ceremony.emit_partial_summary(run_id=run.run_id, result=completed_result, start_time=run_start_time)
             if isinstance(exc, _RunFailedWithPartialResultError):
                 raise_keeping_own_links(exc.original_error.with_traceback(exc.original_traceback))
             raise
@@ -986,8 +1020,14 @@ class RunLifecycleCoordinator:
             try:
                 with best_effort("Stop fresh run heartbeat during cleanup", run_id=run.run_id):
                     finalization.stop_heartbeat(_heartbeat)
-                finalization.release(factory, coordination_token=coordination_token, authority_lost=caller_authority.lost)
+                finalization.release(
+                    factory,
+                    coordination_token=coordination_token,
+                    authority_lost=caller_authority.lost,
+                    left_for_successor=left_for_successor,
+                )
             finally:
+                self._source_progress.forget(run.run_id)
                 try:
                     run_span_stack.__exit__(*sys.exc_info())
                 finally:

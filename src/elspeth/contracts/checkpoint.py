@@ -76,6 +76,7 @@ class ResumeRefusalCause(StrEnum):
     UNCERTAIN_REMOTE_EFFECT = "uncertain_remote_effect"
     GROUP_UNSATISFIABLE = "group_unsatisfiable"
     EXPORT_ALREADY_COMPLETED = "export_already_completed"
+    RUN_OWNED_BY_ADMITTING_SERVICE = "run_owned_by_admitting_service"
 
 
 @dataclass(frozen=True, slots=True)
