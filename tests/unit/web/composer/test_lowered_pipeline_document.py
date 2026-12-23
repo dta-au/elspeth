@@ -364,12 +364,27 @@ def test_an_empty_fork_list_is_written_for_the_engine_to_refuse() -> None:
     assert generate_pipeline_dict(state)["gates"][0]["fork_to"] == []
 
 
-def test_web_only_option_keys_stay_out_of_every_node_entry() -> None:
-    provenance = {"approved_prompt_artifact_hash": "a" * 64}
+def test_web_only_option_keys_stay_out_of_every_node_and_sink_entry() -> None:
+    options = {"value_field": "amount", "blob_ref": "b1"}
     nodes = (
-        _node("ask", "transform", plugin="llm", on_error="discard", options={"profile": "fast"} | provenance),
-        _node("batch", "aggregation", plugin="batch_stats", on_error="discard", options={"value_field": "amount", "blob_ref": "b1"}),
+        _node("ask", "transform", plugin="llm", on_error="discard", options={"profile": "fast", "approved_prompt_artifact_hash": "a" * 64}),
+        _node("clean", "transform", plugin="passthrough", on_error="discard", options=options),
+        _node("batch", "aggregation", plugin="batch_stats", on_error="discard", options=options),
+        _node(
+            "gathered",
+            "collector",
+            plugin="batch_stats",
+            on_success="done",
+            options=options,
+            scope_name="lines",
+            scope_opener="clean",
+            scope_policy="require_all",
+        ),
     )
-    document = generate_pipeline_dict(replace(_largest_state(), nodes=nodes))
-    assert document["transforms"][0]["options"] == {"profile": "fast"}
-    assert document["aggregations"][0]["options"] == {"value_field": "amount"}
+    outputs = (OutputSpec(name="done", plugin="json", options=options, on_write_failure="discard"),)
+    document = generate_pipeline_dict(replace(_largest_state(), nodes=nodes, outputs=outputs))
+    kept = {"value_field": "amount"}
+    assert [entry["options"] for entry in document["transforms"]] == [{"profile": "fast"}, kept]
+    assert document["aggregations"][0]["options"] == kept
+    assert document["collectors"][0]["options"] == kept
+    assert document["sinks"]["done"]["options"] == kept
