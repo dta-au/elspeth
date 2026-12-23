@@ -303,7 +303,7 @@ def _envelope_value(step: Step, path: tuple[str, ...], value: Any) -> None:
 _OWN = frozenset({"data", "affected_nodes", "applied_component", "post_call_hints"})
 
 
-def result_rule(own_value: Callable[[Step, tuple[str, ...], Any], None]) -> Assertion:
+def result_rule(own_value: Callable[[Run, Step, tuple[str, ...], Any], None]) -> Assertion:
     """Check every position that a successful run fills. ``own_value`` holds the meaning of what the tool itself fills."""
 
     def check(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
@@ -326,7 +326,7 @@ def result_rule(own_value: Callable[[Step, tuple[str, ...], Any], None]) -> Asse
                 elif cell.scenario is Scenario.ABSENT:
                     shown = Facet.SHOWN if value is _LOST or value is None else shown
                 elif value is not _LOST and value is not None and value not in ("", [], {}):
-                    own_value(step, path, value) if path[0] in _OWN else _envelope_value(step, path, value)
+                    own_value(run, step, path, value) if path[0] in _OWN else _envelope_value(step, path, value)
                     shown = Facet.SHOWN
         return shown
 
@@ -357,6 +357,11 @@ def _difference(product: Mapping[str, Any]) -> Any:
     }
 
 
+def said(value: Any) -> Any:
+    """Hints as a caller reads them. The Python result holds the tools that a hint requires beside its text."""
+    return [item["text"] if isinstance(item, Mapping) else item for item in value]
+
+
 def decided(expected: Callable[[Run, Step], Mapping[str, Any]]) -> Assertion:
     """Hold every envelope key that a tool decides to the value that the tool's own claim states for the call.
 
@@ -375,6 +380,7 @@ def decided(expected: Callable[[Run, Step], Mapping[str, Any]]) -> Assertion:
             assert stated.keys() == DECIDED_KEYS, "the claim does not state every key that a tool decides"
             product = step.product(projection)
             value = _difference(product) if key == "validation_delta" else product[key] if key in product else LEFT_OUT
+            value = said(value) if key == "post_call_hints" and value != LEFT_OUT else value
             assert value == stated[key], f"{key} says {value}"
             shown = Facet.SHOWN
         return shown

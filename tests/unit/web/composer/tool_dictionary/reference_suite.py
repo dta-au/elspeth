@@ -57,7 +57,7 @@ async def observe_case(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, ca
             assert approval.decision == decision
             assert_approval_meaning(approval)
             variants.append(approval.observation())
-    elif "web.openai_strict" in expected:
+    elif any(name.startswith("web.") for name in expected):
         for web in await run_web_case(snapshot, tool, case_id):
             assert_web_meaning(web)
             variants.append(web.observation())

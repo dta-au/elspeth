@@ -6,7 +6,9 @@ import re
 from collections.abc import Callable, Mapping
 from types import MappingProxyType
 from typing import Any
+from uuid import UUID
 
+from elspeth.web.composer.tool_batch import NO_CHANGE_HINT_TEXT
 from elspeth.web.composer.tool_dictionary.eligibility import EntryPath, Lifecycle
 from elspeth.web.composer.tool_dictionary.records import ProofCell, RequirementKind, Scenario
 from tests.unit.web.composer.tool_dictionary.claim_rules import (
@@ -20,6 +22,7 @@ from tests.unit.web.composer.tool_dictionary.claim_rules import (
     decided,
     never_filled,
     result_rule,
+    said,
     semantic,
 )
 from tests.unit.web.composer.tool_dictionary.evidence import Run, Step
@@ -87,9 +90,56 @@ def edits_metadata_only(run: Run, cell: ProofCell, ground: Ground) -> Facet | No
     return shown
 
 
-def _receipt(step: Step, path: tuple[str, ...], value: Any) -> None:
-    assert path[0] == "data", f"a metadata edit fills {path[0]}"
+def _staged(run: Run) -> bool:
+    return run.surface.lifecycle is Lifecycle.STAGE
+
+
+# A model that reads this has to know that nothing is applied yet, what the validation beside it speaks of, and to wait.
+_WAITS = ("has not been applied", "describes the unchanged current pipeline", "until the user accepts or rejects this proposal")
+
+
+def _proposal(step: Step, value: Any) -> None:
+    assert set(value) == {"status", "proposal_id", "tool_name", "summary", "message"}
+    assert value["status"] == "APPROVAL_REQUIRED" and value["tool_name"] == "set_metadata"
+    assert str(UUID(value["proposal_id"])) == value["proposal_id"]
+    assert value["summary"].strip() and all(part in value["message"] for part in _WAITS)
+
+
+def stages_an_edit(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
+    """While approval is needed an edit leaves the draft alone. A change waits as one proposal, equal content makes none."""
+    if cell.kind is not RequirementKind.EFFECTS or not _staged(run):
+        return None
+    shown = None
+    for step in run.steps:
+        assert step.before == step.after
+        waiting = step.resources["pending_proposals"]
+        for name in ("blob_writes", "review_writes"):
+            assert step.resources[name] is None or step.resources[name][0] == step.resources[name][1], name
+        changes = step.executed and bool(_changed(step))
+        assert waiting is not None and waiting[1] == waiting[0] + (1 if changes else 0)
+        if not step.executed:
+            shown = Facet.SHOWN if cell.scenario is Scenario.REFUSAL else shown
+            continue
+        assert step.succeeded
+        if (cell.scenario in (Scenario.SUCCESS, Scenario.LIFECYCLE) and changes) or (
+            cell.scenario is Scenario.EQUAL_CONTENT and not changes
+        ):
+            shown = Facet.SHOWN
+    return shown
+
+
+def _receipt(run: Run, step: Step, path: tuple[str, ...], value: Any) -> None:
+    """The fields that changed. While approval is pending a change is answered with its proposal instead."""
     changed = _changed(step)
+    if path == ("post_call_hints",):
+        assert _staged(run) and not changed and said(value) == [NO_CHANGE_HINT_TEXT]
+        return
+    assert path[0] == "data", f"a metadata edit fills {path[0]}"
+    if _staged(run) and changed:
+        data = step.actual["members"]["data"]
+        _proposal(step, data)
+        assert value == (data if path == ("data",) else data[path[1]])
+        return
     expected: dict[str, Any] = {"changed_fields": changed} if changed else {"changed_fields": [], "message": NOTHING_CHANGED}
     if path == ("data",):
         assert value == expected
@@ -99,14 +149,20 @@ def _receipt(step: Step, path: tuple[str, ...], value: Any) -> None:
 
 def _new_version_and_nothing_else(run: Run, step: Step) -> Mapping[str, Any]:
     """An edit is a new version. It touches no step and changes nothing in the validation. A proposal edits nothing yet."""
-    staged = run.surface.lifecycle is Lifecycle.STAGE
+    staged = _staged(run)
     return {
         "version": step.before["version"] + (0 if staged else 1),
         "affected_nodes": [],
         "applied_component": LEFT_OUT,
-        "post_call_hints": LEFT_OUT,
+        "post_call_hints": [NO_CHANGE_HINT_TEXT] if staged and not _changed(step) else LEFT_OUT,
         "validation_delta": LEFT_OUT if staged else NO_DIFFERENCE,
     }
+
+
+def metadata_never_fills(run: Run, cell: ProofCell, ground: Ground) -> Shown:
+    """No edit of the metadata touches a step or a plugin. Only a staged edit with equal content carries a hint."""
+    keys = ("affected_nodes", "applied_component", "validation_guidance")
+    return never_filled(*keys, *(() if _staged(run) else ("post_call_hints",)))(run, cell, ground)
 
 
 def no_runtime_check_outside_the_web(run: Run, cell: ProofCell, ground: Ground) -> Shown:
@@ -187,9 +243,17 @@ def _null_kept(step: Step) -> bool:
     return step.succeeded and None in step.received["patch"].values() and any(_kept(field)(step) for field in _FIELDS)
 
 
+def _waits(step: Step) -> bool:
+    """The answer is a proposal. It holds the edit as it was sent, and nothing is applied yet."""
+    return step.succeeded and "proposal_id" in step.actual["members"]["data"]
+
+
 def _cleared(step: Step) -> bool:
     if not step.succeeded or "description" not in _patch(step) or _patch(step)["description"]:
         return False
+    if _waits(step):
+        assert step.admitted["patch"]["description"] == "" and step.after == step.before
+        return True
     assert step.before["metadata"]["description"] and step.after["metadata"]["description"] == ""
     return True
 
@@ -206,7 +270,7 @@ def _edited(step: Step) -> bool:
 
 
 def _listed(step: Step) -> bool:
-    if not _edited(step):
+    if not _edited(step) or _waits(step):
         return False
     assert step.actual["members"]["data"] == {"changed_fields": _changed(step)}
     return True
@@ -258,11 +322,10 @@ METADATA_RULES: Mapping[str, ClaimRule] = MappingProxyType(
     {
         "metadata_refusal": ClaimRule(RequirementKind.REFUSAL, metadata_refusal),
         "edits_metadata_only": ClaimRule(RequirementKind.EFFECTS, edits_metadata_only),
+        "stages_an_edit": ClaimRule(RequirementKind.EFFECTS, stages_an_edit),
         "metadata_receipt": ClaimRule(RequirementKind.RESULT, result_rule(_receipt)),
         "metadata_decides": ClaimRule(RequirementKind.RESULT, decided(_new_version_and_nothing_else)),
-        "metadata_never_fills": ClaimRule(
-            RequirementKind.RESULT, never_filled("affected_nodes", "applied_component", "post_call_hints", "validation_guidance")
-        ),
+        "metadata_never_fills": ClaimRule(RequirementKind.RESULT, metadata_never_fills),
         "no_runtime_check_outside_the_web": ClaimRule(RequirementKind.RESULT, no_runtime_check_outside_the_web),
         "repeated_edit": ClaimRule(RequirementKind.IDENTITY, repeated_edit),
         "omitted_field_stays": ClaimRule(RequirementKind.WIDENING, omitted_field_stays),

@@ -206,7 +206,11 @@ def test_metadata_widenings_and_approval_products_are_distinct(live: RegistrarSn
         leaves = _positions(fact)
         if fact.surface.lifecycle is Lifecycle.STAGE:
             assert ("web", ("data", "proposal_id")) in leaves
-            assert ("web", ("data", "changed_fields")) not in leaves
+            # A change is answered with its proposal, equal content with the tool's own receipt.
+            assert ("web", ("data", "changed_fields")) in leaves
+            presence = {leaf.path: leaf.presence for leaf in fact.result_leaves if leaf.projection == "web"}
+            assert presence["data",] is Presence.ALWAYS and presence["validation_delta",] is Presence.NEVER
+            assert presence["data", "proposal_id"] is presence["data", "changed_fields"] is Presence.OPTIONAL
         elif fact.surface.lifecycle is Lifecycle.ACCEPT:
             assert ("approval", ("committed_state_id",)) in leaves
             assert ("approval", ("audit_event_id",)) in leaves

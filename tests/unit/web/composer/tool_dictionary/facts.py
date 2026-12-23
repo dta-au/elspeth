@@ -171,9 +171,10 @@ def _envelope_leaves(tool: ToolDeclaration, schema: type, lifecycle: Lifecycle, 
     leaves = {path: presence for path, presence in _record_leaves(schema).items() if path != ("data",)}
     if tool.name not in _ALL_MUTATION_TOOL_NAMES:
         leaves[("validation_guidance",)] = Presence.NEVER
-    elif lifecycle is not Lifecycle.STAGE:
-        # The dispatcher gives every successful write the validation from before it. A staged write changed nothing yet.
-        leaves[("validation_delta",)] = Presence.ALWAYS
+    else:
+        # The dispatcher gives every successful write the validation from before it. A staged write changed nothing yet,
+        # and both of its answers leave the earlier validation out.
+        leaves[("validation_delta",)] = Presence.NEVER if lifecycle is Lifecycle.STAGE else Presence.ALWAYS
     if not should_augment_with_plugin_schemas(tool.name):
         leaves[("plugin_schemas",)] = Presence.NEVER
     if wire and schema is AdmittedDiscoveryPayload:
@@ -196,8 +197,10 @@ def _result_leaves(
 ) -> tuple[tuple[ResultLeaf, ...], tuple[CarriedEnvelope, ...]]:
     path = surface.member.path
     if surface.lifecycle is Lifecycle.STAGE:
-        # The candidate receipt is not the result returned to the provider while approval is pending.
-        data = {("data",): Presence.ALWAYS, **{("data", *key): presence for key, presence in _record_leaves(_ProposalPayload).items()}}
+        # A change is answered with its proposal. A write that changes nothing makes no proposal and keeps its own answer.
+        proposal = {("data", *key): presence for key, presence in _record_leaves(_ProposalPayload).items()}
+        own: dict[_Path, Presence] = {key: presence for key, presence in data.items() if presence is not Presence.NEVER}
+        data = _either([{("data",): Presence.ALWAYS, **proposal}, own])
     elif surface.admission is AdmissionMode.SCHEMA_RETURNING and data[("data",)] is Presence.NEVER:
         # This mode answers refused arguments with a result whose data names the error.
         data = {**data, ("data",): Presence.OPTIONAL}

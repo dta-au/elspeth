@@ -34,7 +34,7 @@ def _true_of_the_language(text: str) -> bool:
     return True
 
 
-def _own_value(step: Step, path: tuple[str, ...], value: Any) -> None:
+def _own_value(run: Run, step: Step, path: tuple[str, ...], value: Any) -> None:
     assert path[0] == "data", f"a read fills {path[0]}"
     text = value["grammar"] if path == ("data",) else value
     if path == ("data",):
