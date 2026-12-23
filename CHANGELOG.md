@@ -661,6 +661,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- A web run with thousands of LLM calls could finish its work and stay
+  `running`; the server then stopped and could not start again (measured at
+  6,000 calls, one millisecond from the database). Such a run now ends, and can
+  be resumed or recovered. Charging a call no longer gets slower as the run
+  gets longer.
 - `elspeth resume` writes each CSV, text and JSON Lines output in its configured
   mode and with its configured collision policy, so the files are those of an
   uninterrupted run.
