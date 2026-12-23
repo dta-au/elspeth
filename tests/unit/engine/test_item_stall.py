@@ -12,6 +12,8 @@ from elspeth.contracts.coordination import DEFAULT_ITEM_STALL_BUDGET_SECONDS
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.engine.item_stall import item_stall_seconds
 from elspeth.plugins.infrastructure.batching import BatchTransformMixin
+from elspeth.plugins.infrastructure.clients.retrieval.azure_search import LONGEST_TOKEN_REQUEST_SECONDS
+from elspeth.plugins.infrastructure.local_work import ASSUMED_SLOWEST_BYTES_PER_SECOND
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 
 # Transforms that work in memory on one row, or only on a batch at the leader.
@@ -88,3 +90,40 @@ def test_a_batch_transform_cannot_wait_longer_than_it_states() -> None:
 
     with pytest.raises(FrameworkBugError, match="waits 3601 s for a row but states a longest call of 3600 s"):
         _Unstated().init_batch_processing(max_pending=1, output=MagicMock(), batch_wait_timeout=3601.0)
+
+
+_TEN_MINUTES_OF_BYTES = 600 * ASSUMED_SLOWEST_BYTES_PER_SECOND
+_PAGES: dict[str, Any] = {"http": {"allowed_origins": ["https://example.com"]}, "pagination": {"mode": "link_header"}}
+
+
+def _with(config: dict[str, Any], changes: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(config)
+    for key, value in changes.items():
+        merged[key] = _with(merged.get(key, {}), value) if isinstance(value, dict) else value
+    return merged
+
+
+@pytest.mark.parametrize(
+    ("name", "base", "changes", "added"),
+    [
+        ("web_scrape", {}, {"http": {"timeout": 930}}, 900.0),
+        ("web_scrape", {}, {"http": {"max_body_bytes": 10 * 1024 * 1024 + _TEN_MINUTES_OF_BYTES}}, 600.0),
+        ("web_scrape", _PAGES, {"pagination": {"max_elapsed_seconds": 3600.0}}, 3480.0),
+        ("web_scrape", _PAGES, {"pagination": {"max_total_records": 10_000}}, 90.0),
+        ("web_scrape", _PAGES, {"pagination": {"max_total_body_bytes": 10 * 1024 * 1024 + _TEN_MINUTES_OF_BYTES}}, 600.0),
+        ("blob_fetch", {}, {"http": {"timeout": 930}}, 900.0),
+        ("blob_fetch", {}, {"http": {"max_body_bytes": 10 * 1024 * 1024 + _TEN_MINUTES_OF_BYTES}}, 600.0),
+        ("pdf_rasterize", {"max_total_bytes": 1024}, {"max_total_bytes": 1024 + _TEN_MINUTES_OF_BYTES}, 600.0),
+        ("azure_ai_search", {}, {"request_timeout": 930.0}, 900.0),
+        ("azure_ai_search", {}, {"api_key": None, "use_managed_identity": True}, LONGEST_TOKEN_REQUEST_SECONDS),
+    ],
+)
+def test_a_configured_value_that_allows_a_longer_call_raises_the_stated_time(
+    name: str, base: dict[str, Any], changes: dict[str, Any], added: float
+) -> None:
+    [transform] = [each for each in get_shared_plugin_manager().get_transforms() if each.name == name]
+    assert issubclass(transform, TimeBoundedCall)
+    config = _with(transform.probe_config(), base)
+    before, after = transform(config), transform(_with(config, changes))
+    assert isinstance(before, TimeBoundedCall) and isinstance(after, TimeBoundedCall)
+    assert after.longest_call_seconds - before.longest_call_seconds == pytest.approx(added)

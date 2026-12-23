@@ -87,6 +87,7 @@ from elspeth.plugins.infrastructure.clients.http import (
 )
 from elspeth.plugins.infrastructure.clients.response_text import ResponseAdmissionError
 from elspeth.plugins.infrastructure.config_base import TransformDataConfig
+from elspeth.plugins.infrastructure.local_work import local_call_seconds
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.transforms.web_scrape_auth import WebScrapeAuthConfig
@@ -904,7 +905,7 @@ class WebScrapeTransform(BaseTransform, TimeBoundedCall):
     name = "web_scrape"
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:d87c54437613fc09"
+    source_file_hash: str | None = "sha256:69ff0e832e167220"
     config_model = WebScrapeConfig
     passes_through_input = True
     fetches_http = True
@@ -1329,8 +1330,16 @@ class WebScrapeTransform(BaseTransform, TimeBoundedCall):
 
     @property
     def longest_call_seconds(self) -> float:
-        pages = 0.0 if self._pagination is None else float(self._pagination.max_elapsed_seconds)
-        return float(self._timeout) + pages
+        """One request or the whole walk over the pages, then the work on the bodies.
+
+        ``timeout`` covers one request with its redirects and its body.
+        """
+        pages, body_bytes, records = 0.0, self._max_request_body_bytes + self._max_decoded_body_bytes, 0
+        if self._pagination is not None:
+            pages = self._pagination.max_elapsed_seconds
+            body_bytes += self._pagination.max_total_body_bytes
+            records = self._pagination.max_total_records
+        return self._timeout + pages + local_call_seconds(input_bytes=body_bytes, output_rows=records)
 
     def process(self, row: PipelineRow, ctx: TransformContext) -> TransformResult:
         """Fetch URL and enrich row with content and fingerprint.

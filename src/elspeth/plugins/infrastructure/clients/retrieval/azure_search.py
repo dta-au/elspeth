@@ -97,6 +97,11 @@ def _search_results(response: Mapping[str, object]) -> list[object]:
     return results
 
 
+# azure-identity asks the managed identity endpoint up to six times, each with
+# 2 s to connect and azure-core's 300 s to read, and pauses 75 s in all.
+LONGEST_TOKEN_REQUEST_SECONDS = 6 * (2 + 300) + 75
+
+
 class _ManagedIdentityCredential(Protocol):
     def get_token(self, *scopes: str) -> Any:
         """Return an Azure access token for the requested scopes."""

@@ -18,7 +18,11 @@ from elspeth.contracts.batch_runtime import TimeBoundedCall
 from elspeth.contracts.errors import FrameworkBugError, RuntimePreflightFailedError
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.plugin_capabilities import ContentTrust, WebConfigAuthority
-from elspeth.plugins.infrastructure.clients.retrieval.azure_search import AzureSearchProvider, AzureSearchProviderConfig
+from elspeth.plugins.infrastructure.clients.retrieval.azure_search import (
+    LONGEST_TOKEN_REQUEST_SECONDS,
+    AzureSearchProvider,
+    AzureSearchProviderConfig,
+)
 from elspeth.plugins.infrastructure.clients.retrieval.base import RetrievalError
 from elspeth.plugins.infrastructure.sample_connection_options import require_deployment_connection_value
 from elspeth.plugins.transforms.rag.core import RetrievalOutputConfig, RetrievalTransformBase
@@ -100,7 +104,7 @@ class AzureAISearchTransform(RetrievalTransformBase, TimeBoundedCall):
 
     name = "azure_ai_search"
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:e80af2437b4c72c5"
+    source_file_hash: str | None = "sha256:91c9bad419b1e7b1"
     determinism: Determinism = Determinism.EXTERNAL_CALL
     config_model = AzureAISearchConfig
     passes_through_input = True
@@ -157,7 +161,9 @@ class AzureAISearchTransform(RetrievalTransformBase, TimeBoundedCall):
 
     @property
     def longest_call_seconds(self) -> float:
-        return float(self._search_config.request_timeout)
+        """One request; the managed identity may first need a token, outside the request's timeout."""
+        token = LONGEST_TOKEN_REQUEST_SECONDS if self._search_config.use_managed_identity else 0.0
+        return self._search_config.request_timeout + token
 
     def _build_searcher(self, ctx: LifecycleContext) -> AzureSearchProvider:
         if ctx.landscape is None:

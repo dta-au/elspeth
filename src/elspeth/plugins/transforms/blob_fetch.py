@@ -49,6 +49,7 @@ from elspeth.plugins.infrastructure.clients.http import (
 )
 from elspeth.plugins.infrastructure.clients.response_text import has_no_content, response_media_type
 from elspeth.plugins.infrastructure.config_base import TransformDataConfig
+from elspeth.plugins.infrastructure.local_work import local_call_seconds
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.transforms.web_scrape_errors import (
@@ -317,7 +318,7 @@ class BlobFetch(BaseTransform, TimeBoundedCall):
     name = "blob_fetch"
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:e3b6358fa299d614"
+    source_file_hash: str | None = "sha256:e2c77a66b16d0bd6"
     config_model = BlobFetchConfig
     passes_through_input = True
     fetches_http = True
@@ -528,7 +529,8 @@ class BlobFetch(BaseTransform, TimeBoundedCall):
 
     @property
     def longest_call_seconds(self) -> float:
-        return float(self._timeout)
+        """``timeout`` covers the request with its redirects and its body; storing the body follows."""
+        return self._timeout + local_call_seconds(input_bytes=self._max_body_bytes)
 
     def process(self, row: PipelineRow, ctx: TransformContext) -> TransformResult:
         try:
