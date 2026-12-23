@@ -10,6 +10,7 @@ from tests.helpers.composer_pg_http import pg_http_settings
 from tests.helpers.damaged_run_records import (
     DamageKind,
     a_pass_that_cannot_look_keeps_the_run_damaged,
+    a_run_without_its_coordination_seat_blocks_only_itself,
     damaged_run_beside_a_healthy_one,
     stale_landscape_epoch_still_stops_the_start,
 )
@@ -41,6 +42,10 @@ def test_a_damaged_run_blocks_only_its_own_session(
 
 def test_a_pass_that_cannot_look_keeps_the_run_damaged(settings: WebSettings, monkeypatch: pytest.MonkeyPatch) -> None:
     asyncio.run(a_pass_that_cannot_look_keeps_the_run_damaged(settings, monkeypatch, "run_row", "another server's lease"))
+
+
+def test_a_run_without_its_coordination_seat_blocks_only_itself(settings: WebSettings) -> None:
+    asyncio.run(a_run_without_its_coordination_seat_blocks_only_itself(settings))
 
 
 def test_a_store_of_another_epoch_still_stops_the_start(settings: WebSettings) -> None:

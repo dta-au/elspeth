@@ -39,6 +39,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.exc import OperationalError
 
 from elspeth.contracts import NodeType
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.core.landscape.database import (
@@ -583,12 +584,18 @@ def _scheduler(db: LandscapeDB) -> TokenSchedulerRepository:
     return TokenSchedulerRepository(db.engine)
 
 
+def _find_no_seat(repository: RunCoordinationRepository) -> None:
+    with pytest.raises(AuditIntegrityError, match="no coordination seat"):
+        repository.require_seat(run_id=RUN_ID)
+
+
 # Every plain read the coordination and scheduler repositories open with
 # ``engine.connect()``: (id, bind) where bind builds the repository and returns
 # the zero-argument read. Inputs are chosen so no read returns before it
 # connects (``count_ready_in_set`` short-circuits an empty id set).
 _PLAIN_REPOSITORY_READS: tuple[tuple[str, Callable[[LandscapeDB], Callable[[], object]]], ...] = (
     ("seat_holder", lambda db: partial(RunCoordinationRepository(db.engine).seat_holder, run_id=RUN_ID)),
+    ("require_seat", lambda db: partial(_find_no_seat, RunCoordinationRepository(db.engine))),
     (
         "dead_non_leader_workers",
         lambda db: partial(

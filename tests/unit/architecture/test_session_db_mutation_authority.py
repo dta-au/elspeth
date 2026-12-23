@@ -6477,6 +6477,16 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         # The takeover entry point becoming required, checked before BEGIN: +11 lines above; POSITION only.
         connection_escape=True,
     ),
+    # One SELECT of the run's own seat key; it returns nothing and opens no transaction of its own.
+    WriterIdentity(
+        "src/elspeth/core/landscape/run_coordination_repository.py",
+        "RunCoordinationRepository.require_seat",
+        "<non-session-write-connection>",
+        "write_connection",
+        "97d1a4d0bad36eca",
+        1,
+        None,
+    ),
     WriterIdentity(
         "src/elspeth/core/landscape/run_coordination_repository.py",
         "RunCoordinationRepository.dead_non_leader_workers",
@@ -22168,7 +22178,7 @@ def test_live_connection_domain_classification_is_exact() -> None:
         None,
         connection_escape=True,
     )
-    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 65
+    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 66
     assert export_read_transaction in _REVIEWED_NON_SESSION_CONNECTIONS
     expected_session_reachable: tuple[WriterIdentity, ...] = (
         WriterIdentity(

@@ -17,7 +17,7 @@ from uuid import UUID
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import MetaData, Text, create_engine, select, update
+from sqlalchemy import MetaData, Text, create_engine, delete, insert, select, update
 from sqlalchemy.exc import OperationalError
 from structlog.testing import capture_logs
 
@@ -26,7 +26,7 @@ from elspeth.contracts.enums import NodeType, RunStatus, TerminalOutcome, Termin
 from elspeth.core.landscape.database import LandscapeDB, SchemaCompatibilityError
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import metadata as landscape_metadata
-from elspeth.core.landscape.schema import run_coordination_events_table
+from elspeth.core.landscape.schema import run_coordination_events_table, run_coordination_table
 from elspeth.core.landscape.schema import runs_table as landscape_runs_table
 from elspeth.web import app as app_module
 from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata, SourceSpec
@@ -474,6 +474,33 @@ async def a_pass_that_cannot_look_keeps_the_run_damaged(
             passes.allow()
             await passes.wait_for_more(app, 2)
             assert (await client.get(f"/api/runs/{run.run_id}")).json()["status"] == "completed"
+
+
+async def a_run_without_its_coordination_seat_blocks_only_itself(settings: WebSettings) -> None:
+    """Found when the run is read, before a step that would take the seat."""
+    with observed_recovery_passes() as passes, capture_logs() as logs:
+        app = make_app(settings)
+        landscape = create_engine(settings.get_landscape_url())
+        try:
+            async with app.router.lifespan_context(app):
+                run = await seed_ended_run(app, await ensure_owner(app), "interrupted_mid_read")
+                own_seat = run_coordination_table.c.run_id == run.run_id
+                with landscape.begin() as connection:
+                    seat = dict(connection.execute(select(run_coordination_table).where(own_seat)).mappings().one())
+                    connection.execute(delete(run_coordination_table).where(own_seat))
+                as_found = stored_rows(settings, run.run_id)
+                passes.allow()
+                await passes.wait_for_more(app, 2)
+                passes.hold()
+                assert damage_reports(logs) == [(run.run_id, "AuditIntegrityError")]
+                assert stored_rows(settings, run.run_id) == as_found
+                with landscape.begin() as connection:
+                    connection.execute(insert(run_coordination_table).values(**seat))
+                passes.allow()
+                await passes.wait_for_more(app, 2)
+                assert session_status(app, run.run_id) == "cancelled"
+        finally:
+            landscape.dispose()
 
 
 async def stale_landscape_epoch_still_stops_the_start(settings: WebSettings) -> None:

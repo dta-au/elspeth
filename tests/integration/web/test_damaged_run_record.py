@@ -33,6 +33,7 @@ from tests.helpers.damaged_run_records import (
     KeptOutBy,
     SeededRun,
     a_pass_that_cannot_look_keeps_the_run_damaged,
+    a_run_without_its_coordination_seat_blocks_only_itself,
     assert_server_stays_up,
     assert_shown_as_damaged,
     damage_record,
@@ -207,27 +208,7 @@ async def test_two_records_that_contradict_each_other_block_only_that_run(settin
 
 @pytest.mark.asyncio
 async def test_a_run_without_its_coordination_seat_blocks_only_itself(settings: WebSettings) -> None:
-    """Found when the run is read, before a step that would take the seat."""
-    path = make_url(settings.get_landscape_url()).database
-    assert path is not None
-    with observed_recovery_passes() as passes, capture_logs() as logs:
-        app = make_app(settings)
-        async with app.router.lifespan_context(app):
-            run = await seed_ended_run(app, await ensure_owner(app), "interrupted_mid_read")
-            with sqlite3.connect(path) as connection:
-                seat = connection.execute("SELECT * FROM run_coordination WHERE run_id = ?", (run.run_id,)).fetchone()
-                connection.execute("DELETE FROM run_coordination WHERE run_id = ?", (run.run_id,))
-            as_found = stored_rows(settings, run.run_id)
-            passes.allow()
-            await passes.wait_for_more(app, 2)
-            passes.hold()
-            assert damage_reports(logs) == [(run.run_id, "AuditIntegrityError")]
-            assert stored_rows(settings, run.run_id) == as_found
-            with sqlite3.connect(path) as connection:
-                connection.execute(f"INSERT INTO run_coordination VALUES ({', '.join('?' * len(seat))})", seat)
-            passes.allow()
-            await passes.wait_for_more(app, 2)
-            assert session_status(app, run.run_id) == "cancelled"
+    await a_run_without_its_coordination_seat_blocks_only_itself(settings)
 
 
 @pytest.mark.asyncio
