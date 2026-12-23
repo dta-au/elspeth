@@ -1,16 +1,21 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from functools import partial
+
+from sqlalchemy import insert
 
 from elspeth.contracts import NodeStateStatus, NodeType
 from elspeth.contracts.audit import TokenRef
-from elspeth.contracts.enums import FrameKind, TerminalPath
+from elspeth.contracts.enums import CollectorGroupFailureReason, FrameKind, TerminalPath
 from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.scheduler import GroupLossSpec
 from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.core.landscape.database import begin_write
 from elspeth.core.landscape.scheduler_repository import record_group_loss
+from elspeth.core.landscape.schema import collector_group_failures_table
 from tests.fixtures.landscape import RecorderSetup, make_recorder_with_run, register_test_node
+from tests.helpers.sqlite_steps import sqlite_steps
 
 # Minimal contract for tests that only care about token/group lifecycle, not
 # contract content (mirrors test_token_recording.py's _MINIMAL_CONTRACT).
@@ -833,3 +838,51 @@ def test_has_released_group_for_node_discriminates_completed_from_failed() -> No
     assert reads.has_completed_group_for_node(run_id=setup.run_id, node_id=node_id, group_id="g-fork-failed") is True
     # status != COMPLETED -- the release check must NOT.
     assert reads.has_released_group_for_node(run_id=setup.run_id, node_id=node_id, group_id="g-fork-failed") is False
+
+
+def _run_with_empty_groups(*, other_states: int) -> tuple[RecorderSetup, str, str]:
+    """Two groups without members, one of them already failed, and tokens that opened no group."""
+    setup = make_recorder_with_run(run_id="run-empty-groups")
+    opener = register_test_node(setup.factory.data_flow, setup.run_id, "opener")
+    leader = setup.coordination_token
+    groups = []
+    for index in range(other_states + 2):
+        _row, token = setup.factory.data_flow.create_row_with_token(
+            setup.source_node_id, index, {"id": index}, source_row_index=index, ingest_sequence=index, coordination_token=leader
+        )
+        setup.factory.execution.begin_node_state(token.token_id, opener, 1, {"id": index}, member_token=leader.membership)
+        if index < 2:
+            ref = TokenRef(token_id=token.token_id, run_id=setup.run_id)
+            groups.append(setup.factory.data_flow.record_empty_expansion(ref, member_token=leader.membership))
+    waiting, failed = groups
+    with setup.db.engine.begin() as conn:
+        conn.execute(
+            insert(collector_group_failures_table).values(
+                run_id=setup.run_id,
+                group_id=failed,
+                collector_node_id=opener,
+                failure_reason=CollectorGroupFailureReason.EMPTY_EXPANSION.value,
+                recorded_at=datetime.now(UTC),
+            )
+        )
+    return setup, opener, waiting
+
+
+def test_only_an_empty_group_without_a_verdict_is_owed_one() -> None:
+    setup, opener, waiting = _run_with_empty_groups(other_states=3)
+    owed = setup.factory.barrier_restore.pending_empty_expansion_groups
+
+    assert owed(run_id=setup.run_id, opener_node_ids=[opener]) == ((waiting, opener),)
+    assert owed(run_id=setup.run_id, opener_node_ids=["another-opener"]) == ()
+    assert owed(run_id="another-run", opener_node_ids=[opener]) == ()
+
+
+def test_finding_empty_groups_does_not_visit_the_other_node_states_of_the_run() -> None:
+    """Every intake pass asks this, so its work must not grow with the run."""
+    steps = []
+    for other_states in (10, 200):
+        setup, opener, _waiting = _run_with_empty_groups(other_states=other_states)
+        find = partial(setup.factory.barrier_restore.pending_empty_expansion_groups, run_id=setup.run_id, opener_node_ids=[opener])
+        steps.append(sqlite_steps(setup.db.engine, find))
+    few, many = steps
+    assert many == few

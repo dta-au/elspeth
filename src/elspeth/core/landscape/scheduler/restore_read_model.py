@@ -665,19 +665,17 @@ class BarrierRestoreReadModel:
         write the leader-fenced failure marker. Match the opener's completed
         or open node state to this run's declared require_all opener nodes;
         the marker anti-join makes the leader sweep idempotent on takeover.
+
+        The opener's states are joined by token alone. A token belongs to one
+        run, and with the run in the join SQLite reads every node state of the
+        run, in each intake pass, before it looks for an empty group.
         """
         if not opener_node_ids:
             return ()
         query = (
             select(group_records_table.c.group_id, node_states_table.c.node_id)
             .distinct()
-            .join(
-                node_states_table,
-                and_(
-                    node_states_table.c.run_id == group_records_table.c.run_id,
-                    node_states_table.c.token_id == group_records_table.c.opener_token_id,
-                ),
-            )
+            .join(node_states_table, node_states_table.c.token_id == group_records_table.c.opener_token_id)
             .outerjoin(
                 collector_group_failures_table,
                 and_(
