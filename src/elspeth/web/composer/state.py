@@ -4192,6 +4192,27 @@ def _validate_web_scrape_http_identity_not_placeholder(node: NodeSpec) -> tuple[
     return tuple(errors)
 
 
+def aggregation_trigger_error_detail(error: PydanticValidationError) -> str:
+    """Name each trigger key that ``TriggerConfig`` refused, and the keys it allows.
+
+    An unknown key is the user's own text, so the sentence shows at most three of
+    them and at most 40 characters of each.
+    """
+    unknown: list[str] = []
+    details: list[str] = []
+    for item in error.errors():
+        location = ".".join(str(part) for part in item["loc"])
+        if item["type"] == "extra_forbidden":
+            unknown.append(location)
+        else:
+            details.append(f"{location}: {item['msg']}" if location else str(item["msg"]))
+    if unknown:
+        shown = ", ".join(repr(key if len(key) <= 40 else f"{key[:40]}...") for key in unknown[:3])
+        more = f" and {len(unknown) - 3} more" if len(unknown) > 3 else ""
+        details.append(f"unknown trigger key {shown}{more}; allowed keys: {', '.join(TriggerConfig.model_fields)}")
+    return "; ".join(details)
+
+
 def _parse_aggregation_trigger(node_id: str, trigger: Mapping[str, Any]) -> tuple[TriggerConfig | None, ValidationEntry | None]:
     """Parse a composer-authored aggregation trigger at the Tier-3 boundary.
 
@@ -4208,10 +4229,9 @@ def _parse_aggregation_trigger(node_id: str, trigger: Mapping[str, Any]) -> tupl
     try:
         return TriggerConfig.model_validate(deep_thaw(trigger)), None
     except PydanticValidationError as exc:
-        detail = "; ".join(str(error["msg"]) for error in exc.errors())
         return None, ValidationEntry(
             component=f"node:{node_id}",
-            message=f"Aggregation '{node_id}' trigger is invalid: {detail}",
+            message=f"Aggregation '{node_id}' trigger is invalid: {aggregation_trigger_error_detail(exc)}",
             severity="high",
             error_code="aggregation_trigger_invalid",
         )
