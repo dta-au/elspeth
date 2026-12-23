@@ -1277,7 +1277,7 @@ _EXPECTED_PRODUCTION_CALLER_SHA256 = "e3899b620ffa7be421185b046a210f03bc9378b499
 # write_publication_on -> _write_on, cleanup_orphan_temp -> _insert_event_on), none departed or moved.
 # Returning reserved payloads adds eight payload helper edges (closure: _save and
 # _unassign_seed, issuance: _return_member) and replaces three.
-_EXPECTED_SUBORDINATE_EDGE_COUNT = 258
+_EXPECTED_SUBORDINATE_EDGE_COUNT = 259
 # Export retry repair: 154 edges remain; _reserve_export -> _lock_stream moves
 # 30cdda6842ae896d -> 79fef0a1995bd81d because create excludes existing winners.
 # Measured by the gate's scanner against 49c184508: one moved, no arrivals/departures.
@@ -1315,7 +1315,12 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 258
 # publication.write_publications_on passes a page to _write_on. Measured by the gate's
 # scanner against the merge before this step: four moved, one of them with its caller
 # renamed, no arrivals or departures.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "81ddac048627065925228aee570819d333d328f248534d441a9fafd3663568da"
+# The three steps that compose into a source row's transaction (insert_row_with_token_on,
+# record_completed_node_state_on, record_failed_source_quarantine_state_on) take their fence through
+# require_leader_fence_on, which calls verify_and_extend_leader_fence unless fenced_leader_transaction
+# holds it: 81ddac04… -> 29cfb50f…, 258 -> 259. Measured by scripts/fencing_inventory.py against an
+# archive of the base: four arrived, three departed.
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "29cfb50f4789d244ea865051dca229b128309ea6617cbfa00b578fcfaad6ca5d"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.

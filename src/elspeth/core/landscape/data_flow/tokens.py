@@ -58,7 +58,7 @@ from elspeth.core.landscape.reproducibility import _REPLAY_ONLY_DETERMINISM, _va
 from elspeth.core.landscape.run_coordination_repository import (
     fenced_leader_transaction,
     fenced_member_transaction,
-    verify_and_extend_leader_fence,
+    require_leader_fence_on,
 )
 from elspeth.core.landscape.schema import (
     batch_members_table,
@@ -722,7 +722,7 @@ class RowTokenRepository:
         """
         if not isinstance(coordination_token, CoordinationToken):
             raise TypeError("insert_row_with_token_on requires a CoordinationToken")
-        verify_and_extend_leader_fence(
+        require_leader_fence_on(
             conn, token=coordination_token, window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, verb="insert_row_with_token_on"
         )
         run_id = coordination_token.run_id

@@ -40,7 +40,7 @@ from typing import TYPE_CHECKING, Any, TypedDict
 from uuid import uuid4
 from weakref import WeakKeyDictionary
 
-from sqlalchemy import BindParameter, Connection, DateTime, Executable, Row, bindparam, func, literal, select
+from sqlalchemy import BindParameter, Connection, DateTime, Executable, Row, bindparam, func, literal, null, select
 from sqlalchemy.engine import Engine, RootTransaction
 from sqlalchemy.exc import DBAPIError
 
@@ -489,8 +489,14 @@ _OUTSIDE_ITEM = _outside_columns.add_columns(_item_live.exists().label("current"
 # publication of this operation and, on PostgreSQL, reads the commit route without another round trip.
 # It stays a statement of its own that starts after the namespace lock was granted. As a part of the locking
 # statement it would keep that statement's snapshot: PostgreSQL reads only the locked row again after a wait.
-_INSIDE_POSTGRES = _view.add_columns(func.clock_timestamp().label("now"), _prior.label("prior"), *POSTGRES_DURABILITY_COLUMNS)
-_INSIDE_SQLITE = _view.add_columns(func.strftime("%Y-%m-%d %H:%M:%f", "now", type_=DateTime()).label("now"), _prior.label("prior"))
+_ALSO_POSTGRES = (func.clock_timestamp().label("now"), _prior.label("prior"), *POSTGRES_DURABILITY_COLUMNS)
+_ALSO_SQLITE = (func.strftime("%Y-%m-%d %H:%M:%f", "now", type_=DateTime()).label("now"), _prior.label("prior"))
+_INSIDE_POSTGRES = _view.add_columns(*_ALSO_POSTGRES)
+_INSIDE_SQLITE = _view.add_columns(*_ALSO_SQLITE)
+# For publications without a payload. The clock, the prior publication and the commit route are still asked.
+_no_payload = select(*(null().label(column.name) for column in _view.selected_columns))
+_EMPTY_POSTGRES = _no_payload.add_columns(*_ALSO_POSTGRES)
+_EMPTY_SQLITE = _no_payload.add_columns(*_ALSO_SQLITE)
 
 
 def _outside_view(kind: str) -> Executable:
@@ -504,11 +510,15 @@ def _outside_view(kind: str) -> Executable:
     raise PayloadAuthorityError("Unexpected payload authority scope")
 
 
-def _inside_view(dialect: str) -> Executable:
+def _inside_view(dialect: str, *, payloads: bool = True) -> Executable:
     if dialect == "postgresql":
-        return _INSIDE_POSTGRES
+        if payloads:
+            return _INSIDE_POSTGRES
+        return _EMPTY_POSTGRES
     if dialect == "sqlite":
-        return _INSIDE_SQLITE
+        if payloads:
+            return _INSIDE_SQLITE
+        return _EMPTY_SQLITE
     raise PayloadAuthorityError("Unexpected Landscape backend for payload registration")
 
 
@@ -1482,7 +1492,7 @@ def decide_on(
         "operation_ids": operations,
         "publication_ids": publication_ids,
     }
-    view = _View.of(conn.execute(_inside_view(conn.dialect.name), values).all())
+    view = _View.of(conn.execute(_inside_view(conn.dialect.name, payloads=bool(held)), values).all())
     if conn.dialect.name == "postgresql":
         first = view.first
         require_postgres_route(first.fsync, first.pages, first.sync, first.standbys, first.recovery, first.aurora)

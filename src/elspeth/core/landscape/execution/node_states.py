@@ -61,7 +61,7 @@ from elspeth.core.landscape.model_loaders import NodeStateLoader, RoutingEventLo
 from elspeth.core.landscape.run_coordination_repository import (
     fenced_leader_transaction,
     fenced_member_transaction,
-    verify_and_extend_leader_fence,
+    require_leader_fence_on,
 )
 from elspeth.core.landscape.schema import (
     edges_table,
@@ -425,7 +425,7 @@ class NodeStateRepository:
         context_after: NodeStateContext | None = None,
     ) -> NodeStateCompleted:
         """Insert an immediately completed state on a caller-owned transaction."""
-        verify_and_extend_leader_fence(
+        require_leader_fence_on(
             conn,
             token=coordination_token,
             window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
@@ -517,7 +517,7 @@ class NodeStateRepository:
         ``input_data`` is Tier-3 external data (it failed source validation), so
         it takes the quarantined hashing fallback.
         """
-        verify_and_extend_leader_fence(
+        require_leader_fence_on(
             conn,
             token=coordination_token,
             window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,

@@ -10,7 +10,7 @@ from collections import Counter
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from threading import Barrier, Event, current_thread, get_ident
@@ -67,6 +67,7 @@ from elspeth.core.landscape.schema import (
 from elspeth.core.payload_ledger import arbitration, closure, files, inline, protection
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown, PayloadDurabilityError
 from elspeth.core.payload_ledger.member import for_claim
+from elspeth.core.payload_ledger.publication import PayloadPublicationDiscrepancy
 from elspeth.core.payload_ledger.runtime import JournalHold, RunPayloadPublication, RunPayloadStore
 from elspeth.core.payload_ledger.store import LedgerStore
 from elspeth.core.payload_ledger.transitions import DigestVersion
@@ -392,6 +393,37 @@ class InlineCases:
             publication.publish_on(conn)
         assert _attempts(ledger_db) == before | {_seal(store, ref).attempt_id}
         assert store.retrieve(ref) == _DATA
+
+    def test_a_publication_without_a_payload_asks_only_for_the_clock_the_prior_one_and_the_route(
+        self, ledger_db: LandscapeDB, tmp_path: Path
+    ) -> None:
+        store, token = _leader(ledger_db, tmp_path)
+        dialect = ledger_db.engine.dialect.name
+
+        def empty(owner_key: str) -> RunPayloadPublication:
+            return store.prepare((), operation_id="rows:empty", publication_id="empty", owner_table="rows", owner_key=owner_key)
+
+        first, other = empty("first"), empty("other")
+        with (
+            _counting(ledger_db, inline._inside_view(dialect)) as full,
+            _counting(ledger_db, inline._inside_view(dialect, payloads=False)) as small,
+        ):
+            for _ in range(2):
+                with _leading(store, token) as conn:
+                    first.publish_on(conn)
+            # The second is found as the prior one. Another owner under its identity is refused.
+            with pytest.raises(PayloadPublicationDiscrepancy), _leading(store, token) as conn:
+                other.publish_on(conn)
+            assert (full, small) == ([0], [3])
+            _publish(store, token, store.store(_DATA))
+            assert (full, small) == ([1], [3])
+        (row,) = [row for row in _all(ledger_db, payload_publications_table) if row.publication_id == "empty"]
+        assert (row.owner_key, row.member_count) == ("first", 0)
+        assert abs(row.published_at.replace(tzinfo=UTC) - datetime.now(UTC)) < timedelta(minutes=5)
+        if dialect == "postgresql":
+            with pytest.raises(PayloadDurabilityError), _leading(store, token) as conn:
+                conn.exec_driver_sql("SET LOCAL synchronous_commit = off")
+                first.publish_on(conn)
 
     def test_a_registered_seal_is_reused_without_another_attempt(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         store, token = _leader(ledger_db, tmp_path)

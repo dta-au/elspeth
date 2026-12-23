@@ -103,7 +103,7 @@ _PINS: dict[str, dict[str, dict[str, object]]] = {
     "sqlite": {
         "linear": {
             "counters": {
-                "statements": (905, 142),
+                "statements": (905, 136),
                 "commits": (94, 15),
                 "core.canonical.canonical_json": (20, 14),
                 "core.canonical.stable_hash": (17, 15),
@@ -154,7 +154,7 @@ PRAGMA query_only 98 16
 PRAGMA synchronous 15 4
 RELEASE <expression> 5 5
 SAVEPOINT <expression> 5 5
-SELECT <expression> 142 8
+SELECT <expression> 142 6
 SELECT artifacts 1 0
 SELECT calls 3 0
 SELECT checkpoints 2 0
@@ -168,10 +168,10 @@ SELECT payload_attempts 3 0
 SELECT payload_declarations 9 0
 SELECT payload_edges 9 0
 SELECT payload_holders 15 6
-SELECT payload_members 7 8
+SELECT payload_members 6 6
 SELECT payload_namespaces 9 0
 SELECT payload_obligations 20 0
-SELECT payload_publications 10 0
+SELECT payload_publications 11 2
 SELECT payload_store_identity 9 0
 SELECT routing_events 0 4
 SELECT rows 1 1
@@ -198,7 +198,7 @@ UPDATE nodes 1 0
 UPDATE operations 2 0
 UPDATE payload_holders 1 0
 UPDATE payload_namespaces 1 0
-UPDATE run_coordination 121 7
+UPDATE run_coordination 121 3
 UPDATE run_sources 3 0
 UPDATE run_workers 3 6
 UPDATE runs 1 0
@@ -211,7 +211,7 @@ UPDATE token_work_items 1 2
         },
         "fork": {
             "counters": {
-                "statements": (966, 550),
+                "statements": (966, 544),
                 "commits": (103, 55),
                 "core.canonical.canonical_json": (24, 36),
                 "core.canonical.stable_hash": (21, 27),
@@ -267,7 +267,7 @@ PRAGMA query_only 110 70
 PRAGMA synchronous 15 13
 RELEASE <expression> 5 18
 SAVEPOINT <expression> 5 18
-SELECT <expression> 151 37
+SELECT <expression> 151 35
 SELECT artifacts 1 0
 SELECT calls 3 0
 SELECT checkpoints 2 0
@@ -284,10 +284,10 @@ SELECT payload_attempts 3 0
 SELECT payload_declarations 9 6
 SELECT payload_edges 9 6
 SELECT payload_holders 15 22
-SELECT payload_members 7 24
+SELECT payload_members 6 12
 SELECT payload_namespaces 9 0
 SELECT payload_obligations 20 12
-SELECT payload_publications 10 12
+SELECT payload_publications 11 24
 SELECT payload_store_identity 9 0
 SELECT routing_events 0 4
 SELECT rows 1 7
@@ -315,7 +315,7 @@ UPDATE nodes 1 0
 UPDATE operations 2 0
 UPDATE payload_holders 1 0
 UPDATE payload_namespaces 1 0
-UPDATE run_coordination 130 22
+UPDATE run_coordination 130 18
 UPDATE run_sources 3 0
 UPDATE run_workers 3 14
 UPDATE runs 1 0
@@ -330,7 +330,7 @@ UPDATE token_work_items 1 11
     "postgres": {
         "linear": {
             "counters": {
-                "statements": (776, 107),
+                "statements": (776, 101),
                 "commits": (94, 15),
                 "core.canonical.canonical_json": (20, 14),
                 "core.canonical.stable_hash": (17, 15),
@@ -376,7 +376,7 @@ UPDATE token_work_items 1 11
                 "INSERT tokens": (0, 1),
                 "RELEASE <expression>": (2, 1),
                 "SAVEPOINT <expression>": (2, 1),
-                "SELECT <expression>": (174, 9),
+                "SELECT <expression>": (174, 7),
                 "SELECT artifacts": (1, 0),
                 "SELECT calls": (3, 0),
                 "SELECT checkpoints": (2, 0),
@@ -390,10 +390,10 @@ UPDATE token_work_items 1 11
                 "SELECT payload_declarations": (9, 0),
                 "SELECT payload_edges": (9, 0),
                 "SELECT payload_holders": (15, 6),
-                "SELECT payload_members": (7, 8),
+                "SELECT payload_members": (6, 6),
                 "SELECT payload_namespaces": (9, 0),
                 "SELECT payload_obligations": (20, 0),
-                "SELECT payload_publications": (10, 0),
+                "SELECT payload_publications": (11, 2),
                 "SELECT payload_store_identity": (9, 0),
                 "SELECT pg_catalog.current_setting": (4, 0),
                 "SELECT routing_events": (0, 4),
@@ -422,7 +422,7 @@ UPDATE token_work_items 1 11
                 "UPDATE operations": (2, 0),
                 "UPDATE payload_holders": (1, 0),
                 "UPDATE payload_namespaces": (1, 0),
-                "UPDATE run_coordination": (121, 7),
+                "UPDATE run_coordination": (121, 3),
                 "UPDATE run_sources": (3, 0),
                 "UPDATE run_workers": (3, 6),
                 "UPDATE runs": (1, 0),
@@ -435,7 +435,7 @@ UPDATE token_work_items 1 11
         },
         "fork": {
             "counters": {
-                "statements": (816, 407),
+                "statements": (816, 401),
                 "commits": (103, 55),
                 "core.canonical.canonical_json": (24, 36),
                 "core.canonical.stable_hash": (21, 27),
@@ -486,7 +486,7 @@ UPDATE token_work_items 1 11
                 "INSERT tokens": (0, 3),
                 "RELEASE <expression>": (2, 1),
                 "SAVEPOINT <expression>": (2, 1),
-                "SELECT <expression>": (183, 38),
+                "SELECT <expression>": (183, 36),
                 "SELECT artifacts": (1, 0),
                 "SELECT calls": (3, 0),
                 "SELECT checkpoints": (2, 0),
@@ -503,10 +503,10 @@ UPDATE token_work_items 1 11
                 "SELECT payload_declarations": (9, 6),
                 "SELECT payload_edges": (9, 6),
                 "SELECT payload_holders": (15, 22),
-                "SELECT payload_members": (7, 24),
+                "SELECT payload_members": (6, 12),
                 "SELECT payload_namespaces": (9, 0),
                 "SELECT payload_obligations": (20, 12),
-                "SELECT payload_publications": (10, 12),
+                "SELECT payload_publications": (11, 24),
                 "SELECT payload_store_identity": (9, 0),
                 "SELECT pg_catalog.current_setting": (4, 0),
                 "SELECT routing_events": (0, 4),
@@ -536,7 +536,7 @@ UPDATE token_work_items 1 11
                 "UPDATE operations": (2, 0),
                 "UPDATE payload_holders": (1, 0),
                 "UPDATE payload_namespaces": (1, 0),
-                "UPDATE run_coordination": (130, 22),
+                "UPDATE run_coordination": (130, 18),
                 "UPDATE run_sources": (3, 0),
                 "UPDATE run_workers": (3, 14),
                 "UPDATE runs": (1, 0),
