@@ -704,6 +704,13 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   A row rejected by its source that does not fit the schema of its output goes
   to the `on_write_failure` output of that output, or is discarded. Such rows no
   longer end the run.
+- A row rejected by its source counts as failed and quarantined also when its
+  output refuses it, and the `on_write_failure` output takes it or it is
+  discarded. A run with rows of the first kind ends `completed_with_failures`
+  with exit code 1; it used to end `completed` with exit code 0. A run in which
+  every row was rejected and then discarded ends the same way; it used to end
+  `failed` with exit code 2. A discarded row stays in the count of discarded
+  rows as well. The web run status and the MCP diagnosis count these rows alike.
 - A run that was cut while it recorded discarded rows can be resumed.
 - A CSV output with `include_disposition_reason` is written also when the process
   died between a gate's decision and the hand-over of the row. Every resume of
