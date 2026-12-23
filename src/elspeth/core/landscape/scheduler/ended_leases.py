@@ -75,5 +75,5 @@ def failed_by_departed_worker_clause() -> ColumnElement[bool]:
 
 
 def has_left_the_run(status: str) -> bool:
-    """Whether a registration in this status can no longer write to the run."""
+    """Whether a worker in this status can no longer write to the run's records."""
     return status in _LEFT_THE_RUN

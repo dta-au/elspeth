@@ -6647,7 +6647,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "SchedulerReadModel.can_relinquish_pending",
         "<non-session-write-connection>",
         "write_connection",
-        "049fa5999b390923",
+        "c479dbb240be1d01",
         1,
         None,
     ),
