@@ -25,7 +25,6 @@ from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_coordination_repository import _REVIVING_ENTRY_POINTS, fenced_leader_transaction
 from elspeth.core.landscape.schema import (
     run_coordination_events_table,
-    run_coordination_table,
     run_start_admissions_table,
     scheduler_events_table,
     token_outcomes_table,
@@ -257,9 +256,15 @@ def observe_run(landscape_url: str, run_id: str, *, create_tables: bool, passphr
             admission_state = conn.execute(
                 select(run_start_admissions_table.c.state).where(run_start_admissions_table.c.run_id == run_id)
             ).scalar_one_or_none()
-            # The seat's own row: it keeps its epoch when the seat is vacated.
+            # Every leadership is recorded with its epoch, so the newest record has the run's present one.
             leader_epoch = conn.execute(
-                select(run_coordination_table.c.leader_epoch).where(run_coordination_table.c.run_id == run_id)
+                select(run_coordination_events_table.c.leader_epoch)
+                .where(
+                    run_coordination_events_table.c.run_id == run_id,
+                    run_coordination_events_table.c.event_type == "leader_acquire",
+                )
+                .order_by(run_coordination_events_table.c.seq.desc())
+                .limit(1)
             ).scalar_one_or_none()
             advances = (
                 run.status != RunStatus.RUNNING
