@@ -24,8 +24,9 @@ from tests.helpers.tool_calls import execute_discovery_tool_with_context
 from tests.unit.web.composer.test_output_rejection_contracts import _context
 from tests.unit.web.composer.test_prompt_patch_reviews import _amended_approved_state
 from tests.unit.web.composer.test_tools import _empty_state
+from tests.unit.web.composer.tool_dictionary.case_groups import INPUTS as _INPUTS
 from tests.unit.web.composer.tool_dictionary.observations import VariantObservation
-from tests.unit.web.composer.tool_dictionary.reference_cases import _INPUTS, _REVISION, DirectExecution, assert_direct_meaning
+from tests.unit.web.composer.tool_dictionary.reference_cases import _REVISION, DirectExecution, assert_direct_meaning
 
 _DISCOVERY_INPUTS = {
     **_INPUTS,

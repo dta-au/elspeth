@@ -25,6 +25,7 @@ from tests.helpers.tool_calls import execute_tool
 from tests.unit.web.composer.test_output_rejection_contracts import _context
 from tests.unit.web.composer.test_prompt_patch_reviews import _amended_approved_state
 from tests.unit.web.composer.test_tools import _empty_state
+from tests.unit.web.composer.tool_dictionary.case_groups import INPUTS as _INPUTS
 from tests.unit.web.composer.tool_dictionary.facts import surface_facts
 from tests.unit.web.composer.tool_dictionary.observations import (
     EvidenceObservation,
@@ -34,15 +35,6 @@ from tests.unit.web.composer.tool_dictionary.observations import (
     capture_step,
 )
 
-_INPUTS = {
-    ("set_metadata", "rename"): '{"patch":{"name":"Dispatch"}}',
-    ("set_metadata", "extra"): '{"patch":{"name":"Dispatch"},"extra":true}',
-    ("inspect_prompt_targets", "multipart"): '{"node_id":"code_themes"}',
-    ("inspect_prompt_targets", "missing"): '{"node_id":"missing"}',
-    ("inspect_prompt_targets", "extra"): '{"node_id":"code_themes","extra":true}',
-    ("get_expression_grammar", "read"): "{}",
-    ("get_expression_grammar", "extra"): '{"extra":true}',
-}
 _REVISION = "inspection-revision"
 
 
