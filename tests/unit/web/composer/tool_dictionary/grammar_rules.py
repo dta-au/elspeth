@@ -61,7 +61,9 @@ def reference_is_taught(run: Run, cell: ProofCell, ground: Ground) -> Facet | No
 
 
 ATTEMPT = "the planner's record of what a call asked for"
+UNREAD = "the planner's record of a call whose wire form it could not read"
 _ASKED = ["expression.grammar"]
+_WIRE_ENVELOPE = "wire_envelope"
 
 
 def attempt_recorded(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
@@ -73,14 +75,35 @@ def attempt_recorded(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
         return None
     for step in run.steps:
         asked, new = step.resources["information"]
-        unreadable = step.unread or (step.refused_arguments and step.actual["category"] == "wire_envelope")
-        assert asked == ([] if unreadable else _ASKED), (asked, step.received)
+        assert asked == ([] if step.unread or _broke_the_wire(step) else _ASKED), (asked, step.received)
         assert new in ([], _ASKED) and (step.succeeded or not new)
     return Facet.SHOWN
 
 
+def attempt_says_unread(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
+    """A record that names nothing says why: the reply was no call, or the call broke the wire form."""
+    if cell.scenario is not Scenario.REVIEWED or cell.subject != (UNREAD,) or run.surface.offer_profile is not OfferProfile.FULL:
+        return None
+    shown = None
+    for step in run.steps:
+        ended = step.resources["attempt"]
+        assert (_WIRE_ENVELOPE in ended) is _broke_the_wire(step), (ended, step.received)
+        assert (ended == ["malformed_response"] * 2) is step.unread, (ended, step.received)
+        if step.unread or _broke_the_wire(step):
+            shown = Facet.SHOWN
+    return shown
+
+
+def _broke_the_wire(step: Step) -> bool:
+    return bool(step.refused_arguments and step.actual["category"] == _WIRE_ENVELOPE)
+
+
 def _planned(surface: SurfaceKey) -> tuple[str, ...]:
     return (ATTEMPT,) if surface.member.path is EntryPath.PLANNER else ()
+
+
+def _planned_unread(surface: SurfaceKey) -> tuple[str, ...]:
+    return (UNREAD,) if surface.member.path is EntryPath.PLANNER else ()
 
 
 GRAMMAR_RULES: Mapping[str, ClaimRule] = MappingProxyType(
@@ -93,5 +116,6 @@ GRAMMAR_RULES: Mapping[str, ClaimRule] = MappingProxyType(
         ),
         "reference_is_taught": ClaimRule(RequirementKind.TEACHING, reference_is_taught),
         "attempt_recorded": ClaimRule(RequirementKind.EVIDENCE, attempt_recorded, _planned),
+        "attempt_says_unread": ClaimRule(RequirementKind.EVIDENCE, attempt_says_unread, _planned_unread),
     }
 )

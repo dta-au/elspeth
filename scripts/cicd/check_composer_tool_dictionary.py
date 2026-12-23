@@ -227,8 +227,8 @@ def compare_shared_base(repo: Path, merge_base: str, current: SharedDocument) ->
     """Hold the shared claims to the base. They speak for every tool, and no backlog names them.
 
     A shared claim keeps its meaning. To correct or retire one, give the new rule its own name and let it name the
-    old claim that it replaces. A claim about a whole Web answer may be new, because it can hold no difference between
-    paths. Any other shared claim needs such a predecessor.
+    old claim of the same kind that it replaces. A claim about a whole Web answer may be new, because it can hold no
+    difference between paths and only adds a demand. Any other shared claim needs such a predecessor.
     """
     raw = _base_blob(repo, merge_base, SHARED_PATH)
     if raw is None:
@@ -238,6 +238,7 @@ def compare_shared_base(repo: Path, merge_base: str, current: SharedDocument) ->
     except (UnicodeDecodeError, yaml.YAMLError, ValueError) as exc:
         raise ValueError(f"base shared claim file unreadable: {exc}") from exc
     before = {claim.id: claim for claim in document.claims}
+    kinds = {claim.id: claim.applies if isinstance(claim, ReviewedClaim) else None for claim in document.claims}
     after = {claim.id: claim for claim in current.claims}
     changed = sorted(name for name in before.keys() & after.keys() if before[name] != after[name])
     if changed:
@@ -249,6 +250,8 @@ def compare_shared_base(repo: Path, merge_base: str, current: SharedDocument) ->
             continue
         if not old or not old <= before.keys() - after.keys():
             raise ValueError(f"new shared claim must replace a removed one: {name}")
+        if any(kinds[lost] is not after[name].applies for lost in old):
+            raise ValueError(f"shared claim cannot replace a claim of another kind: {name}")
         replaced |= old
     lost = before.keys() - after.keys() - replaced
     if lost:

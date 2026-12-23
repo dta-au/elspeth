@@ -253,16 +253,25 @@ async def test_a_wire_constraint_needs_a_record_that_notes_the_breach(live: Regi
             _assess(live, changed, _entry(planner, {"constraint": ("read",)}))
 
 
+def _proven_beside_a_question(live: RegistrarSnapshot, runs: tuple[Run, ...], entry: EntryDocument) -> bool:
+    """Obligations that no claim explains count against every claim. An open question takes them, so that only it stays owed."""
+    (claim,) = entry.claims
+    assert isinstance(claim, ReviewedClaim)
+    question = replace(claim, id="evidence.open", basis=FindingBasis("What else is recorded?"))
+    return _assess(live, runs, replace(entry, claims=(claim, question))).outstanding == (ClaimRef(_TOOL, question.id),)
+
+
 @pytest.mark.asyncio
 async def test_the_attempt_record_names_what_a_readable_call_asked_for(live: RegistrarSnapshot, tmp_path: Path) -> None:
-    cases, found = ("read", "extra", "array", "repeat"), []
+    cases = ("read", "extra", "array", "repeat")
+    found: list[Run] = []
     for case in cases:
         observed = tuple(run.observation() for run in await run_planner_case(live, tmp_path / case, _TOOL, case))
         found.extend(decode_runs(case_bytes(_TOOL, case, "test", observed), _TOOL, case))
     planner = tuple(found)
     entry = _entry(planner, {"attempt_recorded": cases})
     (claim,) = entry.claims
-    assert ClaimRef(_TOOL, claim.id) not in _assess(live, planner, entry).outstanding
+    assert _proven_beside_a_question(live, planner, entry)
     asked = ["expression.grammar"]
     # Refused by the tool's schema, by the wire form, unread, and answered.
     for case, variant, told in (
@@ -275,6 +284,39 @@ async def test_the_attempt_record_names_what_a_readable_call_asked_for(live: Reg
         changed = altered(planner, case, variant, lambda step, told=told: step["resources"].update(information=told))
         with pytest.raises(ValueError, match=f"contradicts {claim.id}: get_expression_grammar/{case}/{variant}"):
             _assess(live, changed, entry)
+
+
+@pytest.mark.asyncio
+async def test_the_attempt_record_says_that_a_call_could_not_be_read(live: RegistrarSnapshot, tmp_path: Path) -> None:
+    found: list[Run] = []
+    for case in ("read", "extra", "array"):
+        observed = tuple(run.observation() for run in await run_planner_case(live, tmp_path / case, _TOOL, case))
+        found.extend(decode_runs(case_bytes(_TOOL, case, "test", observed), _TOOL, case))
+
+    def ended(runs: tuple[Run, ...], case: str, variant: str, *says: str) -> tuple[Run, ...]:
+        return tuple(
+            replace(run, steps=tuple(replace(step, resources={**step.resources, "attempt": list(says)}) for step in run.steps))
+            if (run.ref.case_id, run.ref.variant_id) == (case, variant)
+            else run
+            for run in runs
+        )
+
+    # The record as it has to be, whatever the planner writes today.
+    planner = ended(tuple(found), "extra", "planner.openai_strict", "discovery_executed", "wire_envelope")
+    entry = _entry(planner, {"attempt_says_unread": ("extra", "array")})
+    (claim,) = entry.claims
+    assert _proven_beside_a_question(live, planner, entry)
+    # The plain wire breaks nothing there, so that a claim without the reply that is no call stays owed.
+    assert not _proven_beside_a_question(live, planner, _entry(planner, {"attempt_says_unread": ("read",)}))
+    for case, variant, says in (
+        ("extra", "planner.openai_strict", ("discovery_executed",)),
+        ("extra", "planner.none", ("discovery_executed", "wire_envelope")),
+        ("read", "planner.openai_strict", ("discovery_executed", "wire_envelope")),
+        ("array", "planner.none", ("discovery_executed",)),
+        ("read", "planner.none", ("malformed_response", "malformed_response")),
+    ):
+        with pytest.raises(ValueError, match=f"contradicts {claim.id}: get_expression_grammar/{case}/{variant}"):
+            _assess(live, ended(planner, case, variant, *says), entry)
 
 
 @pytest.mark.asyncio

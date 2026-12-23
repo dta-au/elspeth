@@ -205,19 +205,22 @@ class ResourceObservation:
     """Measured before/after counts, or None when the resource is inapplicable.
 
     ``information`` holds what the planner recorded for the attempt: the information classes the call asked for, and
-    those it was credited with as new.
+    those it was credited with as new. ``attempt`` holds how that record says the attempt ended: its outcome, then its codes.
     """
 
     pending_proposals: tuple[int, int] | None
     blob_writes: tuple[int, int] | None
     review_writes: tuple[int, int] | None
     information: tuple[tuple[str, ...], tuple[str, ...]] | None = None
+    attempt: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         if self.information is not None:
             requested, credited = self.information
             for name in (*requested, *credited):
                 _identifier(name)
+        for name in self.attempt or ():
+            _identifier(name)
         for pair in (self.pending_proposals, self.blob_writes, self.review_writes):
             if pair is not None and (type(pair) is not tuple or len(pair) != 2 or any(type(n) is not int or n < 0 for n in pair)):
                 raise ValueError("invalid resource counts")

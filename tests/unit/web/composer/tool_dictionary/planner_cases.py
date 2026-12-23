@@ -94,7 +94,7 @@ class PlannerStep:
             admitted_arguments_json=self.admitted,
             meaningful_fields=(),
             wire=self.wire,
-            resources=ResourceObservation(None, None, None, _information(attempt)),
+            resources=ResourceObservation(None, None, None, _information(attempt), _ended(attempt)),
             evidence=EvidenceObservation(
                 Receipt(inv.arguments_canonical, inv.arguments_hash, inv),
                 Missing.ABSENT,
@@ -106,6 +106,11 @@ class PlannerStep:
 
 def _information(attempt: ComposerPlannerAttempt) -> tuple[tuple[str, ...], tuple[str, ...]]:
     return tuple(item.value for item in attempt.requested_information), tuple(item.value for item in attempt.new_information)
+
+
+def _ended(attempt: ComposerPlannerAttempt) -> tuple[str, ...]:
+    codes = () if attempt.planner_code is None else (attempt.planner_code.value,)
+    return (attempt.outcome.value, *codes, *attempt.rejection_codes)
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,7 +132,7 @@ class PlannerFrame:
             admitted_arguments_json=None,
             meaningful_fields=(),
             wire=None,
-            resources=ResourceObservation(None, None, None, _information(attempt)),
+            resources=ResourceObservation(None, None, None, _information(attempt), _ended(attempt)),
             evidence=EvidenceObservation(Missing.ABSENT, Missing.ABSENT, Missing.NOT_APPLICABLE, Missing.ABSENT),
         )
 
@@ -320,6 +325,8 @@ async def _execute(snapshot: RegistrarSnapshot, tmp_path: Path, ref: Observation
                     patch.setattr(planner.PlannerDiscoveryPolicy, "initial", narrowed)
                 if case == "repeat":
                     patch.setattr(planner_authoring_aids, "_EXPRESSION_GRAMMAR_MAX_CANONICAL_BYTES", 2048)
+                    # An earlier run in this process may have kept the text that fits the usual limit.
+                    patch.setattr(planner_authoring_aids, "_AIDS_MEMO", {})
                 with pytest.raises(planner.PipelinePlannerError) as terminal:
                     await _plan(
                         tmp_path=tmp_path,

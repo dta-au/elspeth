@@ -783,6 +783,9 @@ _SHARED_REPLACES = "    replaces:\n      - namespace: shared\n        claim_id: 
         (_SHARED_CLAIM + _SHARED_SUCCESSOR.partition("claims:\n")[2], "new shared claim must replace a removed one: framing.answered"),
         (_SHARED_CLAIM + _SHARED_TURN, None),
         (_SHARED_TURN_ALONE, "shared claims removed without a replacement"),
+        (_SHARED_TURN_ALONE + _SHARED_REPLACES, "shared claim cannot replace a claim of another kind: turn.offered"),
+        (_SHARED_CLAIM + _SHARED_TURN + _SHARED_REPLACES, "new shared claim must replace a removed one: turn.offered"),
+        (_SHARED_TURN_ALONE.replace("turn.offered", "framing.q1b_i"), "shared claim meaning changed"),
         (_SHARED_SUCCESSOR, "new shared claim must replace a removed one: framing.answered"),
         (_SHARED_SUCCESSOR + _SHARED_REPLACES, None),
         (
@@ -790,12 +793,50 @@ _SHARED_REPLACES = "    replaces:\n      - namespace: shared\n        claim_id: 
             "new shared claim must replace a removed one: framing.answered",
         ),
     ],
-    ids=["same", "reworded", "deleted", "second", "turn", "turn-instead", "renamed", "replaced", "replaced-but-kept"],
+    ids=[
+        "same",
+        "reworded",
+        "deleted",
+        "second",
+        "turn",
+        "turn-instead",
+        "turn-replaces",
+        "turn-replaces-beside",
+        "turn-same-name",
+        "renamed",
+        "replaced",
+        "replaced-but-kept",
+    ],
 )
 def test_g4_shared_claims_are_held_to_the_base(tmp_path: Path, current: str, message: str | None) -> None:
+    _hold_to_base(tmp_path, _SHARED_CLAIM, current, message)
+
+
+@pytest.mark.parametrize(
+    ("current", "message"),
+    [
+        (
+            _SHARED_CLAIM
+            + _SHARED_TURN.replace("turn.offered", "turn.answered")
+            + _SHARED_REPLACES.replace("framing.q1b_i", "turn.offered"),
+            None,
+        ),
+        (_SHARED_CLAIM + _SHARED_TURN.replace("turn.offered", "turn.answered"), "shared claims removed without a replacement"),
+        (
+            _SHARED_TURN_ALONE + _SHARED_TURN.replace("turn.offered", "turn.answered") + _SHARED_REPLACES,
+            "shared claim cannot replace a claim of another kind: turn.answered",
+        ),
+    ],
+    ids=["replaced", "added-instead", "takes-the-framing"],
+)
+def test_g4_a_claim_about_a_whole_answer_succeeds_only_its_own_kind(tmp_path: Path, current: str, message: str | None) -> None:
+    _hold_to_base(tmp_path, _SHARED_CLAIM + _SHARED_TURN, current, message)
+
+
+def _hold_to_base(tmp_path: Path, before: str, current: str, message: str | None) -> None:
     repo, _ = _repo(tmp_path)
     path = repo / "config/cicd/composer-tool-contracts/shared.yaml"
-    path.write_text(_SHARED_CLAIM, encoding="utf-8")
+    path.write_text(before, encoding="utf-8")
     _git(repo, "add", ".")
     _git(repo, "commit", "-qm", "shared")
     base = _git(repo, "rev-parse", "HEAD")
