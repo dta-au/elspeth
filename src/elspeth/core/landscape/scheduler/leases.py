@@ -61,6 +61,7 @@ from elspeth.core.landscape.schema import (
     token_work_items_table,
     tokens_table,
     undecided_failed_work_clause,
+    waiting_work_clause,
 )
 from elspeth.core.payload_ledger.runtime import RunPayloadPublication, RunPayloadStore
 
@@ -122,7 +123,7 @@ class SchedulerLeaseRepository:
     def _candidate_on(conn: Connection, *, run_id: str, status: TokenWorkStatus) -> RowMapping | None:
         """Discovery only. Both claims lock and re-read the actual candidate before their CAS."""
         items = token_work_items_table.c
-        query = select(token_work_items_table).where(items.run_id == run_id, items.status == status.value)
+        query = select(token_work_items_table).where(items.run_id == run_id, waiting_work_clause(status))
         if status is TokenWorkStatus.READY:
             query = query.where(items.available_at <= read_landscape_decision_time(conn))
         else:

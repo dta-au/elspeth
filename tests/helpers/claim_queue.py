@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from functools import partial
@@ -18,6 +19,8 @@ from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import rows_table, token_work_items_table, tokens_table
 from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.landscape import RecorderSetup, landscape_database_now, register_test_node
+
+CLAIM_INDEX = {TokenWorkStatus.READY: "ix_token_work_items_ready", TokenWorkStatus.PENDING_SINK: "ix_token_work_items_pending_sink"}
 
 _NODE = "transform-claim-order"
 _PENDING_SINK = {
@@ -46,12 +49,13 @@ def _park_event(item: dict[str, Any], recorded_at: datetime) -> SchedulerEventRe
 
 
 def seed_waiting_items(
-    setup: RecorderSetup, *, count: int, status: TokenWorkStatus, first_available_later: bool = False, adopted: int = 0
+    setup: RecorderSetup, *, count: int, status: TokenWorkStatus, first_available_later: bool = False, adopted: int = 0, start: int = 0
 ) -> list[str]:
     """Insert ``count`` waiting items, last one first, and return their ids in claim order.
 
     BLOCKED items are held at one of two barriers and return in the order of
     the intake. Their first ``adopted`` are adopted by the present leader.
+    ``start``, a multiple of 8, numbers them after items seeded before.
 
     Four items share a row, two of them a step, and those two their creation
     time as well, so every part of the order decides somewhere.
@@ -62,7 +66,7 @@ def seed_waiting_items(
         PipelineRow({"id": 1}, SchemaContract(mode="OBSERVED", fields=(), locked=True))
     )
     rows, tokens, items = [], [], []
-    for number in range(count):
+    for number in range(start, start + count):
         row, step, twin = number // 8, number % 8 // 4, number % 4 // 2
         created: datetime = now - timedelta(seconds=10 + number // 8 + twin)
         if number % 8 == 0:
@@ -130,9 +134,13 @@ def claimer(setup: RecorderSetup, status: TokenWorkStatus) -> Callable[[], Token
     return lambda: scheduler.claim_ready(member_token=leader.membership, lease_owner=leader.worker_id, lease_seconds=300)
 
 
-def _plan(setup: RecorderSetup, call: Callable[[], object], order: str, explain: str) -> str:
-    """Run ``call`` and return the database's plan for its one statement with this order."""
-    sent: list[tuple[str, object]] = []
+def _plan(setup: RecorderSetup, call: Callable[[], object], order: str, explain: str, *, generic: bool) -> str:
+    """Run ``call`` and return the database's plan for its one statement with this order.
+
+    ``generic`` prepares the statement as the PostgreSQL driver does after some
+    repeats and plans it without its values.
+    """
+    sent: list[tuple[str, Any]] = []
 
     def capture(_conn: object, _cursor: object, statement: str, parameters: object, _context: object, _many: bool) -> None:
         if f"ORDER BY {order}" in statement:
@@ -145,15 +153,27 @@ def _plan(setup: RecorderSetup, call: Callable[[], object], order: str, explain:
         event.remove(setup.db.engine, "before_cursor_execute", capture)
     [(statement, parameters)] = sent
     with setup.db.engine.connect() as conn:
-        return "\n".join(" ".join(map(str, row)) for row in conn.exec_driver_sql(f"{explain} {statement}", parameters))
+        if not generic:
+            return "\n".join(" ".join(map(str, row)) for row in conn.exec_driver_sql(f"{explain} {statement}", parameters))
+        names = re.findall(r"%\((\w+)\)s", statement)
+        for number, name in enumerate(names, start=1):
+            statement = statement.replace(f"%({name})s", f"${number}", 1)
+        values = ", ".join(f"'{parameters[name]}'" for name in names)
+        conn.exec_driver_sql("SET LOCAL plan_cache_mode = force_generic_plan")
+        conn.exec_driver_sql(f"PREPARE planned AS {statement}")
+        plan = "\n".join(str(row[0]) for row in conn.exec_driver_sql(f"{explain} EXECUTE planned({values})"))
+        conn.exec_driver_sql("DEALLOCATE planned")
+    assert "$1" in plan, f"not a generic plan:\n{plan}"
+    return plan
 
 
-def candidate_plan(setup: RecorderSetup, status: TokenWorkStatus, explain: str) -> str:
+def candidate_plan(setup: RecorderSetup, status: TokenWorkStatus, explain: str, *, generic: bool = False) -> str:
     """The plan of the statement with which a claim chooses its item."""
-    return _plan(setup, claimer(setup, status), "token_work_items.ingest_sequence, token_work_items.step_index", explain)
+    order = "token_work_items.ingest_sequence, token_work_items.step_index"
+    return _plan(setup, claimer(setup, status), order, explain, generic=generic)
 
 
-def intake_plan(setup: RecorderSetup, explain: str) -> str:
+def intake_plan(setup: RecorderSetup, explain: str, *, generic: bool = False) -> str:
     """The plan of the statement with which an intake pass finds the rows to adopt."""
     scan = partial(setup.factory.scheduler.list_pending_blocked_barrier_items, run_id=setup.run_id)
-    return _plan(setup, scan, "token_work_items.barrier_key", explain)
+    return _plan(setup, scan, "token_work_items.barrier_key", explain, generic=generic)

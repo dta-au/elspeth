@@ -513,8 +513,9 @@ def _optional_enum_in_check(column_name: str, enum_type: type[StrEnum]) -> str:
 #        Landscape and matching payload store.
 #   54 → pending sink failures retain the producing decision through
 #        terminalization. Earlier stores cannot identify it unambiguously.
-#        Work items are indexed in claim order and held rows in the order of
-#        their intake.
+#        Waiting work items are indexed in the order of the two claims and
+#        held rows in the order of their intake. Groups without members have
+#        an index.
 SQLITE_SCHEMA_EPOCH = 54
 
 schema_identity_table = create_schema_identity_table(metadata)
@@ -2790,18 +2791,40 @@ token_work_items_table = Table(
     ForeignKeyConstraint(["coalesce_node_id", "run_id"], ["nodes.node_id", "nodes.run_id"]),
     CheckConstraint(_OptionalLowerHex16Check("pending_error_hash"), name="ck_token_work_items_pending_error_hash_hex"),
 )
-# Both claims take the first waiting item in this order. After run and status
-# the index has every ORDER BY column of ``SchedulerLeaseRepository._candidate_on``,
-# so a claim reads its first entry and does not sort every waiting item.
-Index(
-    "ix_token_work_items_claim_order",
-    token_work_items_table.c.run_id,
-    token_work_items_table.c.status,
-    token_work_items_table.c.ingest_sequence,
-    token_work_items_table.c.step_index,
-    token_work_items_table.c.created_at,
-    token_work_items_table.c.work_item_id,
-)
+
+
+def waiting_work_clause(status: TokenWorkStatus) -> ColumnElement[bool]:
+    """Items that wait for one of the two claims, READY or PENDING_SINK.
+
+    The status is written into the statement and not bound: PostgreSQL can use
+    the partial index below in a generic plan only when the query states the
+    index's condition itself.
+    """
+    if status not in _CLAIM_INDEXES:
+        raise ValueError(f"No claim serves items of status {status.value!r}")
+    return token_work_items_table.c.status == literal_column(_sql_string_literal(status.value))
+
+
+# Each claim takes the first waiting item in the order of
+# ``SchedulerLeaseRepository._candidate_on`` and reads it from an index that
+# holds the waiting items alone. An index over every status is not enough: when
+# PostgreSQL's statistics do not show the waiting items yet, it expects next to
+# none, takes another index and sorts them all.
+_CLAIM_INDEXES = {
+    TokenWorkStatus.READY: "ix_token_work_items_ready",
+    TokenWorkStatus.PENDING_SINK: "ix_token_work_items_pending_sink",
+}
+for _status, _name in _CLAIM_INDEXES.items():
+    Index(
+        _name,
+        token_work_items_table.c.run_id,
+        token_work_items_table.c.ingest_sequence,
+        token_work_items_table.c.step_index,
+        token_work_items_table.c.created_at,
+        token_work_items_table.c.work_item_id,
+        sqlite_where=waiting_work_clause(_status),
+        postgresql_where=waiting_work_clause(_status),
+    )
 Index(
     "ix_token_work_items_lease", token_work_items_table.c.run_id, token_work_items_table.c.status, token_work_items_table.c.lease_expires_at
 )
@@ -3330,6 +3353,25 @@ Index(
     unique=True,
 )
 Index("ix_group_records_closed", group_records_table.c.run_id, group_records_table.c.closes_group_id)
+
+
+def empty_group_clause() -> ColumnElement[bool]:
+    """Groups without members, with the condition of the partial index below written into the statement."""
+    return group_records_table.c.member_count == literal_column("0")
+
+
+# Every intake pass of a run with a collector asks for the empty groups that no
+# verdict has closed. Without the index it would visit every group of the run.
+# It has every column that the search reads.
+Index(
+    "ix_group_records_empty",
+    group_records_table.c.run_id,
+    group_records_table.c.kind,
+    group_records_table.c.closes_group_id,
+    group_records_table.c.group_id,
+    sqlite_where=empty_group_clause(),
+    postgresql_where=empty_group_clause(),
+)
 
 collector_group_failures_table = Table(
     "collector_group_failures",

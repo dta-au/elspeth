@@ -288,9 +288,10 @@ Constraints:
 
 Indexes:
 
-- `ix_token_work_items_claim_order` on `(run_id, status, ingest_sequence,
-  step_index, created_at, work_item_id)` — both claims (`claim_ready` and
-  `claim_pending_sink`) read their first item from it without a sort.
+- `ix_token_work_items_ready` and `ix_token_work_items_pending_sink`, partial
+  on `(run_id, ingest_sequence, step_index, created_at, work_item_id)` where
+  `status='ready'` and `status='pending_sink'` — `claim_ready` and
+  `claim_pending_sink` read their first item from them without a sort.
 - `ix_token_work_items_intake` partial on `(run_id, barrier_key,
   ingest_sequence, work_item_id)` where `status='blocked'`,
   `barrier_key IS NOT NULL` and `barrier_adopted_epoch IS NULL` — the
