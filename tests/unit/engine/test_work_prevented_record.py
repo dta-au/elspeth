@@ -158,6 +158,7 @@ class _CutPassProcessor:
             unsettled_group_losses=owed.get("unsettled_group_losses", 0),
             pending_empty_groups=owed.get("pending_empty_groups", 0),
             parked_group_failures=owed.get("parked_group_failures", 0),
+            workers_that_left_failed_rows=owed.get("workers_that_left_failed_rows", 0),
         )
 
     def owed_barrier_work(self) -> OwedWork:
@@ -174,6 +175,7 @@ class _CutPassProcessor:
         ({"unsettled_group_losses": 1}, True),
         ({"pending_empty_groups": 1}, True),
         ({"parked_group_failures": 1}, True),
+        ({"workers_that_left_failed_rows": 1}, True),
         # A collector in the pipeline is not owed work by itself.
         ({"collector": object()}, False),
     ],
@@ -185,6 +187,7 @@ class _CutPassProcessor:
         "group-loss",
         "empty-group",
         "parked-group-failure",
+        "row-another-worker-failed",
         "collector-present",
     ],
 )

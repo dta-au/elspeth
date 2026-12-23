@@ -13,9 +13,10 @@ import multiprocessing
 import os
 import re
 import signal
+import sqlite3
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from multiprocessing.connection import Connection
 from multiprocessing.process import BaseProcess
@@ -285,9 +286,9 @@ def _leader(root: Path, pipe: Connection, place: str) -> None:
         else:
             _resume(env)
     except Exception as exc:
-        pipe.send(type(exc).__name__)
+        pipe.send((type(exc).__name__, str(exc)))
     else:
-        pipe.send("no error")
+        pipe.send(("no error", ""))
     finally:
         env["db"].close()
 
@@ -334,15 +335,21 @@ def test_a_resume_at_the_first_moment_after_a_kill_takes_every_row(tmp_path: Pat
 def test_a_stopped_leader_that_wakes_up_after_the_takeover_changes_nothing(tmp_path: Path, short_waits: None, place: str) -> None:
     with _paused_leader(tmp_path, place) as (env, child, pipe):
         assert child.pid is not None
-        os.kill(child.pid, signal.SIGSTOP)
-        assert os.WIFSTOPPED(os.waitpid(child.pid, os.WUNTRACED)[1])
+        with closing(sqlite3.connect(tmp_path / "audit.db", timeout=30, isolation_level=None)) as conn:
+            # Its heartbeat must not stop inside a transaction: the write lock would stay with it.
+            conn.execute("BEGIN IMMEDIATE")
+            os.kill(child.pid, signal.SIGSTOP)
+            assert os.WIFSTOPPED(os.waitpid(child.pid, os.WUNTRACED)[1])
+            conn.execute("ROLLBACK")
         expire_leader_seat(env["db"], _run_id(env))
         _finish(tmp_path)
         before, output = _contents(env["db"]), (tmp_path / "out.jsonl").read_bytes()
         os.kill(child.pid, signal.SIGCONT)
         pipe.send("go on")
         assert pipe.poll(60)
-        assert pipe.recv() in {"RunLeadershipLostError", "RunMembershipLostError", "RunWorkerEvictedError"}
+        error, text = pipe.recv()
+        # It wants to record its failure, and finds that the run is complete.
+        assert error == "AuditIntegrityError" and "already terminal (status='completed')" in text
         child.join(30)
         assert child.exitcode == 0
         assert _contents(env["db"]) == before

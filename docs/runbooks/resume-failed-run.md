@@ -232,10 +232,12 @@ The run stopped with a traceback from a transform (a plugin bug or an ELSPETH
 failure), not with a routed row error. The row's work item is left `failed`
 with no outcome, and the run cannot be recorded as completed while it is.
 
-When this happens on an `elspeth join` follower, only that follower stops. At
-the end of its input the leader takes the row back and processes it, as soon as
-the follower has left the run. If the row fails there too, the run stops with
-that error, and the steps below apply.
+When this happens on an `elspeth join` follower, only that follower stops. The
+leader goes on with the other rows. At the end of its input it takes the row
+back and processes it, as soon as the follower has left the run. If the row
+fails there too, the run stops with that error, and the steps below apply. If
+you stop the run before that, it ends interrupted, and a resume processes the
+row.
 
 In ordinary streaming mode (`snapshot_for_resume: false`), resume can process
 the row again only if the run had finished reading its source before it

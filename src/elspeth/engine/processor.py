@@ -5373,6 +5373,7 @@ class RowProcessor:
             unsettled_group_losses=unsettled_group_losses,
             pending_empty_groups=pending_empty_groups,
             parked_group_failures=self._barrier_intake.count_parked_group_failures(),
+            workers_that_left_failed_rows=len(self.peers_that_left_failed_work()),
         )
 
     def run_barrier_intake(self, ctx: PluginContext) -> list[RowResult]:

@@ -29727,7 +29727,7 @@
       "id": "RM-05",
       "family": "read_model",
       "title": "Continuation relinquishment",
-      "contract": "Relinquishes only when pending IDs have no READY or FAILED work and a peer owns continuation authority.",
+      "contract": "Relinquishes only when every pending ID was claimed by another worker, which still holds it, disposed of it or failed it. A row that another worker failed without an outcome stays FAILED until the leader takes it back. READY work and an own failure are not relinquished.",
       "required_cases": [
         {
           "case_id": "leg-contract",

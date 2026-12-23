@@ -56,7 +56,7 @@ def _v3_case_ids(leg: dict[str, Any]) -> list[str]:
 
 
 def _validate_v3_cases(catalog: dict[str, Any], legs: list[dict[str, Any]], profile_case_ids: list[str]) -> None:
-    amended_leg_contracts = {"F-07", "PB-01", "RM-09", "RM-10"}
+    amended_leg_contracts = {"F-07", "PB-01", "RM-05", "RM-09", "RM-10"}
     retired_leg_ids = {"RM-09", "RM-10"}
     canonical_v2 = _canonical_v2_catalog()
     v2_by_id = {leg["id"]: leg for leg in canonical_v2["legs"]}

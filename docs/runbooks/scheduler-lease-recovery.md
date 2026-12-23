@@ -312,7 +312,9 @@ for run <RUN_ID> but no READY work item could be claimed
 
 This is a Tier-1 SCREAM (`engine/processor.py` drain loop). It means the
 worker's in-memory `pending_items` cache references work the scheduler row
-does not know about. Causes:
+does not know about, or that this worker failed itself. A row that another
+worker claimed is no cause, also when that worker failed it: the leader takes
+such a row back at the end of its input. Causes:
 
 - A code path enqueued a `WorkItem` in memory without writing the durable
   row first (engine bug — file P0).

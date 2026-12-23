@@ -248,19 +248,25 @@ def _peer_handoff(history: Sequence[RowMapping], caller_owner: str, expected: tu
             return False
         if current_id == claim["work_item_id"]:
             break
-        # The original producer can still hold the old ID when the leader
-        # reaps a peer and even finishes processing the retry itself.
-        if offset + 2 >= len(history):
+        # The original producer can still hold the old ID when the leader has
+        # returned the row to READY and even finished processing it itself:
+        # after it reaped the peer, or after the peer failed the row and left.
+        returned = offset + 1
+        returned_as = (SchedulerEventType.RECOVER_EXPIRED_LEASE, TokenWorkStatus.LEASED, peer)
+        if returned < len(history) and history[returned]["event_type"] == SchedulerEventType.MARK_FAILED:
+            if not _failed_by(history[returned], peer, current_id, attempt):
+                return False
+            returned += 1
+            returned_as = (SchedulerEventType.RESUME_REQUEUE_FAILED, TokenWorkStatus.FAILED, None)
+        if returned + 1 >= len(history):
             return False
-        recovery = history[offset + 1]
+        recovery = history[returned]
         successor = work_item_id(claim["run_id"], expected[0], expected[2], attempt + 1)
         if (
-            recovery["event_type"] != SchedulerEventType.RECOVER_EXPIRED_LEASE
+            (recovery["event_type"], recovery["from_status"], recovery["from_lease_owner"]) != returned_as
             or recovery["event_work"] != successor
             or recovery["context_json"] != canonical_json({"previous_work_item_id": current_id})
-            or recovery["from_status"] != TokenWorkStatus.LEASED
             or recovery["to_status"] != TokenWorkStatus.READY
-            or recovery["from_lease_owner"] != peer
             or recovery["to_lease_owner"] is not None
             or recovery["to_lease_expires_at"] is not None
             or recovery["caller_owner"] == peer
@@ -271,8 +277,20 @@ def _peer_handoff(history: Sequence[RowMapping], caller_owner: str, expected: tu
             return False
         current_id = successor
         attempt += 1
-        offset += 2
+        offset = returned + 1
     return _claim_disposition(history[offset:], caller_owner)
+
+
+def _failed_by(event: RowMapping, peer: str, item_id: str, attempt: int) -> bool:
+    """Whether this ``mark_failed`` event ends the claim of the peer on this work item."""
+    return (
+        event["event_work"] == item_id
+        and event["from_status"] == TokenWorkStatus.LEASED
+        and event["to_status"] == TokenWorkStatus.FAILED
+        and event["from_lease_owner"] == event["caller_owner"] == peer
+        and event["to_lease_owner"] is None
+        and event["from_attempt"] == event["to_attempt"] == attempt
+    )
 
 
 def _claim_disposition(history: Sequence[RowMapping], caller_owner: str) -> bool:
@@ -333,7 +351,12 @@ def _claim_disposition(history: Sequence[RowMapping], caller_owner: str) -> bool
     if status == TokenWorkStatus.BLOCKED:
         return kind == SchedulerEventType.MARK_BLOCKED and (claim["queue_key"] is not None or claim["barrier_key"] is not None)
     if status == TokenWorkStatus.FAILED:
-        return kind == SchedulerEventType.MARK_FAILED and bool(claim["decided_failure"])
+        # A row that another worker failed is finished, or it still owes work.
+        # Then it stays FAILED in the journal until the leader takes it back
+        # once that worker has left (``requeue_undecided_failed_work``); a run
+        # cannot complete over it. A failure of the caller's own is an error
+        # that must end the caller.
+        return kind == SchedulerEventType.MARK_FAILED and (peer != caller_owner or bool(claim["decided_failure"]))
     return (status, kind) == (TokenWorkStatus.TERMINAL, SchedulerEventType.MARK_TERMINAL)
 
 
@@ -553,7 +576,8 @@ class SchedulerReadModel:
         outcomes = token_outcomes_table.c
         start = scheduler_events_table.alias("pending_claim")
         origin = start.c
-        registered = case((e.event_type == SchedulerEventType.RECOVER_EXPIRED_LEASE.value, e.caller_owner), else_=e.to_lease_owner)
+        returned = (SchedulerEventType.RECOVER_EXPIRED_LEASE.value, SchedulerEventType.RESUME_REQUEUE_FAILED.value)
+        registered = case((e.event_type.in_(returned), e.caller_owner), else_=e.to_lease_owner)
         completed = select(outcomes.outcome_id).where(
             outcomes.run_id == w.run_id,
             outcomes.token_id == w.token_id,

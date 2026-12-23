@@ -119,6 +119,10 @@ def _mock_processor() -> MagicMock:
     processor.collector_executor = None
     processor.work_prevented = WorkPrevented()
     processor.owed_barrier_work.return_value = _owed()
+    # No row of another worker to wait for or to take back. A bare mock is
+    # neither None nor empty, and both waits would never end.
+    processor.seconds_until_open_write_rows_are_free.return_value = None
+    processor.peers_that_left_failed_work.return_value = {}
     # A bare mock's owes_escalation() is truthy, which the end-of-input loop
     # reads as a group failure still owed to its enclosing closer.
     processor.owes_escalation.return_value = False
@@ -134,6 +138,7 @@ def _owed(**counts: int) -> OwedWork:
         unsettled_group_losses=counts.get("unsettled_group_losses", 0),
         pending_empty_groups=counts.get("pending_empty_groups", 0),
         parked_group_failures=counts.get("parked_group_failures", 0),
+        workers_that_left_failed_rows=counts.get("workers_that_left_failed_rows", 0),
     )
 
 

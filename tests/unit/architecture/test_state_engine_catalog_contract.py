@@ -33,7 +33,7 @@ ASSESSMENT_SCRIPT_PATH = REPOSITORY_ROOT / "scripts/state_engine_assessment.py"
 PROFILE_REPORTER_PLUGIN = "scripts.state_engine_profile_reporter"
 V1_CATALOG_SHA256 = "2e025df8fcb61869f4ac2575d2d1b0c5bba5aa63c88c0d059e630431062eef2e"
 V2_CATALOG_SHA256 = "de98d6c337a8be6de59582690620bff1d02cb2d9224269f14833d67b73fb880b"
-V3_CATALOG_SHA256 = "db4fe127ef00755eda8c0afff08c75464ec98a8c52bd6d497a6e57fee8fb87f0"
+V3_CATALOG_SHA256 = "c91fd26a1252a1679f766a22de23944583c3e6a1432e3bd5b7a7a4d299cff28b"
 
 
 def _load_catalog(path: Path) -> dict[str, object]:
@@ -279,7 +279,7 @@ def test_v3_transition_preserves_v2_outside_reviewed_amendments() -> None:
     for leg_id, v2_leg in v2_legs.items():
         v3_leg = v3_legs[leg_id]
         assert {key: v3_leg[key] for key in ("id", "family")} == {key: v2_leg[key] for key in ("id", "family")}
-        if leg_id not in {"F-07", "PB-01", "RM-09", "RM-10"}:
+        if leg_id not in {"F-07", "PB-01", "RM-05", "RM-09", "RM-10"}:
             assert {key: v3_leg[key] for key in ("title", "contract")} == {key: v2_leg[key] for key in ("title", "contract")}
         if leg_id == "PB-09":
             continue

@@ -46,7 +46,8 @@ remains immutable 68-leg history. New assessments must use v3.
 - RM-09 and RM-10 retain their stable IDs as retired legs with reviewed N/A
   cells: QR removed both read models. PB-01 reflects durable PENDING_SINK
   work for source-quarantined rows. F-07 protects the leases of the workers
-  that are still in the run. RC-02 boundary composition stays required
+  that are still in the run. RM-05 lets go of a row that another worker failed;
+  the leader takes it back at the end of its input. RC-02 boundary composition stays required
   and has a retained public-resume test owner for the SQLite single-process
   profile; see the [v3 amendment](v3/README.md).
 - Unless a leg declares named cases, its required case is `leg-contract` for

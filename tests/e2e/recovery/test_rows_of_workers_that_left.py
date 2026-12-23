@@ -53,6 +53,13 @@ def _rows_taken_back(env: dict[str, Any]) -> int:
         return int(conn.execute(select(func.count()).where(events.event_type == "resume_requeue_failed")).scalar_one())
 
 
+def _ended_leases_of_joined_workers(env: dict[str, Any]) -> int:
+    events, workers = scheduler_events_table.c, run_workers_table.c
+    query = select(func.count()).join_from(scheduler_events_table, run_workers_table, workers.worker_id == events.from_lease_owner)
+    with env["db"].connection() as conn:
+        return int(conn.execute(query.where(events.event_type == "recover_expired_lease", workers.role == "follower")).scalar_one())
+
+
 def _joined_workers(env: dict[str, Any]) -> list[str]:
     with env["db"].connection() as conn:
         return list(conn.execute(select(run_workers_table.c.status).where(run_workers_table.c.role == "follower")).scalars())
@@ -164,7 +171,8 @@ def test_a_cut_after_the_output_was_written_writes_no_row_twice(tmp_path: Path, 
 def test_a_resume_finishes_the_row_that_a_living_follower_gives_up(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The leader dies, a resume takes the run over, and the follower's next write is refused while the resume waits for it.
 
-    The follower then closes for longer than any wait of the leader for its peers.
+    The takeover also refuses the write that would mark the row failed. So the row stays leased, and the lease ends when
+    the follower has left the run, after it has closed for longer than any wait of the leader for its peers.
     """
     claimed, resume_waits = Event(), Event()
     original, wait = ValueTransform.process, LeaderFollowerDrain.wait_for_peer_leases
@@ -211,4 +219,5 @@ def test_a_resume_finishes_the_row_that_a_living_follower_gives_up(tmp_path: Pat
             "Another process has taken over this run. This worker stopped; its open rows are processed by the other one. Nothing is lost."
         )
         assert _joined_workers(env) == ["departed"]
-        assert _rows_taken_back(env) == 1
+        assert _rows_taken_back(env) == 0
+        assert _ended_leases_of_joined_workers(env) == 1
