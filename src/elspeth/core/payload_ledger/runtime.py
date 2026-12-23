@@ -75,11 +75,11 @@ from elspeth.core.payload_ledger.publication import (
     matches_publication_on,
     prepare_receipt,
     publish_on,
+    publish_receipt_page_on,
     require_derived_receipt,
     require_prior_publication_on,
     require_prior_publication_page_on,
 )
-from elspeth.core.payload_ledger.publication import publish_page_on as _publish_page_on
 from elspeth.core.payload_ledger.store import LedgerStore
 
 
@@ -275,7 +275,7 @@ def publish_page_on(conn: Connection, page: Sequence[RunPayloadPublication]) -> 
     first = _one_writer(page)
     first._require_active_on(conn)
     ledger = first._ledger
-    _publish_page_on(conn, ledger.binding, ledger.authority, tuple((publication.receipt, publication.seals) for publication in page))
+    publish_receipt_page_on(conn, ledger.binding, ledger.authority, tuple((publication.receipt, publication.seals) for publication in page))
 
 
 def require_prior_page_on(conn: Connection, page: Sequence[RunPayloadPublication]) -> None:

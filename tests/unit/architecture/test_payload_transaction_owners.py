@@ -83,7 +83,7 @@ def _change(units: Sequence[gate.SourceUnit], path: str, before: str, after: str
         ),
         ("publication", "require_seals_on(conn, binding, authority, seals)", "require_seals_on(other, binding, authority, seals)"),
         ("attempts", "now = require_authority_on(conn, binding, authority)", "now = require_authority_on(other, binding, authority)"),
-        ("runtime", "    _publish_page_on(conn,", "    _publish_page_on(other,"),
+        ("runtime", "    publish_receipt_page_on(conn,", "    publish_receipt_page_on(other,"),
         ("landscape/execution/result_payloads", "publish_page_on(conn, evidence)", "publish_page_on(other, evidence)"),
         ("publication", "require_authority_on(conn, binding, authority)", "require_authority_on(other, binding, authority)"),
         (

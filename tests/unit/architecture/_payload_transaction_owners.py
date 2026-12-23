@@ -129,13 +129,13 @@ _OPERATIONS: dict[str, tuple[str, ...]] = {
     "publication._publish_on": ("publication._write_on",),
     "publication._write_on": ("publication._connect_on",),
     "publication.publish_on": ("publication._publish_on",),
-    "publication.publish_page_on": ("publication._publish_on",),
+    "publication.publish_receipt_page_on": ("publication._publish_on",),
     "publication.publish_staging_on": ("publication._publish_on",),
     "retirement._record_ownership": ("retirement._retire_claims",),
     "retirement._retire_claims": (),
     "retirement.retire_on": ("retirement._record_ownership", "protection.refresh_hints_on"),
     _BRIDGE: ("publication.publish_on",),
-    "runtime.publish_page_on": ("publication.publish_page_on",),
+    "runtime.publish_page_on": ("publication.publish_receipt_page_on",),
     "seat.invalidate_displaced_on": ("attempts.end_attempt_protection_on", "protection.refresh_hints_on"),
     "transitions.transition_digest": (),
 }
@@ -259,7 +259,7 @@ _CALLBACKS = {
     "runtime.RunPayloadPublication._require_active_on": "8936d10ec0691b795d191723",
     # One authority proof covers a page, so all of it comes from one writer.
     "runtime._one_writer": "01cc6a4c911ce92c21b3f951",
-    "runtime.publish_page_on": "9bdf3086a5a4e4d8dbb0a591",
+    "runtime.publish_page_on": "c86acbad6ab4e315a8f9e305",
     "store.LedgerStore._authorize": "adfd265cd7667569f98ec172",
 }
 
