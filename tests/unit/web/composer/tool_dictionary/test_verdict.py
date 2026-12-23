@@ -1,6 +1,6 @@
 """Synthetic proof of mandatory coverage and two-sided exception handling."""
 
-from dataclasses import replace
+from dataclasses import fields, replace
 
 import pytest
 
@@ -21,11 +21,14 @@ from elspeth.web.composer.tool_dictionary.eligibility import (
 from elspeth.web.composer.tool_dictionary.floor import ResultLeaf, SurfaceFacts, assess_floor, compile_floor
 from elspeth.web.composer.tool_dictionary.owners import PythonOwnerRef, Registrar, SymbolRef, ToolId
 from elspeth.web.composer.tool_dictionary.records import (
+    SHARED_EXCEPTION,
     Binding,
     CaseRef,
     ClaimRef,
     DivergenceWitness,
+    FloorAssessment,
     InventoryRecord,
+    InventoryVerdict,
     ObservationRef,
     ProofOutcome,
     Requirement,
@@ -34,6 +37,7 @@ from elspeth.web.composer.tool_dictionary.records import (
     SchemaDocument,
     SharedNamespace,
     WitnessAssessment,
+    evaluate_inventory,
 )
 from elspeth.web.composer.tools.declarations import ToolKind
 
@@ -201,3 +205,84 @@ def test_g13_only_the_named_shared_framing_divergence_is_separate(name: str) -> 
     assert result.missing == floor
     assert result.divergent == (name != "framing.q1b_i")
     assert result.shared_framing == (name == "framing.q1b_i")
+
+
+def test_g13_complete_proof_computes_verified_and_any_gap_takes_it_away() -> None:
+    verdict = evaluate_inventory(_RECORD, assess_floor(*_INPUTS, _BINDINGS, _PROOFS))
+    assert verdict.verdict is InventoryVerdict.VERIFIED
+    assert verdict.outstanding == () and not verdict.shared_exception
+    assert verdict.entry_members == (_MEMBER,)
+    for index in range(len(_BINDINGS)):
+        bindings, proofs = (_BINDINGS[:index] + _BINDINGS[index + 1 :]), (_PROOFS[:index] + _PROOFS[index + 1 :])
+        gap = evaluate_inventory(_RECORD, assess_floor(*_INPUTS, bindings, proofs))
+        assert gap.verdict is InventoryVerdict.INVENTORY_ONLY
+        assert gap.outstanding == (_CLAIM,)
+
+
+def test_g13_a_tool_without_an_assessment_owes_every_claim() -> None:
+    second = ClaimRef(_TOOL, "second.rule")
+    verdict = evaluate_inventory(replace(_RECORD, claims=(_CLAIM, second)), None)
+    assert verdict.verdict is InventoryVerdict.INVENTORY_ONLY and verdict.outstanding == (_CLAIM, second)
+
+
+def test_g13_a_proof_counts_only_for_the_tool_it_was_computed_for() -> None:
+    complete = assess_floor(*_INPUTS, _BINDINGS, _PROOFS)
+    with pytest.raises(ValueError, match="another tool"):
+        evaluate_inventory(replace(_RECORD, tool=ToolId("wrong")), complete)
+
+
+def test_g13_a_claim_added_after_the_proof_is_owed() -> None:
+    complete = assess_floor(*_INPUTS, _BINDINGS, _PROOFS)
+    added = ClaimRef(_TOOL, "added.rule")
+    with pytest.raises(ValueError, match="other claims"):
+        evaluate_inventory(replace(_RECORD, claims=(_CLAIM, added)), complete)
+
+
+def test_g13_a_contradicted_rule_computes_divergent_and_stays_owed() -> None:
+    contradiction = replace(_PROOFS[0], outcome=ProofOutcome.CONTRADICTS)
+    result = assess_floor(*_INPUTS, _BINDINGS, (contradiction, *_PROOFS[1:]), (_exception(contradiction.requirement),))
+    verdict = evaluate_inventory(_RECORD, result)
+    assert verdict.verdict is InventoryVerdict.DIVERGENT and verdict.outstanding == (_CLAIM,)
+
+
+@pytest.mark.parametrize("name", ["framing.q1b_i", "second.exception"])
+def test_g13_verified_shows_the_one_shared_exception_and_admits_no_second(name: str) -> None:
+    shared = ClaimRef(SharedNamespace.SHARED, name)
+    member = EntryMember(EntryPath.WEB, ToolContractDialect.NONE)
+    surface = SurfaceKey(member, AdmissionMode.ADAPTER, Lifecycle.CALL, OfferProfile.FULL, Carrier.WEB_TURN)
+    record = replace(_RECORD, members=(member,))
+    eligibility = ToolEligibility((replace(_ELIGIBILITY.rows[0], surface=surface),))
+    facts = (replace(_FACTS, surface=surface, wire_schema=_FACTS.arguments),)
+    floor = compile_floor(record, eligibility, facts)
+    refs = (ObservationRef(_TOOL, "case", "web"),)
+    own = tuple(
+        Binding(cell, Requirement(_CLAIM, cell.kind, surface, CaseRef(_CLAIM, "case"), f"assert_{index}", refs))
+        for index, cell in enumerate(floor)
+    )
+    requirement = Requirement(shared, floor[0].kind, surface, CaseRef(shared, "case"), "assert_shared", refs)
+    bindings = (*own, Binding(replace(floor[0], scenario=Scenario.REVIEWED, subject=(name,)), requirement))
+    proofs = (
+        *(RequirementAssessment(item.requirement, ProofOutcome.CONFORMS, refs) for item in own),
+        RequirementAssessment(requirement, ProofOutcome.CONTRADICTS, refs),
+    )
+    result = assess_floor(record, eligibility, facts, bindings, proofs, (_exception(requirement),), shared_claims=(shared,))
+    verdict = evaluate_inventory(record, result)
+    if name == "framing.q1b_i":
+        assert shared == SHARED_EXCEPTION
+        assert verdict.verdict is InventoryVerdict.VERIFIED and verdict.shared_exception
+    else:
+        assert verdict.verdict is InventoryVerdict.DIVERGENT and not verdict.shared_exception
+    # Leaving the shared difference unproved is a gap in the tool, never a silent pass.
+    unproved = evaluate_inventory(record, assess_floor(record, eligibility, facts, own, proofs[:-1], shared_claims=(shared,)))
+    assert unproved.verdict is InventoryVerdict.INVENTORY_ONLY and unproved.outstanding == (_CLAIM,)
+
+
+def test_g13_an_assessment_has_no_verdict_field_to_set() -> None:
+    assert {field.name for field in fields(FloorAssessment)} == {
+        "tool",
+        "claims",
+        "missing",
+        "outstanding",
+        "divergent",
+        "shared_framing",
+    }

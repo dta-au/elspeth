@@ -33,6 +33,7 @@ class BaseComparison:
     bootstrap: bool
     added: frozenset[str]
     removed: frozenset[str]
+    earned: frozenset[str]
 
 
 def _git(repo: Path, *args: str) -> bytes:
@@ -90,8 +91,21 @@ def compare_named_base(
     current_bytes: bytes,
     *,
     current_entries: tuple[EntryDocument, ...] = (),
+    discharged: frozenset[str] = frozenset(),
 ) -> BaseComparison:
-    """Derive bootstrap from the checker's absence at the unique merge base."""
+    """Derive bootstrap from the checker's absence at the unique merge base.
+
+    ``discharged`` names the current reviewed claims whose proof the caller computed as
+    complete. Only such a claim may leave the backlog without a successor that is still owed.
+    Every claim of a base entry must still be in the current entry, or be replaced by name. That
+    holds for an earned claim too, which the backlog no longer names. ``check_inventory`` holds
+    the entries to the live tools, so a whole entry can only go when its tool does.
+    """
+    reviewed = {
+        f"{entry.namespace.value}/{claim.id}" for entry in current_entries for claim in entry.claims if isinstance(claim, ReviewedClaim)
+    }
+    if discharged - reviewed:
+        raise ValueError(f"discharged claim is not a current reviewed claim: {sorted(discharged - reviewed)}")
     if not named_ref or named_ref.startswith("-"):
         raise ValueError("base ref unavailable")
     try:
@@ -116,7 +130,7 @@ def compare_named_base(
             old, new = replacements[0]
             raise ValueError(f"replacement has no dictionary base: {old} -> {new}")
         return BaseComparison(
-            named_ref, base_commit, merge_base, True, _members(parse_backlog_text(current_bytes.decode("utf-8"))), frozenset()
+            named_ref, base_commit, merge_base, True, _members(parse_backlog_text(current_bytes.decode("utf-8"))), frozenset(), discharged
         )
     raw = _base_blob(repo, merge_base, BACKLOG_PATH)
     if raw is None:
@@ -128,6 +142,8 @@ def compare_named_base(
         raise ValueError("base backlog unreadable or current backlog invalid") from exc
     old_members, new_members = _members(previous), _members(current)
     added, removed = new_members - old_members, old_members - new_members
+    current_claims = {f"{entry.namespace.value}/{claim.id}" for entry in current_entries for claim in entry.claims}
+    base_claims: set[str] = set()
     retained = old_members & new_members
     carried_replacements: set[tuple[str, str]] = set()
     read_base_witness = base_witness_reader(repo, merge_base)
@@ -143,6 +159,7 @@ def compare_named_base(
         except (UnicodeDecodeError, yaml.YAMLError, ValueError) as exc:
             raise ValueError(f"base claim file unreadable: {exc}") from exc
         old_claims = {claim.id: claim for claim in old_entry.claims}
+        base_claims.update(f"{entry.namespace.value}/{claim_id}" for claim_id in old_claims)
         for claim in entry.claims:
             previous_claim = old_claims.get(claim.id)
             identity = f"{entry.namespace.value}/{claim.id}"
@@ -166,8 +183,9 @@ def compare_named_base(
     for old, new in replacements:
         if (old, new) in carried_replacements:
             continue
-        if old not in removed or new not in added:
-            raise ValueError(f"replacement must pair a removed base claim with an added current claim: {old} -> {new}")
+        unpaired = f"replacement must pair a removed base claim with an added current claim: {old} -> {new}"
+        if old in current_claims | new_members or new not in added | (discharged - base_claims):
+            raise ValueError(unpaired)
         old_tool, _ = old.split("/", 1)
         old_path = f"config/cicd/composer-tool-contracts/{old_tool}.yaml"
         old_raw = _base_blob(repo, merge_base, old_path)
@@ -178,7 +196,9 @@ def compare_named_base(
         except (UnicodeDecodeError, yaml.YAMLError, ValueError) as exc:
             raise ValueError(f"replacement base entry unreadable: {exc}") from exc
         if old not in {f"{old_tool}/{claim.id}" for claim in old_entry.claims}:
-            raise ValueError(f"replacement old claim absent from base entry: {old} -> {new}")
+            if old in removed:
+                raise ValueError(f"replacement old claim absent from base entry: {old} -> {new}")
+            raise ValueError(unpaired)
         valid_replacements.add(new)
         replaced_old.add(old)
     old_notes = {f"{note.tool.value}/{note.claim.claim_id}": note for note in previous.additions}
@@ -188,13 +208,16 @@ def compare_named_base(
     if any(old_notes[identity] != new_notes[identity] for identity in old_notes.keys() & new_notes.keys()):
         raise ValueError("carried addition note changed")
     additions = set(new_notes)
-    if removed - replaced_old:
+    if removed - replaced_old - discharged:
         raise ValueError(f"backlog members changed: added {sorted(added)}; removed {sorted(removed)}")
+    lost = base_claims - current_claims - replaced_old
+    if lost:
+        raise ValueError(f"base claims removed without a replacement: {sorted(lost)}")
     if additions - old_notes.keys() != added - valid_replacements:
         raise ValueError(f"unreviewed backlog additions: {sorted(added - valid_replacements)}")
     if added - valid_replacements - additions:
         raise ValueError(f"backlog members changed: added {sorted(added)}; removed {sorted(removed)}")
-    return BaseComparison(named_ref, base_commit, merge_base, False, added, removed)
+    return BaseComparison(named_ref, base_commit, merge_base, False, added, removed, discharged - (base_claims - old_members))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -208,6 +231,7 @@ def main(argv: list[str] | None = None) -> int:
     from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
 
     from elspeth.web.composer.tool_dictionary.checker import check_inventory
+    from elspeth.web.composer.tool_dictionary.records import FloorAssessment, InventoryVerdict, evaluate_inventory
     from elspeth.web.composer.tool_dictionary.yaml_contracts import parse_backlog, parse_entry, parse_shared
 
     entries_dir = root / "config/cicd/composer-tool-contracts"
@@ -216,16 +240,33 @@ def main(argv: list[str] | None = None) -> int:
         current = parse_backlog(current_path)
         parse_shared(entries_dir / "shared.yaml")
         entries = tuple(parse_entry(path) for path in sorted(entries_dir.glob("*.yaml")) if path.name != "shared.yaml")
-        records = check_inventory(snapshot_live_registrars(), entries, current)
+        # No entry holds a reviewed claim yet, so there is no proof to compute and every tool owes all its claims.
+        assessments: tuple[FloorAssessment, ...] = ()
+        records = check_inventory(snapshot_live_registrars(), entries, current, assessments)
+        proofs = {assessment.tool: assessment for assessment in assessments}
+        verdicts = tuple(evaluate_inventory(record, proofs[record.tool] if record.tool in proofs else None) for record in records)
+        discharged = frozenset(
+            f"{record.tool.value}/{claim.claim_id}"
+            for record, verdict in zip(records, verdicts, strict=True)
+            for claim in record.claims
+            if claim not in verdict.outstanding
+        )
         observations = audit_observations(root, entries)
-        comparison = compare_named_base(root, args.dictionary_base, current_path.read_bytes(), current_entries=entries)
+        comparison = compare_named_base(
+            root, args.dictionary_base, current_path.read_bytes(), current_entries=entries, discharged=discharged
+        )
     except (OSError, ValueError, subprocess.CalledProcessError, yaml.YAMLError) as exc:
         print(f"Composer tool dictionary check failed: {exc}", file=sys.stderr)
         return 1
     print(f"named_ref={comparison.named_ref} resolved={comparison.base_commit} merge_base={comparison.merge_base}")
+    counts = {kind: sum(verdict.verdict is kind for verdict in verdicts) for kind in InventoryVerdict}
     print(
-        f"inventory_only={len(records)} observations={len(observations)} bootstrap={comparison.bootstrap} "
-        f"added={len(comparison.added)} removed={len(comparison.removed)}"
+        f"tools={len(verdicts)} verified={counts[InventoryVerdict.VERIFIED]} divergent={counts[InventoryVerdict.DIVERGENT]} "
+        f"inventory_only={counts[InventoryVerdict.INVENTORY_ONLY]}"
+    )
+    print(
+        f"observations={len(observations)} bootstrap={comparison.bootstrap} "
+        f"added={len(comparison.added)} removed={len(comparison.removed)} earned={len(comparison.earned)}"
     )
     return 0
 
