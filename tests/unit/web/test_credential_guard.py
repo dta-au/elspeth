@@ -555,8 +555,33 @@ def test_valid_tool_wire_is_decoded_before_scanning_json_escapes() -> None:
         require_no_credential_material_in_tool_wire("unknown_tool", raw, surface="test_surface")
 
 
-def test_malformed_tool_wire_is_scanned_before_raw_audit() -> None:
-    raw = '{"note":"sk-' + "a" * 24
+@pytest.mark.parametrize(
+    "raw",
+    (
+        '{"name":"a","name":"b","api_key":"plain-words"}',
+        '{"name":"a","name":"b","api\\u005fkey":"plain-words"}',
+        '{"api_key":"plain-words","api_key":null}',
+        '{"api_key":null,"api_key":"plain-words","api_key":null}',
+        '{"patch":{"api_key":"plain-words","api_key":null}}',
+        '{"patch":{"api_key":"plain-words"},"patch":{}}',
+        '{"patch":[{"options":{"api_key":"plain-words"},"options":1}],"patch":2}',
+        '{"api_key":"plain-words","api\\u005fkey":null}',
+        '{"patch":{"options":{"api_key":"plain-words","api\\u005fkey":null}}}',
+        '{"patch":[1,{"api_key":"plain-words","api\\u005fkey":null}]}',
+        '{"name":"a","name":"b","token":"plain-words"}',
+        '{"name":"a","name":"b","db_password":"plain-words"}',
+    ),
+    ids=[f"text-{number}" for number in range(1, 13)],
+)
+def test_every_member_of_a_tool_wire_is_scanned(raw: str) -> None:
+    with pytest.raises(CredentialMaterialRefused):
+        require_no_credential_material_in_tool_wire("unknown_tool", raw, surface="test_surface")
+    require_no_credential_material_in_tool_wire("unknown_tool", raw.replace('"plain-words"', "null"), surface="test_surface")
+
+
+@pytest.mark.parametrize("end", ("", '","note":null}'))
+def test_malformed_tool_wire_is_scanned_before_raw_audit(end: str) -> None:
+    raw = '{"note":"sk-' + "a" * 24 + end
 
     with pytest.raises(CredentialMaterialRefused):
         require_no_credential_material_in_tool_wire("unknown_tool", raw, surface="test_surface")
