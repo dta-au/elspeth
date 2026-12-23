@@ -585,7 +585,10 @@ class RunRecoveryCoordinator:
         """Read a listed run that this pass did not find damaged, as a visit would, without a lease and without writing.
 
         The visit may have been kept out by an operation in the run's session or
-        by another server, which may also have taken the repaired run up.
+        by another server, which may also have taken the repaired run up. The
+        start permit is read here for a run whose source read was cut short or
+        whose execution input is missing, too. A visit ends such a run without
+        reading its permit, so a damaged one keeps it listed only until then.
         """
         try:
             run = await self._sessions.read_recoverable_run_record(UUID(run_id))
