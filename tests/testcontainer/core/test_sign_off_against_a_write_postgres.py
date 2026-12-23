@@ -3,6 +3,9 @@
 When a worker has left the run, another one gets its lease at once. That is
 safe only if none of its writes can still come: a write that is under way
 commits before the sign-off, and one that comes during it is refused.
+
+The writes are those of ``_WRITES``. Eviction by maintenance and the takeover
+of a finished run for an export use the same lock and are not raced here.
 """
 
 from __future__ import annotations

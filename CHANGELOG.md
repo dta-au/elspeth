@@ -22,9 +22,8 @@ and the Landscape epoch moves to 54. Preserve both old stores with the
 application that recorded them and provision new stores. Earlier releases
 refuse stores created by 0.8.21. Resuming a run
 across a release is not supported; finish or abandon interrupted runs before
-upgrading. Attempts at an output write are now numbered per request, so their
-ids differ from those of earlier releases. The dated entry does not establish
-qualification, a published tag or an image.
+upgrading. The dated entry does not establish qualification, a published tag
+or an image.
 
 ### Upgrade notes
 
@@ -664,6 +663,16 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - `elspeth resume` writes each CSV, text and JSON Lines output in its configured
   mode and with its configured collision policy, so the files are those of an
   uninterrupted run.
+- `elspeth resume` right after a run or a resume ended, by an error, a stop or a kill, takes back every row that the
+  ended process held. It could end with "Cannot complete run" while those rows were still reserved for up to five
+  minutes.
+- When a worker that joined with `elspeth join` stops on an error in a row, the run goes on. Once that worker has left,
+  the first worker processes the row again. The run ends with the error only if the row fails there too. Before, the
+  run failed and had to be resumed.
+- A follower whose run was taken over by `elspeth resume` says so in one sentence.
+- A run that waits for an output write which another worker began now says so once, with the longest time it can take.
+- Resuming a run with thousands of rows that wait for an output, and retrying a large output write, no longer takes
+  time that grows with the square of the rows.
 - A payload that a run stored and never recorded, as a retried call leaves
   one, is registered when the run ends, so retention removes it with the
   run's other payloads.

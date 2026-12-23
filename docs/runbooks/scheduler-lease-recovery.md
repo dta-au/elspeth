@@ -90,7 +90,8 @@ coordination event in the same transaction as the attempt rotation, so the
 rotation is reconstructable from the ledger.
 
 A worker that has **left the run** (`run_workers.status` is `departed` or
-`evicted`) never becomes active again and can no longer write, so its item
+`evicted`) never becomes active again and can no longer write to the audit
+database, so its item
 leases end with its membership, whatever time is left on them. A leader that
 ends with an error departs together with its seat, and a resume that takes the
 seat of a dead leader evicts it. The first sweep of the next leader therefore
@@ -107,6 +108,15 @@ The resume waits for rows of a worker that has ended, because an output write ne
 
 A stop request ends this wait. The rows that a joined worker processes neither
 start nor extend it.
+
+The write itself has a lease too, and it ends by its time only. When the writer
+ended inside the write, the resume takes the rows at once and then waits for
+that lease, up to five minutes. It logs this once as well, and a stop request
+ends this wait too:
+
+```text
+The run waits for at most 285 s for an output write that a worker which may have ended still holds.
+```
 
 In N>1, `recover_expired_leases` is **leader-only and epoch-fenced**
 (`scheduler/leases.py:439`, reached through the `scheduler_repository.py:380`
@@ -276,9 +286,11 @@ fields.
 ## Step 4: Recover stuck leases by restarting the run
 
 The supported recovery path is `elspeth resume`. The resume command starts
-a fresh leader `RowProcessor` whose drain loop calls `recover_expired_leases`
-on every iteration; every lease of an evicted or departed worker, and expired
-leases of dead workers (or past the stall budget), are reaped automatically.
+a fresh leader `RowProcessor`. While it takes the rows that wait for an output,
+its drain loop calls `recover_expired_leases` at the first row, after every 64
+rows, and once more when no row is left. Every lease of an evicted or departed
+worker, and expired leases of dead workers (or past the stall budget), are
+reaped automatically.
 
 ```bash
 elspeth resume <RUN_ID>          # Dry run — check resume readiness
@@ -295,7 +307,7 @@ one — Tier-1 evidence corruption.
 If for some reason the resume command cannot be used (e.g. the host that owns
 the audit DB is partitioned from the operator's environment), the only
 defensible manual recovery is to wait for the lease window to elapse and let
-the leader's next drain iteration sweep the row. The `attempt` rotation
+the leader's next sweep take the row. The `attempt` rotation
 happens inside `recover_expired_leases`; there is no manual equivalent that
 preserves it.
 
@@ -310,7 +322,7 @@ OrchestrationInvariantError: Scheduler has <N> in-memory continuations
 for run <RUN_ID> but no READY work item could be claimed
 ```
 
-This is a Tier-1 SCREAM (`engine/processor.py` drain loop). It means the
+This is a Tier-1 SCREAM (the drain loop in `engine/scheduler_drain.py`). It means the
 worker's in-memory `pending_items` cache references work the scheduler row
 does not know about, or that this worker failed itself. A row that another
 worker claimed is no cause, also when that worker failed it: the leader takes

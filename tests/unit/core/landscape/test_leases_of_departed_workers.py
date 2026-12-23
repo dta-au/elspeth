@@ -248,7 +248,8 @@ def _enqueue(w: _Writer) -> object:
     )
 
 
-# One write of every kind a worker makes with its membership or its claim.
+# The writes that a worker makes for most rows, with its membership or its claim. Not every such write is here: blocked
+# rows, claimed children, routing, forks, expansions, output contracts and readiness checks pass the same fence.
 _WRITES: dict[str, Callable[[_Writer], object]] = {
     "take a row": lambda w: w.setup.factory.scheduler.claim_ready(member_token=w.member, lease_owner=w.member.worker_id, lease_seconds=30),
     "queue a row": _enqueue,
