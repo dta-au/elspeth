@@ -485,8 +485,8 @@ class TestFollowerRegistersStagedPayloads:
 
     def test_idle_registers_before_the_wait_and_departure_registers_before_the_depart(self) -> None:
         events: list[str] = []
-        coord_repo = _StubRunCoordRepo(lifecycle_events=events)
-        factory = _StubFactory(running=True)
+        coord_repo: Any = _StubRunCoordRepo(lifecycle_events=events)
+        factory: Any = _StubFactory(running=True)
 
         def _wait(seconds: float) -> None:
             events.append("wait")
@@ -499,8 +499,8 @@ class TestFollowerRegistersStagedPayloads:
         follower = FollowerProcessor(
             processor=_CountingDrainProcessor(),
             member_token=WorkerMembershipToken(run_id=RUN_ID, worker_id=WORKER_ID),
-            run_coordination=coord_repo,  # type: ignore[arg-type]
-            factory=factory,  # type: ignore[arg-type]
+            run_coordination=coord_repo,
+            factory=factory,
             wait_fn=_wait,
         )
         with (
@@ -512,7 +512,8 @@ class TestFollowerRegistersStagedPayloads:
 
     def test_a_pass_that_found_work_registers_nothing_until_the_follower_is_idle(self) -> None:
         events: list[str] = []
-        factory = _StubFactory(running=True)
+        coord_repo: Any = _StubRunCoordRepo()
+        factory: Any = _StubFactory(running=True)
 
         class _WorkThenIdle(_CountingDrainProcessor):
             def drain_follower_ready_work(self, ctx: PluginContext, *, before_claim: Any = None) -> list[Any]:
@@ -526,8 +527,8 @@ class TestFollowerRegistersStagedPayloads:
         follower = FollowerProcessor(
             processor=_WorkThenIdle(),
             member_token=WorkerMembershipToken(run_id=RUN_ID, worker_id=WORKER_ID),
-            run_coordination=_StubRunCoordRepo(),  # type: ignore[arg-type]
-            factory=factory,  # type: ignore[arg-type]
+            run_coordination=coord_repo,
+            factory=factory,
             wait_fn=_wait,
         )
         with (

@@ -519,7 +519,7 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   it again. The
   command finishes the one file it has begun before it returns, also after
   contention or a commit it could not confirm, and otherwise names the file.
-  `purge` and `reconcile-payloads` now treat a lost terminal (SIGHUP) as a
+  `purge` and `reconcile-payloads` treat a lost terminal (SIGHUP) as a
   request to stop at a safe boundary. Removals
   are recorded in the audit as purge removals are. See
   [Remove files that no record accounts for](docs/runbooks/database-maintenance.md#remove-files-that-no-record-accounts-for).
