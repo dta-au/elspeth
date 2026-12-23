@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from elspeth.contracts.plugin_context import PluginContext
     from elspeth.contracts.results import RowResult
     from elspeth.engine.coalesce_executor import CoalesceExecutor, CoalesceOutcome
+    from elspeth.engine.executors.sink import DiversionCounts
     from elspeth.engine.row_union_executor import RowUnionExecutor, RowUnionOutcome
     from elspeth.engine.work_items import WorkItem
 
@@ -193,7 +194,7 @@ def reconcile_sink_write_diversions(
     *,
     sink_name: str,
     pending_outcome: PendingOutcome | None,
-    diversion_count: int,
+    diversions: DiversionCounts,
 ) -> None:
     """Reconcile provisional counters after sink write reveals diversions.
 
@@ -201,11 +202,19 @@ def reconcile_sink_write_diversions(
     progress can remain responsive. Once SinkExecutor.write() partitions the
     batch into primary vs diverted rows, the final counters must remove the
     diverted rows from any provisional success/routing/quarantine totals.
+
+    A row its source rejected stays failed and quarantined when its output
+    refused it: where it went does not change what its source found. Only the
+    failure of a discarded one is taken out, because the discard counts it.
     """
-    if diversion_count == 0 or pending_outcome is None:
+    if pending_outcome is None:
         return
 
     pair = (pending_outcome.outcome, pending_outcome.path)
+    rejected_by_source = pair == (TerminalOutcome.FAILURE, TerminalPath.QUARANTINED_AT_SOURCE)
+    diversion_count = diversions.discard_mode if rejected_by_source else diversions.total
+    if diversion_count == 0:
+        return
     effect = TERMINAL_PAIR_COUNTER_EFFECTS.get(pair)
     if effect is None or not effect.sink_reconcilable:
         raise OrchestrationInvariantError(
@@ -213,9 +222,11 @@ def reconcile_sink_write_diversions(
         )
 
     # The subtraction is the exact inverse of the pair's shared counter-effect
-    # table entry (elspeth-feeb4482fc). ALL underflow guards run before ANY
+    # table entry (elspeth-feeb4482fc), except for a row its source rejected,
+    # which stays quarantined. ALL underflow guards run before ANY
     # subtraction so a drift crash never leaves half-reconciled counters.
-    for field_name in effect.increments:
+    decrements = ("rows_failed",) if rejected_by_source else effect.increments
+    for field_name in decrements:
         current = getattr(counters, field_name)
         if current < diversion_count:
             raise OrchestrationInvariantError(
@@ -234,7 +245,7 @@ def reconcile_sink_write_diversions(
                 "This indicates counter drift between processing and sink-write phases."
             )
 
-    for field_name in effect.increments:
+    for field_name in decrements:
         setattr(counters, field_name, getattr(counters, field_name) - diversion_count)
     if effect.counts_routed_destination:
         remaining = counters.routed_destinations[sink_name] - diversion_count
