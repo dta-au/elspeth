@@ -639,11 +639,13 @@ class SinkEffectCoordinator:
         return self._effects.lease_validity_seconds(effect.effect_id)
 
     def _check_wait_interruptions(self) -> None:
+        # Authority first: a caller that no longer holds the run raises the
+        # same signal as a stop, and its refusal is the answer then.
+        self._guard_external_effect()
         if self._shutdown_event is not None and self._shutdown_event.is_set():
             if self._make_shutdown_error is None:
                 raise InterruptedError("shutdown requested during sink-effect lease wait")
             raise self._make_shutdown_error()
-        self._guard_external_effect()
 
     def _guard_external_effect(self) -> None:
         """Poll caller authority immediately before an external-effect cohort."""

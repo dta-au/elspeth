@@ -790,6 +790,46 @@ def test_coordination_latch_interrupts_wait_before_reclaim(
         db.close()
 
 
+def test_a_caller_without_authority_is_refused_in_the_wait_before_its_stop_counts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A caller that lost the run sets the same signal as a stop. The wait asks for its authority first."""
+    lease_ttl = timedelta(seconds=2)
+    db, factory, request, sink, target, clock = _held_effect(monkeypatch, lease_ttl=lease_ttl)
+    shutdown = threading.Event()
+    effect = factory.execution.sink_effects.get_effects_for_run(request.reservation.run_id)[0]
+
+    class _Deposed(RuntimeError):
+        pass
+
+    def latch() -> None:
+        if shutdown.is_set():
+            raise _Deposed("worker epoch was deposed")
+
+    sleep = _AdvanceSleep(clock, after_sleep=shutdown.set)
+    try:
+        with pytest.raises(_Deposed, match="deposed"):
+            SinkEffectCoordinator(
+                factory=factory,
+                worker_id="lease-waiter",
+                lease_ttl=lease_ttl,
+                clock=clock,
+                sleep=sleep,
+                poll_interval=0.5,
+                shutdown_event=shutdown,
+                make_shutdown_error=_shutdown_error,
+                check_coordination_latch=latch,
+                coordination_token=leader_token_for(db, effect.run_id),
+            ).execute_with_lease_wait(request, sink)
+
+        current = factory.execution.sink_effects.get_effect(effect.effect_id)
+        assert current is not None
+        assert (current.lease_owner, current.generation) == ("lease-holder", effect.generation)
+        assert target.publication_count == 0
+    finally:
+        db.close()
+
+
 def test_coordination_latch_is_rechecked_immediately_before_payload_and_adapter_effects(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
