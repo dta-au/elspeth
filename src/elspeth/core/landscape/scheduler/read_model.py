@@ -34,7 +34,7 @@ from elspeth.core.canonical import canonical_json
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.database import Tier1Engine, _maybe_serialize_shared_connection
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
-from elspeth.core.landscape.scheduler.ended_leases import failing_worker_join, has_left_the_run
+from elspeth.core.landscape.scheduler.ended_leases import failing_worker_of_item, has_left_the_run
 from elspeth.core.landscape.scheduler.work_items import work_item_id
 from elspeth.core.landscape.schema import (
     pending_sink_bundle_clause,
@@ -967,16 +967,18 @@ class SchedulerReadModel:
         """Map each other worker behind a FAILED item that still owes work to whether it has left the run.
 
         A run that no worker has joined answers without reading its items: the
-        rows a former leader failed are returned when a resume starts.
+        rows a former leader failed are returned when a resume starts. In any
+        other run the read starts from the FAILED items and looks up the one
+        event of each, so it never visits the events of the whole run.
         """
         workers = run_workers_table.c
-        peer = run_workers_table.alias("peer")
-        query = (
-            select(workers.worker_id, workers.status)
-            .distinct()
-            .select_from(failing_worker_join())
-            .where(select(peer.c.worker_id).where(peer.c.run_id == run_id, peer.c.role == "follower").exists())
-            .where(token_work_items_table.c.run_id == run_id, undecided_failed_work_clause(), workers.worker_id != caller_owner)
+        others = select(workers.worker_id, workers.role, workers.status).where(workers.run_id == run_id, workers.worker_id != caller_owner)
+        failed_by = (
+            select(failing_worker_of_item()).distinct().where(token_work_items_table.c.run_id == run_id, undecided_failed_work_clause())
         )
         with _maybe_serialize_shared_connection(self._engine), self._engine.connect() as conn:
-            return {row.worker_id: has_left_the_run(row.status) for row in conn.execute(query)}
+            peers = conn.execute(others).all()
+            if not any(peer.role == "follower" for peer in peers):
+                return {}
+            failing = frozenset(conn.execute(failed_by).scalars())
+        return {peer.worker_id: has_left_the_run(peer.status) for peer in peers if peer.worker_id in failing}

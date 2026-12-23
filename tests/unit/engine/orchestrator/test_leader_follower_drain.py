@@ -189,7 +189,7 @@ def test_a_lost_seat_ends_the_wait_for_the_rows_of_an_open_write() -> None:
 
 def test_a_run_whose_peers_failed_nothing_takes_nothing_back() -> None:
     proc, sleeps = _FakeProcessor(), []
-    assert _make(proc, monotonic=_FakeClock([]), sleeps=sleeps).take_back_rows_of_departed_workers() is False
+    assert _make(proc, monotonic=_FakeClock([0.0]), sleeps=sleeps).take_back_rows_of_departed_workers() is False
     assert (proc.taken_back, proc.reap_count, sleeps) == (0, 0, [])
 
 

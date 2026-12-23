@@ -6630,14 +6630,15 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         None,
         connection_escape=True,
     ),
-    # The workers behind failed rows that still owe work: one read-only SELECT under
-    # the same lock. It exposes no connection.
+    # The workers behind failed rows that still owe work: two read-only SELECTs under
+    # the same lock, the workers of the run and then the failed items. It exposes no
+    # connection.
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/read_model.py",
         "SchedulerReadModel.peers_that_left_failed_work",
         "<non-session-write-connection>",
         "write_connection",
-        "d4acbbff914b783b",
+        "8b214370e6b280c3",
         1,
         None,
     ),

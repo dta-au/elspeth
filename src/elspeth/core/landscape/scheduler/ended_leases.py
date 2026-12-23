@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import ColumnElement, Connection, FromClause, and_, or_, select
+from sqlalchemy import ColumnElement, Connection, ScalarSelect, and_, or_, select
 
 from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkStatus
 from elspeth.core.landscape.schema import run_workers_table, scheduler_events_table, token_work_items_table
@@ -48,20 +48,22 @@ def lease_ended_clause(instant: datetime, departed_holders: tuple[str, ...]) -> 
     return or_(ran_out, items.lease_owner.in_(departed_holders)) if departed_holders else ran_out
 
 
-def failing_worker_join() -> FromClause:
-    """Join each FAILED work item to the registration of the worker that failed it.
+def failing_worker_of_item() -> ScalarSelect[str | None]:
+    """Name the worker that failed the work item. Correlated to ``token_work_items``.
 
     A FAILED item names no owner any more; its one ``mark_failed`` event does.
     """
-    items, events, workers = token_work_items_table.c, scheduler_events_table.c, run_workers_table.c
-    return token_work_items_table.join(
-        scheduler_events_table,
-        and_(
+    items, events = token_work_items_table.c, scheduler_events_table.c
+    return (
+        select(events.from_lease_owner)
+        .where(
             events.run_id == items.run_id,
             events.work_item_id == items.work_item_id,
             events.event_type == SchedulerEventType.MARK_FAILED.value,
-        ),
-    ).join(run_workers_table, and_(workers.run_id == events.run_id, workers.worker_id == events.from_lease_owner))
+        )
+        .correlate(token_work_items_table)
+        .scalar_subquery()
+    )
 
 
 def failed_by_departed_worker_clause() -> ColumnElement[bool]:

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 
 import pytest
 from sqlalchemy import delete, event, insert, select, update
@@ -171,6 +172,29 @@ def test_a_run_without_joined_workers_does_not_read_its_failed_rows() -> None:
     assert steps[0] == steps[1], steps
 
 
+def test_the_search_for_failed_rows_does_not_read_the_events_of_other_rows() -> None:
+    """A joined worker failed one row. The rows of the leader leave events, and they add no work."""
+    steps = []
+    for count in (20, 200):
+        setup = make_recorder_with_run()
+        seed_waiting_items(setup, count=count, status=TokenWorkStatus.READY)
+        scheduler, seat = setup.factory.scheduler, setup.coordination_token
+        run = setup.run_lifecycle.get_run(setup.run_id)
+        assert run is not None
+        member = setup.factory.run_coordination.admit_follower(
+            run_id=setup.run_id, worker_id="peer", config_hash=run.config_hash, window_seconds=80
+        )
+        failed = scheduler.claim_ready(member_token=member, lease_owner="peer", lease_seconds=300)
+        assert failed is not None
+        scheduler.mark_failed(member_token=member, work_item_id=failed.work_item_id, expected_lease_owner="peer")
+        claim = claimer(setup, TokenWorkStatus.READY)
+        assert all(claim() is not None for _ in range(count - 1))
+        read, found = partial(scheduler.reads.peers_that_left_failed_work, run_id=setup.run_id, caller_owner=seat.worker_id), []
+        steps.append(sqlite_steps(setup.db.engine, lambda read=read, found=found: found.append(read())))
+        assert found == [{"peer": False}]
+    assert steps[0] == steps[1], steps
+
+
 @pytest.mark.parametrize("ended", ["error", "kill"])
 def test_the_next_leader_takes_every_row_of_the_former_one(ended: str) -> None:
     scenario_the_next_leader_takes_every_row(ended)
@@ -290,9 +314,13 @@ def test_a_living_worker_can_make_each_of_the_writes(write: str) -> None:
     writer = _writer()
     if write == "take a row":
         assert _enqueue(writer)
-    before = _contents(writer.setup.db)
-    _WRITES[write](writer)
-    assert _contents(writer.setup.db) != before
+    before, refusals = _contents(writer.setup.db), _refusals(writer.setup.db)
+    result = _WRITES[write](writer)
+    assert _refusals(writer.setup.db) == refusals
+    if write == "call index":  # It reserves the number in memory and stores nothing.
+        assert result == 0
+    else:
+        assert _contents(writer.setup.db) != before
 
 
 @pytest.mark.parametrize("row", ["still leased", "taken back", "failed by the worker and taken back"])

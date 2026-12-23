@@ -30,7 +30,7 @@ from sqlalchemy import delete, select, update
 from elspeth.cli import app
 from elspeth.contracts import PipelineRow
 from elspeth.contracts.coordination import WorkerMembershipToken, mint_worker_id
-from elspeth.contracts.errors import GracefulShutdownError
+from elspeth.contracts.errors import GracefulShutdownError, RunMembershipLostError
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.rate_limit import RateLimitPolicy
 from elspeth.contracts.sink_effects import SinkEffectExecutionPurpose
@@ -171,14 +171,46 @@ def test_a_retry_right_after_an_error_waits_for_no_lease_with_the_shipped_limits
 
 
 @pytest.mark.usefixtures("short_waits")
-def test_a_living_peer_keeps_its_row_and_gives_it_back_when_it_leaves(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_rows_taken_for_a_write_that_was_never_reserved_are_not_waited_for(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The run and its first resume each end between taking the rows and reserving the write, and the next resume follows at once.
+
+    There is no open write to wait for at the start, and the last drain waits
+    1.5 seconds without progress, far less than the 300 seconds of the leases.
+    """
+
+    def no_space(_self: SinkEffectCoordinator, seam: SinkEffectExecutionSeam) -> None:
+        assert seam is SinkEffectExecutionSeam.BEFORE_RESERVATION
+        raise OSError("no space left on device")
+
+    env = _pipeline(tmp_path)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(SinkEffectCoordinator, "_fault", no_space)
+            with pytest.raises(OSError, match="no space left"):
+                _run(env, Event())
+            with _resumed(tmp_path) as resumed, pytest.raises(OSError, match="no space left"):
+                _resume(resumed)
+        assert len(_leased(env)) == len(_DOCS)
+        assert _seconds_until_free(env["db"], _run_id(env), "another worker") is None
+    finally:
+        env["db"].close()
+    _finish(tmp_path)
+
+
+@pytest.mark.usefixtures("short_waits")
+def test_a_living_peer_keeps_its_row_until_the_end_of_the_run_signs_it_off(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The run waits while a joined worker holds a row. The end of a run signs off
+    every joined worker, so the next resume takes that row at once."""
     env, peer = _pipeline(tmp_path), _pipeline(tmp_path)
     original = ValueTransform.process
     joined: list[Any] = []
+    held_while_waiting: list[Any] = []
 
     def stop_the_run_that_waits(self: LeaderFollowerDrain, _started: float, next_warning: float) -> float:
+        held_while_waiting.append([lease for lease in _leased(env) if lease[1] == joined[0].worker_id])
         assert self._shutdown_event is not None
-        self._shutdown_event.set()
+        if len(held_while_waiting) == 3:
+            self._shutdown_event.set()
         return next_warning
 
     def after_the_peer_claimed(self: ValueTransform, row: PipelineRow, ctx: PluginContext) -> TransformResult:
@@ -192,7 +224,7 @@ def test_a_living_peer_keeps_its_row_and_gives_it_back_when_it_leaves(tmp_path: 
                 member_token=member, lease_owner=member.worker_id, lease_seconds=300
             )
             assert claim is not None
-            joined.append((claim.token_id, member.worker_id, claim.attempt))
+            joined.append(claim)
         return original(self, row, ctx)
 
     try:
@@ -201,16 +233,16 @@ def test_a_living_peer_keeps_its_row_and_gives_it_back_when_it_leaves(tmp_path: 
             patch.setattr(ValueTransform, "process", after_the_peer_claimed)
             with pytest.raises(GracefulShutdownError):
                 _run(env, Event())
-        member, held = joined
-        for _ in range(2):
-            with _resumed(tmp_path) as resumed, pytest.raises(GracefulShutdownError):
-                _resume(resumed)
-            assert _leased(env) == [held]
-        with env["db"].connection() as conn:
-            workers = run_workers_table.c
-            assert conn.execute(select(workers.status).where(workers.worker_id == member.worker_id)).scalar_one() == "active"
-        RecorderFactory(peer["db"]).run_coordination.depart_worker(member_token=member)
+        member, claim = joined
+        held = (claim.token_id, member.worker_id, claim.attempt)
+        assert held_while_waiting == [[held]] * 3
+        assert _leased(env) == [held]
+        with pytest.raises(RunMembershipLostError):
+            RecorderFactory(peer["db"]).scheduler.mark_failed(
+                member_token=member, work_item_id=claim.work_item_id, expected_lease_owner=member.worker_id
+            )
         _finish(tmp_path)
+        assert len(held_while_waiting) == 3, "the resume waited for a worker that had left"
     finally:
         peer["db"].close()
         env["db"].close()
