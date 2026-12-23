@@ -22,6 +22,7 @@ from sqlalchemy import Engine
 
 from elspeth.contracts.blobs import (
     AllowedMimeType,
+    BlobContentMissingError,
     BlobRecord,
     InlineCustodyRequest,
 )
@@ -38,6 +39,7 @@ from elspeth.web.blobs.service import (
     content_hash,
     inline_custody_blob_id,
     inline_custody_storage_path,
+    open_blob_custody_content,
     sanitize_filename,
 )
 from elspeth.web.composer.authority_hashing import canonical_json_and_hash, composer_authority_hash, project_composer_authority_payload
@@ -553,10 +555,10 @@ def _compare_finalized_custody(
     SQLite round-trip returns it naive, so awareness is not a property this
     storage layer can promise on every backend.
 
-    The symbolic-link guard tests the settled file itself, not its ancestors:
-    ``inline_custody_storage_path`` already resolves ``data_dir``, so a link
-    planted at the blob path is the reachable case, while walking the operator's
-    configured parents would reject legitimate deployments.
+    The settled bytes are read as every blob reader reads them: the file, its
+    session directory and the blob root must not be links. The operator's
+    configured parents may be: ``inline_custody_storage_path`` resolves
+    ``data_dir``.
     """
     request = preparation.request
     fields = _normalized_inline_custody_fields(request)
@@ -590,10 +592,10 @@ def _compare_finalized_custody(
             raise AuditIntegrityError(f"Inline custody finalization returned mismatched {field_name}")
     if type(record.created_at) is not datetime:
         raise AuditIntegrityError("Inline custody finalization returned mismatched created_at")
-    if storage_path.is_symlink():
-        raise AuditIntegrityError("Inline custody finalization returned a symbolic-link storage path")
-    if not storage_path.is_file():
-        raise AuditIntegrityError("Inline custody finalization returned a missing storage file")
-    stored_bytes = storage_path.read_bytes()
+    try:
+        with open_blob_custody_content(storage_path, session_id=fields["session_id"], blob_id=str(preparation.blob_id)) as handle:
+            stored_bytes = handle.read()
+    except BlobContentMissingError as exc:
+        raise AuditIntegrityError("Inline custody finalization returned a missing storage file") from exc
     if not hmac.compare_digest(stored_bytes, request.content):
         raise AuditIntegrityError("Inline custody finalization returned mismatched storage bytes")

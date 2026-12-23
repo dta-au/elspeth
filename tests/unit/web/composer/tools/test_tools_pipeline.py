@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 from dataclasses import replace
 from pathlib import Path
@@ -1029,7 +1030,7 @@ class TestSetPipeline:
                     filename="contacts.csv",
                     mime_type="text/csv",
                     size_bytes=len(uploaded_content.encode("utf-8")),
-                    content_hash=_STUB_SHA256,
+                    content_hash=hashlib.sha256(uploaded_content.encode("utf-8")).hexdigest(),
                     storage_path=str(uploaded_path),
                     created_at=now,
                     created_by="user",
@@ -1097,7 +1098,7 @@ class TestSetPipeline:
                     filename="contacts.csv",
                     mime_type="text/csv",
                     size_bytes=len(uploaded_content.encode("utf-8")),
-                    content_hash=_STUB_SHA256,
+                    content_hash=hashlib.sha256(uploaded_content.encode("utf-8")).hexdigest(),
                     storage_path=str(uploaded_path),
                     created_at=now,
                     created_by="user",
@@ -1389,23 +1390,23 @@ class TestSetPipeline:
             finally:
                 csv.field_size_limit(previous_limit)
 
-    def test_first_nonempty_csv_row_from_path_returns_header_when_complete_in_window(self, tmp_path: Path) -> None:
+    def test_first_nonempty_csv_row_in_window_returns_header_when_complete_in_window(self, tmp_path: Path) -> None:
         """A header row that terminates inside the window still parses normally."""
-        from elspeth.web.composer.tools.sources import _first_nonempty_csv_row_from_path
+        from elspeth.web.composer.tools.sources import _first_nonempty_csv_row_in_window
 
         path = tmp_path / "small.csv"
         path.write_text("name,email\nAlice,alice@example.com\n", encoding="utf-8")
 
-        assert _first_nonempty_csv_row_from_path(path) == ("name", "email")
+        assert _first_nonempty_csv_row_in_window(path.read_bytes()) == ("name", "email")
 
-    def test_first_nonempty_csv_row_from_path_tolerates_first_record_crossing_window(self, tmp_path: Path) -> None:
+    def test_first_nonempty_csv_row_in_window_tolerates_first_record_crossing_window(self, tmp_path: Path) -> None:
         """A well-formed CSV whose first record's quoted cell crosses the 64 KiB
         bounded-inspection window must not be reported as a parse failure: the
         file continues past the window (this is expected truncation, not
         corruption), so the header is legitimately undeterminable here rather
         than broken.
         """
-        from elspeth.web.composer.tools.sources import _first_nonempty_csv_row_from_path
+        from elspeth.web.composer.tools.sources import _first_nonempty_csv_row_in_window
 
         cell_a = "A" * 40000
         cell_b = "B" * 40000
@@ -1423,28 +1424,28 @@ class TestSetPipeline:
         # ...but the bounded reader, which only ever inspects a fixed-size
         # prefix, cannot determine the header because the window closes
         # mid-quote. It must report "undeterminable" (None), never raise.
-        assert _first_nonempty_csv_row_from_path(path) is None
+        assert _first_nonempty_csv_row_in_window(path.read_bytes()) is None
 
-    def test_first_nonempty_csv_row_from_path_still_raises_for_genuine_corruption(self, tmp_path: Path) -> None:
+    def test_first_nonempty_csv_row_in_window_still_raises_for_genuine_corruption(self, tmp_path: Path) -> None:
         """A small, fully-read file that is genuinely malformed CSV (not merely
         truncated by the window) must still surface as a boundary error so
         callers can escalate it.
         """
-        from elspeth.web.composer.tools.sources import _CsvContentBoundaryError, _first_nonempty_csv_row_from_path
+        from elspeth.web.composer.tools.sources import _CsvContentBoundaryError, _first_nonempty_csv_row_in_window
 
         path = tmp_path / "malformed.csv"
         path.write_text('"unterminated\n', encoding="utf-8")
 
         with pytest.raises(_CsvContentBoundaryError):
-            _first_nonempty_csv_row_from_path(path)
+            _first_nonempty_csv_row_in_window(path.read_bytes())
 
-    def test_first_nonempty_csv_row_from_path_tolerates_multibyte_char_straddling_window(self, tmp_path: Path) -> None:
+    def test_first_nonempty_csv_row_in_window_tolerates_multibyte_char_straddling_window(self, tmp_path: Path) -> None:
         """A valid multi-byte UTF-8 character split across the window boundary
         is expected truncation, not corruption or a decoding failure — the
         file continues past the window, so a dangling partial byte sequence
         at the cut point must not raise ``UnicodeDecodeError``.
         """
-        from elspeth.web.composer.tools.sources import _first_nonempty_csv_row_from_path
+        from elspeth.web.composer.tools.sources import _first_nonempty_csv_row_in_window
 
         # Pad so the multi-byte character's leading byte lands exactly at
         # the window's last byte, splitting it across the boundary.
@@ -1455,7 +1456,7 @@ class TestSetPipeline:
 
         assert path.read_bytes()[(64 * 1024) - 1 : (64 * 1024) + 2] == "あ".encode()
 
-        result = _first_nonempty_csv_row_from_path(path)
+        result = _first_nonempty_csv_row_in_window(path.read_bytes())
 
         assert result is not None
         assert result[0].startswith("x")
@@ -1634,6 +1635,11 @@ class TestSetPipeline:
         catalog = _mock_catalog()
         engine, session_id = _session_engine_with_session()
         now = datetime.now(UTC)
+        candidate = b"name,email\nAda,ada@example.com\n"
+        custody = tmp_path / "blobs" / session_id
+        custody.mkdir(parents=True)
+        for index in range(candidate_count):
+            (custody / f"candidate-{index}.csv").write_bytes(candidate)
         with engine.begin() as conn:
             conn.execute(
                 blobs_table.insert(),
@@ -1644,8 +1650,8 @@ class TestSetPipeline:
                         "filename": f"candidate-{index}.csv",
                         "mime_type": "text/csv",
                         "size_bytes": 1024,
-                        "content_hash": _STUB_SHA256,
-                        "storage_path": str(tmp_path / f"missing-{index}.csv"),
+                        "content_hash": hashlib.sha256(candidate).hexdigest(),
+                        "storage_path": str(custody / f"candidate-{index}.csv"),
                         "created_at": now,
                         "created_by": "user",
                         "source_description": "uploaded rows",
@@ -1657,7 +1663,7 @@ class TestSetPipeline:
 
         reads = 0
 
-        def _record_read(_path: Path) -> tuple[str, ...] | None:
+        def _record_read(_storage: Path, **_identity: str) -> tuple[str, ...] | None:
             nonlocal reads
             reads += 1
             return ("name", "email") if reads == match_on_read else None
@@ -1681,7 +1687,7 @@ class TestSetPipeline:
 
         blob_provenance = _verbatim_blob_context(engine, session_id, inline_content)
         with _blob_operation(engine, session_id) as (blob_authority, blob_operation_context):
-            monkeypatch.setattr(sources_module, "_first_nonempty_csv_row_from_path", _record_read)
+            monkeypatch.setattr(sources_module, "_first_nonempty_csv_row_of_blob", _record_read)
             result = execute_tool(
                 "set_pipeline",
                 args,

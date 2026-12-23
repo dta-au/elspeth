@@ -1739,6 +1739,60 @@ class TestGovernedExecutionAdmission:
         mock_session_service.get_state_in_session.assert_awaited_once_with(record.id, session_id)
         assert isinstance(caught.value.__cause__, CompositionRestoreError)
 
+    @pytest.mark.parametrize("damaged", [False, True], ids=["stored version", "other bytes"])
+    def test_a_bound_source_is_approved_only_from_its_stored_version(
+        self, service: ExecutionServiceImpl, mock_session_service: MagicMock, tmp_path: Path, damaged: bool
+    ) -> None:
+        context = _execute_lease().context
+        session_id = UUID(context.fence.session_id)
+        service.set_openrouter_catalog_snapshot(sha256="b" * 64, source="bundled")
+        source_path = tmp_path / "blobs" / str(session_id) / "input.csv"
+        source_path.parent.mkdir(parents=True)
+        source_path.write_bytes(b"other\n")
+        digest = hashlib.sha256(b"stored\n").hexdigest()
+        blob_id = uuid4()
+        options = {"path": str(source_path), "blob_ref": str(blob_id), "schema": {"mode": "observed"}}
+        record = _composition_state_record(
+            session_id=session_id,
+            source_path=source_path,
+            output_path=Path("out.jsonl"),
+            nodes=[],
+            sources={"source": {"plugin": "csv", "on_success": "rows", "on_validation_failure": "discard", "options": options}},
+        )
+        mock_session_service.get_state_in_session.return_value = record
+        blob_service = create_autospec(BlobServiceProtocol, instance=True)
+        refusal = BlobIntegrityError(str(blob_id), expected=digest, actual="0" * 64)
+        blob_service.read_blob_content_prefix_verified.side_effect = refusal if damaged else [(b"s", digest, 7)]
+        service._blob_service = blob_service
+        config = {"source": {"plugin": "csv", "options": {"path": str(source_path)}}}
+        frozen = FrozenRunSettings(
+            plugin_snapshot=service._plugin_snapshot_for_user("author", operation="approval test"),
+            executable_config=config,
+            audit_safe_config=config,
+            admitted_secret_sites=AdmittedSecretSites(()),
+        )
+        loaded: list[dict[str, Any]] = []
+
+        class _Compiled(Exception):
+            """Everything after the settings are loaded is another test's subject."""
+
+        def load(config_dict: dict[str, Any], *, expand_env_vars: bool) -> Any:
+            loaded.append(config_dict)
+            raise _Compiled
+
+        with (
+            patch("elspeth.web.execution.service.load_settings_from_config_dict", side_effect=load),
+            pytest.raises(BlobIntegrityError if damaged else _Compiled),
+        ):
+            service._approval_inputs_from_frozen(
+                frozen, state_id=record.id, user_id="author", session_id=session_id, session_operation_context=context
+            )
+
+        blob_service.read_blob_content_prefix_verified.assert_awaited_once_with(blob_id, prefix_bytes=1, session_operation_context=context)
+        assert [config["source"]["options"]["path"] for config in loaded] == (
+            [] if damaged else [str(Path(service._settings.data_dir) / "retained-run-inputs" / f"{digest}.csv")]
+        )
+
     def test_inline_content_is_compiled_from_verified_bytes(
         self, service: ExecutionServiceImpl, mock_session_service: MagicMock, monkeypatch: pytest.MonkeyPatch
     ) -> None:

@@ -13,6 +13,7 @@ type a raced deletion (``ENOENT`` and, on NFS, ``ESTALE``) as
 from __future__ import annotations
 
 import errno
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -540,61 +541,37 @@ class TestBoundedBlobMutationArtifacts:
 class TestRacedDeletionReadSeam:
     """P4-C9: ESTALE and ENOENT type as missing content; every other errno propagates."""
 
+    @staticmethod
+    def _failing_open(monkeypatch: pytest.MonkeyPatch, storage: Path, error: int) -> None:
+        original_open = os.open
+
+        def _open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            if path == storage.name:
+                raise OSError(error, os.strerror(error))
+            return original_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(blob_service_module.os, "open", _open)
+
     @pytest.mark.asyncio
-    async def test_estale_on_read_bytes_types_as_missing_content(self, blob_service, session_id, compose_context, monkeypatch) -> None:
+    async def test_estale_types_as_missing_content(self, blob_service, session_id, compose_context, monkeypatch) -> None:
         record = await _ready_blob(blob_service, session_id, compose_context)
-
-        def _stale(self: Path) -> bytes:
-            raise OSError(errno.ESTALE, "Stale file handle")
-
-        monkeypatch.setattr(Path, "read_bytes", _stale)
+        self._failing_open(monkeypatch, Path(record.storage_path), errno.ESTALE)
         with pytest.raises(BlobContentMissingError):
             await blob_service.read_blob_content(record.id, session_operation_context=compose_context)
-
-    @pytest.mark.asyncio
-    async def test_eacces_on_read_bytes_propagates(self, blob_service, session_id, compose_context, monkeypatch) -> None:
-        record = await _ready_blob(blob_service, session_id, compose_context)
-
-        def _denied(self: Path) -> bytes:
-            raise OSError(errno.EACCES, "Permission denied")
-
-        monkeypatch.setattr(Path, "read_bytes", _denied)
-        with pytest.raises(OSError, match="Permission denied") as exc_info:
-            await blob_service.read_blob_content(record.id, session_operation_context=compose_context)
-        assert exc_info.value.errno == errno.EACCES
-
-    @pytest.mark.asyncio
-    async def test_estale_on_open_types_as_missing_for_preview_and_prefix(
-        self, blob_service, session_id, compose_context, monkeypatch
-    ) -> None:
-        record = await _ready_blob(blob_service, session_id, compose_context)
-        original_open = Path.open
-
-        def _stale_open(self: Path, *args: object, **kwargs: object):
-            if self == Path(record.storage_path):
-                raise OSError(errno.ESTALE, "Stale file handle")
-            return original_open(self, *args, **kwargs)  # type: ignore[arg-type]
-
-        monkeypatch.setattr(Path, "open", _stale_open)
         with pytest.raises(BlobContentMissingError):
             await blob_service.read_blob_preview(record.id, limit_bytes=4, session_operation_context=compose_context)
         with pytest.raises(BlobContentMissingError):
             await blob_service.read_blob_content_prefix_verified(record.id, prefix_bytes=4, session_operation_context=compose_context)
 
     @pytest.mark.asyncio
-    async def test_eacces_on_open_propagates_for_preview_and_prefix(self, blob_service, session_id, compose_context, monkeypatch) -> None:
+    async def test_eacces_propagates(self, blob_service, session_id, compose_context, monkeypatch) -> None:
         record = await _ready_blob(blob_service, session_id, compose_context)
-        original_open = Path.open
-
-        def _denied_open(self: Path, *args: object, **kwargs: object):
-            if self == Path(record.storage_path):
-                raise OSError(errno.EACCES, "Permission denied")
-            return original_open(self, *args, **kwargs)  # type: ignore[arg-type]
-
-        monkeypatch.setattr(Path, "open", _denied_open)
-        with pytest.raises(OSError, match="Permission denied"):
+        self._failing_open(monkeypatch, Path(record.storage_path), errno.EACCES)
+        with pytest.raises(PermissionError):
+            await blob_service.read_blob_content(record.id, session_operation_context=compose_context)
+        with pytest.raises(PermissionError):
             await blob_service.read_blob_preview(record.id, limit_bytes=4, session_operation_context=compose_context)
-        with pytest.raises(OSError, match="Permission denied"):
+        with pytest.raises(PermissionError):
             await blob_service.read_blob_content_prefix_verified(record.id, prefix_bytes=4, session_operation_context=compose_context)
 
 

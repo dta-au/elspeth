@@ -128,6 +128,7 @@ from elspeth.web.blobs.protocol import (
     BlobServiceProtocol,
     BlobStateError,
 )
+from elspeth.web.blobs.service import open_source_content
 from elspeth.web.composer._semantic_validator import validate_semantic_contracts
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
 from elspeth.web.composer.state import CompositionState
@@ -1698,13 +1699,30 @@ class ExecutionServiceImpl:
         if "source" in executable_config:
             sources.append(executable_config["source"])
         retained_root = Path(self._settings.data_dir) / "retained-run-inputs"
+        # A blob-bound source is read as every blob reader reads it. After
+        # retention its path is the retained copy and no longer matches.
+        source_blob_ids = {
+            source.options["path"]: UUID(source.options["blob_ref"])
+            for source in state.sources.values()
+            if "path" in source.options
+            and type(source.options["path"]) is str
+            and "blob_ref" in source.options
+            and source.options["blob_ref"] is not None
+        }
         for source in sources:
             options = source["options"]
             if "path" not in options:
                 continue
             source_path = Path(options["path"])
-            with source_path.open("rb") as stream:
-                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            if options["path"] in source_blob_ids and self._blob_service is not None:
+                _prefix, digest, _size = self._call_async(
+                    self._blob_service.read_blob_content_prefix_verified(
+                        source_blob_ids[options["path"]], prefix_bytes=1, session_operation_context=session_operation_context
+                    )
+                )
+            else:
+                with open_source_content(source_path) as stream:
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
             options["path"] = str(retained_root / f"{digest}{source_path.suffix}")
         admitted_secret_sites = frozen.admitted_secret_sites
         if self._secret_service is not None and admitted_secret_sites is not None and admitted_secret_sites.sites:
@@ -3106,6 +3124,7 @@ class ExecutionServiceImpl:
         # could reference another session's blob path (which would pass the
         # shared-root path allowlist above).
         parsed_blob_ids: list[UUID] = []
+        source_blobs: dict[str, BlobRecord] = {}
         if composition_state.sources and self._blob_service is not None:
             for source_name, source in composition_state.sources.items():
                 if "blob_ref" not in source.options:
@@ -3158,6 +3177,7 @@ class ExecutionServiceImpl:
                         blob_id=str(parsed_blob_id),
                         session_id=str(session_id),
                     )
+                source_blobs[canonical_path] = blob_record
 
         # Out-of-band secret approval (elspeth-f3c1aafd25) runs BEFORE the
         # fanout guard: approving what credentials a run may use is a
@@ -3255,6 +3275,7 @@ class ExecutionServiceImpl:
             retain_execution_inputs,
             frozen_run_settings,
             root=Path(self._settings.data_dir) / "retained-run-inputs",
+            source_blobs=source_blobs,
         )
         if self._settings.workflow_governance == "on":
             if user_id is None:

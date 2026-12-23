@@ -18,12 +18,12 @@ import json
 import multiprocessing
 import os
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, BinaryIO
 from uuid import UUID, uuid4
 
 import pytest
@@ -3764,22 +3764,24 @@ class TestCopyBlobsForFork:
         read_entered = threading.Event()
         release_read = threading.Event()
         checkpoint_seen = threading.Event()
-        original_read_bytes = Path.read_bytes
+        open_content = blob_service_module.open_blob_custody_content
 
         monkeypatch.setattr(blob_service_module, "_FORK_COPY_LEASE_CHECKPOINT_INTERVAL_SECONDS", 0.01)
 
-        def _blocked_source_read(path: Path) -> bytes:
+        @contextlib.contextmanager
+        def _blocked_source_read(path: Path, **identity: str) -> Iterator[BinaryIO]:
             if path == source_path and not read_entered.is_set():
                 read_entered.set()
                 if not release_read.wait(timeout=5):
                     raise TimeoutError("test did not release blocked fork source read")
-            return original_read_bytes(path)
+            with open_content(path, **identity) as handle:
+                yield handle
 
         async def _checkpoint() -> None:
             if read_entered.is_set():
                 checkpoint_seen.set()
 
-        monkeypatch.setattr(Path, "read_bytes", _blocked_source_read)
+        monkeypatch.setattr(blob_service_module, "open_blob_custody_content", _blocked_source_read)
         copy_task = asyncio.create_task(
             blob_service.copy_blobs_for_fork(
                 session_id,
@@ -4042,17 +4044,17 @@ class TestCopyBlobsForFork:
         write_fence = await self._authorize_copy(blob_service, session_id, target_session_id, plan)
 
         target = Path(source.storage_path)
-        real_open = Path.open
+        real_open = os.open
         deleted = False
 
-        def delete_then_open(self: Path, *args: object, **kwargs: object) -> object:
+        def delete_then_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
             nonlocal deleted
-            if self == target and not deleted:
+            if path == target.name and not deleted:
                 deleted = True
-                self.unlink()
-            return real_open(self, *args, **kwargs)
+                target.unlink()
+            return real_open(path, flags, *args, **kwargs)
 
-        monkeypatch.setattr(Path, "open", delete_then_open)
+        monkeypatch.setattr(os, "open", delete_then_open)
 
         with pytest.raises(BlobContentMissingError, match="backing file"):
             await blob_service.copy_blobs_for_fork(
@@ -5797,17 +5799,17 @@ class TestReadBlobContentLifecycleGuard:
             origin=UserRequest(),
         )
         target = Path(record.storage_path)
-        real_open = Path.open
+        real_open = os.open
         deleted = False
 
-        def delete_then_open(self: Path, *args: object, **kwargs: object) -> object:
+        def delete_then_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
             nonlocal deleted
-            if self == target and not deleted:
+            if path == target.name and not deleted:
                 deleted = True
-                self.unlink()
-            return real_open(self, *args, **kwargs)
+                target.unlink()
+            return real_open(path, flags, *args, **kwargs)
 
-        monkeypatch.setattr(Path, "open", delete_then_open)
+        monkeypatch.setattr(os, "open", delete_then_open)
 
         with pytest.raises(BlobContentMissingError, match="backing file"):
             await blob_service.read_blob_content(record.id, session_operation_context=compose_context)
@@ -5867,12 +5869,6 @@ class _ReadSizeSpyFile:
         self.requested_sizes.append(size)
         return self._handle.read(size)
 
-    def __enter__(self) -> _ReadSizeSpyFile:
-        return self
-
-    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
-        self._handle.__exit__(exc_type, exc, tb)
-
 
 class TestReadBlobContentPrefixVerifiedStreaming:
     """read_blob_content_prefix_verified must stream + verify without holding
@@ -5901,18 +5897,15 @@ class TestReadBlobContentPrefixVerifiedStreaming:
         )
 
         spies: list[_ReadSizeSpyFile] = []
-        real_open = Path.open
-        target = str(Path(record.storage_path))
+        real_open = blob_service_module._open_custody_content
 
-        def spy_open(self: Path, *args: object, **kwargs: object) -> object:
-            handle = real_open(self, *args, **kwargs)
-            if str(self) == target:
-                spy = _ReadSizeSpyFile(handle)
-                spies.append(spy)
-                return spy
-            return handle
+        @contextlib.contextmanager
+        def spy_open(storage: Path, **identity: Any) -> Iterator[_ReadSizeSpyFile]:
+            with real_open(storage, **identity) as handle:
+                spies.append(_ReadSizeSpyFile(handle))
+                yield spies[-1]
 
-        monkeypatch.setattr(Path, "open", spy_open)
+        monkeypatch.setattr(blob_service_module, "_open_custody_content", spy_open)
 
         prefix, verified_hash, total_size = await blob_service.read_blob_content_prefix_verified(
             record.id, prefix_bytes=100, session_operation_context=compose_context
@@ -5959,7 +5952,7 @@ class TestReadBlobContentPrefixVerifiedStreaming:
             await blob_service.read_blob_content_prefix_verified(record.id, prefix_bytes=8, session_operation_context=compose_context)
 
     @pytest.mark.asyncio
-    async def test_translates_file_deleted_between_exists_check_and_open(
+    async def test_translates_file_deleted_before_the_open(
         self,
         blob_service,
         session_id,
@@ -5978,17 +5971,17 @@ class TestReadBlobContentPrefixVerifiedStreaming:
             origin=UserRequest(),
         )
         target = Path(record.storage_path)
-        real_open = Path.open
+        real_open = os.open
         deleted = False
 
-        def delete_then_open(self: Path, *args: object, **kwargs: object) -> object:
+        def delete_then_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
             nonlocal deleted
-            if self == target and not deleted:
+            if path == target.name and not deleted:
                 deleted = True
-                self.unlink()
-            return real_open(self, *args, **kwargs)
+                target.unlink()
+            return real_open(path, flags, *args, **kwargs)
 
-        monkeypatch.setattr(Path, "open", delete_then_open)
+        monkeypatch.setattr(os, "open", delete_then_open)
 
         with pytest.raises(BlobContentMissingError, match="backing file"):
             await blob_service.read_blob_content_prefix_verified(record.id, prefix_bytes=8, session_operation_context=compose_context)
@@ -6059,7 +6052,7 @@ class TestReadBlobPreviewLifecycleGuard:
             await blob_service.read_blob_preview(record.id, limit_bytes=8, session_operation_context=compose_context)
 
     @pytest.mark.asyncio
-    async def test_translates_file_deleted_between_exists_check_and_open(
+    async def test_translates_file_deleted_before_the_open(
         self,
         blob_service,
         session_id,
@@ -6078,17 +6071,17 @@ class TestReadBlobPreviewLifecycleGuard:
             origin=UserRequest(),
         )
         target = Path(record.storage_path)
-        real_open = Path.open
+        real_open = os.open
         deleted = False
 
-        def delete_then_open(self: Path, *args: object, **kwargs: object) -> object:
+        def delete_then_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
             nonlocal deleted
-            if self == target and not deleted:
+            if path == target.name and not deleted:
                 deleted = True
-                self.unlink()
-            return real_open(self, *args, **kwargs)
+                target.unlink()
+            return real_open(path, flags, *args, **kwargs)
 
-        monkeypatch.setattr(Path, "open", delete_then_open)
+        monkeypatch.setattr(os, "open", delete_then_open)
 
         with pytest.raises(BlobContentMissingError, match="backing file"):
             await blob_service.read_blob_preview(record.id, limit_bytes=8, session_operation_context=compose_context)

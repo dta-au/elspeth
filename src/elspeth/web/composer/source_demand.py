@@ -38,6 +38,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Final
 
+from elspeth.contracts.blobs import BlobContentMissingError
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
@@ -402,10 +403,14 @@ def sample_header_for_source(source: SourceSpec) -> tuple[str, ...] | None:
     path_value = options.get("path") if "path" in options else options.get("file") if "file" in options else None
     if not isinstance(path_value, str) or not path_value:
         return None
+    # Import locally: the blob service reaches this module through the YAML
+    # generator and the interpretation state.
+    from elspeth.web.blobs.service import open_source_content
+
     try:
-        with Path(path_value).open("rb") as handle:
+        with open_source_content(Path(path_value)) as handle:
             raw = handle.read(_SAMPLE_HEADER_READ_BYTES + 1)
-    except OSError:
+    except (OSError, BlobContentMissingError, AuditIntegrityError):
         return None
     try:
         # Source prevalidation consumes blob-binding metadata. Import locally

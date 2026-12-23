@@ -58,8 +58,8 @@ from elspeth.web.blobs.prompt_editor import is_template_binding_path
 from elspeth.web.blobs.protocol import (
     AllowedMimeType,
     BlobActiveRunError,
+    BlobContentMissingError,
     BlobInProgressForkError,
-    BlobIntegrityError,
     BlobNotFoundError,
     BlobPendingProposalError,
     BlobQuotaExceededError,
@@ -2664,35 +2664,6 @@ _DELETE_BLOB_DECLARATION = ToolDeclaration(
 )
 
 
-def _verify_blob_content_integrity(blob: BlobToolRecord, data: bytes) -> None:
-    """Verify on-disk blob bytes match the stored content_hash.
-
-    Tier-1 invariant: a ``ready`` blob's stored ``content_hash`` is
-    enforced non-NULL by the ``ck_blobs_ready_hash`` CHECK constraint
-    at write time. Reading NULL here is therefore a DB-integrity
-    anomaly (someone bypassed the constraint, the row was tampered
-    with, or the constraint is missing in this database). A SHA-256
-    mismatch between recomputed bytes and stored hash is filesystem
-    corruption, tampering, or a write-path bug.
-
-    Both conditions ESCALATE via ``AuditIntegrityError`` /
-    ``BlobIntegrityError`` rather than degrading to a soft result;
-    silently passing through unverified bytes would let the audit
-    trail confidently record decisions made on garbage.
-    """
-    _verify_blob_content_hash(blob, content_hash(data))
-
-
-def _verify_blob_content_hash(blob: BlobToolRecord, actual_hash: str) -> None:
-    """Verify a precomputed SHA-256 digest against a blob row."""
-    blob_id = blob["id"]
-    stored_hash = blob["content_hash"]
-    if stored_hash is None:
-        raise AuditIntegrityError(f"Tier 1: ready blob {blob_id} has NULL content_hash — DB integrity anomaly, cannot verify")
-    if not hmac.compare_digest(actual_hash, stored_hash):
-        raise BlobIntegrityError(blob_id, expected=stored_hash, actual=actual_hash)
-
-
 def _blob_record_to_tool_dict(record: BlobRecord) -> BlobToolRecord:
     return {
         "id": str(record.id),
@@ -2723,8 +2694,13 @@ def _locked_read_ready_blob(
     data_dir: str | None,
     session_operation_context: SessionOperationContext | None,
     session_operation_authority: SessionOperationAuthority | None,
+    prefix_bytes: int | None = None,
 ) -> tuple[BlobToolRecord | None, bytes | None]:
-    """Observe one version through the API's exact custody and recovery path."""
+    """Observe one version through the API's exact custody and recovery path.
+
+    With ``prefix_bytes`` only that much content is returned; the whole file
+    is verified against its hash in either case.
+    """
     if data_dir is None:
         raise AuditIntegrityError("Blob content reads require the service storage root")
     if type(session_operation_context) is not SessionOperationContext or session_operation_authority is None:
@@ -2738,15 +2714,14 @@ def _locked_read_ready_blob(
         session_operation_authority=authority,
     )
     try:
-        with service._locked_blob_row_for_read(blob_id, operation) as row:
-            record = _blob_record_to_tool_dict(row)
+        with service._locked_blob_row_for_read(blob_id, operation) as locked:
+            record = _blob_record_to_tool_dict(locked.record)
             if record["status"] != "ready":
                 return record, None
             try:
-                data = Path(row.storage_path).read_bytes()
-            except FileNotFoundError:
+                data, _digest, _total_bytes = locked.read_verified(prefix_bytes=prefix_bytes)
+            except BlobContentMissingError:
                 return record, None
-            _verify_blob_content_integrity(record, data)
             return record, data
     except BlobNotFoundError:
         return None, None
@@ -2777,8 +2752,8 @@ def _execute_get_blob_content(
        (our hash, our file) indicating filesystem corruption,
        tampering, or a write-path bug; it must ESCALATE via
        ``BlobIntegrityError``, not degrade to a tool-failure result.
-       Implemented by ``_verify_blob_content_integrity`` (shared with
-       ``_execute_inspect_source`` and ``compute_proof_diagnostics``).
+       Implemented by ``LockedBlobContent.read_verified``, as for
+       every other reader.
     3. **Decode safety** — the MIME allowlist admits encodings other
        than UTF-8 (``text/csv`` is frequently latin-1 in the wild).
        ``UnicodeDecodeError`` is converted to a ``_failure_result``

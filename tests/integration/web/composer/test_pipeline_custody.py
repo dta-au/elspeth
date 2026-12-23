@@ -5,12 +5,12 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
-from collections.abc import Callable, Mapping
-from contextlib import ExitStack
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, BinaryIO, Literal
 from uuid import UUID, uuid4
 
 import pytest
@@ -256,14 +256,15 @@ def _after_verify_read(monkeypatch: pytest.MonkeyPatch, *, sync_finalizer: bool,
     """
     armed: list[Path] = []
     fired: list[Path] = []
-    real_read = Path.read_bytes
+    real_open = pipeline_custody.open_blob_custody_content
 
-    def read_then_act(self: Path) -> bytes:
-        content = real_read(self)
-        if armed and not fired and self == armed[0]:
-            fired.append(self)
-            action(self)
-        return content
+    @contextmanager
+    def read_then_act(path: Path, **identity: str) -> Iterator[BinaryIO]:
+        with real_open(path, **identity) as handle:
+            yield handle
+        if armed and not fired and path == armed[0]:
+            fired.append(path)
+            action(path)
 
     if sync_finalizer:
         real_persist = pipeline_custody._persist_blob_content
@@ -286,7 +287,7 @@ def _after_verify_read(monkeypatch: pytest.MonkeyPatch, *, sync_finalizer: bool,
             return record
 
         monkeypatch.setattr(BlobServiceImpl, "reserve_inline_custody", reserve_then_arm)
-    monkeypatch.setattr(Path, "read_bytes", read_then_act)
+    monkeypatch.setattr(pipeline_custody, "open_blob_custody_content", read_then_act)
     return fired
 
 
@@ -790,7 +791,7 @@ _HELD_OUTCOMES: tuple[tuple[_Outcome, type[BaseException] | None, str | None], .
     ("field", AuditIntegrityError, "mismatched filename"),
     ("missing", AuditIntegrityError, "missing storage file"),
     ("changed", AuditIntegrityError, "mismatched storage bytes"),
-    ("vanished", FileNotFoundError, None),
+    ("vanished", AuditIntegrityError, "missing storage file"),
 )
 
 
@@ -803,15 +804,14 @@ def _apply_outcome(outcome: _Outcome, record: BlobRecord, monkeypatch: pytest.Mo
     elif outcome == "changed":
         storage.write_bytes(b"substituted-after-the-row-was-written\n")
     elif outcome == "vanished":
-        # Present for the existence check, gone by the read: a delete racing it.
-        real_read = Path.read_bytes
+        # Present when verification begins, gone by the open: a delete racing it.
+        real_open = pipeline_custody.open_blob_custody_content
 
-        def vanish_then_read(self: Path) -> bytes:
-            if self == storage:
-                storage.unlink()
-            return real_read(self)
+        def vanish_then_open(path: Path, **identity: str) -> AbstractContextManager[BinaryIO]:
+            storage.unlink()
+            return real_open(path, **identity)
 
-        monkeypatch.setattr(Path, "read_bytes", vanish_then_read)
+        monkeypatch.setattr(pipeline_custody, "open_blob_custody_content", vanish_then_open)
     return record
 
 
@@ -894,22 +894,29 @@ def test_verify_raises_the_fence_proof_failure_when_custody_matched(tmp_path: Pa
     assert caught.value is failure
 
 
+def test_verify_rejects_a_linked_session_directory(tmp_path: Path) -> None:
+    custody, record = _settled(tmp_path)
+    session_dir = Path(record.storage_path).parent
+    session_dir.rename(tmp_path / "outside")
+    session_dir.symlink_to(tmp_path / "outside", target_is_directory=True)
+
+    with pytest.raises(AuditIntegrityError, match="session directory is not stable"):
+        _verify(custody, record, tmp_path)
+
+
 def test_verify_refuses_a_fence_for_another_session_before_any_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     custody, record = _settled(tmp_path)
-    storage = Path(record.storage_path)
-    accesses: list[str] = []
+    accesses: list[Path] = []
+    real_open = pipeline_custody.open_blob_custody_content
 
-    def watch_storage[T](operation: Callable[[Path], T]) -> Callable[[Path], T]:
-        def observe(path: Path) -> T:
-            if path == storage:
-                accesses.append(operation.__name__)
-            return operation(path)
+    def observed_open(path: Path, **identity: str) -> AbstractContextManager[BinaryIO]:
+        accesses.append(path)
+        return real_open(path, **identity)
 
-        return observe
-
-    monkeypatch.setattr(Path, "is_symlink", watch_storage(Path.is_symlink))
-    monkeypatch.setattr(Path, "is_file", watch_storage(Path.is_file))
-    monkeypatch.setattr(Path, "read_bytes", watch_storage(Path.read_bytes))
+    monkeypatch.setattr(pipeline_custody, "open_blob_custody_content", observed_open)
+    _verify(custody, record, tmp_path)
+    assert accesses == [Path(record.storage_path)]
+    accesses.clear()
     other = SessionOperationContext(
         fence=replace(_custody_context(custody).fence, session_id=str(uuid4())),
         operation_kind=SessionOperationKind.COMPOSE,
@@ -1011,5 +1018,5 @@ def test_verify_rejects_a_symbolic_link_planted_at_the_storage_path(tmp_path: Pa
     settled_path.unlink()
     settled_path.symlink_to(target)
 
-    with pytest.raises(AuditIntegrityError, match="symbolic-link storage path"):
+    with pytest.raises(AuditIntegrityError, match="not a regular file"):
         _verify(custody, record, tmp_path)

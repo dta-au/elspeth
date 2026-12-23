@@ -253,6 +253,37 @@ def test_start_keeps_a_damaged_inline_stage_and_settles_the_others(tmp_path: Pat
         assert stage.read_bytes() == kept
 
 
+def test_the_content_routes_refuse_what_the_start_left_in_place(tmp_path: Path) -> None:
+    """The start goes on past a damaged session because no later read of its files answers with them."""
+    other = b"x\n2\n"
+    assert len(other) == len(_CONTENT)
+    with _served(tmp_path) as client:
+        damaged = {
+            kind: _uploaded(client)
+            for kind in ("other bytes", "linked session", "linked session, other bytes", "linked file", "linked file, other bytes")
+        }
+        sound = _uploaded(client)
+    for kind, (session_id, _blob_id, storage) in damaged.items():
+        if kind.startswith("linked"):
+            kept = storage.parent if "session" in kind else storage
+            outside = tmp_path / f"outside-{session_id}"
+            kept.rename(outside)
+            kept.symlink_to(outside, target_is_directory=outside.is_dir())
+        if kind.endswith("other bytes"):
+            storage.write_bytes(other)
+
+    with _served(tmp_path) as client:
+        answers = {
+            (kind, route): client.get(f"/api/sessions/{session_id}/blobs/{blob_id}/{route}")
+            for kind, (session_id, blob_id, _storage) in (damaged | {"sound": sound}).items()
+            for route in ("content", "preview")
+        }
+    for (kind, route), answer in answers.items():
+        assert (answer.status_code == 200) == (kind == "sound"), (kind, route, answer.status_code)
+        assert (answer.content == _CONTENT) == (kind == "sound")
+        assert other not in answer.content
+
+
 def test_start_reports_a_linked_entry_that_names_no_session(tmp_path: Path) -> None:
     blobs = tmp_path / "blobs"
     outside = tmp_path / "outside"

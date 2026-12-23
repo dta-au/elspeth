@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from itertools import chain, repeat
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 from unittest.mock import AsyncMock, patch
 from uuid import UUID, uuid4
 
@@ -3846,14 +3846,15 @@ def _take_over_after_custody_read(harness: _Harness, monkeypatch: pytest.MonkeyP
     """Arm after real persistence, then take over just after verification reads the settled file."""
     settled_path: Path | None = None
     fired: list[Path] = []
-    read_bytes = Path.read_bytes
+    open_content = pipeline_custody.open_blob_custody_content
 
-    def read_then_take_over(path: Path) -> bytes:
-        content = read_bytes(path)
+    @contextmanager
+    def read_then_take_over(path: Path, **identity: str) -> Iterator[BinaryIO]:
+        with open_content(path, **identity) as handle:
+            yield handle
         if path == settled_path and not fired:
             fired.append(path)
             _take_over(harness)
-        return content
 
     if synchronous:
         persist = pipeline_custody._persist_blob_content
@@ -3879,7 +3880,7 @@ def _take_over_after_custody_read(harness: _Harness, monkeypatch: pytest.MonkeyP
 
         monkeypatch.setattr(BlobServiceImpl, "reserve_inline_custody", reserve_then_arm)
 
-    monkeypatch.setattr(Path, "read_bytes", read_then_take_over)
+    monkeypatch.setattr(pipeline_custody, "open_blob_custody_content", read_then_take_over)
     return fired
 
 

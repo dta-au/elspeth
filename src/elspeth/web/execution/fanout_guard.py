@@ -10,15 +10,20 @@ from __future__ import annotations
 
 import csv
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
+from io import TextIOWrapper
 from pathlib import Path
 from typing import Any, Literal, TypedDict
 
+from elspeth.contracts.blobs import BlobContentMissingError
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.plugin_capabilities import PluginCapability
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
+from elspeth.web.blobs.service import open_source_content
 from elspeth.web.composer._producer_resolver import published_success_connection
 from elspeth.web.composer.state import CompositionState, NodeSpec, SourceSpec, _coalesce_branch_connections
 from elspeth.web.paths import resolve_data_path
@@ -550,7 +555,7 @@ def _estimate_source_rows(source: SourceSpec, *, data_dir: Path) -> int | None:
             return _count_csv_source_rows(path, source.options)
         if source.plugin == "json":
             return _count_json_source_rows(path, source.options)
-    except (OSError, UnicodeDecodeError, csv.Error, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, csv.Error, json.JSONDecodeError, BlobContentMissingError, AuditIntegrityError):
         return None
     return None
 
@@ -559,7 +564,15 @@ def _source_path(source: SourceSpec, *, data_dir: Path) -> Path | None:
     raw_path = source.options["path"] if "path" in source.options else source.options["file"] if "file" in source.options else None
     if not isinstance(raw_path, str):
         return None
-    return resolve_data_path(raw_path, str(data_dir))
+    path = Path(raw_path)
+    # A stored blob path is absolute and is opened as written, not where it leads.
+    return path if path.is_absolute() else resolve_data_path(raw_path, str(data_dir))
+
+
+@contextmanager
+def _open_source_text(path: Path, *, encoding: str, errors: str | None = None, newline: str | None = None) -> Iterator[TextIOWrapper]:
+    with open_source_content(path) as raw, TextIOWrapper(raw, encoding=encoding, errors=errors, newline=newline) as handle:
+        yield handle
 
 
 def _remote_source_limit(source: SourceSpec) -> int | None:
@@ -575,7 +588,7 @@ def _count_text_source_rows(path: Path, options: Mapping[str, Any]) -> int:
     skip_blank_lines = bool(options["skip_blank_lines"]) if "skip_blank_lines" in options else True
     strip_whitespace = bool(options["strip_whitespace"]) if "strip_whitespace" in options else True
     count = 0
-    with path.open(encoding=encoding, errors="surrogateescape", newline="") as handle:
+    with _open_source_text(path, encoding=encoding, errors="surrogateescape", newline="") as handle:
         for raw_line in handle:
             value = raw_line.rstrip("\r\n")
             if strip_whitespace:
@@ -591,7 +604,7 @@ def _count_csv_source_rows(path: Path, options: Mapping[str, Any]) -> int | None
     delimiter = _string_option(options, "delimiter") or ","
     skip_rows = options["skip_rows"] if "skip_rows" in options and isinstance(options["skip_rows"], int) else 0
     columns = options["columns"] if "columns" in options else None
-    with path.open(encoding=encoding, errors="surrogateescape", newline="") as handle:
+    with _open_source_text(path, encoding=encoding, errors="surrogateescape", newline="") as handle:
         reader = csv.reader(handle, delimiter=delimiter, strict=True)
         for _ in range(skip_rows):
             next(reader, None)
@@ -607,10 +620,10 @@ def _count_json_source_rows(path: Path, options: Mapping[str, Any]) -> int | Non
     data_key = _string_option(options, "data_key")
 
     if fmt == "jsonl":
-        with path.open(encoding=encoding) as handle:
+        with _open_source_text(path, encoding=encoding) as handle:
             return sum(1 for line in handle if line.strip())
 
-    with path.open(encoding=encoding) as handle:
+    with _open_source_text(path, encoding=encoding) as handle:
         payload = json.load(handle)
     if data_key is not None:
         if not isinstance(payload, Mapping):

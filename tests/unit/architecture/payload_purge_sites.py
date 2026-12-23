@@ -2026,6 +2026,13 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("_inline_custody_directory_fds", "filesystem", "custody_root.mkdir(mode=448, exist_ok=True)"),
         ("_inline_custody_directory_fds", "filesystem", "os.open(data_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)"),
         ("_inline_custody_directory_fds", "filesystem", "os.mkdir(session_id, mode=448, dir_fd=custody_root_fd)"),
+        (
+            "_open_custody_content",
+            "filesystem",
+            "os.open(storage.name, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=session_fd)",
+        ),
+        ("open_blob_custody_content", "route", "_inline_custody_directory_fds(storage, session_id=session_id, create=False)"),
+        ("open_source_content", "filesystem", "path.open('rb')"),
         ("_content_hash_from_file", "filesystem", "os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)"),
         (
             "_content_hash_from_file",
@@ -2141,8 +2148,11 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("BlobServiceImpl._purge_blob_deletion_plan", "filesystem", "temp.unlink()"),
         ("BlobServiceImpl._purge_blob_deletion_plan", "filesystem", "atomic_temp.unlink()"),
         ("BlobServiceImpl._delete_blob_with_ledger", "route", "_finalize_staged_blob_deletion(stage)"),
-        ("BlobServiceImpl.read_blob_content_prefix_verified._sync", "filesystem", "storage.open('rb')"),
-        ("BlobServiceImpl.read_blob_preview._sync", "filesystem", "storage.open('rb')"),
+        (
+            "BlobServiceImpl._locked_blob_row_for_read",
+            "route",
+            "_inline_custody_directory_fds(storage, session_id=context.fence.session_id, create=False)",
+        ),
         ("BlobServiceImpl._validated_output_blob_tombstones", "route", "self._blob_dir(session_operation_context.fence.session_id)"),
         ("BlobServiceImpl._reconcile_output_blob_tombstone", "filesystem", "os.replace(tombstone, storage)"),
         ("BlobServiceImpl._reconcile_output_blob_tombstone", "filesystem", "os.replace(tombstone, storage)"),
@@ -2172,7 +2182,6 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ),
     ),
     "web/composer/skills/__init__.py": (("load_deployment_skill", "filesystem", "path.open('rb')"),),
-    "web/composer/source_demand.py": (("sample_header_for_source", "filesystem", "Path(path_value).open('rb')"),),
     "web/composer/tools/blobs.py": (
         ("", "import", "elspeth.web.blobs.service.BlobServiceImpl"),
         ("admit_blob_mutation", "import", "elspeth.web.blobs.replacement.BlobReplacementCoordinator"),
@@ -2198,10 +2207,6 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
             "BlobServiceImpl(context.session_engine, Path(context.data_dir), session_operation_authority=authority)",
         ),
         ("_locked_read_ready_blob", "route", "BlobServiceImpl(session_engine, Path(data_dir), session_operation_authority=authority)"),
-    ),
-    "web/composer/tools/sources.py": (
-        ("_first_nonempty_csv_row_from_path", "filesystem", "path.open('rb')"),
-        ("_read_inspection_prefix_and_hash", "filesystem", "path.open('rb')"),
     ),
     "web/config.py": (
         ("WebSettings", "bind", "payload_store_path: Path | None = None"),
@@ -2229,12 +2234,6 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("_PlainSnapshot.copy", "filesystem", "self.copy(value[key], depth + 1)"),
         ("RenderedPipelineYaml.of_resolved", "filesystem", "_PlainSnapshot().copy(document, 1)"),
     ),
-    "web/execution/fanout_guard.py": (
-        ("_count_text_source_rows", "filesystem", "path.open(encoding=encoding, errors='surrogateescape', newline='')"),
-        ("_count_csv_source_rows", "filesystem", "path.open(encoding=encoding, errors='surrogateescape', newline='')"),
-        ("_count_json_source_rows", "filesystem", "path.open(encoding=encoding)"),
-        ("_count_json_source_rows", "filesystem", "path.open(encoding=encoding)"),
-    ),
     # Parent for classification, file reads for output observations.
     "web/execution/outputs.py": (
         ("_classify_storage_kind", "path", "payloads = payload_root.resolve() if payload_root is not None else base / 'payloads'"),
@@ -2251,7 +2250,6 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
     ),
     "web/execution/retained_inputs.py": (
         ("verify_retained_input", "filesystem", "Path(retained.retained_path).open('rb')"),
-        ("retain_source_file", "filesystem", "source.open('rb')"),
         ("_retain_stream", "filesystem", "root.mkdir(parents=True, exist_ok=True)"),
         ("_retain_stream", "filesystem", "tempfile.mkstemp(prefix='.retaining-', dir=root)"),
         ("_retain_stream", "filesystem", "os.link(temporary, retained_path)"),
@@ -2290,7 +2288,6 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("_dispose_failed_web_stage", "store value", "stage.store.binding"),
         ("_dispose_failed_web_stage", "store value", "stage.store.policy"),
         ("_dispose_failed_web_stage", "store value", "stage.store.authority"),
-        ("ExecutionServiceImpl._approval_inputs_from_frozen", "filesystem", "source_path.open('rb')"),
         ("ExecutionServiceImpl._settle_worker_recovery_refusal", "import", "elspeth.web.blobs.service.BlobServiceImpl"),
         ("ExecutionServiceImpl._settle_worker_recovery_refusal", "route value", "cast(BlobServiceImpl, blob_service)"),
         (
