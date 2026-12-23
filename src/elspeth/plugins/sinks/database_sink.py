@@ -297,7 +297,7 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
     name = "database"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:59c3bc6a58a9434a"
+    source_file_hash: str | None = "sha256:0be44fc230dfbea4"
     config_model = DatabaseSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.SQL
@@ -1250,7 +1250,7 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
                         requires_tools=frozenset(),
                     ),
                     ComposerHint(
-                        "on_write_failure routes per-row constraint violations (UNIQUE / NOT NULL / CHECK / foreign-key) and rows with a field the table has no column for — the offending row is diverted and the rest of the batch commits. Batch-integrity failures (connection loss, lock timeout, bad SQL) are not row-attributable and crash the run.",
+                        "on_write_failure diverts a row that breaks a constraint (UNIQUE, NOT NULL, CHECK, foreign key) or has a field the table lacks; the rest of the batch commits. A lost connection, a lock timeout or bad SQL belongs to no single row and ends the run.",
                         requires_tools=frozenset(),
                     ),
                 ),

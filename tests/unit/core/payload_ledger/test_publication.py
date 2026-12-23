@@ -51,7 +51,7 @@ from elspeth.core.payload_ledger.publication import (
     prepare_receipt,
     provenance_on,
     publish_on,
-    publish_page_on,
+    publish_receipt_page_on,
     publish_staging_on,
 )
 from tests.fixtures.landscape import record_statement_binds
@@ -707,7 +707,10 @@ class PublicationCases:
             original_edge = "due" if retired == METADATA else None
             assert set(conn.execute(select(edges.c.publication_id, edges.c.retirement_id))) == {("publish", original_edge), ("again", None)}
 
-    @pytest.mark.parametrize("fault", ["stale-seal", "unknown-attempt", "frozen", "operation-taken", "prior-incomplete"])
+    @pytest.mark.parametrize(
+        "fault",
+        ["stale-seal", "unknown-attempt", "frozen", "operation-taken", "prior-incomplete", "page-prior-incomplete", "page-prior-owner"],
+    )
     def test_one_wrong_record_of_a_page_is_refused_like_a_single_publication(self, writer: _Writer, fault: str) -> None:
         digests = tuple(f"{number:064x}" for number in range(100))
         seals = tuple(writer.seal(digest) for digest in digests)
@@ -739,23 +742,32 @@ class PublicationCases:
                 elif fault == "operation-taken":
                     writer.publish(conn, held, receipt.associations, operation=receipt.operation_id, publication_id="another")
                 else:
-                    writer.publish(conn, held, receipt.associations, operation=receipt.operation_id, publication_id=receipt.publication_id)
-                    drop = "DROP TRIGGER trg_payload_declarations_delete"
-                    conn.exec_driver_sql(drop if conn.dialect.name == "sqlite" else f"{drop} ON payload_declarations")
-                    conn.execute(declarations.delete().where(declarations.c.publication_id == receipt.publication_id))
+                    if fault.startswith("page-prior"):
+                        publish_receipt_page_on(conn, writer.binding, writer.authority, whole)
+                    else:
+                        writer.publish(
+                            conn, held, receipt.associations, operation=receipt.operation_id, publication_id=receipt.publication_id
+                        )
+                    table, change = (publications, "update") if fault == "page-prior-owner" else (declarations, "delete")
+                    drop = f"DROP TRIGGER trg_{table.name}_{change}"
+                    conn.exec_driver_sql(drop if conn.dialect.name == "sqlite" else f"{drop} ON {table.name}")
+                    damaged = table.c.publication_id == receipt.publication_id
+                    conn.execute(
+                        table.update().where(damaged).values(owner_key="x") if change == "update" else table.delete().where(damaged)
+                    )
                 before = conn.scalars(select(publications.c.publication_id)).all()
                 with pytest.raises(PayloadLedgerError) as single:
                     writer.publish(conn, held, receipt.associations, operation=receipt.operation_id, publication_id=receipt.publication_id)
                 page = (*whole[:position], (receipt, held), *whole[position + 1 :])
                 with pytest.raises(PayloadLedgerError) as paged:
-                    publish_page_on(conn, writer.binding, writer.authority, page)
+                    publish_receipt_page_on(conn, writer.binding, writer.authority, page)
                 assert (type(paged.value), str(paged.value)) == (type(single.value), str(single.value))
                 assert conn.scalars(select(publications.c.publication_id)).all() == before
                 raise RuntimeError("undo")
         with writer.transaction() as conn:
-            publish_page_on(conn, writer.binding, writer.authority, whole)
+            publish_receipt_page_on(conn, writer.binding, writer.authority, whole)
             # A page may repeat what an earlier one recorded, and adds only what is new.
-            publish_page_on(conn, writer.binding, writer.authority, whole)
+            publish_receipt_page_on(conn, writer.binding, writer.authority, whole)
         with writer.db.connection() as conn:
             assert all(matches_publication_on(conn, receipt) for receipt, _ in whole)
             assert len(conn.scalars(select(publications.c.publication_id)).all()) == len(whole)
@@ -778,10 +790,10 @@ class PublicationCases:
             tuple(named(str(number)) for number in range(101)),
         ):
             with writer.transaction() as conn, pytest.raises(PayloadPublicationError, match="bounded page of distinct publications"):
-                publish_page_on(conn, writer.binding, writer.authority, page)
+                publish_receipt_page_on(conn, writer.binding, writer.authority, page)
         altered = replace(two[0], obligations=(replace(two[0].obligations[0], critical=True),))
         with writer.transaction() as conn, pytest.raises(PayloadPublicationError, match="Unexpected RUN publication receipt"):
-            publish_page_on(conn, writer.binding, writer.authority, (one, (altered, two[1])))
+            publish_receipt_page_on(conn, writer.binding, writer.authority, (one, (altered, two[1])))
         with writer.db.connection() as conn:
             assert conn.execute(select(publications)).first() is None
 

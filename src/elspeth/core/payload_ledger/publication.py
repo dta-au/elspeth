@@ -781,7 +781,7 @@ def publish_on(
     return receipt
 
 
-def publish_page_on(
+def publish_receipt_page_on(
     conn: Connection,
     binding: PayloadBinding,
     authority: PayloadAuthority,
