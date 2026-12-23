@@ -46,7 +46,7 @@ from elspeth.core.landscape.schema import run_coordination_table as seats
 from elspeth.core.landscape.schema import run_workers_table as run_workers
 from elspeth.core.landscape.schema import runs_table as runs
 from elspeth.core.payload_ledger import arbitration, effects, executor, inline, leftovers
-from elspeth.core.payload_ledger.arbitration import PayloadContentionError
+from elspeth.core.payload_ledger.arbitration import PayloadContentionError, PayloadDeadlineError
 from elspeth.core.payload_ledger.attempts import claim_on, seal_on
 from elspeth.core.payload_ledger.authority import reserve_holder_on
 from elspeth.core.payload_ledger.binding import recheck_payload_binding
@@ -62,7 +62,8 @@ from tests.fixtures.landscape import make_factory
 from tests.fixtures.run_payload_admission import active_run_payload
 from tests.unit.core.payload_ledger.test_executor import _approval, _file, _orphan, _policy
 from tests.unit.core.payload_ledger.test_files import DATA, KEY, _Root, _temp, _verify
-from tests.unit.core.payload_ledger.test_inline import _leader, _publish
+from tests.unit.core.payload_ledger.test_inline import _drop_triggers, _leader, _publish
+from tests.unit.core.payload_ledger.test_issuance import _quarantine
 from tests.unit.core.payload_ledger.test_runtime import staged
 from tests.unit.core.payload_ledger.test_store import _store
 
@@ -1350,6 +1351,8 @@ class LeftoverCases:
             assert index >= _KILL_POINTS - 8
         with root.db.connection() as conn:
             issued = conn.scalar(select(permits.c.state).where(permits.c.sha256 == key))
+        recorded = _digest(root.db, key)
+        assert not path.exists() or recorded is None or recorded[0] != "DELETED"
         with _aged():
             totals, _ = _run(root.db, root.binding, remove=True)
         if issued == PayloadPermitState.ISSUING:
@@ -1408,6 +1411,113 @@ class LeftoverCases:
             stop.clear()
             totals, _ = _run(root.db, root.binding, remove=True, stop=stop)
         assert totals.complete and (totals.removed, totals.removed_temps) == (1, 1)
+
+    @pytest.mark.parametrize("way", ["stop", "deadline", "refused by the folder", "crash", "crash, then a takeover that stops"])
+    def test_file_whose_removal_ended_after_its_reservation_is_found_again(self, root: _Root, way: str) -> None:
+        """The record never says DELETED while the file exists, and the next command removes the file."""
+        key = _orphan(root.binding, b"reserved and not removed")
+        path = _file(root.binding, key)
+        url = root.db.engine.url.render_as_string(hide_password=False)
+        stop = Event()
+        reached: list[int] = []
+
+        def stopped(*args: Any, **kwargs: Any) -> Any:
+            # The reservation is committed. The removal was not requested yet.
+            assert _digest(root.db, key) == ("DELETING", 1)
+            reached.append(1)
+            if way == "deadline":
+                raise PayloadDeadlineError("injected")
+            stop.set()
+            raise effects.EffectStopped("injected")
+
+        def never_recorded_as_deleted() -> None:
+            assert path.exists()
+            digest = _digest(root.db, key)
+            assert digest is not None and digest[0] != "DELETED", digest
+
+        with _aged():
+            if way.startswith("crash"):
+                child = os.fork()
+                if child == 0:
+                    # A separate process with its own connections. It never returns to pytest.
+                    code = 99
+                    try:
+                        with (
+                            LandscapeDB.from_url(url, create_tables=False) as db,
+                            patch.object(effects.PayloadIssuer, "issue", lambda *args, **kwargs: os._exit(70)),
+                        ):
+                            _run(db, root.binding, remove=True)
+                    finally:
+                        os._exit(code)
+                assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == 70
+                assert _digest(root.db, key) == ("DELETING", 1)
+                never_recorded_as_deleted()
+            if way == "refused by the folder":
+                path.parent.chmod(0o500)
+                try:
+                    first, _ = _run(root.db, root.binding, remove=True)
+                finally:
+                    path.parent.chmod(0o700)
+                assert first.exit_code == 1 and first.failed >= 1 and first.removed == 0
+                never_recorded_as_deleted()
+            elif way != "crash":
+                with patch.object(effects.PayloadIssuer, "issue", stopped):
+                    first, _ = _run(root.db, root.binding, remove=True, stop=stop)
+                assert reached and first.exit_code == 1 and first.removed == 0
+                never_recorded_as_deleted()
+                assert _digest(root.db, key) == ("ACTIVE", 1)
+                counted, _ = _run(root.db, root.binding, remove=False)
+                assert (counted.leftovers, counted.registered) == (1, 0)
+            again, _ = _run(root.db, root.binding, remove=True)
+            assert again.complete and again.removed == 1 and not path.exists()
+            assert _digest(root.db, key) == ("DELETED", 1)
+            last, _ = _run(root.db, root.binding, remove=True)
+        assert last.complete and (last.listed, last.removed) == (0, 0)
+
+    def test_file_of_a_deleted_digest_is_a_leftover_unless_a_quarantine_is_open(self, root: _Root) -> None:
+        key = _orphan(root.binding, b"written after its removal")
+        path = _file(root.binding, key)
+        with _aged():
+            for _ in range(2):
+                removed, _ = _run(root.db, root.binding, remove=True)
+                assert removed.removed == 1 and _digest(root.db, key) == ("DELETED", 1) and not path.exists()
+                assert _orphan(root.binding, b"written after its removal") == key
+            with root.db.write_connection() as conn:
+                _quarantine(conn, root.binding, key)
+            totals, _ = _run(root.db, root.binding, remove=True)
+        assert (totals.leftovers, totals.registered, totals.removed) == (0, 1, 0)
+        assert path.exists()
+
+    def test_file_that_a_writer_acquired_and_never_sealed_is_no_leftover(self, root: _Root) -> None:
+        """Its digest can look like one that was given back. The acquisition is what tells them apart."""
+        pending = root.claim()
+        path = _file(root.binding, KEY)
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        path.write_bytes(DATA)
+        _drop_triggers(root.db, digests)
+        with root.db.write_connection() as conn:
+            assert conn.scalar(select(func.count()).select_from(acquisitions).where(acquisitions.c.attempt_id == pending.attempt_id)) == 1
+            conn.execute(update(digests).values(protection_hint=0))
+        with _aged():
+            totals, _ = _run(root.db, root.binding, remove=False)
+        assert (totals.leftovers, totals.registered) == (0, 1)
+
+    def test_run_that_stores_the_content_of_an_interrupted_removal_keeps_the_file(self, root: _Root, tmp_path: Path) -> None:
+        key = _orphan(root.binding, b"wanted again")
+
+        def interrupted(*args: Any, **kwargs: Any) -> Any:
+            raise PayloadDeadlineError("injected")
+
+        with _aged(), patch.object(effects.PayloadIssuer, "issue", interrupted):
+            _run(root.db, root.binding, remove=True)
+        assert _digest(root.db, key) == ("ACTIVE", 1)
+        writer, token = _leader(root.db, tmp_path, run_id="wants-it")
+        assert writer.store(b"wanted again") == key
+        _publish(writer, token, key)
+        assert _digest(root.db, key) == ("ACTIVE", 1)
+        with _aged():
+            totals, _ = _run(root.db, root.binding, remove=True)
+        assert (totals.removed, totals.leftovers) == (0, 0) and writer.retrieve(key) == b"wanted again"
 
     def test_removal_that_stops_while_counting_does_not_call_itself_a_report(self, root: _Root) -> None:
         _orphan(root.binding, b"left")

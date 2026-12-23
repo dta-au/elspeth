@@ -849,7 +849,10 @@ def _return_unissued(conn: Connection, reservation: Reservation, close_id: str, 
         or conn.scalar(select(permits.c.issuance_id).where(_member_key(permits, binding, key)).limit(1)) is not None
     ):
         raise PayloadIssuanceError("Only a never-issued singleton may be returned")
-    state = PayloadDigestState.ACTIVE if reservation.origin is PayloadReservationOrigin.ACTIVE else PayloadDigestState.DELETED
+    # DELETED records a removal, or an absence that was seen. Nothing was requested here, so only a digest that was
+    # DELETED before says it again. A file without a record keeps a row with no receipt, no protection and no
+    # acquisition, which a listing takes for no record (leftovers._unaccounted).
+    state = PayloadDigestState.DELETED if reservation.origin is PayloadReservationOrigin.DELETED else PayloadDigestState.ACTIVE
     _require_change(conn.execute(digests.update().where(_reserved_digest(reservation)).values(state=state, purge_epoch=None)).rowcount)
     _require_change(
         conn.execute(

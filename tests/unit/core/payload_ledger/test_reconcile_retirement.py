@@ -118,7 +118,7 @@ def test_closed_reconcile_preserves_origin_and_borrow_authority(writer: _Writer,
         state, version, receipt, epoch = conn.execute(
             select(digests.c.state, digests.c.incarnation, digests.c.byte_receipt, digests.c.purge_epoch)
         ).one()
-        assert state == ("ACTIVE" if origin == "ACTIVE" else "DELETED")
+        assert state == ("DELETED" if origin == "DELETED" else "ACTIVE")
         assert (version, receipt, epoch) == (item.member.incarnation, item.original_receipt, None)
     store = _store(writer)
     if origin != "ACTIVE":
@@ -145,10 +145,14 @@ def test_closed_reconcile_preserves_origin_and_borrow_authority(writer: _Writer,
     assert store.read_held(sealed, KEY) == DATA
 
 
-def test_closed_absent_revival_advances_reserved_incarnation(writer: _Writer, observer: LandscapeDB) -> None:
-    item = _yield_before_issue(writer, observer, "ABSENT")
+@pytest.mark.parametrize("origin", ["DELETED", "ABSENT"])
+def test_revival_after_a_closed_reservation_advances_only_a_deleted_incarnation(
+    writer: _Writer, observer: LandscapeDB, origin: str
+) -> None:
+    """No request ever named the reserved version, so a digest that had no record keeps its first version for its first writer."""
+    item = _yield_before_issue(writer, observer, origin)
     sealed = _store(writer).acquire(DATA, deadline=monotonic() + 10)
-    assert sealed.members[0].incarnation > item.member.incarnation
+    assert sealed.members[0].incarnation == item.member.incarnation + (origin == "DELETED")
     with observer.connection() as conn:
         assert conn.execute(select(digests.c.state, digests.c.incarnation)).one() == ("ACTIVE", sealed.members[0].incarnation)
 

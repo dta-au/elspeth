@@ -37,7 +37,7 @@ from types import TracebackType
 from typing import Self
 from uuid import uuid4
 
-from sqlalchemy import ColumnElement, Connection, FromClause, and_, func, or_, select
+from sqlalchemy import ColumnElement, Connection, FromClause, and_, exists, func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from elspeth.contracts.enums import RunStatus
@@ -48,6 +48,7 @@ from elspeth.core.landscape.schema import PayloadDigestState, PayloadHolderState
 from elspeth.core.landscape.schema import payload_acquisitions_table as acquisitions
 from elspeth.core.landscape.schema import payload_digests_table as digests
 from elspeth.core.landscape.schema import payload_holders_table as holders
+from elspeth.core.landscape.schema import payload_quarantine_table as quarantine
 from elspeth.core.landscape.schema import run_coordination_table as seats
 from elspeth.core.landscape.schema import run_workers_table as workers
 from elspeth.core.landscape.schema import runs_table as runs
@@ -307,6 +308,21 @@ def _temp(namespace: str, entry: effects.UnattributedName) -> effects.OrphanTemp
     return effects.OrphanTemp(namespace=namespace, sha256=match[1], temp_id=match[2])
 
 
+def _unaccounted() -> ColumnElement[bool]:
+    """Whether a digest row accounts for no file that has its name.
+
+    A removal that ended before its request leaves the first shape: no writer
+    ever acquired the digest, and the row holds no receipt and no protection.
+    A digest on record as deleted accounts for no file either. An open
+    quarantine speaks for whatever has the name.
+    """
+    d, a, q = digests.c, acquisitions.c, quarantine.c
+    acquired = exists().where(a.namespace == d.namespace, a.sha256 == d.sha256)
+    disputed = exists().where(q.namespace == d.namespace, q.sha256 == d.sha256, q.clearance_event_id.is_(None))
+    returned = and_(d.state == PayloadDigestState.ACTIVE, d.byte_receipt.is_(None), d.protection_hint == 0, ~acquired)
+    return and_(or_(d.state == PayloadDigestState.DELETED, returned), ~disputed)
+
+
 class LeftoverSweep:
     """Use as a context manager. Without a qualification it reports and changes nothing.
 
@@ -470,7 +486,7 @@ class LeftoverSweep:
             limits = self._limits_on(conn)
             covered = self._covered_on(conn, limits)
             if canonical:
-                found = select(digests.c.sha256).where(digests.c.namespace == namespace, digests.c.sha256.in_(canonical))
+                found = select(digests.c.sha256).where(digests.c.namespace == namespace, digests.c.sha256.in_(canonical), ~_unaccounted())
                 registered = set(conn.scalars(found))
             if named:
                 # A temp identity is unique across namespaces. Any row keeps the file.
