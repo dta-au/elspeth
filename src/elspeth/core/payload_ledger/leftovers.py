@@ -40,11 +40,10 @@ from uuid import uuid4
 from sqlalchemy import ColumnElement, Connection, FromClause, and_, exists, func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 
-from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.payload_identity import PayloadBinding, PayloadHolderKind, PayloadLedgerError
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
-from elspeth.core.landscape.schema import PayloadDigestState, PayloadHolderState, PayloadPermitState
+from elspeth.core.landscape.schema import PayloadDigestState, PayloadPermitState
 from elspeth.core.landscape.schema import payload_acquisitions_table as acquisitions
 from elspeth.core.landscape.schema import payload_digests_table as digests
 from elspeth.core.landscape.schema import payload_holders_table as holders
@@ -59,12 +58,11 @@ from elspeth.core.payload_ledger.binding import PayloadBindingError
 from elspeth.core.payload_ledger.discovery import PurgeCursor
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
 from elspeth.core.payload_ledger.liveness import LockMode
+from elspeth.core.payload_ledger.retirement import CLOCK_MARGIN_SECONDS, oldest_live_start_on
 
 MIN_AGE_FLOOR_SECONDS = 3600
 # File times come from the host clock and holder times from the database clock. The measured difference is
-# applied, a file within this margin of a live holder's start is left, and a larger difference is refused.
-# A seat or worker whose heartbeat lapsed less than this long ago still counts as live.
-CLOCK_MARGIN_SECONDS = 300
+# applied, a file within CLOCK_MARGIN_SECONDS of a live holder's start is left, and a larger difference is refused.
 # A file is left for a live holder unless its time is earlier than the holder's start by more than the
 # sum of two allowances: the age up to which staging reuses an unrecorded file without giving it a new time
 # (so a live run can hold a file whose time is that long before its start), and the clock margin.
@@ -98,37 +96,6 @@ def _database_clock(conn: Connection) -> datetime:
 
 class LeftoverClockError(PayloadLedgerError):
     """File times cannot be compared with the start of a live holder."""
-
-
-def _oldest_live_start_on(conn: Connection, namespace: str, now: datetime) -> datetime | None:
-    """The earliest start among the holders of this store that can still stage a payload.
-
-    A staging holder, a share or an unadmitted run is live until its expiry.
-    An admitted run is live while it is running and its leader seat or one
-    of its other workers has a current heartbeat: the rule a takeover uses
-    for a seat whose holder stopped without releasing it.
-    """
-    h, r, seat, w = holders.c, runs.c, seats.c, workers.c
-    recent = now - timedelta(seconds=CLOCK_MARGIN_SECONDS)
-    led = select(seat.run_id).where(seat.run_id == r.run_id, seat.leader_worker_id.is_not(None), seat.leader_heartbeat_expires_at >= recent)
-    joined = select(w.worker_id).where(w.run_id == r.run_id, w.role != "leader", w.status == "active", w.heartbeat_expires_at >= recent)
-    executing = select(r.run_id).where(
-        r.run_id == h.holder_id,
-        r.payload_generation == h.generation,
-        r.status == RunStatus.RUNNING,
-        r.completed_at.is_(None),
-        or_(led.exists(), joined.exists()),
-    )
-    admitted = and_(h.kind == PayloadHolderKind.RUN, h.state == PayloadHolderState.ACTIVE, h.expires_at.is_(None), executing.exists())
-    reserved = and_(h.expires_at.is_not(None), h.expires_at > recent)
-    start = conn.scalar(
-        select(func.min(h.created_at)).where(h.namespace == namespace, h.state != PayloadHolderState.RETIRED, or_(admitted, reserved))
-    )
-    if start is None:
-        return None
-    if type(start) is not datetime:
-        raise PayloadLedgerError("Expected a holder start time")
-    return start if start.tzinfo is not None else start.replace(tzinfo=now.tzinfo)
 
 
 def _held_margin() -> float:
@@ -406,7 +373,7 @@ class LeftoverSweep:
         """Read the live holders as the ledger rows are read: unlocked, to narrow what is nominated."""
         host = _wall_clock()
         now = _database_clock(conn)
-        start = _oldest_live_start_on(conn, self._binding.namespace, now)
+        start = oldest_live_start_on(conn, self._binding.namespace, now)
         aged = host - self._min_age
         ahead = now.timestamp() - host
         if abs(ahead) > CLOCK_MARGIN_SECONDS:

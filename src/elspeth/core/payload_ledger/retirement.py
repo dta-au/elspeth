@@ -8,11 +8,11 @@ evidence. Nothing here opens a database, requests a deletion or touches bytes.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from typing import Any
 
-from sqlalchemy import ColumnElement, Connection, Row, Select, and_, or_, select, tuple_
+from sqlalchemy import ColumnElement, Connection, Row, Select, and_, func, or_, select, tuple_
 
 from elspeth.contracts import ReproducibilityGrade as Grade
 from elspeth.contracts.coordination import CoordinationToken
@@ -59,6 +59,7 @@ from elspeth.core.landscape.schema import payload_pins_table as pins
 from elspeth.core.landscape.schema import payload_publications_table as publications
 from elspeth.core.landscape.schema import payload_retirements_table as receipts
 from elspeth.core.landscape.schema import run_coordination_table as seats
+from elspeth.core.landscape.schema import run_workers_table as workers
 from elspeth.core.landscape.schema import runs_table as runs
 from elspeth.core.payload_ledger.authority import _lock_leader, _require_writer, _utc
 from elspeth.core.payload_ledger.binding import recheck_payload_binding
@@ -77,6 +78,9 @@ from elspeth.core.payload_ledger.publication import provenance_on
 from elspeth.core.payload_ledger.semantics import FieldAssociationError, require_grade_fields_on
 
 _PAGE = 100
+# A seat or worker whose heartbeat lapsed less than this long ago still counts as live. A time this close to
+# the start of a live holder counts as not before it.
+CLOCK_MARGIN_SECONDS = 300
 _TERMINAL = (RunStatus.COMPLETED, RunStatus.COMPLETED_WITH_FAILURES, RunStatus.EMPTY, RunStatus.FAILED)
 
 
@@ -192,6 +196,37 @@ def retired_holder_predicate() -> ColumnElement[bool]:
     )
     closed = and_(h.kind == PayloadHolderKind.SHARE, g.closed_at == h.retired_at, g.expires_at == h.expires_at)
     return and_(h.state == PayloadHolderState.RETIRED, h.expires_at.is_not(None), or_(staging, closed))
+
+
+def oldest_live_start_on(conn: Connection, namespace: str, now: datetime) -> datetime | None:
+    """The earliest start among the holders of this store that can still stage a payload.
+
+    A staging holder, a share or an unadmitted run is live until its expiry.
+    An admitted run is live while it is running and its leader seat or one
+    of its other workers has a current heartbeat: the rule a takeover uses
+    for a seat whose holder stopped without releasing it.
+    """
+    h, r, seat, w = holders.c, runs.c, seats.c, workers.c
+    recent = now - timedelta(seconds=CLOCK_MARGIN_SECONDS)
+    led = select(seat.run_id).where(seat.run_id == r.run_id, seat.leader_worker_id.is_not(None), seat.leader_heartbeat_expires_at >= recent)
+    joined = select(w.worker_id).where(w.run_id == r.run_id, w.role != "leader", w.status == "active", w.heartbeat_expires_at >= recent)
+    executing = select(r.run_id).where(
+        r.run_id == h.holder_id,
+        r.payload_generation == h.generation,
+        r.status == RunStatus.RUNNING,
+        r.completed_at.is_(None),
+        or_(led.exists(), joined.exists()),
+    )
+    admitted = and_(h.kind == PayloadHolderKind.RUN, h.state == PayloadHolderState.ACTIVE, h.expires_at.is_(None), executing.exists())
+    reserved = and_(h.expires_at.is_not(None), h.expires_at > recent)
+    start = conn.scalar(
+        select(func.min(h.created_at)).where(h.namespace == namespace, h.state != PayloadHolderState.RETIRED, or_(admitted, reserved))
+    )
+    if start is None:
+        return None
+    if type(start) is not datetime:
+        raise PayloadLedgerError("Expected a holder start time")
+    return start if start.tzinfo is not None else start.replace(tzinfo=now.tzinfo)
 
 
 def _eligible(namespace: str, cutoff: datetime) -> Select[Any]:

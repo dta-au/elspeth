@@ -253,6 +253,13 @@ again. Nothing false is recorded. Run that command, then resume the run if it
 had finished reading its source, otherwise start it again. A first Ctrl-C
 asks a waiting run to stop after its wait; a second one ends it at once.
 
+Content of a start that was given up before its run began, and of a closed
+share, has no retention period and is normally removed by the next purge. It
+stays while a run or other holder is live that started before the content was
+given up (or less than five minutes after it), because that run may have stored the same content and
+not recorded it yet. Purge skips it, goes on with everything else and does
+not report it as a failure. The first purge after that run has ended removes it.
+
 Compare retirements with physical removals, already absent files and logical
 completions. Advisory waits (120 ms for writers, 300 ms for purge) can lead
 to database arbitration. Purge preference lasts up to 10 seconds with a 5-second

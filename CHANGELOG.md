@@ -644,6 +644,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   `elspeth resume` then continues the run.
   The same holds when the command takes a file that no record names while a run is about to use it: the run records
   such a file before it relies on it, and the command leaves a recorded file.
+- `purge` leaves content that a start gave up before its run began, or that a closed share held, while a run or
+  other holder is live that started before that, because it may have stored the same content and not recorded it
+  yet. The first purge after that run has ended removes it.
 - The Composer MCP server has about a second less to do when it exits, so a slow or busy machine no longer reaches the
   2 second exit limit in normal use. The limit itself stays, and a server that passes it is still ended.
 - The Composer MCP server now has 30 seconds to start instead of 2. One that does not complete its start in that time is
