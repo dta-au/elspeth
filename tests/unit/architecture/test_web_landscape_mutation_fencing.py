@@ -11034,7 +11034,10 @@ _reserve_SINK_OWNER_DIGESTS = {
     "ExecutionRepository": "a5e7528d7a50255a2c4745f4a05fc8e912b7e50a48114bd84e621107652fad20",
     "SinkEffectRepository": "11a27c6b8b74d75795ae2663e988b4c1494598d90c900427515c62d3680c020e",
     "SinkEffectReservation": "55f27e596bdd31da5dd223fc356abe780df025512eb734556e071b404a59e61b",
-    "SinkEffectCoordinator": "2a27ff703e4743f6c56312e935caeed0d80f1d4ef6ccc69369f19678207e8ed0",
+    # Reviewed: a member write that was provably refused is looked up as if it had not been tried. The coordinator
+    # reads the recorded attempts for that and asks the sink. No Landscape write was added. The failed write it
+    # already recorded can also name the cause "not sent".
+    "SinkEffectCoordinator": "79273df6bb61099126927020c1a90e82e3c88a889e61674a9cfebce272acf625",
 }
 # Every member the coordinator keeps, with the value its constructor gives it.
 _reserve_SINK_COORDINATOR_MEMBERS = (
@@ -11104,8 +11107,10 @@ _reserve_SINK_COORDINATOR_USES = {
         "self._effects.get_attempts()",
         "self._effects.get_members()",
         "self._effects.get_members()",
+        "self._no_write_was_applied(sink)",
         "self._reconcile_member(sink)",
     ),
+    "_no_write_was_applied": ("isinstance(sink)", "sink.write_was_refused()"),
     "_member_dispatch": ("self._effects.mark_response_lost()", "self._effects.record_attempt_result()"),
     "_reconcile_member": (
         "isinstance(sink)",
@@ -11116,6 +11121,7 @@ _reserve_SINK_COORDINATOR_USES = {
         "sink.reconcile_member_effect()",
     ),
     "_commit_member": (
+        "isinstance(sink)",
         "self._effects.begin_attempt()",
         "self._effects.record_attempt_result()",
         "sink.commit_member_effect()",

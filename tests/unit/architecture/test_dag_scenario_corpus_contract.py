@@ -1118,7 +1118,10 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # compared record by record with the previous tree: those are its only
 # differences. Previous registry pin 0e65357a...
 # The json_explode source digest appears once, in json-explode-parent-child.
-EXPECTED_CASE_REGISTRY_SHA256 = "1d7fea413af840c15c8948d298e5aac8e86d8a8ab2dfe0e384b70fbb33e9ce1c"
+# The JSON sink source digest moves again (2026-12-24): an output that gives no
+# answer is asked again. It is the only difference in the full history of the
+# reopen-resume case (e354cd08... -> c40ca56f...). Previous registry pin 1d7fea41...
+EXPECTED_CASE_REGISTRY_SHA256 = "00a50bb60ebea19faf26e8c17377626f8b793a5f557e084570f42ce387d80a5b"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",
