@@ -760,6 +760,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   aggregation that holds the row now ("has divergent completion identity").
 - A run stopped while an aggregation holds rows that a row union released can be resumed. Resume refused it with
   "lineage journal/table divergence", because the row union removes the fork frame from the rows it releases.
+- A database output stores every field of every row, also when the rows of one write have different fields. A field that
+  a row does not have takes the column's default.
 - The MCP outcome analysis counts a token as non-terminal only while it has no completed outcome.
   `non_terminal_tokens` counted one for every hold of an aggregation, also for rows that had finished.
 
