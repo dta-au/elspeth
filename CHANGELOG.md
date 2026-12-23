@@ -209,7 +209,8 @@ or an image.
   releasing the row. Epoch 53 added the payload ledger. Preserve that
   ledger and its payload directory with the database that owns them.
   ELSPETH refuses epoch-51 Landscape stores, including those from 0.8.20,
-  and epoch-52 and epoch-53 stores from earlier 0.8.21 builds. Adding
+  and epoch-52, epoch-53 and epoch-54 stores from earlier 0.8.21 builds,
+  because the output write chains changed within epoch 54. Adding
   indexes cannot supply the run policy, call timing, payload records,
   journal offsets or original routing evidence.
   Preserve and replace earlier development stores missing either the group
@@ -548,6 +549,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - A resumed run finishes the output writes that were left open before it writes
   new rows to the same output. It no longer waits for its own open write and
   then fails.
+- A row that neither an output nor its `on_write_failure` output can write is
+  discarded and counted as failed. It no longer ends the run.
+- A run that was cut while it recorded discarded rows can be resumed.
 - The Composer MCP server has about a second less to do when it exits, so a slow or busy machine no longer reaches the
   2 second exit limit in normal use. The limit itself stays, and a server that passes it is still ended.
 - The Composer MCP server now has 30 seconds to start instead of 2. One that does not complete its start in that time is

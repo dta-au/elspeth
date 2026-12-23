@@ -20,7 +20,6 @@ from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.diversion import RowDiversion
 from elspeth.contracts.errors import (
     AuditIntegrityError,
-    FrameworkBugError,
     OrchestrationInvariantError,
     SinkTransactionalInvariantError,
 )
@@ -1384,7 +1383,7 @@ def test_durable_partition_dropping_a_requested_token_fails_closed(tmp_path: Pat
         sink = PartitioningObservableSink(DuplicateObservableTarget(), name="primary")
         sink.node_id = sink_id
 
-        with pytest.raises(AuditIntegrityError, match="does not cover every requested primary token"):
+        with pytest.raises(AuditIntegrityError, match="does not cover every requested token"):
             _executor_for(factory, run_id, fault_hook=arm).write(
                 sink,  # type: ignore[arg-type]
                 tokens,
@@ -1537,6 +1536,11 @@ class _TaintedCommitEvidenceSink(PartitioningObservableSink):
             "effect diversion attribution sources diverge for one durable member",
             id="divergent-sources",
         ),
+        pytest.param(
+            ({"ordinal": 1, "reason_hash": "b" * 64, "error_hash": "b" * 16},),
+            "effect attributes a diversion to a member it did not divert",
+            id="accepted-member",
+        ),
     ),
 )
 def test_malformed_commit_diversion_attribution_fails_closed(
@@ -1545,8 +1549,9 @@ def test_malformed_commit_diversion_attribution_fails_closed(
     match: str,
 ) -> None:
     """Commit-returned diversion attribution is durable audit evidence: a
-    non-mapping entry, an incompletely typed entry, or an entry disagreeing
-    with the plan's attribution for the same durable member must fail closed
+    non-mapping entry, an incompletely typed entry, an entry disagreeing with
+    the plan's attribution for the same durable member, or an entry for a
+    member the effect accepted must fail closed
     rather than silently re-attribute a diversion."""
     db = LandscapeDB(f"sqlite:///{tmp_path / 'attribution.db'}")
     try:
@@ -1723,10 +1728,9 @@ def test_recovered_diversion_without_durable_attribution_fails_closed(tmp_path: 
         db.close()
 
 
-def test_failsink_diverting_a_linked_member_is_a_framework_bug(tmp_path: Path) -> None:
-    """A linked failsink is the terminal quarantine for already-diverted rows:
-    it must accept every member. One that diverts again is a framework bug,
-    not a routable diversion."""
+def test_a_row_the_failsink_refuses_too_is_discarded_there(tmp_path: Path) -> None:
+    """A failsink discards what it cannot write either: the row ends as a failure
+    with both refusals on record, and it is reported as written only once."""
     db = LandscapeDB(f"sqlite:///{tmp_path / 'requarantine.db'}")
     try:
         factory, run_id, primary_id, failsink_id, edge_id, tokens, ctx = _failsink_setup(
@@ -1735,26 +1739,44 @@ def test_failsink_diverting_a_linked_member_is_a_framework_bug(tmp_path: Path) -
         )
         primary = PartitioningObservableSink(DuplicateObservableTarget(), name="primary")
         primary.node_id = primary_id
-        # divert_rows stays True: the enriched quarantine row still carries the
-        # original ``divert`` marker, so the failsink re-diverts its member.
+        # The enriched row still carries the ``divert`` marker, so the failsink refuses it as well.
         failsink = PartitioningObservableSink(DuplicateObservableTarget(), name="failsink")
         failsink.node_id = failsink_id
+        finished: list[str] = []
 
-        with pytest.raises(FrameworkBugError, match="diverted a linked failsink member"):
-            _executor_for(factory, run_id).write(
-                primary,  # type: ignore[arg-type]
-                tokens,
-                ctx,
-                1,
-                sink_name="output",
-                pending_outcome=_PENDING_SUCCESS,
-                effect_mode="write",
-                failsink=failsink,  # type: ignore[arg-type]
-                failsink_name="failsink",
-                failsink_effect_mode="write",
-                failsink_edge_id=edge_id,
-                join_group_id_by_token={t.token_id: None for t in tokens},
-            )
+        _artifact, counts = _executor_for(factory, run_id).write(
+            primary,  # type: ignore[arg-type]
+            tokens,
+            ctx,
+            1,
+            sink_name="output",
+            pending_outcome=_PENDING_SUCCESS,
+            effect_mode="write",
+            failsink=failsink,  # type: ignore[arg-type]
+            failsink_name="failsink",
+            failsink_effect_mode="write",
+            failsink_edge_id=edge_id,
+            join_group_id_by_token={t.token_id: None for t in tokens},
+            on_token_written=lambda token: finished.append(token.token_id),
+        )
+
+        assert (counts.failsink_mode, counts.discard_mode) == (0, 1)
+        assert finished == [token.token_id for token in tokens]
+        refused = tokens[1].token_id
+        states = {state.node_id: state for state in factory.query.get_node_states_for_token(refused)}
+        assert {node_id: state.status for node_id, state in states.items()} == {
+            primary_id: NodeStateStatus.FAILED,
+            failsink_id: NodeStateStatus.FAILED,
+        }
+        assert len(factory.query.get_routing_events(states[primary_id].state_id)) == 1
+        assert factory.query.get_routing_events(states[failsink_id].state_id) == []
+        outcome = factory.data_flow.get_token_outcome(refused)
+        assert outcome is not None
+        assert (outcome.outcome, outcome.path, outcome.sink_name) == (
+            TerminalOutcome.FAILURE,
+            TerminalPath.SINK_DISCARDED,
+            "__discard__",
+        )
     finally:
         db.close()
 
@@ -1932,7 +1954,7 @@ def test_redrive_with_completed_discard_primary_anchor_fails_closed(tmp_path: Pa
         recovered_factory = make_factory(db)
         recovered_sink = PartitioningObservableSink(target, name="primary")
         recovered_sink.node_id = sink_id
-        with pytest.raises(AuditIntegrityError, match="discard primary anchor is not OPEN or FAILED"):
+        with pytest.raises(AuditIntegrityError, match="discard anchor is not OPEN or FAILED"):
             _executor_for(recovered_factory, run_id).write(
                 recovered_sink,  # type: ignore[arg-type]
                 tokens,
