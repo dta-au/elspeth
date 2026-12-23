@@ -515,7 +515,8 @@ def test_the_error_names_the_output_and_never_the_providers_text(
         _execute(setup, target, request)
     assert str(told.value) == (
         "The output (dataverse) could not be reached to check what it already holds (DataverseClientError). "
-        "No row was written by this check. Restore access and resume the run."
+        "No row was written by this check. Restore access and resume the run. "
+        "A resume right after this can wait, without a message, up to about five minutes for the ended command's lease."
     )
 
 

@@ -139,6 +139,12 @@ must use the persisted plan, close abandoned attempts under the new generation,
 and reconcile before it can publish. A stale owner cannot finalize after its
 lease or generation is lost.
 
+### Resume right after a message that an output gave no verdict
+
+The ended command still holds its lease on the write. A resume started at once
+waits for the lease to run out, up to about five minutes, and shows no message
+during that time. Let it wait.
+
 ### Finish the work after `UNKNOWN`
 
 The blocked run cannot be finished. Its audit trail shows which rows it
@@ -226,7 +232,8 @@ earlier writes decides:
 |---|---|
 | Nothing was sent: no access token, no address for the host, or no connection to Dataverse | `NOT_APPLIED`: the row is sent |
 | Every request was answered with 400, 401, 403, 404, 409, 412, 413 or 429 | `NOT_APPLIED`: the row is sent again |
-| Any request was cut or had no answer on an open connection, got another error, such as 408, 425 or a server error, or the process ended during the write | `UNKNOWN`: the write may have arrived, and another user may have changed the record since |
+| Dataverse answered 429 or 503, and the run was stopped while the repeated request waited for its turn under the rate limit | No new lookup: the row is sent again. It is an update by key, so no second record appears |
+| Any other case: a request was cut or had no answer on an open connection, got another error, such as 408, 425 or a server error, or the process ended during the write | `UNKNOWN`: the write may have arrived, and another user may have changed the record since |
 
 Each write of the row counts, and within a write each request: one that may
 have arrived is enough for `UNKNOWN`. Correct the cause, such as an expired
@@ -238,9 +245,14 @@ declared upsert. An exact existing record lets the member finalize without a
 write.
 
 A lookup that Dataverse did not answer, or answered with 401, 403, 408, 429 or a
-server error, gives no verdict; the next resume looks the row up again. Two
-records for one key, a differing record after a write that may have arrived and
-an unreadable answer are recorded as `UNKNOWN` and kept.
+server error, gives no verdict; the next resume looks the row up again. The same
+holds for an answer that says nothing about the record, such as a redirect, 400
+or a page that is not JSON, if no write of the row can have been applied. The
+message names the status. For 400, check the key and column names: if the
+pipeline names them wrongly, correct it and start a new run, because a resume
+refuses changed settings. Two records for one key, and after a write that may
+have arrived a differing record or such an answer, are recorded as `UNKNOWN` and
+kept.
 
 To finish the work after `UNKNOWN`, look at the record in Dataverse. If two
 records share the key, remove one or make their keys different. If another user

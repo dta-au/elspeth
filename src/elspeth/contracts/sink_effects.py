@@ -1845,21 +1845,28 @@ class SinkEffectCommitResult:
 
 
 class SinkEffectTargetUnavailableError(RuntimeError):
-    """The target gave no answer about a planned write, so there is no verdict.
+    """The target said nothing about a planned write, so there is no verdict.
 
     An adapter raises this from reconciliation when its question was not
     answered: no connection, a timeout, no access, a busy or locked target. An
     answer that contradicts the plan is a verdict, ``UNKNOWN``. The coordinator
     records the attempt as ``response-lost``, and the next resume asks again.
+
+    ``answer`` names, in the adapter's own words, an answer that says nothing
+    about a member of which no write can have been applied.
     """
 
-    def __init__(self, plugin_name: str, cause: BaseException) -> None:
+    def __init__(self, plugin_name: str, cause: BaseException, *, answer: str | None = None) -> None:
         # The class name only: a provider's text can hold addresses or values.
         self.plugin_name = plugin_name
         self.cause_type = type(cause).__name__
+        problem, repair = "could not be reached to check what it already holds", "Restore access"
+        if answer is not None:
+            problem, repair = f"did not say what it already holds: it answered {answer}", "Correct the cause"
         super().__init__(
-            f"The output ({plugin_name}) could not be reached to check what it already holds ({self.cause_type}). "
-            "No row was written by this check. Restore access and resume the run."
+            f"The output ({plugin_name}) {problem} ({self.cause_type}). "
+            f"No row was written by this check. {repair} and resume the run. "
+            "A resume right after this can wait, without a message, up to about five minutes for the ended command's lease."
         )
 
 
@@ -2027,8 +2034,8 @@ class FreshMemberReconcileCapability:
 
         A differing target is NOT_APPLIED so the member can perform its
         declared first write. An exact match returns APPLIED_WITH_EXACT_DESCRIPTOR.
-        An ambiguous or unreadable answer stays UNKNOWN. A lookup that got no
-        answer raises SinkEffectTargetUnavailableError.
+        Two matching records stay UNKNOWN. A lookup that got no answer, or one
+        that says nothing about the member, raises SinkEffectTargetUnavailableError.
         """
         raise NotImplementedError
 

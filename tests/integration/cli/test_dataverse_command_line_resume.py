@@ -67,6 +67,7 @@ class StoredTable(dataverse._RecoverableDataverseClient):
         root: Path,
         *,
         look_up_fails_at: str = "",
+        look_up_status: int = 503,
         answer_lost_at: str = "",
         refuses: dict[str, int] | None = None,
         die_at: str = "",
@@ -76,11 +77,11 @@ class StoredTable(dataverse._RecoverableDataverseClient):
         if self._stored.exists():
             self.records = json.loads(self._stored.read_text())
         self._look_up_fails_at, self._answer_lost_at, self._die_at = look_up_fails_at, answer_lost_at, die_at
-        self._refuses = refuses or {}
+        self._refuses, self._look_up_status = refuses or {}, look_up_status
 
     def get_page(self, url: str, *, annotations: tuple[str, ...] = (), before_send: Callable[[], None]) -> Any:
         if self._look_up_fails_at == self._key(url):
-            raise DataverseClientError("Server error (503)", retryable=True, status_code=503)
+            raise DataverseClientError("no use", retryable=self._look_up_status >= 500, status_code=self._look_up_status)
         return super().get_page(url, annotations=annotations, before_send=before_send)
 
     def upsert(self, url: str, body: dict[str, object], *, before_send: Callable[[], None]) -> Any:
@@ -144,6 +145,20 @@ def test_an_outage_at_a_lookup_is_resumed(tmp_path: Path, monkeypatch: pytest.Mo
         assert (code, _recorded(tmp_path)[1:]) == (1, ("failed", [])), output
         assert "The output (dataverse) could not be reached to check what it already holds (DataverseClientError)." in output
         assert _sent(tmp_path) == before
+
+    code, output = _command(monkeypatch, tmp_path, settings, resume=True)
+
+    assert code == 0, output
+    assert _sent(tmp_path) == list(_ROWS)
+    _assert_finished(tmp_path)
+
+
+def test_a_first_lookup_answered_400_is_resumed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = _dataverse_settings(tmp_path)
+    for resume in (False, True):
+        code, output = _command(monkeypatch, tmp_path, settings, resume=resume, look_up_fails_at="b", look_up_status=400)
+        assert (code, _recorded(tmp_path)[1:], _sent(tmp_path)) == (1, ("failed", []), ["a"]), output
+        assert "answered HTTP 400; check the key and column names (DataverseClientError)." in output
 
     code, output = _command(monkeypatch, tmp_path, settings, resume=True)
 

@@ -686,6 +686,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   database, Dataverse, local file or audit bundle output that gives no answer
   when ELSPETH checks what it already holds ends the command with exit code 1
   and a message that names the output plugin. Restore access and resume the run.
+  This also holds for a first Dataverse lookup that is answered with a redirect,
+  400 or a page that is not JSON; the message names the status.
   Before, one failed Dataverse lookup in a running pipeline, or an outage during
   a resume, was recorded as a contradiction and the run could not be finished.
 - `elspeth resume` now finishes a run that writes to Dataverse. Before, it

@@ -129,6 +129,13 @@ def _member_authority(ctx: RestrictedSinkEffectContext) -> Callable[[], None]:
 _WRITE_REFUSED_STATUS_CODES: frozenset[int] = frozenset({400, 401, 403, 404, 409, 412, 413, 429})
 
 
+def _unhelpful_lookup_answer(error: DataverseClientError) -> str:
+    """Name the answer by its status alone, never by the provider's text."""
+    if error.status_code == 400:
+        return "HTTP 400; check the key and column names"
+    return f"HTTP {error.status_code}" + (" without a readable record" if error.status_code == 200 else "")
+
+
 def _lookup_was_not_answered(error: DataverseClientError) -> bool:
     """No response, no access, or a busy service: nothing was said about the record."""
     status = error.status_code
@@ -403,7 +410,7 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
 
     name = "dataverse"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:7610890c613b131c"
+    source_file_hash: str | None = "sha256:0c114c659c2571ba"
     determinism = Determinism.EXTERNAL_CALL
     config_model = DataverseSinkConfig
     idempotent = True  # PATCH upsert is idempotent — safe for retries and crash recovery (engine does not yet read this flag)
@@ -948,6 +955,9 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
                 return SinkEffectReconcileResult.not_applied(evidence=self._member_group_evidence(plan, "missing"))
             if _lookup_was_not_answered(exc):
                 raise SinkEffectTargetUnavailableError(self.name, exc) from exc
+            if fresh:
+                # No write of this row can have been applied, so nothing is uncertain: the next resume asks again.
+                raise SinkEffectTargetUnavailableError(self.name, exc, answer=_unhelpful_lookup_answer(exc)) from exc
             return SinkEffectReconcileResult.unknown(evidence=self._member_group_evidence(plan, "unverifiable"))
         if len(response.rows) == 0:
             return SinkEffectReconcileResult.not_applied(evidence=self._member_group_evidence(plan, "missing"))

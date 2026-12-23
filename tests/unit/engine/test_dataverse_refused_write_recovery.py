@@ -27,6 +27,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectCommitResult,
     SinkEffectReconcileKind,
     SinkEffectResponseLostCause,
+    SinkEffectTargetUnavailableError,
 )
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.execution.sink_effect_attempt_results import decode_sink_effect_returned_result
@@ -56,9 +57,12 @@ class _Table(httpx.BaseTransport):
     def __init__(self, record: dict[str, str] | None) -> None:
         self.record = record
         self.answers: list[int | str | httpx.TransportError] = []
+        self.lookup: httpx.Response | None = None
         self.sent = 0
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and self.lookup is not None:
+            return self.lookup
         if request.method == "GET":
             return httpx.Response(404) if self.record is None else httpx.Response(200, json=self.record)
         answer = self.answers.pop(0) if self.answers else 204
@@ -139,7 +143,7 @@ def test_a_refused_update_is_sent_again(setup: RecorderSetup, sink: DataverseSin
 @pytest.mark.parametrize(
     "attempts",
     [
-        *(((status,),) for status in (408, 422, 425, 500, 502, 504)),
+        *(((status,),) for status in (408, 422, 425, 499, 500, 502, 504)),
         ((_CUT,),),
         # The client sends again by itself after a 503, inside one attempt.
         ((503, 400),),
@@ -259,6 +263,60 @@ def test_an_update_that_may_have_left_is_not_sent_again(
     with pytest.raises(SinkEffectUnknownError):
         _coordinator(setup).execute(request, sink)
     assert (table.sent, table.record) == (sent, _EARLIER)
+
+
+_UNHELPFUL = [
+    pytest.param(302, b"", "HTTP 302", id="302"),
+    pytest.param(400, b"{}", "HTTP 400; check the key and column names", id="400"),
+    pytest.param(200, b"<html>", "HTTP 200 without a readable record", id="no_json"),
+]
+
+
+@pytest.mark.parametrize(("status", "body", "named"), _UNHELPFUL)
+@pytest.mark.parametrize("earlier", [None, httpx.ConnectError("no connection")], ids=["no_write", "write_not_sent"])
+def test_a_lookup_that_says_nothing_about_an_unsent_row_is_repeated(
+    setup: RecorderSetup,
+    sink: DataverseSink,
+    table: _Table,
+    status: int,
+    body: bytes,
+    named: str,
+    earlier: httpx.TransportError | None,
+) -> None:
+    request = _request(setup, sink.name, dict(_ROW))
+    if earlier is not None:
+        _write_fails(setup, sink, request, table, earlier)
+    for _ in range(2):
+        table.lookup = httpx.Response(status, content=body)
+        with pytest.raises(SinkEffectTargetUnavailableError) as told:
+            _coordinator(setup).execute(request, sink)
+        assert f"answered {named} (DataverseClientError). No row was written by this check." in str(told.value)
+    assert table.sent == 0
+    table.lookup = None
+    _is_sent_by_the_next_resume(setup, sink, request, table)
+
+
+@pytest.mark.parametrize("answer", [_CUT, 408, 502])
+@pytest.mark.parametrize(("status", "body", "named"), _UNHELPFUL)
+def test_a_lookup_that_says_nothing_about_a_sent_row_stays_unknown(
+    setup: RecorderSetup, sink: DataverseSink, table: _Table, status: int, body: bytes, named: str, answer: int | str
+) -> None:
+    request = _request(setup, sink.name, dict(_ROW))
+    _write_fails(setup, sink, request, table, answer)
+    table.lookup = httpx.Response(status, content=body)
+    with pytest.raises(SinkEffectUnknownError):
+        _coordinator(setup).execute(request, sink)
+    table.lookup = None
+    with pytest.raises(SinkEffectUnknownError):
+        _coordinator(setup).execute(request, sink)
+    assert (table.sent, table.record) == (1, _EARLIER)
+
+
+def test_two_records_for_an_unsent_row_stay_unknown(setup: RecorderSetup, sink: DataverseSink, table: _Table) -> None:
+    table.lookup = httpx.Response(200, json={"value": [_EARLIER, _EARLIER]})
+    with pytest.raises(SinkEffectUnknownError):
+        _coordinator(setup).execute(_request(setup, sink.name, dict(_ROW)), sink)
+    assert table.sent == 0
 
 
 def test_a_client_that_reports_nothing_proves_nothing(
