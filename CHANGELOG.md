@@ -246,7 +246,9 @@ or an image.
   result may contain rendered hints. Its stored hash identifies the original
   result in Sessions.
 - **Preserve the old Landscape store and provision a new epoch-55 Landscape store.**
-  Epoch 55 lets a run that is being prepared keep its hold on stored payloads for as long as it makes progress.
+  Epoch 55 has these changes:
+  - A run that is being prepared keeps its hold on stored payloads for as long as it makes progress.
+
   Epoch 54 links pending sink work to the decision that routed the row.
   Recovery checks the original decision and the recorded error before
   releasing the row. Epoch 53 added the payload ledger. Preserve that

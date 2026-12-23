@@ -2944,8 +2944,10 @@ once for `db+quoted://`. The artifact metadata retains the original name.
 
 ### Landscape schema epoch 55
 
-Epoch 55 lets the end of a payload pin and of a run's reservation move later
-while the run that owns them makes progress. It never moves back.
+Epoch 55 has these changes:
+
+- The end of a payload pin and of a run's reservation can move later while the
+  run that owns them makes progress. It never moves back.
 
 Epoch 54 records the decision that routed a failed row to a sink. The
 scheduler stores the decision kind, reference and, for a transform error,
