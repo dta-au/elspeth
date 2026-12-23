@@ -6678,7 +6678,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "SchedulerReadModel.remaining_work",
         "<non-session-write-connection>",
         "write_connection",
-        "e4318ce8ee77c43d",
+        "03967b3b349f2fd8",
         1,
         None,
     ),
