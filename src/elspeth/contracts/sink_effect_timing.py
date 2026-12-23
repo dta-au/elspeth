@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from typing import TypeGuard
 
 from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, LimiterWaitInterrupted
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
@@ -46,6 +47,11 @@ def validate_retry_not_sent(data: Mapping[str, object]) -> None:
     validate_member_no_send(retry)
     if (data["type"] == "HeaderRetryNotSent") != (retry["type"] == InvalidHTTPHeaderValue.code):
         raise AuditIntegrityError("Member retry category disagrees with its refusal")
+
+
+def are_error_answers(statuses: Sequence[object]) -> TypeGuard[Sequence[int]]:
+    """Did every send get an HTTP error answer? A send without an answer has no status."""
+    return bool(statuses) and all(type(status) is int and 400 <= status <= 599 for status in statuses)
 
 
 def _sum_measured(total: float | None, value: float | None) -> float | None:

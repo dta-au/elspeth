@@ -131,13 +131,26 @@ is not written again.
 | Reconcile says `NOT_APPLIED` | The coordinator may make the one planned commit and finalize its exact result. |
 | Reconcile says `APPLIED_WITH_EXACT_DESCRIPTOR` | Finalize from the exact descriptor; do not commit again. |
 | Reconcile gave no verdict (`response-lost`) | Restore access to the target and resume. The coordinator asks again. |
-| Reconcile says `UNKNOWN` | Keep the effect and its successor blocked. Escalate with the target evidence; do not commit or manually finalize. A resume does not ask again. |
+| Reconcile says `UNKNOWN` | Keep the effect and its successor blocked; do not commit or manually finalize. A resume does not ask again. [Finish the work with a new run](#finish-the-work-after-unknown). |
 | `FINALIZED` | Reuse the durable finalization. Scheduler repair may close remaining pending-sink work without re-publication. |
 
 Lease takeover is a fencing operation, not permission to guess. The new owner
 must use the persisted plan, close abandoned attempts under the new generation,
 and reconcile before it can publish. A stale owner cannot finalize after its
 lease or generation is lost.
+
+### Finish the work after `UNKNOWN`
+
+The blocked run cannot be finished. Its audit trail shows which rows it
+delivered.
+
+1. Compare the output with the run's rows and keep the result with the
+   incident.
+2. Decide what the output must hold. A new run writes all its rows again. An
+   output that appends would then hold the delivered rows twice: remove them
+   from the output first, or give the new run only the rows that are missing.
+   An output that replaces its content or updates by key needs no such step.
+3. Start a new run of the pipeline.
 
 ## Target-specific checks
 
@@ -206,20 +219,32 @@ again.
 `elspeth resume` finishes a run that writes to Dataverse. A row with a recorded
 result is not sent again. A row without one is looked up first: an exact record
 means it was stored, and no record means it is sent, also when Dataverse
-refused it before. If the refused write was to a record that already existed,
-that record still differs from the row, and the lookup ends in `UNKNOWN`.
+refused it before. For a record that differs from the row, the recorded answers
+of the earlier writes decide:
+
+| What the audit trail holds for this row's writes | A differing record |
+|---|---|
+| Every request was answered with 400, 401, 403, 404, 409, 412, 413 or 429 | `NOT_APPLIED`: the row is sent again |
+| Any request had no answer, was cut, or got another error, such as 408, 425 or a server error | `UNKNOWN`: the write may have arrived, and another user may have changed the record since |
+
+Correct the cause of a refusal, such as an expired permission, before you
+resume.
 
 When a member is first reconciled before any write attempt, a single existing
 record that differs from the plan does not block it: the member performs its
 declared upsert. An exact existing record lets the member finalize without a
-write. After any recorded write attempt, a differing record remains `UNKNOWN`
-until resolved.
+write.
 
 A lookup that Dataverse did not answer, or answered with 401, 403, 408, 429 or a
 server error, gives no verdict; the next resume looks the row up again. Two
-records for one key, a differing record after a write attempt and an unreadable
-answer are recorded as `UNKNOWN` and kept. Start a new run of the pipeline to
-perform the upsert.
+records for one key, a differing record after a write that may have arrived and
+an unreadable answer are recorded as `UNKNOWN` and kept.
+
+To finish the work after `UNKNOWN`, look at the record in Dataverse. If two
+records share the key, remove one or make their keys different. If another user
+changed the record and that change must stay, take the row out of the new run's
+input. Then start a new run of the pipeline: it updates each record to its row
+again, and records that already hold the planned values are not written.
 
 A row whose alternate key is missing, empty or not text, that lacks a mapped
 field, or whose lookup value is not a record reference is refused before any

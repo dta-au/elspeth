@@ -124,6 +124,11 @@ def _member_authority(ctx: RestrictedSinkEffectContext) -> Callable[[], None]:
     return ctx.before_send
 
 
+# Dataverse refuses a PATCH with one of these before it changes the record. 408
+# and 425 are left out: they say nothing certain about the request.
+_WRITE_REFUSED_STATUS_CODES: frozenset[int] = frozenset({400, 401, 403, 404, 409, 412, 413, 429})
+
+
 def _lookup_was_not_answered(error: DataverseClientError) -> bool:
     """No response, no access, or a busy service: nothing was said about the record."""
     status = error.status_code
@@ -398,7 +403,7 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
 
     name = "dataverse"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:72a1fa5b3ab839b2"
+    source_file_hash: str | None = "sha256:7610890c613b131c"
     determinism = Determinism.EXTERNAL_CALL
     config_model = DataverseSinkConfig
     idempotent = True  # PATCH upsert is idempotent — safe for retries and crash recovery (engine does not yet read this flag)
@@ -906,6 +911,9 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
         ctx: RestrictedSinkEffectContext,
     ) -> SinkEffectReconcileResult:
         return self._reconcile_member_lookup(plan, member, effect_input, ctx, fresh=False)
+
+    def write_was_refused(self, statuses: tuple[int, ...]) -> bool:
+        return all(status in _WRITE_REFUSED_STATUS_CODES for status in statuses)
 
     def reconcile_fresh_member_effect(
         self,

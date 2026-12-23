@@ -1195,9 +1195,14 @@ coordinator calls `reconcile_fresh_member_effect()` instead of
 recorded reconcile verdict; a recorded verdict is reused as it stands. The
 fresh method returns `NOT_APPLIED` for a single differing record to permit the
 declared first write, returns `APPLIED_WITH_EXACT_DESCRIPTOR` for an exact
-match, and leaves ambiguous or unreadable answers `UNKNOWN`. Once any commit
+match, and leaves ambiguous or unreadable answers `UNKNOWN`. Once a commit
 attempt is recorded, the coordinator uses ordinary member reconciliation when
-a new lookup is needed.
+a new lookup is needed, with one exception: the record proves that no attempt
+was applied. For that, every commit attempt of the member must either have sent
+nothing or have an HTTP error answer for every request it sent, and
+`write_was_refused(statuses)` of the adapter must confirm that these answers
+mean nothing was applied. The default says no. Confirm only statuses with which
+the target refuses a write before it acts.
 
 A verdict needs an answer. When the target could not be asked (no connection, a
 timeout, no access, a busy or locked target), reconciliation raises

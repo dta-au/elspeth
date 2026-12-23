@@ -599,6 +599,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   a resume, was recorded as a contradiction and the run could not be finished.
 - `elspeth resume` now finishes a run that writes to Dataverse. Before, it
   refused every such run. Rows that Dataverse already holds are not sent again.
+  An update of an existing record that Dataverse refused, for example with 401
+  or 429, is sent again. An update that had no answer or a server error stays
+  `UNKNOWN` if the record differs from the row; the message and the
+  [runbook](docs/runbooks/sink-effect-recovery.md#finish-the-work-after-unknown)
+  say how to finish the work.
 - The Composer MCP server has about a second less to do when it exits, so a slow or busy machine no longer reaches the
   2 second exit limit in normal use. The limit itself stays, and a server that passes it is still ended.
 - The Composer MCP server now has 30 seconds to start instead of 2. One that does not complete its start in that time is

@@ -193,9 +193,11 @@ class SinkEffectAttemptState(StrEnum):
 class SinkEffectResponseLostCause(StrEnum):
     """Why an attempt was classified ``response_lost``.
 
-    Either way the outcome is unrecorded and must be reconciled. Only
-    RESULT_REFUSED asserts something: the call returned, and the executor
-    refused the returned result before recording it. UNRECORDED asserts
+    In every case the outcome must be reconciled. RESULT_REFUSED asserts that
+    the call returned, and the executor refused the returned result before
+    recording it. ERROR_ANSWERS asserts that every send of a member's write got
+    an HTTP error answer, and records their statuses; whether these prove that
+    nothing was applied is the adapter's to say. UNRECORDED asserts
     nothing: no answer was recorded, but one may have arrived. A refusal
     while recording the result, a result outside the closed union, and every
     attempt written before this cause existed all carry UNRECORDED.
@@ -203,6 +205,7 @@ class SinkEffectResponseLostCause(StrEnum):
 
     UNRECORDED = "unrecorded"
     RESULT_REFUSED = "result_refused"
+    ERROR_ANSWERS = "error_answers"
 
 
 def _require_exact_enum[EnumT: StrEnum](value: object, enum_type: type[EnumT], field_name: str) -> None:
@@ -1999,7 +2002,15 @@ class MemberSinkEffectCapability:
 
 
 class FreshMemberReconcileCapability:
-    """Nominal opt-in for member reconciliation before the first commit attempt."""
+    """Nominal opt-in for member reconciliation while no commit attempt can have been applied."""
+
+    def write_was_refused(self, statuses: tuple[int, ...]) -> bool:
+        """Do these HTTP answers, one for each send of a write, prove that it applied nothing?
+
+        Asked only about answers that ELSPETH recorded. The default claims no proof.
+        """
+        del statuses
+        return False
 
     def reconcile_fresh_member_effect(
         self,
@@ -2008,7 +2019,9 @@ class FreshMemberReconcileCapability:
         effect_input: SinkEffectPipelineMembersInput,
         ctx: RestrictedSinkEffectContext,
     ) -> SinkEffectReconcileResult:
-        """Reconcile a member with no recorded COMMIT attempt.
+        """Reconcile a member of which no recorded COMMIT attempt can have been applied.
+
+        There is no such attempt, or each one was never sent or was refused.
 
         A differing target is NOT_APPLIED so the member can perform its
         declared first write. An exact match returns APPLIED_WITH_EXACT_DESCRIPTOR.
