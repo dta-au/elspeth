@@ -73,6 +73,8 @@ class TestConstruction:
             ("rate_cap_per_term", ToolArgumentErrorCategory.RATE_CAP_PER_TERM),
             ("invalid_metadata_name", ToolArgumentErrorCategory.MODEL_VALIDATION),
             ("invalid_wire_envelope", ToolArgumentErrorCategory.WIRE_ENVELOPE),
+            ("wire_json_bounds", ToolArgumentErrorCategory.WIRE_JSON_BOUNDS),
+            ("wire_json_invalid", ToolArgumentErrorCategory.WIRE_JSON_INVALID),
             ("wire_not_object", ToolArgumentErrorCategory.WIRE_NOT_OBJECT),
             ("argument_canonicalization_failed", ToolArgumentErrorCategory.CANONICALIZATION),
             ("model_validation", ToolArgumentErrorCategory.MODEL_VALIDATION),
