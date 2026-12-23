@@ -1245,7 +1245,7 @@ async def run_tool_batch(
             # other calls of this response keep their own rules.
             offer_refusal = offer.refusal()
             offer_payload = offer.refusal_payload()
-            refused_arguments: dict[str, Any] = dict(refused_call_arguments())
+            refused_arguments = refused_call_arguments()
             ctx.redaction_telemetry.unknown_tool_redacted()
             decoded_args_by_call_id[tool_call.id] = refused_arguments
             active = _replace_llm_tool_call_arguments(
