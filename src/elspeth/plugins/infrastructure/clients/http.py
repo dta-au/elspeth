@@ -87,6 +87,7 @@ from elspeth.plugins.infrastructure.clients.fingerprinting import (
     AuditedHeaders,
     audited_response_headers,
     audited_url,
+    names_second_address,
     safe_http_error_text,
 )
 from elspeth.plugins.infrastructure.clients.fingerprinting import (
@@ -130,6 +131,8 @@ def _admit_raw_redirect_location(response: httpx.Response, *, manual_follow: boo
             raise SSRFBlockedError("Redirect Location is not ASCII", kind="malformed_url")
         if contains_ascii_control_character(location):
             raise SSRFBlockedError("Redirect Location contains an ASCII control character", kind="malformed_url")
+        if manual_follow and names_second_address(location):
+            raise SSRFBlockedError("Redirect names more than one target", kind="malformed_url")
         if manual_follow:
             try:
                 # Reading the host decodes an IDNA name.

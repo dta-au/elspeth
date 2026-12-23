@@ -128,8 +128,10 @@ def test_unusable_redirect_of_a_service_fails_only_its_row(tmp_path: Path, monke
         _assert_only_its_row_fails(pipeline, {host: _IP}, router, calls=calls)
 
 
-@pytest.mark.parametrize("operation", ["a\tb", "a" * 70_000], ids=["tab", "length"])
-def test_unusable_address_of_an_operation_fails_only_its_row(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str) -> None:
+@pytest.mark.parametrize("operation", ["a\tb", "a" * 70_000, None], ids=["tab", "length", "two"])
+def test_unusable_address_of_an_operation_fails_only_its_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str | None
+) -> None:
     monkeypatch.delenv("ELSPETH_ALLOW_RAW_SECRETS", raising=False)
     monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "replay-test-key")
     options = {
@@ -147,8 +149,9 @@ def test_unusable_address_of_an_operation_fails_only_its_row(tmp_path: Path, mon
     }
 
     def submitted(request: httpx.Request) -> httpx.Response:
-        name = operation if b"moved" in request.content else "ok"
-        return httpx.Response(202, headers={"operation-location": f"https://{_SAFETY_HOST}/documentintelligence/analyzeResults/{name}"})
+        names = ["ok"] if b"moved" not in request.content else ["ok", "ok"] if operation is None else [operation]
+        address = f"https://{_SAFETY_HOST}/documentintelligence/analyzeResults/"
+        return httpx.Response(202, headers=[("operation-location", f"{address}{name}?api-version=2024-11-30") for name in names])
 
     rows: list[dict[str, object]] = [{"document": f"https://docs.example/{name}.pdf"} for name in ("first", "moved", "last")]
     pipeline = _Pipeline(tmp_path, "azure_document_intelligence", options, rows)

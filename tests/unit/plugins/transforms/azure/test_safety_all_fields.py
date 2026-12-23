@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from contextlib import contextmanager
 from threading import Event
 from typing import Any
@@ -11,7 +12,7 @@ import httpx
 import pytest
 
 from elspeth.contracts import TransformResult
-from elspeth.contracts.errors import PluginRetryableError
+from elspeth.contracts.errors import CapacityError, PluginRetryableError
 from elspeth.plugins.infrastructure.batching.ports import CollectorOutputPort
 from elspeth.plugins.transforms.azure.content_safety import AzureContentSafety
 from elspeth.plugins.transforms.azure.document_intelligence import AzureDocumentIntelligence
@@ -54,7 +55,8 @@ def test_all_fields_rejects_row_with_no_scannable_text(plugin_type: type[AzureCo
         transform.close()
 
 
-def _process(plugin_type: type[AzureContentSafety] | type[AzurePromptShield], answer: Any) -> TransformResult:
+@contextmanager
+def _started(plugin_type: type[AzureContentSafety] | type[AzurePromptShield], answer: Any) -> Iterator[tuple[Any, Any]]:
     options: dict[str, Any] = {
         "endpoint": "https://test.cognitiveservices.azure.com",
         "api_key": "test-key",
@@ -68,6 +70,11 @@ def _process(plugin_type: type[AzureContentSafety] | type[AzurePromptShield], an
         client.post.side_effect = [answer]
         transform = plugin_type(options)
         transform.on_start(ctx)
+        yield transform, ctx
+
+
+def _process(plugin_type: type[AzureContentSafety] | type[AzurePromptShield], answer: Any) -> TransformResult:
+    with _started(plugin_type, answer) as (transform, ctx):
         return transform._process_single_with_state(make_pipeline_row({"content": "text"}), "test-state-id", ctx=ctx)
 
 
@@ -104,3 +111,20 @@ def test_analyze_error_text_has_the_recorded_address(network_retry_deadline: flo
             fail, deadline=1.0, elapsed=lambda: 0.0, error_type="submit", network_retry_deadline=network_retry_deadline
         )
     assert "https://c.example/a" in str(error.value) and "canary-value" not in str(error.value)
+
+
+@pytest.mark.parametrize("status", [400, 429])
+@pytest.mark.parametrize("plugin_type", [AzureContentSafety, AzurePromptShield])
+def test_text_of_an_error_answer_has_the_recorded_address(
+    plugin_type: type[AzureContentSafety] | type[AzurePromptShield], status: int
+) -> None:
+    answer = httpx.Response(status, extensions={"reason_phrase": b"see https://u:canary-value@c.example/a"})
+    with _started(plugin_type, answer) as (transform, ctx):
+        if status == 400:
+            text = transform._analyze_field_once("text", "content", "test-state-id", ctx=ctx).reason["message"]
+        else:
+            # The row's reason has this text when the time for retries is over.
+            with pytest.raises(CapacityError) as error:
+                transform._analyze_field_once("text", "content", "test-state-id", ctx=ctx)
+            text = str(error.value)
+    assert "https://c.example/a" in text and "canary-value" not in text

@@ -804,9 +804,14 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - Replay goes on past an address in any valid spelling, for example `?q=a%20b`, `?t=10:30`, `?last`, an upper-case host or
   letters outside ASCII. It asks whether two addresses lead to the same request. The record keeps the address as given;
   it used to write the query anew.
-- A redirect that names more than one target fails its row.
+- A redirect that names more than one target fails its row. So does an answer of Document Intelligence or Content
+  Understanding with more than one `Operation-Location` header.
 - When Content Safety or Prompt Shield answers with a redirect, the reason of the row is now the status and "redirects
-  are not followed".
+  are not followed". For another error answer of these two, and for a network error of an Azure or Dataverse request, an
+  address in the error text has the same form as in the record of the call.
+- The record of a Dataverse call has a fixed marker in place of a response header value that is not ASCII, like the
+  record of each other HTTP call. The addresses in `Operation-Location` and `Azure-AsyncOperation` headers have the same
+  form in the record as those in `Location`.
 - A redirect to something that is not a web address, such as `mailto:`, fails only its row. So does an address that
   cannot be requested, for example because it is too long. A redirect to an invalid port or IPv6 address is not tried
   again.

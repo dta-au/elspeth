@@ -11,6 +11,7 @@ import pytest
 
 from elspeth.contracts.http_policy import HTTPAuditPolicy
 from elspeth.core.security.web import SSRFBlockedError
+from elspeth.plugins.infrastructure.clients.fingerprinting import audited_response_headers
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient, HTTPResponseBodyRefused
 from tests.fixtures.factories import make_context
 from tests.unit.plugins.transforms.test_blob_fetch import _call, _safe_request_for
@@ -29,7 +30,7 @@ _HIDDEN = [
     (_PLAIN, _PLAIN, _USER),
     (_USER,),
 ]
-_NAMES = ["location", "content-location"]
+_NAMES = ["location", "content-location", "operation-location", "azure-asyncoperation"]
 _SURFACES = ["get", "post", "pinned", "hop", "gzip", "refused", "power_automate"]
 
 
@@ -59,8 +60,10 @@ def _client(surface: str, fields: list[tuple[bytes, bytes]]) -> Iterator[tuple[A
     requested: list[str] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
-        if surface in ("twice", "twice-hop"):
+        if surface in ("twice", "twice-hop", "once"):
             requested.append(str(request.url))
+            if surface == "once" and len(requested) == 2:
+                return httpx.Response(200, stream=httpx.ByteStream(b"ok"))
             if surface == "twice-hop" and len(requested) == 1:
                 return httpx.Response(302, headers={"location": "https://example.com/hop"})
             return httpx.Response(302 if len(requested) < 3 else 200, headers=fields, stream=httpx.ByteStream(b""))
@@ -162,7 +165,18 @@ def test_each_link_field_is_judged_by_itself(values: tuple[str, ...]) -> None:
     assert seen.responses()[-1].transport is None
 
 
-@pytest.mark.parametrize("values", [values for values in _HIDDEN if len(values) > 1] + [(_PLAIN, _PLAIN)])
+@pytest.mark.parametrize(
+    "values",
+    [
+        *[values for values in _HIDDEN if len(values) > 1],
+        (_PLAIN, _PLAIN),
+        (f"/last {_USER}",),
+        (f"/last, {_USER}",),
+        (f"/last?a=1, {_TOKEN}",),
+        (f"/last   and {_PLAIN}",),
+        (f"/last https://u:{_CANARY}@[c/",),
+    ],
+)
 @pytest.mark.parametrize("surface", ["twice", "twice-hop"])
 def test_redirect_with_more_than_one_target_is_not_followed(surface: str, values: tuple[str, ...]) -> None:
     fields = [(b"location", value.encode()) for value in values]
@@ -175,3 +189,44 @@ def test_redirect_with_more_than_one_target_is_not_followed(surface: str, values
     assert (error.value.kind, str(error.value)) == ("malformed_url", "Redirect names more than one target")
     assert len(seen.requested) == (1 if surface == "twice" else 2)
     assert _CANARY not in seen.everything() and "b.example" not in seen.everything()
+
+
+@pytest.mark.parametrize(
+    ("location", "requested"),
+    [
+        ("/login?next=https://b.example/", "/login?next=https://b.example/"),
+        ("/a,b", "/a,b"),
+        ("/a,https://b.example/", "/a,https://b.example/"),
+        ("https://example.com/a b", "/a%20b"),
+        ("/a, b?x=1,2 3", "/a,%20b?x=1,2%203"),
+        ("/a b:c", "/a%20b:c"),
+        ("/a //b", "/a%20//b"),
+    ],
+)
+def test_redirect_with_one_target_is_followed(location: str, requested: str) -> None:
+    with _client("once", [(b"location", location.encode())]) as (client, seen):
+        client.get_ssrf_safe(
+            _safe_request_for("https://example.com/start", resolved_ip="93.184.216.34"),
+            follow_redirects=True,
+            response_classifier=lambda _: None,
+        )
+    assert [httpx.URL(url).raw_path.decode() for url in seen.requested] == ["/start", requested]
+
+
+@pytest.mark.parametrize("name", ["operation-location", "azure-asyncoperation"])
+@pytest.mark.parametrize(
+    ("value", "exact"),
+    [
+        ("https://svc.example/op/1?api-version=2024-11-30", True),
+        ("https://svc.example/op/a\tb?x=1", True),
+        ("https://svc.example/op/1?a=b\x01", True),
+        (f"https://svc.example/op/a\tb?to\tken={_CANARY}", False),
+        (f"https://svc.example/op/1?token={_CANARY}&a=\x01", False),
+        (f"https://u:{_CANARY}@svc.example/op/a\tb", False),
+        (f"https://u:{_CANARY}@[svc.example/op", False),
+    ],
+)
+def test_an_operation_address_is_kept_unless_a_part_is_hidden(name: str, value: str, exact: bool) -> None:
+    found = audited_response_headers([(name, value)])
+    assert found.exact is exact
+    assert found.fields == ((name, value),) if exact else _CANARY not in repr(found.fields)

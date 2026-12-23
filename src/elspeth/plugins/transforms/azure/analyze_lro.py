@@ -634,6 +634,8 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
         operation_url = resp.headers["operation-location"] if "operation-location" in resp.headers else None
         if not operation_url:
             raise MalformedResponseError("Operation location is required", reason=MalformedResponseReason.LOCATION_MISSING)
+        if len(resp.headers.get_list("operation-location")) > 1:
+            raise MalformedResponseError("Operation location must be one address", reason=MalformedResponseReason.LOCATION_UNTRUSTED)
         if not operation_url.isascii() or not operation_location_host_matches(operation_url, self._endpoint):
             raise MalformedResponseError("Operation location must match the service", reason=MalformedResponseReason.LOCATION_UNTRUSTED)
         retry_after = self._parse_retry_after(resp.headers["retry-after"] if "retry-after" in resp.headers else None)

@@ -78,7 +78,8 @@ MAX_AUDIT_QUERY_CHARS = 4096
 MAX_AUDIT_QUERY_FINGERPRINTS = 64
 _QUERY_REDACTION_SENTINEL_KEY = "__elspeth_query_redacted"
 _QUERY_REDACTION_SENTINEL_VALUE = "too_many_fields"
-_URL_BEARING_RESPONSE_HEADERS = frozenset({"content-location", "location"})
+_OPERATION_RESPONSE_HEADERS = frozenset({"azure-asyncoperation", "operation-location"})
+_URL_BEARING_RESPONSE_HEADERS = frozenset({"content-location", "location"}) | _OPERATION_RESPONSE_HEADERS
 _HTTP_URL_IN_TEXT = re.compile(r"https?://\S+", re.IGNORECASE)
 # Query keys whose value is a navigable capability (a session, an OAuth state,
 # or an opaque continuation handle) rather than a credential word. A URL that
@@ -394,6 +395,11 @@ def audited_response_headers(
             exact = False
         elif is_url_header(name):
             address = audited_header_url(value, honor_development_mode=honor_development_mode)
+            if address.hidden and name.lower() in _OPERATION_RESPONSE_HEADERS:
+                # A control character makes the address unusable, and replay repeats that. It hides nothing by itself.
+                printable = "".join(filter(str.isprintable, value))
+                if not audited_header_url(printable, honor_development_mode=honor_development_mode).hidden:
+                    address = AuditedURL(value, False)
             found.append((name, address.value))
             exact = exact and not address.hidden
         else:
@@ -409,6 +415,15 @@ def filter_response_headers(fields: Iterable[tuple[str, str]]) -> dict[str, str]
 def is_url_header(name: str) -> bool:
     """Whether the value of this response header is one URL reference."""
     return name.lower() in _URL_BEARING_RESPONSE_HEADERS
+
+
+def names_second_address(reference: str) -> bool:
+    """Whether another absolute address follows after whitespace. A valid URL reference holds no whitespace."""
+    try:
+        return any(parsed.scheme and parsed.netloc for parsed in map(urlsplit, reference.split()[1:]))
+    except ValueError:
+        # Only the host part of an address can be this malformed.
+        return True
 
 
 def audited_header_url(value: str, *, honor_development_mode: bool) -> AuditedURL:

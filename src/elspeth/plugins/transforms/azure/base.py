@@ -445,9 +445,11 @@ class BaseAzureSafetyTransform(BaseTransform, BatchTransformMixin):
         except httpx.HTTPStatusError as e:
             status_code = e.response.status_code
             if is_capacity_error(status_code):
-                raise CapacityError(status_code, str(e)) from e
+                raise CapacityError(status_code, safe_http_error_text(str(e))) from e
             # HTTPX writes the redirect target into its message. The call record has it.
-            message = f"HTTP {status_code}: redirects are not followed" if e.response.has_redirect_location else str(e)
+            message = (
+                f"HTTP {status_code}: redirects are not followed" if e.response.has_redirect_location else safe_http_error_text(str(e))
+            )
             return TransformResult.error(
                 {
                     "reason": "api_error",
