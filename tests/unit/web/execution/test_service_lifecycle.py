@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
 import pytest
+import structlog
 from sqlalchemy.exc import (
     DBAPIError,
     DisconnectionError,
@@ -3046,6 +3047,38 @@ class TestEventBusBridge:
         assert call.kwargs["run_id"] == UUID("4a8ebbb1-dc97-4875-8b3d-1890ec7ead87")
         assert call.kwargs["event_type"] == "progress"
         assert call.kwargs["data"]["source_rows_processed"] == 100
+
+    @pytest.mark.parametrize("process_is_ending", [True, False], ids=["the process is ending", "the worker pool was lost"])
+    def test_a_refused_progress_event_is_dropped_only_while_the_process_is_ending(
+        self, service: ExecutionServiceImpl, mock_session_service: MagicMock, process_is_ending: bool
+    ) -> None:
+        """Before ``shutdown`` has named a run it leaves, too: the refusal comes first."""
+        from elspeth.contracts.cli import ProgressEvent
+
+        mock_session_service.append_run_event.side_effect = RequiredGenerationUnavailable("generation unavailable")
+        lease = _execute_lease()
+        draining = service.execution_lease_release_registry.recovery.instance_draining
+        assert not draining.is_set() and not service._left_to_the_next_process
+        if process_is_ending:
+            draining.set()
+        refused = contextlib.nullcontext() if process_is_ending else pytest.raises(RequiredGenerationUnavailable)
+        with structlog.testing.capture_logs() as logs, refused:
+            service._broadcast_progress_event(
+                "4a8ebbb1-dc97-4875-8b3d-1890ec7ead87",
+                ProgressEvent(
+                    rows_processed=1,
+                    rows_succeeded=1,
+                    rows_failed=0,
+                    rows_quarantined=0,
+                    rows_routed_success=0,
+                    rows_routed_failure=0,
+                    elapsed_seconds=0.1,
+                ),
+                session_operation_lease=lease,
+            )
+
+        mock_session_service.append_run_event.assert_awaited_once()
+        assert [entry["event"] for entry in logs] == (["run_progress_dropped_during_drain"] if process_is_ending else [])
 
     def test_progress_broadcast_closed_loop_records_drop_telemetry(self, service: ExecutionServiceImpl) -> None:
         """Loop-closed progress drops are operational telemetry, not slog-only."""

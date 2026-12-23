@@ -2694,6 +2694,20 @@ def _execution_reachability(owner: ast.ClassDef) -> _ExecutionReachability:
         exact_worker_bound = _binding_nodes(function, live_nodes, name="run_sync_in_worker") == ()
         exact_envelope_bound = _binding_nodes(function, live_nodes, name="restore_execution_envelope") == ()
         for call in (candidate for candidate in live_nodes if isinstance(candidate, ast.Call)):
+            if ast.unparse(call.func) in {"orchestrator.run", "orchestrator.resume"} and not _binding_nodes(
+                function, live_nodes, name="partial"
+            ):
+                # The engine's one check that also knows this process is ending.
+                for keyword in call.keywords:
+                    if (
+                        keyword.arg == "check_coordination_latch"
+                        and ast.unparse(keyword.value) == "partial(self._check_run_may_go_on, run_id, session_operation_lease)"
+                    ):
+                        assert isinstance(keyword.value, ast.Call)
+                        latch = keyword.value.args[0]
+                        assert isinstance(latch, ast.Attribute)
+                        pending.append(members[latch.attr])
+                        admitted.add(id(latch))
             if (
                 isinstance(call.func, ast.Name)
                 and call.func.id == "Orchestrator"
@@ -3728,6 +3742,7 @@ def _caller_lease_escapes(member: _FunctionNode) -> bool:
         "self._record_run_token_usage": 1,
         "self._admit_run_llm_call": 1,
         "self._settle_run_llm_call": 1,
+        "self._check_run_may_go_on": 1,
     }
     keyword_consumers = {
         "self._append_run_event",
@@ -5659,7 +5674,7 @@ def _assert_shutdown_join_graph(method_sources: dict[str, str] | None = None) ->
     # reviewed producer bodies so an inserted return or conditional cannot
     # make a direct-looking edge unreachable without deliberate re-review.
     reviewed_shapes = {
-        "shutdown": "dd521edd9cea565be1bfa2dd235cbd7fee7aff89d46e4b8dea79878c751fa7ae",
+        "shutdown": "1a52ce53b787aa76a710928beea4ddd53841ee25d67d1056a76546d6f381380e",
         "_join_executor_owner": "e585d33cab53810ae0d3ee97aa27c2ae38e4af5e509ae002a121ed9bf6d851d8",
         "_finish_executor_join": "3bd5602d6adcf3a3ee7b4726bd25f708fcd8a96df58b67292370bf6c35d8b9b1",
         "_join_registry_owner": "7dbbfa9300fe6712c96bdd5ff1d2dc87e29a2c61b03598137226a2ce607b70a3",

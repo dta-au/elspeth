@@ -1555,6 +1555,10 @@ class ExecutionServiceImpl:
         self._failed_submission_cleanup_started: set[ExecutionAcquisitionObligation] = set()
         self._shutdown_events: dict[str, threading.Event] = {}
         self._shutdown_events_lock = threading.Lock()
+        # Runs that were live, and that nobody had asked to stop, when this
+        # process was asked to stop: their workers leave them to the next
+        # process. Guarded by ``_shutdown_events_lock``.
+        self._left_to_the_next_process: set[str] = set()
         self._lease_completion_futures: set[Future[None]] = set()
         # Runs whose worker reached the engine and then left them to recovery,
         # by the obligation that still holds their session lease. The worker
@@ -2375,6 +2379,9 @@ class ExecutionServiceImpl:
         registry.seal()
         with self._shutdown_events_lock:
             events = tuple(self._shutdown_events.values())
+            # The same event carries a user's cancel. A run whose event is not
+            # set has had no such request, so its worker is told apart here.
+            self._left_to_the_next_process.update(live for live, event in self._shutdown_events.items() if not event.is_set())
         for event in events:
             event.set()
         for watcher_owner in self._loss_watcher_owners:
@@ -4344,6 +4351,9 @@ class ExecutionServiceImpl:
         bridged_run = _BridgedRun(run_id)
         _BRIDGED_RUN.set(bridged_run)
         try:
+            # A worker that starts after the stop: an ending process refuses
+            # its first session call, which is not a failure of the run.
+            self._refuse_if_left_to_the_next_process(run_id)
             session_operation_lease.guard_external_effect()
             approval_inputs: ApprovalGateInputs | None = None
             if durable_admission and self._settings.workflow_governance == "on":
@@ -4426,9 +4436,10 @@ class ExecutionServiceImpl:
                     prepared_start = True
                     resume_existing = False
                 latest_run = self._call_async(self._session_service.get_run(run_uuid))
-                if latest_run.cancel_requested_at is not None:
+                cancel_requested = latest_run.cancel_requested_at is not None
+                if cancel_requested:
                     shutdown_event.set()
-                if shutdown_event.is_set() and not resume_existing:
+                if (cancel_requested or self._run_is_asked_to_stop(run_id, shutdown_event)) and not resume_existing:
                     self._call_async(
                         self._materialize_durable_cancellation(latest_run, session_operation_lease, effects_may_have_begun=False)
                     )
@@ -4445,7 +4456,7 @@ class ExecutionServiceImpl:
                     raise ChargeableAdmissionRefused(admission_decision)
             # Early shutdown check: if cancel()/shutdown() fired before we
             # start setup, skip the expensive LandscapeDB/plugin/graph work.
-            if shutdown_event.is_set() and not resume_existing:
+            if not resume_existing and self._run_is_asked_to_stop(run_id, shutdown_event):
                 outputs_finalized = self._finalize_output_blobs(
                     run_id,
                     success=False,
@@ -5255,7 +5266,7 @@ class ExecutionServiceImpl:
                         settings=settings,
                         shutdown_event=shutdown_event,
                         pre_effect_guard=session_operation_lease.guard_running_pipeline,
-                        check_coordination_latch=session_operation_lease.guard_running_pipeline,
+                        check_coordination_latch=partial(self._check_run_may_go_on, run_id, session_operation_lease),
                     )
                 else:
                     handed_to_engine = True
@@ -5285,7 +5296,7 @@ class ExecutionServiceImpl:
                             admission_decision=admission_decision,
                         ),
                         run_prompt_inputs=_run_prompt_input_evidence(prompt_snapshots),
-                        check_coordination_latch=session_operation_lease.guard_running_pipeline,
+                        check_coordination_latch=partial(self._check_run_may_go_on, run_id, session_operation_lease),
                         pre_effect_guard=session_operation_lease.guard_running_pipeline,
                         run_start_permit=run_start_permit,
                     )
@@ -5536,6 +5547,18 @@ class ExecutionServiceImpl:
             # blobs, allocate an event sequence, or broadcast stale state.
             # The finally block still retires worker-local resources.
             raise
+
+        except _ProcessStopping:
+            # The process ends, not the run. Record nothing: the run stays
+            # running, its lease is released, and the next process's recovery
+            # pass continues it, or settles a cancel the user asked for.
+            slog.info(
+                "run_left_to_the_next_process",
+                run_id=run_id,
+                handed_to_engine=handed_to_engine,
+                operator_action="none; the next server process continues this run",
+            )
+            return None
 
         except ExecutionEnvelopeRefused as exc:
             _log_failure_before_recording(
@@ -6050,6 +6073,7 @@ class ExecutionServiceImpl:
                 # pop-with-default would mask a broken invariant.
                 if run_id in self._shutdown_events:
                     del self._shutdown_events[run_id]
+                self._left_to_the_next_process.discard(run_id)
             if landscape_db is not None:
                 landscape_db.close()
             if rate_limit_registry is not None:
@@ -6110,6 +6134,33 @@ class ExecutionServiceImpl:
             return
         with self._shutdown_events_lock:
             self._left_to_recovery[obligation] = run_id
+
+    def _refuse_if_left_to_the_next_process(self, run_id: str) -> None:
+        """Stop this worker, not the run, when the process is ending and no user asked the run to stop."""
+        with self._shutdown_events_lock:
+            left = run_id in self._left_to_the_next_process
+        if left:
+            raise _ProcessStopping
+
+    def _run_is_asked_to_stop(self, run_id: str, shutdown_event: threading.Event) -> bool:
+        """Whether this run, not only its process, is asked to stop; a worker whose process alone stops is stopped here.
+
+        ``shutdown`` names the runs it leaves before it sets their events, so a
+        set event is never read as a request to the run when it is not one.
+        """
+        if not shutdown_event.is_set():
+            return False
+        self._refuse_if_left_to_the_next_process(run_id)
+        return True
+
+    def _check_run_may_go_on(self, run_id: str, session_operation_lease: SessionOperationLease) -> None:
+        """The engine's coordination check: this process goes on, and this worker still owns the run.
+
+        The engine asks it before it records a stop, so a run that only its
+        process stops is never recorded as stopped by its user.
+        """
+        self._refuse_if_left_to_the_next_process(run_id)
+        session_operation_lease.guard_running_pipeline()
 
     def _admit_run_llm_call(
         self,
@@ -6330,13 +6381,29 @@ class ExecutionServiceImpl:
         *,
         session_operation_lease: SessionOperationLease,
     ) -> None:
+        """Record and show one progress event; while this process is ending it is dropped instead.
+
+        An ending process takes no more session work. That refusal says nothing
+        about the run, so it must not reach the engine, which would record the
+        run as failed: the rows go on to the engine's next coordination check,
+        and that decides whether the run is left or stopped by its user. The
+        same refusal from a process that is not ending is a failure as before.
+        """
         run_event = self._to_run_event(run_id, progress)
-        broadcast_result = self._persist_and_broadcast_run_event(
-            run_id,
-            run_event,
-            session_operation_lease=session_operation_lease,
-            waits_out_the_store=True,
-        )
+        try:
+            broadcast_result = self._persist_and_broadcast_run_event(
+                run_id,
+                run_event,
+                session_operation_lease=session_operation_lease,
+                waits_out_the_store=True,
+            )
+        except _DRAIN_RECORDING_REFUSALS as refusal:
+            # The process's own flag, not this run's place among the runs that
+            # are left: work is refused before ``shutdown`` names those.
+            if not self.execution_lease_release_registry.recovery.instance_draining.is_set():
+                raise
+            slog.info("run_progress_dropped_during_drain", run_id=run_id, refusal_class=type(refusal).__name__)
+            return
         if broadcast_result.dropped_count > 0:
             assert broadcast_result.drop_reason is not None, "BroadcastResult with drops must carry a drop_reason"
             self._telemetry.progress_broadcast_dropped_total.add(
@@ -6723,6 +6790,10 @@ class _RunStateProbeOutcome:
 
 type _RunPipelineOutcome = Literal["graceful_shutdown_handled"] | None
 _RUN_PIPELINE_GRACEFUL_SHUTDOWN_HANDLED: Literal["graceful_shutdown_handled"] = "graceful_shutdown_handled"
+
+
+class _ProcessStopping(Exception):
+    """This server process is ending while the run is not: its worker lets go of it."""
 
 
 class _RunRecoveryRequired(Exception):
