@@ -285,15 +285,21 @@ class SinkFlushCoordinator:
                         f"created a DIVERT edge in from_plugin_instances()."
                     ) from exc
 
-            # Group tokens by pending_outcome for separate write() calls
-            # (sink_executor.write() takes a single PendingOutcome for all tokens in a batch)
-            # PendingOutcome carries error_hash for QUARANTINED tokens
-            def pending_sort_key(pair: tuple[TokenInfo, PendingOutcome | None]) -> tuple[bool, str, str, str]:
+            # Group tokens by (outcome, path) for separate write() calls: the
+            # counter reconciliation after a write is defined per pair, and the
+            # pairs are a small fixed set. The error reference is NOT part of
+            # the key. It differs per row whenever the message names a line or
+            # a position, and each group becomes one durable sink effect, so
+            # grouping by it made the number of effects grow with the number
+            # of distinct messages. It travels per token instead, like
+            # join_group_id. The sort is stable, so rows keep intake order
+            # within a group.
+            def pending_sort_key(pair: tuple[TokenInfo, PendingOutcome | None]) -> tuple[bool, str, str]:
                 pending = pair[1]
                 if pending is None:
-                    return (True, "", "", "")  # None sorts last
+                    return (True, "", "")  # None sorts last
                 outcome_value = pending.outcome.value if pending.outcome is not None else ""
-                return (False, outcome_value, pending.path.value, pending.error_hash or "")
+                return (False, outcome_value, pending.path.value)
 
             sorted_pairs = sorted(token_outcome_pairs, key=pending_sort_key)
 
@@ -305,6 +311,9 @@ class SinkFlushCoordinator:
                     group_tokens = [token for token, _pending in group_pairs]
                     join_group_id_by_token = {
                         token.token_id: (pending.join_group_id if pending is not None else None) for token, pending in group_pairs
+                    }
+                    error_hash_by_token = {
+                        token.token_id: (pending.error_hash if pending is not None else None) for token, pending in group_pairs
                     }
                     # Every queued token carries a durable PENDING_SINK handoff
                     # (``_route_to_sink`` refuses one without): drain outputs,
@@ -344,6 +353,7 @@ class SinkFlushCoordinator:
                             sink_name=sink_name,
                             pending_outcome=pending_outcome,
                             join_group_id_by_token=join_group_id_by_token,
+                            error_hash_by_token=error_hash_by_token,
                             effect_mode=effect_modes[sink_name],
                             failsink=failsink,
                             failsink_name=failsink_config_name,

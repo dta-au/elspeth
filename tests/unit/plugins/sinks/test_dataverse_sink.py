@@ -657,10 +657,10 @@ class TestFieldMappingAndLookups:
         assert "parentcustomerid@odata.bind" not in payload
         assert "ignored_column" not in payload
 
-    def test_missing_field_raises_key_error(self) -> None:
+    def test_missing_field_is_named(self) -> None:
         sink = self._make_sink()
         row = {"email": "a@b.com"}  # missing "name"
-        with pytest.raises(KeyError, match="name"):
+        with pytest.raises(ValueError, match="mapped field 'name' is missing from the row"):
             sink._map_row(row)
 
 
@@ -1059,37 +1059,37 @@ class TestValueFreeEffectReasons:
         sink.prepare_effect(SinkEffectPrepareRequest(effect_id="a" * 64, effect_input=effect_input, inspection=inspection), ctx)
 
     @patch("elspeth.plugins.sinks.dataverse.create_schema_from_config", return_value=FakeDataverseRowSchema)
-    def test_duplicate_alternate_key_names_ordinals_not_the_key(self, _mock_schema: MagicMock) -> None:
+    def test_a_repeated_alternate_key_names_the_column_not_the_value(self, _mock_schema: MagicMock) -> None:
         sink = inject_write_failure(DataverseSink(_config()))
         key = f"{self._SENTINEL}@example.com"
 
-        with pytest.raises(ValueError, match="unique alternate-key values") as excinfo:
-            self._prepare(sink, ({"email": key, "name": "a"}, {"email": key, "name": "b"}))
+        self._prepare(sink, ({"email": key, "name": "a"}, {"email": key, "name": "b"}))
 
-        assert str(excinfo.value) == (
-            "Dataverse effect members require unique alternate-key values: members 0 and 1 carry the same 'email' value"
+        (refused,) = sink._get_diversions()
+        assert refused.row_index == 1
+        assert refused.reason == (
+            "Dataverse alternate key column 'emailaddress1' has the same value as an earlier row of this write; the row was not sent"
         )
-        assert self._SENTINEL not in str(excinfo.value)
 
     @patch("elspeth.plugins.sinks.dataverse.create_schema_from_config", return_value=FakeDataverseRowSchema)
     def test_non_string_alternate_key_names_the_type_not_the_value(self, _mock_schema: MagicMock) -> None:
         sink = inject_write_failure(DataverseSink(_config()))
 
-        with pytest.raises(ValueError, match="non-string value") as excinfo:
-            self._prepare(sink, ({"email": 918273645, "name": self._SENTINEL},))
+        self._prepare(sink, ({"email": 918273645, "name": self._SENTINEL},))
 
-        assert "(type int)" in str(excinfo.value)
-        assert "918273645" not in str(excinfo.value)
-        assert self._SENTINEL not in str(excinfo.value)
+        (refused,) = sink._get_diversions()
+        assert refused.reason == (
+            "alternate_key field 'email' has a non-string value (type int) — cannot construct PATCH URL for entity 'contacts'"
+        )
 
     @patch("elspeth.plugins.sinks.dataverse.create_schema_from_config", return_value=FakeDataverseRowSchema)
     def test_blank_alternate_key_is_stated_without_echoing_it(self, _mock_schema: MagicMock) -> None:
         sink = inject_write_failure(DataverseSink(_config()))
 
-        with pytest.raises(ValueError) as excinfo:
-            self._prepare(sink, ({"email": " \t ", "name": self._SENTINEL},))
+        self._prepare(sink, ({"email": " \t ", "name": self._SENTINEL},))
 
-        assert str(excinfo.value) == (
+        (refused,) = sink._get_diversions()
+        assert refused.reason == (
             "alternate_key field 'email' is empty or whitespace-only — cannot construct PATCH URL for entity 'contacts'"
         )
 
@@ -1104,8 +1104,25 @@ class TestValueFreeEffectReasons:
             )
         )
 
-        with pytest.raises(ValueError, match="not a valid record reference") as excinfo:
-            self._prepare(sink, ({"email": "a", "account_id": f"{self._SENTINEL}/../x"},))
+        self._prepare(sink, ({"email": "a", "account_id": f"{self._SENTINEL}/../x"},))
 
-        assert "lookup field 'account_id' (type str)" in str(excinfo.value)
-        assert self._SENTINEL not in str(excinfo.value)
+        (refused,) = sink._get_diversions()
+        assert "lookup field 'account_id' (type str) is not a valid record reference" in refused.reason
+        assert self._SENTINEL not in refused.reason
+
+    @pytest.mark.parametrize(
+        ("row", "reason"),
+        [
+            ({"name": "a"}, "alternate_key field 'email' is missing from the row"),
+            ({"email": "a@example.com"}, "mapped field 'name' is missing from the row"),
+        ],
+    )
+    @patch("elspeth.plugins.sinks.dataverse.create_schema_from_config", return_value=FakeDataverseRowSchema)
+    def test_a_row_without_a_mapped_field_is_refused_by_the_name_of_the_field(
+        self, _mock_schema: MagicMock, row: dict[str, object], reason: str
+    ) -> None:
+        sink = inject_write_failure(DataverseSink(_config()))
+
+        self._prepare(sink, (row, {"email": "b@example.com", "name": "b"}))
+
+        assert [(refused.row_index, refused.reason) for refused in sink._get_diversions()] == [(0, reason)]

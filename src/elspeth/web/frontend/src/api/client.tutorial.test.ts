@@ -7,6 +7,8 @@ import {
   runTutorialPipeline,
   sendTutorialAbandonBeacon,
 } from "./client";
+import { useAuthStore } from "@/stores/authStore";
+import { signThisPageIn } from "@/test/signedInPage";
 
 describe("api/client tutorial helpers", () => {
   let fetchSpy: ReturnType<typeof vi.spyOn>;
@@ -84,7 +86,7 @@ describe("api/client tutorial helpers", () => {
   });
 
   it("sends the abandon beacon as an authenticated keepalive POST", () => {
-    localStorage.setItem("auth_token", "beacon-token");
+    signThisPageIn("beacon-token");
     try {
       fetchSpy.mockResolvedValueOnce(new Response(null, { status: 204 }));
 
@@ -102,6 +104,7 @@ describe("api/client tutorial helpers", () => {
       );
     } finally {
       localStorage.removeItem("auth_token");
+      useAuthStore.setState({ token: null });
     }
   });
 

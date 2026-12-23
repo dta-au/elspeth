@@ -90,7 +90,8 @@ three consequences worth understanding before you register anything.
    server-side and discarded. What the browser receives is a single-use handoff
    code delivered in the URL *fragment* — which browsers do not transmit, so it
    does not appear in load-balancer or web-server access logs — and it exchanges
-   that for ELSPETH's own session token.
+   that for ELSPETH's own session token. The exchange also needs a cookie that
+   the callback set, so a sign-in completes in the browser that started it.
 3. **A public client would leave the deployment unable to authenticate
    anyone.** `sso_client_secret` is required by every profile, so a client
    registered without a secret cannot be configured here at all.
@@ -672,7 +673,7 @@ These are settings-load refusals. The message names the setting.
 | `This account is awaiting approval` | Expected on a first login. The identity is pending until an administrator **activates** it, through the admin API. That is the design, not a fault. If this is the first person on a new deployment and there is no administrator yet to activate them, see [Admitting the first person](#admitting-the-first-person) — that is the step, and it is the one most often missed. |
 | `This account has been disabled` | The person authenticated; the identity is disabled here. Either an administrator disabled it, or ELSPETH did over a rebound — see the `This account needs an administrator's attention` row, whose later sign-in attempts arrive as this message. |
 | `This account needs an administrator's attention before you can sign in` | The email address behind this provider subject is not the one first seen for it. ELSPETH refuses the login and disables the identity itself, recording the reason as `rebound` and no disabling administrator; the refusal deliberately names neither address. An administrator re-enabling a rebound-disabled identity rebases the baseline to the new address. The last active human administrator is the one exception: that identity is refused the login but is *not* disabled, so the deployment is not locked out. |
-| `This sign-in link has already been used or has expired` | The handoff code is single-use and short-lived. Start the login again. |
+| `This sign-in link has already been used or has expired` | The handoff code is single-use and short-lived, and it completes in the browser that started the sign-in, which must accept cookies from ELSPETH. Start the login again. |
 | `Entra ID token was issued by a different tenant`, or `is missing the required claim 'tid'` | The sign-in came from a directory other than `entra_tenant_id`. |
 | `Google ID token is missing the required claim 'hd'` | A personal Google account, which carries no hosted domain. Only Workspace accounts in the configured domain can sign in. |
 | `Google ID token is from a different hosted domain` | A Workspace account in a domain other than `google_hosted_domain`. |

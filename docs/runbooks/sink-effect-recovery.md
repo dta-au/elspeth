@@ -173,6 +173,12 @@ claim must share the target transaction. Missing ledger DDL, insufficient
 permissions, or a transaction boundary that cannot prove the effect ID is a
 preflight failure; it is not a reason to fall back to legacy writes.
 
+A row with a field the target table has no column for is refused whole: none of
+its values are written. It is recorded with a reason that names the fields and
+follows the output's `on_write_failure`; the other rows are written. A field
+declared in the output's schema that the table does not have is a configuration
+error: it stops the write, and no row is refused for it.
+
 ### Dataverse
 
 This adapter reconciles durable member sub-effects. Recovery is per member;
@@ -186,12 +192,24 @@ write. After any recorded write attempt, a differing record remains `UNKNOWN`
 until resolved.
 
 A reconcile verdict already recorded as `UNKNOWN` is kept when the same run is
-resumed, including one recorded by an earlier release; resuming does not
-write. Start a new run of the pipeline to perform the upsert.
+resumed; resuming does not write. Start a new run of the pipeline to perform
+the upsert.
 
-Rows that share an alternate key within one batch are refused before any
-write. Rows that share an alternate key in different batches of one run are
-written in order, each write is recorded, and the last row's values remain.
+A row whose alternate key is missing, empty or not text, that lacks a mapped
+field, or whose lookup value is not a record reference is refused before any
+request. The reason names the field and never the value.
+
+When rows of one write share an alternate key, the first row is sent and each
+later one is refused before any request. A refused row is recorded with its
+reason and follows the output's `on_write_failure`, like any other refused row;
+the run continues. Keys are the text values of the row's key field and are
+compared exactly, without any case folding: two values that differ only in case
+are two keys here, and if the table treats them as one record the later row
+replaces the earlier one. The first row in the write's recorded order is always
+the one sent, so a resumed run refuses the same rows. If Dataverse then
+rejects the first row, the later ones stay refused. Rows that share an
+alternate key in two separate writes are written in order, each write is
+recorded, and the last row's values remain.
 
 ### Audit exports
 

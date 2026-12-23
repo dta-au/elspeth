@@ -367,6 +367,22 @@ describe("App banner roles", () => {
   });
 
   it.each([
+    ["verified", () => Promise.resolve({ status: "verified" as const }), "status", /The email address is verified\. You are still signed in as test-operator\./],
+    ["refused", () => Promise.reject({ status: 401, detail: "expired" }), "alert", /could not verify an email address\..* You are still signed in as test-operator\./],
+  ])("says that an emailed verification link was %s and who is still signed in", async (_name, answer, role, message) => {
+    const verify = vi.spyOn(api, "verifyEmail").mockImplementation(answer);
+    window.history.replaceState(null, "", "/?verify_token=emailed");
+    render(<App />);
+
+    const notice = (await screen.findByText(message)).closest(`[role="${role}"]`) as HTMLElement;
+    expect(notice).not.toBeNull();
+    expect(verify).toHaveBeenCalledExactlyOnceWith("emailed");
+    await userEvent.click(within(notice).getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByText(message)).not.toBeInTheDocument();
+    expect(useAuthStore.getState().token).toBe("test-token");
+  });
+
+  it.each([
     { name: "earlier-release refusal", code: "session_conversation_earlier_release", blocked: true },
     { name: "another conflict with identical prose", code: "other_conflict", blocked: false },
   ])("shows the right session load notice for $name", async ({ code, blocked }) => {

@@ -99,6 +99,7 @@ def test_finalization_members_are_rebuilt_only_when_recovery_rebinds_the_ordinal
                 pending_outcome=pending,
                 effect_mode="write",
                 join_group_id_by_token={t.token_id: None for t in tokens[:2]},
+                error_hash_by_token={t.token_id: pending.error_hash for t in tokens[:2]},
             )
         finally:
             fresh.disable()
@@ -122,6 +123,7 @@ def test_finalization_members_are_rebuilt_only_when_recovery_rebinds_the_ordinal
                 pending_outcome=pending,
                 effect_mode="write",
                 join_group_id_by_token={t.token_id: None for t in tokens[2:]},
+                error_hash_by_token={t.token_id: pending.error_hash for t in tokens[2:]},
             )
 
         # Recover the union batch: caller ordinals 0-3, the open second effect's
@@ -142,6 +144,7 @@ def test_finalization_members_are_rebuilt_only_when_recovery_rebinds_the_ordinal
                 effect_mode="write",
                 on_token_written=lambda token: None,
                 join_group_id_by_token={t.token_id: None for t in tokens},
+                error_hash_by_token={t.token_id: pending.error_hash for t in tokens},
             )
         finally:
             recovered.disable()
@@ -216,6 +219,7 @@ def test_multi_effect_redrive_rebinds_finalization_ordinals_and_copies_nothing_e
                 failsink_effect_mode="write",
                 failsink_edge_id=edge_id,
                 join_group_id_by_token={t.token_id: None for t in batch},
+                error_hash_by_token={t.token_id: None for t in batch},
             )
 
         profiler = cProfile.Profile()

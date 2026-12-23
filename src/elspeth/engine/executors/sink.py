@@ -888,6 +888,34 @@ class SinkExecutor:
             states.append((token, state))
         return states, durable_token_ids
 
+    @staticmethod
+    def _member_error_hashes(
+        *,
+        tokens: list[TokenInfo],
+        pending_outcome: PendingOutcome,
+        error_hash_by_token: Mapping[str, str | None],
+        sink_name: str,
+    ) -> dict[str, str | None]:
+        """Return each token's own error reference, checked against the batch's outcome and path."""
+        token_ids = [token.token_id for token in tokens]
+        if len(error_hash_by_token) != len(token_ids) or set(error_hash_by_token) != set(token_ids):
+            raise OrchestrationInvariantError(f"Sink '{sink_name}' received error references that do not name exactly the batch's tokens.")
+        member_error_hashes: dict[str, str | None] = {}
+        checked: set[str | None] = {pending_outcome.error_hash}
+        for token_id in token_ids:
+            member_error_hash = error_hash_by_token[token_id]
+            if member_error_hash not in checked:
+                # Same pair/error-reference rules as the queued outcome.
+                try:
+                    replace(pending_outcome, error_hash=member_error_hash)
+                except ValueError as exc:
+                    raise OrchestrationInvariantError(
+                        f"Sink '{sink_name}' received an error reference that its outcome and path do not allow."
+                    ) from exc
+                checked.add(member_error_hash)
+            member_error_hashes[token_id] = member_error_hash
+        return member_error_hashes
+
     def _write_primary_effect(
         self,
         *,
@@ -901,13 +929,27 @@ class SinkExecutor:
         sink_name: str,
         sink_node_id: str,
         join_group_id_by_token: Mapping[str, str | None],
+        error_hash_by_token: Mapping[str, str | None],
         ctx: PluginContext,
     ) -> _EffectPrimaryWrite:
-        """Publish one primary batch through the durable effect coordinator."""
+        """Publish one primary batch through the durable effect coordinator.
+
+        ``pending_outcome`` supplies the batch's common outcome and path.
+        Each member's error reference comes from ``error_hash_by_token``, so
+        rows with different errors share one effect and keep their own
+        reference in the member identity, the routing context and the
+        finalization record.
+        """
         if self._factory is None:
             raise OrchestrationInvariantError("effect-capable sink execution requires the owning RecorderFactory")
         if pending_outcome.outcome is None:
             raise OrchestrationInvariantError("buffered outcomes cannot cross the sink-effect publication boundary")
+        member_error_hashes = self._member_error_hashes(
+            tokens=tokens,
+            pending_outcome=pending_outcome,
+            error_hash_by_token=error_hash_by_token,
+            sink_name=sink_name,
+        )
 
         row_contracts = [token.row_data.contract for token in tokens]
         try:
@@ -943,16 +985,7 @@ class SinkExecutor:
             )
             raise
 
-        pending_identity = {
-            "error_hash": pending_outcome.error_hash,
-            "outcome": pending_outcome.outcome.value,
-            "path": pending_outcome.path.value,
-        }
-        routing_context = (
-            SinkEffectRoutingContext(outcome=pending_outcome.outcome, path=pending_outcome.path, error_hash=pending_outcome.error_hash)
-            if isinstance(sink, SinkEffectAuditContextCapability) and sink.requires_audit_context
-            else None
-        )
+        requires_audit_context = isinstance(sink, SinkEffectAuditContextCapability) and sink.requires_audit_context
         canonical_rows: list[dict[str, object]] = []
         for row in rows:
             normalized = canonical_json_loads(pipeline_canonical_json(row))
@@ -961,7 +994,12 @@ class SinkExecutor:
             canonical_rows.append(normalized)
         candidates_list = []
         for token, row in zip(tokens, canonical_rows, strict=True):
-            member_context = routing_context
+            member_error_hash = member_error_hashes[token.token_id]
+            member_context = (
+                SinkEffectRoutingContext(outcome=pending_outcome.outcome, path=pending_outcome.path, error_hash=member_error_hash)
+                if requires_audit_context
+                else None
+            )
             if isinstance(sink, SinkEffectAuditContextCapability) and sink.requires_error_reason:
                 from elspeth.engine.executors.sink_error_reason import resolve_sink_error_reason
 
@@ -978,7 +1016,7 @@ class SinkExecutor:
                         sink_name=sink_name,
                         outcome=pending_outcome.outcome,
                         path=pending_outcome.path,
-                        error_hash=pending_outcome.error_hash,
+                        error_hash=member_error_hash,
                     ),
                 )
             if isinstance(sink, SinkEffectAuditContextCapability) and sink.requires_disposition_reason:
@@ -997,7 +1035,7 @@ class SinkExecutor:
                         sink_name=sink_name,
                         outcome=pending_outcome.outcome,
                         path=pending_outcome.path,
-                        error_hash=pending_outcome.error_hash,
+                        error_hash=member_error_hash,
                         row=row,
                     ),
                 )
@@ -1005,7 +1043,15 @@ class SinkExecutor:
                 SinkEffectMemberCandidate(
                     token_id=token.token_id,
                     row=row,
-                    pending_identity=member_context.pending_identity() if member_context is not None else pending_identity,
+                    pending_identity=(
+                        member_context.pending_identity()
+                        if member_context is not None
+                        else {
+                            "error_hash": member_error_hash,
+                            "outcome": pending_outcome.outcome.value,
+                            "path": pending_outcome.path.value,
+                        }
+                    ),
                     routing_context=member_context,
                 )
             )
@@ -1045,7 +1091,7 @@ class SinkExecutor:
                 path=pending_outcome.path,
                 sink_name=sink_name,
                 join_group_id=(join_group_id_by_token[member.token_id] if pending_outcome.path is TerminalPath.COALESCED else None),
-                error_hash=pending_outcome.error_hash,
+                error_hash=member_error_hashes[member.token_id],
             )
             for member in members
         )
@@ -1163,6 +1209,9 @@ class SinkExecutor:
             if effect is None:
                 raise AuditIntegrityError("durable effect partition references a missing effect")
             plan = SinkEffectCoordinator._load_plan(effect)
+            # The caller may hold only some rows of a finished effect, so the plan
+            # is held to the effect's own members and not to this batch.
+            SinkEffectCoordinator._require_plan_members(plan, len(self._execution.sink_effects.get_members(effect_id)))
             plan_evidence = deep_thaw(plan.safe_evidence)
             if type(plan_evidence) is not dict:
                 raise AuditIntegrityError("durable effect plan evidence must be an object")
@@ -1193,7 +1242,10 @@ class SinkExecutor:
                 else:
                     attempt_attribution = []
                 merge_attribution(effect_id, attempt_attribution)
-        if returned_by_ordinal and set(returned_by_ordinal) != {ordinal for _effect_id, ordinal in diverted_keys}:
+        # The live log holds what this process refused. After a cut, rows that an
+        # earlier process refused are known from durable attribution alone; the
+        # next check requires that attribution for every one of them.
+        if not {(effect_ids[0], ordinal) for ordinal in returned_by_ordinal} <= diverted_keys:
             raise AuditIntegrityError("effect result diversion evidence does not match the durable member partition")
         # A finished effect can also have refused rows whose end was recorded
         # before a cut; those are not asked for again.
@@ -1773,6 +1825,7 @@ class SinkExecutor:
         sink_name: str,
         pending_outcome: PendingOutcome | None,
         join_group_id_by_token: Mapping[str, str | None],
+        error_hash_by_token: Mapping[str, str | None],
         effect_mode: str | None = None,
         failsink: SinkProtocol | None = None,
         failsink_name: str | None = None,
@@ -1811,6 +1864,10 @@ class SinkExecutor:
                     TokenInfo, so this map is the only source for the COALESCED
                     finalization member's join_group_id. Callers pass an
                     all-None map for non-coalesce lanes.
+            error_hash_by_token: Per-token error reference. The rows of one batch
+                    share an outcome and path but can have failed for different
+                    reasons, so the map names exactly the batch's tokens. A
+                    missing or extra token is refused.
             effect_mode: Validated sink-effect mode. Required for non-empty batches.
             failsink: Resolved failsink instance (or None for discard mode)
             failsink_name: Config-level name of the failsink (for outcome recording)
@@ -1881,6 +1938,7 @@ class SinkExecutor:
             sink_name=sink_name,
             sink_node_id=sink_node_id,
             join_group_id_by_token=join_group_id_by_token,
+            error_hash_by_token=error_hash_by_token,
             ctx=primary_ctx,
         )
         diversions = effect_write.diversions

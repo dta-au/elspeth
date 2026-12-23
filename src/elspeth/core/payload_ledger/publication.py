@@ -48,7 +48,7 @@ from elspeth.core.landscape.schema import payload_publications_table as publicat
 from elspeth.core.landscape.schema import payload_retirements_table as retirements
 from elspeth.core.landscape.schema import payload_topology_table as topology
 from elspeth.core.payload_ledger.admission import RunAdmissionResult
-from elspeth.core.payload_ledger.attempts import require_seal_on
+from elspeth.core.payload_ledger.attempts import require_seals_on
 from elspeth.core.payload_ledger.authority import require_authority_on
 from elspeth.core.payload_ledger.binding import recheck_payload_binding
 
@@ -57,6 +57,7 @@ PUBLICATION_RECEIPT_PAGE_SIZE = 100
 # Even when the driver's default is higher, an individual SQLite connection
 # can have the traditional 999-variable limit. Each obligation binds all columns.
 _OBLIGATION_BATCH = min(_PAGE, 999 // len(obligations.c))
+_PUBLICATION_BATCH = min(_PAGE, 999 // len(publications.c))
 
 
 class PayloadPublicationDiscrepancy(PayloadPublicationError):
@@ -210,6 +211,25 @@ def prepare_receipt(
         tuple(sorted(associations, key=lambda a: (a.field_name, a.sha256))),
         source_load,
     )
+
+
+def require_derived_receipt(
+    receipt: PublicationReceipt, binding: PayloadBinding, authority: PayloadAuthority, seals: tuple[SealedAttempt, ...]
+) -> None:
+    """The receipt must be exactly the one its own identity, associations and seals give under this authority."""
+    derived = prepare_receipt(
+        binding,
+        authority,
+        publication_id=receipt.publication_id,
+        operation_id=receipt.operation_id,
+        owner_table=receipt.owner_table,
+        owner_key=receipt.owner_key,
+        seals=seals,
+        associations=receipt.associations,
+        source_load=receipt.source_load,
+    )
+    if derived != receipt:
+        raise PayloadPublicationError("Unexpected RUN publication receipt")
 
 
 class _ObligationRow(TypedDict):
@@ -548,76 +568,94 @@ def require_prior_publication_on(conn: Connection, receipt: PublicationReceipt) 
     criticality, digest incarnations and source declaration independently.
     This comparison grants no authority. The caller checks fresh seals first.
     """
+    require_prior_publication_page_on(conn, (receipt,))
+
+
+def require_prior_publication_page_on(conn: Connection, receipts: tuple[PublicationReceipt, ...]) -> None:
+    """Confirm a bounded page of previous publications, each against its own members."""
     members = obligations.c
-    original = conn.execute(
-        select(members.sha256, members.attempt_id)
-        .where(members.publication_id == receipt.publication_id)
-        .order_by(members.sha256)
-        .limit(len(receipt.obligations) + 1)
-    ).all()
-    if [row.sha256 for row in original] != [member.sha256 for member in receipt.obligations]:
+    original: dict[str, dict[str, str]] = {receipt.publication_id: {} for receipt in receipts}
+    for row in conn.execute(
+        select(members.publication_id, members.sha256, members.attempt_id)
+        .where(members.publication_id.in_(tuple(original)))
+        .limit(sum(len(receipt.obligations) for receipt in receipts) + 1)
+    ):
+        original[row.publication_id][row.sha256] = row.attempt_id
+    if any(original[receipt.publication_id].keys() != {member.sha256 for member in receipt.obligations} for receipt in receipts):
         raise PayloadPublicationDiscrepancy("Payload members differ from the prior publication")
-    prior = replace(
-        receipt,
-        obligations=tuple(replace(member, attempt_id=row.attempt_id) for member, row in zip(receipt.obligations, original, strict=True)),
+    prior = tuple(
+        replace(
+            receipt,
+            obligations=tuple(
+                replace(member, attempt_id=original[receipt.publication_id][member.sha256]) for member in receipt.obligations
+            ),
+        )
+        for receipt in receipts
     )
-    if not matches_publication_on(conn, prior):
+    if not matches_publication_page_on(conn, prior):
         raise PayloadPublicationDiscrepancy("Payload does not match the prior publication")
 
 
-def _write_on(conn: Connection, receipt: PublicationReceipt, now: datetime) -> None:
-    holder = receipt.holder
-    rows = _project(receipt)
-    header = (
-        conn.execute(
-            publications.insert()
-            .values(
-                publication_id=receipt.publication_id,
-                namespace=receipt.namespace,
-                kind=holder.kind,
-                holder_id=holder.holder_id,
-                generation=holder.generation,
-                operation_id=receipt.operation_id,
-                owner_table=receipt.owner_table,
-                owner_key=receipt.owner_key,
-                manifest_hash=receipt.manifest_hash,
-                member_count=len(rows.members),
-                published_at=now,
-            )
-            .returning(publications)
-        )
-        .mappings()
-        .one_or_none()
-    )
+def _write_on(conn: Connection, receipts: Sequence[PublicationReceipt], now: datetime) -> None:
+    """Insert a page of distinct publications. Every stored row is compared with the receipt it came from."""
+    projected = [_project(receipt) for receipt in receipts]
     # SQLite returns stored UTC timestamps without a timezone.
     stamp = now.replace(tzinfo=None) if conn.dialect.name == "sqlite" else now
-    if header is None or not _same_header(header, receipt) or header["published_at"] != stamp:
-        raise PayloadPublicationError("Expected one exact payload publication")
-    for member_page in batched(rows.members, _OBLIGATION_BATCH, strict=False):
+    for page in batched(zip(receipts, projected, strict=True), _PUBLICATION_BATCH, strict=False):
+        headers = {
+            header["publication_id"]: header
+            for header in conn.execute(
+                publications.insert().returning(publications),
+                [
+                    {
+                        "publication_id": receipt.publication_id,
+                        "namespace": receipt.namespace,
+                        "kind": receipt.holder.kind,
+                        "holder_id": receipt.holder.holder_id,
+                        "generation": receipt.holder.generation,
+                        "operation_id": receipt.operation_id,
+                        "owner_table": receipt.owner_table,
+                        "owner_key": receipt.owner_key,
+                        "manifest_hash": receipt.manifest_hash,
+                        "member_count": len(rows.members),
+                        "published_at": now,
+                    }
+                    for receipt, rows in page
+                ],
+            ).mappings()
+        }
+        if len(headers) != len(page):
+            raise PayloadPublicationError("Expected one exact payload publication")
+        for receipt, _ in page:
+            header = headers.get(receipt.publication_id)
+            if header is None or not _same_header(header, receipt) or header["published_at"] != stamp:
+                raise PayloadPublicationError("Expected one exact payload publication")
+    for member_page in batched((member for rows in projected for member in rows.members), _OBLIGATION_BATCH, strict=False):
         admitted = conn.execute(obligations.insert().returning(obligations), list(member_page)).mappings().all()
         if not _same_rows(admitted, member_page):
             raise PayloadPublicationError("Incomplete payload obligation evidence")
-    for field_page in batched(rows.fields, _PAGE, strict=False):
+    for field_page in batched((field for rows in projected for field in rows.fields), _PAGE, strict=False):
         associated = conn.execute(columns.insert().returning(columns), list(field_page)).mappings().all()
         if not _same_rows(associated, field_page):
             raise PayloadPublicationError("Incomplete payload association evidence")
-    declared = conn.execute(declarations.insert().returning(declarations), rows.declaration).mappings().all()
-    if not _same_rows(declared, [rows.declaration]):
-        raise PayloadPublicationError("Incomplete payload declaration evidence")
-    if rows.links:
-        # Check older independent witnesses before adding this operation's
-        # provenance. A new publication must never paper over a missing pair.
-        _connect_on(conn, receipt.namespace, rows.pairs)
-        linked = conn.execute(edges.insert().returning(edges), rows.links).mappings().all()
-        if not _same_rows(linked, rows.links):
-            raise PayloadPublicationError("Incomplete payload edge evidence")
+    for declaration_page in batched((rows.declaration for rows in projected), _PAGE, strict=False):
+        declared = conn.execute(declarations.insert().returning(declarations), list(declaration_page)).mappings().all()
+        if not _same_rows(declared, declaration_page):
+            raise PayloadPublicationError("Incomplete payload declaration evidence")
+    for receipt, rows in zip(receipts, projected, strict=True):
+        if rows.links:
+            # Check older independent witnesses before adding this operation's
+            # provenance. A new publication must never paper over a missing pair.
+            _connect_on(conn, receipt.namespace, rows.pairs)
+            linked = conn.execute(edges.insert().returning(edges), rows.links).mappings().all()
+            if not _same_rows(linked, rows.links):
+                raise PayloadPublicationError("Incomplete payload edge evidence")
 
 
-def _require_active_on(conn: Connection, receipt: PublicationReceipt, now: datetime) -> None:
-    holder = receipt.holder
+def _require_active_on(conn: Connection, namespace: str, holder: HolderKey, now: datetime) -> None:
     owner = holders.c
     active = (
-        owner.namespace == receipt.namespace,
+        owner.namespace == namespace,
         owner.kind == holder.kind,
         owner.holder_id == holder.holder_id,
         owner.generation == holder.generation,
@@ -659,41 +697,56 @@ def _publish_on(
     conn: Connection,
     binding: PayloadBinding,
     authority: PayloadAuthority,
-    receipt: PublicationReceipt,
-    seals: tuple[SealedAttempt, ...],
+    page: Sequence[tuple[PublicationReceipt, tuple[SealedAttempt, ...]]],
     *,
     admission: RunAdmissionResult | None,
-) -> PublicationReceipt:
+) -> None:
+    """Publish a page of distinct operations of one holder. Each keeps its own publication and evidence."""
+    receipts = {receipt.publication_id: receipt for receipt, _ in page}
+    operations = {receipt.operation_id: receipt for receipt in receipts.values()}
+    holder = authority.holder
+    if (
+        not 1 <= len(page) <= PUBLICATION_RECEIPT_PAGE_SIZE
+        or len(operations) != len(page)
+        or (len(page) > 1 and holder.kind is not PayloadHolderKind.RUN)
+        or any(receipt.holder != holder for receipt in receipts.values())
+    ):
+        raise PayloadPublicationError("Expected a bounded page of distinct publications")
+    seals = tuple({seal.attempt_id: seal for _, held in page for seal in held}.values())
     if admission is not None:
         admission.require_staging_on(conn, binding, authority, seals)
     if seals:
         # Exact coverage includes every field and both endpoints. The seal
         # check locks the active incarnations and checks freeze and issuance
         # in bounded batches while retaining the namespace lock.
-        for seal in seals:
-            now = require_seal_on(conn, binding, seal)
+        now = require_seals_on(conn, binding, authority, seals)
     else:
         now = require_authority_on(conn, binding, authority)
     if admission is None:
-        _require_active_on(conn, receipt, now)
-    holder = receipt.holder
+        _require_active_on(conn, binding.namespace, holder, now)
     request = and_(
         publications.c.kind == holder.kind,
         publications.c.holder_id == holder.holder_id,
         publications.c.generation == holder.generation,
     )
     if holder.kind is PayloadHolderKind.RUN:
-        request = and_(request, publications.c.operation_id == receipt.operation_id)
-    existing = conn.scalars(
-        select(publications.c.publication_id).where(or_(request, publications.c.publication_id == receipt.publication_id))
-    ).all()
-    if existing:
-        if existing != [receipt.publication_id] or not matches_publication_on(conn, receipt):
+        request = and_(request, publications.c.operation_id.in_(tuple(operations)))
+    prior: dict[str, PublicationReceipt] = {}
+    for identity, operation in conn.execute(
+        select(publications.c.publication_id, publications.c.operation_id).where(
+            or_(request, publications.c.publication_id.in_(tuple(receipts)))
+        )
+    ):
+        # The row must be the same publication of the same operation. A share has only one publication.
+        if identity not in receipts or receipts[identity].operation_id != operation:
             raise PayloadPublicationDiscrepancy("Conflicting publication identity or prior evidence")
-        return receipt
-    with conn.begin_nested():
-        _write_on(conn, receipt, now)
-    return receipt
+        prior[identity] = receipts[identity]
+    if prior and not matches_publication_page_on(conn, tuple(prior.values())):
+        raise PayloadPublicationDiscrepancy("Conflicting publication identity or prior evidence")
+    fresh = [receipt for identity, receipt in receipts.items() if identity not in prior]
+    if fresh:
+        with conn.begin_nested():
+            _write_on(conn, fresh, now)
 
 
 def publish_on(
@@ -724,7 +777,20 @@ def publish_on(
     )
     if expected_receipt is not None and receipt != expected_receipt:
         raise PayloadPublicationError("Unexpected RUN publication receipt")
-    return _publish_on(conn, binding, authority, receipt, seals, admission=None)
+    _publish_on(conn, binding, authority, ((receipt, seals),), admission=None)
+    return receipt
+
+
+def publish_page_on(
+    conn: Connection,
+    binding: PayloadBinding,
+    authority: PayloadAuthority,
+    page: Sequence[tuple[PublicationReceipt, tuple[SealedAttempt, ...]]],
+) -> None:
+    """Publish a bounded page of one active RUN's operations beside their owning DML, with the checks of :func:`publish_on`."""
+    for receipt, seals in page:
+        require_derived_receipt(receipt, binding, authority, seals)
+    _publish_on(conn, binding, authority, page, admission=None)
 
 
 def publish_staging_on(
@@ -755,7 +821,8 @@ def publish_staging_on(
         associations=associations,
         source_load=source_load,
     )
-    return _publish_on(conn, binding, authority, receipt, seals, admission=admission)
+    _publish_on(conn, binding, authority, ((receipt, seals),), admission=admission)
+    return receipt
 
 
 def _witnesses_on(

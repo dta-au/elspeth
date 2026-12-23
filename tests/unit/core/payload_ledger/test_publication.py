@@ -48,8 +48,10 @@ from elspeth.core.payload_ledger.publication import (
     SourceLoadDeclaration,
     matches_publication_on,
     neighbors_on,
+    prepare_receipt,
     provenance_on,
     publish_on,
+    publish_page_on,
     publish_staging_on,
 )
 from tests.fixtures.landscape import record_statement_binds
@@ -142,6 +144,36 @@ def _active_writer(ledger_db: LandscapeDB, tmp_path: Path, run_id: str) -> _Writ
     with fenced_leader_transaction(ledger_db.engine, token=token, window_seconds=80, verb="publish") as conn:
         active = resolve_run_authority_on(conn, admission.binding, token=token)
     return _Writer(ledger_db, admission.binding, active)
+
+
+def _freeze(conn: Connection, writer: _Writer, digest: str) -> None:
+    now = read_landscape_decision_time(conn)
+    conn.execute(
+        work.insert().values(
+            work_id="freeze",
+            namespace=writer.binding.namespace,
+            kind="PURGE",
+            seed_sha256=digest,
+            seed_incarnation=1,
+            revision=1,
+            topology_revision=0,
+            state="FROZEN",
+            planner_id="planner",
+            created_at=now,
+            cutoff=now,
+            member_count=1,
+        )
+    )
+    conn.execute(
+        members.insert().values(
+            work_id="freeze",
+            namespace=writer.binding.namespace,
+            sha256=digest,
+            incarnation=1,
+            state="FROZEN",
+            discovery_ordinal=0,
+        )
+    )
 
 
 class PublicationCases:
@@ -556,33 +588,7 @@ class PublicationCases:
         seals = (writer.seal(CHILD, METADATA, INPUT),)
         separate = (writer.seal(INPUT),)
         with writer.transaction() as conn:
-            now = read_landscape_decision_time(conn)
-            conn.execute(
-                work.insert().values(
-                    work_id="freeze",
-                    namespace=writer.binding.namespace,
-                    kind="PURGE",
-                    seed_sha256=METADATA,
-                    seed_incarnation=1,
-                    revision=1,
-                    topology_revision=0,
-                    state="FROZEN",
-                    planner_id="planner",
-                    created_at=now,
-                    cutoff=now,
-                    member_count=1,
-                )
-            )
-            conn.execute(
-                members.insert().values(
-                    work_id="freeze",
-                    namespace=writer.binding.namespace,
-                    sha256=METADATA,
-                    incarnation=1,
-                    state="FROZEN",
-                    discovery_ordinal=0,
-                )
-            )
+            _freeze(conn, writer, METADATA)
         with writer.transaction() as conn:
             with pytest.raises(PayloadProtectionError):
                 writer.publish(conn, seals, _source_fields(), source=SourceLoadDeclaration(METADATA, CHILD, INPUT))
@@ -700,6 +706,84 @@ class PublicationCases:
             assert conn.scalars(select(topology.c.revision)).all() == [1]
             original_edge = "due" if retired == METADATA else None
             assert set(conn.execute(select(edges.c.publication_id, edges.c.retirement_id))) == {("publish", original_edge), ("again", None)}
+
+    @pytest.mark.parametrize("fault", ["stale-seal", "unknown-attempt", "frozen", "operation-taken", "prior-incomplete"])
+    def test_one_wrong_record_of_a_page_is_refused_like_a_single_publication(self, writer: _Writer, fault: str) -> None:
+        digests = tuple(f"{number:064x}" for number in range(100))
+        seals = tuple(writer.seal(digest) for digest in digests)
+
+        def entry(index: int, seal: SealedAttempt) -> tuple[PublicationReceipt, tuple[SealedAttempt, ...]]:
+            receipt = prepare_receipt(
+                writer.binding,
+                writer.authority,
+                publication_id=f"publication-{index}",
+                operation_id=f"operation-{index}",
+                owner_table="rows",
+                owner_key=str(index),
+                seals=(seal,),
+                associations=(PayloadAssociation("data", digests[index], False),),
+                source_load=None,
+            )
+            return receipt, (seal,)
+
+        whole = tuple(entry(index, seal) for index, seal in enumerate(seals))
+        for position in (0, 49, 99):
+            with pytest.raises(RuntimeError, match="undo"), writer.transaction() as conn:
+                receipt, held = whole[position]
+                if fault == "stale-seal":
+                    receipt, held = entry(position, replace(held[0], members=(replace(held[0].members[0], incarnation=2),)))
+                elif fault == "unknown-attempt":
+                    receipt, held = entry(position, replace(held[0], attempt_id=uuid4().hex))
+                elif fault == "frozen":
+                    _freeze(conn, writer, digests[position])
+                elif fault == "operation-taken":
+                    writer.publish(conn, held, receipt.associations, operation=receipt.operation_id, publication_id="another")
+                else:
+                    writer.publish(conn, held, receipt.associations, operation=receipt.operation_id, publication_id=receipt.publication_id)
+                    drop = "DROP TRIGGER trg_payload_declarations_delete"
+                    conn.exec_driver_sql(drop if conn.dialect.name == "sqlite" else f"{drop} ON payload_declarations")
+                    conn.execute(declarations.delete().where(declarations.c.publication_id == receipt.publication_id))
+                before = conn.scalars(select(publications.c.publication_id)).all()
+                with pytest.raises(PayloadLedgerError) as single:
+                    writer.publish(conn, held, receipt.associations, operation=receipt.operation_id, publication_id=receipt.publication_id)
+                page = (*whole[:position], (receipt, held), *whole[position + 1 :])
+                with pytest.raises(PayloadLedgerError) as paged:
+                    publish_page_on(conn, writer.binding, writer.authority, page)
+                assert (type(paged.value), str(paged.value)) == (type(single.value), str(single.value))
+                assert conn.scalars(select(publications.c.publication_id)).all() == before
+                raise RuntimeError("undo")
+        with writer.transaction() as conn:
+            publish_page_on(conn, writer.binding, writer.authority, whole)
+            # A page may repeat what an earlier one recorded, and adds only what is new.
+            publish_page_on(conn, writer.binding, writer.authority, whole)
+        with writer.db.connection() as conn:
+            assert all(matches_publication_on(conn, receipt) for receipt, _ in whole)
+            assert len(conn.scalars(select(publications.c.publication_id)).all()) == len(whole)
+
+    def test_a_page_refuses_repeated_unbounded_and_altered_receipts(self, writer: _Writer) -> None:
+        seal = writer.seal(CHILD)
+        fields = (PayloadAssociation("data", CHILD, False),)
+        with writer.transaction() as conn, pytest.raises(RuntimeError, match="undo"), conn.begin_nested():
+            receipt = writer.publish(conn, (seal,), fields)
+            raise RuntimeError("undo")
+
+        def named(name: str) -> tuple[PublicationReceipt, tuple[SealedAttempt, ...]]:
+            return replace(receipt, publication_id=name, operation_id=name), (seal,)
+
+        one, two = named("one"), named("two")
+        for page in (
+            (),
+            (one, one),
+            (one, (replace(two[0], operation_id="one"), two[1])),
+            tuple(named(str(number)) for number in range(101)),
+        ):
+            with writer.transaction() as conn, pytest.raises(PayloadPublicationError, match="bounded page of distinct publications"):
+                publish_page_on(conn, writer.binding, writer.authority, page)
+        altered = replace(two[0], obligations=(replace(two[0].obligations[0], critical=True),))
+        with writer.transaction() as conn, pytest.raises(PayloadPublicationError, match="Unexpected RUN publication receipt"):
+            publish_page_on(conn, writer.binding, writer.authority, (one, (altered, two[1])))
+        with writer.db.connection() as conn:
+            assert conn.execute(select(publications)).first() is None
 
     def test_many_fields_share_one_exact_obligation(self, writer: _Writer) -> None:
         seals = (writer.seal(CHILD),)
