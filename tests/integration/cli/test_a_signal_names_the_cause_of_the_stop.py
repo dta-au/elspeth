@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import signal
+import threading
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,10 +23,13 @@ from sqlalchemy import select
 from typer.testing import CliRunner
 
 from elspeth.cli import app
+from elspeth.contracts.coordination import StopCause
 from elspeth.contracts.enums import RunStatus
+from elspeth.contracts.errors import OrchestrationInvariantError
 from elspeth.contracts.results import TransformResult
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.schema import (
+    metadata,
     node_states_table,
     rows_table,
     runs_table,
@@ -33,6 +37,7 @@ from elspeth.core.landscape.schema import (
     tokens_table,
     transform_errors_table,
 )
+from elspeth.engine.orchestrator import Orchestrator
 from elspeth.plugins.transforms.passthrough import PassThrough
 
 _ROW_IN_WORK = 2
@@ -258,3 +263,57 @@ def test_the_machine_reports_count_the_rows_that_wait_for_a_resume(pipeline: Pip
     preview = json.loads(pipeline.command("resume", pipeline.run_id(), "--format", "json").stdout)
 
     assert (preview["scheduler_work_items"], preview["rows_waiting_for_resume"]) == (1, 1)
+
+
+def _every_row_of_the_audit_store(url: str) -> dict[str, list[str]]:
+    with LandscapeDB.from_url(url, create_tables=False) as db, db.engine.connect() as conn:
+        return {table.name: sorted(repr(tuple(row)) for row in conn.execute(select(table))) for table in metadata.sorted_tables}
+
+
+@pytest.mark.parametrize("command", ["run", "resume"])
+def test_a_cause_without_a_stop_signal_is_refused_before_anything_is_written(
+    pipeline: Pipeline, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    """A caller in code names the cause of a stop and passes no stop signal with it.
+
+    The command line builds the real arguments, and the call is changed on its
+    way into the engine. Every row of the audit store is read just before the
+    engine's entry point and again when it has refused: nothing was added and
+    nothing was changed.
+    """
+    if command == "resume":
+        pipeline.signal = signal.SIGINT
+        assert pipeline.command("run", "--execute").status is RunStatus.INTERRUPTED
+        arguments = ["resume", pipeline.run_id(), "--execute"]
+    else:
+        LandscapeDB.from_url(pipeline.url).close()
+        arguments = ["run", "--execute"]
+    entry_point = {"run": Orchestrator.run, "resume": Orchestrator.resume}[command]
+    with_its_signal: list[threading.Event] = []
+    refusals: list[tuple[BaseException, dict[str, list[str]], dict[str, list[str]]]] = []
+
+    def called_with_a_cause(orchestrator: Orchestrator, *args: Any, **named: Any) -> Any:
+        if with_its_signal:
+            named["shutdown_event"] = with_its_signal[0]
+        before = _every_row_of_the_audit_store(pipeline.url)
+        try:
+            return entry_point(orchestrator, *args, stop_cause=lambda: StopCause.HOST, **named)
+        except OrchestrationInvariantError as refused:
+            refusals.append((refused, before, _every_row_of_the_audit_store(pipeline.url)))
+            raise
+
+    monkeypatch.setattr(Orchestrator, command, called_with_a_cause)
+
+    result = CliRunner().invoke(app, ["--no-dotenv", *arguments, "--settings", str(pipeline.settings)])
+
+    ((refused, before, after),) = refusals
+    assert "pass shutdown_event with it" in str(refused)
+    assert result.exit_code != 0
+    assert after == before, {name: (len(before[name]), len(after[name])) for name in before if before[name] != after[name]}
+
+    # Control: with its signal the same call is taken, the run finishes, and the reading above sees what it wrote.
+    with_its_signal.append(threading.Event())
+    ended = pipeline.command(*arguments)
+
+    assert (ended.status, sorted(ended.written), len(refusals)) == (RunStatus.COMPLETED, [1, 2, 3], 1), ended.stdout
+    assert _every_row_of_the_audit_store(pipeline.url) != before
