@@ -629,7 +629,7 @@ def _stable_audit_records(
             node_keys, record["sink_node_id"], source=source, record_type="sink_effect_stream", field="sink_node_id"
         )
         assert stream_node_key is not None
-        key = stream_node_key
+        key = f"{stream_node_key}|stream"
         stream_keys[str(record["stream_id"])] = key
 
     effect_keys: dict[str, str] = {}
