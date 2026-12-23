@@ -101,7 +101,7 @@ _PINS: dict[str, dict[str, dict[str, object]]] = {
     "sqlite": {
         "linear": {
             "counters": {
-                "statements": (876, 173),
+                "statements": (873, 173),
                 "commits": (88, 21),
                 "core.canonical.canonical_json": (20, 14),
                 "core.canonical.stable_hash": (17, 15),
@@ -182,7 +182,7 @@ SELECT run_web_plugin_policy 1 0
 SELECT run_workers 5 0
 SELECT runs 22 0
 SELECT scheduler_events 1 0
-SELECT sink_effect_attempts 26 0
+SELECT sink_effect_attempts 23 0
 SELECT sink_effect_members 18 0
 SELECT sink_effect_streams 11 0
 SELECT sink_effects 56 0
@@ -209,7 +209,7 @@ UPDATE token_work_items 1 2
         },
         "fork": {
             "counters": {
-                "statements": (913, 609),
+                "statements": (910, 609),
                 "commits": (91, 68),
                 "core.canonical.canonical_json": (24, 36),
                 "core.canonical.stable_hash": (21, 27),
@@ -298,7 +298,7 @@ SELECT run_web_plugin_policy 1 0
 SELECT run_workers 5 2
 SELECT runs 22 0
 SELECT scheduler_events 1 0
-SELECT sink_effect_attempts 26 0
+SELECT sink_effect_attempts 23 0
 SELECT sink_effect_members 18 0
 SELECT sink_effect_streams 11 0
 SELECT sink_effects 56 0
@@ -328,7 +328,7 @@ UPDATE token_work_items 1 11
     "postgres": {
         "linear": {
             "counters": {
-                "statements": (757, 127),
+                "statements": (754, 127),
                 "commits": (88, 21),
                 "core.canonical.canonical_json": (20, 14),
                 "core.canonical.stable_hash": (17, 15),
@@ -405,7 +405,7 @@ UPDATE token_work_items 1 11
                 "SELECT run_workers": (5, 0),
                 "SELECT runs": (22, 0),
                 "SELECT scheduler_events": (1, 0),
-                "SELECT sink_effect_attempts": (26, 0),
+                "SELECT sink_effect_attempts": (23, 0),
                 "SELECT sink_effect_members": (18, 0),
                 "SELECT sink_effect_streams": (11, 0),
                 "SELECT sink_effects": (56, 0),
@@ -433,7 +433,7 @@ UPDATE token_work_items 1 11
         },
         "fork": {
             "counters": {
-                "statements": (785, 441),
+                "statements": (782, 441),
                 "commits": (91, 68),
                 "core.canonical.canonical_json": (24, 36),
                 "core.canonical.stable_hash": (21, 27),
@@ -518,7 +518,7 @@ UPDATE token_work_items 1 11
                 "SELECT run_workers": (5, 2),
                 "SELECT runs": (22, 0),
                 "SELECT scheduler_events": (1, 0),
-                "SELECT sink_effect_attempts": (26, 0),
+                "SELECT sink_effect_attempts": (23, 0),
                 "SELECT sink_effect_members": (18, 0),
                 "SELECT sink_effect_streams": (11, 0),
                 "SELECT sink_effects": (56, 0),

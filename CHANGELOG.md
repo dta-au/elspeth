@@ -22,8 +22,9 @@ and the Landscape epoch moves to 54. Preserve both old stores with the
 application that recorded them and provision new stores. Earlier releases
 refuse stores created by 0.8.21. Resuming a run
 across a release is not supported; finish or abandon interrupted runs before
-upgrading. The dated entry does not establish qualification, a published tag
-or an image.
+upgrading. Attempts at an output write are now numbered per request, so their
+ids differ from those of earlier releases. The dated entry does not establish
+qualification, a published tag or an image.
 
 ### Upgrade notes
 
