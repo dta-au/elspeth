@@ -40,6 +40,9 @@ or an image.
   pending purge before you set the names, because content it reserved refuses
   the runs that write the same bytes. See
   [Commit requirements](docs/runbooks/database-maintenance.md#commit-requirements).
+- **Send the times of `PATCH /api/composer-preferences` with a zone.**
+  `freeform_intro_dismissed_at` and `tutorial_completed_at` need `Z` or an
+  offset. A time without one receives HTTP 422.
 - **Expect the Composer MCP server to keep running past a damaged session.**
   The server used to refuse every call after one session's stored data
   proved damaged. It now refuses that session alone, with the code
@@ -816,6 +819,13 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   while it still read that source. Resume accepts the failed source state of a row only when the row's own record says
   that the source rejected it and the error, its hash and the routing decision agree. Any other disagreement stops the
   resume.
+- On SQLite stores, the Web API now gives the times of run outputs, run diagnostics, the audit story and Composer
+  preferences with their zone (UTC). They came without one, so a browser outside UTC showed the time of an output, or
+  the start of a run in the audit story, wrong by its own offset.
+- When a run starts again before its first step, the start event carries the stored start time in UTC. On SQLite stores
+  the Datadog exporter placed that event wrong by the machine's offset from UTC.
+- `PATCH /api/composer-preferences` stores a time that a client sends with an offset as the right instant on SQLite too.
+  A time without a zone is refused.
 
 ### Dependencies
 

@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from pydantic import ValidationError
@@ -635,6 +635,53 @@ def test_diagnostics_returns_bounded_tokens_states_operations_and_artifacts(tmp_
         assert "context_after" not in diagnostics.model_dump_json()
     finally:
         db.close()
+
+
+def test_every_diagnostic_time_read_from_sqlite_names_utc(tmp_path) -> None:
+    """SQLite returns a stored UTC time without a zone; a browser takes such a time as its own local time."""
+    db = LandscapeDB.from_url(f"sqlite:///{tmp_path / 'audit.db'}")
+    try:
+        _seed_diagnostics_run(db, tmp_path)
+        factory = RecorderFactory(db)
+        leader = leader_coordination_token(factory, "web-run-1")
+        factory.data_flow.record_validation_error("source", {"html": 1}, "not text", "fixed", "discard", coordination_token=leader)
+        operation = factory.execution.begin_operation("extract", "runtime_preflight", coordination_token=leader)
+        factory.execution.complete_operation(
+            operation.operation_id, "failed", error="provider refused", duration_ms=1.0, coordination_token=leader
+        )
+
+        own_time = load_run_diagnostics_from_db(db, run_id="web-run-1", landscape_run_id="web-run-1", run_status="failed")
+        factory.execution.complete_node_state(
+            "state-token-1",
+            NodeStateStatus.FAILED,
+            duration_ms=1.0,
+            error=ExecutionError(exception="provider refused", exception_type="LLMClientError"),
+            member_token=leader.membership,
+        )
+        state_time = load_run_diagnostics_from_db(db, run_id="web-run-1", landscape_run_id="web-run-1", run_status="failed")
+    finally:
+        db.close()
+
+    for diagnostics in (own_time, state_time):
+        assert diagnostics.failure_detail is not None
+        assert diagnostics.summary.latest_activity_at is not None
+        states = [state for token in diagnostics.tokens for state in token.states]
+        times = {
+            "latest activity": [diagnostics.summary.latest_activity_at],
+            "token": [token.created_at for token in diagnostics.tokens],
+            "state start": [state.started_at for state in states],
+            "state end": [state.completed_at for state in states if state.completed_at is not None],
+            "operation start": [operation.started_at for operation in diagnostics.operations],
+            "operation end": [operation.completed_at for operation in diagnostics.operations if operation.completed_at is not None],
+            "artifact": [artifact.created_at for artifact in diagnostics.artifacts],
+            "discard": [discard.created_at for discard in diagnostics.discards],
+            "failure": [diagnostics.failure_detail.failed_at],
+        }
+        for name, values in times.items():
+            assert {value.utcoffset() for value in values} == {timedelta(0)}, name
+    assert state_time.failure_detail is not None
+    assert state_time.failure_detail.node_id == "extract"
+    assert state_time.failure_detail.failed_at in [state.completed_at for token in state_time.tokens for state in token.states]
 
 
 def test_diagnostics_projects_lineage_frames(tmp_path) -> None:
