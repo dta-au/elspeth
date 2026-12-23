@@ -9,13 +9,14 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from sqlalchemy import event, select
+from sqlalchemy import Engine, event, select
 from tests.fixtures.base_classes import create_observed_contract
 from tests.fixtures.landscape import leader_coordination_token
 from tests.fixtures.run_payload_admission import active_run_payload
 from tests.helpers.postgres_target import postgres_test_target
 
 from elspeth.contracts import NodeType, PipelineRow, RoutingEvent, RoutingMode, RoutingSpec
+from elspeth.contracts.advisory_locks import ELSPETH_ROUTING_GROUP_LOCK_CLASSID
 from elspeth.contracts.coordination import WorkerMembershipToken
 from elspeth.contracts.errors import AuditIntegrityError, ConfigGateReason
 from elspeth.contracts.schema import SchemaConfig
@@ -68,9 +69,17 @@ def _store(db: LandscapeDB, root: Path, suffix: str) -> RunPayloadStore:
     return replace(store, dependencies=PayloadDependencyPlan.from_graph(graph))
 
 
-def _peer(store: RunPayloadStore, peer: WorkerMembershipToken) -> RecorderFactory:
-    writer = member_payload_store(store.db, binding=store.binding, member_token=peer, dependencies=store.dependencies)
-    return RecorderFactory(store.db, payload_store=writer)
+def _peer(db: LandscapeDB, store: RunPayloadStore, peer: WorkerMembershipToken) -> RecorderFactory:
+    """Record as the run's second worker, over ``db``.
+
+    The workers of a run are separate processes, and each opens the Landscape
+    itself. Writers over one ``LandscapeDB`` also share its staged payloads.
+    With the same reason, the second one then registers what the first one
+    staged, waits for that worker's membership row, and reaches the routing
+    group only after the first one has released it.
+    """
+    writer = member_payload_store(db, binding=store.binding, member_token=peer, dependencies=store.dependencies)
+    return RecorderFactory(db, payload_store=writer)
 
 
 def _seed_routing_state(factory: RecorderFactory, *, suffix: str) -> tuple[str, str, str]:
@@ -176,18 +185,29 @@ def _assert_server_blocked(db: LandscapeDB, physical: dict[str, tuple[int, int]]
     assert winner_pid != loser_pid
     with db.read_only_connection() as conn:
         for _ in range(200):
-            blocked = conn.exec_driver_sql("SELECT %s = ANY(pg_blocking_pids(%s))", (winner_pid, loser_pid)).scalar_one()
-            if blocked:
+            waits_on = conn.exec_driver_sql(
+                "SELECT wait_event_type, wait_event FROM pg_stat_activity WHERE pid = %s AND %s = ANY(pg_blocking_pids(pid))",
+                (loser_pid, winner_pid),
+            ).one_or_none()
+            if waits_on is not None:
                 break
             threading.Event().wait(0.01)
-    assert blocked, "PostgreSQL did not report the contender waiting on routing authority"
+    assert waits_on is not None, "PostgreSQL did not report the contender waiting on routing authority"
+    assert tuple(waits_on) == ("Lock", "advisory")
+
+
+def _takes_group_authority(statement: str, parameters: Any) -> bool:
+    """Other owners take advisory locks too, so the reserved class ID is part of the match."""
+    return "PG_ADVISORY_XACT_LOCK" in statement.upper() and parameters[0] == ELSPETH_ROUTING_GROUP_LOCK_CLASSID
+
+
+type _Hooks = tuple[tuple[Engine, ...], Any, Any]
 
 
 def _install_group_authority_pause(
-    db: LandscapeDB,
-    *,
+    *dbs: LandscapeDB,
     winner_thread: str,
-) -> tuple[threading.Event, threading.Event, threading.Event, threading.Event, dict[str, tuple[int, int]], Any]:
+) -> tuple[threading.Event, threading.Event, threading.Event, threading.Event, dict[str, tuple[int, int]], _Hooks]:
     winner_has_authority = threading.Event()
     loser_reached_lock = threading.Event()
     loser_has_authority = threading.Event()
@@ -195,19 +215,17 @@ def _install_group_authority_pause(
     physical: dict[str, tuple[int, int]] = {}
     lock = threading.Lock()
 
-    def synchronize(conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
-        normalized = " ".join(statement.upper().split())
-        if "PG_ADVISORY_XACT_LOCK" in normalized:
+    def synchronize(conn: Any, _cursor: Any, statement: str, parameters: Any, *_args: Any) -> None:
+        if _takes_group_authority(statement, parameters):
             thread_name = threading.current_thread().name
             with lock:
                 physical.setdefault(thread_name, _physical_connection(conn))
             if thread_name != winner_thread:
                 loser_reached_lock.set()
 
-    def pause_winner(conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
-        normalized = " ".join(statement.upper().split())
+    def pause_winner(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_args: Any) -> None:
         thread_name = threading.current_thread().name
-        if "PG_ADVISORY_XACT_LOCK" not in normalized:
+        if not _takes_group_authority(statement, parameters):
             return
         if thread_name != winner_thread:
             loser_has_authority.set()
@@ -216,16 +234,25 @@ def _install_group_authority_pause(
             if not release_winner.wait(timeout=30):
                 raise TimeoutError("test did not release PostgreSQL routing authority")
 
-    event.listen(db.engine, "before_cursor_execute", synchronize)
-    event.listen(db.engine, "after_cursor_execute", pause_winner)
+    engines = tuple(db.engine for db in dbs)
+    for engine in engines:
+        event.listen(engine, "before_cursor_execute", synchronize)
+        event.listen(engine, "after_cursor_execute", pause_winner)
     return (
         winner_has_authority,
         loser_reached_lock,
         loser_has_authority,
         release_winner,
         physical,
-        (synchronize, pause_winner),
+        (engines, synchronize, pause_winner),
     )
+
+
+def _remove_group_authority_pause(hooks: _Hooks) -> None:
+    engines, synchronize, pause_winner = hooks
+    for engine in engines:
+        event.remove(engine, "before_cursor_execute", synchronize)
+        event.remove(engine, "after_cursor_execute", pause_winner)
 
 
 @pytest.mark.timeout(120)
@@ -237,10 +264,12 @@ def test_postgres_identical_writers_return_one_exact_event(postgres_url: str, pa
     state_id, edge_id, _ = _seed_routing_state(first, suffix="identical")
     member_token = leader_coordination_token(first, "routing-reason-identical").membership
     peer_token = _admit_peer(store_a)
-    second = _peer(store_a, peer_token)
+    peer_db = LandscapeDB.from_url(postgres_url)
+    second = _peer(peer_db, store_a, peer_token)
     reason: ConfigGateReason = {"condition": "route == accepted", "result": "true"}
     winner_has_authority, loser_reached_lock, _loser_has_authority, release_winner, physical, hooks = _install_group_authority_pause(
         db,
+        peer_db,
         winner_thread="routing-first",
     )
     outcomes: dict[str, RoutingEvent | BaseException] = {}
@@ -294,8 +323,8 @@ def test_postgres_identical_writers_return_one_exact_event(postgres_url: str, pa
         for thread in threads:
             if thread.ident is not None:
                 thread.join(timeout=30)
-        event.remove(db.engine, "before_cursor_execute", hooks[0])
-        event.remove(db.engine, "after_cursor_execute", hooks[1])
+        _remove_group_authority_pause(hooks)
+        peer_db.close()
         db.close()
 
 
@@ -308,7 +337,7 @@ def test_postgres_divergent_contender_fails_closed_without_mixed_group(postgres_
     state_id, accepted_edge, rejected_edge = _seed_routing_state(first, suffix="divergent")
     member_token = leader_coordination_token(first, "routing-reason-divergent").membership
     peer_token = _admit_peer(store_a)
-    second = _peer(store_a, peer_token)
+    second = _peer(db, store_a, peer_token)
     accepted_reason: ConfigGateReason = {"condition": "route == accepted", "result": "true"}
     rejected_reason: ConfigGateReason = {"condition": "route == rejected", "result": "true"}
     winner_has_authority, loser_reached_lock, _loser_has_authority, release_winner, physical, hooks = _install_group_authority_pause(
@@ -378,8 +407,7 @@ def test_postgres_divergent_contender_fails_closed_without_mixed_group(postgres_
         for thread in threads:
             if thread.ident is not None:
                 thread.join(timeout=30)
-        event.remove(db.engine, "before_cursor_execute", hooks[0])
-        event.remove(db.engine, "after_cursor_execute", hooks[1])
+        _remove_group_authority_pause(hooks)
         db.close()
 
 
@@ -398,7 +426,8 @@ def test_postgres_single_group_race_has_one_complete_winner(
     state_id, accepted_edge, rejected_edge = _seed_routing_state(first, suffix=suffix)
     member_token = leader_coordination_token(first, f"routing-reason-{suffix}").membership
     peer_token = _admit_peer(store)
-    second = _peer(store, peer_token)
+    peer_db = LandscapeDB.from_url(postgres_url)
+    second = _peer(peer_db, store, peer_token)
     data = {"route": "accepted"}
     work_item = first.scheduler.enqueue_ready_claimed(
         member_token=member_token,
@@ -415,6 +444,7 @@ def test_postgres_single_group_race_has_one_complete_winner(
     winner_thread_name = f"routing-{winner_kind}"
     winner_has_authority, loser_reached_lock, _loser_has_authority, release_winner, physical, hooks = _install_group_authority_pause(
         db,
+        peer_db,
         winner_thread=winner_thread_name,
     )
     outcomes: dict[str, list[RoutingEvent] | BaseException] = {}
@@ -479,8 +509,8 @@ def test_postgres_single_group_race_has_one_complete_winner(
         for thread in threads:
             if thread.ident is not None:
                 thread.join(timeout=30)
-        event.remove(db.engine, "before_cursor_execute", hooks[0])
-        event.remove(db.engine, "after_cursor_execute", hooks[1])
+        _remove_group_authority_pause(hooks)
+        peer_db.close()
         db.close()
 
 
@@ -496,11 +526,13 @@ def test_postgres_cross_state_shared_group_has_one_durable_owner(
     first_state, edge_id, _ = _seed_routing_state(first, suffix="cross-state-group")
     member_token = leader_coordination_token(first, "routing-reason-cross-state-group").membership
     peer_token = _admit_peer(store)
-    second = _peer(store, peer_token)
+    peer_db = LandscapeDB.from_url(postgres_url)
+    second = _peer(peer_db, store, peer_token)
     second_state = _seed_additional_state(first, suffix="cross-state-group")
     routing_group_id = "caller-shared-cross-state-group"
     winner_has_authority, loser_reached_lock, loser_has_authority, release_winner, physical, hooks = _install_group_authority_pause(
         db,
+        peer_db,
         winner_thread="routing-state-first",
     )
     outcomes: dict[str, RoutingEvent | BaseException] = {}
@@ -570,8 +602,8 @@ def test_postgres_cross_state_shared_group_has_one_durable_owner(
         for thread in threads:
             if thread.ident is not None:
                 thread.join(timeout=30)
-        event.remove(db.engine, "before_cursor_execute", hooks[0])
-        event.remove(db.engine, "after_cursor_execute", hooks[1])
+        _remove_group_authority_pause(hooks)
+        peer_db.close()
         db.close()
 
 
