@@ -37,7 +37,9 @@ def resolve_sink_disposition_reason(
 
     The scheduler's node cursor predates the final route and is not evidence
     of the selecting gate. Completed state, immutable run graph, routing event
-    and reason payload must agree. Ambiguous retries refuse rather than guess.
+    and reason payload must agree. A gate that was asked again because its
+    worker died before the hand-over has one decision per attempt; the last
+    attempt handed the row over. Two gates or two routes refuse.
     """
     if outcome is TerminalOutcome.FAILURE:
         return resolve_sink_error_reason(
@@ -103,9 +105,10 @@ def resolve_sink_disposition_reason(
                 raise LandscapeRecordError("Readable CSV gate retention event disagrees with its registered edge")
             if edge.to_node_id == sink_node_id:
                 candidates.append((state, node, event, edge))
-    if len(candidates) != 1:
+    attempts = {state.attempt for state, _node, _event, _edge in candidates}
+    if len({edge.edge_id for _state, _node, _event, edge in candidates}) != 1 or len(attempts) != len(candidates):
         raise LandscapeRecordError("Readable CSV gate retention requires one unique selecting gate decision")
-    state, node, event, edge = candidates[0]
+    state, node, event, edge = max(candidates, key=lambda candidate: candidate[0].attempt)
     if (
         type(state) is not NodeStateCompleted
         or event.mode is not RoutingMode.MOVE

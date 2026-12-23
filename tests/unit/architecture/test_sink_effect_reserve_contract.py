@@ -265,7 +265,7 @@ def test_sink_receipt_refuses_a_second_repository_member(
     ("before", "after"),
     (
         ("type(state) is not NodeStateCompleted", "False"),
-        ("len(candidates) != 1", "len(candidates) < 1"),
+        ("len(attempts) != len(candidates)", "False"),
         ("item.row_id != row_id", "False"),
         ("state.input_hash != row_hash", "False"),
         ('config["routes"][edge.label] != item.pending_sink_name', "False"),
