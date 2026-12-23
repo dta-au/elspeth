@@ -1095,14 +1095,15 @@ class ResumeCoordinator:
         trace_stack = ExitStack()
         caller_authority = CallerAuthorityGuard(check_coordination_latch)
 
-        def check_combined_coordination_latch() -> None:
+        def check_authority_while_waiting() -> None:
+            # Before the heartbeat starts, only the caller can lose the run.
             if _heartbeat is not None:
                 _heartbeat.check_and_raise()
             caller_authority.check()
 
         # The same wait policy as a fresh run.
-        lock_waits = RunLockWaits(self._db.engine, stop=shutdown_event, check_authority=check_combined_coordination_latch)
-        lock_waits.begin()
+        lock_waits = RunLockWaits(self._db.engine, stop=shutdown_event, check_authority=check_authority_while_waiting)
+        lock_waits.start()
         try:
             if isinstance(payload_store, FilesystemPayloadStore):
                 active = factory.payload_store
@@ -1113,6 +1114,11 @@ class ResumeCoordinator:
             # Thread.start() can fail after the resume has acquired its seat.
             _heartbeat = RunHeartbeatThread(factory.run_coordination, member_token=coordination_token.membership)
             _heartbeat.start()
+
+            def check_combined_coordination_latch() -> None:
+                assert _heartbeat is not None
+                _heartbeat.check_and_raise()
+                caller_authority.check()
 
             check_combined_coordination_latch()
             # Interrupted counts are attempt-local. Take a bounded histogram

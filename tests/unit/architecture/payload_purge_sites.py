@@ -886,7 +886,10 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
     "core/payload_ledger/rejections.py": (
         ("", "import", "elspeth.core.payload_ledger.store.LedgerStore"),
         ("record_rejection", "construct value", "ledger: LedgerStore"),
+        ("_deadline", "construct value", "ledger: LedgerStore"),
+        ("_save_rejection", "construct value", "ledger: LedgerStore"),
         ("record_refused_references", "construct value", "ledger: LedgerStore"),
+        ("_save_refused", "construct value", "ledger: LedgerStore"),
     ),
     "core/payload_ledger/retirement.py": (
         ("", "import", "elspeth.core.payload_ledger.provisioning.require_ready_registration_on"),
@@ -1080,7 +1083,11 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("RunPayloadStore.for_operation", "returns", "RunPayloadStore"),
         ("RunPayloadStore.journal_hold", "route", "self._ledger.acquire_many(supplied=supplied, adopt=adopted, deadline=deadline)"),
         ("RunPayloadStore.prepare", "store value", "hold.store is not self._ledger"),
-        ("RunPayloadStore._prepare_seals", "route", "self._ledger.acquire_many(supplied=(), adopt=batch, deadline=deadline)"),
+        (
+            "RunPayloadStore._prepare_seals",
+            "route",
+            "self._ledger.acquire_many(supplied=(), adopt=batch, deadline=self._policy.deadline())",
+        ),
         ("RunPayloadContext", "construct value", "store: RunPayloadStore"),
         ("RunPayloadContext.__post_init__", "store value", "isinstance(self.store, RunPayloadStore)"),
         ("RunPayloadContext.__post_init__", "construct value", "isinstance(self.store, RunPayloadStore)"),
@@ -1110,10 +1117,12 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         (
             "RunPayloadContext.activate",
             "route",
-            "active._ledger.acquire_many(supplied=(), adopt=tuple((m.sha256 for m in seal.members)), deadline=deadline)",
+            "active._ledger.acquire_many(supplied=(), adopt=tuple((m.sha256 for m in seal.members)), deadline=effective.deadline())",
         ),
         ("RunPayloadContext.activate", "returns", "RunPayloadStore"),
         ("RunPayloadContext.inherit", "store value", "store = self.store"),
+        ("RunPayloadContext.inherit", "store value", "store._policy"),
+        ("RunPayloadContext.inherit", "store value", "store._policy"),
         ("RunPayloadContext.inherit", "store value", "store._policy"),
         ("RunPayloadContext.inherit", "store value", "store._policy"),
         ("RunPayloadContext.inherit", "store value", "store._policy"),

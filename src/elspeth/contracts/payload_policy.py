@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from time import monotonic
@@ -17,23 +19,54 @@ def _seconds(value: float) -> None:
 
 
 class OperationDeadline(float):
-    """The monotonic time by which one ledger operation must end, apart from its waits for a held lock.
+    """The monotonic time by which one ledger operation must end, apart from its own work and held locks.
 
-    Every phase of the operation is given this same object. The time that one
-    of them waits while somebody else holds a lock is added to it, so the
-    budget still bounds everything else. Compare :func:`deadline_end`, not the
-    number itself, which is the end as first set.
+    The budget limits what the operation waits for, not what it does: the size
+    of a payload and the speed of its storage or of the database must not end
+    a run. So the clock stands still while the operation works. Every phase
+    is given this same object, and a wait for a lock that somebody else holds
+    is added to it. Compare :func:`deadline_end`, not the number itself,
+    which is the end as first set.
     """
 
     def __init__(self, _end: float) -> None:
-        self._waited = 0.0
+        self._added = 0.0
+        self._at_work = 0
+        self._work_began = 0.0
+        # How often the statement limit was doubled for work that took longer.
+        self.statement_factor = 1
 
     def extend(self, seconds: float) -> None:
-        self._waited += seconds
+        self._added += seconds
+
+    def start_work(self) -> None:
+        if self._at_work == 0:
+            self._work_began = monotonic()
+        self._at_work += 1
+
+    def end_work(self, *, spent: bool) -> None:
+        """End a period of work. When it is not ``spent`` well, its time counts after all."""
+        self._at_work -= 1
+        if self._at_work == 0 and spent:
+            self._added += monotonic() - self._work_began
 
     @property
     def end(self) -> float:
-        return float(self) + self._waited
+        working = monotonic() - self._work_began if self._at_work else 0.0
+        return float(self) + self._added + working
+
+
+@contextmanager
+def own_work(*deadlines: float) -> Iterator[None]:
+    """Work of the operation itself, which none of its deadlines counts, however it ends."""
+    clocks = [deadline for deadline in deadlines if isinstance(deadline, OperationDeadline)]
+    for clock in clocks:
+        clock.start_work()
+    try:
+        yield
+    finally:
+        for clock in clocks:
+            clock.end_work(spent=True)
 
 
 def deadline_end(deadline: float) -> float:
@@ -134,8 +167,10 @@ class RunPayloadPolicy:
     max_members: int = 4
     staging_duration: timedelta = timedelta(minutes=10)
     # Provisional until measured. All attempts of one ledger operation share
-    # this budget. With the completion of a late claim and the last
-    # confirmation read it must stay shorter than the run liveness window.
+    # this budget. It limits waits only. A wait for a held lock and the
+    # operation's own work are not counted. With the completion of a late
+    # claim and the last confirmation read it must stay shorter than the run
+    # liveness window.
     # It is longer than the grace of a serving process that is asked to
     # stop: a stop during a longer stall ends that process hard, and the run
     # continues by takeover or resume.

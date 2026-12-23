@@ -309,6 +309,18 @@ class ArbitrationCases:
         ):
             pytest.fail("past deadline admitted")
 
+    @pytest.mark.parametrize("deadline", ["10", None, True, float("nan"), float("inf")])
+    def test_a_deadline_that_is_no_time_is_the_callers_fault(
+        self, ledger_db: LandscapeDB, binding: PayloadBinding, deadline: float
+    ) -> None:
+        with (
+            pytest.raises(PayloadLedgerError, match="absolute monotonic deadline") as refused,
+            arbitration.arbitrate(ledger_db, binding, LockMode.SHARED, limits=limits(), deadline=deadline),
+        ):
+            pytest.fail("a value that is no time was admitted")
+        # A caller that waits for an operation to end treats a reached deadline as a wait.
+        assert type(refused.value) is PayloadLedgerError
+
 
 class TestSQLiteArbitration(ArbitrationCases):
     def test_journal_delivery_follows_arbitration(self, tmp_path: Path) -> None:

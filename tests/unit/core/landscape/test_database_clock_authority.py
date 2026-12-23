@@ -60,6 +60,7 @@ _CLOCK_AUTHORITY_VERBS = frozenset(
         "heartbeat_lease",
         "live_leader",
         "seat_holder",
+        "leader_gone",
         "peer_active_leases",
         "recover_expired_leases",
         "register_run_leader_on",
@@ -195,7 +196,8 @@ _AUTHORITY_SCOPE_PREFIXES = (
 # Export renewal, its live-seat predicate, fresh readback and the four
 # transaction callbacks that consume that readback.
 # Scheduler discovery and rotation preparation use their own decision clocks.
-_CLOCK_BOUNDARY_DIGEST = "68dc30aca9ae89ba1924d7f5f24690855a787f81c896213c8e15077a59090d71"
+# RunCoordinationRepository.leader_gone reads its own decision time under the seat lock.
+_CLOCK_BOUNDARY_DIGEST = "aff837a37287b2baa29e1f366ef8c5a2bfb599ce07ae66838072bfecf905ca5b"
 
 
 def _name_has_clock_marker(name: str) -> bool:
@@ -340,6 +342,7 @@ _REVIEWED_CLOCK_BOUNDARY_IDENTITIES = frozenset(
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.dead_non_leader_workers"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.evict_worker"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.seat_holder"),
+        ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.leader_gone"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.live_leader"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.register_run_leader_on"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.release_seat"),
@@ -438,6 +441,7 @@ _REQUIRED_AUTHORITY_PUBLIC_SURFACE = frozenset(
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.acquire_run_leadership"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.admit_follower"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.seat_holder"),
+        ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.leader_gone"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.live_leader"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.renew_export_leadership"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.worker_heartbeat"),
@@ -5024,6 +5028,7 @@ def worker_heartbeat(self, *, member_token, window_seconds):
         if reason is None:
             raise
         raise HeartbeatUnansweredError(reason) from exc
+    self._note_answered_beat(member_token, window_seconds)
     return CoordinationSnapshot(leader_worker_id=seat.leader_worker_id, leader_epoch=int(seat.leader_epoch),
                                 seat_live=seat.leader_worker_id is not None and bool(seat.seat_live), worker_active=True, worker_role=role)
 """
@@ -5516,6 +5521,7 @@ def test_worker_heartbeat_paired_issuance_positive_control() -> None:
         ("transient_reason(exc, self._engine)", "'lock'"),
         ("raise HeartbeatUnansweredError(reason) from exc", "return WorkerMembershipLost(member_token=member_token)"),
         ("arbitration import transient_reason", "foreign import transient_reason"),
+        ("self._note_answered_beat(member_token, window_seconds)", "pass"),
     ],
 )
 def test_worker_heartbeat_refuses_paired_deadline_or_registration_drift(old: str, new: str) -> None:

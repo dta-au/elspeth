@@ -24,7 +24,7 @@ from elspeth.contracts.payload_identity import (
     PayloadRunMode,
     _validate_id,
 )
-from elspeth.contracts.payload_policy import ArbitrationLimits, OperationDeadline, ReopenPolicy, deadline_end
+from elspeth.contracts.payload_policy import ArbitrationLimits, OperationDeadline, ReopenPolicy, deadline_end, own_work
 from elspeth.contracts.payload_store import IntegrityError
 from elspeth.contracts.run_start import RunStartPermitBinding
 from elspeth.core.landscape.database import LandscapeDB
@@ -47,7 +47,7 @@ from elspeth.core.payload_ledger.admission import resolve_run_authority_on
 from elspeth.core.payload_ledger.arbitration import ArbitrationScope, PayloadContentionError, PayloadDeadlineError, _transaction, arbitrate
 from elspeth.core.payload_ledger.attempts import abort_on, claim_on, matches_attempt_on, seal_on
 from elspeth.core.payload_ledger.authority import member_current_on, require_authority_on
-from elspeth.core.payload_ledger.durability import durable_phase, durable_transaction
+from elspeth.core.payload_ledger.durability import durable_phase
 from elspeth.core.payload_ledger.liveness import LockMode, NestedAcquisitionError
 
 
@@ -216,34 +216,35 @@ class LedgerStore:
                 misses: dict[str, files.PayloadObservation] = {}
                 first_miss: files.MissingPayloadError | files.PayloadUnavailableError | None = None
                 try:
-                    for member in pending.members:
-                        key = member.sha256
-                        data = contents[key]
-                        policy = self._reopen(completing)
-                        if key in observations:
-                            if data is None:
-                                raise PayloadAttemptError("Cannot repair a borrowed payload")
-                            observation = observations[key]
-                            repair = files.repair_member(
-                                self.binding,
-                                pending,
-                                member,
-                                content=data,
-                                observation=observation,
-                                event_id=observation.event_id,
-                                policy=policy,
-                            )
-                            repairs.append(repair)
-                            verified.append(repair.verified)
-                            continue
-                        try:
-                            verified.append(files.verify_member(self.binding, pending, member, content=data, policy=policy))
-                        except (files.MissingPayloadError, files.PayloadUnavailableError) as exc:
-                            if exc.observation is None:
-                                raise
-                            misses[key] = exc.observation
-                            if first_miss is None:
-                                first_miss = exc
+                    with own_work(completing, deadline):
+                        for member in pending.members:
+                            key = member.sha256
+                            data = contents[key]
+                            policy = self._reopen(completing)
+                            if key in observations:
+                                if data is None:
+                                    raise PayloadAttemptError("Cannot repair a borrowed payload")
+                                observation = observations[key]
+                                repair = files.repair_member(
+                                    self.binding,
+                                    pending,
+                                    member,
+                                    content=data,
+                                    observation=observation,
+                                    event_id=observation.event_id,
+                                    policy=policy,
+                                )
+                                repairs.append(repair)
+                                verified.append(repair.verified)
+                                continue
+                            try:
+                                verified.append(files.verify_member(self.binding, pending, member, content=data, policy=policy))
+                            except (files.MissingPayloadError, files.PayloadUnavailableError) as exc:
+                                if exc.observation is None:
+                                    raise
+                                misses[key] = exc.observation
+                                if first_miss is None:
+                                    first_miss = exc
                 except (PayloadLedgerError, IntegrityError) as failure:
                     try:
                         self._abort(scope, pending, tuple(misses.values()), completing)
@@ -257,7 +258,9 @@ class LedgerStore:
                     raise
                 if first_miss is None:
                     return self._seal(scope, pending, tuple(verified), observations, repairs, completing)
-                self._abort(scope, pending, tuple(misses.values()), completing)
+                # The abort has the budget of the completion, not of the next claim.
+                with own_work(deadline):
+                    self._abort(scope, pending, tuple(misses.values()), completing)
                 # At most one fresh attempt. A second miss or an unsupplied
                 # member cannot authorize a further installation.
                 if observations or any(contents[key] is None for key in misses):
@@ -387,14 +390,22 @@ class LedgerStore:
 
     def _record_miss(self, sealed: SealedAttempt, observation: files.PayloadObservation) -> None:
         deadline = OperationDeadline(monotonic() + self.limits.statement_timeout_ms / 1000)
-        opener = partial(_transaction, self.db, self.limits, deadline)
-        with (
-            defer_journal_delivery(self.db.engine),
-            durable_transaction(
-                self.db,
-                transaction=opener,
-                confirm=partial(discrepancy.matches_observation_on, binding=self.binding, observation=observation),
-            ) as conn,
-        ):
+        with defer_journal_delivery(self.db.engine):
+            self._save_miss(sealed, observation, deadline)
+
+    def _save_miss(self, sealed: SealedAttempt, observation: files.PayloadObservation, deadline: OperationDeadline) -> None:
+        def observe(conn: Connection) -> None:
             self._authorize(conn)
             discrepancy.observe_on(conn, self.binding, sealed, observation)
+
+        def observed(conn: Connection, _done: None) -> bool:
+            return discrepancy.matches_observation_on(conn, self.binding, observation)
+
+        durable_phase(
+            self.db,
+            deadline,
+            "settle",
+            transaction=partial(_transaction, self.db, self.limits, deadline),
+            body=observe,
+            confirm=observed,
+        )

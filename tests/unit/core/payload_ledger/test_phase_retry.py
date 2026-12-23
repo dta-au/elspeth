@@ -333,6 +333,24 @@ class PhaseRetryCases:
                     store.acquire(_DATA, deadline=OperationDeadline(start + 0.5))
                 assert monotonic() - start < 4
 
+    def test_a_fixed_deadline_ends_the_wait_beside_a_run_at_work(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        store = _store(ledger_db, tmp_path)
+        with RunLockWaits(ledger_db.engine, stop=Event()).at_work(), hold_database(ledger_db, Event()):
+            start = monotonic()
+            with pytest.raises((PayloadContentionError, PayloadDeadlineError)):
+                store.acquire(_DATA, deadline=start + 0.5)
+            assert monotonic() - start < 4
+
+    def test_a_wait_has_its_ordinary_limit_again_when_the_run_ends(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        store = _store(ledger_db, tmp_path)
+        waits = RunLockWaits(ledger_db.engine, stop=Event())
+        with waits.at_work(), hold_database(ledger_db, Event()), ThreadPoolExecutor(1) as pool:
+            pool.submit(lambda: (sleep(1.5), waits.limit()))
+            start = monotonic()
+            with pytest.raises((PayloadContentionError, PayloadDeadlineError)):
+                store.acquire(_DATA, deadline=OperationDeadline(start + 0.5))
+            assert 1.5 <= monotonic() - start < 6
+
     def test_lost_authority_ends_the_wait_before_a_stop_does(self, ledger_db: LandscapeDB, tmp_path: Path, counts: Counts) -> None:
         store = _store(ledger_db, tmp_path)
         stop = Event()
@@ -349,8 +367,12 @@ class PhaseRetryCases:
             store.acquire(_DATA, deadline=OperationDeadline(monotonic() + 20))
         assert attempt_states(ledger_db) == []
 
-    @pytest.mark.parametrize("at_work", [True, False])
-    def test_every_other_reason_uses_the_budget_up(self, ledger_db: LandscapeDB, tmp_path: Path, counts: Counts, at_work: bool) -> None:
+    @pytest.mark.parametrize(
+        ("reason", "at_work"), [("connect", True), ("connect", False), ("disconnect", False), ("deadlock", False), ("serialization", False)]
+    )
+    def test_every_other_reason_uses_the_budget_up(
+        self, ledger_db: LandscapeDB, tmp_path: Path, counts: Counts, reason: str, at_work: bool
+    ) -> None:
         store = _store(ledger_db, tmp_path)
         deadline = OperationDeadline(monotonic() + 1.0)
 
@@ -359,14 +381,117 @@ class PhaseRetryCases:
 
         with (
             RunLockWaits(ledger_db.engine, stop=None).at_work() if at_work else nullcontext(),
-            patch.object(arbitration, "transient_reason", return_value="disconnect"),
+            patch.object(arbitration, "transient_reason", return_value=reason),
             patch.object(module, "claim_on", side_effect=always),
             pytest.raises(DBAPIError),
         ):
             store.acquire(_DATA, deadline=deadline)
         assert deadline.end == float(deadline)
         assert monotonic() >= deadline.end - 0.3
-        assert counts.exhausted.added == [{"phase": "claim", "reason": "disconnect"}]
+        assert counts.exhausted.added == [{"phase": "claim", "reason": reason}]
+
+    @pytest.mark.parametrize("reason", ["deadlock", "serialization", "idle_timeout", "disconnect"])
+    def test_a_run_at_work_may_lose_eight_long_attempts_in_a_row(
+        self, ledger_db: LandscapeDB, tmp_path: Path, counts: Counts, reason: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(arbitration, "_BACKOFF_LONGEST_SECONDS", 0.05)
+        store = _store(ledger_db, tmp_path)
+        original = module.claim_on
+        claims: list[Connection] = []
+        losses = 8
+
+        def loses(conn: Connection, *args: Any, **kwargs: Any) -> Any:
+            claims.append(conn)
+            assert len(claims) < 30, "repeated without a limit"
+            claimed = original(conn, *args, **kwargs)
+            if len(claims) > losses:
+                return claimed
+            sleep(0.3)
+            raise OperationalError("SELECT 1", None, ConnectionResetError("lost"))
+
+        with (
+            RunLockWaits(ledger_db.engine, stop=None).at_work(),
+            patch.object(arbitration, "transient_reason", return_value=reason),
+            patch.object(module, "claim_on", side_effect=loses),
+        ):
+            # Each attempt works for longer than the operation may wait, and the ninth one is saved.
+            store.acquire(_DATA, deadline=OperationDeadline(monotonic() + 0.27))
+            assert len(claims) == losses + 1
+            assert attempt_states(ledger_db) == [PayloadAttemptState.SEALED]
+            # Attempts that never succeed still end, with an error after which the run is resumed.
+            claims.clear()
+            losses = 100
+            with pytest.raises(DBAPIError) as failure:
+                store.acquire(b"next", deadline=OperationDeadline(monotonic() + 1.0))
+        assert "elspeth resume" in failure.value.__notes__[0] and f"last wait was: {reason}" in failure.value.__notes__[0]
+        assert 9 <= len(claims) <= 12
+        assert counts.exhausted.added == [{"phase": "claim", "reason": reason}]
+        assert attempt_states(ledger_db) == [PayloadAttemptState.SEALED]
+
+    @pytest.mark.parametrize("ends_in", ["seal", "abort", "repair"])
+    def test_file_work_that_outlasts_the_budget_does_not_end_the_operation(
+        self, ledger_db: LandscapeDB, tmp_path: Path, counts: Counts, ends_in: str
+    ) -> None:
+        store = _store(ledger_db, tmp_path)
+        store = replace(store, limits=replace(store.limits, completion_timeout_ms=500))
+        if ends_in == "repair":
+            store.acquire(_DATA, deadline=monotonic() + 20)
+            (store.binding.root / _KEY[:2] / _KEY).unlink()
+        verify = module.files.verify_member
+        refused = PayloadAttemptError("the member was refused")
+
+        def slow(*args: Any, **kwargs: Any) -> Any:
+            sleep(2.0)
+            if ends_in == "abort":
+                raise refused
+            return verify(*args, **kwargs)
+
+        deadline = OperationDeadline(monotonic() + 1.0)
+        with patch.object(module.files, "verify_member", side_effect=slow):
+            if ends_in == "abort":
+                with pytest.raises(PayloadAttemptError) as failure:
+                    store.acquire(_DATA, deadline=deadline)
+                assert failure.value is refused
+            else:
+                # Two members: the second one starts after the budget as well.
+                sealed = store.acquire_many(supplied=(_DATA, b"second"), adopt=(), deadline=deadline)
+                assert store.read_held(sealed, _KEY) == _DATA
+        states = {
+            "seal": [PayloadAttemptState.SEALED],
+            "abort": [PayloadAttemptState.INVALIDATED],
+            "repair": [PayloadAttemptState.SEALED, PayloadAttemptState.INVALIDATED, PayloadAttemptState.SEALED],
+        }
+        assert sorted(attempt_states(ledger_db)) == sorted(states[ends_in])
+        assert counts.nothing()
+
+    # A completion that has more time than the operation has a clock of its own.
+    @pytest.mark.parametrize("completion_ms", [500, 5000])
+    def test_transactions_that_outlast_the_budget_do_not_end_the_operation(
+        self, ledger_db: LandscapeDB, tmp_path: Path, counts: Counts, completion_ms: int
+    ) -> None:
+        store = _store(ledger_db, tmp_path)
+        store = replace(store, limits=replace(store.limits, completion_timeout_ms=completion_ms))
+        store.acquire(_DATA, deadline=monotonic() + 20)
+        (store.binding.root / _KEY[:2] / _KEY).unlink()
+
+        def slow(original: Callable[..., Any]) -> Callable[..., Any]:
+            def run(conn: Connection, *args: Any, **kwargs: Any) -> Any:
+                result = original(conn, *args, **kwargs)
+                sleep(1.5)
+                return result
+
+            return run
+
+        # The lost payload takes a claim, an abort, a second claim and a seal, and each of them alone takes longer than the budget.
+        with (
+            patch.object(module, "claim_on", side_effect=slow(module.claim_on)) as claims,
+            patch.object(module, "abort_on", side_effect=slow(module.abort_on)) as aborts,
+            patch.object(module, "seal_on", side_effect=slow(module.seal_on)) as seals,
+        ):
+            sealed = store.acquire(_DATA, deadline=OperationDeadline(monotonic() + 1.0))
+        assert (claims.call_count, aborts.call_count, seals.call_count) == (2, 1, 1)
+        assert store.read_held(sealed, _KEY) == _DATA
+        assert counts.nothing()
 
     def test_a_claim_that_commits_late_is_still_sealed(self, ledger_db: LandscapeDB, tmp_path: Path, counts: Counts) -> None:
         store = _store(ledger_db, tmp_path)

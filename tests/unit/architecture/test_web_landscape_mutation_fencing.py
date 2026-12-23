@@ -1251,7 +1251,7 @@ _EXPECTED_PRODUCTION_CALLER_SHA256 = "82c405727bae2b3396a7492a7878390626a874244f
 # Staging expiry and invalidated-attempt cleanup add two more.
 # The release uses its locked connection for holds, flush and quarantines. The scheduler event carries the follower result.
 # A refused payload reference records its decision under the caller's worker fence:
-# record_refused_references -> _insert_event_on. One arrival.
+# _save_refused -> _insert_event_on. One arrival.
 # An item outcome writes its member losses inside its own fenced transaction:
 # record_token_outcome -> record_group_losses. The close of that claim marks such
 # a loss adopted: record_group_losses -> _adopt_committed_losses. Two arrivals.
@@ -1289,7 +1289,10 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 252
 # publication._publish_on passes a page of members to _write_on on the same connection:
 # b004e07fc78f2c5c -> cd0fbca9c150fabe. Measured by the gate's scanner against an archive
 # of the base: one moved, no arrivals or departures.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "02a2078c6c70d3fa78b2e83cf409ec487f8ab7a44ec2eff7e517d06c3ffbab73"
+# rejections: _insert_event_on is called from the phase bodies _save_rejection.save and
+# _save_refused.save instead of record_rejection and record_refused_references. Same helper and
+# call fingerprints; measured against an archive of the base: two moved, no arrivals or departures.
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "3fbb5c25349bdb0e160d4095313273a368eb839e7a04e77490c04c7cccd56a8d"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -11725,12 +11728,12 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/core/payload_ledger/runtime.py",
             "RunPayloadStore",
-            "09eec3c1476a4f399965f6468d7e28c49cc0a329961002603b077ad9114c70a9",
+            "6301530e14d9bbdc467a16c820ace3ab725df7d865de0e9a586e73e36107fad2",
         ),
         (
             "src/elspeth/core/payload_ledger/runtime.py",
             "RunPayloadContext",
-            "8693bb290495f3793894b61d5f7f9018e1f811930deb801402d14d3e323a637e",
+            "53f993534da3cf70d899018628abc31f6073e2954847635fd37da2eb68870429",
         ),
         (
             "src/elspeth/core/payload_ledger/permit.py",
@@ -18303,7 +18306,12 @@ _REVIEWED_REGISTRY_MODULES = {
     # and also takes a connect that timed out, a name that did not resolve and psycopg2. A repeat
     # after a failed connect must fit in what is left of the budget. The openers, the SET LOCAL
     # statements, the binding recheck and "never repeat after COMMIT was sent" are unchanged.
-    _PAYLOAD_ARBITRATION_PATH: "5c91c713119eaaac38d148edac80b34aa22c79e0ec191ee93d59bf1232341820",
+    # 5c91c713… -> the value below: a run at work repeats its transaction while a lock is held, after a
+    # statement limit (with twice the limit) and after up to eight lost attempts in a row without using
+    # up the budget. Its own work does not use it up either. The openers, the SET
+    # LOCAL statements, their readback, the binding recheck and "never repeat after COMMIT was sent"
+    # are unchanged.
+    _PAYLOAD_ARBITRATION_PATH: "05e3bf75175e36bde70f6b3b50ae18cdbe212bd13a2c2633b103ecf719f2450c",
 }
 
 
@@ -19598,7 +19606,9 @@ _PAYLOAD_CONTRACTS = {
     # an authority, a holder or a storage class changed.
     # 4c3d1cb2… -> the value below: ArbitrationLimits gains completion_timeout_ms, the time
     # that a committed claim has for its seal or abort. Nothing else changed.
-    "src/elspeth/contracts/payload_policy.py": "3b644d4383ec395160b6cb17bf5a40b31d02c3c3d3333aa7066b161d0d449944",
+    # 3b644d43… -> the value below: adds OperationDeadline, a deadline that waiting for others and own
+    # work can move, and own_work. No field that names an authority, a holder or a storage class changed.
+    "src/elspeth/contracts/payload_policy.py": "3ecef889d34c4be1b1d9c27d98cbc77d3b760e7925d69d04c2c6b3be6083d7b4",
     "src/elspeth/contracts/row_data.py": "d961f98aaea1a8c8cb8fd932addf0dafc3b35aa845e83d518537bf55ef5b3ea3",
 }
 
@@ -23144,13 +23154,11 @@ _PREPARATION_TRANSACTIONS = {
         "read_only_connection",
         "d05d48b08e105cc05e51869e14e86c292bd06fb9f14d5caeb2543c35d4ae8a1f",
     ),
-    (f"{_PAYLOAD_LEDGER_PREFIX}runtime.py", "RunPayloadStore._unheld"): (
+    # The decisions of this port that write nothing (_unheld, _check_pin and
+    # require_inherited) share one repeated transaction.
+    (f"{_PAYLOAD_LEDGER_PREFIX}runtime.py", "RunPayloadStore._check"): (
         "_transaction",
-        "51fa5c54f4ddd98889dc7ac904f3e08ea3e15aecbc27da7c9f8a35aa41824ac9",
-    ),
-    (f"{_PAYLOAD_LEDGER_PREFIX}runtime.py", "RunPayloadStore._check_pin"): (
-        "_transaction",
-        "987be93c6ec05c21784d2d252d5f812f8e6076dcd81c2d4363455767163f91ae",
+        "c008a78858d0235b390a0d839011c3f90a53539e1a4e9bb88e8b9f160b03c2f8",
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore._claim"): (
         "durable_phase",
@@ -23164,17 +23172,17 @@ _PREPARATION_TRANSACTIONS = {
         "durable_phase",
         "4a2d36b4f848d40e35d46b4d715a5aaf18de42bc2e8c9d47aa7dd5b16b4eecc1",
     ),
-    (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore._record_miss"): (
-        "durable_transaction",
-        "11876e4a37c74131cb81e5d81ef668020654392e44472426b95944a84473f6ba",
+    (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore._save_miss"): (
+        "durable_phase",
+        "cf760e48531e5585c6fc89a5143ddb15c8c67aa9f60b4e1d1aba71543e73376b",
     ),
-    (f"{_PAYLOAD_LEDGER_PREFIX}rejections.py", "record_rejection"): (
-        "durable_transaction",
-        "ab474e7ea03f50bbf8c2144cb0a8ea3a84991e70d2a549f8cb75933e0abae748",
+    (f"{_PAYLOAD_LEDGER_PREFIX}rejections.py", "_save_rejection"): (
+        "durable_phase",
+        "4dee675751eade2d6eb2b93dd7085dec7625e005cac42080aee5299b1e02090f",
     ),
-    (f"{_PAYLOAD_LEDGER_PREFIX}rejections.py", "record_refused_references"): (
-        "durable_transaction",
-        "7bbab401146b352411fd31450edf494f9b9f76eae49e78553dfa17a317426111",
+    (f"{_PAYLOAD_LEDGER_PREFIX}rejections.py", "_save_refused"): (
+        "durable_phase",
+        "34cde7b9bcc2c7a078bb2fdae1378995f86f063b0d849028eb0e50ffe16cbdb3",
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}runtime.py", "RunPayloadContext.stage"): (
         "durable_transaction",
@@ -23336,7 +23344,8 @@ def _preparation_callback(node: ast.Call, argument: ast.expr, resolver: _Resolve
         return False
     owner = _owner_function(node)
     return owner is not None and any(
-        isinstance(block, ast.With) and _owned_preparation_block(block, resolver) for block in _walk_same_scope(owner)
+        (isinstance(block, ast.With) and _owned_preparation_block(block, resolver)) or _owned_preparation_phase(block, resolver)
+        for block in (*_walk_same_scope(owner), *owner.body)
     )
 
 
@@ -23398,7 +23407,7 @@ def test_arbitration_transaction_callback_requires_exact_local_partial_and_consu
         for before, after in (
             ("partial(_transaction,", "partial(_transaction, other,"),
             ("from functools import", "from foreign import"),
-            ("durable_transaction(", "other("),
+            ("durable_transaction(" if name == "runtime" else "durable_phase(", "other("),
         ):
             assert before in source
             changed = _parse_source(path, source.replace(before, after))
@@ -23408,9 +23417,9 @@ def test_arbitration_transaction_callback_requires_exact_local_partial_and_consu
                 before,
             )
     assert measured == {
-        "record_rejection",
-        "record_refused_references",
-        "LedgerStore._record_miss",
+        "LedgerStore._save_miss",
+        "_save_rejection",
+        "_save_refused",
         "RunPayloadContext.stage",
         "RunPayloadContext.retire_staging",
     }

@@ -356,11 +356,10 @@ class RunPayloadStore:
         require_no_active_transaction(self.db.engine)
         if type(content) is not bytes:
             raise TypeError("Expected bytes for payload storage")
-        deadline = self._policy.deadline()
         key = sha256(content).hexdigest()
         association = PayloadAssociation(field_name, key, critical)
         if self.authority.active_run:
-            self._receipts.remember(self._ledger.acquire(content, deadline=deadline))
+            self._receipts.remember(self._ledger.acquire(content, deadline=self._policy.deadline()))
             return key
         # A staged digest can occur under multiple roles. Promotion must
         # cover every staged attempt and exactly one seal per digest.
@@ -369,7 +368,7 @@ class RunPayloadStore:
                 if self.retrieve(key) != content:
                     raise IntegrityError("Staged payload differs from the supplied bytes")
             else:
-                self._receipts.remember(self._ledger.acquire(content, deadline=deadline))
+                self._receipts.remember(self._ledger.acquire(content, deadline=self._policy.deadline()))
             self._receipts.associate(association)
         return key
 
@@ -445,23 +444,23 @@ class RunPayloadStore:
         with self._receipts.lock:
             if pin is not None and (field_name, ref) not in self._receipts.roles:
                 raise PayloadAuthorityError("Role is absent from staging")
-        self._hold_incarnation(ref, incarnation, deadline)
+        self._hold_incarnation(ref, incarnation)
 
     def require_current(self, ref: str, *, incarnation: int) -> None:
         """Hold the exact member of a publication independently checked by its owner."""
         require_no_active_transaction(self.db.engine)
         self._active_only()
         _check_version(ref, incarnation)
-        self._hold_incarnation(ref, incarnation, self._policy.deadline())
+        self._hold_incarnation(ref, incarnation)
 
-    def _hold_incarnation(self, ref: str, incarnation: int, deadline: float) -> None:
+    def _hold_incarnation(self, ref: str, incarnation: int) -> None:
         with self._receipts.lock:
             cold = ref not in self._receipts.by_digest
             if cold:
                 # A new leader must acquire its own fresh attempt, even for
                 # an independently protected, already published dependency.
                 self._active_only()
-                sealed = self._ledger.adopt(ref, deadline=deadline)
+                sealed = self._ledger.adopt(ref, deadline=self._policy.deadline())
             else:
                 sealed = self._receipts.by_digest[ref]
                 self._ledger._check_hold(sealed)
@@ -473,16 +472,15 @@ class RunPayloadStore:
     def _read(self, key: str, max_bytes: int | None) -> bytes | None:
         require_no_active_transaction(self.db.engine)
         _check_digest(key)
-        deadline = self._policy.deadline()
         with self._receipts.lock:
             if key not in self._receipts.by_digest:
                 self._unheld(key)
             sealed = self._receipts.by_digest[key]
         if self._source_pin is not None:
-            self._check_pin(self._source_pin, deadline, key=key)
+            self._check_pin(self._source_pin, self._policy.deadline(), key=key)
         content = self._ledger.read_held(sealed, key, max_bytes=max_bytes)
         if self._source_pin is not None:
-            self._check_pin(self._source_pin, deadline, key=key)
+            self._check_pin(self._source_pin, self._policy.deadline(), key=key)
         return content
 
     def retrieve(self, content_hash: str) -> bytes:
@@ -620,7 +618,6 @@ class RunPayloadStore:
 
     def _prepare_seals(self, keys: set[str]) -> tuple[SealedAttempt, ...]:
         """Recheck exact seals, acquiring fresh coverage for unmatched members."""
-        deadline = self._policy.deadline()
         chosen: list[SealedAttempt] = []
         with self._receipts.lock:
             cached = self._receipts.by_digest
@@ -633,7 +630,7 @@ class RunPayloadStore:
                         chosen.append(existing)
                         keys.difference_update(held)
         for batch in batched(sorted(keys), self._policy.max_members, strict=False):
-            fresh = self._ledger.acquire_many(supplied=(), adopt=batch, deadline=deadline)
+            fresh = self._ledger.acquire_many(supplied=(), adopt=batch, deadline=self._policy.deadline())
             self._receipts.remember(fresh)
             chosen.append(fresh)
         return tuple(chosen)
@@ -883,8 +880,7 @@ class RunPayloadContext:
             policy=effective,
             dependencies=dependencies,
         )
-        deadline = effective.deadline()
-        with _transaction(db, effective.limits, deadline, read_only=True) as conn:
+        with _transaction(db, effective.limits, effective.deadline(), read_only=True) as conn:
             # EXECUTING must still match the immutable permit on the header.
             row = conn.execute(select(permits).where(permits.c.run_id == self.run_id)).one_or_none()
             original = None if row is None else RunStartPermitBinding(self.run_id, row.permit_id, row.permit_epoch, row.subject_hash)
@@ -907,7 +903,9 @@ class RunPayloadContext:
                     current = cached[key]
                     active._ledger._check_hold(current)
                 else:
-                    current = active._ledger.acquire_many(supplied=(), adopt=tuple(m.sha256 for m in seal.members), deadline=deadline)
+                    current = active._ledger.acquire_many(
+                        supplied=(), adopt=tuple(m.sha256 for m in seal.members), deadline=effective.deadline()
+                    )
                     self._active.remember(current)
                 active._receipts.remember(current)
         return active
@@ -918,17 +916,18 @@ class RunPayloadContext:
         if not isinstance(pin, UsePin):
             raise PayloadAdmissionError("Expected an exact source pin")
         store = self.store
-        deadline = store._policy.deadline()
         if store._source_pin is not None:
             if store._source_pin != pin:
                 raise PayloadAdmissionError("Staging already has a different source pin")
-            store._check_pin(pin, deadline)
+            store._check_pin(pin, store._policy.deadline())
             return self
         with store._receipts.lock:
             if store._receipts.by_digest:
                 raise PayloadAdmissionError("Inherit source evidence before staging preflight inputs")
         copied = RunPayloadStore(store._ledger, store._policy, pin)
         for page in batched(pin.members, min(100, store._policy.max_members), strict=False):
+            # A page is one operation. The source run may have any number of them.
+            deadline = store._policy.deadline()
             with _transaction(self.db, store._policy.limits, deadline) as conn:
                 lock_source_and_target_on(conn, store.binding, pin, target=store.authority.holder)
                 store._ledger._authorize(conn)
@@ -939,5 +938,5 @@ class RunPayloadContext:
             if tuple((m.sha256, m.incarnation) for m in sealed.members) != tuple((m.sha256, m.incarnation) for m in page):
                 raise PayloadAdmissionError("Acquired incarnation differs from the source pin")
             copied._receipts.remember(sealed)
-        copied._check_pin(pin, deadline)
+        copied._check_pin(pin, store._policy.deadline())
         return RunPayloadContext(copied, self._request_id)

@@ -35,7 +35,7 @@ class LockWaitStopped(BaseException):
 
 
 class RunLockWaits:
-    """The wait policy of one run on its own engine, from :meth:`begin` to :meth:`end`."""
+    """The wait policy of one run on its own engine, from :meth:`start` to :meth:`end`."""
 
     def __init__(self, engine: Engine, *, stop: threading.Event | None, check_authority: Callable[[], None] | None = None) -> None:
         self._engine = engine
@@ -44,7 +44,7 @@ class RunLockWaits:
         self._limited = threading.Event()
         self._previous: RunLockWaits | None = None
 
-    def begin(self) -> None:
+    def start(self) -> None:
         with _REGISTERED_GUARD:
             self._previous = _REGISTERED.get(self._engine)
             _REGISTERED[self._engine] = self
@@ -66,7 +66,7 @@ class RunLockWaits:
     @contextmanager
     def at_work(self) -> Iterator[None]:
         """Hold the policy for this block, however it ends."""
-        self.begin()
+        self.start()
         try:
             yield
         finally:
@@ -113,19 +113,27 @@ class HeldLockWait:
         self._since = monotonic()
         self._reported: float | None = None
 
+    def may_repeat(self) -> bool:
+        """Whether a run at work may start the transaction again. Raise when it lost its authority or is asked to stop."""
+        run = self._run
+        if run is None or run.limited:
+            return False
+        run.check_authority()
+        if run.stopping:
+            raise LockWaitStopped(
+                f"Stopped after {monotonic() - self._since:.0f} s of waiting for {self._lock}. The waiting transaction did not run."
+            )
+        return True
+
     def goes_on(self) -> bool:
         """Whether the lock, which is held, may be asked for again without a limit.
 
         The caller holds no database lock when it calls this. False leaves
         the decision to the caller's own limit.
         """
-        run = self._run
-        if run is None or run.limited:
+        if not self.may_repeat():
             return False
-        run.check_authority()
         waited = monotonic() - self._since
-        if run.stopping:
-            raise LockWaitStopped(f"Stopped after {waited:.0f} s of waiting for {self._lock}. Nothing was written.")
         if self._reported is None or waited - self._reported >= _REPORT_SECONDS:
             self._reported = waited
             logger.warning(

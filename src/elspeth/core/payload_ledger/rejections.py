@@ -16,6 +16,7 @@ from sqlalchemy import Connection, select
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.payload_dependencies import DependencyFailure, DependencyManifest, DependencyRejection
 from elspeth.contracts.payload_identity import HolderKey, _check_digest, _validate_id
+from elspeth.contracts.payload_policy import OperationDeadline
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.journal import defer_journal_delivery
@@ -23,7 +24,7 @@ from elspeth.core.landscape.schema import PayloadAuditEventKind
 from elspeth.core.landscape.schema import payload_audit_events_table as events
 from elspeth.core.payload_ledger.arbitration import _transaction
 from elspeth.core.payload_ledger.discrepancy import _Event, _insert_event_on
-from elspeth.core.payload_ledger.durability import durable_transaction
+from elspeth.core.payload_ledger.durability import durable_phase
 from elspeth.core.payload_ledger.store import LedgerStore
 
 
@@ -89,16 +90,33 @@ def record_rejection(
         }
     )
     event = _Event(envelope_sha256, PayloadAuditEventKind.DECISION, operation_id, actor, evidence)
-    confirm = partial(_matches_on, namespace=namespace, event_id=event_id, expected=event)
-    deadline = monotonic() + ledger.limits.statement_timeout_ms / 1000
-    opener = partial(_transaction, ledger.db, ledger.limits, deadline)
-    with (
-        defer_journal_delivery(ledger.db.engine),
-        durable_transaction(ledger.db, transaction=opener, confirm=confirm) as conn,
-    ):
+    with defer_journal_delivery(ledger.db.engine):
+        _save_rejection(ledger, _deadline(ledger), event_id, event)
+
+
+def _deadline(ledger: LedgerStore) -> OperationDeadline:
+    return OperationDeadline(monotonic() + ledger.limits.statement_timeout_ms / 1000)
+
+
+# Like every step of the ledger, the two saves below are repeated in a new
+# transaction after a wait that came before their COMMIT.
+def _save_rejection(ledger: LedgerStore, deadline: OperationDeadline, event_id: str, event: _Event) -> None:
+    def save(conn: Connection) -> None:
         ledger._authorize(conn)
-        if not confirm(conn):
+        if not _matches_on(conn, namespace=ledger.binding.namespace, event_id=event_id, expected=event):
             _insert_event_on(conn, ledger.binding, event_id, event)
+
+    def saved(conn: Connection, _done: None) -> bool:
+        return _matches_on(conn, namespace=ledger.binding.namespace, event_id=event_id, expected=event)
+
+    durable_phase(
+        ledger.db,
+        deadline,
+        "settle",
+        transaction=partial(_transaction, ledger.db, ledger.limits, deadline),
+        body=save,
+        confirm=saved,
+    )
 
 
 _REFUSED = "payload_reference_refused"
@@ -192,16 +210,27 @@ def record_refused_references(
         # A row carries the same malformed value through each of its envelopes.
         if _all_present_on(conn, event_ids=frozenset(planned)):
             return
-    deadline = monotonic() + ledger.limits.statement_timeout_ms / 1000
-    opener = partial(_transaction, ledger.db, ledger.limits, deadline)
-    confirm = partial(_all_present_on, event_ids=frozenset(planned))
-    with (
-        defer_journal_delivery(ledger.db.engine),
-        durable_transaction(ledger.db, transaction=opener, confirm=confirm) as conn,
-    ):
+    with defer_journal_delivery(ledger.db.engine):
+        _save_refused(ledger, _deadline(ledger), planned)
+
+
+def _save_refused(ledger: LedgerStore, deadline: OperationDeadline, planned: Mapping[str, _Event]) -> None:
+    def save(conn: Connection) -> None:
         # This locks the RUN's holder, so two workers cannot both insert one decision.
         ledger._authorize(conn)
         present = _present_on(conn, planned)
         for event_id, decision in planned.items():
             if event_id not in present:
                 _insert_event_on(conn, ledger.binding, event_id, decision)
+
+    def saved(conn: Connection, _done: None) -> bool:
+        return _all_present_on(conn, event_ids=frozenset(planned))
+
+    durable_phase(
+        ledger.db,
+        deadline,
+        "settle",
+        transaction=partial(_transaction, ledger.db, ledger.limits, deadline),
+        body=save,
+        confirm=saved,
+    )

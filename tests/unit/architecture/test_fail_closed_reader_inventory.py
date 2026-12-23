@@ -47,6 +47,10 @@ _REVIEWED_UNRESOLVED: dict[tuple[str, str], str] = {
         "elspeth.engine.orchestrator.join_admission.JoinAdmissionService.join_run",
     ): "Landscape run-lifecycle read; core code cannot raise the session-store absence errors.",
     (
+        "src/elspeth/engine/orchestrator/resume.py",
+        "elspeth.engine.orchestrator.resume.ResumeCoordinator.resume",
+    ): "Landscape run-lifecycle read; the handler replaces only LockWaitStopped, by the signal of an interrupted run.",
+    (
         "src/elspeth/web/_aws_ecs_acceptance/operator_telemetry.py",
         "elspeth.web._aws_ecs_acceptance.operator_telemetry._read_landscape_started_at",
     ): "Landscape run-lifecycle read, not a session reader.",

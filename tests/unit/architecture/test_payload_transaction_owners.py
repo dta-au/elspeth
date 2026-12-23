@@ -93,8 +93,8 @@ def _change(units: Sequence[gate.SourceUnit], path: str, before: str, after: str
         ),
         (
             "store",
-            "from elspeth.core.payload_ledger.durability import durable_phase, durable_transaction",
-            "from foreign import durable_phase, durable_transaction",
+            "from elspeth.core.payload_ledger.durability import durable_phase",
+            "from foreign import durable_phase",
         ),
         ("store", "return claim_on(conn,", "return claim_on(other,"),
         ("store", "return claim_on(conn,", "conn.commit()\n            return claim_on(conn,"),

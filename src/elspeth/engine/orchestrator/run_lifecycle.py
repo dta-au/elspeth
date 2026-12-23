@@ -798,20 +798,25 @@ class RunLifecycleCoordinator:
         run_start_time = time.perf_counter()
         run_span_stack = ExitStack()
 
-        def _check_combined_coordination_latch() -> None:
-            """Require both the engine seat and optional caller authority."""
+        def _check_authority_while_waiting() -> None:
+            # Before the heartbeat starts, only the caller can lose the run.
             if _heartbeat is not None:
                 _heartbeat.check_and_raise()
             caller_authority.check()
 
         # From here on the run waits for a lock that is held, until a stop. The
         # end of a run that did not complete is written with ordinary limits.
-        lock_waits = RunLockWaits(self._db.engine, stop=shutdown_event, check_authority=_check_combined_coordination_latch)
-        lock_waits.begin()
+        lock_waits = RunLockWaits(self._db.engine, stop=shutdown_event, check_authority=_check_authority_while_waiting)
+        lock_waits.start()
         try:
             self._record_preflight_results(factory, preflight_results, coordination_token=coordination_token)
             _heartbeat = RunHeartbeatThread(factory.run_coordination, member_token=coordination_token.membership)
             _heartbeat.start()
+
+            def _check_combined_coordination_latch() -> None:
+                """Require both the engine seat and optional caller authority."""
+                _heartbeat.check_and_raise()
+                caller_authority.check()
 
             def begin_plugin_effects() -> RecorderFactory | None:
                 nonlocal factory, payload_store

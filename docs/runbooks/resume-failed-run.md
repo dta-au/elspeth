@@ -309,10 +309,13 @@ the dry run reports `Resumable: yes`, use `elspeth resume` instead.
 
 A payload ledger step that meets a lock wait, a time limit or a lost
 connection before its commit is repeated in a new transaction, for up to 30
-seconds per operation. The first wait of a step is logged once as a warning:
+seconds per operation. While a run is at work, the first eight attempts in a
+row that it loses to a deadlock or with its connection do not count towards
+the 30 seconds, however long they took; a server that accepts no connection
+always does. The first wait of a step is logged once as a warning:
 
 ```text
-The payload ledger is waiting for the Landscape database (<dialect> <host> <database>) in its <step> step: <reason>. It repeats the step within its time budget.
+The payload ledger is waiting for the Landscape database (<dialect> <host> <database>) in its <step> step: <reason>. It repeats the step within its limits.
 ```
 
 If the budget runs out, the run fails with the last database error, and a
@@ -340,6 +343,15 @@ Where a metrics exporter is installed, the counters
 `payload_ledger_phase_waits_total`, `payload_ledger_phase_retries_total` and
 `payload_ledger_phase_budget_exhausted_total` show such waits by step and
 reason before a run fails.
+
+The time that a step itself needs does not use the budget up: to write, read
+and check its payload files, and to run and commit its transaction. On
+PostgreSQL a statement that reaches its time limit (6 seconds) is repeated,
+from the start of its step, with twice the limit, and a warning names the step
+and the new limit. That limit applies to this one operation. A stop request is
+noticed when the running statement ends. That is at most its current limit,
+which exceeds a minute only when a single statement has already used up 48
+seconds.
 
 A lock that another writer holds does not use the budget up while the run is
 at work. The step waits for as long as the lock is held, and so does every

@@ -60,6 +60,8 @@ _BEGIN_WRITE = """\
 def begin_write(engine, *, sqlite_busy_timeout_ms=None):
     started = monotonic()
     told = False
+    held = HeldLockWait(engine, "the SQLite write lock of the Landscape database")
+    request_ms: Callable[[], int] | None = None
     while True:
         with _maybe_serialize_shared_connection(engine), engine.connect() as conn:
             conn.execution_options(**{WRITE_INTENT_OPTION: True})
@@ -69,7 +71,8 @@ def begin_write(engine, *, sqlite_busy_timeout_ms=None):
                 return
             refusals = _sqlite_begin_refusals(conn)
             try:
-                transaction = conn.begin()
+                with nullcontext() if request_ms is None else sqlite_busy_timeout(conn, request_ms):
+                    transaction = conn.begin()
             except refusals as exc:
                 if _sqlite_write_lock_busy(exc) and monotonic() - started < WINDOW:
                     continue

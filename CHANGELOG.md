@@ -638,8 +638,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   as another writer holds it. This applies to every write on SQLite and to
   payload ledger steps on both databases. The wait is logged as a warning at
   its start and every minute, and a stop request ends it: the run is then
-  interrupted. Every other cause of a delay keeps its limit, and so do
-  commands that have not started their run, web requests and purge.
+  interrupted. The time that a payload step itself needs for its files and its
+  transactions is not limited either, so large payloads, slow storage and a
+  slow database do not end a run. Every other cause of a delay keeps its
+  limit, and so do commands that have not started their run, web requests and
+  purge.
 - Both ends of a PostgreSQL connection to the Landscape database notice after
   about a minute that the machine at the other end is gone. Keepalive values in
   the database URL win.

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
@@ -20,7 +21,7 @@ from elspeth.cli import app
 from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.core.landscape import database
 from elspeth.core.landscape.execution import sink_effect_lifecycle
-from elspeth.core.payload_ledger import runtime
+from elspeth.core.payload_ledger import files, runtime
 from elspeth.core.payload_ledger.store import LedgerStore
 from elspeth.engine.orchestrator import run_lifecycle
 
@@ -224,6 +225,31 @@ def test_a_stop_ends_the_wait_and_leaves_an_interrupted_run(
         assert "source_not_exhausted" in resumed.output
         return
     assert resumed.exit_code == 0, resumed.output
+    assert _delivered(tmp_path) == ["id", "0", "1", "2"]
+
+
+def test_a_run_outlives_storage_that_is_slower_than_its_budgets(tmp_path: Path, settings: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No lock is held here: the file work of one payload operation takes longer than the operation may."""
+    shipped = runtime.RunPayloadPolicy.for_storage
+
+    def brief(*, shared: bool) -> RunPayloadPolicy:
+        policy = shipped(shared=shared)
+        return replace(policy, operation_seconds=1.0, limits=replace(policy.limits, completion_timeout_ms=200))
+
+    verify = files.verify_member
+    stored: list[float] = []
+
+    def slow(*args: Any, **kwargs: Any) -> Any:
+        stored.append(time.monotonic())
+        if len(stored) == 1:
+            time.sleep(_HOLD_SECONDS)
+        return verify(*args, **kwargs)
+
+    monkeypatch.setattr(runtime.RunPayloadPolicy, "for_storage", brief)
+    monkeypatch.setattr(files, "verify_member", slow)
+    result = CliRunner().invoke(app, ["run", "--settings", str(settings), "--execute"])
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert stored[1] - stored[0] >= _HOLD_SECONDS
     assert _delivered(tmp_path) == ["id", "0", "1", "2"]
 
 

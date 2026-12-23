@@ -1841,14 +1841,20 @@ class RunCoordinationRepository:
             return False
         try:
             with begin_write(self._engine, sqlite_busy_timeout_ms=_no_wait if self._engine.dialect.name == "sqlite" else None) as conn:
-                seat = conn.execute(
-                    select(run_coordination_table.c.leader_worker_id, run_coordination_table.c.leader_heartbeat_expires_at)
+                incumbent = conn.scalar(
+                    select(run_coordination_table.c.leader_worker_id)
                     .where(run_coordination_table.c.run_id == run_id)
                     .with_for_update(nowait=True)
-                ).one_or_none()
-                if seat is None or seat.leader_worker_id is None:
+                )
+                if incumbent is None:
                     return True
-                return _utc(seat.leader_heartbeat_expires_at) < read_landscape_decision_time(conn)
+                database_now = read_landscape_decision_time(conn)
+                live = conn.scalar(
+                    select(run_coordination_table.c.leader_heartbeat_expires_at >= database_now).where(
+                        run_coordination_table.c.run_id == run_id
+                    )
+                )
+                return not live
         except SQLiteBeginBusy:
             return False
         except OperationalError as exc:

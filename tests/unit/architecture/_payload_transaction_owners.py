@@ -144,7 +144,7 @@ _OPERATIONS: dict[str, tuple[str, ...]] = {
 # confirmation in the same function. Pin only that executable function and
 # check the resolved imports and transferred connection separately.
 _OWNERS: dict[str, tuple[str, tuple[str, ...]]] = {
-    "arbitration._window": ("97c23850c0a8d4a9e0eb3b0b", ("arbitration._reserve_on", "arbitration._clear_on")),
+    "arbitration._window": ("9bad917845cc1d6509f5b527", ("arbitration._reserve_on", "arbitration._clear_on")),
     "cleanup.expire_staging": ("55f77bf0f3cf9c73555ba74a", ("authority.retire_staging_on",)),
     "cleanup.reap_invalidated": ("ed4471ed8f49b685390c8a20", ("attempts.reap_on",)),
     "effects.PayloadIssuer.__init__": ("059e0363736498e932c3a3d4", ("issuance.open_epoch_on",)),
@@ -177,16 +177,17 @@ _OWNERS: dict[str, tuple[str, tuple[str, ...]]] = {
     "grants.ShareGrants.hold": ("37be7b5f33f36d2c2d0fe2dd", ("pins.issue_share_pin_on",)),
     "inheritance.prepare_source_pin": ("1092cdd822720b50a3311e05", ("pins.issue_source_pin_on",)),
     "inheritance.release_source_pin": ("71c2f8a032dcbc825c58162f", ("pins.release_pin_on",)),
-    "rejections.record_rejection": ("0ee2b45127dec52b2c55adbc", ("discrepancy._insert_event_on",)),
-    "rejections.record_refused_references": ("8c415467ec958ea019de8277", ("discrepancy._insert_event_on",)),
+    "rejections._save_refused": ("34cde7b9bcc2c7a078bb2fda", ("discrepancy._insert_event_on",)),
+    "rejections._save_rejection": ("4dee675751eade2d6eb2b93d", ("discrepancy._insert_event_on",)),
     "runtime.RunPayloadContext.retire_staging": ("0ada05fdbae1317741619f27", ("authority.retire_staging_on",)),
     "runtime.RunPayloadContext.stage": ("919038bfcf5e8aaaa0d8e68a", ("authority.reserve_holder_on",)),
-    # The three phases of an acquisition are bounded repeats. Each hands a local
+    # The three phases of an acquisition, and the record of a refusal or of a
+    # lost payload, are repeats after a wait. Each hands a local
     # body to ``durable_phase``, which opens the durable transaction itself;
     # ``_phase_owner`` proves that form. Their routes are unchanged.
     "store.LedgerStore._abort": ("e810114645a616fce7b590bf", ("discrepancy.observe_on", "attempts.abort_on")),
     "store.LedgerStore._claim": ("f08d659ef047ed615eccd553", ("attempts.claim_on",)),
-    "store.LedgerStore._record_miss": ("11876e4a37c74131cb81e5d8", ("discrepancy.observe_on",)),
+    "store.LedgerStore._save_miss": ("cf760e48531e5585c6fc89a5", ("discrepancy.observe_on",)),
     "store.LedgerStore._seal": ("4a2d36b4f848d40e35d46b4d", ("attempts.seal_on", "discrepancy.record_repair_on")),
 }
 
@@ -473,8 +474,8 @@ def _within_owner(symbol: str, function: _Function, call: ast.Call, resolver: fe
     if symbol in _FORWARD or symbol in _OPERATIONS:
         return True
     if _phase_owner(call, resolver) is function:
-        # Only an acquisition of the store repeats its phases.
-        return symbol.startswith("store.")
+        # Only an acquisition of the store and the record of a refusal repeat their phases.
+        return symbol.startswith(("store.", "rejections."))
     owners = [
         item.context_expr
         for ancestor in fence._ancestors(call)
