@@ -18,7 +18,7 @@ import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -176,16 +176,6 @@ class DataverseLimiterRefusal(DataverseClientError):
 
 class DataverseNotConnected(DataverseClientError):
     """No connection was made or handed out, so no part of the request left."""
-
-
-@dataclass(frozen=True, slots=True)
-class _PreparedRequest:
-    """One admitted, authenticated and pinned request, ready to be sent."""
-
-    connection_url: str
-    headers: dict[str, str] = field(repr=False)
-    fingerprinted: dict[str, str]
-    extensions: dict[str, bytes] | None
 
 
 class DataverseHeaderRefusal(DataverseClientError):
@@ -811,8 +801,11 @@ class DataverseClient:
         timing: CallTiming,
         extra_headers: dict[str, str] | None,
         before_send: Callable[[], None] | None,
-    ) -> _PreparedRequest:
-        """Do everything that comes before the send. A failure here proves that nothing of this request left."""
+    ) -> tuple[str, dict[str, str], dict[str, bytes] | None, dict[str, str]]:
+        """Do everything that comes before the send. A failure here proves that nothing of this request left.
+
+        Returns the pinned URL, the headers, the transport extensions and the fingerprinted headers.
+        """
         try:
             acquire_rate_limit(self._limiter, self._shutdown_event, timing=timing)
         except LimiterWaitExceeded as exc:
@@ -855,14 +848,17 @@ class DataverseClient:
         # admission and request setup, immediately before each physical send.
         if before_send is not None:
             before_send()
-        return _PreparedRequest(connection_url, headers, fingerprinted, extensions)
+        return connection_url, headers, extensions, fingerprinted
 
     def _send_request(
         self,
         method: str,
         url: str,
-        request: _PreparedRequest,
         *,
+        connection_url: str,
+        headers: dict[str, str],
+        extensions: dict[str, bytes] | None,
+        fingerprinted: dict[str, str],
         timing: CallTiming,
         json_body: dict[str, object] | None,
     ) -> httpx.Response:
@@ -872,14 +868,14 @@ class DataverseClient:
             with http_deadline_scope(self._request_timeout_seconds), timing.provider_call():
                 if method == "PATCH":
                     return self._client.patch(
-                        request.connection_url,
+                        connection_url,
                         json=json_body,
-                        headers=request.headers,
-                        extensions=request.extensions,
+                        headers=headers,
+                        extensions=extensions,
                     )
-                return self._client.get(request.connection_url, headers=request.headers, extensions=request.extensions)
+                return self._client.get(connection_url, headers=headers, extensions=extensions)
         except InvalidHTTPHeaderValue:
-            raise DataverseHeaderRefusal(url=url, request_headers=request.fingerprinted, limiter_wait_ms=limiter_wait_ms) from None
+            raise DataverseHeaderRefusal(url=url, request_headers=fingerprinted, limiter_wait_ms=limiter_wait_ms) from None
         except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
             raise DataverseNotConnected(
                 f"Connection failed: {exc}",
@@ -887,7 +883,7 @@ class DataverseClient:
                 latency_ms=timing.latency_ms,
                 limiter_wait_ms=limiter_wait_ms,
                 request_url=url,
-                request_headers=request.fingerprinted,
+                request_headers=fingerprinted,
             ) from exc
         except httpx.TimeoutException as exc:
             raise DataverseClientError(
@@ -896,7 +892,7 @@ class DataverseClient:
                 latency_ms=timing.latency_ms,
                 limiter_wait_ms=limiter_wait_ms,
                 request_url=url,
-                request_headers=request.fingerprinted,
+                request_headers=fingerprinted,
             ) from exc
         except httpx.HTTPError as exc:
             raise DataverseClientError(
@@ -905,7 +901,7 @@ class DataverseClient:
                 latency_ms=timing.latency_ms,
                 limiter_wait_ms=limiter_wait_ms,
                 request_url=url,
-                request_headers=request.fingerprinted,
+                request_headers=fingerprinted,
             ) from exc
 
     def _execute_request(
@@ -925,9 +921,20 @@ class DataverseClient:
         response = None
         unsent = True
         try:
-            request = self._prepare_request(url, timing=timing, extra_headers=extra_headers, before_send=before_send)
+            connection_url, headers, extensions, fingerprinted = self._prepare_request(
+                url, timing=timing, extra_headers=extra_headers, before_send=before_send
+            )
             unsent = False
-            response = self._send_request(method, url, request, timing=timing, json_body=json_body)
+            response = self._send_request(
+                method,
+                url,
+                connection_url=connection_url,
+                headers=headers,
+                extensions=extensions,
+                fingerprinted=fingerprinted,
+                timing=timing,
+                json_body=json_body,
+            )
         except DataverseNotConnected:
             unsent = True
             raise
@@ -940,7 +947,6 @@ class DataverseClient:
                 status_code=response.status_code if response is not None else None,
                 unsent=unsent,
             )
-        fingerprinted = request.fingerprinted
         latency_ms = timing.latency_ms
         assert latency_ms is not None
         limiter_wait_ms = timing.limiter_wait_ms
