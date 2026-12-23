@@ -50,15 +50,21 @@ class _PipelineConfigFake:
     sink_effect_bindings: dict[str, object] = field(default_factory=dict)
 
 
-class _NoOpenWrites:
-    """The audit of a run that was not cut: no output write is open."""
+@dataclass(frozen=True)
+class _OpenWrites:
+    """The writes that a cut left open, oldest first; each is the ids of its rows. A run that was not cut has none."""
 
-    def get_open_pipeline_effects(self, run_id: str) -> tuple[()]:
-        return ()
+    writes: tuple[tuple[str, ...], ...] = ()
+
+    def get_open_pipeline_effects(self, run_id: str) -> tuple[SimpleNamespace, ...]:
+        return tuple(SimpleNamespace(effect_id=str(index)) for index in range(len(self.writes)))
+
+    def get_members(self, effect_id: str) -> tuple[SimpleNamespace, ...]:
+        return tuple(SimpleNamespace(token_id=token_id) for token_id in self.writes[int(effect_id)])
 
 
-def _recorder_factory_fake() -> _RecorderFactoryFake:
-    return _RecorderFactoryFake(execution=SimpleNamespace(sink_effects=_NoOpenWrites()), data_flow=object())
+def _recorder_factory_fake(open_writes: tuple[tuple[str, ...], ...] = ()) -> _RecorderFactoryFake:
+    return _RecorderFactoryFake(execution=SimpleNamespace(sink_effects=_OpenWrites(open_writes)), data_flow=object())
 
 
 # =============================================================================
@@ -100,7 +106,7 @@ class _Write:
     join_group_id_by_token: dict[str, str | None]
 
 
-def _writes_for(pairs: list[tuple[TokenInfo, PendingOutcome | None]]) -> list[_Write]:
+def _writes_for(pairs: list[tuple[TokenInfo, PendingOutcome | None]], open_writes: tuple[tuple[str, ...], ...] = ()) -> list[_Write]:
     """Run the production coordinator over one sink's queue and return its write() calls in order."""
     from elspeth.engine.executors.sink import DiversionCounts
 
@@ -110,7 +116,7 @@ def _writes_for(pairs: list[tuple[TokenInfo, PendingOutcome | None]]) -> list[_W
     with patch("elspeth.engine.executors.sink.SinkExecutor", autospec=True) as sink_executor_cls:
         sink_executor_cls.return_value.write.return_value = (None, DiversionCounts())
         coordinator.write_pending_to_sinks(
-            factory=_recorder_factory_fake(),
+            factory=_recorder_factory_fake(open_writes),
             run_id="test-run",
             config=config,
             ctx=SimpleNamespace(shutdown_event=None),
@@ -516,3 +522,14 @@ def test_flush_threads_live_coordination_worker_into_sink_effects() -> None:
         )
 
     assert write_pending.call_args.kwargs["worker_id"] == "worker:run-1:process-unique"
+
+
+def test_writes_that_a_cut_left_open_go_first_and_oldest_first() -> None:
+    """Each with exactly its own rows: a later write to an output waits for the one before it."""
+    pairs: list[tuple[TokenInfo, PendingOutcome | None]] = [
+        (make_token_info(token_id=f"tok-{index}"), _completed_pending()) for index in range(5)
+    ]
+
+    writes = _writes_for(pairs, open_writes=(("tok-3", "tok-1"), ("tok-0",)))
+
+    assert [write.token_ids for write in writes] == [["tok-1", "tok-3"], ["tok-0"], ["tok-2", "tok-4"]]

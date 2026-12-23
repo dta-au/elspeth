@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 import pytest
 from sqlalchemy import ColumnElement, Connection, Table, event, func, select, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from elspeth.contracts import ReproducibilityGrade as Grade
 from elspeth.contracts.enums import RunMode
@@ -35,8 +35,10 @@ from elspeth.contracts.payload_identity import (
 from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.core.landscape.database import WRITE_INTENT_OPTION, LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
-from elspeth.core.landscape.schema import PayloadHolderState
+from elspeth.core.landscape.held_locks import LockWaitStopped, RunLockWaits
+from elspeth.core.landscape.schema import PayloadClaimState, PayloadHolderState
 from elspeth.core.landscape.schema import payload_associations_table as associations
+from elspeth.core.landscape.schema import payload_claims_table as claims
 from elspeth.core.landscape.schema import payload_digests_table as digests
 from elspeth.core.landscape.schema import payload_holders_table as holders
 from elspeth.core.landscape.schema import payload_obligations_table as obligations
@@ -44,8 +46,9 @@ from elspeth.core.landscape.schema import payload_pin_members_table as pin_membe
 from elspeth.core.landscape.schema import payload_pins_table as pins
 from elspeth.core.landscape.schema import payload_publications_table as publications
 from elspeth.core.landscape.schema import runs_table as runs
-from elspeth.core.payload_ledger import bulk_rows, cleanup, inheritance, publication
-from elspeth.core.payload_ledger.arbitration import ArbitrationScope, arbitrate
+from elspeth.core.payload_ledger import arbitration, bulk_rows, cleanup, files, inheritance, publication
+from elspeth.core.payload_ledger import store as ledger_store
+from elspeth.core.payload_ledger.arbitration import ArbitrationScope, PayloadContentionError, PayloadDeadlineError, arbitrate
 from elspeth.core.payload_ledger.authority import PREPARATION_RELEASED, renew_staging_on, reserve_holder_on
 from elspeth.core.payload_ledger.discovery import PurgeCursor, preview_purge
 from elspeth.core.payload_ledger.grants import ShareGrants
@@ -53,17 +56,19 @@ from elspeth.core.payload_ledger.inheritance import prepare_source_pin, release_
 from elspeth.core.payload_ledger.liveness import LockMode
 from elspeth.core.payload_ledger.pins import PinDraft, lock_pin_holder_on, release_pin_on, require_source_pin_page_on
 from elspeth.core.payload_ledger.provisioning import provision_payload_root, provision_share_root
-from elspeth.core.payload_ledger.runtime import RunPayloadContext, _header_receipt
+from elspeth.core.payload_ledger.runtime import RunPayloadContext, _adoption_pages, _header_receipt
 from elspeth.core.payload_ledger.store import LedgerStore
 from tests.unit.core.payload_ledger import test_runtime
 from tests.unit.core.payload_ledger.test_arbitration import limits, purge
 from tests.unit.core.payload_ledger.test_executor import _cutoff, _pass
 from tests.unit.core.payload_ledger.test_grants import _FILES, _SNAPSHOT
 from tests.unit.core.payload_ledger.test_inline import _another_process
+from tests.unit.core.payload_ledger.test_phase_retry import hold_database
 from tests.unit.core.payload_ledger.test_publication import _Writer
 from tests.unit.core.payload_ledger.test_retirement import _finish
 from tests.unit.core.payload_ledger.test_runtime import promoted, staged
 
+# The source runs store pages of four. A replay takes them over in 4, 8, 16 and 12, and in smaller pages when each takes long.
 _PAGES = 10
 _STEP = timedelta(minutes=2)
 
@@ -116,11 +121,30 @@ def _completed(
     _finish(_Writer(db, source.store.binding, source.activate(token=token).authority), grade=grade)
 
 
-def _begin(db: LandscapeDB, path: Path, *, run_id: str = "target", mode: RunMode = RunMode.REPLAY) -> tuple[RunPayloadContext, UsePin]:
-    context = staged(db, path, run_id=run_id)
+def _begin(
+    db: LandscapeDB, path: Path, *, run_id: str = "target", mode: RunMode = RunMode.REPLAY, policy: RunPayloadPolicy | None = None
+) -> tuple[RunPayloadContext, UsePin]:
+    context = RunPayloadContext.stage(db, root=path / "payload", run_id=run_id, policy=policy)
     pin = prepare_source_pin(db, admission=context.admission, source_run_id="origin", mode=mode)
     assert pin is not None
     return context, pin
+
+
+def _taken_over(db: LandscapeDB, context: RunPayloadContext, pin: UsePin) -> tuple[list[SealedAttempt], list[SealedAttempt]]:
+    """Take over the source and start the run. Return the pages of both steps."""
+    pages: list[SealedAttempt] = []
+    original = LedgerStore.acquire_many
+
+    def acquire_many(store: LedgerStore, **arguments: Any) -> SealedAttempt:
+        pages.append(original(store, **arguments))
+        return pages[-1]
+
+    with patch.object(LedgerStore, "acquire_many", acquire_many):
+        adopted = context.inherit(pin)
+        taken = pages.copy()
+        adopted.activate(token=promoted(adopted))
+    release_source_pin(db, admission=adopted.admission, pin=pin)
+    return taken, pages[len(taken) :]
 
 
 def _shares(db: LandscapeDB, path: Path) -> ShareGrants:
@@ -277,7 +301,7 @@ class AdoptionTimeCases:
 
         with _after_each_page(slow):
             adopted = context.inherit(pin)
-        assert clock.ahead == _PAGES * _STEP > timedelta(minutes=15)
+        assert clock.ahead >= _PAGES * _STEP > timedelta(minutes=15)
         # Preflight reads the source payloads one after the other, before the run exists.
         for member in pin.members[:8]:
             clock.ahead += _STEP
@@ -421,7 +445,8 @@ class AdoptionTimeCases:
 
         with _after_each_page(retention):
             adopted = context.inherit(pin)
-        assert cleaned == [(0, 0)] * _PAGES
+        assert cleaned == [(0, 0)] * len(cleaned)
+        assert len(cleaned) >= _PAGES
         assert _open_pins(ledger_db) == (1, len(pin.members))
         promoted(adopted)
 
@@ -473,7 +498,7 @@ class AdoptionTimeCases:
             if page == 2:
                 finished.append(second.inherit(second_pin))
             elif finished:
-                clock.ahead += timedelta(minutes=1)
+                clock.ahead += timedelta(minutes=3)
 
         with _after_each_page(between):
             finished.append(first.inherit(first_pin))
@@ -584,6 +609,115 @@ class AdoptionTimeCases:
                 changed = tuple(other if kept == member else kept for kept in receipt.obligations)
                 assert not publication.matches_publication_on(conn, replace(receipt, obligations=changed))
 
+    @pytest.mark.parametrize(("payloads", "expected"), [(32, [4, 8, 10, 10]), (35, [4, 8, 10, 10, 3])], ids=["full", "rest"])
+    def test_the_pages_of_a_takeover_grow_to_their_size_and_leave_nothing_out(
+        self, ledger_db: LandscapeDB, tmp_path: Path, payloads: int, expected: list[int]
+    ) -> None:
+        _completed(ledger_db, tmp_path, payloads=payloads)
+        context, pin = _begin(ledger_db, tmp_path, policy=RunPayloadPolicy(adopt_members=10))
+        taken, running = _taken_over(ledger_db, context, pin)
+        assert [len(sealed.members) for sealed in taken] == expected
+        assert [len(sealed.members) for sealed in running] == expected
+        for pages in (taken, running):
+            assert sorted(member.sha256 for sealed in pages for member in sealed.members) == [member.sha256 for member in pin.members]
+
+    def test_a_larger_page_sends_no_more_statements(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        _completed(ledger_db, tmp_path, payloads=4 + 8 + 16 + 32)
+        context, pin = _begin(ledger_db, tmp_path)
+        sent, marks = [0], []
+
+        def count(*_: object) -> None:
+            sent[0] += 1
+
+        event.listen(ledger_db.engine, "before_cursor_execute", count)
+        try:
+            with _after_each_page(lambda _: marks.append(sent[0])):
+                adopted = context.inherit(pin)
+                token = promoted(adopted)
+                started = sent[0]
+                adopted.activate(token=token)
+        finally:
+            event.remove(ledger_db.engine, "before_cursor_execute", count)
+        taken, running = marks[:4], marks[4:]
+        # The first page also has the statements that come before it. The page of 32 has as many as the page of 8.
+        assert taken[1] - taken[0] == taken[3] - taken[2]
+        assert running[1] - running[0] == running[3] - running[2]
+        assert started < running[0]
+        # A payload in pages of 50 costs two of each. Pages of 4 cost it more than 20.
+        assert taken[3] - taken[2] <= 110
+        assert running[3] - running[2] <= 110
+
+    def test_a_disk_that_turns_slow_makes_the_pages_smaller_and_ends_no_start(
+        self, ledger_db: LandscapeDB, tmp_path: Path, clock: _Clock
+    ) -> None:
+        _completed(ledger_db, tmp_path, payloads=4 + 8 + 16 + 8 + 4)
+        context, pin = _begin(ledger_db, tmp_path)
+        read, verified = files._verify_bytes, 0
+
+        def slow_after_two_pages(*arguments: Any, **options: Any) -> bytes | None:
+            nonlocal verified
+            verified += 1
+            if verified > 4 + 8:
+                # Several megabytes at a megabyte a second. The third page takes longer than one operation may.
+                clock.ahead += timedelta(seconds=3)
+            return read(*arguments, **options)
+
+        with patch.object(files, "_verify_bytes", slow_after_two_pages):
+            taken, running = _taken_over(ledger_db, context, pin)
+        assert [len(sealed.members) for sealed in taken] == [4, 8, 16, 8, 4]
+        # The activation starts again with a small page. Each took a quarter of its time or more.
+        assert [len(sealed.members) for sealed in running] == [4, 2] * 6 + [4]
+
+    def test_a_page_of_a_takeover_reads_a_bounded_number_of_bytes(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        source = staged(ledger_db, tmp_path, run_id="origin")
+        for number in range(12):
+            source.store.store_as(f"{number:02}".encode() * 512 * 1024, field_name=f"input_{number}", critical=True)
+        _finish(_Writer(ledger_db, source.store.binding, source.activate(token=promoted(source)).authority))
+        context, pin = _begin(ledger_db, tmp_path, policy=RunPayloadPolicy(adopt_bytes=3 * 1024 * 1024 + 1))
+        taken, running = _taken_over(ledger_db, context, pin)
+        assert [len(sealed.members) for sealed in taken] == [len(sealed.members) for sealed in running] == [3, 3, 3, 3]
+        # A payload that is larger than a page may read is a page of its own.
+        again, pin = _begin(ledger_db, tmp_path, run_id="again", policy=RunPayloadPolicy(adopt_bytes=1024))
+        assert [len(sealed.members) for sealed in _taken_over(ledger_db, again, pin)[0]] == [1] * 12
+
+    def test_a_start_killed_inside_a_page_is_settled_with_its_reservation(
+        self, ledger_db: LandscapeDB, tmp_path: Path, clock: _Clock
+    ) -> None:
+        _completed(ledger_db, tmp_path)
+        context, pin = _begin(ledger_db, tmp_path)
+        read, verified = files._verify_bytes, 0
+
+        def killed_in_the_third_page(*arguments: Any, **options: Any) -> bytes | None:
+            nonlocal verified
+            verified += 1
+            if verified == 4 + 8 + 5:
+                raise KeyboardInterrupt
+            return read(*arguments, **options)
+
+        def left(state: PayloadClaimState) -> int:
+            with ledger_db.read_only_connection() as conn:
+                match = (claims.c.holder_id == "target") & (claims.c.state == state) & claims.c.protection_ended_by.is_(None)
+                return conn.scalar(select(func.count()).select_from(claims).where(match)) or 0
+
+        with patch.object(files, "_verify_bytes", killed_in_the_third_page), pytest.raises(KeyboardInterrupt):
+            context.inherit(pin)
+        assert (left(PayloadClaimState.SEALED), left(PayloadClaimState.PENDING)) == (4 + 8, 16)
+        clock.ahead += timedelta(minutes=11)
+        assert _clean(ledger_db, context, clock) == (1, 1)
+        assert (left(PayloadClaimState.SEALED), left(PayloadClaimState.PENDING)) == (0, 0)
+        # The same command starts again.
+        again, pin = _begin(ledger_db, tmp_path, run_id="again")
+        _taken_over(ledger_db, again, pin)
+
+    def test_the_pages_of_a_large_takeover_reach_fifty(self, tmp_path: Path) -> None:
+        policy, binding = RunPayloadPolicy(), PayloadBinding(namespace="0" * 32, store_id="s", root_id="r", root=tmp_path)
+        missing = tuple(f"{number:064x}" for number in range(400))
+        pages = tuple(_adoption_pages(missing, binding, policy))
+        assert [part.stop - part.start for part in pages] == [4, 8, 16, 32, 50, 50, 50, 50, 50, 50, 40]
+        assert tuple(key for part in pages for key in missing[part]) == missing
+        # Each page has at least the time that pages of four had for the same payloads.
+        assert policy.adoption_deadline(50) - monotonic() == pytest.approx(30 * 13, abs=5)
+
     def test_the_time_of_a_whole_check_follows_its_members(self) -> None:
         policy = RunPayloadPolicy()
         for members, operations in ((0, 1), (1, 1), (100, 1), (101, 2), (320_000, 3200)):
@@ -591,7 +725,7 @@ class AdoptionTimeCases:
 
     def test_the_admission_checks_pages_and_not_single_seals(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         _completed(ledger_db, tmp_path, payloads=4 * 30)
-        context, pin = _begin(ledger_db, tmp_path)
+        context, pin = _begin(ledger_db, tmp_path, policy=RunPayloadPolicy(adopt_members=4))
         adopted = context.inherit(pin)
         assert len(adopted.admission.sealed) == 30
         statements = 0
@@ -712,6 +846,92 @@ class AdoptionTimeCases:
             finally:
                 over.set()
             assert running.result() > 0
+
+    @contextmanager
+    def _held_at_the_second_page(self, db: LandscapeDB, *, seconds: float, then: Callable[[], object]) -> Iterator[None]:
+        """Another writer takes the lock after the first page and keeps it until ``then`` has run, or to the end."""
+        release = Event()
+        with ExitStack() as held, ThreadPoolExecutor(1) as pool:
+
+            def hold(page: int) -> None:
+                if page == 1:
+                    held.enter_context(hold_database(db, release))
+                    pool.submit(lambda: (sleep(seconds), then(), release.set()))
+
+            with _after_each_page(hold):
+                yield
+
+    def test_a_page_of_a_takeover_does_not_count_the_wait_for_a_held_lock(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        _completed(ledger_db, tmp_path, payloads=8)
+        context, pin = _begin(ledger_db, tmp_path, policy=RunPayloadPolicy(limits=limits(), operation_seconds=1.0, adopt_members=4))
+        with (
+            RunLockWaits(ledger_db.engine, stop=Event()).at_work(),
+            self._held_at_the_second_page(ledger_db, seconds=2.5, then=lambda: None),
+        ):
+            start = monotonic()
+            adopted = context.inherit(pin)
+            assert monotonic() - start >= 2.5
+        assert len(adopted.store._receipts.by_digest) == 8
+
+    def test_a_stop_ends_the_wait_inside_a_page_of_a_takeover(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        _completed(ledger_db, tmp_path, payloads=8)
+        context, pin = _begin(ledger_db, tmp_path, policy=RunPayloadPolicy(limits=limits(), operation_seconds=1.0, adopt_members=4))
+        stop, seen = Event(), Event()
+
+        def ask() -> None:
+            stop.set()
+            # The lock is still held when the wait ends.
+            assert seen.wait(20)
+
+        with (
+            RunLockWaits(ledger_db.engine, stop=stop).at_work(),
+            self._held_at_the_second_page(ledger_db, seconds=2.0, then=ask),
+        ):
+            start = monotonic()
+            with pytest.raises(LockWaitStopped):
+                context.inherit(pin)
+            assert 2.0 <= monotonic() - start < 6
+            seen.set()
+
+    def test_a_page_of_a_takeover_still_ends_when_the_time_that_counts_is_used_up(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        """After a wait that did not count, a database that answers nothing any more ends the page at its own limit."""
+        _completed(ledger_db, tmp_path, payloads=8)
+        context, pin = _begin(ledger_db, tmp_path, policy=RunPayloadPolicy(limits=limits(), operation_seconds=1.0, adopt_members=4))
+        reason, claim_on = arbitration.transient_reason, ledger_store.claim_on
+        released, refused = Event(), 0
+
+        def told(exc: BaseException, engine: Any) -> str | None:
+            return "connect" if isinstance(exc, OperationalError) and str(exc.orig) == "no session" else reason(exc, engine)
+
+        def claim(conn: Connection, *arguments: Any, **options: Any) -> Any:
+            nonlocal refused
+            if not released.is_set():
+                return claim_on(conn, *arguments, **options)
+            refused += 1
+            raise OperationalError("SELECT 1", None, ConnectionResetError("no session"))
+
+        with (
+            RunLockWaits(ledger_db.engine, stop=Event()).at_work(),
+            patch.object(arbitration, "transient_reason", told),
+            patch.object(ledger_store, "claim_on", claim),
+            self._held_at_the_second_page(ledger_db, seconds=2.0, then=released.set),
+        ):
+            start = monotonic()
+            with pytest.raises(OperationalError, match="no session"):
+                context.inherit(pin)
+            assert 2.0 + 0.7 <= monotonic() - start < 8
+        assert refused >= 2
+
+    def test_a_page_outside_a_run_at_work_ends_at_its_limit_beside_a_held_lock(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        _completed(ledger_db, tmp_path, payloads=8)
+        context, pin = _begin(ledger_db, tmp_path, policy=RunPayloadPolicy(limits=limits(), operation_seconds=1.0, adopt_members=4))
+        done = Event()
+        with self._held_at_the_second_page(ledger_db, seconds=0, then=lambda: done.wait(20)):
+            start = monotonic()
+            with pytest.raises((PayloadContentionError, PayloadDeadlineError)):
+                context.inherit(pin)
+            assert monotonic() - start < 6
+            done.set()
 
 
 class TestAdoptionTime(AdoptionTimeCases):

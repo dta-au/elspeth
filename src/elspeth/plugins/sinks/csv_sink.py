@@ -293,7 +293,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
     name = "csv"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:59afee4ebdb1e585"
+    source_file_hash: str | None = "sha256:99893d8d12909dfd"
     config_model = CSVSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -734,8 +734,8 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
     def reconcile_effect(self, plan: SinkEffectPlan, ctx: RestrictedSinkEffectContext) -> SinkEffectReconcileResult:
         del ctx
         if plan.input_kind is SinkEffectInputKind.AUDIT_EXPORT_SNAPSHOT:
-            return reconcile_audit_export_bundle(plan)
-        return reconcile_local_effect(plan, replaces_target=self._replaces_target())
+            return reconcile_audit_export_bundle(plan, plugin_name=self.name)
+        return reconcile_local_effect(plan, plugin_name=self.name, replaces_target=self._replaces_target())
 
     def _replaces_target(self) -> bool:
         return self._mode != "append" and self._collision_policy != "fail_if_exists"

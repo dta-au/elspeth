@@ -879,7 +879,14 @@ _EXPECTED_DML_COUNT = 270
 # against the base tree: 257 -> 259, no departures, write set unchanged. With the six inserts
 # of the inline payload registration the merged tree has 265, and with the four writes of the
 # renewals and the staged header 269.
-_EXPECTED_DML_INVENTORY_SHA256 = "0f2ab727537028bd9b8c7b82fc6feabe02b69f46f0ea97945361f51591852044"
+# The two updates of _rotate_expired_leases also select the leases of workers that left the
+# run: e006f5b064d47181 -> 35a174e55735acd0 and 87268f6f28666f67 -> a7e41074dc7134cd. Same
+# leader fence. Measured by the gate's scanner against the base tree: two moved, 263 remain,
+# write set unchanged.
+# The three inserts of node_states also write claim_first_attempt: begin_node_state,
+# _insert_completed_on and record_failed_source_quarantine_state_on. Measured by the gate's
+# scanner on the merged tree: 270 before and after, write set unchanged.
+_EXPECTED_DML_INVENTORY_SHA256 = "2b869faf5de9135785f1788f1fd6bcd0332bba275689cef8241dc04b8c314099"
 _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
     {
         ("aggregation_result_members", "insert"),
@@ -1207,7 +1214,9 @@ _EXPECTED_CALL_COUNT = 273
 # expand_token moves from handle_transform_node to _mint_expansion with the same
 # authority arguments: a re-claim after an expansion mints through it too.
 # SinkEffectCoordinator._execute_effect_under_lease -> reopen_plan: one arrival, 272 -> 273.
-_EXPECTED_PRODUCTION_CALLER_SHA256 = "2e7150bfa7386ff8e27d650fe760842c88ab438b4dee89fbddee6b9b68c0c769"
+# update_node_output_contract moves within TransformExecutor from _prepare_success_completion to
+# _record_output_contract with the same member token: 2e7150bf… -> e3899b62…, still 273.
+_EXPECTED_PRODUCTION_CALLER_SHA256 = "e3899b620ffa7be421185b046a210f03bc9378b499f3a81b5235081b74e93df1"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
 # ExecutionRepository.complete_aggregation_failure -> insert_batch_transform_errors_on,
 # -> NodeStateRepository.record_routing_event_on, -> NodeStateRepository.complete_node_state_on,
@@ -1289,7 +1298,7 @@ _EXPECTED_PRODUCTION_CALLER_SHA256 = "2e7150bfa7386ff8e27d650fe760842c88ab438b4d
 # to _insert_pin_on, _insert_headers_on, _insert_declarations_on and store_drafted_pin_on and one from
 # store_staged_rows_on arrive; two to renew_staging_on, issue_source_pin_on -> _issue and
 # _write_on -> _write_staged_on depart, and _publish_on -> _write_on moves back.
-_EXPECTED_SUBORDINATE_EDGE_COUNT = 273
+_EXPECTED_SUBORDINATE_EDGE_COUNT = 274
 # Export retry repair: 154 edges remain; _reserve_export -> _lock_stream moves
 # 30cdda6842ae896d -> 79fef0a1995bd81d because create excludes existing winners.
 # Measured by the gate's scanner against 49c184508: one moved, no arrivals/departures.
@@ -1330,7 +1339,14 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 273
 # publication.write_publications_on passes a page to _write_on. Measured by the gate's
 # scanner against the merge before this step: four moved, one of them with its caller
 # renamed, no arrivals or departures.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "2ca27f247947dcd27d3d3fa3376dc5f3d11c6dc4a94531f30beb80b797fa7e94"
+# The three steps that compose into a source row's transaction (insert_row_with_token_on,
+# record_completed_node_state_on, record_failed_source_quarantine_state_on) take their fence through
+# require_leader_fence_on, which calls verify_and_extend_leader_fence unless fenced_leader_transaction
+# holds it: 81ddac04… -> 29cfb50f…, 258 -> 259. Measured by scripts/fencing_inventory.py against an
+# archive of the base: four arrived, three departed. The same seven beside the renewals above: 273 -> 274.
+# Beside them, the two renamed callers of _insert_event_on in rejections: fb881f9a… -> the value below.
+# Measured by the gate's scanner on the merged tree: 274 before and after.
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "ca2927b15725a95a04d9a4b4deef7f69efe6b89008636f6b22425011020f2c4f"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -5534,7 +5550,9 @@ _TERMINAL_RECOVERY_CALLER = ("src/elspeth/web/execution/recovery.py", "RunRecove
 # takeover or reconciliation seat returns its cause from the lease-owned task,
 # never raised, and is logged as a deferral: d1623029… -> 753ee1a1….
 # Both seats now share the payload binding verified after the missing-run check.
-_ADMISSION_REFUSAL_RECIPE_SHA256 = "5d0a2b05b71d4d40de6f668648b33e7598eb62dfd25dc65fb88d8ca3220efaeb"
+# The lease-owned task moved into run_lease_owned_in_thread, whose own recipe
+# is required below: 5d0a2b05… -> 163540af….
+_ADMISSION_REFUSAL_RECIPE_SHA256 = "163540af0fbae0d031a23220e9c2719a0b018313dd495a5de45f62a7f38bf355"
 _EXACT_ESTABLISHMENT_CALLERS = {
     "acquire_reconciliation_leadership": frozenset(
         {
@@ -5672,6 +5690,30 @@ def _admission_refusal_establishment_is_proven(owner: ast.FunctionDef | ast.Asyn
     outer = outers[0]
     if hashlib.sha256(_finalization_recipe_dump(outer).encode()).hexdigest() != _ADMISSION_REFUSAL_RECIPE_SHA256:
         return False
+    # The work runs once, in a thread of its own; its task belongs to the lease,
+    # is shielded from the caller's cancellation, and its failure is raised here.
+    runners = [
+        node
+        for node in ast.walk(resolver.unit.tree)
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name == "run_lease_owned_in_thread"
+    ]
+    if len(runners) != 1 or _finalization_recipe_dump(runners[0]) != _finalization_recipe_dump(
+        ast.parse(
+            "async def run_lease_owned_in_thread[T](lease: SessionOperationLease, work: Callable[[], T], *, name: str) -> T:\n"
+            "    failures: list[Exception] = []\n"
+            "    def keep_failure() -> T | None:\n"
+            "        try:\n"
+            "            return work()\n"
+            "        except Exception as failure:\n"
+            "            failures.append(failure)\n"
+            "            return None\n"
+            "    value = await asyncio.shield(lease.create_task(asyncio.to_thread(keep_failure), name=name))\n"
+            "    if failures:\n"
+            "        raise failures.pop()\n"
+            "    return cast(T, value)"
+        ).body[0]
+    ):
+        return False
     suppliers = [
         node
         for node in ast.walk(resolver.unit.tree)
@@ -5730,7 +5772,17 @@ def _admission_refusal_establishment_is_proven(owner: ast.FunctionDef | ast.Asyn
         ("release_seat(token=reconciliation_token)", "release_seat(token=transition_token)"),
         ("transaction.runs.complete_admission_refusal(run_id=run_id)", "transaction.runs.complete_admission_refusal(run_id=UUID(int=0))"),
         ("if expected_status not in {RunStatus.FAILED, RunStatus.INTERRUPTED}:", "if False:"),
-        ("await asyncio.shield(task)", "await task"),
+        ("await run_lease_owned_in_thread(lease, reconcile_landscape,", "await other(lease, reconcile_landscape,"),
+        (
+            "await asyncio.shield(lease.create_task(asyncio.to_thread(keep_failure), name=name))",
+            "await lease.create_task(asyncio.to_thread(keep_failure), name=name)",
+        ),
+        ("shield(lease.create_task(asyncio.to_thread(keep_failure)", "shield(asyncio.create_task(asyncio.to_thread(keep_failure)"),
+        ("        raise failures.pop()", "        failures.pop()"),
+        (
+            "async def close_execute_lease_before_transfer(",
+            "async def run_lease_owned_in_thread(lease, work, *, name):\n    return work()\n\n\nasync def close_execute_lease_before_transfer(",
+        ),
         ("from uuid import UUID", "from uuid import uuid4 as UUID"),
     ],
 )
@@ -11120,9 +11172,15 @@ _reserve_SINK_OWNER_DIGESTS = {
     "RecorderFactory": "d352f6b584213b95e54b12b9648fad48d4d78ce3e1c11854a33691a1b6afabd9",
     # Reviewed: get_group_member_keys reads the same rows and checks each stored key's type. No sink effect use changed.
     "ExecutionRepository": "a5e7528d7a50255a2c4745f4a05fc8e912b7e50a48114bd84e621107652fad20",
-    "SinkEffectRepository": "11a27c6b8b74d75795ae2663e988b4c1494598d90c900427515c62d3680c020e",
-    "SinkEffectReservation": "55f27e596bdd31da5dd223fc356abe780df025512eb734556e071b404a59e61b",
-    "SinkEffectCoordinator": "2a27ff703e4743f6c56312e935caeed0d80f1d4ef6ccc69369f19678207e8ed0",
+    # Reviewed: published_before reads the effects before one and their artifacts, and writes nothing.
+    "SinkEffectRepository": "2396ab1a2a96b95aebfbbf57ce6ba783bff1d8e251fbd0571377006707ae0d11",
+    # Reviewed: origins are read, and token and state rows locked, a page at a time in ascending ID order. The checks stay.
+    "SinkEffectReservation": "a76c00a26b80e5cf1ca3865fc994016b8b99c94ec65578e30017eaeae0877fcd",
+    # Reviewed: a member write that was provably refused is looked up as if it had not been tried. The coordinator
+    # reads the recorded attempts for that and asks the sink. No Landscape write was added. The failed write it
+    # already recorded can also name the cause "not sent". The wait for a held write logs one line when it starts.
+    # It takes the descriptor of an earlier effect from published_before.
+    "SinkEffectCoordinator": "c7de79e04c5866ade0342b94f4afb00d4419b9bef77c19fe8f08cf320fe5a9b7",
 }
 # Every member the coordinator keeps, with the value its constructor gives it.
 _reserve_SINK_COORDINATOR_MEMBERS = (
@@ -11192,8 +11250,10 @@ _reserve_SINK_COORDINATOR_USES = {
         "self._effects.get_attempts()",
         "self._effects.get_members()",
         "self._effects.get_members()",
+        "self._no_write_was_applied(sink)",
         "self._reconcile_member(sink)",
     ),
+    "_no_write_was_applied": ("isinstance(sink)", "sink.write_was_refused()"),
     "_member_dispatch": ("self._effects.mark_response_lost()", "self._effects.record_attempt_result()"),
     "_reconcile_member": (
         "isinstance(sink)",
@@ -11204,6 +11264,7 @@ _reserve_SINK_COORDINATOR_USES = {
         "sink.reconcile_member_effect()",
     ),
     "_commit_member": (
+        "isinstance(sink)",
         "self._effects.begin_attempt()",
         "self._effects.record_attempt_result()",
         "sink.commit_member_effect()",
@@ -11266,7 +11327,7 @@ _reserve_SINK_COORDINATOR_USES = {
     "_prepared_partition": ("self._effects.get_members()",),
     "_context": ("self._factory.execution.get_operations_for_run()", "self._factory.run_lifecycle.get_run()"),
     "_require_predecessor": ("self._effects.get_effect()",),
-    "_predecessor_descriptor": ("self._effects.get_effect()", "self._factory.execution.get_artifacts()"),
+    "_predecessor_descriptor": ("self._effects.published_before()",),
     "_load_finalized": ("self._factory.execution.get_artifacts()",),
     "_require_effect": ("self._effects.get_effect()",),
 }
@@ -11407,7 +11468,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         return ["sink-effect read dependency source missing " + read_dependency_path], frozenset()
     if (
         hashlib.sha256(stable_ast_dump(read_dependency.tree).encode("utf-8")).hexdigest()
-        != "1a120e3b64d90d6b1959ec8470d15dc76f98f64c9e06e6bd3dccddfc6f6a3972"
+        != "b77c0ff3c66cab705d2030a7f880672128aa7b6faacd0c395e9ddc66fd4e0871"
     ):
         return ["sink-effect read dependency source changed " + read_dependency_path], frozenset()
     protected_sink_fields = {
@@ -11855,12 +11916,15 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/core/payload_ledger/runtime.py",
             "RunPayloadStore",
-            "a7a8d2152e20d5a93cb617be7b34ba0a6b88606fbe316149d70253c0301b72b1",
+            # Reviewed: journal_holds acquires the payloads of one write together. A payload staged by this
+            # writer is asked for its file before a publication; the owner's transaction asks the ledger.
+            # The checks that write nothing go through one repeated transaction.
+            "09cc35ab8e64af311efb4267d9fd85e07bdef510537841c675c1195398897ac1",
         ),
         (
             "src/elspeth/core/payload_ledger/runtime.py",
             "RunPayloadContext",
-            "ebf01043559e43c99ed52bba5aeb6abcce8cdc7f0b1597c7617baf8fa898e465",
+            "a25f7df48d08c1429d77c4ab8793c3183d268f455b51fcc5b5d538f8c664270a",
         ),
         (
             "src/elspeth/core/payload_ledger/permit.py",
@@ -11875,7 +11939,8 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/core/landscape/execution/result_payloads.py",
             "SinkPayloads",
-            "8dd0bf6eadb3b40c1890c23c5b733812c4b91cdc3b93d2ebe59e1bb220529168",
+            # Reviewed: the new payloads of one write are acquired together through journal_holds.
+            "20b9a4f8112c4ffa95a42267857783a529eb207c0d03b25aeec23d1488884518",
         ),
         (
             "src/elspeth/core/landscape/execution/result_payloads.py",
@@ -16283,9 +16348,9 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     # code is read as such. Locked EMPTY admission, occupancy and stamping are unchanged.
     # A run at work asks for a busy write lock as long as it is held, engines probe a silent
     # server, and two index names of the work queue changed. One stream per output changes two
-    # required schema names, and four index names join them. Locked EMPTY admission, occupancy
-    # and stamping are unchanged.
-    "src/elspeth/core/landscape/database.py": "fd21654f61fd0df219347786661fe92ec7a6ea721dd96418e2ad49322a1b4468",
+    # required schema names, and four index names and one column of node_states join them. Locked
+    # EMPTY admission, occupancy and stamping are unchanged.
+    "src/elspeth/core/landscape/database.py": "854b7d8190954ccbe53e631c3f6edc22501ab2c4caf67837414564ad0718088a",
     "src/elspeth/core/schema_shape.py": "5b32f7faf09a03a7c482b48a092eb0f7cf5811eb927302ad72820fde81ceccb0",
 }
 
@@ -18410,9 +18475,10 @@ _REVIEWED_REGISTRY_MODULES = {
     # connect options and one SET after connect. Two index names of the work queue changed.
     # One stream per output: the required names lose ck_sink_effect_streams_role and take
     # uq_sink_effect_stream_output. Four indexes join _REQUIRED_INDEXES: empty groups, waiting
-    # sink rows, held rows and losses that no leader replayed.
+    # sink rows, held rows and losses that no leader replayed. node_states.claim_first_attempt
+    # joins _REQUIRED_COLUMNS.
     # Guard installation and order, write intent and clock issuance are unchanged.
-    "src/elspeth/core/landscape/database.py": "7671f30bd65d9b873fb9c6a0b54e7b9bf703416040ac59e5c9ddebcfae623215",
+    "src/elspeth/core/landscape/database.py": "583eb0e7f69043e0238998f3fdc2634b34de5b64eabf0edef1b31ae35f16eff7",
     # ed3327b4… -> the value below: a confirmation read that has an arbitration budget of
     # its own is repeated in a loop inside the confirmation. The guard, the commit route
     # checks, the independent transaction and the required lookup are unchanged, and the
@@ -19747,17 +19813,20 @@ _PAYLOAD_CONTRACTS = {
     # 89b40a53… -> the value below: two string constants, PAYLOAD_REMOVAL_STOPPED and PAYLOAD_REMOVAL_UNRESOLVED,
     # the texts a run ends with when it waited for a removal that nobody works on, and PayloadUnderRemovalError,
     # a PayloadAttemptError that adds no field and no check. No other class, field or check changed.
-    "src/elspeth/contracts/payload_identity.py": "9eb7e757ad456d95fda3561faa13297f0def0039b40963516899b943e62bcc6e",
+    # Then RunTakenOverError, a PayloadAuthorityError with a fixed text. Nothing else changed.
+    "src/elspeth/contracts/payload_identity.py": "bdc3f912aa4dd42743e293217294ce5950282c8aa51dc578a813591f5f988a1e",
     "src/elspeth/contracts/payload_admission.py": "8550b50cae7381369fecd312479f7a513bc07c299ce9f8191cbba90c4a161fff",
     # 506712bb… -> the value below: ArbitrationLimits gains confirmation_timeout_ms and the
     # shipped lock, statement, idle and operation limits are longer. No field that names
     # an authority, a holder or a storage class changed.
     # 4c3d1cb2… -> the value below: ArbitrationLimits gains completion_timeout_ms, the time
     # that a committed claim has for its seal or abort. Nothing else changed.
-    # 3b644d43… -> the value below: adds OperationDeadline, a deadline that waiting for others and own
+    # 3ecf89c2… -> 7f0cd485…: RunPayloadPolicy gains adopt_members and adopt_bytes, the size of a page
+    # that takes over stored payloads, and adoption_deadline, its time. max_members and every check are as before.
+    # 7f0cd485… -> the value below: adds OperationDeadline, a deadline that waiting for others and own
     # work can move, and own_work. The budget of a step that reads a whole manifest grows with its
     # pages. No field that names an authority, a holder or a storage class changed.
-    "src/elspeth/contracts/payload_policy.py": "986fd3be6ebccc24b864c86d48557c25508fe807418ca1464b090eb7a7506495",
+    "src/elspeth/contracts/payload_policy.py": "99a306cfd987b3eceb020fd927ff7ef9154f974b22570f4289c0781745da1a22",
     "src/elspeth/contracts/row_data.py": "d961f98aaea1a8c8cb8fd932addf0dafc3b35aa845e83d518537bf55ef5b3ea3",
 }
 
@@ -19767,7 +19836,9 @@ _FINALIZATION_PAYLOAD_MODULES = {
     # Exact active-owner promotion (or fully retired, cancelled staging),
     # verified publication seals, and same-seat prior-epoch invalidation.
     f"{_PAYLOAD_LEDGER_PREFIX}admission.py": "fa716c3562b075ea3431b730eb5d245b4de72cf4aa3c2986cc53bd180afd8a19",
-    f"{_PAYLOAD_LEDGER_PREFIX}authority.py": "1917bad68dd8cbc5c4673f2f5cf159211f593b457a4f10f658d6b47d9f4e6066",
+    # A member that is refused reads whether its run has a later leader, and the refusal then says so. The refused
+    # cases are the same.
+    f"{_PAYLOAD_LEDGER_PREFIX}authority.py": "6a25576cbe0df4c8f19500eb6e0ecee71f66ee49837677e80f2b8f8250082bff",
     f"{_PAYLOAD_LEDGER_PREFIX}publication.py": "aebe646e7597a5549cf7ffc800515dbba5965340ac1f100dfbb32ed6aee382d4",
     f"{_PAYLOAD_LEDGER_PREFIX}seat.py": "ccfc0b50494f5a2019588923af2339277ee1122091b1f2ba49712c82f063aaf5",
 }
@@ -20557,6 +20628,7 @@ _COORDINATION_FINALIZATION_RECIPES[
     ("src/elspeth/core/landscape/run_lifecycle_repository.py", "RunLifecycleRepository._observe_header_on")
 ] = """
 def _observe_header_on(self, conn: Connection, run_id: str, binding: RunStartPermitBinding | None, *, config_hash: str, rate_limit_policy_json: str, canonical_version: str, openrouter_catalog_sha256: str, openrouter_catalog_source: str, initiated_by_user_id: str | None, auth_provider_type: str | None, source_schema_json: str | None, runtime_val_manifest_json: str | None, web_plugin_policy_evidence: WebPluginPolicyEvidence | None, run_prompt_inputs: tuple[RunPromptInputEvidence, ...] | None) -> Run | None:
+    from elspeth.core.checkpoint.recovery import NonResumableRunError
     row = conn.execute(select(runs_table).where(runs_table.c.run_id == run_id)).one_or_none()
     if row is None:
         return None
@@ -20564,10 +20636,14 @@ def _observe_header_on(self, conn: Connection, run_id: str, binding: RunStartPer
         raise AuditIntegrityError('A purged run cannot be admitted again')
     if binding is not None and RunStartAdmissionRepository.observe_on(conn, binding) is None:
         raise AuditIntegrityError('Existing legacy run has no permit-bound baseline')
-    if (row.config_hash, row.canonical_version, row.openrouter_catalog_sha256, row.openrouter_catalog_source) != (config_hash, canonical_version, openrouter_catalog_sha256, openrouter_catalog_source):
-        raise AuditIntegrityError('Permit retry changed immutable run configuration or catalog')
-    if row.rate_limit_policy_json != rate_limit_policy_json:
-        raise AuditIntegrityError('Permit retry changed rate limit policy')
+    if (row.canonical_version, row.openrouter_catalog_sha256, row.openrouter_catalog_source) != (canonical_version, openrouter_catalog_sha256, openrouter_catalog_source):
+        raise AuditIntegrityError('Permit retry changed canonical version or catalog')
+    if row.config_hash != config_hash:
+        raise NonResumableRunError(run_id, 'The settings recorded with the run differ from the present ones.', cause=ResumeRefusalCause.RUN_SETTINGS_CHANGED)
+    rate_limits = check_stored_rate_limit_policy(row.rate_limit_policy_json, RateLimitPolicy.from_json(rate_limit_policy_json))
+    if not rate_limits.can_resume:
+        assert rate_limits.reason is not None and rate_limits.cause is not None
+        raise NonResumableRunError(run_id, rate_limits.reason, cause=rate_limits.cause)
     attribution = conn.execute(select(run_attributions_table).where(run_attributions_table.c.run_id == run_id)).one_or_none()
     actual_attribution = (None, None) if attribution is None else (attribution.initiated_by_user_id, attribution.auth_provider_type)
     if actual_attribution != (initiated_by_user_id, auth_provider_type):
@@ -21419,7 +21495,8 @@ def test_finalization_binds_admission_publication_and_displaced_epoch(finalizati
         ("authority", "h.namespace == binding.namespace,", "True,"),
         ("authority", "_executing(run_id),", "True,"),
         ("authority", "expire_unadmitted=kind is PayloadHolderKind.RUN and permit is None,", "expire_unadmitted=True,"),
-        ("publication", "admission.require_staging_on(conn, binding, authority, seals)", "pass"),
+        ("publication", "admission.require_staging_on(conn, binding, authority, publication.seals)", "pass"),
+        ("publication", "len(stored) != 1 or not _same_header(stored[0], publication.header)", "False"),
         ("publication", "if prior and not matches_publication_page_on(conn, tuple(prior.values())):", "if False:"),
         (
             "publication",
@@ -21429,7 +21506,7 @@ def test_finalization_binds_admission_publication_and_displaced_epoch(finalizati
         ("publication", "not matches_publication_page_on(conn, prior)", "False"),
         ("publication", "for receipt in receipts\n    )\n    if not matches", "for receipt in receipts[:1]\n    )\n    if not matches"),
         ("publication", "len(recorded) != len(keys)", "False"),
-        ("publication", "not _same_header(recorded[receipt.publication_id], receipt)", "False"),
+        ("publication", "not _same_header(recorded[receipt.publication_id], _header(receipt))", "False"),
         ("publication", "PUBLICATION_RECEIPT_PAGE_SIZE = 100", "PUBLICATION_RECEIPT_PAGE_SIZE = 101"),
         ("seat", "a.seat_epoch == receipt.epoch", "True"),
         ("seat", "if namespace != binding.namespace:", "if False:"),
@@ -21682,7 +21759,12 @@ def test_finalization_refuses_coordination_graph_mutants(finalization_source_uni
         ("from elspeth.contracts.payload_admission import", "from foreign import"),
         ("from elspeth.contracts.payload_identity import", "from foreign import"),
         ("rate_limit_policy_json=run.rate_limit_policy_json", "rate_limit_policy_json=other_policy"),
-        ("if row.rate_limit_policy_json != rate_limit_policy_json:", "if False:"),
+        ("if row.config_hash != config_hash:", "if False:"),
+        ("if not rate_limits.can_resume:", "if False:"),
+        (
+            "check_stored_rate_limit_policy(row.rate_limit_policy_json, RateLimitPolicy.from_json(rate_limit_policy_json))",
+            "check_stored_rate_limit_policy(rate_limit_policy_json, RateLimitPolicy.from_json(rate_limit_policy_json))",
+        ),
         (
             "from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY, RateLimitPolicy",
             "from foreign.policy import NO_RATE_LIMIT_REGISTRY, RateLimitPolicy",
@@ -22470,7 +22552,7 @@ _NULL_DEADLINE_IMPORT_RECIPES = {
         "ImportFrom(module='dataclasses', names=[alias(name='dataclass'), alias(name='replace')], level=0)",
         "ImportFrom(module='hashlib', names=[alias(name='sha256')], level=0)",
         "ImportFrom(module='typing', names=[alias(name='TYPE_CHECKING'), alias(name='Any'), alias(name='Final')], level=0)",
-        "ImportFrom(module='sqlalchemy', names=[alias(name='Row'), alias(name='select')], level=0)",
+        "ImportFrom(module='sqlalchemy', names=[alias(name='Column'), alias(name='Row'), alias(name='select')], level=0)",
         "ImportFrom(module='sqlalchemy.dialects.postgresql', names=[alias(name='insert', asname='postgresql_insert')], level=0)",
         "ImportFrom(module='sqlalchemy.dialects.sqlite', names=[alias(name='insert', asname='sqlite_insert')], level=0)",
         "ImportFrom(module='sqlalchemy.engine', names=[alias(name='Connection')], level=0)",
@@ -22497,7 +22579,7 @@ _NULL_DEADLINE_IMPORT_RECIPES = {
         "Import(names=[alias(name='hashlib')])",
         "ImportFrom(module='collections.abc', names=[alias(name='Mapping')], level=0)",
         "ImportFrom(module='datetime', names=[alias(name='UTC'), alias(name='datetime')], level=0)",
-        "ImportFrom(module='sqlalchemy', names=[alias(name='select')], level=0)",
+        "ImportFrom(module='sqlalchemy', names=[alias(name='ColumnElement'), alias(name='exists'), alias(name='select')], level=0)",
         "ImportFrom(module='sqlalchemy.dialects.postgresql', names=[alias(name='insert', asname='postgresql_insert')], level=0)",
         "ImportFrom(module='sqlalchemy.dialects.sqlite', names=[alias(name='insert', asname='sqlite_insert')], level=0)",
         "ImportFrom(module='sqlalchemy.engine', names=[alias(name='Connection'), alias(name='RowMapping')], level=0)",
@@ -23345,7 +23427,11 @@ _PREPARATION_TRANSACTIONS = {
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore.check_holds"): (
         "read_only_connection",
-        "8cf6d7354b12be757a3c5651e5c95c5cf20a86a1c6db912d7297e6fdef9e8f7d",
+        "220f6b843dabb47ba95bae5a26733bb4233f5179a16a828153d20df8d49413fe",
+    ),
+    (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore.check_reads"): (
+        "read_only_connection",
+        "9720e49f9d80b36ea97662b16b4d6ab6ef55206125cfe6e0603c6e70aea3b858",
     ),
     # The decisions of this port that write nothing (_unheld, _check_pin and
     # require_inherited) share one repeated transaction.
@@ -31438,9 +31524,15 @@ def test_callback_all_source_callers_and_class_replacements_checked(source):
 def _work_item_codec_contract(proof, function, resolver):
     if function.decorator_list:
         return False
-    parameters = [*function.args.posonlyargs, *function.args.args, *function.args.kwonlyargs]
+    parameters = [*function.args.posonlyargs, *function.args.args]
     if len(parameters) != 1 or function.args.vararg or function.args.kwarg:
         return False
+    # The claim may name one fact beside the row. It has a default and goes unchanged into its own field.
+    beside_row = [parameter.arg for parameter in function.args.kwonlyargs]
+    if beside_row:
+        defaults = [default.value if isinstance(default, ast.Constant) else None for default in function.args.kw_defaults]
+        if beside_row != ["earlier_claim_lost"] or defaults != [False] or _parameter_rebound(function, "earlier_claim_lost"):
+            return False
     row_name = parameters[0].arg
     body = [
         s for s in function.body if not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant) and isinstance(s.value.value, str))
@@ -31527,6 +31619,10 @@ except ValueError as exc:
                 if stable_ast_dump(argument) != stable_ast_dump(expected):
                     return False
             continue
+        elif keyword.arg in beside_row:
+            if not isinstance(keyword.value, ast.Name) or keyword.value.id != keyword.arg:
+                return False
+            continue
         else:
             value = keyword.value
         expected = ast.Subscript(value=ast.Name(id="data", ctx=ast.Load()), slice=ast.Constant(keyword.arg), ctx=ast.Load())
@@ -31577,7 +31673,35 @@ def _claimed_non_none(name, use):
     return False
 
 
-def _claimed_sql_row(node, resolver, connection):
+def _claimed_row_note_is_proven(call, resolver, authority):
+    """``add_columns`` with the one reviewed column, under a name that hides no column of the row."""
+    if len(call.args) != 1 or call.keywords or not isinstance(call.args[0], ast.Starred) or not isinstance(call.args[0].value, ast.Call):
+        return False
+    columns = call.args[0].value
+    producer = authority.called_function(columns, resolver, call)
+    if producer is None:
+        return False
+    function, source = producer
+    if source.unit.path != _NULL_WORK_ITEMS_PATH or function.decorator_list or len(function.args.args) != 1:
+        return False
+    expected = ast.parse(
+        f"(earlier_claim_lost_clause().label(EARLIER_CLAIM_LOST_COLUMN),) if {function.args.args[0].arg} else ()", mode="eval"
+    ).body
+    returned = function.body[-1]
+    if not isinstance(returned, ast.Return) or returned.value is None or stable_ast_dump(returned.value) != stable_ast_dump(expected):
+        return False
+    if len(function.body) != 2 or not isinstance(function.body[0], ast.Expr) or not isinstance(function.body[0].value, ast.Constant):
+        return False
+    names = [
+        part
+        for part in ast.walk(source.unit.tree)
+        if isinstance(part, ast.Name) and part.id == "EARLIER_CLAIM_LOST_COLUMN" and isinstance(part.ctx, ast.Store)
+    ]
+    assigned = next(_ancestors(names[0]), None) if len(names) == 1 else None
+    return isinstance(assigned, ast.Assign) and isinstance(assigned.value, ast.Constant) and assigned.value.value == "_earlier_claim_lost"
+
+
+def _claimed_sql_row(node, resolver, connection, authority):
     """A complete durable row fetched on the supplied connection; no annotation inference."""
     if not isinstance(node, ast.Call) or node.args or node.keywords or not isinstance(node.func, ast.Attribute):
         return None
@@ -31608,8 +31732,10 @@ def _claimed_sql_row(node, resolver, connection):
     while (
         isinstance(statement, ast.Call)
         and isinstance(statement.func, ast.Attribute)
-        and statement.func.attr == "where"
-        and not statement.keywords
+        and (
+            (statement.func.attr == "where" and not statement.keywords)
+            or (statement.func.attr == "add_columns" and _claimed_row_note_is_proven(statement, resolver, authority))
+        )
     ):
         statement = statement.func.value
     if not isinstance(statement, ast.Call) or len(statement.args) != 1 or statement.keywords:
@@ -31657,7 +31783,7 @@ class _ClaimedRowReturnProof:
             return True, nullable
         if not isinstance(node, ast.Call):
             return False, False
-        nullable = _claimed_sql_row(node, resolver, connection)
+        nullable = _claimed_sql_row(node, resolver, connection, self.authority)
         if nullable is not None:
             return True, nullable
         if any(keyword.arg is None for keyword in node.keywords):
@@ -31794,6 +31920,14 @@ def _claimed_control_source_change(sources, path, function_name, before, after):
         ("unknown_decorator", False),
         ("sql_other_table", False),
         ("sql_projection", False),
+        ("sql_unknown_column", False),
+        ("sql_second_column", False),
+        ("note_shadows_a_column", False),
+        ("note_name_assigned_twice", False),
+        ("note_builder_forged", False),
+        ("note_replaced_in_codec", False),
+        ("note_into_another_field", False),
+        ("note_without_default", False),
         ("nullable_unguarded", False),
         ("constructor_mutator", False),
     ],
@@ -31893,6 +32027,31 @@ def test_claimed_work_item_source_return_controls(fault, admitted):
             "claimed = (\n            conn.execute(\n                select(token_work_items_table)",
             "claimed = (\n            conn.execute(\n                select(token_work_items_table.c.work_item_id)",
         )
+    elif fault == "sql_unknown_column":
+        _claimed_control_source_change(
+            sources, leases, "claim_ready_row", "*earlier_claim_columns(names_earlier_claims)", "tokens_table.c.token_id"
+        )
+    elif fault == "sql_second_column":
+        _claimed_control_source_change(
+            sources, leases, "claim_ready_row", "*earlier_claim_columns(names_earlier_claims)", "*earlier_claim_columns(True), unknown()"
+        )
+    elif fault == "note_shadows_a_column":
+        sources[codec] = sources[codec].replace(
+            'EARLIER_CLAIM_LOST_COLUMN = "_earlier_claim_lost"', 'EARLIER_CLAIM_LOST_COLUMN = "token_id"'
+        )
+        assert 'EARLIER_CLAIM_LOST_COLUMN = "token_id"' in sources[codec]
+    elif fault == "note_name_assigned_twice":
+        sources[codec] += '\nEARLIER_CLAIM_LOST_COLUMN = "token_id"\n'
+    elif fault == "note_builder_forged":
+        _claimed_control_source_change(sources, codec, "earlier_claim_columns", "earlier_claim_lost_clause()", "unknown()")
+    elif fault == "note_replaced_in_codec":
+        _claimed_control_source_change(
+            sources, codec, "item_from_mapping", "data = dict(row)", "data = dict(row)\n    earlier_claim_lost = unknown()"
+        )
+    elif fault == "note_into_another_field":
+        _claimed_control_source_change(sources, codec, "item_from_mapping", 'run_id=data["run_id"]', "run_id=earlier_claim_lost")
+    elif fault == "note_without_default":
+        _claimed_control_source_change(sources, codec, "item_from_mapping", "earlier_claim_lost: bool = False", "earlier_claim_lost: bool")
     elif fault == "nullable_unguarded":
         _claimed_control_source_change(
             sources, queue, "enqueue_ready_claimed_on", "if claimed is not None:\n                row = claimed", "row = claimed"

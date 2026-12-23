@@ -579,6 +579,8 @@ _REQUIRED_COLUMNS: tuple[tuple[str, str], ...] = (
     # run-1 tenacity retries (filters on resume_checkpoint_id IS NULL).
     ("tokens", "token_data_ref"),
     ("node_states", "resume_checkpoint_id"),
+    # Epoch 55: a row that was taken up again is told from a retried one.
+    ("node_states", "claim_first_attempt"),
     # F3 co-fix: the OpenRouter catalog columns (epoch 10) were never added to the
     # Postgres staleness backstop, so a stale Postgres DB would slip past validation.
     ("runs", "openrouter_catalog_sha256"),

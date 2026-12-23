@@ -182,6 +182,7 @@ def seed_expand_group(
                 node_id=opener_node,
                 step_index=1,
                 attempt=0,
+                claim_first_attempt=0,
                 status="completed",
                 input_hash="0" * 64,
                 started_at=NOW,

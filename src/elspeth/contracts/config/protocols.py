@@ -317,7 +317,7 @@ class RuntimeCheckpointProtocol(Protocol):
 
     @property
     def frequency(self) -> int:
-        """Checkpoint every N rows (1 = every row, 0 = aggregation only)."""
+        """A checkpoint is due every N rows (1 = every row, 0 = aggregation only), at most once per output write."""
         ...
 
 

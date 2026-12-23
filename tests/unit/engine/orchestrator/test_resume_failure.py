@@ -47,6 +47,7 @@ from elspeth.core.dag.group_bindings import GroupBindingRegistry
 from elspeth.core.landscape.data_flow_repository import DataFlowRepository
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.landscape.rejected_rows import RefusedRejectedRows
 from elspeth.core.landscape.run_lifecycle_repository import RunLifecycleRepository
 from elspeth.core.rate_limit.registry import RateLimitRegistry, RunRateLimitRegistry
 from elspeth.engine.admission import OwedWork, WorkPrevented, work_was_prevented
@@ -119,6 +120,10 @@ def _mock_processor() -> MagicMock:
     processor.collector_executor = None
     processor.work_prevented = WorkPrevented()
     processor.owed_barrier_work.return_value = _owed()
+    # No row of another worker to wait for or to take back. A bare mock is
+    # neither None nor empty, and both waits would never end.
+    processor.seconds_until_open_write_rows_are_free.return_value = None
+    processor.peers_that_left_failed_work.return_value = {}
     # A bare mock's owes_escalation() is truthy, which the end-of-input loop
     # reads as a group failure still owed to its enclosing closer.
     processor.owes_escalation.return_value = False
@@ -134,6 +139,7 @@ def _owed(**counts: int) -> OwedWork:
         unsettled_group_losses=counts.get("unsettled_group_losses", 0),
         pending_empty_groups=counts.get("pending_empty_groups", 0),
         parked_group_failures=counts.get("parked_group_failures", 0),
+        workers_that_left_failed_rows=counts.get("workers_that_left_failed_rows", 0),
     )
 
 
@@ -560,6 +566,7 @@ class TestResumeFinalizesAsFailed:
         mock_factory.run_status_projection.count_distinct_source_rows_with_terminal_outcome.return_value = 0
         mock_factory.run_status_projection.count_failed_coalesce_barrier_rows.return_value = 0
         mock_factory.run_status_projection.count_failed_collector_groups.return_value = 0
+        mock_factory.run_status_projection.count_refused_rejected_rows.return_value = RefusedRejectedRows(on_fallback=0, discarded=0)
         prepare_for_run()
         mock_factory.run_lifecycle.get_runtime_val_manifest.return_value = canonical_json(build_runtime_val_manifest())
 
@@ -685,6 +692,7 @@ class TestResumeFinalizesAsFailed:
         mock_factory.run_status_projection.count_distinct_source_rows_with_terminal_outcome.return_value = 3
         mock_factory.run_status_projection.count_failed_coalesce_barrier_rows.return_value = 0
         mock_factory.run_status_projection.count_failed_collector_groups.return_value = 0
+        mock_factory.run_status_projection.count_refused_rejected_rows.return_value = RefusedRejectedRows(on_fallback=0, discarded=0)
 
         admit_guard = _admit_resume_point(orch, resume_point)
         with (
@@ -796,6 +804,7 @@ class TestResumeFinalizesAsFailed:
         mock_factory.run_status_projection.count_distinct_source_rows_with_terminal_outcome.side_effect = count_source_rows
         mock_factory.run_status_projection.count_failed_coalesce_barrier_rows.return_value = 0
         mock_factory.run_status_projection.count_failed_collector_groups.return_value = 0
+        mock_factory.run_status_projection.count_refused_rejected_rows.return_value = RefusedRejectedRows(on_fallback=0, discarded=0)
 
         admit_guard = _admit_resume_point(orch, resume_point)
         with (
@@ -1946,6 +1955,7 @@ class TestResumeFinalizesAsFailed:
         mock_factory.run_status_projection.count_distinct_source_rows_with_terminal_outcome.return_value = 0
         mock_factory.run_status_projection.count_failed_coalesce_barrier_rows.return_value = 0
         mock_factory.run_status_projection.count_failed_collector_groups.return_value = 0
+        mock_factory.run_status_projection.count_refused_rejected_rows.return_value = RefusedRejectedRows(on_fallback=0, discarded=0)
         # ADR-030 §A.3 (slice 4): provide a valid token + healthy heartbeat snapshot.
         coordination_token = _make_heartbeat_safe_token(run_id, mock_factory)
         scalars = BarrierScalars(
@@ -2040,6 +2050,7 @@ class TestResumeFinalizesAsFailed:
         # failed-barrier pairs over node_states); no coalesce failures here.
         mock_factory.run_status_projection.count_failed_coalesce_barrier_rows.return_value = 0
         mock_factory.run_status_projection.count_failed_collector_groups.return_value = 0
+        mock_factory.run_status_projection.count_refused_rejected_rows.return_value = RefusedRejectedRows(on_fallback=0, discarded=0)
         # ADR-030 §A.3 (slice 4): provide a valid token + healthy heartbeat snapshot.
         coordination_token = _make_heartbeat_safe_token(run_id, mock_factory)
         mock_factory.query.get_all_token_outcomes_for_run.return_value = [
@@ -2156,6 +2167,7 @@ class TestResumeFinalizesAsFailed:
         mock_factory.run_status_projection.count_distinct_source_rows_with_terminal_outcome.return_value = 0
         mock_factory.run_status_projection.count_failed_coalesce_barrier_rows.return_value = 0
         mock_factory.run_status_projection.count_failed_collector_groups.return_value = 0
+        mock_factory.run_status_projection.count_refused_rejected_rows.return_value = RefusedRejectedRows(on_fallback=0, discarded=0)
         # ADR-030 §A.3 (slice 4): provide a valid token + healthy heartbeat snapshot.
         coordination_token = _make_heartbeat_safe_token(run_id, mock_factory)
 

@@ -150,9 +150,12 @@ class _Pipeline:
 
 
 def _run_id(result: Result) -> str:
-    last = result.output.strip().splitlines()[-1]
-    assert last.startswith("{"), result.output
-    return str(json.loads(last)["run_id"])
+    shown = f"exit code {result.exit_code}, {result.exception!r}, output:\n{result.output}"
+    lines = result.output.strip().splitlines()
+    assert lines and lines[-1].startswith("{"), shown
+    last = json.loads(lines[-1])
+    assert "run_id" in last, shown
+    return str(last["run_id"])
 
 
 def _assert_mismatch(result: Result, *, rows: int) -> None:

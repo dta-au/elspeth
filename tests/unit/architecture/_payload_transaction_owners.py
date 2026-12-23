@@ -277,7 +277,7 @@ _CALLBACKS = {
     # Seal pages use the digest and incarnation of each locked acquisition.
     "attempts._coverage_on": "b7e45f2e29d61ba9851ef8cc",
     "attempts._member_evidence_on": "d7a2ce94a06d6b0933ecd40e",
-    "attempts._attempts_evidence_on": "7159adfae5bfe56437575d05",
+    "attempts._attempts_evidence_on": "370aa6bc558f7ce042cf3e52",
     "attempts.require_seals_on": "11b8410f9a454f6b5bd19da4",
     # The rows of a pin and of a run header, packed outside the transaction. The owner of each table inserts and counts them.
     "bulk_rows.pack_rows": "7d20d7a987d14f9f0e2ff142",
@@ -297,7 +297,8 @@ _CALLBACKS = {
     "grants.ShareGrants._decision": "354c3e3641b4093f4db1501e",
     "grants.ShareGrants._transaction": "3b0471cb674c6d924071f9aa",
     # The locked authority proof and the one read that decides every staged seal of a publication.
-    "inline.decide_on": "299aef88770718c568502571",
+    # A publication without a payload leaves the digest and attempt reads out of that one read.
+    "inline.decide_on": "fec5fead137b1baf2790a093",
     "inline.prove_on": "7f3fadbb877a598593066b06",
     "runtime.RunPayloadPublication._validated_on": "662e3502042c505740575ec7",
     _PRIOR: "a21478585608b949e5bfa4da",

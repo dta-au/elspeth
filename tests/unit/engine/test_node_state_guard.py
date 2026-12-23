@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from elspeth.contracts.audit import NodeAttempt
 from elspeth.contracts.enums import (
     NodeStateStatus,
 )
@@ -520,12 +521,12 @@ class TestNodeStateGuard:
             step_index=2,
             input_data={"v": 1},
             auto_fail_phase="transform_execution",
-            attempt=3,
+            attempt=NodeAttempt(number=3, claim_first=0),
         ) as guard:
             guard.complete(NodeStateStatus.COMPLETED, duration_ms=1.0)
 
         kwargs = factory.execution.begin_node_state.call_args[1]
-        assert kwargs["attempt"] == 3
+        assert kwargs["attempt"] == NodeAttempt(number=3, claim_first=0)
         assert kwargs["step_index"] == 2
 
     # -- Re-raise guard tests: clean-exit path (missing complete()) ----------

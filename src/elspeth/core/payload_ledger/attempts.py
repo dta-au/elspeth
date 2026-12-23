@@ -8,7 +8,7 @@ returned seal is current authority without the corresponding locked recheck.
 from __future__ import annotations
 
 from bisect import bisect_left
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime
 from itertools import batched
@@ -375,7 +375,48 @@ def matches_attempts_on(conn: Connection, binding: PayloadBinding, handles: Sequ
         or not isinstance(binding, PayloadBinding)
     ):
         raise PayloadAttemptError("Expected attempts and their payload binding")
-    authority = handles[0].authority
+    if not _holder_recorded_on(conn, binding, handles[0].authority):
+        return False
+    try:
+        _attempts_evidence_on(conn, binding, handles, lock=False, check_publication=False)
+    except PayloadAttemptError:
+        return False
+    return True
+
+
+def matches_reads_on(conn: Connection, binding: PayloadBinding, reads: Mapping[str, SealedAttempt]) -> bool:
+    """Compare a bounded page of payloads that were read, each named with the seal it was read under, all of them or none.
+
+    The records of these members are compared, and those of no other member,
+    so that a read costs the same whatever the size of its attempt.
+    """
+    if (
+        not reads
+        or any(type(key) is not str or not isinstance(sealed, SealedAttempt) for key, sealed in reads.items())
+        or not isinstance(binding, PayloadBinding)
+    ):
+        raise PayloadAttemptError("Expected payload reads and their payload binding")
+    seals = {sealed.attempt_id: sealed for sealed in reads.values()}
+    if any(seals[sealed.attempt_id] != sealed for sealed in reads.values()):
+        raise PayloadAttemptError("Expected one seal for each attempt")
+    handles = tuple(seals.values())
+    if not _holder_recorded_on(conn, binding, handles[0].authority):
+        return False
+    try:
+        _attempts_evidence_on(
+            conn,
+            binding,
+            handles,
+            lock=False,
+            check_publication=False,
+            named=frozenset((sealed.attempt_id, key) for key, sealed in reads.items()),
+        )
+    except PayloadAttemptError:
+        return False
+    return True
+
+
+def _holder_recorded_on(conn: Connection, binding: PayloadBinding, authority: PayloadAuthority) -> bool:
     key = authority.holder
     h, n = holders.c, namespaces.c
     bound = (
@@ -393,13 +434,7 @@ def matches_attempts_on(conn: Connection, binding: PayloadBinding, handles: Sequ
             h.reservation_id == authority.reservation_id,
         )
     )
-    if not conn.scalar(select(bound.exists())):
-        return False
-    try:
-        _attempts_evidence_on(conn, binding, handles, lock=False, check_publication=False)
-    except PayloadAttemptError:
-        return False
-    return True
+    return bool(conn.scalar(select(bound.exists())))
 
 
 def _member_evidence_on(
@@ -410,9 +445,20 @@ def _member_evidence_on(
 
 
 def _attempts_evidence_on(
-    conn: Connection, binding: PayloadBinding, handles: Sequence[PendingAttempt | SealedAttempt], *, lock: bool, check_publication: bool
+    conn: Connection,
+    binding: PayloadBinding,
+    handles: Sequence[PendingAttempt | SealedAttempt],
+    *,
+    lock: bool,
+    check_publication: bool,
+    named: Collection[tuple[str, str]] | None = None,
 ) -> tuple[tuple[str | None, ...], ...]:
-    """Check each attempt of one holder against its own records, with one read for the page."""
+    """Check each attempt of one holder against its own records, with one read for the page.
+
+    A caller that has read some of the members names them, each by its attempt
+    and digest. Their records alone are then read. The manifest hash covers
+    every member, so it is compared when no members are named.
+    """
     authority = handles[0].authority
     holder = authority.holder
     pending = isinstance(handles[0], PendingAttempt)
@@ -423,9 +469,19 @@ def _attempts_evidence_on(
         or any(handle.authority != authority or isinstance(handle, PendingAttempt) is not pending for handle in handles)
     ):
         raise PayloadAttemptError("Expected a bounded page of distinct attempts under one authority")
+    checked = {
+        handle.attempt_id: handle.members
+        if named is None
+        else tuple(member for member in handle.members if (handle.attempt_id, member.sha256) in named)
+        for handle in handles
+    }
+    if named is not None and (len(named) > _PAGE or not all(checked.values()) or sum(map(len, checked.values())) != len(named)):
+        raise PayloadAttemptError("Expected a bounded page of members of these attempts")
 
-    def named(column: ColumnElement[str]) -> ColumnElement[bool]:
-        return column == handles[0].attempt_id if len(handles) == 1 else column.in_(tuple(by_attempt))
+    def in_page(attempt_id: ColumnElement[str], sha256: ColumnElement[str]) -> ColumnElement[bool]:
+        if named is not None:
+            return tuple_(attempt_id, sha256).in_(sorted(named))
+        return attempt_id == handles[0].attempt_id if len(handles) == 1 else attempt_id.in_(tuple(by_attempt))
 
     attempt = attempts.c
     expected = manifest.c
@@ -453,7 +509,8 @@ def _attempts_evidence_on(
         .join(claims, and_(claim.attempt_id == acquired.attempt_id, claim.sha256 == acquired.sha256))
         .join(digests, and_(digest.namespace == acquired.namespace, digest.sha256 == acquired.sha256))
         .where(
-            named(attempt.attempt_id),
+            # The members that were read lead to their attempts. A whole page starts at its attempts.
+            in_page(attempt.attempt_id if named is None else expected.attempt_id, expected.sha256),
             attempt.namespace == binding.namespace,
             attempt.kind == holder.kind,
             attempt.holder_id == holder.holder_id,
@@ -484,12 +541,12 @@ def _attempts_evidence_on(
     if lock:
         coverage = coverage.with_for_update(of=digests)
     recorded = select(quarantine_links.c.sha256, quarantine_links.c.original_event_id, quarantine_links.c.attempt_id).where(
-        named(quarantine_links.c.attempt_id), quarantine_links.c.namespace == binding.namespace
+        in_page(quarantine_links.c.attempt_id, quarantine_links.c.sha256), quarantine_links.c.namespace == binding.namespace
     )
     versions = {
-        (handle.attempt_id, member.sha256): member.quarantine_ids
-        for handle in handles
-        for member in handle.members
+        (attempt_id, member.sha256): member.quarantine_ids
+        for attempt_id, members in checked.items()
+        for member in members
         if member.quarantine_ids
     }
     if versions:
@@ -514,7 +571,7 @@ def _attempts_evidence_on(
         # omitted evidence must still fail against the independent links.
         coverage = coverage.where(~recorded.exists())
     if check_publication:
-        require_unfrozen_on(conn, binding, ((m.sha256, m.incarnation) for handle in handles for m in handle.members))
+        require_unfrozen_on(conn, binding, ((m.sha256, m.incarnation) for members in checked.values() for m in members))
         # Each currently open discrepancy must have been linked at admission.
         # A later clearance never erases the earlier acquisition evidence.
         linked = (
@@ -548,9 +605,9 @@ def _attempts_evidence_on(
             position = len(observed[row.attempt_id])
             if row.member_count != len(handle.members):
                 raise PayloadAttemptError("No complete current payload attempt")
-            if position >= len(handle.members):
+            if position >= len(checked[row.attempt_id]):
                 raise PayloadAttemptError("Unexpected payload attempt member")
-            member = handle.members[position]
+            member = checked[row.attempt_id][position]
             if row.supplied != (row.temp_id is not None) or (row.byte_receipt is not None and row.current_receipt != row.byte_receipt):
                 raise PayloadAttemptError("Payload acquisition no longer matches its digest")
             ids = member.quarantine_ids
@@ -562,10 +619,10 @@ def _attempts_evidence_on(
             fingerprints[row.attempt_id] = row.manifest_hash
             observed[row.attempt_id].append((row.sha256, row.supplied))
             receipts[row.attempt_id].append(row.current_receipt)
-    for attempt_id, handle in by_attempt.items():
-        if len(observed[attempt_id]) != len(handle.members):
+    for attempt_id, members in checked.items():
+        if len(observed[attempt_id]) != len(members):
             raise PayloadAttemptError("No complete current payload attempt")
-        if stable_hash(observed[attempt_id]) != fingerprints[attempt_id]:
+        if named is None and stable_hash(observed[attempt_id]) != fingerprints[attempt_id]:
             raise PayloadAttemptError("Payload manifest changed after admission")
     return tuple(tuple(receipts[attempt_id]) for attempt_id in by_attempt)
 

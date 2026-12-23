@@ -17,9 +17,10 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, cast
 
 from pydantic import BaseModel, Field, field_validator, model_validator
-from sqlalchemy import Boolean, Column, Integer, MetaData, String, Table, Text, create_engine, insert, select, text
+from sqlalchemy import Boolean, Column, Integer, MetaData, String, Table, Text, create_engine, insert, inspect, select, text
 from sqlalchemy.engine import URL, Connection
-from sqlalchemy.exc import DataError, IntegrityError, SQLAlchemyError
+from sqlalchemy.exc import DataError, DBAPIError, IntegrityError, MultipleResultsFound, NoSuchTableError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 if TYPE_CHECKING:
     from elspeth.contracts.sink import OutputValidationResult
@@ -50,6 +51,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectPlan,
     SinkEffectPrepareRequest,
     SinkEffectReconcileResult,
+    SinkEffectTargetUnavailableError,
 )
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.contracts.url import SanitizedDatabaseUrl, SQLiteFilenameError, require_sqlite_filename
@@ -297,7 +299,7 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
     name = "database"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:0be44fc230dfbea4"
+    source_file_hash: str | None = "sha256:cc458a5956200b22"
     config_model = DatabaseSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.SQL
@@ -1052,6 +1054,13 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
         self._staged_effect_rows.pop(plan.effect_id, None)
         return result
 
+    def _target_table_exists(self) -> bool:
+        engine = self._engine
+        if engine is None:  # pragma: no cover - paired initializer invariant
+            raise RuntimeError("Database sink target check called before engine initialization")
+        with engine.connect() as conn:
+            return inspect(conn).has_table(self._table_name)
+
     def reconcile_effect(
         self,
         plan: SinkEffectPlan,
@@ -1060,8 +1069,19 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
         del ctx
         member_count = self._parse_database_effect_plan(plan)
         try:
-            result = self._read_committed_effect_result(plan, member_count=member_count)
-        except (DatabaseEffectLedgerError, SQLAlchemyError):
+            try:
+                result = self._read_committed_effect_result(plan, member_count=member_count)
+            except NoSuchTableError:
+                # Without the target table this is another database, or an empty
+                # one. With it, the record of this write is gone.
+                if not self._target_table_exists():
+                    raise
+                return SinkEffectReconcileResult.unknown(
+                    evidence={"ledger_table": self._require_effect_ledger_config().table, "reason": "ledger_missing"}
+                )
+        except (NoSuchTableError, DBAPIError, PoolTimeoutError) as exc:
+            raise SinkEffectTargetUnavailableError(self.name, exc) from exc
+        except (DatabaseEffectLedgerError, MultipleResultsFound):
             return SinkEffectReconcileResult.unknown(
                 evidence={"ledger_table": self._require_effect_ledger_config().table, "reason": "marker_divergent_or_unreadable"}
             )

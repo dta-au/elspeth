@@ -368,7 +368,7 @@ class SinkFlushCoordinator:
                         counters=counters,
                         sink_name=sink_name,
                         pending_outcome=pending_outcome,
-                        diversion_count=diversion_counts.total,
+                        diversions=diversion_counts,
                     )
                     total_diversions = DiversionCounts(
                         failsink_mode=total_diversions.failsink_mode + diversion_counts.failsink_mode,

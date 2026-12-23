@@ -50,12 +50,12 @@ _EXPECTED_LINES = sorted(json.dumps(row) for row in _ROWS)
 
 def _take_the_two_phase_acquisition(armed: list[bool]) -> None:
     """Once ``armed``, staging declines every acquisition, so each one claims and seals."""
-    stage = inline.stage
+    can_stage = inline._can_stage
 
-    def declines_once_armed(*args: Any, **kwargs: Any) -> Any:
-        return None if armed else stage(*args, **kwargs)
+    def declines_once_armed(store: ledger_store.LedgerStore) -> bool:
+        return not armed and can_stage(store)
 
-    patch.object(inline, "stage", declines_once_armed).start()
+    patch.object(inline, "_can_stage", declines_once_armed).start()
 
 
 # Where the wait falls, as (step that waits, ledger call that meets the lock wait, which call of it).

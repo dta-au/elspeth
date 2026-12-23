@@ -516,6 +516,7 @@ def test_verify_dataverse_page_header_refusal(monkeypatch: pytest.MonkeyPatch, a
         for call, record in zip(calls, archive, strict=True)
     }
     factory.query.get_all_calls_for_run.return_value = []
+    factory.execution.superseded_call_ids.return_value = frozenset()
     factory.execution.get_all_operation_calls_for_run.return_value = calls
     factory.execution.get_operation.return_value = SimpleNamespace(operation_type="source_load")
     factory.execution.list_source_calls_for_current_parent.return_value = calls

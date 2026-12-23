@@ -490,7 +490,7 @@ def _assert_only_leader_heartbeat_delta(before: StateEngineImage, after: StateEn
     (
         pytest.param(LEADER, None, 61, id="F-07-own-expired-lease"),
         pytest.param("live-peer", "active", 1, id="F-07-live-peer-fresh-expiry"),
-        pytest.param("dead-peer", "departed", None, id="F-07-not-yet-expired"),
+        pytest.param("live-peer", "active", None, id="F-07-not-yet-expired"),
     ),
 )
 def test_f07_ineligible_lease_is_not_recovered(
@@ -500,7 +500,7 @@ def test_f07_ineligible_lease_is_not_recovered(
     expired_seconds_ago: int | None,
 ) -> None:
     """Three leases the sweep must leave LEASED: the caller's own expired lease,
-    a registry-live peer's lease expired inside the stall budget, and a dead
+    a registry-live peer's lease expired inside the stall budget, and such a
     peer's lease that has not expired. Expiry is aged through the database
     (ADR-047); ``None`` leaves the 60 s lease live."""
     if worker_status is not None:
@@ -508,14 +508,6 @@ def test_f07_ineligible_lease_is_not_recovered(
     _row_id, _token_id, work_item_id = _claim(harness, owner=owner)
     if expired_seconds_ago is not None:
         expire_lease(harness.db.engine, work_item_id, seconds_ago=expired_seconds_ago)
-    if worker_status == "departed":
-        with harness.db.engine.begin() as conn:
-            conn.execute(
-                update(run_workers_table)
-                .where(run_workers_table.c.worker_id == owner)
-                .where(run_workers_table.c.run_id == RUN_ID)
-                .values(status="departed", departed_at=NOW)
-            )
     _age_leader_seat(harness)
     before = capture_state_engine_image(harness.db, run_id=RUN_ID)
 
@@ -684,8 +676,7 @@ def test_stale_admission_refusal_leader_refuses_before_cleanup(request, tmp_path
             with pytest.raises(RunLeadershipLostError) as raised:
                 loop.run_until_complete(execution_service._settle_admission_refusal(UUID(run.run_id), _execute_lease()))
             assert raised.value.verb == "web_admission_refusal_reconciliation"
-            with pytest.raises(RunLeadershipLostError):
-                loop.run_until_complete(_execute_lease().close())
+            loop.run_until_complete(_execute_lease().close())
             assert _execute_lease().closed
             with db.engine.connect() as connection:
                 for table in metadata.tables.values():

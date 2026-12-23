@@ -25,7 +25,9 @@ from tests.fixtures.landscape import RecorderSetup, expire_lease, leader_coordin
 from tests.unit.core.landscape.test_scheduler_repository_group_losses import _capture_sqlite_reads, _replay_sqlite_read
 
 
-def _claim(*, leader: bool = False, db: LandscapeDB | None = None) -> tuple[RecorderSetup, WorkerMembershipToken, TokenWorkItem, TokenInfo]:
+def _claim(
+    *, leader: bool = False, db: LandscapeDB | None = None, worker_id: str = "peer"
+) -> tuple[RecorderSetup, WorkerMembershipToken, TokenWorkItem, TokenInfo]:
     setup = make_recorder_with_run(db=db)
     register_test_node(setup.data_flow, setup.run_id, "normalize")
     run = setup.run_lifecycle.get_run(setup.run_id)
@@ -35,7 +37,7 @@ def _claim(*, leader: bool = False, db: LandscapeDB | None = None) -> tuple[Reco
         seat.membership
         if leader
         else setup.factory.run_coordination.admit_follower(
-            run_id=setup.run_id, worker_id="peer", config_hash=run.config_hash, window_seconds=80
+            run_id=setup.run_id, worker_id=worker_id, config_hash=run.config_hash, window_seconds=80
         )
     )
     row, token = setup.data_flow.create_row_with_token(

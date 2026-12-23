@@ -13,6 +13,7 @@ from time import monotonic, sleep
 import pytest
 from sqlalchemy import event, func, select, update
 from sqlalchemy.engine import Connection
+from sqlalchemy.exc import OperationalError
 from tests.fixtures.audit_hashing import fake_error_hash
 from tests.fixtures.landscape import leader_coordination_token, make_factory, register_test_node
 from tests.helpers.postgres_target import postgres_test_target
@@ -50,6 +51,7 @@ from elspeth.core.landscape.schema import (
     sink_effect_members_table,
     sink_effects_table,
     token_outcomes_table,
+    tokens_table,
 )
 
 pytestmark = pytest.mark.testcontainer
@@ -649,6 +651,91 @@ def test_reservation_vs_outcome_uses_token_first_order_without_deadlock(
             conn.scalar(select(func.count()).select_from(token_outcomes_table).where(token_outcomes_table.c.token_id == first_token_id))
             == 1
         )
+
+
+@pytest.mark.parametrize("held", ["token", "state"])
+def test_reservation_locks_the_rows_of_a_page_one_after_the_other(
+    postgres_db: LandscapeDB, peer_db: LandscapeDB, monkeypatch: pytest.MonkeyPatch, held: str
+) -> None:
+    """While the second row of a page is taken, the reservation holds the first and has not reached the third."""
+    factory = make_factory(postgres_db)
+    run = factory.run_lifecycle.begin_run(config={}, canonical_version="v1")
+    leader = leader_coordination_token(factory, run.run_id)
+    source = register_test_node(factory.data_flow, run.run_id, f"page-source-{held}", node_type=NodeType.SOURCE, plugin_name="source")
+    sink = register_test_node(factory.data_flow, run.run_id, f"page-sink-{held}", node_type=NodeType.SINK, plugin_name="sink")
+    candidates: list[SinkEffectMemberCandidate] = []
+    for ordinal in range(3):
+        payload = {"ordinal": ordinal}
+        _row, token = factory.data_flow.create_row_with_token(
+            coordination_token=leader,
+            source_node_id=source,
+            row_index=ordinal,
+            data=payload,
+            source_row_index=ordinal,
+            ingest_sequence=ordinal,
+        )
+        factory.execution.begin_node_state(
+            token_id=token.token_id, node_id=sink, member_token=leader.membership, step_index=0, input_data=payload
+        )
+        candidates.append(SinkEffectMemberCandidate(token_id=token.token_id, row=payload))
+    members = resolve_sink_effect_members(factory, candidates)
+    identity = compute_pipeline_effect_identity(
+        run_id=run.run_id,
+        sink_node_id=sink,
+        role=SinkEffectRole.PRIMARY,
+        sink_config={"name": "sink"},
+        target_config={"path": f"page-{held}"},
+        members=members,
+    )
+    request = SinkEffectReservationRequest(
+        run_id=run.run_id,
+        sink_node_id=sink,
+        role=SinkEffectRole.PRIMARY,
+        input_kind=SinkEffectInputKind.PIPELINE_MEMBERS,
+        requested_target_hash=identity.requested_target_hash,
+        members=members,
+        audit_export_snapshot_id=None,
+        config_hash=identity.config_hash,
+        replacing_target=True,
+        primary_effect_id=None,
+    )
+    if held == "token":
+        key = tokens_table.c.token_id
+        ids = sorted(member.token_id for member in members)
+    else:
+        key = node_states_table.c.state_id
+        ids = sorted(request_witness_state_ids(postgres_db, run.run_id, sink))
+    first, second, third = ids
+
+    reservation = factory.execution.sink_effects._reservation
+    backend_pid = reservation._backend_pid
+    pids: list[int] = []
+    reached = threading.Event()
+
+    def observed_pid(conn: Connection) -> int:
+        pids.append(backend_pid(conn))
+        reached.set()
+        return pids[-1]
+
+    monkeypatch.setattr(reservation, "_backend_pid", observed_pid)
+
+    def taken(row_id: str) -> bool:
+        with peer_db.engine.connect() as conn, conn.begin():
+            try:
+                conn.execute(select(key).where(key == row_id).with_for_update(nowait=True)).one()
+            except OperationalError:
+                return True
+            return False
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with peer_db.engine.connect() as holder, holder.begin():
+            holder.execute(select(key).where(key == second).with_for_update()).one()
+            holder_pid = int(holder.exec_driver_sql("SELECT pg_backend_pid()").scalar_one())
+            reserving = pool.submit(factory.execution.sink_effects.reserve, request, coordination_token=leader)
+            assert reached.wait(timeout=10)
+            _assert_backend_blocked_by(postgres_db, waiter=pids[0], blocker=holder_pid)
+            assert (taken(first), taken(third)) == (True, False)
+        assert reserving.result(timeout=10).new_effect is not None
 
 
 def request_witness_state_ids(db: LandscapeDB, run_id: str, sink_node_id: str) -> tuple[str, ...]:

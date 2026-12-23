@@ -212,7 +212,9 @@ it.
    trail under their original attempt, not overwritten. The
    institutional-memory comment is in
    `recover_expired_leases`'s docstring (`scheduler_repository.py:
-   915-935`).
+   915-935`). A lease ends when its time runs out, or when its holder's
+   `run_workers` row is `departed` or `evicted`: that worker never becomes
+   active again and its writes are fenced.
 
 6. **`PENDING_SINK` recovers to `PENDING_SINK`, not to `READY`.** A
    sink-bound token whose transform work is durably recorded does

@@ -177,8 +177,8 @@ class _MaintenanceScheduler:
     def __init__(self, trace: list[object]) -> None:
         self._trace = trace
 
-    def recover_expired_leases(self, *, coordination_token: object) -> int:
-        self._trace.append(("recover", coordination_token))
+    def recover_expired_leases(self, *, coordination_token: object, stall_budget_seconds: float) -> int:
+        self._trace.append(("recover", coordination_token, stall_budget_seconds))
         return 4
 
 
@@ -193,6 +193,7 @@ def test_rm08_maintenance_evicts_exact_dead_worker_listing_in_order() -> None:
     drain._run_coordination = _MaintenanceRunCoordination(trace)
     drain._scheduler = _MaintenanceScheduler(trace)
     drain._run_id = RUN_ID
+    drain._item_stall_seconds = 1234.5
     drain._scheduler_drains_since_maintenance = 9
 
     assert drain.run_maintenance() == 4
@@ -203,7 +204,7 @@ def test_rm08_maintenance_evicts_exact_dead_worker_listing_in_order() -> None:
         if isinstance(entry, tuple) and entry[0] == "evict":
             evicted_worker_ids.append(entry[2])
     assert evicted_worker_ids == ["dead-z", "dead-a"]
-    assert trace[-1] == ("recover", token)
+    assert trace[-1] == ("recover", token, 1234.5)
     assert drain._scheduler_drains_since_maintenance == 0
 
 

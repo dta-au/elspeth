@@ -229,16 +229,20 @@ The checkpoint was corrupted or source data changed. Options:
 ### A row raised an unexpected error
 
 The run stopped with a traceback from a transform (a plugin bug or an ELSPETH
-failure, on the leader or on an `elspeth join` follower), not with a routed
-row error. The row's work item is left `failed` with no outcome, and the run
-cannot be recorded as completed while it is: a finalization over it is
-refused with `FAILED scheduler work whose token has no terminal outcome`.
+failure), not with a routed row error. The row's work item is left `failed`
+with no outcome, and the run cannot be recorded as completed while it is.
+
+When this happens on an `elspeth join` follower, only that follower stops. The
+leader goes on with the other rows. At the end of its input it takes the row
+back and processes it, as soon as the follower has left the run. If the row
+fails there too, the run stops with that error, and the steps below apply. If
+you stop the run before that, it ends interrupted, and a resume processes the
+row.
 
 In ordinary streaming mode (`snapshot_for_resume: false`), resume can process
 the row again only if the run had finished reading its source before it
 stopped. For example, the error came after an aggregation or
-collector that holds rows until the end of the source, or on a follower while
-the leader finished reading. If the source was still being read, as in a
+collector that holds rows until the end of the source. If the source was still being read, as in a
 single-process run where a transform raised mid-stream, resume refuses with
 `source lifecycle is incomplete (…) — resume replays only persisted row
 payloads, so unread source rows may exist; start a fresh run`. That refusal
@@ -274,10 +278,9 @@ Notes:
   claim can be called again, as after a process that died at that point.
 - If the cause is not fixed, resume fails the same way, the run stays
   `failed` and nothing is recorded as completed. Resume again after the fix.
-  If that failed resume had already taken a row waiting for its sink, the row
-  is held until its item lease (300 seconds) lapses; a resume before then
-  processes the requeued row but stops with `residual scheduler work`, and a
-  later resume finishes the run.
+  You can resume again at once: rows that the failed resume had taken are
+  free again when it ends. If it stopped while it wrote an output, the next
+  resume first waits for that write's own lease, up to 5 minutes.
 - `elspeth abandon` refuses a `failed` run as resumable. To give up on the
   run instead, start a fresh one.
 
@@ -432,11 +435,12 @@ for a run whose source was not read to its end apply.
 
 To reduce resume scenarios:
 
-1. **Use frequent checkpoints** for critical pipelines:
+1. **Keep checkpoints enabled.** A resume needs one. The frequency does not
+   decide which rows a resume repeats, because finished rows are recorded with
+   the output write itself:
    ```yaml
    checkpoint:
      enabled: true
-     frequency: every_row
    ```
 
 2. **Monitor pipeline processes** with health checks

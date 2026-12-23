@@ -53,6 +53,13 @@ _NAMESPACE_LOCKS: dict[str, tuple[ModuleType, str, str]] = {
     "release": (pins, "recheck_payload_binding", "_release"),
 }
 
+# The rows of each step. Their number follows the size of the source run.
+_ROWS: dict[str, tuple[str, ...]] = {
+    "pin": ("INSERT INTO payload_pins ", "INSERT INTO payload_pin_members "),
+    "header": tuple(f"INSERT INTO payload_{table} " for table in ("publications", "obligations", "associations", "declarations")),
+    "release": ("UPDATE payload_pins ", "UPDATE payload_pin_members "),
+}
+
 
 @pytest.fixture(scope="module")
 def postgres_url() -> Iterator[str]:
@@ -190,6 +197,42 @@ def test_a_replay_that_has_stored_its_rows_never_waits_in_a_circle(
             meeting.result(120)
     assert _retired(ledger_db) == 0
     assert _open_pins(ledger_db)[0] == (1 if other == "replay" else 0)
+
+
+def test_each_step_sends_its_rows_before_it_locks_the_namespace(ledger_db: LandscapeDB, tmp_path: Path) -> None:
+    """The rows of a large source take long, and from the lock on every other payload writer waits."""
+    _completed(ledger_db, tmp_path, payloads=8)
+    context = staged(ledger_db, tmp_path, run_id="target")
+    sent: list[str] = []
+
+    def note(_conn: object, _cursor: object, statement: str, *_: object) -> None:
+        sent.append(" ".join(statement.split()))
+
+    def order(step: str) -> str:
+        """Each kind of rows as its number, and the lock as L, without repeats."""
+        marks = ""
+        for query in sent:
+            locks = "FROM payload_namespaces" in query and "FOR UPDATE" in query
+            mark = "L" if locks else "".join(str(at) for at, rows in enumerate(_ROWS[step]) if query.startswith(rows))
+            if not marks.endswith(mark):
+                marks += mark
+        sent.clear()
+        return marks
+
+    event.listen(ledger_db.engine, "before_cursor_execute", note)
+    try:
+        pin = prepare_source_pin(ledger_db, admission=context.admission, source_run_id="origin", mode=RunMode.REPLAY)
+        assert pin is not None
+        orders = {"pin": order("pin")}
+        adopted = context.inherit(pin)
+        sent.clear()
+        promoted(adopted)
+        orders["header"] = order("header")
+        release_source_pin(ledger_db, admission=adopted.admission, pin=pin)
+        orders["release"] = order("release")
+    finally:
+        event.remove(ledger_db.engine, "before_cursor_execute", note)
+    assert orders == {"pin": "01L", "header": "0123L", "release": "01L"}
 
 
 @pytest.mark.parametrize("step", _NAMESPACE_LOCKS)

@@ -106,7 +106,7 @@ from elspeth.core.landscape.database import (
     verify_sqlite_tier1_pragmas,
 )
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
-from elspeth.core.landscape.fenced_proofs import open_fenced_proofs
+from elspeth.core.landscape.fenced_proofs import open_fenced_proofs, proofs_on
 from elspeth.core.landscape.held_locks import bound_server_waits
 from elspeth.core.landscape.lease_deadlines import (
     DeadlineKey,
@@ -735,6 +735,21 @@ def verify_and_extend_leader_fence(
     _renew_leader_deadline_on(conn, token=token, window_seconds=window_seconds, verb=verb)
 
 
+def require_leader_fence_on(conn: Connection, *, token: CoordinationToken, window_seconds: float, verb: str) -> None:
+    """Fence a step that composes into its caller's transaction, unless ``fenced_leader_transaction`` holds the fence.
+
+    That context locks the seat until the transaction ends, so no other
+    connection can take it in between, and renews it before the commit. Only
+    that context leaves the proof read here, for its exact token. A write to
+    the seat by this transaction ends the proof. In every other case, a bare
+    write transaction included, the step takes the fence itself, so it needs
+    no word from its caller.
+    """
+    proofs = proofs_on(conn)
+    if proofs is None or _leader_deadline_key(token) not in proofs:
+        verify_and_extend_leader_fence(conn, token=token, window_seconds=window_seconds, verb=verb)
+
+
 @contextmanager
 def fenced_leader_transaction(
     engine: Tier1Engine,
@@ -761,6 +776,7 @@ def fenced_leader_transaction(
     try:
         with begin_write(engine) if arbitration is None else arbitration.coordination_transaction(engine) as conn:
             verify_and_extend_leader_fence(conn, token=token, window_seconds=window_seconds, verb=verb)
+            open_fenced_proofs(conn)[_leader_deadline_key(token)] = True
             yield conn
             if arbitration is not None:
                 arbitration.recheck_on(conn)

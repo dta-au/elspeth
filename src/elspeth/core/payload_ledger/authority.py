@@ -20,6 +20,7 @@ from elspeth.contracts.payload_identity import (
     PayloadBinding,
     PayloadHolderKind,
     PayloadRunMode,
+    RunTakenOverError,
     _validate_id,
 )
 from elspeth.contracts.run_start import RunStartPermitBinding
@@ -339,6 +340,17 @@ def member_current_on(conn: Connection, binding: PayloadBinding, authority: Payl
     return conn.scalar(valid) == authority.holder.generation
 
 
+def _has_later_leader(conn: Connection, authority: PayloadAuthority) -> bool:
+    """Whether a process took the seat after this member observed its epoch, while the run goes on."""
+    seat, run = run_coordination_table.c, runs_table.c
+    epoch = conn.scalar(
+        select(seat.leader_epoch)
+        .join(runs_table, run.run_id == seat.run_id)
+        .where(seat.run_id == authority.holder.holder_id, seat.leader_worker_id.is_not(None), run.status == RunStatus.RUNNING)
+    )
+    return epoch is not None and authority.seat_epoch is not None and epoch > authority.seat_epoch
+
+
 def _lock_holder(conn: Connection, binding: PayloadBinding, authority: PayloadAuthority) -> Row[Any]:
     _require_writer(conn, binding)
     if not isinstance(authority, PayloadAuthority):
@@ -366,6 +378,8 @@ def _lock_holder(conn: Connection, binding: PayloadBinding, authority: PayloadAu
     # locks this holder to invalidate the preceding epoch's pending attempts.
     # Read the observed epoch after that serialization point.
     if authority.member_token is not None and not member_current_on(conn, binding, authority):
+        if _has_later_leader(conn, authority):
+            raise RunTakenOverError
         raise PayloadAuthorityError("Payload membership no longer belongs to this executing RUN generation")
     recheck_payload_binding(conn, binding)
     return row

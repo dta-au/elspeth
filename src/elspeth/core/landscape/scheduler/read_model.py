@@ -9,6 +9,7 @@ events. Extracted from ``TokenSchedulerRepository``
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
+from datetime import UTC, datetime
 from itertools import groupby
 from operator import itemgetter
 from types import MappingProxyType
@@ -28,16 +29,22 @@ from elspeth.contracts.scheduler import (
     SchedulerEventType,
     TokenWorkStatus,
 )
+from elspeth.contracts.sink_effects import SinkEffectState
 from elspeth.core.canonical import canonical_json
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.database import Tier1Engine, _maybe_serialize_shared_connection
+from elspeth.core.landscape.database_clock import read_landscape_decision_time
+from elspeth.core.landscape.scheduler.ended_leases import failing_worker_of_item, has_left_the_run
 from elspeth.core.landscape.scheduler.work_items import work_item_id
 from elspeth.core.landscape.schema import (
     pending_sink_bundle_clause,
     run_workers_table,
     scheduler_events_table,
+    sink_effect_members_table,
+    sink_effects_table,
     token_outcomes_table,
     token_work_items_table,
+    undecided_failed_work_clause,
 )
 
 # Only exact canonical encodings written by a follower are admissible.
@@ -241,19 +248,25 @@ def _peer_handoff(history: Sequence[RowMapping], caller_owner: str, expected: tu
             return False
         if current_id == claim["work_item_id"]:
             break
-        # The original producer can still hold the old ID when the leader
-        # reaps a peer and even finishes processing the retry itself.
-        if offset + 2 >= len(history):
+        # The original producer can still hold the old ID when the leader has
+        # returned the row to READY and even finished processing it itself:
+        # after it reaped the peer, or after the peer failed the row and left.
+        returned = offset + 1
+        returned_as = (SchedulerEventType.RECOVER_EXPIRED_LEASE, TokenWorkStatus.LEASED, peer)
+        if returned < len(history) and history[returned]["event_type"] == SchedulerEventType.MARK_FAILED:
+            if not _failed_by(history[returned], peer, current_id, attempt):
+                return False
+            returned += 1
+            returned_as = (SchedulerEventType.RESUME_REQUEUE_FAILED, TokenWorkStatus.FAILED, None)
+        if returned + 1 >= len(history):
             return False
-        recovery = history[offset + 1]
+        recovery = history[returned]
         successor = work_item_id(claim["run_id"], expected[0], expected[2], attempt + 1)
         if (
-            recovery["event_type"] != SchedulerEventType.RECOVER_EXPIRED_LEASE
+            (recovery["event_type"], recovery["from_status"], recovery["from_lease_owner"]) != returned_as
             or recovery["event_work"] != successor
             or recovery["context_json"] != canonical_json({"previous_work_item_id": current_id})
-            or recovery["from_status"] != TokenWorkStatus.LEASED
             or recovery["to_status"] != TokenWorkStatus.READY
-            or recovery["from_lease_owner"] != peer
             or recovery["to_lease_owner"] is not None
             or recovery["to_lease_expires_at"] is not None
             or recovery["caller_owner"] == peer
@@ -264,8 +277,20 @@ def _peer_handoff(history: Sequence[RowMapping], caller_owner: str, expected: tu
             return False
         current_id = successor
         attempt += 1
-        offset += 2
+        offset = returned + 1
     return _claim_disposition(history[offset:], caller_owner)
+
+
+def _failed_by(event: RowMapping, peer: str, item_id: str, attempt: int) -> bool:
+    """Whether this ``mark_failed`` event ends the claim of the peer on this work item."""
+    return (
+        event["event_work"] == item_id
+        and event["from_status"] == TokenWorkStatus.LEASED
+        and event["to_status"] == TokenWorkStatus.FAILED
+        and event["from_lease_owner"] == event["caller_owner"] == peer
+        and event["to_lease_owner"] is None
+        and event["from_attempt"] == event["to_attempt"] == attempt
+    )
 
 
 def _claim_disposition(history: Sequence[RowMapping], caller_owner: str) -> bool:
@@ -326,7 +351,12 @@ def _claim_disposition(history: Sequence[RowMapping], caller_owner: str) -> bool
     if status == TokenWorkStatus.BLOCKED:
         return kind == SchedulerEventType.MARK_BLOCKED and (claim["queue_key"] is not None or claim["barrier_key"] is not None)
     if status == TokenWorkStatus.FAILED:
-        return kind == SchedulerEventType.MARK_FAILED and bool(claim["decided_failure"])
+        # A row that another worker failed is finished, or it still owes work.
+        # Then it stays FAILED in the journal until the leader takes it back
+        # once that worker has left (``requeue_undecided_failed_work``); a run
+        # cannot complete over it. A failure of the caller's own is an error
+        # that must end the caller.
+        return kind == SchedulerEventType.MARK_FAILED and (peer != caller_owner or bool(claim["decided_failure"]))
     return (status, kind) == (TokenWorkStatus.TERMINAL, SchedulerEventType.MARK_TERMINAL)
 
 
@@ -546,7 +576,8 @@ class SchedulerReadModel:
         outcomes = token_outcomes_table.c
         start = scheduler_events_table.alias("pending_claim")
         origin = start.c
-        registered = case((e.event_type == SchedulerEventType.RECOVER_EXPIRED_LEASE.value, e.caller_owner), else_=e.to_lease_owner)
+        returned = (SchedulerEventType.RECOVER_EXPIRED_LEASE.value, SchedulerEventType.RESUME_REQUEUE_FAILED.value)
+        registered = case((e.event_type.in_(returned), e.caller_owner), else_=e.to_lease_owner)
         completed = select(outcomes.outcome_id).where(
             outcomes.run_id == w.run_id,
             outcomes.token_id == w.token_id,
@@ -929,3 +960,49 @@ class SchedulerReadModel:
         )
         with _maybe_serialize_shared_connection(self._engine), self._engine.connect() as conn:
             return tuple(conn.execute(query).scalars())
+
+    def seconds_until_open_write_rows_are_free(self, *, run_id: str, caller_owner: str) -> float | None:
+        """Time left on the last lease that another worker has on a row of an output write that is not finished.
+
+        ``None`` when there is no such lease. A lease counts until maintenance
+        has taken it back, also when its time is over (then the answer is 0).
+        """
+        work, effects, members = token_work_items_table.c, sink_effects_table.c, sink_effect_members_table.c
+        open_states = [state.value for state in SinkEffectState if state is not SinkEffectState.FINALIZED]
+        in_open_writes = (
+            select(members.token_id)
+            .join(sink_effects_table, members.effect_id == effects.effect_id)
+            .where(effects.run_id == run_id, effects.state.in_(open_states))
+        )
+        query = (
+            select(func.max(work.lease_expires_at))
+            .where(work.run_id == run_id, work.status == TokenWorkStatus.LEASED.value)
+            .where(work.pending_sink_name.is_not(None), work.lease_owner != caller_owner, work.token_id.in_(in_open_writes))
+        )
+        with _maybe_serialize_shared_connection(self._engine), self._engine.connect() as conn:
+            last: datetime | None = conn.execute(query).scalar_one()
+            if last is None:
+                return None
+            if last.tzinfo is None:
+                last = last.replace(tzinfo=UTC)
+            return max((last - read_landscape_decision_time(conn)).total_seconds(), 0.0)
+
+    def peers_that_left_failed_work(self, *, run_id: str, caller_owner: str) -> dict[str, bool]:
+        """Map each other worker behind a FAILED item that still owes work to whether it has left the run.
+
+        A run that no worker has joined answers without reading its items: the
+        rows a former leader failed are returned when a resume starts. In any
+        other run the read starts from the FAILED items and looks up the one
+        event of each, so it never visits the events of the whole run.
+        """
+        workers = run_workers_table.c
+        others = select(workers.worker_id, workers.role, workers.status).where(workers.run_id == run_id, workers.worker_id != caller_owner)
+        failed_by = (
+            select(failing_worker_of_item()).distinct().where(token_work_items_table.c.run_id == run_id, undecided_failed_work_clause())
+        )
+        with _maybe_serialize_shared_connection(self._engine), self._engine.connect() as conn:
+            peers = conn.execute(others).all()
+            if not any(peer.role == "follower" for peer in peers):
+                return {}
+            failing = frozenset(conn.execute(failed_by).scalars())
+        return {peer.worker_id: has_left_the_run(peer.status) for peer in peers if peer.worker_id in failing}

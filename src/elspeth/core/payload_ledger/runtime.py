@@ -8,7 +8,7 @@ on its own connection and can match that same receipt after a lost reply.
 from __future__ import annotations
 
 from bisect import bisect_left
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
@@ -17,6 +17,7 @@ from hashlib import sha256
 from itertools import batched
 from pathlib import Path
 from threading import RLock, local
+from time import monotonic
 from uuid import uuid4
 
 from sqlalchemy import Connection, select
@@ -56,7 +57,7 @@ from elspeth.core.landscape.schema import payload_holders_table as holders
 from elspeth.core.landscape.schema import run_start_admissions_table as permits
 from elspeth.core.landscape.schema import runs_table as runs
 from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
-from elspeth.core.payload_ledger import inline
+from elspeth.core.payload_ledger import files, inline
 from elspeth.core.payload_ledger.admission import (
     _check_manifest,
     matches_admission_on,
@@ -89,6 +90,8 @@ from elspeth.core.payload_ledger.store import LedgerStore
 
 # One statement or transaction names at most this many payloads.
 _ROLE_PAGE = 100
+# Payloads of one write whose contents are held in memory and staged together.
+_ACQUIRE_PAGE = 100
 
 
 def _policy(db: LandscapeDB, policy: RunPayloadPolicy | None) -> RunPayloadPolicy:
@@ -154,9 +157,33 @@ def _ledger(
         limits=policy.limits,
         reopen_policy=policy.reopen_policy,
         max_members=policy.max_members,
+        adopt_members=policy.adopt_members,
         prepared_permit=prepared_permit,
         window_seconds=policy.window_seconds,
     )
+
+
+def _adoption_pages(digests: Sequence[str], binding: PayloadBinding, policy: RunPayloadPolicy) -> Iterator[slice]:
+    """Cut payloads that are stored already into operations, in their order.
+
+    The caller takes over each page before it asks for the next one. A page
+    that took long is followed by a smaller one, so that a slow disk or
+    database means more pages and not a page that runs out of time.
+    """
+    most, start = max(policy.max_members, policy.adopt_members), 0
+    count = min(policy.max_members, most)
+    while start < len(digests):
+        end, size = start, 0
+        while end < min(start + count, len(digests)):
+            size += files.content_bytes(binding, digests[end])
+            if end > start and size > policy.adopt_bytes:
+                break
+            end += 1
+        began = monotonic()
+        yield slice(start, end)
+        slow = monotonic() - began >= policy.operation_seconds / 4
+        count = max(1, (end - start) // 2) if slow else min(most, count * 2)
+        start = end
 
 
 def _registered_on(conn: Connection, binding: PayloadBinding) -> bool:
@@ -582,7 +609,7 @@ class RunPayloadStore:
     def _check_reads(self, reads: Mapping[str, SealedAttempt], *, held: bool = False) -> None:
         """Prove that content which was read is still held. ``held`` says that the ledger has checked the seals."""
         if not held:
-            self._ledger.check_holds(reads.values())
+            self._ledger.check_reads(reads)
         pin = self._source_pin
         members = () if pin is None else tuple(member for key in sorted(reads) if (member := _pinned(pin, key)) is not None)
         if pin is None or not members:
@@ -711,6 +738,22 @@ class RunPayloadStore:
         self._receipts.remember(sealed)
         return JournalHold(self._ledger, sealed)
 
+    def journal_holds(self, digests: Iterable[str], content: Callable[[str], bytes]) -> dict[str, JournalHold]:
+        """The hold of ``journal_hold`` for each of these supplied payloads, acquired together.
+
+        ``content`` gives the bytes of a digest when they are needed, a page at a time.
+        """
+        self._active_only()
+        wanted = tuple(digests)
+        pages = ({key: content(key) for key in page} for page in batched(wanted, _ACQUIRE_PAGE, strict=False))
+        seals = self._ledger.acquire_each(pages, deadline=self._policy.deadline)
+        holds: dict[str, JournalHold] = {}
+        for key in wanted:
+            sealed = seals[key] if key in seals else self._ledger.acquire(content(key), deadline=self._policy.deadline(), deferred=True)
+            self._receipts.remember(sealed)
+            holds[key] = JournalHold(self._ledger, sealed)
+        return holds
+
     def prepare(
         self,
         associations: tuple[PayloadAssociation, ...],
@@ -757,7 +800,7 @@ class RunPayloadStore:
                     existing = cached[key]
                     held = {m.sha256 for m in existing.members}
                     if held <= keys:
-                        self._ledger._check_hold(existing)
+                        self._ledger._check_hold(existing, staged_file_only=True)
                         chosen.append(existing)
                         keys.difference_update(held)
         for batch in batched(sorted(keys), self._policy.max_members, strict=False):
@@ -1027,17 +1070,20 @@ class RunPayloadContext:
         # relabelled as the leader's. A permit transition on the exact same
         # seat can reuse current verified receipts after independent checks.
         with self._active.lock:
-            for seal in admission.sealed:
-                cached = self._active.by_digest
-                key = seal.members[0].sha256
-                if key in cached and cached[key].authority == active.authority:
-                    current = cached[key]
-                    active._ledger._check_hold(current)
-                else:
-                    current = active._ledger.acquire_many(
-                        supplied=(), adopt=tuple(m.sha256 for m in seal.members), deadline=effective.deadline()
-                    )
-                    self._active.remember(current)
+            cached = self._active.by_digest
+            # Two attempts of one run can hold the same payload.
+            staged = dict.fromkeys(member.sha256 for seal in admission.sealed for member in seal.members)
+            known = {key: cached[key] for key in staged if key in cached and cached[key].authority == active.authority}
+            active._ledger.check_holds(known.values())
+            for current in known.values():
+                active._receipts.remember(current)
+            missing = tuple(key for key in staged if key not in known)
+            for part in _adoption_pages(missing, admission.binding, effective):
+                # A page is one operation. The run may have any number of them.
+                current = active._ledger.acquire_many(
+                    supplied=(), adopt=missing[part], deadline=effective.adoption_deadline(part.stop - part.start)
+                )
+                self._active.remember(current)
                 active._receipts.remember(current)
         return active
 
@@ -1060,9 +1106,10 @@ class RunPayloadContext:
             if store._receipts.by_digest:
                 raise PayloadAdmissionError("Inherit source evidence before staging preflight inputs")
         copied = RunPayloadStore(store._ledger, store._policy, pin)
-        for page in batched(pin.members, min(100, store._policy.max_members), strict=False):
+        for part in _adoption_pages(tuple(member.sha256 for member in pin.members), store.binding, store._policy):
+            page = pin.members[part]
             # A page is one operation. The source run may have any number of them.
-            deadline = store._policy.deadline()
+            deadline = store._policy.adoption_deadline(len(page))
             for role in store._check_pin(pin, page, deadline):
                 copied._receipts.associate(role)
             sealed = store._ledger.acquire_many(supplied=(), adopt=tuple(m.sha256 for m in page), deadline=deadline)

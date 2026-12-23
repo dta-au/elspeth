@@ -378,7 +378,6 @@ def test_completed_source_parent_index_build_is_single_flight_and_retryable(fail
         "source_run_id": "source",
         "node_id": "transform",
         "step_index": 0,
-        "attempt": 0,
         "source_node_id": "source-node",
         "source_row_index": 0,
     }
@@ -423,7 +422,6 @@ def test_completed_source_parent_index_builds_distinct_rows_concurrently(monkeyp
         "source_run_id": "source",
         "node_id": "transform",
         "step_index": 0,
-        "attempt": 0,
         "source_node_id": "source-node",
     }
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -480,7 +478,6 @@ def test_completed_source_parent_waiter_survives_lru_eviction_during_publication
         "source_run_id": "source",
         "node_id": "transform",
         "step_index": 0,
-        "attempt": 0,
         "source_node_id": "source-node",
     }
 

@@ -785,6 +785,7 @@ class TestNestedCollectorRecovery:
                         node_id=_COLLECTOR_NODE,
                         step_index=3,
                         attempt=0,
+                        claim_first_attempt=0,
                         status="open",
                         input_hash="0" * 64,
                         started_at=NOW,

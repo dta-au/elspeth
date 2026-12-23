@@ -106,6 +106,7 @@ from elspeth.web.composer.state import (
     _serialize_composition_node,
     _serialize_composition_output,
     _serialize_composition_source,
+    aggregation_trigger_error_detail,
 )
 from elspeth.web.composer.state import _serialize_composition_edge as _serialize_edge
 from elspeth.web.composer.tool_result_envelope import APPLIED_COMPONENT_KEYS, ValidationGuidance
@@ -1957,6 +1958,11 @@ _STEP_DESCRIPTION_DESCRIPTION: Final[str] = (
     "purpose or description. Informational only — never affects validation or execution."
 )
 
+# The settings check of an aggregation trigger (core/config.py) admits exactly these two keys.
+_TRIGGER_CONDITION_DESCRIPTION: Final[str] = (
+    "Boolean expression over row['batch_count'] and row['batch_age_seconds']; do not use end_of_source here."
+)
+
 
 class FailureRouteChoiceError(ValueError):
     """Owned, value-free feedback for an absent ordinary failure choice."""
@@ -2416,8 +2422,7 @@ def _validate_aggregation_trigger(trigger: Any) -> str | None:
     try:
         TriggerConfig.model_validate(trigger)
     except PydanticValidationError as exc:
-        detail = "; ".join(str(error["msg"]) for error in exc.errors())
-        return f"Invalid aggregation trigger: {detail}"
+        return f"Invalid aggregation trigger: {aggregation_trigger_error_detail(exc)}"
     return None
 
 

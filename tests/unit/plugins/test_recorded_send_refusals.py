@@ -29,6 +29,7 @@ _IDENTITY: dict[str, Any] = {
     "node_id": "node",
     "step_index": 1,
     "attempt": 0,
+    "claim_first_attempt": 0,
     "input_hash": "0" * 64,
     "started_at": _NOW,
     "completed_at": _NOW,

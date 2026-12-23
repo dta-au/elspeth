@@ -45,8 +45,9 @@ from elspeth.contracts.errors import (
     WriteLockHeldError,
 )
 from elspeth.contracts.freeze import freeze_fields
-from elspeth.contracts.payload_identity import PayloadLedgerError
+from elspeth.contracts.payload_identity import PayloadLedgerError, RunTakenOverError
 from elspeth.contracts.preflight import PreflightResult
+from elspeth.contracts.sink_effects import SinkEffectTargetUnavailableError
 from elspeth.contracts.transform_failures import TransformFailureSummary
 from elspeth.contracts.types import AggregationName
 from elspeth.contracts.url import SQLiteFilenameError, require_sqlite_filename
@@ -544,7 +545,7 @@ def _emit_payload_error(error: PayloadLedgerError, output_format: str) -> None:
     if output_format == "json":
         typer.echo(json.dumps({"event": "payload_error", "error_type": type(error).__name__, "error": str(error)}), err=True)
     else:
-        typer.echo(f"Payload operation failed: {error}", err=True)
+        typer.echo(str(error) if isinstance(error, RunTakenOverError) else f"Payload operation failed: {error}", err=True)
 
 
 def _emit_worker_evicted_event(error: RunWorkerEvictedError, output_format: Literal["console", "json"]) -> None:
@@ -1496,6 +1497,9 @@ def run(
         raise typer.Exit(3)  # noqa: B904 — eviction is an interrupted-style exit
     except WriteLockHeldError as e:
         _emit_write_lock_held(e, output_format)
+        raise typer.Exit(1) from e
+    except SinkEffectTargetUnavailableError as e:
+        _emit_output_unavailable(e, run_id, output_format)
         raise typer.Exit(1) from e
     except SchemaCompatibilityError as e:
         _emit_schema_compatibility_error(e, output_format, operation="pipeline execution")
@@ -3705,6 +3709,21 @@ class _WriteLockHeldEvent(TypedDict):
     guidance: str
 
 
+def _emit_output_unavailable(error: SinkEffectTargetUnavailableError, run_id: str, output_format: str) -> None:
+    """Say that an output gave no answer; the run stays resumable."""
+    if output_format == "json":
+        event = {
+            "event": "output_unavailable",
+            "run_id": run_id,
+            "plugin": error.plugin_name,
+            "cause": error.cause_type,
+            "message": str(error),
+        }
+        typer.echo(json.dumps(event), err=True)
+    else:
+        typer.echo(f"Run {run_id}: {error}", err=True)
+
+
 def _emit_write_lock_held(error: WriteLockHeldError, output_format: str) -> None:
     """Present registration candidates to the authorized local CLI operator.
 
@@ -4173,6 +4192,9 @@ def resume(
             raise typer.Exit(3)  # noqa: B904 — eviction is an interrupted-style exit
         except WriteLockHeldError as e:
             _emit_write_lock_held(e, output_format)
+            raise typer.Exit(1) from e
+        except SinkEffectTargetUnavailableError as e:
+            _emit_output_unavailable(e, run_id, output_format)
             raise typer.Exit(1) from e
         except contract_errors.TIER_1_ERRORS as e:
             # Tier 1 violations and framework bugs MUST be clearly distinguishable

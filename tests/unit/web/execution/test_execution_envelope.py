@@ -1,8 +1,11 @@
 """Durable run inputs retain authority and pin secret versions without values."""
 
 import json
+import platform
+import sys
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -37,7 +40,7 @@ from elspeth.web.execution.envelope import (
 )
 from elspeth.web.execution.protocol import FrozenRunSettings
 from elspeth.web.execution.retained_inputs import retain_execution_inputs, retain_source_file
-from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId
+from elspeth.web.plugin_policy.models import PluginAvailability, PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from elspeth.web.secrets.wiring_policy import EMPTY_SECRET_WIRING_POLICY
 
 
@@ -262,6 +265,96 @@ def test_restore_refuses_changed_admission(change: str, reason: EnvelopeRecovery
             secret_wiring_hash="f" * 64 if change == "wiring" else EMPTY_SECRET_WIRING_POLICY.canonical_hash,
         )
     assert caught.value.reason is reason
+
+
+_SHIELD, _LLM = PluginId("transform", "shield"), PluginId("transform", "llm")
+
+
+def _offer(*, shield: PluginUnavailableReason | None = None, aliases: tuple[str, ...] = ("house", "spare")) -> PluginAvailabilitySnapshot:
+    """What a server offers: a plugin with a key of its own, and one with the operator's profiles ``aliases``."""
+    away = [] if shield is None else [PluginAvailability(_SHIELD, shield)]
+    if not aliases:
+        away.append(PluginAvailability(_LLM, PluginUnavailableReason.PROFILE_UNAVAILABLE))
+    return PluginAvailabilitySnapshot.create(
+        policy_hash="b" * 64,
+        principal_scope="oidc:user",
+        available=frozenset({_SHIELD, _LLM} - {item.plugin_id for item in away}),
+        unavailable=tuple(away),
+        selected=(),
+        usable_profile_aliases=((_LLM, aliases),),
+        selected_profile_aliases=(),
+        binding_generation_fingerprint=("c" if not away and len(aliases) == 2 else "e") * 64,
+    )
+
+
+_KEY_MISSING = PluginUnavailableReason.CREDENTIAL_MISSING
+
+
+@pytest.mark.parametrize(
+    ("admitted", "current", "configured", "reason"),
+    [
+        pytest.param(_offer(), _offer(shield=_KEY_MISSING), ("house", "spare"), "secret_version_unavailable", id="key-of-a-plugin"),
+        pytest.param(_offer(), _offer(aliases=("spare",)), ("house", "spare"), "secret_version_unavailable", id="key-of-one-profile"),
+        pytest.param(_offer(), _offer(aliases=()), ("house", "spare"), "secret_version_unavailable", id="key-of-every-profile"),
+        pytest.param(_offer(), _offer(aliases=("spare",)), ("spare",), "admitted_binding_changed", id="profile-removed"),
+        pytest.param(
+            _offer(),
+            _offer(shield=_KEY_MISSING, aliases=("spare",)),
+            ("spare",),
+            "admitted_binding_changed",
+            id="profile-removed-and-key-away",
+        ),
+        pytest.param(
+            _offer(),
+            _offer(shield=PluginUnavailableReason.NOT_INSTALLED),
+            ("house", "spare"),
+            "admitted_binding_changed",
+            id="plugin-not-installed",
+        ),
+        pytest.param(
+            _offer(shield=_KEY_MISSING), _offer(), ("house", "spare"), "admitted_binding_changed", id="key-that-was-missing-at-the-start"
+        ),
+        pytest.param(
+            _offer(shield=_KEY_MISSING, aliases=("spare",)),
+            _offer(shield=_KEY_MISSING),
+            ("house", "spare"),
+            "admitted_binding_changed",
+            id="key-missing-then-and-now",
+        ),
+        pytest.param(
+            _offer(),
+            replace(_offer(), binding_generation_fingerprint="f" * 64),
+            ("house", "spare"),
+            "admitted_binding_changed",
+            id="replaced",
+        ),
+    ],
+)
+def test_a_missing_credential_is_told_from_a_changed_binding(
+    admitted: PluginAvailabilitySnapshot, current: PluginAvailabilitySnapshot, configured: tuple[str, ...], reason: str
+) -> None:
+    envelope = capture_execution_envelope(
+        FrozenRunSettings(admitted, {}, {}, None),
+        user_id="user",
+        auth_provider_type="oidc",
+        resolver=None,
+        implementation_fingerprint="d" * 64,
+        deployment_generation="image-1",
+        secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
+    )
+    with pytest.raises(ExecutionEnvelopeRefused) as caught:
+        restore_execution_envelope(
+            envelope.to_json(),
+            current_snapshot=current,
+            user_id="user",
+            auth_provider_type="oidc",
+            resolver=None,
+            implementation_fingerprint="d" * 64,
+            deployment_generation="image-1",
+            secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
+            configured_profiles=frozenset((_LLM, alias) for alias in configured),
+        )
+    assert caught.value.reason == reason
 
 
 def test_restore_refuses_missing_version_metadata_before_dispatch() -> None:
@@ -591,6 +684,59 @@ def test_persisted_runtime_and_schema_must_match_current_process(changed_field: 
             "canonical_input_digest": "invalid_execution_envelope",
         }[changed_field]
     )
+
+
+def _admitted_here() -> RunExecutionInput:
+    frozen = FrozenRunSettings(snapshot(), {}, {}, AdmittedSecretSites(()))
+    envelope = capture_execution_envelope(
+        frozen,
+        user_id="user",
+        auth_provider_type="oidc",
+        resolver=None,
+        implementation_fingerprint="d" * 64,
+        deployment_generation="image-1",
+        secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
+    )
+    return build_run_execution_input(envelope, frozen, "d" * 64, "image-1", ())
+
+
+def _report_host(monkeypatch: pytest.MonkeyPatch, **changed: str) -> None:
+    """This process reads another ``uname``; the text ``platform`` may already have built from the first is dropped."""
+    there = platform.uname()._replace(**changed)
+    monkeypatch.setattr(platform, "uname", lambda: there)
+    monkeypatch.setattr(platform, "_platform_cache", {})
+
+
+def test_a_run_admitted_on_one_host_validates_on_a_host_with_another_kernel(monkeypatch: pytest.MonkeyPatch) -> None:
+    admitted = _admitted_here()
+    _report_host(monkeypatch, release="6.1.0-another-host", version="#1 another kernel build", node="another-host")
+    assert platform.release() == "6.1.0-another-host" and "6.1.0-another-host" in platform.platform()
+
+    validate_run_execution_input(admitted)
+
+
+@pytest.mark.parametrize("changed", ["python", "implementation", "machine", "c-library", "c-library-version"])
+def test_a_runtime_that_can_change_a_result_is_still_refused(changed: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    admitted = _admitted_here()
+    library, version = platform.libc_ver()
+    _report_host(monkeypatch)
+    validate_run_execution_input(admitted)
+    if changed == "python":
+        monkeypatch.setattr(sys, "version", "3.99.0 (main, Jan  1 2026, 00:00:00) [GCC 15.2.0]")
+    elif changed == "implementation":
+        monkeypatch.setattr(sys, "implementation", SimpleNamespace(**{**vars(sys.implementation), "name": "another"}))
+    elif changed == "machine":
+        _report_host(monkeypatch, machine="another-machine")
+    elif changed == "c-library":
+        monkeypatch.setattr(platform, "libc_ver", lambda: ("another-libc", version))
+        _report_host(monkeypatch)
+    else:
+        monkeypatch.setattr(platform, "libc_ver", lambda: (library, "9.99"))
+        _report_host(monkeypatch)
+
+    with pytest.raises(ExecutionEnvelopeRefused) as refused:
+        validate_run_execution_input(admitted)
+    assert refused.value.reason is EnvelopeRecoveryReason.RUNTIME_CHANGED
 
 
 def _pre_upgrade_execution_input() -> tuple[RunExecutionInput, str]:
