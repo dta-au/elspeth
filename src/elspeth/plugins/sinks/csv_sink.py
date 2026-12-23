@@ -218,7 +218,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
     name = "csv"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:38b2447d18d0ad43"
+    source_file_hash: str | None = "sha256:66d4c075d79775c5"
     config_model = CSVSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -358,15 +358,6 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
         # Empty file = valid (will write headers on first write)
         if not existing:
             return OutputValidationResult.success()
-
-        if self._include_audit_context:
-            if existing != list(self._audit_context_fields()):
-                return OutputValidationResult.failure(
-                    message="CSV audit-context envelope headers do not match",
-                    target_fields=existing,
-                    schema_fields=list(self._audit_context_fields()),
-                )
-            return OutputValidationResult.success(target_fields=existing)
 
         # Dynamic schema = no validation needed
         if self._schema_config.is_observed:
