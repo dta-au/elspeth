@@ -19,11 +19,13 @@ from typing import TYPE_CHECKING, Any, Literal, Never, cast, final
 from uuid import UUID
 
 import structlog
+from sqlalchemy import Engine
 from sqlalchemy.exc import DBAPIError, DisconnectionError, InterfaceError, OperationalError, SQLAlchemyError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from elspeth.contracts import errors as contract_errors
 from elspeth.contracts.errors import ComposerOwnedSettlementFailure
+from elspeth.core.payload_ledger.arbitration import transient_reason
 from elspeth.web.async_workers import (
     WORKER_ADMISSION_REFUSED,
     _raise_lifecycle_originals,
@@ -171,6 +173,24 @@ def leaves_the_lease_unproved(error: BaseException) -> bool:
     Every ``OperationalError`` counts, a full disk or a missing table included: whoever tries one again bounds it by the lease's length.
     """
     return isinstance(error, _UNANSWERED_STATEMENT_ERRORS) or (isinstance(error, DBAPIError) and error.connection_invalidated)
+
+
+def store_gave_no_answer(error: BaseException, engine: Engine) -> bool:
+    """Whether a failed sessions-store statement got no answer at all, by the driver's own result code.
+
+    Narrower than :func:`leaves_the_lease_unproved`, for a caller whose tries no
+    lease bounds: a store that is busy, unreachable or gone for a while gives no
+    answer, and a caller may wait for it as long as it takes. A missing table,
+    a read-only or full store and a damaged file are answers. The codes are
+    those the audit store's writers already wait on, read in the one place that
+    names them; its statement limit is no part of this store.
+    """
+    if isinstance(error, (PoolTimeoutError, DisconnectionError, WORKER_ADMISSION_REFUSED)):
+        return True
+    if not isinstance(error, DBAPIError):
+        return False
+    reason = transient_reason(error, engine)
+    return reason is not None and reason != "statement_timeout"
 
 
 def _has_required_lifecycle_failure(error: BaseException) -> bool:

@@ -11,7 +11,8 @@ from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import Engine, literal_column, update
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import DisconnectionError, InterfaceError, OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from structlog.testing import capture_logs
 
 from elspeth.contracts.composer_progress import ComposerProgressEvent
@@ -31,6 +32,7 @@ from elspeth.web.sessions.composer_operations import ComposerOperationError, Com
 from elspeth.web.sessions.models import composer_async_operations_table
 from elspeth.web.sessions.schemas import SendMessageRequest
 from tests.fixtures.process_watchdog import OwnedTestProcessWatchdog
+from tests.helpers.sqlite_driver_errors import sqlite_driver_error
 from tests.unit.web.sessions.test_freeform_route_custody import _AuditedComposer
 from tests.unit.web.sessions.test_freeform_route_custody import _file_app as _fixture_file_app
 
@@ -930,6 +932,140 @@ async def test_poll_loop_still_counts_transient_errors_around_a_scan_that_found_
     assert scans == 6
 
 
+def _poll_reports(logs: list[dict[str, object]]) -> list[tuple[object, object, object]]:
+    """Every line of the poll loop about a store that gives no answer: event, level, how many scans."""
+    return [
+        (entry["event"], entry["log_level"], entry["unanswered_scans"])
+        for entry in logs
+        if entry["event"] in {"composer_operation.worker_poll_unanswered", "composer_operation.worker_poll_answers_again"}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_poll_loop_waits_out_a_store_that_gives_no_answer(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # More than twice the bound of scans in a row find the store busy: the loop
+    # keeps scanning, says so once, and the job still runs when the store answers.
+    failures: list[BaseException | None] = [sqlite_driver_error(tmp_path, "busy") for _ in range(12)]
+    with capture_logs() as logs:
+        record, worker, watchdog, authority, engine, scans = await _poll_loop_with_claim_failures(tmp_path, monkeypatch, failures)
+        try:
+
+            def completed() -> bool:
+                current = authority.get(session_id=record.session_id, operation_id=record.operation_id)
+                return current is not None and current.status == "completed"
+
+            assert await _until(lambda: len(scans) > len(failures) or worker._loop_task.done())
+            assert not worker._loop_task.done(), f"a store that gave no answer ended the poll loop; recovery reasons {watchdog.reasons}"
+            assert await _until(completed), "the admitted job must still run"
+            assert watchdog.reasons == [] and watchdog.signals == []
+        finally:
+            await _stop_poll_loop(worker, engine)
+    assert _poll_reports(logs) == [
+        ("composer_operation.worker_poll_unanswered", "error", 1),
+        ("composer_operation.worker_poll_answers_again", "info", 12),
+    ]
+    assert not [entry for entry in logs if entry["event"] == "composer_operation.worker_loop_lost"]
+
+
+@pytest.mark.asyncio
+async def test_poll_loop_reports_a_store_without_an_answer_again_after_its_interval(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(worker_module, "_POLL_UNANSWERED_REPORT_SECONDS", 0.1)
+    failures: list[BaseException | None] = [sqlite_driver_error(tmp_path, "busy") for _ in range(30)]
+    with capture_logs() as logs:
+        _record, worker, _watchdog, _authority, engine, scans = await _poll_loop_with_claim_failures(tmp_path, monkeypatch, failures)
+        try:
+            assert await _until(lambda: len(scans) > len(failures) or worker._loop_task.done())
+            assert not worker._loop_task.done()
+        finally:
+            await _stop_poll_loop(worker, engine)
+    lasted = scans[len(failures)] - scans[0]
+    loud = [report for report in _poll_reports(logs) if report[0] == "composer_operation.worker_poll_unanswered"]
+    assert loud[0][2] == 1
+    # The first line, and one more for each report interval that passed.
+    assert 2 <= len(loud) <= 1 + int(lasted / 0.1) + 1, (lasted, loud)
+    assert len(loud) < len(failures)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["missing table", "read-only"])
+async def test_poll_loop_still_ends_at_five_scans_the_store_answered_with_a_fault(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    # The store answered, and no wait mends its answer: the bound of five holds.
+    scans = await _assert_poll_loop_escalates(tmp_path, monkeypatch, [sqlite_driver_error(tmp_path, fault) for _ in range(5)])
+    assert scans == 5
+
+
+@pytest.mark.asyncio
+async def test_poll_loop_counts_answered_faults_around_scans_without_an_answer(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A scan without an answer neither counts towards the five nor starts the count again.
+    failures: list[BaseException] = [sqlite_driver_error(tmp_path, "missing table") for _ in range(4)]
+    failures += [sqlite_driver_error(tmp_path, "busy") for _ in range(3)]
+    failures += [sqlite_driver_error(tmp_path, "missing table")]
+    scans = await _assert_poll_loop_escalates(tmp_path, monkeypatch, failures)
+    assert scans == 8
+
+
+@pytest.mark.asyncio
+async def test_poll_loop_does_not_count_scans_without_an_answer_between_answered_faults(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Four answered faults, then six scans without an answer: never five that count.
+    failures: list[BaseException | None] = [sqlite_driver_error(tmp_path, "read-only") for _ in range(4)]
+    failures += [sqlite_driver_error(tmp_path, "busy") for _ in range(6)]
+    _record, worker, watchdog, _authority, engine, scans = await _poll_loop_with_claim_failures(tmp_path, monkeypatch, failures)
+    try:
+        assert await _until(lambda: len(scans) > len(failures) or worker._loop_task.done())
+        assert not worker._loop_task.done(), f"scans without an answer were counted; recovery reasons {watchdog.reasons}"
+        assert watchdog.reasons == [] and watchdog.signals == []
+    finally:
+        await _stop_poll_loop(worker, engine)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("never_sent", [PoolTimeoutError, DisconnectionError])
+async def test_poll_loop_waits_out_a_scan_whose_statement_was_never_sent(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, never_sent: type[Exception]
+) -> None:
+    failures: list[BaseException | None] = [never_sent("no connection") for _ in range(7)]
+    _record, worker, watchdog, _authority, engine, scans = await _poll_loop_with_claim_failures(tmp_path, monkeypatch, failures)
+    try:
+        assert await _until(lambda: len(scans) > len(failures) or worker._loop_task.done())
+        assert not worker._loop_task.done(), f"a scan that was never sent ended the poll loop; recovery reasons {watchdog.reasons}"
+        assert watchdog.reasons == [] and watchdog.signals == []
+    finally:
+        await _stop_poll_loop(worker, engine)
+
+
+@pytest.mark.asyncio
+async def test_poll_loop_still_ends_at_the_first_error_of_the_call_itself(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # By its class alone this can be a fault of the call; only the driver's word that the connection ended makes it wait.
+    scans = await _assert_poll_loop_escalates(
+        tmp_path, monkeypatch, [InterfaceError("SELECT 1", {}, Exception("a fault of the call"), connection_invalidated=False)]
+    )
+    assert scans == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ("acquire", "own_lapsed"))
+@pytest.mark.parametrize("error", ["busy", "pool timeout"])
+async def test_poll_loop_ends_on_a_store_without_an_answer_inside_a_reap_lease(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, fault: str, error: str
+) -> None:
+    # Inside a reap's custody nobody knows what was written: no answer there is not waited out.
+    unanswered = sqlite_driver_error(tmp_path, "busy") if error == "busy" else PoolTimeoutError("no connection came free")
+    worker, watchdog, engine, raised, _authority, _record = await _poll_loop_reaping_one_lease(
+        tmp_path, monkeypatch, fault=fault, error=unanswered
+    )
+    try:
+        assert await _until(lambda: worker._loop_task.done()), "no answer inside a reap lease must end the poll loop"
+        failure = worker._loop_task.exception()
+        assert type(failure) is worker_module.ComposerReapCustodyUnknown
+        assert failure.__cause__ is raised
+        assert await _until(lambda: bool(watchdog.signals))
+        assert watchdog.reasons == [RecoveryReason.REQUIRED_WORKER_LOST]
+    finally:
+        await _stop_poll_loop(worker, engine)
+
+
 @pytest.mark.asyncio
 async def test_poll_loop_waits_a_full_interval_after_a_failed_scan_despite_new_work(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     # New submissions set the worker's wake; after a failed scan the loop must
@@ -948,6 +1084,45 @@ async def test_poll_loop_waits_a_full_interval_after_a_failed_scan_despite_new_w
         assert all(gap >= 0.9 * interval for gap in gaps), gaps
     finally:
         await _stop_poll_loop(worker, engine)
+
+
+@pytest.mark.asyncio
+async def test_poll_loop_waits_a_full_interval_after_a_scan_without_an_answer_despite_new_work(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A store that is away stays away for a while: new submissions must not
+    # make the loop ask it again and again within one interval.
+    interval = 0.25
+    unanswered: list[BaseException | None] = [sqlite_driver_error(tmp_path, "busy") for _ in range(2)]
+    _record, worker, _watchdog, _authority, engine, scans = await _poll_loop_with_claim_failures(
+        tmp_path, monkeypatch, unanswered, scan_interval_seconds=interval
+    )
+    try:
+        while len(scans) < 3 and not worker._loop_task.done():
+            worker.notify_work()
+            await asyncio.sleep(0.005)
+        assert not worker._loop_task.done()
+        gaps = [later - earlier for earlier, later in pairwise(scans[:3])]
+        assert all(gap >= 0.9 * interval for gap in gaps), gaps
+    finally:
+        await _stop_poll_loop(worker, engine)
+
+
+@pytest.mark.asyncio
+async def test_a_stop_ends_the_wait_for_a_store_without_an_answer_at_once(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The loop waits a long interval after its first scan got no answer; a stop does not wait that interval out.
+    interval = 20.0
+    unanswered: list[BaseException | None] = [sqlite_driver_error(tmp_path, "busy") for _ in range(3)]
+    _record, worker, watchdog, _authority, engine, scans = await _poll_loop_with_claim_failures(
+        tmp_path, monkeypatch, unanswered, scan_interval_seconds=interval
+    )
+    assert await _until(lambda: len(scans) == 1)
+    await asyncio.sleep(0.05)
+    stop_started = time.monotonic()
+    await _stop_poll_loop(worker, engine)
+    assert time.monotonic() - stop_started < interval / 2
+    assert len(scans) == 1, "the stopped loop must not ask the store again"
+    assert watchdog.reasons == [] and watchdog.signals == []
 
 
 @pytest.mark.asyncio
@@ -974,7 +1149,7 @@ async def test_poll_loop_waits_a_full_interval_after_a_scan_that_found_no_free_w
         await _stop_poll_loop(worker, engine)
 
 
-async def _poll_loop_reaping_one_lease(tmp_path, monkeypatch, *, fault: str):
+async def _poll_loop_reaping_one_lease(tmp_path, monkeypatch, *, fault: str, error: Exception | None = None):
     """Start a worker whose first reap finds one expired running job and fails on it.
 
     ``fault`` is ``"acquire"`` (the lease's acquire SQL raises),
@@ -991,7 +1166,7 @@ async def _poll_loop_reaping_one_lease(tmp_path, monkeypatch, *, fault: str):
     )
     record = await _admit(app, service, authority, operation_id=str(uuid4()))
     worker = _worker(app, authority)
-    error = _transient_claim_error()
+    error = _transient_claim_error() if error is None else error
     own = fault in ("own_lapsed", "own_lapsed_committed")
     listed = record
     if own:
