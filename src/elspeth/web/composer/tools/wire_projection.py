@@ -57,7 +57,9 @@ from typing import Any, Final, cast
 from jsonschema import Draft202012Validator
 
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
+from elspeth.contracts.composer_provider_request import FrozenToolDefinition, FunctionTool, SentToolFunction, ToolDefinition
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
+from elspeth.contracts.open_mappings import JsonSchemaNode
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.tools._dispatch import _TOOL_SCHEMA_BY_NAME, WIRE_KEYWORD_ALLOWLIST, get_tool_definitions
@@ -143,24 +145,23 @@ class LedgerEntry:
 class WireTool:
     """One tool as it is sent under one dialect.
 
-    ``function`` is the deep-frozen ``{name, description, parameters}``;
-    :meth:`thawed_function` returns a fresh plain-JSON copy (lists for every
-    array, key order kept) for the wire.
+    ``function`` is the deep-frozen definition; :meth:`thawed_function` returns
+    a fresh plain-JSON copy (lists for every array, key order kept) for the wire.
     """
 
     name: str
     dialect: ToolContractDialect
-    function: Mapping[str, Any]
+    function: FrozenToolDefinition
     strict_capable: bool
     decode_plan: tuple[DecodeNode, ...]
     ledger: tuple[LedgerEntry, ...]
     promoted_paths: frozenset[tuple[str, ...]]
 
     def __post_init__(self) -> None:
-        freeze_fields(self, "function", "decode_plan", "ledger")
+        freeze_fields(self, "decode_plan", "ledger")
 
-    def thawed_function(self) -> dict[str, Any]:
-        return cast(dict[str, Any], deep_thaw(self.function))
+    def thawed_function(self) -> ToolDefinition:
+        return self.function.thawed()
 
 
 @dataclass(frozen=True, slots=True)
@@ -300,7 +301,7 @@ _ENVELOPE_TOOL: Final[str] = "set_pipeline"
 _ENVELOPE_KEY: Final[str] = "pipeline"
 
 
-def _envelope(parameters: dict[str, Any]) -> dict[str, Any]:
+def _envelope(parameters: JsonSchemaNode) -> dict[str, Any]:
     return {
         "type": "object",
         "properties": {_ENVELOPE_KEY: parameters},
@@ -474,7 +475,7 @@ class _StrictProjection:
         return projected, parent_sentences
 
 
-def _resolve_description(function: dict[str, Any], tool: str, pointer: str) -> tuple[dict[str, Any], str]:
+def _resolve_description(function: ToolDefinition, tool: str, pointer: str) -> tuple[dict[str, Any], str]:
     """Return the description owner and key, even when the text is absent."""
     tokens = pointer.lstrip("/").split("/")
     container: Any = function
@@ -489,7 +490,7 @@ def _resolve_description(function: dict[str, Any], tool: str, pointer: str) -> t
 
 
 def _apply_overrides(
-    function: dict[str, Any],
+    function: ToolDefinition,
     tool: str,
     overrides: _DescriptionOverrides,
 ) -> None:
@@ -510,7 +511,7 @@ def _apply_overrides(
 
 
 def project_tool(
-    definition: Mapping[str, Any],
+    definition: ToolDefinition,
     dialect: ToolContractDialect,
     *,
     overrides: _DescriptionOverrides = _STRICT_DESCRIPTION_OVERRIDES,
@@ -527,7 +528,7 @@ def project_tool(
         return WireTool(
             name=name,
             dialect=dialect,
-            function={"name": name, "description": definition["description"], "parameters": none_parameters},
+            function=FrozenToolDefinition(name=name, description=definition["description"], parameters=none_parameters),
             strict_capable=False,
             decode_plan=decode_plan,
             ledger=(),
@@ -550,7 +551,7 @@ def project_tool(
         parameters["properties"] = {marker.key: {"type": "boolean", "enum": [True]}}
         parameters["required"] = [marker.key]
         description += ' This tool takes no semantic arguments. Call it with {"_elspeth_no_arguments": true} exactly.'
-    function = {"name": name, "description": description, "parameters": parameters}
+    function: ToolDefinition = {"name": name, "description": description, "parameters": parameters}
     _apply_overrides(function, name, overrides)
     rows = check_openai_strict(parameters, tool=name)
     if rows:
@@ -559,7 +560,7 @@ def project_tool(
     return WireTool(
         name=name,
         dialect=dialect,
-        function=function,
+        function=FrozenToolDefinition(**function),
         strict_capable=True,
         decode_plan=(marker,) if marker is not None else tuple(projection.strip),
         ledger=tuple(projection.ledger),
@@ -663,7 +664,7 @@ def _same_json(left: Any, right: Any) -> bool:
 
 def assert_wire_projection_faithful(
     defs: Mapping[ToolContractDialect, Mapping[str, WireTool]],
-    definitions: Sequence[Mapping[str, Any]],
+    definitions: Sequence[ToolDefinition],
     *,
     omission_exceptions: Mapping[tuple[str, str], str] = _OMISSION_VOCABULARY_EXCEPTIONS,
 ) -> None:
@@ -688,7 +689,7 @@ def assert_wire_projection_faithful(
         parameterless = "properties" in flat and flat["properties"] == {}
         if parameterless:
             marker = EmptyArgumentsMarker()
-            expected_parameters = deepcopy(flat)
+            expected_parameters = dict(deepcopy(flat))
             expected_parameters["properties"] = {marker.key: {"type": "boolean", "enum": [True]}}
             expected_parameters["required"] = [marker.key]
             if tool.decode_plan != (marker,) or not _same_json(function["parameters"], expected_parameters):
@@ -806,7 +807,7 @@ def _check_limits(report: WireLimitsReport, limits: WireLimits) -> None:
 
 
 def build_wire_tool_defs(
-    definitions: Sequence[Mapping[str, Any]],
+    definitions: Sequence[ToolDefinition],
     *,
     limits: WireLimits,
     overrides: _DescriptionOverrides = _STRICT_DESCRIPTION_OVERRIDES,
@@ -867,7 +868,7 @@ def loop_tool_count() -> int:
     return len(_WIRE_TOOL_DEFS[ToolContractDialect.NONE])
 
 
-def wire_tool_definitions(dialect: ToolContractDialect) -> list[dict[str, Any]]:
+def wire_tool_definitions(dialect: ToolContractDialect) -> list[FunctionTool]:
     """Return fresh LiteLLM function dicts for ``dialect``, in registry order.
 
     ``none``: ``{"type": "function", "function": {name, description,
@@ -875,22 +876,27 @@ def wire_tool_definitions(dialect: ToolContractDialect) -> list[dict[str, Any]]:
     ``function.strict``, ``True`` on the strict-capable tools and an explicit
     ``False`` on the others.
     """
-    tools: list[dict[str, Any]] = []
+    tools: list[FunctionTool] = []
     for tool in _WIRE_TOOL_DEFS[dialect].values():
-        function = tool.thawed_function()
+        definition = tool.thawed_function()
+        function: SentToolFunction = {
+            "name": definition["name"],
+            "description": definition["description"],
+            "parameters": definition["parameters"],
+        }
         if dialect == ToolContractDialect.OPENAI_STRICT:
             function["strict"] = tool.strict_capable
         tools.append({"type": "function", "function": function})
     return tools
 
 
-def stamp_planner_terminal(definition: Mapping[str, Any], dialect: ToolContractDialect) -> dict[str, Any]:
+def stamp_planner_terminal(definition: FunctionTool, dialect: ToolContractDialect) -> FunctionTool:
     """Return a copy of the planner terminal tool stamped for ``dialect``.
 
     The terminal is never strict-capable in S1: ``openai_strict`` gets an
     explicit ``strict: false``; ``none`` gets an unchanged copy.
     """
-    stamped = deepcopy(dict(definition))
+    stamped = deepcopy(definition)
     if dialect == ToolContractDialect.OPENAI_STRICT:
         stamped["function"]["strict"] = False
     return stamped

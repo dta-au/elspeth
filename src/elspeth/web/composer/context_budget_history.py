@@ -29,10 +29,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, final
 
-from pydantic import JsonValue
-
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus, ContextBudgetAnchorStatus, ToolContractDialect
 from elspeth.contracts.composer_messages import ComposerMessage, lower_for_provider
+from elspeth.contracts.composer_provider_request import FunctionTool
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.core.canonical import canonical_json
@@ -62,7 +61,7 @@ def request_anchor(
     model: str,
     dialect: ToolContractDialect | None,
     messages: Sequence[ComposerMessage],
-    tools: Sequence[Mapping[str, JsonValue]] | None,
+    tools: Sequence[FunctionTool] | None,
     mutable_positions: frozenset[int],
 ) -> ContextBudgetAnchor:
     """Reuse the newest usable same-model, same-dialect call in this exchange.
@@ -91,7 +90,7 @@ def _call_anchor(
     model: str,
     dialect: ToolContractDialect | None,
     messages: Sequence[ComposerMessage],
-    tools: Sequence[Mapping[str, JsonValue]] | None,
+    tools: Sequence[FunctionTool] | None,
     mutable_positions: frozenset[int],
 ) -> ContextBudgetAnchor:
     if call.model_requested != model or call.tool_contract_dialect != dialect:

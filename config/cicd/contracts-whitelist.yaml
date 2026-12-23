@@ -120,7 +120,6 @@ allowed_dict_patterns:
   - "src/elspeth/core/expression_parser.py:_ExpressionEvaluator.__init__:context"
   - "src/elspeth/core/expression_parser.py:ExpressionParser.evaluate:context"
 
-
   # Node state guard - row data is Tier 2 pipeline data
   - "src/elspeth/engine/executors/state_guard.py:NodeStateGuard.__init__:input_data"
   - "src/elspeth/engine/executors/state_guard.py:NodeStateGuard.complete:output_data"
@@ -640,7 +639,6 @@ allowed_dict_patterns:
   - "src/elspeth/mcp/server.py:_validate_tool_args:arguments"
   - "src/elspeth/mcp/server.py:_validate_tool_args:return"
   # Composer MCP server — same pattern as Landscape MCP, tool args are Tier 3
-  - "src/elspeth/composer_mcp/server.py:_build_tool_defs:return (list)"
   - "src/elspeth/composer_mcp/server.py:_dispatch_tool:arguments"
   - "src/elspeth/composer_mcp/server.py:_dispatch_tool:return"
   - "src/elspeth/composer_mcp/server.py:call_tool:arguments"
@@ -704,9 +702,7 @@ allowed_dict_patterns:
   # WEB COMPOSER — CompositionState serialization and factory methods
   # from_dict() accepts plain dicts from JSON deserialization (Tier 1 read).
   # to_dict() returns plain dicts for YAML/JSON serialization.
-  # with_metadata() accepts partial patch dicts from LLM tool calls.
   # ═══════════════════════════════════════════════════════════════════════════
-  - "src/elspeth/web/composer/state.py:CompositionState.with_metadata:patch"
   # Web execution path-rewrite helper operates on raw YAML-parsed config dicts.
   # Pre-existing helper brushed by G4 (ADR-025) migration neighbouring lines;
   # the rewrite shape will become typed when CompositionStateRecord migrates
@@ -748,20 +744,6 @@ allowed_dict_patterns:
   # ═══════════════════════════════════════════════════════════════════════════
   - "src/elspeth/web/interpretation_state.py:strip_authoring_options:return"
 
-  # ═══════════════════════════════════════════════════════════════════════════
-  # WEB COMPOSER — The loop passes provider tool definitions through to LiteLLM.
-  # Each tool carries the JSON Schema selected for the configured dialect.
-  # ═══════════════════════════════════════════════════════════════════════════
-  - "src/elspeth/web/composer/service.py:ComposerServiceImpl._call_model_turn:tools (list)"
-  - "src/elspeth/web/composer/service.py:ComposerServiceImpl._prepare_primary_delivery:tools (list)"
-  - "src/elspeth/web/composer/service.py:ComposerServiceImpl._classify_and_budget_turn:tools (list)"
-
-  # Shared pipeline planner provider/tool wire shapes. These are ephemeral
-  # JSON contracts fixed by the OpenAI-compatible chat/tool protocol or by
-  # the registered composer JSON Schemas; they are never durable internal
-  # domain records.
-  - "src/elspeth/web/composer/pipeline_planner.py:planner_terminal_tool_definition:return"
-  - "src/elspeth/web/composer/pipeline_planner.py:planner_tool_definitions:return (list)"
   # The provider-authored pipeline is open JSON until the canonical
   # SetPipelineArgumentsModel validates it. This helper only rejects and
   # reports invalid structure; it never rewrites the candidate.
@@ -785,14 +767,7 @@ allowed_dict_patterns:
   # LLM tool-use loop. Tool JSON schemas define optional fields.
   # ═══════════════════════════════════════════════════════════════════════════
   - "src/elspeth/web/composer/tools/_common.py:_secret_ref_placement_error:options"
-  - "src/elspeth/web/composer/tools/_dispatch.py:get_tool_definitions:return (list)"
   - "src/elspeth/web/composer/tools/_dispatch.py:execute_tool:arguments"
-  # JSON Schema meta-validation helper for the two non-declared inline
-  # tool definitions emitted by get_tool_definitions(). The ``defn``
-  # parameter is a literal dict at the call site (declared in this
-  # module, not LLM-supplied); Tier-1 audit-readiness is enforced by
-  # the validity check inside the helper before the dict is deep-frozen.
-  - "src/elspeth/web/composer/tools/_dispatch.py:_validate_and_freeze_tool_definition:defn"
   # OpenAI strict-mode checker: each ``node`` is one subschema of an owned
   # tool JSON Schema (the flat registry S or the wire projection W built from
   # it). A JSON Schema node is an open keyword map by definition, so a
@@ -803,23 +778,15 @@ allowed_dict_patterns:
   - "src/elspeth/web/composer/tools/strict_profile.py:_is_array:node"
   - "src/elspeth/web/composer/tools/strict_profile.py:_Walker.check_keywords:node"
   - "src/elspeth/web/composer/tools/strict_profile.py:_Walker.check_object:node"
-  # Static wire projection W of the tool registry: every ``node``,
-  # ``parameters`` and ``function`` below is an owned JSON Schema subschema
-  # or LiteLLM function object derived at import from the registry S, and
-  # the returns are the provider wire format itself (OpenAI-compatible tool
-  # JSON). A JSON Schema node is an open keyword map by definition; the
+  # Static wire projection W of the tool registry: every ``node`` below is
+  # an owned JSON Schema subschema derived at import from the registry S,
+  # and so are the returns. A JSON Schema node is an open keyword map by definition; the
   # helpers read it only after a ``type(x) is dict`` check.
-  - "src/elspeth/web/composer/tools/wire_projection.py:_envelope:parameters"
   - "src/elspeth/web/composer/tools/wire_projection.py:_envelope:return"
   - "src/elspeth/web/composer/tools/wire_projection.py:_nullable:node"
   - "src/elspeth/web/composer/tools/wire_projection.py:_nullable:return"
-  - "src/elspeth/web/composer/tools/wire_projection.py:_resolve_description:function"
-  - "src/elspeth/web/composer/tools/wire_projection.py:_apply_overrides:function"
   - "src/elspeth/web/composer/tools/wire_projection.py:_subschemas:node"
   - "src/elspeth/web/composer/tools/wire_projection.py:_is_container_schema:node"
-  - "src/elspeth/web/composer/tools/wire_projection.py:wire_tool_definitions:return (list)"
-  - "src/elspeth/web/composer/tools/wire_projection.py:stamp_planner_terminal:return"
-  - "src/elspeth/web/composer/tools/wire_projection.py:WireTool.thawed_function:return"
   - "src/elspeth/web/composer/tools/wire_projection.py:_StrictProjection._ledger_sentence:node"
   - "src/elspeth/web/composer/tools/wire_projection.py:_StrictProjection.project:node"
   # Wire decode/encode: ``raw`` is the JSON object a provider sent as tool-call
@@ -913,7 +880,6 @@ allowed_dict_patterns:
   # verbatim into the module-level run_tool_batch (composer/service.py
   # decomposition); same Tier-3 parsed-dict semantics, no enclosing class now.
   - "src/elspeth/web/composer/tool_batch.py:_do_dispatch:_arguments"
-  - "src/elspeth/web/composer/provider_gateway.py:composer_loop_tool_definitions:return (list)"
   # LiteLLM request kwargs for the compose loop and the pipeline planner,
   # built once so the boot probe sends exactly what production sends.
   # ``litellm.acompletion(**kwargs)`` takes an open keyword mapping.
@@ -921,9 +887,6 @@ allowed_dict_patterns:
   - "src/elspeth/web/composer/pipeline_planner.py:build_planner_request_kwargs:return"
   - "src/elspeth/web/composer/boot_probe.py:ComposerProbeRequest.to_litellm_kwargs:return"
   - "src/elspeth/web/composer/provider_gateway.py:ProviderGateway._call_llm:messages (list)"
-  - "src/elspeth/web/composer/provider_gateway.py:ProviderGateway._call_llm:tools (list)"
-  - "src/elspeth/web/composer/service.py:ComposerServiceImpl._call_llm_before_deadline:tools (list)"
-  - "src/elspeth/web/composer/provider_gateway.py:ProviderGateway._call_llm_with_audit:tools (list)"
   # Advisor argument validator (F3 fix). Receives the same LLM-tool-call
   # payload; returns the admitted model or an owned AdvisorArgumentRejection.
   - "src/elspeth/web/composer/advisor_checkpoint.py:AdvisorCheckpointOwner._validate_advisor_arguments:arguments"
@@ -936,9 +899,6 @@ allowed_dict_patterns:
   - "src/elspeth/web/composer/advisor_transcript.py:_recover_read_bodies:events (list)"
   - "src/elspeth/web/composer/visible_tool_event.py:VisibleToolEvent.to_envelope:return"
   - "src/elspeth/web/composer/visible_tool_event.py:visible_response_gap:return"
-  # The budget includes provider tool definitions and their dynamic schemas.
-  - "src/elspeth/web/composer/service.py:ComposerServiceImpl._shed_to_context_budget:tools (list)"
-  - "src/elspeth/web/composer/pipeline_planner.py:_fit_planner_context_budget:tools (list)"
 
   # WEB BLOB/SESSION PIPELINE ADAPTERS — canonical runtime/YAML dict shape.
   # These helpers bridge SQL composition rows to the existing YAML/runtime

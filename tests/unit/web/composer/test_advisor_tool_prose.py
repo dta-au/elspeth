@@ -6,7 +6,7 @@ from elspeth.web.composer.tools._dispatch import _REQUEST_ADVISOR_HINT_DEFINITIO
 
 
 def test_advisor_tool_prose_not_stale() -> None:
-    description = _REQUEST_ADVISOR_HINT_DEFINITION["description"]
+    description = _REQUEST_ADVISOR_HINT_DEFINITION.description
     assert isinstance(description, str)
     assert "Disabled by default" not in description
     # On-demand advice cannot replace the independent END publication review.

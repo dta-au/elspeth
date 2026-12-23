@@ -9,7 +9,7 @@ derived projections every consumer reads:
 
 - ``_REGISTERED_TOOLS`` — the immutable union of every plane's declarations,
   in stable order (plane order then in-plane order).
-- ``_TOOL_DEFS_BY_NAME`` — name → ``get_tool_definitions()``-shaped dict.
+- ``_TOOL_DEFS_BY_NAME`` — name → frozen tool definition.
 - ``_DISCOVERY_TOOLS`` / ``_MUTATION_TOOLS`` / ``_BLOB_DISCOVERY_TOOLS`` /
   ``_BLOB_MUTATION_TOOLS`` / ``_SECRET_DISCOVERY_TOOLS`` /
   ``_SECRET_MUTATION_TOOLS`` — derived name → declaration maps consumed by
@@ -48,6 +48,7 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Any, Final
 
+from elspeth.contracts.composer_provider_request import FrozenToolDefinition
 from elspeth.web.composer.response_contracts import ResponseContract
 from elspeth.web.composer.tools.blobs import (
     TOOLS_IN_MODULE as _BLOBS_TOOLS_IN_MODULE,
@@ -135,7 +136,7 @@ def resolve_tool_effects(tool_name: str, arguments: Mapping[str, Any]) -> ToolEf
 # Derived tool-definitions map (consumed by ``_dispatch.get_tool_definitions``)
 # ---------------------------------------------------------------------------
 
-_TOOL_DEFS_BY_NAME: Final[Mapping[str, Mapping[str, Any]]] = derive_tool_definitions_by_name(_REGISTERED_TOOLS)
+_TOOL_DEFS_BY_NAME: Final[Mapping[str, FrozenToolDefinition]] = derive_tool_definitions_by_name(_REGISTERED_TOOLS)
 
 
 # ---------------------------------------------------------------------------
