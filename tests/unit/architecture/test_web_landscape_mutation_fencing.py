@@ -1201,7 +1201,9 @@ _EXPECTED_CALL_COUNT = 273
 # expand_token moves from handle_transform_node to _mint_expansion with the same
 # authority arguments: a re-claim after an expansion mints through it too.
 # SinkEffectCoordinator._execute_effect_under_lease -> reopen_plan: one arrival, 272 -> 273.
-_EXPECTED_PRODUCTION_CALLER_SHA256 = "2e7150bfa7386ff8e27d650fe760842c88ab438b4dee89fbddee6b9b68c0c769"
+# update_node_output_contract moves within TransformExecutor from _prepare_success_completion to
+# _record_output_contract with the same member token: 2e7150bf… -> e3899b62…, still 273.
+_EXPECTED_PRODUCTION_CALLER_SHA256 = "e3899b620ffa7be421185b046a210f03bc9378b499f3a81b5235081b74e93df1"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
 # ExecutionRepository.complete_aggregation_failure -> insert_batch_transform_errors_on,
 # -> NodeStateRepository.record_routing_event_on, -> NodeStateRepository.complete_node_state_on,
@@ -1275,7 +1277,7 @@ _EXPECTED_PRODUCTION_CALLER_SHA256 = "2e7150bfa7386ff8e27d650fe760842c88ab438b4d
 # write_publication_on -> _write_on, cleanup_orphan_temp -> _insert_event_on), none departed or moved.
 # Returning reserved payloads adds eight payload helper edges (closure: _save and
 # _unassign_seed, issuance: _return_member) and replaces three.
-_EXPECTED_SUBORDINATE_EDGE_COUNT = 258
+_EXPECTED_SUBORDINATE_EDGE_COUNT = 259
 # Export retry repair: 154 edges remain; _reserve_export -> _lock_stream moves
 # 30cdda6842ae896d -> 79fef0a1995bd81d because create excludes existing winners.
 # Measured by the gate's scanner against 49c184508: one moved, no arrivals/departures.
@@ -1313,7 +1315,12 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 258
 # publication.write_publications_on passes a page to _write_on. Measured by the gate's
 # scanner against the merge before this step: four moved, one of them with its caller
 # renamed, no arrivals or departures.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "81ddac048627065925228aee570819d333d328f248534d441a9fafd3663568da"
+# The three steps that compose into a source row's transaction (insert_row_with_token_on,
+# record_completed_node_state_on, record_failed_source_quarantine_state_on) take their fence through
+# require_leader_fence_on, which calls verify_and_extend_leader_fence unless fenced_leader_transaction
+# holds it: 81ddac04… -> 29cfb50f…, 258 -> 259. Measured by scripts/fencing_inventory.py against an
+# archive of the base: four arrived, three departed.
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "29cfb50f4789d244ea865051dca229b128309ea6617cbfa00b578fcfaad6ca5d"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -11033,7 +11040,8 @@ _reserve_SINK_OWNER_DIGESTS = {
     # Reviewed: get_group_member_keys reads the same rows and checks each stored key's type. No sink effect use changed.
     "ExecutionRepository": "a5e7528d7a50255a2c4745f4a05fc8e912b7e50a48114bd84e621107652fad20",
     "SinkEffectRepository": "11a27c6b8b74d75795ae2663e988b4c1494598d90c900427515c62d3680c020e",
-    "SinkEffectReservation": "55f27e596bdd31da5dd223fc356abe780df025512eb734556e071b404a59e61b",
+    # Reviewed: origins are read, and token and state rows locked, a page at a time in ascending ID order. The checks stay.
+    "SinkEffectReservation": "a76c00a26b80e5cf1ca3865fc994016b8b99c94ec65578e30017eaeae0877fcd",
     # Reviewed: a member write that was provably refused is looked up as if it had not been tried. The coordinator
     # reads the recorded attempts for that and asks the sink. No Landscape write was added. The failed write it
     # already recorded can also name the cause "not sent".
@@ -11773,7 +11781,9 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/core/payload_ledger/runtime.py",
             "RunPayloadStore",
-            "793b93149316d250c01fdcb89c41832f2103e5345601b7c38dda8150d30b4bcb",
+            # Reviewed: journal_holds acquires the payloads of one write together. A payload staged by this
+            # writer is asked for its file before a publication; the owner's transaction asks the ledger.
+            "a7c7a7c2d750b032aa66c30f214dc3a772fc6952e813f0b72d305f02efaecaf6",
         ),
         (
             "src/elspeth/core/payload_ledger/runtime.py",
@@ -11793,7 +11803,8 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/core/landscape/execution/result_payloads.py",
             "SinkPayloads",
-            "8dd0bf6eadb3b40c1890c23c5b733812c4b91cdc3b93d2ebe59e1bb220529168",
+            # Reviewed: the new payloads of one write are acquired together through journal_holds.
+            "20b9a4f8112c4ffa95a42267857783a529eb207c0d03b25aeec23d1488884518",
         ),
         (
             "src/elspeth/core/landscape/execution/result_payloads.py",
@@ -22335,7 +22346,7 @@ _NULL_DEADLINE_IMPORT_RECIPES = {
         "ImportFrom(module='dataclasses', names=[alias(name='dataclass'), alias(name='replace')], level=0)",
         "ImportFrom(module='hashlib', names=[alias(name='sha256')], level=0)",
         "ImportFrom(module='typing', names=[alias(name='TYPE_CHECKING'), alias(name='Any'), alias(name='Final')], level=0)",
-        "ImportFrom(module='sqlalchemy', names=[alias(name='Row'), alias(name='select')], level=0)",
+        "ImportFrom(module='sqlalchemy', names=[alias(name='Column'), alias(name='Row'), alias(name='select')], level=0)",
         "ImportFrom(module='sqlalchemy.dialects.postgresql', names=[alias(name='insert', asname='postgresql_insert')], level=0)",
         "ImportFrom(module='sqlalchemy.dialects.sqlite', names=[alias(name='insert', asname='sqlite_insert')], level=0)",
         "ImportFrom(module='sqlalchemy.engine', names=[alias(name='Connection')], level=0)",
@@ -23210,7 +23221,7 @@ _PREPARATION_TRANSACTIONS = {
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore._check_hold"): (
         "read_only_connection",
-        "4137c41f846ffe712b62f9a701b8d7794aefed46c8aa918ff56053b173fffbcd",
+        "645fc4a95dfb78f65f46a47afa1c4805ab438b851612a64f0a5a051617e45cf5",
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}runtime.py", "RunPayloadStore._unheld"): (
         "_transaction",

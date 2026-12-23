@@ -172,9 +172,12 @@ class FetchPublication:
         return cls(node_id, plugin_name, reason_json, publication)
 
 
+FETCH_PLUGINS = ("blob_fetch", "web_scrape")
+
+
 def is_fetch_owner(mode: str, node_type: str, plugin_name: str) -> bool:
     """Audit-only rows have no RUN evidence. Lookalike metadata never declares a dependency."""
-    return mode != PayloadRunMode.AUDIT_ONLY and node_type == NodeType.TRANSFORM and plugin_name in ("blob_fetch", "web_scrape")
+    return mode != PayloadRunMode.AUDIT_ONLY and node_type == NodeType.TRANSFORM and plugin_name in FETCH_PLUGINS
 
 
 def publish_fetch_on(

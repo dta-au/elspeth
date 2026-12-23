@@ -26,6 +26,7 @@ from elspeth.contracts import (
     NodeStateOpen,
     NodeStatePending,
     NodeStateStatus,
+    NodeType,
     RoutingEvent,
     RoutingMode,
     RoutingReason,
@@ -48,6 +49,7 @@ from elspeth.core.landscape.data_flow.serialization import canonical_or_recorded
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.errors import LandscapePostCommitError, LandscapeRecordError
 from elspeth.core.landscape.execution.node_payloads import (
+    FETCH_PLUGINS,
     FetchPublication,
     PreparedRoutingEvent,
     RoutingPayload,
@@ -61,7 +63,7 @@ from elspeth.core.landscape.model_loaders import NodeStateLoader, RoutingEventLo
 from elspeth.core.landscape.run_coordination_repository import (
     fenced_leader_transaction,
     fenced_member_transaction,
-    verify_and_extend_leader_fence,
+    require_leader_fence_on,
 )
 from elspeth.core.landscape.schema import (
     edges_table,
@@ -189,6 +191,24 @@ class NodeStateRepository:
         self._node_state_loader = node_state_loader
         self._routing_event_loader = routing_event_loader
         self._payload_store = payload_store
+        # The run asked last, and whether it has a node whose completions carry fetch evidence.
+        self._fetches_in_run: tuple[str, bool] | None = None
+
+    def _has_fetch_nodes(self, run_id: str) -> bool:
+        """Whether any node of the run can own fetch evidence. Asked once for a run.
+
+        All nodes of a run are registered before its first state opens. A
+        completion that wrongly came without its evidence is refused in the
+        transaction, which reads the node itself.
+        """
+        if self._fetches_in_run is not None and self._fetches_in_run[0] == run_id:
+            return self._fetches_in_run[1]
+        n = nodes_table.c
+        found = self._ops.execute_fetchone(
+            select(n.node_id).where(n.run_id == run_id, n.node_type == NodeType.TRANSFORM, n.plugin_name.in_(FETCH_PLUGINS)).limit(1)
+        )
+        self._fetches_in_run = (run_id, found is not None)
+        return found is not None
 
     def begin_node_state(
         self,
@@ -278,6 +298,9 @@ class NodeStateRepository:
         if reason_json is None:
             return None
         require_no_active_transaction(self._db.engine)
+        writer_token = member_token if member_token is not None else coordination_token
+        if writer_token is not None and not self._has_fetch_nodes(writer_token.run_id):
+            return None
         n, s, t = nodes_table.c, node_states_table.c, tokens_table.c
         query = (
             select(n.node_id, n.run_id, n.node_type, n.plugin_name, runs_table.c.payload_mode)
@@ -425,7 +448,7 @@ class NodeStateRepository:
         context_after: NodeStateContext | None = None,
     ) -> NodeStateCompleted:
         """Insert an immediately completed state on a caller-owned transaction."""
-        verify_and_extend_leader_fence(
+        require_leader_fence_on(
             conn,
             token=coordination_token,
             window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
@@ -517,7 +540,7 @@ class NodeStateRepository:
         ``input_data`` is Tier-3 external data (it failed source validation), so
         it takes the quarantined hashing fallback.
         """
-        verify_and_extend_leader_fence(
+        require_leader_fence_on(
             conn,
             token=coordination_token,
             window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
