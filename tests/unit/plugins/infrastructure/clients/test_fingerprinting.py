@@ -441,3 +441,9 @@ class TestFingerprintQueryBounds:
         assert "password" not in result
         assert "SECRET" not in result
         assert "FRAGMENT_SECRET" not in result
+
+
+@pytest.mark.parametrize("name", ["token", "cursor"])
+def test_a_link_name_after_a_semicolon_is_judged(name: str) -> None:
+    found = fingerprinting.assess_links(f"</x?a=1;{name}=value-1>; rel=next").evidence
+    assert found == (fingerprinting.NotRetained(fingerprinting.LinkRetention.CAPABILITY_QUERY),)

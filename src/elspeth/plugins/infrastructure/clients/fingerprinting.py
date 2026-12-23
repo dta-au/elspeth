@@ -17,7 +17,7 @@ import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from enum import Enum, auto
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote_plus, urlencode, urlsplit, urlunsplit
 
 import httpx
 
@@ -151,7 +151,7 @@ def retain_link(item: LinkValue) -> Retained | NotRetained:
         return NotRetained(LinkRetention.REPLAY_UNSAFE)
     # These values are never navigable after fingerprinting. Classify them from the
     # parsed fields, independently of whether the client has a fingerprint key.
-    if any(is_sensitive_query_param(key) or is_capability_query_param(key) for key, _ in uri.fields):
+    if any(is_sensitive_query_param(key) or is_capability_query_param(key) for key, _ in uri.record_query_fields(MAX_AUDIT_QUERY_CHARS)):
         return NotRetained(LinkRetention.CAPABILITY_QUERY)
     if any(not key for key, _ in uri.fields):
         return NotRetained(LinkRetention.EMPTY_QUERY_KEY)
@@ -503,6 +503,26 @@ def fingerprint_url(url: str, *, honor_development_mode: bool = True) -> str:
     return audited_url(url, honor_development_mode=honor_development_mode).value
 
 
+def _query_fields(query: str) -> list[tuple[str, str]]:
+    """The decoded fields. Some servers separate fields with ``;`` too, so a sensitive name after one starts a field."""
+    fields = parse_qsl(query, keep_blank_values=True, max_num_fields=MAX_AUDIT_QUERY_FIELDS)
+    if ";" not in query:
+        return fields
+    found: list[tuple[str, str]] = []
+    for raw, (name, value) in zip(filter(None, query.split("&")), fields, strict=True):
+        parts = raw.split(";")
+        named = [
+            index for index, part in enumerate(parts) if "=" in part and is_sensitive_query_param(unquote_plus(part.partition("=")[0]))
+        ]
+        if is_sensitive_query_param(name) or not named:
+            found.append((name, value))
+            continue
+        # The rest belongs to the sensitive value, because a server may read it that way.
+        for part in (parts[: named[0]], parts[named[0] :]):
+            found += parse_qsl(";".join(part), keep_blank_values=True)
+    return found
+
+
 def _unprintable(text: str) -> int:
     return 0 if text.isprintable() else sum(not char.isprintable() for char in text)
 
@@ -537,7 +557,7 @@ def audited_url(url: str, *, honor_development_mode: bool = True) -> AuditedURL:
         return AuditedURL(urlunsplit(parsed._replace(query=_query_redaction_sentinel_string())), True)
 
     try:
-        query_pairs = parse_qsl(parsed.query, keep_blank_values=True, max_num_fields=MAX_AUDIT_QUERY_FIELDS)
+        query_pairs = _query_fields(parsed.query)
     except ValueError:
         return AuditedURL(urlunsplit(parsed._replace(query=_query_redaction_sentinel_string())), True)
     if _too_many_sensitive_query_params([name for name, _value in query_pairs]):

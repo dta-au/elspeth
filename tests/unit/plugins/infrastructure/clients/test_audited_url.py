@@ -146,6 +146,11 @@ def test_what_was_hidden_stays_hidden(url: str) -> None:
     former = _former_answer(url)
     found = audited_url(url)
     assert fingerprint_url(url) == found.value
+    if ";" in url and found.hidden and found.value != former:
+        # A sensitive name after ";" is hidden now too, and nothing less.
+        assert found.value.count("%3Cfingerprint") > former.count("%3Cfingerprint")
+        assert unquote_plus(found.value).count(_VALUE) <= unquote_plus(former).count(_VALUE)
+        return
     if former != _former_answer(url, hide=False):
         assert found.hidden
     if found.hidden:
@@ -154,7 +159,36 @@ def test_what_was_hidden_stays_hidden(url: str) -> None:
         assert found.value == url.partition("#")[0]
 
 
-@given(name=st.sampled_from(_NAMES).flatmap(_spelled), before=st.sampled_from(["", "a=1&", "a=%20&&", "token=x&"]))
+@pytest.mark.parametrize(
+    ("query", "value"),
+    [
+        ("a=1;token=S", "a=1&token=F(S)"),
+        ("a=1;b=2;token=S;c=3", "a=1%3Bb%3D2&token=F(S;c=3)"),
+        ("a;b;t%6Fken=S&c=3", "a%3Bb%3Btoken=F(S)&c=3"),
+        (";token=S", "%3Btoken=F(S)"),
+        ("a=;my.token=S", "a=&my.token=F(S)"),
+        ("a;token=S;b=2", "a%3Btoken=F(S;b=2)"),
+        ("token=S;b=2", "token=F(S;b=2)"),
+    ],
+)
+def test_a_semicolon_can_separate_fields(query: str, value: str) -> None:
+    before, _, rest = value.partition("F(")
+    hidden, _, after = rest.partition(")")
+    expected = f"{before}%3Cfingerprint%3A{secret_fingerprint(hidden)}%3E{after}"
+    assert audited_url(f"https://a.example/p?{query}") == AuditedURL(f"https://a.example/p?{expected}", True)
+
+
+@pytest.mark.parametrize(
+    "query",
+    ["a=1;b=2", "a=1;;b", ";", "a;b;c=3&d", "a=1%3Btoken%3DS", "a=1;author=S", "a=1;token", ";".join(["a=1"] * 400)],
+    ids=["two", "empty", "only", "mixed", "escaped", "other-name", "no-value", "many"],
+)
+def test_a_semicolon_with_nothing_hidden_stays(query: str) -> None:
+    url = f"https://a.example/p?{query}"
+    assert audited_url(url) == AuditedURL(url, False)
+
+
+@given(name=st.sampled_from(_NAMES).flatmap(_spelled), before=st.sampled_from(["", "a=1&", "a=%20&&", "token=x&", "a=1;", "a;b=2;"]))
 @settings(max_examples=500, deadline=None)
 def test_the_value_of_a_sensitive_name_is_nowhere_in_the_answer(name: str, before: str) -> None:
     for value in (_VALUE, quote(_VALUE, safe="").replace("-", "%2d")):
