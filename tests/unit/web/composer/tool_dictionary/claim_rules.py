@@ -27,6 +27,7 @@ from elspeth.web.composer.tool_dictionary.records import ProofCell, RequirementK
 from elspeth.web.composer.tools.wire_projection import EmptyArgumentsMarker
 from tests.unit.web.composer.tool_dictionary.carried_envelope import filled_paths
 from tests.unit.web.composer.tool_dictionary.evidence import Run, Step
+from tests.unit.web.composer.tool_dictionary.observations import FrameBoundary
 
 
 class Facet(StrEnum):
@@ -458,11 +459,35 @@ def _omissible(surface: SurfaceKey) -> tuple[str, ...]:
     return (OMITTED,) if surface.member.path is EntryPath.PLANNER else ()
 
 
+NO_OBJECT = "arguments that are not an object"
+# The code that JSON-RPC 2.0 reserves for invalid parameters.
+_INVALID_PARAMS = "-32602"
+
+
+def refused_by_the_protocol(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
+    """Over MCP such a request never becomes a tool call. The protocol library answers it, nothing runs, nothing is recorded."""
+    if cell.scenario is not Scenario.REVIEWED or cell.subject != (NO_OBJECT,):
+        return None
+    shown = None
+    for step in run.steps:
+        if step.unread:
+            assert step.actual["boundary"] == FrameBoundary.MCP_REQUEST and step.actual["code"] == _INVALID_PARAMS
+            assert step.before == step.after and step.admitted is None
+            assert all(step.receipt(name) is None for name in step.evidence), "the server kept a record of the call"
+            shown = Facet.SHOWN
+    return shown
+
+
+def _answered_by_the_library(surface: SurfaceKey) -> tuple[str, ...]:
+    return (NO_OBJECT,) if surface.member.path is EntryPath.MCP else ()
+
+
 SHARED_RULES: Mapping[str, ClaimRule] = MappingProxyType(
     {
         "constraint": ClaimRule(RequirementKind.ARGUMENTS, constraint),
         "admitted_unchanged": ClaimRule(RequirementKind.ARGUMENTS, admitted_unchanged),
         "argument_refusal": ClaimRule(RequirementKind.REFUSAL, argument_refusal),
+        "refused_by_the_protocol": ClaimRule(RequirementKind.REFUSAL, refused_by_the_protocol, _answered_by_the_library),
         "reads_only": ClaimRule(RequirementKind.EFFECTS, reads_only),
         "recorded": ClaimRule(RequirementKind.EVIDENCE, recorded),
         "repeated_read": ClaimRule(RequirementKind.IDENTITY, repeated_read),

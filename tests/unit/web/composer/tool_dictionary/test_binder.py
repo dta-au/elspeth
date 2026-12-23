@@ -36,6 +36,7 @@ from tests.unit.web.composer.tool_dictionary.binder import RULES, check_claim_ow
 from tests.unit.web.composer.tool_dictionary.claim_rules import Ground
 from tests.unit.web.composer.tool_dictionary.claim_samples import altered, assess_sample, sample_claim, sample_entry, sample_record
 from tests.unit.web.composer.tool_dictionary.evidence import Run, decode_runs
+from tests.unit.web.composer.tool_dictionary.mcp_cases import run_mcp_frame
 from tests.unit.web.composer.tool_dictionary.observations import case_bytes
 from tests.unit.web.composer.tool_dictionary.planner_cases import run_planner_case
 from tests.unit.web.composer.tool_dictionary.reference_cases import direct_observations, run_direct_case
@@ -221,6 +222,25 @@ async def test_a_planner_reply_that_starts_to_answer_makes_the_shared_exception_
         _assess(live, altered(discarded, "array", "planner.none", answer), entry)
     with pytest.raises(ValueError, match="unexplained change"):
         _assess(live, altered(discarded, "array", "planner.none", lambda step: step["actual"].update(code="other")), entry)
+
+
+@pytest.mark.asyncio
+async def test_the_protocol_refuses_arguments_that_are_no_object_before_any_tool_call(live: RegistrarSnapshot, tmp_path: Path) -> None:
+    observed = (await run_mcp_frame(live, tmp_path, _TOOL, "[]"),)
+    refused = decode_runs(case_bytes(_TOOL, "array", "test", observed), _TOOL, "array")
+    entry = _entry(refused, {"refused_by_the_protocol": ("array",)})
+    result = _assess(live, refused, entry)
+    (claim,) = entry.claims
+    assert ClaimRef(_TOOL, claim.id) not in result.outstanding
+    receipt = {"availability": "present", "reloaded_json": "{}"}
+    changes: tuple[Callable[[dict[str, Any]], None], ...] = (
+        lambda step: step["actual"].update(code="-32603"),
+        lambda step: step["after"].update(version=99),
+        lambda step: step["evidence"].update(settled=receipt),
+    )
+    for change in changes:
+        with pytest.raises(ValueError, match=f"contradicts {claim.id}"):
+            _assess(live, altered(refused, "array", "mcp", change), entry)
 
 
 def test_an_open_question_proves_nothing_and_stays_owed(live: RegistrarSnapshot, runs: tuple[Run, ...]) -> None:
