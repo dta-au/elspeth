@@ -182,10 +182,10 @@ SELECT run_web_plugin_policy 1 0
 SELECT run_workers 4 0
 SELECT runs 22 0
 SELECT scheduler_events 1 0
-SELECT sink_effect_attempts 26 0
+SELECT sink_effect_attempts 25 0
 SELECT sink_effect_members 18 0
 SELECT sink_effect_streams 11 0
-SELECT sink_effects 56 0
+SELECT sink_effects 57 0
 SELECT token_lineage_frames 1 1
 SELECT token_outcomes 5 0
 SELECT token_parents 0 1
@@ -298,10 +298,10 @@ SELECT run_web_plugin_policy 1 0
 SELECT run_workers 4 2
 SELECT runs 22 0
 SELECT scheduler_events 1 0
-SELECT sink_effect_attempts 26 0
+SELECT sink_effect_attempts 25 0
 SELECT sink_effect_members 18 0
 SELECT sink_effect_streams 11 0
-SELECT sink_effects 56 0
+SELECT sink_effects 57 0
 SELECT token_lineage_frames 4 17
 SELECT token_outcomes 5 2
 SELECT token_parents 1 4
@@ -405,10 +405,10 @@ UPDATE token_work_items 1 11
                 "SELECT run_workers": (4, 0),
                 "SELECT runs": (22, 0),
                 "SELECT scheduler_events": (1, 0),
-                "SELECT sink_effect_attempts": (26, 0),
+                "SELECT sink_effect_attempts": (25, 0),
                 "SELECT sink_effect_members": (18, 0),
                 "SELECT sink_effect_streams": (11, 0),
-                "SELECT sink_effects": (56, 0),
+                "SELECT sink_effects": (57, 0),
                 "SELECT token_lineage_frames": (1, 1),
                 "SELECT token_outcomes": (5, 0),
                 "SELECT token_parents": (0, 1),
@@ -518,10 +518,10 @@ UPDATE token_work_items 1 11
                 "SELECT run_workers": (4, 2),
                 "SELECT runs": (22, 0),
                 "SELECT scheduler_events": (1, 0),
-                "SELECT sink_effect_attempts": (26, 0),
+                "SELECT sink_effect_attempts": (25, 0),
                 "SELECT sink_effect_members": (18, 0),
                 "SELECT sink_effect_streams": (11, 0),
-                "SELECT sink_effects": (56, 0),
+                "SELECT sink_effects": (57, 0),
                 "SELECT token_lineage_frames": (4, 17),
                 "SELECT token_outcomes": (5, 2),
                 "SELECT token_parents": (1, 4),
