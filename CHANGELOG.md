@@ -1297,6 +1297,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   was never interrupted keeps its numbers and costs no further read.
 - A CSV sink with `include_error_reason` or `include_disposition_reason` writes a row whose error text the credential
   check withholds, with `<redacted-secret>` in place of the text, and the run continues.
+- A stop signal is taken at every moment of a run. A signal that arrived in the instant in which the run itself was
+  waiting on its stop signal, or a second signal in the instant of the first, could leave the process unable to answer
+  any signal: the run stayed `running` until the process was killed. No row was lost by it.
 
 ### Known limits
 
