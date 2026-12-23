@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
-
-from sqlalchemy import ColumnElement, Connection, ScalarSelect, and_, or_, select
+from sqlalchemy import ColumnElement, Connection, ScalarSelect, and_, false, select
 
 from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkStatus
 from elspeth.core.landscape.schema import run_workers_table, scheduler_events_table, token_work_items_table
@@ -41,11 +39,9 @@ def read_departed_holders(conn: Connection, *, run_id: str) -> tuple[str, ...]:
     )
 
 
-def lease_ended_clause(instant: datetime, departed_holders: tuple[str, ...]) -> ColumnElement[bool]:
-    """Select leases that ran out before ``instant`` or belong to a holder that left the run."""
-    items = token_work_items_table.c
-    ran_out = items.lease_expires_at < instant
-    return or_(ran_out, items.lease_owner.in_(departed_holders)) if departed_holders else ran_out
+def held_by_departed_clause(departed_holders: tuple[str, ...]) -> ColumnElement[bool]:
+    """Select the leases of these holders. The caller joins it by OR to its own comparison with the database clock."""
+    return token_work_items_table.c.lease_owner.in_(departed_holders) if departed_holders else false()
 
 
 def failing_worker_of_item() -> ScalarSelect[str | None]:

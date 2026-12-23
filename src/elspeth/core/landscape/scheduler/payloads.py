@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from hashlib import sha256
 from typing import TYPE_CHECKING
 
-from sqlalchemy import Connection, RowMapping, select
+from sqlalchemy import Connection, RowMapping, or_, select
 
 from elspeth.contracts.errors import AuditIntegrityError, SchedulerLeaseLostError
 from elspeth.contracts.hashing import stable_hash
@@ -17,7 +17,7 @@ from elspeth.contracts.payload_store import EphemeralPayloadStore
 from elspeth.contracts.scheduler import BarrierEmission, TokenWorkStatus
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
-from elspeth.core.landscape.scheduler.ended_leases import lease_ended_clause, read_departed_holders
+from elspeth.core.landscape.scheduler.ended_leases import held_by_departed_clause, read_departed_holders
 from elspeth.core.landscape.scheduler.payload_codec import deserialize_row_payload, scrubbed_row_payload_json
 from elspeth.core.landscape.scheduler.work_items import item_from_mapping, work_item_id
 from elspeth.core.landscape.schema import payload_publications_table, runs_table, token_work_items_table, undecided_failed_work_clause
@@ -378,7 +378,10 @@ class SchedulerPayloads:
                     items.status == TokenWorkStatus.LEASED.value,
                     items.pending_sink_name.is_(None),
                     items.lease_owner.is_distinct_from(expired_peer_of),
-                    lease_ended_clause(read_landscape_decision_time(conn), read_departed_holders(conn, run_id=run_id)),
+                    or_(
+                        items.lease_expires_at < read_landscape_decision_time(conn),
+                        held_by_departed_clause(read_departed_holders(conn, run_id=run_id)),
+                    ),
                 )
             rows = conn.execute(query).mappings().all()
             if expired_peer_of is None and any(row["row_payload_json"] == scrubbed_row_payload_json(row["work_item_id"]) for row in rows):

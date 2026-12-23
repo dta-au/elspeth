@@ -41,7 +41,7 @@ from elspeth.core.landscape.run_coordination_repository import (
     record_coordination_event,
     record_coordination_events,
 )
-from elspeth.core.landscape.scheduler.ended_leases import failed_by_departed_worker_clause, lease_ended_clause, read_departed_holders
+from elspeth.core.landscape.scheduler.ended_leases import failed_by_departed_worker_clause, held_by_departed_clause, read_departed_holders
 from elspeth.core.landscape.scheduler.events import SchedulerEventRecord, SchedulerEventStore
 from elspeth.core.landscape.scheduler.fencing import (
     fenced_write,
@@ -636,7 +636,7 @@ class SchedulerLeaseRepository:
         #    the per-row UPDATE, a peer reaper may have already returned the
         #    row to PENDING_SINK and a peer claimant may have leased it
         #    again with a fresh ``lease_expires_at``. Without the
-        #    ``lease_ended_clause`` predicate on the UPDATE, the caller
+        #    condition that the lease has ended on the UPDATE, the caller
         #    would clobber the peer's live lease. The READY-recovery branch
         #    is incidentally protected by ``work_item_id`` rotation at the
         #    next-attempt bump, but symmetry costs nothing and survives the
@@ -679,7 +679,7 @@ class SchedulerLeaseRepository:
                 select(token_work_items_table.c.work_item_id, token_work_items_table.c.lease_owner)
                 .where(token_work_items_table.c.run_id == run_id)
                 .where(token_work_items_table.c.status == TokenWorkStatus.LEASED.value)
-                .where(lease_ended_clause(discovery_now, departed_holders))
+                .where(or_(token_work_items_table.c.lease_expires_at < discovery_now, held_by_departed_clause(departed_holders)))
                 .where(lease_owner_not_caller)
             )
             .mappings()
@@ -745,7 +745,7 @@ class SchedulerLeaseRepository:
                     .where(token_work_items_table.c.work_item_id.in_(chunk))
                     .where(or_(token_work_items_table.c.lease_owner.is_(None), token_work_items_table.c.lease_owner.in_(owner_ids)))
                     .where(token_work_items_table.c.status == TokenWorkStatus.LEASED.value)
-                    .where(lease_ended_clause(database_now, departed_holders))
+                    .where(or_(token_work_items_table.c.lease_expires_at < database_now, held_by_departed_clause(departed_holders)))
                     .where(lease_owner_not_caller)
                     .where(reap_eligible)
                 )
@@ -800,7 +800,7 @@ class SchedulerLeaseRepository:
             conn.execute(
                 update(token_work_items_table)
                 .where(*rotation_filters)
-                .where(lease_ended_clause(discovery_now, departed_holders))
+                .where(or_(token_work_items_table.c.lease_expires_at < discovery_now, held_by_departed_clause(departed_holders)))
                 .where(or_(token_work_items_table.c.lease_owner.is_(None), token_work_items_table.c.lease_owner.in_(owner_ids)))
                 .where(sink_redrive_shaped)
                 .where(complete_pending_sink_bundle)
