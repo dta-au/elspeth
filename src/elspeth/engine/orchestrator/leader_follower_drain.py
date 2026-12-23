@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Protocol
 import structlog
 
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
+from elspeth.engine.admission import shutdown_requested
 
 if TYPE_CHECKING:
     import threading
@@ -184,7 +185,7 @@ class LeaderFollowerDrain:
         """
         if self._check_coordination_latch is not None:
             self._check_coordination_latch()
-        if self._shutdown_event is not None and self._shutdown_event.is_set():
+        if shutdown_requested(self._shutdown_event):
             raise self._make_shutdown_error()
 
     def _warn_while_waiting(self, started: float, next_warning: float) -> float:

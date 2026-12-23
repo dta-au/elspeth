@@ -11099,7 +11099,9 @@ def _reserve_local_owner_call_receipts(units):
 _reserve_SINK_OWNER_DIGESTS = {
     "RecorderFactory": "d352f6b584213b95e54b12b9648fad48d4d78ce3e1c11854a33691a1b6afabd9",
     # Reviewed: get_group_member_keys reads the same rows and checks each stored key's type. No sink effect use changed.
-    "ExecutionRepository": "a5e7528d7a50255a2c4745f4a05fc8e912b7e50a48114bd84e621107652fad20",
+    # A node state takes its attempt with the place where its claim began, and superseded_call_ids reads the calls that a
+    # later claim made again. No sink effect use changed.
+    "ExecutionRepository": "cb65cb0dc85e066ec21d07991ae5e59a152e21cd5cdcf3ec2d6b1402832eb393",
     # Reviewed: published_before reads the effects before one and their artifacts, and writes nothing.
     "SinkEffectRepository": "2396ab1a2a96b95aebfbbf57ce6ba783bff1d8e251fbd0571377006707ae0d11",
     # Reviewed: origins are read, and token and state rows locked, a page at a time in ascending ID order. The checks stay.
