@@ -699,7 +699,8 @@ class SessionImportRepository:
         settled = 0
         for row in page:
             try:
-                self.resolve(_record(row).manifest, grants)
+                manifest = _record(row).manifest
+                self.resolve(manifest, grants)
             except ImportPending:
                 continue
             except AuditIntegrityError as exc:

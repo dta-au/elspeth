@@ -4909,7 +4909,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "SessionImportRepository.reconcile",
         "<sessions-write-connection>",
         "write_connection",
-        "12e4eba8ed52c11b",
+        "172cd37e8846aa33",
         1,
         None,
     ),
