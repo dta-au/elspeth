@@ -5609,13 +5609,31 @@ def _admission_refusal_establishment_is_proven(owner: ast.FunctionDef | ast.Asyn
         ast.parse(
             "async def run_lease_owned_in_thread[T](lease: SessionOperationLease, work: Callable[[], T], *, name: str) -> T:\n"
             "    failures: list[Exception] = []\n"
+            "    caller_left = threading.Event()\n"
+            "    def log_unread(failure: Exception) -> None:\n"
+            "        slog.warning('run_work_failed_after_its_caller_left', work=name, session_id=lease.context.fence.session_id,\n"
+            "                     exc_class=type(failure).__name__)\n"
             "    def keep_failure() -> T | None:\n"
             "        try:\n"
             "            return work()\n"
             "        except Exception as failure:\n"
             "            failures.append(failure)\n"
+            "            if caller_left.is_set():\n"
+            "                log_unread(failure)\n"
             "            return None\n"
-            "    value = await asyncio.shield(lease.create_task(asyncio.to_thread(keep_failure), name=name))\n"
+            "    task = lease.create_task(asyncio.to_thread(keep_failure), name=name)\n"
+            "    try:\n"
+            "        value = await asyncio.shield(task)\n"
+            "    except asyncio.CancelledError:\n"
+            "        caller_left.set()\n"
+            "        caller = asyncio.current_task()\n"
+            "        if task.cancelled() and (caller is None or caller.cancelling() == 0):\n"
+            "            if failures:\n"
+            "                raise failures.pop() from None\n"
+            "            lease.raise_if_lost()\n"
+            "        if failures:\n"
+            "            log_unread(failures.pop())\n"
+            "        raise\n"
             "    if failures:\n"
             "        raise failures.pop()\n"
             "    return cast(T, value)"
@@ -5682,11 +5700,12 @@ def _admission_refusal_establishment_is_proven(owner: ast.FunctionDef | ast.Asyn
         ("if expected_status not in {RunStatus.FAILED, RunStatus.INTERRUPTED}:", "if False:"),
         ("await run_lease_owned_in_thread(lease, reconcile_landscape,", "await other(lease, reconcile_landscape,"),
         (
-            "await asyncio.shield(lease.create_task(asyncio.to_thread(keep_failure), name=name))",
-            "await lease.create_task(asyncio.to_thread(keep_failure), name=name)",
+            "task = lease.create_task(asyncio.to_thread(keep_failure), name=name)\n    try:\n        value = await asyncio.shield(task)",
+            "task = lease.create_task(asyncio.to_thread(keep_failure), name=name)\n    try:\n        value = await task",
         ),
-        ("shield(lease.create_task(asyncio.to_thread(keep_failure)", "shield(asyncio.create_task(asyncio.to_thread(keep_failure)"),
-        ("        raise failures.pop()", "        failures.pop()"),
+        ("task = lease.create_task(asyncio.to_thread(keep_failure)", "task = asyncio.create_task(asyncio.to_thread(keep_failure)"),
+        ("    if failures:\n        raise failures.pop()\n", "    if failures:\n        failures.pop()\n"),
+        ("                raise failures.pop() from None\n", "                failures.pop()\n"),
         (
             "async def close_execute_lease_before_transfer(",
             "async def run_lease_owned_in_thread(lease, work, *, name):\n    return work()\n\n\nasync def close_execute_lease_before_transfer(",

@@ -28,10 +28,11 @@ from structlog.testing import capture_logs
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web import async_workers
+from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
 from elspeth.web.coordination.lifecycle import _LEASE_END_CLOCK_SLACK_SECONDS, release_ended_run_leases
 from elspeth.web.coordination.repository import SessionOperationConflictError, _SessionOperationAuthorityRepository
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
-from elspeth.web.execution.service import close_execute_lease_before_transfer
+from elspeth.web.execution.service import close_execute_lease_before_transfer, run_lease_owned_in_thread
 from elspeth.web.execution_lease_cleanup import ExecutionLeaseReleaseRegistry
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import composition_states_table, runs_table, session_operation_fences_table
@@ -641,6 +642,125 @@ async def test_a_close_whose_lease_ran_out_before_it_is_a_lost_lease_and_no_more
         assert str(lease.disposition) == "lost"
         assert store.fence()["released_at"] is None
         assert not registry.has_pending_physical_owners()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ended_by",
+    [
+        "the loss",
+        "somebody else before the loss",
+        "somebody else, still ending at the loss",
+        "its own error",
+        "the loss, handling its own error",
+    ],
+)
+async def test_only_a_child_that_the_lost_lease_cancelled_itself_is_the_loss_and_no_more(
+    store: _Store, execution_fixture: ExecutionTestCustody, ended_by: str
+) -> None:
+    """A child cancelled by anybody else, and one that fails by itself, are this server's own failures beside the loss, as before."""
+    own_error = RuntimeError("the child's own error")
+    stopped_waiting = asyncio.Event()
+
+    async def child() -> None:
+        try:
+            if ended_by == "the loss, handling its own error":
+                try:
+                    raise own_error
+                except RuntimeError:
+                    await asyncio.Event().wait()
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            if ended_by == "its own error":
+                raise own_error from None
+            if ended_by == "somebody else, still ending at the loss":
+                try:
+                    await stopped_waiting.wait()
+                except asyncio.CancelledError:
+                    # The lease's cancellation, on top of the earlier one.
+                    stopped_waiting.set()
+            raise
+
+    async with _registry(execution_fixture) as registry:
+        lease = await _start(execution_fixture, registry, store, lease_seconds=1)
+        task = lease.create_task(child(), name="child")
+        await asyncio.sleep(0)
+        if ended_by.startswith("somebody else"):
+            task.cancel()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+        time.sleep(1.3)
+        async with asyncio.timeout(30):
+            while lease.renewal_error is None:
+                await asyncio.sleep(0.02)
+        raised: list[BaseException] = []
+        try:
+            await close_execute_lease_before_transfer(lease)
+        except BaseException as error:
+            raised.append(error)
+        await _the_loop_has_run()
+        assert str(lease.disposition) == "lost"
+        assert not registry.has_pending_physical_owners()
+        recorded, requested = list(registry._failures), _recovery_requested(registry)
+        execution_fixture.registries.remove(registry)
+    if ended_by == "the loss":
+        assert (raised, recorded, requested) == ([], [], False)
+    else:
+        assert raised and requested
+        assert any(
+            failure is own_error if ended_by.endswith("its own error") else isinstance(failure, asyncio.CancelledError)
+            for failure in recorded
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("work", ["had failed already", "fails later", "fails later, its caller cancelled"])
+async def test_a_failure_of_a_runs_work_reaches_its_caller_or_the_log(
+    store: _Store, execution_fixture: ExecutionTestCustody, work: str
+) -> None:
+    own_error = ValueError("the text of this error is not logged")
+    begun, may_fail, failed = threading.Event(), threading.Event(), threading.Event()
+
+    def fails() -> None:
+        begun.set()
+        assert may_fail.wait(30)
+        try:
+            raise own_error
+        finally:
+            failed.set()
+
+    async with _registry(execution_fixture) as registry:
+        lease = await _start(execution_fixture, registry, store)
+        with capture_logs() as logs:
+            caller = asyncio.create_task(run_lease_owned_in_thread(lease, fails, name="the-work"))
+            async with asyncio.timeout(30):
+                while not begun.is_set():
+                    await asyncio.sleep(0.01)
+            if work == "had failed already":
+                # The loop does not run here, so it has not seen the end of the thread's work when the loss comes.
+                may_fail.set()
+                assert failed.wait(30)
+                time.sleep(0.2)
+            if work == "fails later, its caller cancelled":
+                caller.cancel()
+            else:
+                lease._record_renewal_error(SessionOperationFenceLost(FenceLossReason.LEASE_EXPIRED))
+            ended = (await asyncio.gather(caller, return_exceptions=True))[0]
+            may_fail.set()
+            async with asyncio.timeout(30):
+                while work != "had failed already" and not logs:
+                    await asyncio.sleep(0.01)
+        await close_execute_lease_before_transfer(lease)
+        await _the_loop_has_run()
+        assert not _recovery_requested(registry)
+    unread = [{"event": "run_work_failed_after_its_caller_left", "work": "the-work", "exc_class": "ValueError", "log_level": "warning"}]
+    told = [{key: value for key, value in entry.items() if key != "session_id"} for entry in logs]
+    if work == "had failed already":
+        assert ended is own_error and told == []
+    elif work == "fails later":
+        assert isinstance(ended, SessionOperationFenceLost) and told == unread
+    else:
+        assert isinstance(ended, asyncio.CancelledError) and told == unread
 
 
 @pytest.mark.asyncio

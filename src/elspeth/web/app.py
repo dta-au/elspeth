@@ -1308,7 +1308,12 @@ async def _service_lifespan(app: FastAPI) -> AsyncIterator[None]:
         )
 
         def _recover_process_on_orphan_failure(completed: asyncio.Task[None]) -> None:
-            if not completed.cancelled() and completed.exception() is not None:
+            if completed.cancelled():
+                if app.state.instance_draining.is_set():
+                    return
+                # Nobody asked for this end, and without this task no run is recovered any more.
+                slog.error("recovery_task_cancelled", operator_action="none; the server stops and has to be started again")
+            if completed.cancelled() or completed.exception() is not None:
                 app.state.execution_lease_release_registry.seal()
                 app.state.instance_draining.set()
                 app.state.process_recovery.request_shutdown()

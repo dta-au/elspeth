@@ -204,6 +204,21 @@ def _has_required_lifecycle_failure(error: BaseException) -> bool:
     return isinstance(error, asyncio.CancelledError) and error.__cause__ is not None and _has_required_lifecycle_failure(error.__cause__)
 
 
+def _own_failure_of_a_lost_child(ended: BaseException) -> BaseException | None:
+    """What a child that a lost lease cancelled reports beside that loss; ``None`` when its cancellation is all there is.
+
+    A cancellation that reached the child while it handled another error, or
+    that names one as its cause, stands for that error.
+    """
+    error = ended
+    while isinstance(error, asyncio.CancelledError):
+        behind = error.__cause__ or error.__context__
+        if behind is None:
+            return None if error is ended else error
+        error = behind
+    return error
+
+
 def _preserve_failures(
     primary: BaseException,
     secondaries: Iterable[BaseException | None],
@@ -759,6 +774,7 @@ class SessionOperationLease:
         "_closed",
         "_context",
         "_disposition",
+        "_ended_by_the_loss",
         "_execution_obligation",
         "_finish_mode",
         "_fork_authority",
@@ -821,6 +837,8 @@ class SessionOperationLease:
         self._let_go_after: Exception | None = None
         self._renewal_attempt: _RenewalAttemptObservation | None = None
         self._owned_tasks: set[asyncio.Task[Any]] = set()
+        # The children that nobody had cancelled before this lease did, because it was lost.
+        self._ended_by_the_loss: set[asyncio.Task[Any]] = set()
         self._close_task: asyncio.Task[None] | None = None
         self._finish_mode: Literal["close", "consume"] | None = None
         self._disposition = SessionOperationLeaseDisposition.ACTIVE
@@ -1581,6 +1599,8 @@ class SessionOperationLease:
         self._lost_event.set()
         for task in tuple(self._owned_tasks):
             if not task.done():
+                if task.cancelling() == 0:
+                    self._ended_by_the_loss.add(task)
                 task.cancel()
 
     async def _join_owned_tasks(self) -> tuple[BaseException, ...]:
@@ -1719,8 +1739,11 @@ class SessionOperationLease:
                     try:
                         task.result()
                     except BaseException as original:
-                        if all(original is not earlier for earlier in failures):
-                            failures.append(original)
+                        # A child that this lease cancelled itself is the loss, which the renewal's error tells below.
+                        # Only an error of the child's own is a failure beside it.
+                        failure = _own_failure_of_a_lost_child(original) if task in self._ended_by_the_loss else original
+                        if failure is not None and all(failure is not earlier for earlier in failures):
+                            failures.append(failure)
                     observed.add(task)
                 if len(observed) < len(tasks):
                     try:

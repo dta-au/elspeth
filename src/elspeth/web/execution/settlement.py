@@ -25,6 +25,8 @@ from elspeth.web.execution.envelope import EnvelopeRecoveryReason
 # does not use up the run's continuations, however long it lasts. Content that
 # is truly gone (``MissingPayloadError``) is not here, and neither is any other
 # refusal of the payload ledger: those are counted, so that the run ends.
+# Any ``AuditIntegrityError`` waits, whatever it says: a run with a damaged
+# record is set aside until its user cancels it or an administrator abandons it.
 WAITS_FOR_ITS_REPAIR: tuple[type[Exception], ...] = (
     # The run's own record is damaged, or the audit store's write lock is held.
     AuditIntegrityError,

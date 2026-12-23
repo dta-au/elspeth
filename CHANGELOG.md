@@ -733,6 +733,10 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   other runs are recovered, and the log names the run and the error once
   (`run_recovery_candidate_failed`). A run whose payload folder is away waits
   for the folder, and a cancel that its user asked for takes effect then.
+- A web server goes on when it loses the session lease of a run that it is
+  recovering, and recovers that run in a later pass. Before, the server could
+  stop. If its recovery task ever ends by itself, the server now logs
+  `recovery_task_cancelled` and stops; before, it went on without recovery.
 - An interrupted run whose recorded release or latest checkpoint fails its
   checks is now reported once as a damaged run (`run_recovery_record_damaged`).
   Only its own session waits, and the run continues by itself when the record is

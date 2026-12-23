@@ -980,19 +980,46 @@ async def run_lease_owned_in_thread[T](lease: SessionOperationLease, work: Calla
     task that raised as a failure of this server's own, which ends the server.
     A failure of the work belongs to its run, so only the caller gets it.
 
+    A lease that is lost cancels its tasks. Nobody cancelled the caller then,
+    so it gets the loss as an ordinary failure of this run, or the failure of
+    the work when there is one already. A cancellation of the caller itself, as
+    at a server stop, goes on at once. The thread goes on in both cases; a
+    failure that no caller gets any more is logged.
+
     The work has a thread of its own, outside the bounded shared worker pool:
     it waits for Sessions and blob work on that pool.
     """
     failures: list[Exception] = []
+    caller_left = threading.Event()
+
+    def log_unread(failure: Exception) -> None:
+        slog.warning(
+            "run_work_failed_after_its_caller_left", work=name, session_id=lease.context.fence.session_id, exc_class=type(failure).__name__
+        )
 
     def keep_failure() -> T | None:
         try:
             return work()
         except Exception as failure:
             failures.append(failure)
+            if caller_left.is_set():
+                log_unread(failure)
             return None
 
-    value = await asyncio.shield(lease.create_task(asyncio.to_thread(keep_failure), name=name))
+    task = lease.create_task(asyncio.to_thread(keep_failure), name=name)
+    try:
+        value = await asyncio.shield(task)
+    except asyncio.CancelledError:
+        # Set before the list is read: a failure is found here or logged by its thread, never neither.
+        caller_left.set()
+        caller = asyncio.current_task()
+        if task.cancelled() and (caller is None or caller.cancelling() == 0):
+            if failures:
+                raise failures.pop() from None
+            lease.raise_if_lost()
+        if failures:
+            log_unread(failures.pop())
+        raise
     if failures:
         raise failures.pop()
     return cast(T, value)
