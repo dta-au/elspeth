@@ -359,7 +359,6 @@ def contracts(h):
                 annotate(s("_pending"), index(n("dict"), seq(n("int"), n("ExecutionAcquisitionObligation"))), ast.Dict(keys=[], values=[])),
                 annotate(s("_failures"), index(n("list"), n("BaseException")), list_()),
                 assign(s("_recovery_requested"), c(False)),
-                annotate(s("_given_up_sessions"), index(n("set"), n("UUID")), call("set")),
                 assign(s("_given_up_unreported"), c(0)),
                 annotate(s("_given_up_reported_at"), union(n("float"), c(None)), c(None)),
             ],
@@ -653,11 +652,6 @@ def contracts(h):
                                                 call(a(n("registry"), "_settle"), s("obligation"), a(n("ExecutionSettlement"), "RELEASED"))
                                             ),
                                             expr(call(a(n("registry"), "_retire_settled_if_complete"), s("obligation"))),
-                                        ],
-                                        [
-                                            expr(
-                                                call(a(a(n("registry"), "_given_up_sessions"), "discard"), a(s("obligation"), "session_id"))
-                                            )
                                         ],
                                     ),
                                 ],

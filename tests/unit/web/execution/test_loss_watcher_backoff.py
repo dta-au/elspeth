@@ -1,10 +1,12 @@
 """Loss watcher poll interval: capped backoff sequence and counter reset.
 
 ``ExecutionServiceImpl._signal_shutdown_on_operation_loss`` waits for lease
-loss with ``asyncio.wait_for(lease.wait_until_lost(), timeout=poll_seconds)``
-and polls the session DB each time that wait times out. These tests replace
-that one wait with a fake that records the requested timeout and times out
-immediately, so the exact interval sequence is observed without a wall clock:
+loss with ``asyncio.wait_for(lease.wait_until_lost(), timeout=...)`` and polls
+the session DB when the interval is over. A long interval is waited in steps
+of the healthy one, so that a close and the lease's loss are seen within one
+step. These tests replace that wait with a fake that records the requested
+timeout and times out immediately, and add the steps up between two polls, so
+the exact interval sequence is observed without a wall clock:
 
 * the interval doubles per consecutive transient failure and stops at
   ``_LOSS_WATCHER_MAX_BACKOFF_SECONDS``;
@@ -30,7 +32,7 @@ from sqlalchemy.exc import OperationalError
 from elspeth.contracts.coordination import StopCause
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.execution.progress import ProgressBroadcaster
-from elspeth.web.execution.service import ExecutionServiceImpl
+from elspeth.web.execution.service import _LOSS_WATCHER_POLL_SECONDS, ExecutionServiceImpl
 from elspeth.web.sessions.protocol import SessionServiceProtocol
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.helpers import execution_custody
@@ -48,7 +50,7 @@ CANCELLED: Outcome = "cancelled"
 
 # Hard stop for a watcher that never returns: the fake raises instead of
 # letting it spin, so a broken watcher fails promptly and deterministically.
-_MAX_WAITS = 2000
+_MAX_WAITS = 30_000
 
 
 @pytest.fixture
@@ -100,11 +102,12 @@ def _watch_and_record_poll_intervals(
     outcomes: list[Outcome],
     monkeypatch: pytest.MonkeyPatch,
 ) -> list[float]:
-    """Run the watcher over scripted poll outcomes; return every requested wait timeout."""
+    """Run the watcher over scripted poll outcomes; return the time it asked to wait before each poll."""
     run_id = uuid4()
     shutdown_event = threading.Event()
     service._shutdown_events[str(run_id)] = shutdown_event
     timeouts: list[float] = []
+    intervals: list[float] = []
     real_wait_for = asyncio.wait_for
 
     async def fake_wait_for(awaitable: Awaitable[Any], timeout: float | None) -> Any:
@@ -119,9 +122,12 @@ def _watch_and_record_poll_intervals(
         raise TimeoutError
 
     remaining = list(outcomes)
+    steps_before_poll: list[float] = []
 
     async def get_run(requested: UUID) -> SimpleNamespace:
         assert requested == run_id
+        intervals.append(sum(timeouts[len(steps_before_poll) :]))
+        steps_before_poll.extend(timeouts[len(steps_before_poll) :])
         outcome = remaining.pop(0)
         if outcome == "transient":
             raise OperationalError("SELECT runs", {}, Exception("database is locked"))
@@ -137,7 +143,9 @@ def _watch_and_record_poll_intervals(
     assert remaining == [], "the watcher returned before consuming every scripted poll"
     assert shutdown_event.is_set()
     assert service._stop_cause(str(run_id)) is StopCause.USER, "a stored cancel is its user's stop"
-    return timeouts
+    # No step is longer than the healthy interval: a close waits for no more than that.
+    assert max(timeouts) <= _LOSS_WATCHER_POLL_SECONDS
+    return intervals
 
 
 def test_a_lost_lease_stops_the_run_for_the_host_and_not_for_its_user(

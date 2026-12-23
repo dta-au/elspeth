@@ -22,7 +22,7 @@ from tests.helpers.tree_gate import iter_gate_files
 
 _ROOT = Path(__file__).resolve().parents[3]
 _WEB = _ROOT / "src" / "elspeth" / "web"
-_DB_RETRY_NAMES = frozenset({"OperationalError", "_LOSS_WATCHER_TRANSIENT_DB_ERRORS"})
+_DB_RETRY_NAMES = frozenset({"OperationalError", "_LOSS_WATCHER_TRANSIENT_DB_ERRORS", "_SCAN_STORE_ERRORS"})
 _ADMISSION_NAME = "WORKER_ADMISSION_REFUSED"
 
 _REVIEWED: dict[tuple[str, str], str] = {

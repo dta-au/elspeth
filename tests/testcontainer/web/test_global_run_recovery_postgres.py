@@ -5,19 +5,21 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Iterator
 from datetime import timedelta
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
 import structlog
-from sqlalchemy import Engine, update
+from sqlalchemy import Engine, select, update
 from tests.fixtures.identities import ensure_test_identity
 
-from elspeth.web.coordination.contracts import SessionOperationContext, SessionOperationKind
+from elspeth.web.coordination.contracts import SessionOperationContext, SessionOperationFenceLost, SessionOperationKind
 from elspeth.web.coordination.membership_authority import (
     RepositoryWebInstanceMembershipAuthority,
     WebInstanceIdentity,
     current_compatibility_key,
 )
+from elspeth.web.coordination.repository import OperationIdentity, SessionOperationConflictError
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import session_operation_fences_table, web_instances_table
 from elspeth.web.sessions.protocol import CompositionStateData, RunRecord
@@ -227,3 +229,174 @@ async def test_new_operation_acquisition_and_recovery_serialize_without_overwrit
     final = await second.cancel_all_orphaned_run_records(max_age_seconds=0, reason="recovered")
     assert _this_run(run, cancelled, final) == [run.id]
     assert (await second.get_run(run.id)).status == "cancelled"
+
+
+# ---- the first step of a recovery pass: a server's own run leases that ran out ----
+
+
+def _released_by_the_pass_of(service: SessionServiceImpl, **given: Any) -> int:
+    """The first step of ``service``'s recovery pass; by default nothing is held and no run has a worker in its process.
+
+    ``held`` is given here as the set that the process names when it is asked.
+    """
+    request: dict[str, Any] = {
+        "owner_instance_id": service.session_operation_owner_instance_id,
+        "held": frozenset(),
+        "live_run_ids": frozenset(),
+    }
+    request.update(given)
+    named = request["held"]
+    request["held"] = lambda: named
+    return service.session_operation_authority.release_ended_run_leases(**request)
+
+
+def _lease_row(engine: Engine, session_id: UUID) -> dict[str, Any]:
+    with engine.connect() as conn:
+        return dict(
+            conn.execute(select(session_operation_fences_table).where(session_operation_fences_table.c.session_id == str(session_id)))
+            .mappings()
+            .one()
+        )
+
+
+def _what_an_acquisition_meets(service: SessionServiceImpl, session_id: UUID, kind: SessionOperationKind) -> str:
+    try:
+        context = service.session_operation_authority.acquire(
+            session_id=session_id,
+            operation_kind=kind,
+            owner_instance_id=service.session_operation_owner_instance_id,
+            lease_seconds=service.session_operation_lease_seconds,
+        )
+    except SessionOperationConflictError as conflict:
+        return "refused: the run is being recovered" if conflict.run_is_being_recovered else "refused: active"
+    service.session_operation_authority.release(context)
+    return "served"
+
+
+async def _offered(service: SessionServiceImpl, run: RunRecord) -> bool:
+    return run.id in [record.id for record in await service.list_recoverable_run_records()]
+
+
+async def _settle(first_engine: Engine, first: SessionServiceImpl, second: SessionServiceImpl, run: RunRecord) -> None:
+    """Leave nothing to recover for the tests after this one; every write here may be repeated."""
+    _expire_fence(first_engine, run.session_id)
+    _expire_instance(first_engine, first.session_operation_owner_instance_id)
+    await second.cancel_all_orphaned_run_records(max_age_seconds=0, reason="recovered")
+
+
+@pytest.mark.asyncio
+async def test_a_servers_own_run_lease_that_ran_out_is_released_by_its_own_pass_and_the_run_is_then_offered(deployment) -> None:
+    """The server lives and its lease ran out unreleased: nothing may take the row over, so its own pass releases it.
+
+    Only the exact row, only when this process holds no obligation for it and
+    no worker for its run, and never by another server. After that the run is
+    an ordinary candidate, and what held the lease before writes nothing.
+    """
+    first_engine, _second_engine, first, second = deployment
+    _register_live_instance(first_engine, first.session_operation_owner_instance_id)
+    _register_live_instance(first_engine, second.session_operation_owner_instance_id)
+    run, context = await _create_running_run(first, first_engine)
+    try:
+        _expire_fence(first_engine, run.session_id)
+        left = _lease_row(first_engine, run.session_id)
+        seen: dict[str, Any] = {
+            "offered while the row is held": [await _offered(first, run), await _offered(second, run)],
+            "a start on either server": [
+                _what_an_acquisition_meets(service, run.session_id, SessionOperationKind.EXECUTE) for service in (first, second)
+            ],
+            "a turn": _what_an_acquisition_meets(first, run.session_id, SessionOperationKind.COMPOSE),
+            "released by the other server's pass": _released_by_the_pass_of(second),
+            "released while this process holds its obligation": _released_by_the_pass_of(
+                first, held=frozenset({OperationIdentity(context.fence.operation_id, context.fence.lease_token)})
+            ),
+            "released while its run has a worker here": _released_by_the_pass_of(first, live_run_ids=frozenset({str(run.id)})),
+        }
+        seen["the row is untouched so far"] = _lease_row(first_engine, run.session_id) == left
+        seen["released by its own pass"] = [_released_by_the_pass_of(first), _released_by_the_pass_of(first)]
+        freed = _lease_row(first_engine, run.session_id)
+        seen["the row released is the one left"] = freed["released_at"] is not None and {**freed, "released_at": None} == left
+        seen["offered afterwards"] = [await _offered(first, run), await _offered(second, run)]
+        with pytest.raises(SessionOperationFenceLost):
+            await first.update_run_status(run.id, "completed", session_operation_context=context)
+        seen["the run after a write under the old lease"] = (await first.get_run(run.id)).status
+
+        assert seen == {
+            "offered while the row is held": [False, False],
+            "a start on either server": ["refused: the run is being recovered", "refused: the run is being recovered"],
+            "a turn": "refused: the run is being recovered",
+            "released by the other server's pass": 0,
+            "released while this process holds its obligation": 0,
+            "released while its run has a worker here": 0,
+            "the row is untouched so far": True,
+            "released by its own pass": [1, 0],
+            "the row released is the one left": True,
+            "offered afterwards": [True, True],
+            "the run after a write under the old lease": "running",
+        }
+    finally:
+        await _settle(first_engine, first, second, run)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", [SessionOperationKind.COMPOSE, SessionOperationKind.ARCHIVE, SessionOperationKind.SESSION_FORK])
+async def test_an_own_lease_of_another_kind_that_ran_out_is_left_to_its_own_rules(deployment, kind: SessionOperationKind) -> None:
+    """A turn, an archive and a fork settle their own rows; the run recovery pass never releases one."""
+    first_engine, _second_engine, first, second = deployment
+    _register_live_instance(first_engine, first.session_operation_owner_instance_id)
+    run, context = await _create_running_run(first, first_engine)
+    try:
+        with first_engine.begin() as conn:
+            # The row as a lease of this kind leaves it: the same server, unreleased, run out.
+            conn.execute(
+                update(session_operation_fences_table)
+                .where(session_operation_fences_table.c.session_id == str(run.session_id))
+                .values(operation_kind=kind.value)
+            )
+        _expire_fence(first_engine, run.session_id)
+        left = _lease_row(first_engine, run.session_id)
+
+        assert _released_by_the_pass_of(first) == 0
+        assert _lease_row(first_engine, run.session_id) == left
+        assert _what_an_acquisition_meets(first, run.session_id, SessionOperationKind.EXECUTE) == "refused: active"
+    finally:
+        with first_engine.begin() as conn:
+            conn.execute(
+                update(session_operation_fences_table)
+                .where(session_operation_fences_table.c.session_id == str(run.session_id))
+                .values(operation_kind=context.operation_kind.value)
+            )
+        await _settle(first_engine, first, second, run)
+
+
+@pytest.mark.asyncio
+async def test_the_run_lease_of_an_earlier_process_with_the_same_instance_id_is_released_by_the_new_one(deployment) -> None:
+    """A pinned instance id comes back after a restart: the new process's membership makes the dead one's row a living server's.
+
+    No sweep is offered the run then, in this process or in any other, until
+    the new process's own pass has released the row.
+    """
+    first_engine, _second_engine, first, second = deployment
+    pinned = first.session_operation_owner_instance_id
+    _register_live_instance(first_engine, pinned)
+    run, _context = await _create_running_run(first, first_engine)
+    try:
+        # The process dies: its lease and its membership run out.
+        _expire_fence(first_engine, run.session_id)
+        _expire_instance(first_engine, pinned)
+        # A new process starts under the same id and joins the deployment.
+        restarted = SessionServiceImpl(
+            first_engine,
+            telemetry=build_sessions_telemetry(),
+            log=structlog.get_logger("test.pg-run-recovery-restarted"),
+            owner_instance_id=pinned,
+        )
+        _register_live_instance(first_engine, pinned)
+        offered_before = [await _offered(restarted, run), await _offered(second, run)]
+        released = _released_by_the_pass_of(restarted)
+        offered_after = [await _offered(restarted, run), await _offered(second, run)]
+
+        assert offered_before == [False, False]
+        assert released == 1
+        assert offered_after == [True, True]
+    finally:
+        await _settle(first_engine, first, second, run)

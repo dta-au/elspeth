@@ -6624,7 +6624,7 @@ _reserve_CANCEL_ROUTE_SHA256 = "d765fb0354e409b65dd6214f176c45b2015431ed11def9b3
 _reserve_CANCEL_CONSUMERS = {
     "src/elspeth/web/composer_watch_reads.py": "099b7e92f3617d5d9f39b479c1f21f229375e24e20208d294c822d7099cf6e3f",
     "src/elspeth/web/sessions/composer_turn.py": "e55e114c8686f3002d8f3dac3ad102e1dd0b302d3634392a2bb9418bfbda9555",
-    "src/elspeth/web/sessions/composer_async_worker.py": "e7e6619f54592696adae2e8916be8af13fab9a46ea1b6a274937494d973b66a8",
+    "src/elspeth/web/sessions/composer_async_worker.py": "776a6c8f9c218b31c335d4ff24cf5a4db7bb22de5eaebbf26458693bbf1e0380",
 }
 
 
@@ -10663,7 +10663,7 @@ def _reserve_exception_registration_effect(units, app_uses):
             for statement in registrar.body[1:]
         )
         or hashlib.sha256(stable_ast_dump(registrar).encode("utf-8")).hexdigest()
-        != "77b238f314fbd5afba205190eea47cc2697a2431a380ae55e5cb29c50dd53399"
+        != "bcf5036577e6e6a04e8126f56c08d18f601660dfcb217ae9f3ec56d8a7737bb9"
     ):
         return ["application exception registration has unreviewed source-visible effects"], None
     imports = [
@@ -11809,7 +11809,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/web/coordination/lifecycle.py",
             "SessionOperationLease",
-            "3725c13679cfa64f177438ed518ebce170a74c8a6455f2bf7061b8f0bc1476db",
+            "bffb14703fe58c65be8fd77825255a8885747f7e4e7a166f9975876ba8a9c052",
         ),
         (
             "src/elspeth/web/coordination/lifecycle.py",
@@ -11824,7 +11824,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/web/coordination/repository.py",
             "_SessionOperationAuthorityRepository",
-            "d490754766a2b2137038f56abb91a384c1667f79f0b9b62e2d8b3e099f770b9d",
+            "357c5f9dcc3421728d672af918cb1417ede26724e841316dc4267cc1a0ded6e2",
         ),
         (
             "src/elspeth/web/coordination/repository.py",
@@ -11900,7 +11900,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
                 ("pre_effect_guard", "session_operation_lease.guard_running_pipeline"),
                 (
                     "check_coordination_latch",
-                    "lambda: self._check_run_goes_on_here(bridged_run, session_operation_lease.guard_running_pipeline, "
+                    "partial(self._check_run_goes_on_here, bridged_run, session_operation_lease.guard_running_pipeline, "
                     "landscape_db, shutdown_event)",
                 ),
             )

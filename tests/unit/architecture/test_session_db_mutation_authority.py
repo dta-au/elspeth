@@ -3957,7 +3957,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="_SessionOperationAuthorityRepository._advance_exclusive_fence_on_connection",
         table="session_operation_fences",
         operation="update",
-        fingerprint="f5e25867d217c4c3",
+        fingerprint="cad952a9527df6c0",
         ordinal=1,
         authority="SessionOperationAuthority",
         connection_escape=False,
@@ -4088,6 +4088,19 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         table="session_operation_fences",
         operation="update",
         fingerprint="5d0580cd991d5963",
+        ordinal=1,
+        authority="SessionOperationAuthority",
+        connection_escape=False,
+    ),
+    # The first step of a recovery pass: the release of one run's lease row
+    # of this server that has run out, compared by operation, token and epoch
+    # under its session's lock.
+    WriterIdentity(
+        path="src/elspeth/web/coordination/repository.py",
+        symbol="_SessionOperationAuthorityRepository.release_ended_run_leases",
+        table="session_operation_fences",
+        operation="update",
+        fingerprint="54b0f40f7b1923ca",
         ordinal=1,
         authority="SessionOperationAuthority",
         connection_escape=False,
@@ -5541,6 +5554,19 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         table="<sessions-write-connection>",
         operation="write_connection",
         fingerprint="f98bc6d74193a045",
+        ordinal=1,
+        authority="SessionOperationAuthority",
+        connection_escape=False,
+    ),
+    # One select of this server's unreleased run lease rows on a connection
+    # of its own, closed before the first session lock is taken; it writes
+    # nothing.
+    WriterIdentity(
+        path="src/elspeth/web/coordination/repository.py",
+        symbol="_SessionOperationAuthorityRepository.release_ended_run_leases",
+        table="<sessions-write-connection>",
+        operation="write_connection",
+        fingerprint="a2de472414bc9db6",
         ordinal=1,
         authority="SessionOperationAuthority",
         connection_escape=False,

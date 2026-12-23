@@ -19,11 +19,13 @@ from typing import TYPE_CHECKING, Any, Literal, Never, cast, final
 from uuid import UUID
 
 import structlog
+from sqlalchemy import Engine
 from sqlalchemy.exc import DBAPIError, DisconnectionError, InterfaceError, OperationalError, SQLAlchemyError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from elspeth.contracts import errors as contract_errors
 from elspeth.contracts.errors import ComposerOwnedSettlementFailure
+from elspeth.core.payload_ledger.arbitration import transient_reason
 from elspeth.web.async_workers import (
     WORKER_ADMISSION_REFUSED,
     _raise_lifecycle_originals,
@@ -48,7 +50,7 @@ from elspeth.web.coordination.contracts import (
     SessionOperationTerminalOutcomeUnknown,
 )
 from elspeth.web.coordination.upkeep_engine import lease_upkeep_authority
-from elspeth.web.execution_lease_cleanup import ExecutionAcquisitionObligation
+from elspeth.web.execution_lease_cleanup import ExecutionAcquisitionObligation, ExecutionLeaseReleaseRegistry
 from elspeth.web.required_executor import RequiredGenerationUnavailable
 from elspeth.web.required_sql_outcomes import RequiredSQLFinishOnce, RequiredSQLRaised
 from elspeth.web.required_work import RequiredWorkCoordinator, RequiredWorkSource, RequiredWorkTicket
@@ -171,6 +173,24 @@ def leaves_the_lease_unproved(error: BaseException) -> bool:
     Every ``OperationalError`` counts, a full disk or a missing table included: whoever tries one again bounds it by the lease's length.
     """
     return isinstance(error, _UNANSWERED_STATEMENT_ERRORS) or (isinstance(error, DBAPIError) and error.connection_invalidated)
+
+
+def store_gave_no_answer(error: BaseException, engine: Engine) -> bool:
+    """Whether a failed sessions-store statement got no answer at all, by the driver's own result code.
+
+    Narrower than :func:`leaves_the_lease_unproved`, for a caller whose tries no
+    lease bounds: a store that is busy, unreachable or gone for a while gives no
+    answer, and a caller may wait for it as long as it takes. A missing table,
+    a read-only or full store and a damaged file are answers. The codes are
+    those the audit store's writers already wait on, read in the one place that
+    names them; its statement limit is no part of this store.
+    """
+    if isinstance(error, (PoolTimeoutError, DisconnectionError, WORKER_ADMISSION_REFUSED)):
+        return True
+    if not isinstance(error, DBAPIError):
+        return False
+    reason = transient_reason(error, engine)
+    return reason is not None and reason != "statement_timeout"
 
 
 def _has_required_lifecycle_failure(error: BaseException) -> bool:
@@ -424,26 +444,85 @@ def _settle_unmade_release_as_failed(obligation: ExecutionAcquisitionObligation,
             obligation.registry.record_failure(failure)
 
 
-async def _the_store_can_be_read(obligation: ExecutionAcquisitionObligation, cancellations: list[asyncio.CancelledError]) -> bool:
+async def release_ended_run_leases(
+    registry: ExecutionLeaseReleaseRegistry,
+    authority: SessionOperationAuthority,
+    *,
+    owner_instance_id: str,
+    live_run_ids: frozenset[str],
+) -> int:
+    """The first step of every run recovery pass: release this server's run leases that have run out and that nothing here holds.
+
+    A run's lease that ran out before its release was answered stays in the
+    store as this server's, and no other operation may take over a row of a
+    server that lives. Nothing in this process holds such a row once its
+    obligation has been settled and its worker has ended, so the pass
+    releases it, and what the row was in the way of goes on by the ordinary
+    rules: a run that was not closed is a candidate of this same pass, and
+    the next start in the session is served. The rows of an earlier process
+    that had the same instance id are released the same way.
+
+    A store that gives no answer ends the pass as it ends any other pass; the
+    next one tries again.
+    """
+    from elspeth.web.coordination.repository import _SessionOperationAuthorityRepository
+
+    if type(registry) is not ExecutionLeaseReleaseRegistry or not isinstance(authority, _SessionOperationAuthorityRepository):
+        raise contract_errors.AuditIntegrityError("ended run leases lack the application's own registry and authority")
+    released = await run_sync_in_worker(
+        authority.release_ended_run_leases,
+        owner_instance_id=owner_instance_id,
+        held=registry.open_operations,
+        live_run_ids=live_run_ids,
+    )
+    if released:
+        slog.warning(
+            "session_operation.ended_run_leases_released",
+            operation_kind=SessionOperationKind.EXECUTE.value,
+            count=released,
+        )
+    return released
+
+
+@dataclass(frozen=True, slots=True)
+class _StoreLook:
+    """What one look at the session store came to."""
+
+    # The read returned: the store works, and whatever a lease statement met hits that lease alone.
+    answered: bool
+    # The class name of what the read ended with when it got no answer either; None when it was
+    # answered, was not made, or ended in another way.
+    unanswered_by: str | None = None
+
+
+_LOOK_ANSWERED = _StoreLook(answered=True)
+_LOOK_DECIDES_NOTHING = _StoreLook(answered=False)
+
+
+async def _look_at_the_store(obligation: ExecutionAcquisitionObligation, cancellations: list[asyncio.CancelledError]) -> _StoreLook:
     """One look at the session store, after a run's own lease statement ended without a usable answer.
 
     It decides whether only that lease is given up or the failure is recorded: the
     class or text of the statement's error never decides that alone. The look
     is a plain read of the session's lease row on a lease-upkeep worker, which
-    has connections of its own and waits for no writer. ``True`` only when that
-    read returned. A stopping server does not look.
+    has connections of its own and waits for no writer. It is answered only
+    when that read returned, and unanswered when the store gave the read no
+    answer either. A stopping server does not look.
     """
     registry = obligation.registry
     if registry.recovery.instance_draining.is_set():
-        return False
+        return _LOOK_DECIDES_NOTHING
     authority = obligation.authority
     reader = authority.lease_upkeep_authority if authority.lease_upkeep_authority is not None else authority
     try:
-        holder = await run_lease_upkeep_in_worker(reader.unreleased_holder, obligation.session_id)
+        await run_lease_upkeep_in_worker(reader.unreleased_holder, obligation.session_id)
     except asyncio.CancelledError as cancellation:
         _retain_cancellation(cancellations, cancellation)
-        return False
+        return _LOOK_DECIDES_NOTHING
     except (SQLAlchemyError, WORKER_ADMISSION_REFUSED, RequiredGenerationUnavailable) as unanswered:
+        if leaves_the_lease_unproved(unanswered):
+            return _StoreLook(answered=False, unanswered_by=type(unanswered).__name__)
+        # The read was answered, and the answer is no row to read from.
         # exc_info is deliberately omitted: SQLAlchemy cause chains carry the
         # database URL.
         slog.warning(
@@ -451,24 +530,45 @@ async def _the_store_can_be_read(obligation: ExecutionAcquisitionObligation, can
             operation_kind=SessionOperationKind.EXECUTE.value,
             exc_class=type(unanswered).__name__,
         )
-        return False
+        return _LOOK_DECIDES_NOTHING
     except Exception as own_fault:
         # Not the store's answer: a fault of this process, recorded like any other.
         registry.record_failure(own_fault)
+        return _LOOK_DECIDES_NOTHING
+    return _LOOK_ANSWERED
+
+
+def _only_this_lease_is_given_up(look: _StoreLook, errors: Iterable[BaseException]) -> bool:
+    """Whether a lease whose own statements ended with ``errors`` is given up by itself, after the look at the store.
+
+    A store that answered the look works: whatever its statements met hits this
+    lease alone. A store that answers neither the statements nor the look is
+    away, and an outage decides nothing: the lease runs out by itself, the
+    server goes on, and the next recovery pass releases the row if it is
+    still this lease's (:func:`release_ended_run_leases`). A statement that
+    was answered beside a look that was not stays a failure: nothing says
+    that only this lease is hit.
+    """
+    if look.answered:
+        return True
+    if look.unanswered_by is None:
         return False
-    context = obligation.context
-    ours = (
-        (obligation.identity.operation_id, obligation.identity.lease_token)
-        if context is None
-        else (context.fence.operation_id, context.fence.lease_token)
+    if all(
+        leaves_the_lease_unproved(error) or (isinstance(error, SessionOperationFenceLost) and error.reason in _GONE_LEASE_REASONS)
+        for error in errors
+    ):
+        return True
+    slog.warning(
+        "session_operation.store_look_unanswered",
+        operation_kind=SessionOperationKind.EXECUTE.value,
+        exc_class=look.unanswered_by,
     )
-    if holder is not None and (holder.operation_id, holder.lease_token) == ours and not authority.expired_lease_frees_the_session:
-        # The row is still this server's and only this server's end frees it.
-        registry.note_given_up_session(obligation.session_id)
-    return True
+    return False
 
 
-def _report_given_up(obligation: ExecutionAcquisitionObligation, *, at: Literal["start", "close"], error: BaseException) -> None:
+def _report_given_up(
+    obligation: ExecutionAcquisitionObligation, *, at: Literal["start", "close"], error: BaseException, look: _StoreLook
+) -> None:
     unreported = obligation.registry.take_given_up_report(time.monotonic(), every_seconds=_GIVEN_UP_REPORT_SECONDS)
     if unreported:
         # exc_info is deliberately omitted: SQLAlchemy cause chains carry the
@@ -478,7 +578,12 @@ def _report_given_up(obligation: ExecutionAcquisitionObligation, *, at: Literal[
             at=at,
             exc_class=type(error).__name__,
             given_up_since_last_report=unreported,
-            operator_action="check the session store: it can be read, but a run's lease statement got no usable answer",
+            look="answered" if look.answered else "unanswered",
+            operator_action=(
+                "check the session store: it can be read, but a run's lease statement got no usable answer"
+                if look.answered
+                else "check the session store: neither a run's lease statement nor a read of its lease row got an answer"
+            ),
         )
 
 
@@ -831,14 +936,13 @@ class SessionOperationLease:
             if acquisition.decision_pending:
                 # The statement ended with an error of its own. One look at the
                 # store says whether only this start is given up.
-                given_up = (
-                    outcome.error is acquisition.statement_error
-                    and not cancellations
-                    and await _the_store_can_be_read(obligation, cancellations)
-                )
+                look = _LOOK_DECIDES_NOTHING
+                if outcome.error is acquisition.statement_error and not cancellations:
+                    look = await _look_at_the_store(obligation, cancellations)
+                given_up = _only_this_lease_is_given_up(look, (outcome.error,))
                 obligation.registry.settle_start(obligation, given_up=given_up)
                 if given_up:
-                    _report_given_up(obligation, at="start", error=outcome.error)
+                    _report_given_up(obligation, at="start", error=outcome.error, look=look)
             _raise_lifecycle_originals(cancellations, [outcome.error])
             raise contract_errors.AuditIntegrityError("Raised EXECUTE outcome escaped original projection")
         context = outcome.value
@@ -1665,20 +1769,20 @@ class SessionOperationLease:
                 error.reason for error in decided if isinstance(error, SessionOperationFenceLost) and error.reason in _GONE_LEASE_REASONS
             ]
             gone = decidable_alone and len(gone_reasons) == len(decided)
-            given_up = gone or (decidable_alone and await _the_store_can_be_read(obligation, cancellations))
+            look = _LOOK_DECIDES_NOTHING
+            if decidable_alone and not gone:
+                look = await _look_at_the_store(obligation, cancellations)
+            given_up = gone or _only_this_lease_is_given_up(look, decided)
             if release_unmade:
                 obligation.registry.settle_close(obligation, given_up=given_up)
             if gone:
-                if FenceLossReason.LEASE_EXPIRED in gone_reasons and not obligation.authority.expired_lease_frees_the_session:
-                    # The row is still this lease's, and only this server's end frees it.
-                    obligation.registry.note_given_up_session(obligation.session_id)
                 slog.warning(
                     "session_operation.execution_lease_gone_at_close",
                     operation_kind=SessionOperationKind.EXECUTE.value,
                     reasons=sorted({reason.value for reason in gone_reasons}),
                 )
             elif given_up:
-                _report_given_up(obligation, at="close", error=decided[0])
+                _report_given_up(obligation, at="close", error=decided[0], look=look)
             else:
                 for error in (*undecidable, *decided):
                     if all(error is not earlier for earlier in failures):

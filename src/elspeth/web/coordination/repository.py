@@ -356,10 +356,16 @@ class CanonicalExecutionReleaseLoss(SessionOperationFenceLost):
 
 
 class SessionOperationConflictError(RuntimeError):
-    """A live holder, or an owner that is not provably expired, blocks claim."""
+    """A live holder, or an owner that is not provably expired, blocks claim.
 
-    def __init__(self) -> None:
+    ``run_is_being_recovered`` says that the row in the way is a run's lease that
+    has run out while the server that holds it lives: that server's next
+    recovery pass releases it.
+    """
+
+    def __init__(self, *, run_is_being_recovered: bool = False) -> None:
         super().__init__("session operation is already active")
+        self.run_is_being_recovered = run_is_being_recovered
 
 
 class SessionDerivedCustodyError(RuntimeError):
@@ -5257,11 +5263,6 @@ class _SessionOperationAuthorityRepository:
         """
         return self._lease_upkeep_authority
 
-    @property
-    def expired_lease_frees_the_session(self) -> bool:
-        """Whether a lease that ran out can be taken over without the end of the server that held it."""
-        return False
-
     def _locked_transaction(self, session_id: str) -> AbstractContextManager[Connection]:
         """The dialect's same-session locked transaction (process + transaction lock).
 
@@ -5459,6 +5460,89 @@ class _SessionOperationAuthorityRepository:
                 identity=identity,
             )
 
+    def release_ended_run_leases(
+        self,
+        *,
+        owner_instance_id: str,
+        held: Callable[[], frozenset[OperationIdentity]],
+        live_run_ids: frozenset[str],
+    ) -> int:
+        """Release every run's lease of this server that has run out and that nothing in this process holds any more.
+
+        The recovery pass calls this first. Such a row is left by a lease that
+        ran out before its release was answered, and by an earlier process
+        that had the same instance id. ``held`` names the leases this process
+        has an open obligation for, and ``live_run_ids`` the runs whose worker
+        still lives here: neither is released. ``held`` is asked after the
+        rows have been read: an obligation is opened before its row is
+        written, so a lease taken while this step runs is named too.
+
+        Each release is of the exact row (operation, token and epoch) of this
+        owner and of kind ``EXECUTE``, unreleased and past its deadline in
+        database time, under the session's lock. A row that anything has
+        taken or released since it was found is left as it is; no other kind
+        and no other server's row is touched. Returns how many were released.
+        """
+        _validate_owner(owner_instance_id)
+        if type(live_run_ids) is not frozenset or any(type(run_id) is not str for run_id in live_run_ids):
+            raise TypeError("live_run_ids must be a frozenset of exact strings")
+        fences = session_operation_fences_table
+        with self._engine.connect() as conn:
+            found = conn.execute(
+                select(fences.c.session_id, fences.c.operation_id, fences.c.lease_token).where(
+                    fences.c.owner_instance_id == owner_instance_id,
+                    fences.c.operation_kind == SessionOperationKind.EXECUTE.value,
+                    fences.c.released_at.is_(None),
+                )
+            ).all()
+        held_now = held()
+        if type(held_now) is not frozenset or any(type(identity) is not OperationIdentity for identity in held_now):
+            raise TypeError("held must name a frozenset of OperationIdentity")
+        released = 0
+        for candidate in found:
+            if OperationIdentity(candidate.operation_id, candidate.lease_token) in held_now:
+                continue
+            with self._locked_transaction(candidate.session_id) as conn:
+                row = self._select_fence(conn, session_id=candidate.session_id)
+                database_now = sessions_database_now(conn)
+                if (
+                    row is None
+                    or row.released_at is not None
+                    or row.operation_id != candidate.operation_id
+                    or row.lease_token != candidate.lease_token
+                    or row.owner_instance_id != owner_instance_id
+                    or row.operation_kind != SessionOperationKind.EXECUTE.value
+                    or _ensure_utc(row.lease_expires_at) > database_now
+                ):
+                    continue
+                if (
+                    live_run_ids
+                    and conn.execute(
+                        select(runs_table.c.id)
+                        .where(runs_table.c.session_id == candidate.session_id, runs_table.c.id.in_(sorted(live_run_ids)))
+                        .limit(1)
+                    ).first()
+                    is not None
+                ):
+                    continue
+                result = conn.execute(
+                    update(fences)
+                    .where(
+                        fences.c.session_id == candidate.session_id,
+                        fences.c.operation_id == row.operation_id,
+                        fences.c.lease_token == row.lease_token,
+                        fences.c.operation_epoch == row.operation_epoch,
+                        fences.c.operation_kind == SessionOperationKind.EXECUTE.value,
+                        fences.c.owner_instance_id == owner_instance_id,
+                        fences.c.released_at.is_(None),
+                    )
+                    .values(released_at=database_now)
+                )
+                if result.rowcount != 1:
+                    raise AuditIntegrityError("an ended run lease changed under its session lock")
+                released += 1
+        return released
+
     def unreleased_holder(self, session_id: UUID) -> OperationIdentity | None:
         """Read which operation holds this session's lease row unreleased; ``None`` when none does.
 
@@ -5543,7 +5627,7 @@ class _SessionOperationAuthorityRepository:
                 owner_instance_id=row.owner_instance_id,
                 database_now=database_now,
             ):
-                raise SessionOperationConflictError
+                raise SessionOperationConflictError(run_is_being_recovered=row.operation_kind == SessionOperationKind.EXECUTE.value)
 
         operation_id = identity.operation_id if identity is not None else _new_operation_id()
         lease_token = identity.lease_token if identity is not None else _new_lease_token(owner_instance_id=owner_instance_id)

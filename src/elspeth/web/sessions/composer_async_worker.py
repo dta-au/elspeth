@@ -15,7 +15,8 @@ from functools import partial
 from uuid import UUID
 
 import structlog
-from sqlalchemy.exc import OperationalError, SQLAlchemyError
+from sqlalchemy.exc import DisconnectionError, InterfaceError, OperationalError, SQLAlchemyError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from starlette.applications import Starlette
 
 from elspeth.contracts.errors import AuditIntegrityError, ComposerOwnedSettlementFailure
@@ -31,7 +32,7 @@ from elspeth.web.composer.private_diagnostic_facts import capture_failure_facts,
 from elspeth.web.composer_watch_reads import ComposerOperationWatchReader
 from elspeth.web.coordination.composer_operation_authority import ComposerAsyncOperationAuthority
 from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
-from elspeth.web.coordination.lifecycle import SessionOperationLease
+from elspeth.web.coordination.lifecycle import SessionOperationLease, store_gave_no_answer
 from elspeth.web.coordination.repository import SessionOperationConflictError
 from elspeth.web.process_recovery import ProcessRecovery
 from elspeth.web.required_executor import RequiredGenerationUnavailable
@@ -100,6 +101,14 @@ _UNSETTLED_OWNERS_RETAINED = 1_024
 # any other error, or on an OperationalError inside a reap's session lease or its
 # own-lapsed settlement, the loop ends and the process is restarted.
 _POLL_MAX_CONSECUTIVE_TRANSIENT_FAILURES = 5
+# The classes a scan's statement can fail with when the store gives it no answer.
+# Which of them got none is read from the driver's code, not from the class. A
+# custody-free one that got none is waited out and is not one of the five; inside
+# a reap's custody each of them ends the loop, as an OperationalError always did.
+_SCAN_STORE_ERRORS: tuple[type[Exception], ...] = (OperationalError, InterfaceError, PoolTimeoutError, DisconnectionError)
+# While the store gives no answer, the loud line comes with the first such scan
+# and then at most this often.
+_POLL_UNANSWERED_REPORT_SECONDS = 60.0
 # A probe Task sleeps this long, repeatedly; waking this much later than asked
 # means some callback held the event loop, and is logged.
 _EVENT_LOOP_PROBE_SECONDS = 0.5
@@ -387,6 +396,8 @@ class ComposerAsyncWorker:
         # Logging only; it holds no custody and ends with this loop.
         probe = asyncio.create_task(_probe_event_loop_lag(), name="composer-event-loop-probe")
         consecutive_failures = 0
+        unanswered_scans = 0
+        unanswered_reported_at: float | None = None
         try:
             while not self._stopping and not self._instance_draining.is_set():
                 self._wake.clear()
@@ -406,7 +417,7 @@ class ComposerAsyncWorker:
                         exc_class=type(exc).__name__,
                         consecutive_failures=consecutive_failures,
                     )
-                except OperationalError as exc:
+                except _SCAN_STORE_ERRORS as exc:
                     # Only custody-free statements reach here: each is its own
                     # transaction and holds no lease or fence when it raises
                     # (a reap's session lease and its own-lapsed settlement
@@ -417,6 +428,23 @@ class ComposerAsyncWorker:
                     # new token once their claim lease lapses. exc_info is
                     # deliberately omitted: SQLAlchemy cause chains carry the
                     # database URL.
+                    if store_gave_no_answer(exc, self._app.state.session_engine):
+                        # The store is away, and nothing is held: the scan is made
+                        # again after its interval for as long as that lasts. It
+                        # neither counts towards the bound nor starts the count again.
+                        unanswered_scans += 1
+                        reported_now = time.monotonic()
+                        if unanswered_reported_at is None or reported_now - unanswered_reported_at >= _POLL_UNANSWERED_REPORT_SECONDS:
+                            unanswered_reported_at = reported_now
+                            slog.error(
+                                "composer_operation.worker_poll_unanswered",
+                                exc_class=type(exc).__name__,
+                                unanswered_scans=unanswered_scans,
+                            )
+                        await asyncio.sleep(self._scan_interval)
+                        continue
+                    if not isinstance(exc, OperationalError):
+                        raise
                     consecutive_failures += 1
                     if consecutive_failures >= _POLL_MAX_CONSECUTIVE_TRANSIENT_FAILURES:
                         slog.error(
@@ -432,6 +460,11 @@ class ComposerAsyncWorker:
                     )
                 else:
                     consecutive_failures = 0
+                if unanswered_scans and not found_no_worker:
+                    # The store answered this scan, with rows or with a fault of its own.
+                    slog.info("composer_operation.worker_poll_answers_again", unanswered_scans=unanswered_scans)
+                    unanswered_scans = 0
+                    unanswered_reported_at = None
                 if consecutive_failures or found_no_worker:
                     # A failed scan waits its whole interval: new submissions
                     # set the wake, which must not spend the bound in a burst.
@@ -1628,7 +1661,7 @@ class ComposerAsyncWorker:
                         )
                     )
                 count += 1
-            except OperationalError as exc:
+            except _SCAN_STORE_ERRORS as exc:
                 # Acquire, settle or release may have committed: the fence's
                 # custody is unknown, so this is never a transient poll error.
                 raise ComposerReapCustodyUnknown("Reap session lease outcome is unknown") from exc
@@ -1647,7 +1680,7 @@ class ComposerAsyncWorker:
                         )
                     except ComposerOperationFenceLost:
                         pass
-                    except OperationalError as exc:
+                    except _SCAN_STORE_ERRORS as exc:
                         # The settlement's custody outcome is unknown: end the worker.
                         raise ComposerReapCustodyUnknown("Reap settlement outcome is unknown") from exc
                     else:
