@@ -22,7 +22,7 @@ from elspeth.contracts.audit import Checkpoint
 from elspeth.contracts.checkpoint import ResumePoint
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipLost
 from elspeth.contracts.enums import RunMode, RunStatus
-from elspeth.contracts.errors import AuditIntegrityError, RunLeadershipLostError
+from elspeth.contracts.errors import AuditIntegrityError, RunLeadershipLostError, RunWorkerEvictedError
 from elspeth.contracts.events import RunStarted
 from elspeth.contracts.hashing import CANONICAL_VERSION
 from elspeth.contracts.payload_admission import AuditOnlyAdmission, PayloadAdmissionError, RunPayloadAdmission, SealedAttempt
@@ -695,17 +695,25 @@ def test_a_last_beat_that_waits_for_the_database_ends_neither_the_start_nor_the_
     assert factory.run_coordination.seat_holder(run_id=_RUN) is None
 
 
-def test_a_start_that_lost_its_seat_takes_over_no_further_payload(db: LandscapeDB, tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("lost_after", "ending"),
+    # A next page is refused by the fence. After the last page only the heartbeat has seen the loss.
+    [(1, RunLeadershipLostError), (2, RunWorkerEvictedError)],
+    ids=["first-page", "last-page"],
+)
+def test_a_start_that_lost_its_seat_takes_over_no_further_payload(
+    db: LandscapeDB, tmp_path: Path, lost_after: int, ending: type[Exception]
+) -> None:
     context = RunPayloadContext.stage(db, root=tmp_path / "payload", run_id=_RUN)
-    pages = 3
-    for number in range(pages * RunPayloadPolicy().max_members):
+    # A page of four and one of eight.
+    for number in range(12):
         context.store.store_as(f"input {number}".encode(), field_name=f"input_{number}", critical=True)
     acquire, acquired = LedgerStore.acquire_many, []
 
-    def lose_the_seat_after_one_page(store: LedgerStore, **request: Any) -> SealedAttempt:
+    def lose_the_seat(store: LedgerStore, **request: Any) -> SealedAttempt:
         sealed = acquire(store, **request)
         acquired.append(sealed)
-        if len(acquired) == 1:
+        if len(acquired) == lost_after:
             with db.write_connection() as conn:
                 conn.execute(run_coordination_table.update().values(leader_heartbeat_expires_at=datetime(2020, 1, 1, tzinfo=UTC)))
             make_factory(db).run_coordination.acquire_run_leadership(
@@ -714,7 +722,7 @@ def test_a_start_that_lost_its_seat_takes_over_no_further_payload(db: LandscapeD
         return sealed
 
     config, _ = _pipeline()
-    with patch.object(LedgerStore, "acquire_many", lose_the_seat_after_one_page), pytest.raises(RunLeadershipLostError):
+    with patch.object(LedgerStore, "acquire_many", lose_the_seat), pytest.raises(ending):
         Orchestrator(db)._initialize_database_phase(
             config,
             context.store,
@@ -723,7 +731,7 @@ def test_a_start_that_lost_its_seat_takes_over_no_further_payload(db: LandscapeD
             openrouter_catalog_sha256="b" * 64,
             openrouter_catalog_source="bundled",
         )
-    assert len(acquired) == 1
+    assert len(acquired) == lost_after
     assert _beating() == []
     leader = make_factory(db).run_coordination.seat_holder(run_id=_RUN)
     assert leader is not None and leader.leader_worker_id == "successor"

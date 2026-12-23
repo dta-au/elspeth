@@ -19,6 +19,7 @@ from elspeth.contracts import ReproducibilityGrade as Grade
 from elspeth.contracts import RunStatus
 from elspeth.contracts.payload_admission import SealedAttempt
 from elspeth.contracts.payload_identity import PayloadAttemptError, PayloadAuthorityError, PayloadBinding, PayloadLedgerError, UsePin
+from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.payload_store import IntegrityError
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import payload_acquisition_quarantines_table as quarantine_links
@@ -27,11 +28,12 @@ from elspeth.core.landscape.schema import payload_claims_table as claims
 from elspeth.core.landscape.schema import payload_digests_table as digests
 from elspeth.core.landscape.schema import payload_manifest_members_table as manifest
 from elspeth.core.payload_ledger import cleanup, files
+from elspeth.core.payload_ledger.admission import renew_preparation_on
 from elspeth.core.payload_ledger.arbitration import LockMode, arbitrate
 from elspeth.core.payload_ledger.authority import PREPARATION_RELEASED
 from elspeth.core.payload_ledger.runtime import RunPayloadContext, RunPayloadStore
 from tests.fixtures.landscape import make_factory
-from tests.unit.core.payload_ledger.test_adoption_time import _begin, _clean, _Clock, _completed, clock, ledger_db
+from tests.unit.core.payload_ledger.test_adoption_time import _begin, _clean, _clean_one, _Clock, _completed, clock, ledger_db
 from tests.unit.core.payload_ledger.test_arbitration import limits
 from tests.unit.core.payload_ledger.test_attempts import _quarantine
 from tests.unit.core.payload_ledger.test_executor import _cutoff, _pass
@@ -304,6 +306,41 @@ class ReadPageCases:
         # A read answers for what was read. The check of the whole seal above found the other member.
         assert ledger.read_held(seal, sound) is not None
         ledger.check_reads({sound: seal})
+
+    def test_a_repeated_activation_checks_the_seals_it_kept(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        adopted, _ = _adopted(ledger_db, tmp_path, payloads=12)
+        token = promoted(adopted)
+        active = adopted.activate(token=token)
+        assert adopted.activate(token=token)._receipts.by_digest == active._receipts.by_digest
+        _drop_triggers(ledger_db, claims)
+        seal = max(active._receipts.by_digest.values(), key=lambda candidate: len(candidate.members))
+        with ledger_db.write_connection() as conn:
+            _damage(conn, active.binding, seal, seal.members[-1].sha256, "claim")
+        with pytest.raises(PayloadAttemptError, match="No matching live payload seal"):
+            adopted.activate(token=token)
+
+    def test_only_a_takeover_may_name_more_than_four_payloads(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        adopted, pin = _adopted(ledger_db, tmp_path, payloads=12)
+        ledger, policy = adopted.store._ledger, RunPayloadPolicy()
+        assert (policy.max_members, policy.adopt_members) == (4, 50)
+        contents = tuple(f"new payload {number}".encode() for number in range(5))
+        assert len(ledger.acquire_many(supplied=contents[:4], adopt=(), deadline=policy.deadline()).members) == 4
+        with pytest.raises(PayloadAttemptError, match="nonempty bounded payload acquisition"):
+            ledger.acquire_many(supplied=contents, adopt=(), deadline=policy.deadline())
+        taken = tuple(member.sha256 for member in pin.members[:5])
+        assert len(ledger.acquire_many(supplied=(), adopt=taken, deadline=policy.adoption_deadline(5)).members) == 5
+
+    def test_a_preparation_goes_on_only_with_its_pin(self, ledger_db: LandscapeDB, tmp_path: Path, clock: _Clock) -> None:
+        """The source still has its payloads and the reservation still stands. Only the pin has ended."""
+        adopted, _ = _adopted(ledger_db, tmp_path, payloads=8)
+        admission = adopted.admission
+        with ledger_db.write_connection() as conn:
+            renew_preparation_on(conn, admission)
+        clock.ahead += timedelta(minutes=6)
+        assert _clean_one(ledger_db, adopted, clock, "pin") == 1
+        with ledger_db.write_connection() as conn, pytest.raises(PayloadLedgerError) as refused:
+            renew_preparation_on(conn, admission)
+        assert str(refused.value) == PREPARATION_RELEASED
 
     def test_a_failed_page_leaves_the_next_read_with_its_own_check(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         adopted, pin = _adopted(ledger_db, tmp_path)
