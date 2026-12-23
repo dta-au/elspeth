@@ -52,8 +52,9 @@ from tests.unit.web.composer.test_private_evidence_persistence import _private_r
 from tests.unit.web.composer.test_prompt_patch_reviews import _amended_approved_state
 from tests.unit.web.composer.test_tools import _stage1_valid_preview_state
 from tests.unit.web.composer.tool_dictionary.case_groups import INPUTS as _INPUTS
+from tests.unit.web.composer.tool_dictionary.case_groups import VARIANTS
 from tests.unit.web.composer.tool_dictionary.facts import surface_facts
-from tests.unit.web.composer.tool_dictionary.metadata_cases import EDITS, REFUSALS
+from tests.unit.web.composer.tool_dictionary.metadata_cases import EDITS, REFUSALS, UNCONFORMING
 from tests.unit.web.composer.tool_dictionary.observations import (
     EvidenceObservation,
     FrameBoundary,
@@ -77,6 +78,7 @@ _REPAIR = {
 }
 
 
+_EDITS = {**EDITS, **UNCONFORMING}
 _READS = ("read", "repeat")
 _REFUSED = ("extra", "array", "unmarked", "false-marker", "text-marker", "marked-extra")
 _MARKERS: dict[str, dict[str, object]] = {
@@ -141,7 +143,13 @@ def _arguments(name: str, case: str, strict: bool) -> Any:
         assert strict and name == "get_expression_grammar"
         return _MARKERS[case]
     arguments = json.loads(_INPUTS[name, case])
-    if strict and name == "set_metadata" and case != "array" and "patch" in arguments and type(arguments["patch"]) is dict:
+    if (
+        strict
+        and name == "set_metadata"
+        and case not in ("array", *UNCONFORMING)
+        and "patch" in arguments
+        and type(arguments["patch"]) is dict
+    ):
         # The strict wire names every field. Null stands for a field that the call leaves alone.
         arguments["patch"] = {"name": None, "description": None, **arguments["patch"]}
     if strict and name == "get_expression_grammar" and case in _READS:
@@ -382,19 +390,19 @@ async def _execute(ref: ObservationRef, surface: SurfaceKey) -> WebExecution:
                 ResourceObservation((pending[index], pending[index + 1]), None, None),
             )
         )
-    if name == "set_metadata" and cases[-1] in EDITS:
+    if name == "set_metadata" and cases[-1] in _EDITS:
         head = await sessions.get_current_state(session_id)
         assert head is not None and str(head.id) == responses[-1]["composition_state_id"]
-        saved = EDITS[cases[-1]].applied(before.metadata)
+        saved = _EDITS[cases[-1]].applied(before.metadata)
         assert head.metadata_ == {"name": saved.name, "description": saved.description}
     return WebExecution(ref, surface, tuple(steps))
 
 
 async def run_web_case(snapshot: RegistrarSnapshot, tool: ToolId, case_id: str) -> tuple[WebExecution, ...]:
-    """Run the case on each dialect that has it. The marker cases exist only where the wire has a marker."""
+    """Run the case on each dialect that has it. The two forms of the arguments do not have all their faults in common."""
     name = tool.value
-    marker = name == "get_expression_grammar" and case_id in _MARKERS
-    if name not in _REPAIR or (case_id != "root-repair" and not marker and (name, case_id) not in _INPUTS):
+    variants = VARIANTS[name, case_id] if (name, case_id) in VARIANTS else ()
+    if name not in _REPAIR or case_id.startswith("approval-") or not any(variant.startswith("web.") for variant in variants):
         raise ValueError(f"unknown Web case: {name}/{case_id}")
     record = InventoryRecord(
         tool, snapshot.origins()[name], dict(snapshot.declared_kinds)[name], (), eligibility_for(snapshot, name).members
@@ -404,9 +412,9 @@ async def run_web_case(snapshot: RegistrarSnapshot, tool: ToolId, case_id: str) 
         surface = fact.surface
         if surface.carrier is Carrier.WEB_TURN and surface.lifecycle is Lifecycle.CALL:
             assert surface.member.dialect is not None
-            if marker and surface.member.dialect is not _STRICT:
-                continue
-            runs.append(await _execute(ObservationRef(tool, case_id, f"web.{surface.member.dialect.value}"), surface))
+            variant = f"web.{surface.member.dialect.value}"
+            if variant in variants:
+                runs.append(await _execute(ObservationRef(tool, case_id, variant), surface))
     return tuple(runs)
 
 
@@ -446,7 +454,8 @@ def assert_web_meaning(run: WebExecution) -> None:
         assert step.before == (run.steps[index - 1].after if index else run.steps[0].before)
         assert step.resources.pending_proposals == (0, 0)
         # The wire schema cannot say that a name is not blank. The tool's own model refuses such a name.
-        assert step.wire.wire_conformant is (not _refused(name, expected) or expected == "blank-name")
+        conformant = expected == "blank-name" or not (_refused(name, expected) or expected in UNCONFORMING)
+        assert step.wire.wire_conformant is conformant
         # Only a repeated read may come from the cache of this turn. A write is run each time.
         assert inv.cache_hit is (name != "set_metadata" and expected == "repeat" and index == 1)
         assert step.wire.strict_stamp is (True if strict else None)
@@ -500,7 +509,7 @@ def assert_web_meaning(run: WebExecution) -> None:
         data = deep_thaw(actual.data)
         assert payload["data"] == data
         if name == "set_metadata":
-            edit = EDITS[expected]
+            edit = _EDITS[expected]
             assert step.after == replace(step.before, version=step.before.version + 1, metadata=edit.applied(step.before.metadata))
             assert data == edit.receipt(step.before.metadata)
         else:

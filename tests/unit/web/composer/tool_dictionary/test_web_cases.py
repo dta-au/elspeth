@@ -8,6 +8,7 @@ from dataclasses import replace
 import pytest
 
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
+from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
 from elspeth.web.composer.tool_dictionary.owners import ToolId
 from tests.unit.web.composer.tool_dictionary.metadata_cases import EDITS, REFUSALS
@@ -41,7 +42,9 @@ def live() -> RegistrarSnapshot:
 async def test_web_reference_meaning_and_wire(live: RegistrarSnapshot, name: str, case: str) -> None:
     tool = ToolId(name)
     runs = await run_web_case(live, tool, case)
-    assert tuple(run.surface.member.dialect for run in runs) == (ToolContractDialect.NONE, ToolContractDialect.OPENAI_STRICT)
+    # Null is a wrong value only where the model reads the tool's own schema. The strict wire uses it for a field left alone.
+    dialects = (ToolContractDialect.NONE,) if case.startswith("null-") else (ToolContractDialect.NONE, ToolContractDialect.OPENAI_STRICT)
+    assert tuple(run.surface.member.dialect for run in runs) == dialects
     for run in runs:
         assert_web_meaning(run)
     variants = tuple(run.observation() for run in runs)
@@ -55,6 +58,26 @@ async def test_web_marker_cases_run_only_where_the_wire_has_a_marker(live: Regis
     (run,) = await run_web_case(live, ToolId("get_expression_grammar"), case)
     assert run.surface.member.dialect is ToolContractDialect.OPENAI_STRICT
     assert_web_meaning(run)
+
+
+@pytest.mark.asyncio
+async def test_a_strict_call_that_leaves_a_field_out_runs_and_is_recorded_as_not_conformant(live: RegistrarSnapshot) -> None:
+    """The tool's own schema decides whether a call runs. The check of the wire form is evidence."""
+    tool = ToolId("set_metadata")
+    (left_out,) = await run_web_case(live, tool, "field-left-out")
+    _, named = await run_web_case(live, tool, "rename")
+    for run in (left_out, named):
+        assert_web_meaning(run)
+    (step,), (whole,) = left_out.steps, named.steps
+    assert step.admitted == whole.admitted and step.after.metadata == whole.after.metadata
+    assert (step.wire.wire_conformant, whole.wire.wire_conformant) == (False, True)
+    _, missing = await run_web_case(live, tool, "no-patch")
+    assert_web_meaning(missing)
+    (refused,) = missing.steps
+    assert type(refused.actual) is ToolArgumentError and refused.wire.wire_conformant is False
+    for changed in (replace(step, wire=replace(step.wire, wire_conformant=True)), replace(step, after=step.before)):
+        with pytest.raises(AssertionError):
+            assert_web_meaning(replace(left_out, steps=(changed,)))
 
 
 @pytest.mark.asyncio

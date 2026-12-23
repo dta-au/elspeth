@@ -223,6 +223,31 @@ def test_a_claim_that_does_not_fit_its_runs_is_refused(
 
 
 @pytest.mark.asyncio
+async def test_a_wire_constraint_needs_a_record_that_notes_the_breach(live: RegistrarSnapshot, tmp_path: Path) -> None:
+    found: list[Run] = []
+    for case in ("read", "marked-extra"):
+        observed = tuple(run.observation() for run in await run_planner_case(live, tmp_path / case, _TOOL, case))
+        found.extend(decode_runs(case_bytes(_TOOL, case, "test", observed), _TOOL, case))
+    planner = tuple(found)
+    strict = {run.surface for run in planner if run.strict}
+
+    def owed(cases: tuple[str, ...]) -> set[str]:
+        missing = _assess(live, planner, _entry(planner, {"constraint": cases})).missing
+        return {
+            cell.subject[-1]
+            for cell in missing
+            if cell.scenario is Scenario.CONSTRAINT and cell.subject[0] == "wire" and cell.surface in strict
+        }
+
+    every = owed(("read",))
+    assert "additionalProperties" in every and owed(("read", "marked-extra")) == every - {"additionalProperties"}
+    for case, says in (("read", False), ("marked-extra", True)):
+        changed = altered(planner, case, "planner.openai_strict", lambda step, says=says: _reloaded(step, wire_conformant=says))
+        with pytest.raises(ValueError, match=f"the record says {says} of a call that breaks"):
+            _assess(live, changed, _entry(planner, {"constraint": ("read",)}))
+
+
+@pytest.mark.asyncio
 async def test_a_planner_reply_that_starts_to_answer_makes_the_shared_exception_stale(live: RegistrarSnapshot, tmp_path: Path) -> None:
     observed = tuple(run.observation() for run in await run_planner_case(live, tmp_path, _TOOL, "array"))
     discarded = decode_runs(case_bytes(_TOOL, "array", "test", observed), _TOOL, "array")

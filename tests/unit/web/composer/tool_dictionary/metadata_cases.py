@@ -80,6 +80,8 @@ EDITS: Mapping[str, Edit] = MappingProxyType(
         "empty": Edit(),
     }
 )
+# The strict wire asks for every field. A call that leaves one out runs like a call with null, and the record notes it.
+UNCONFORMING: Mapping[str, Edit] = MappingProxyType({"field-left-out": Edit(name="Dispatch")})
 REFUSALS: Mapping[str, Refused] = MappingProxyType(
     {
         "extra": Refused((), *_UNEXPECTED, repair="Remove unsupported root properties. Allowed properties: patch."),
@@ -89,6 +91,8 @@ REFUSALS: Mapping[str, Refused] = MappingProxyType(
         "patch-extra": Refused(("patch",), *_UNEXPECTED),
         "number-name": Refused(("patch", "name"), *_TYPE),
         "number-description": Refused(("patch", "description"), *_TYPE),
+        "null-name": Refused(("patch", "name"), *_TYPE),
+        "null-description": Refused(("patch", "description"), *_TYPE),
         "blank-name": Refused(
             ("patch", "name"),
             SchemaViolationCode.INVALID_VALUE,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Mapping
 from copy import deepcopy
 from dataclasses import replace
@@ -23,6 +24,7 @@ from elspeth.web.composer.tool_dictionary.yaml_contracts import (
 from tests.unit.web.composer.tool_dictionary.binder import RULES, assess_tool
 from tests.unit.web.composer.tool_dictionary.case_groups import INPUTS
 from tests.unit.web.composer.tool_dictionary.evidence import Run, Step
+from tests.unit.web.composer.tool_dictionary.web_cases import _arguments
 
 _SHARED = parse_shared(Path(__file__).parents[5] / "config/cicd/composer-tool-contracts/shared.yaml")
 _OWNER = PythonOwnerRef(SymbolRef("elspeth.web.composer.tools.generation", "get_expression_grammar"))
@@ -31,9 +33,11 @@ _OWNER = PythonOwnerRef(SymbolRef("elspeth.web.composer.tools.generation", "get_
 def sample_claim(tool: ToolId, assertion: str, cases: tuple[str, ...], runs: tuple[Run, ...]) -> ReviewedClaim:
     rows = []
     for case in cases:
-        text = INPUTS[tool.value, case]
+        strict = json.dumps(_arguments(tool.value, case, True))
+        # A case about the marker exists on the strict wire alone.
+        text = INPUTS[tool.value, case] if (tool.value, case) in INPUTS else strict
         named = tuple(ObservationBinding(case, run.ref.variant_id) for run in runs if run.ref.case_id == case)
-        rows.append(ReviewedCase(case, "observe_case", assertion, CaseInputs(text, text, text), named))
+        rows.append(ReviewedCase(case, "observe_case", assertion, CaseInputs(text, text, strict), named))
     kind = RULES[assertion].kind
     return ReviewedClaim(f"{kind.value}.{assertion}", kind, "rule", ImplementationBasis(None), _OWNER, assertion, (), tuple(rows), ())
 

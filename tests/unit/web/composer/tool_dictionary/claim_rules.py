@@ -34,11 +34,18 @@ class Facet(StrEnum):
     SHOWN = "shown"
     REFUSED = "refused"
     ADMITTED = "admitted"
+    BREACHED = "breached"
 
 
 def facets_owed(cell: ProofCell) -> frozenset[str]:
-    """A constraint needs a call that breaks it and is refused beside a call that keeps it and is admitted."""
-    return frozenset({Facet.REFUSED, Facet.ADMITTED}) if cell.scenario is Scenario.CONSTRAINT else frozenset({Facet.SHOWN})
+    """A constraint needs a call that breaks it and is refused beside a call that keeps it and is admitted.
+
+    The wire schema refuses nothing by itself. A call that breaks it needs a record that notes the breach, unless the
+    server could not read the call at all.
+    """
+    if cell.scenario is not Scenario.CONSTRAINT:
+        return frozenset({Facet.SHOWN})
+    return frozenset({Facet.ADMITTED, Facet.BREACHED if cell.subject[0] == "wire" else Facet.REFUSED})
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,16 +115,38 @@ def semantic(run: Run, value: Any, facts: SurfaceFacts | None) -> Any:
     return plain
 
 
+def _wire_constraint(run: Run, path: tuple[str, ...], facts: SurfaceFacts) -> Facet | None:
+    """The record says of every decoded call whether it kept the wire schema. Only the tool's own schema refuses it."""
+    assert facts.wire_schema is not None
+    shown = None
+    for step in run.steps:
+        broken = _broken(facts.wire_schema, step.received)
+        conformant = None if step.receipt("settled") is None else _record(step)["wire_conformant"]
+        if conformant is None:
+            assert not step.executed, "no record says whether the call kept the wire schema"
+            if step.unread and _isolates(broken, path):
+                shown = Facet.BREACHED
+            continue
+        assert conformant is not bool(broken), f"the record says {conformant} of a call that breaks {sorted(broken)}"
+        if not broken and step.executed:
+            shown = shown or Facet.ADMITTED
+        elif _isolates(broken, path):
+            shown = Facet.BREACHED
+    return shown
+
+
 def constraint(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
     if cell.scenario is not Scenario.CONSTRAINT:
         return None
     assert ground.facts is not None
     layer, *path = cell.subject
-    schema = {"semantic": ground.facts.arguments, "model": ground.facts.model_schema, "wire": ground.facts.wire_schema}[layer]
+    if layer == "wire":
+        return _wire_constraint(run, tuple(path), ground.facts)
+    schema = {"semantic": ground.facts.arguments, "model": ground.facts.model_schema}[layer]
     assert schema is not None
     shown = None
     for step in run.steps:
-        broken = _broken(schema, step.received if layer == "wire" else semantic(run, step.received, ground.facts))
+        broken = _broken(schema, semantic(run, step.received, ground.facts))
         if step.executed:
             assert not broken, f"admitted a call that breaks {sorted(broken)}"
             shown = shown or Facet.ADMITTED

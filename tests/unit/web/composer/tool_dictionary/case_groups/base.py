@@ -10,6 +10,8 @@ PYTHON = (*DIRECT, "discovery")
 WEB = ("web.none", "web.openai_strict")
 PLANNER = ("planner.none", "planner.openai_strict")
 STRICT = ("web.openai_strict", "planner.openai_strict")
+# The paths where a model reads the tool's own schema. Null is there a value like any other.
+PLAIN = (*DIRECT, "web.none", "mcp")
 # Every path that calls a write. The discovery executor and the planner refuse one.
 CALLS = (*DIRECT, *WEB, "mcp")
 COMMON = (*PYTHON, *WEB, "mcp")

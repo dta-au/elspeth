@@ -143,7 +143,7 @@ def omitted_field_stays(run: Run, cell: ProofCell, ground: Ground) -> Facet | No
             continue
         if (layer, operation) == ("wire", "strip-null"):
             field = pointer.rpartition("/")[2]
-            if step.received["patch"][field] is None:
+            if field in step.received["patch"] and step.received["patch"][field] is None:
                 assert field not in step.admitted["patch"] and step.after["metadata"][field] == step.before["metadata"][field]
                 shown = Facet.SHOWN
         else:

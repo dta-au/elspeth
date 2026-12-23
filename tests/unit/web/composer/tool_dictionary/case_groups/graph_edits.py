@@ -1,6 +1,6 @@
 """Edits of single parts of the draft."""
 
-from tests.unit.web.composer.tool_dictionary.case_groups.base import CALLS, COMMON, WEB, CaseGroup
+from tests.unit.web.composer.tool_dictionary.case_groups.base import CALLS, COMMON, PLAIN, WEB, CaseGroup
 
 GROUP = CaseGroup(
     tools=(
@@ -33,6 +33,9 @@ GROUP = CaseGroup(
         ("set_metadata", "number-name"): '{"patch":{"name":7}}',
         ("set_metadata", "number-description"): '{"patch":{"description":7}}',
         ("set_metadata", "blank-name"): '{"patch":{"name":"  "}}',
+        ("set_metadata", "null-name"): '{"patch":{"name":null}}',
+        ("set_metadata", "null-description"): '{"patch":{"description":null}}',
+        ("set_metadata", "field-left-out"): '{"patch":{"name":"Dispatch"}}',
     },
     variants={
         ("set_metadata", "rename"): COMMON,
@@ -48,6 +51,9 @@ GROUP = CaseGroup(
         ("set_metadata", "number-name"): CALLS,
         ("set_metadata", "number-description"): CALLS,
         ("set_metadata", "blank-name"): CALLS,
+        ("set_metadata", "null-name"): PLAIN,
+        ("set_metadata", "null-description"): PLAIN,
+        ("set_metadata", "field-left-out"): ("web.openai_strict",),
         ("set_metadata", "root-repair"): WEB,
         ("set_metadata", "approval-accept"): WEB,
         ("set_metadata", "approval-reject"): WEB,
