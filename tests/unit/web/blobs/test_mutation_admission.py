@@ -22,7 +22,7 @@ from elspeth.web.blobs import service as service_module
 from elspeth.web.blobs.replacement import BlobReplacementCoordinator
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.catalog.policy_view import PolicyCatalogView
-from elspeth.web.composer.tools import blobs, execute_tool
+from elspeth.web.composer.tools import blobs
 from elspeth.web.composer.tools._common import ToolContext
 from elspeth.web.composer.tools.binding import ReceivedToolArguments
 from elspeth.web.coordination.contracts import SessionOperationFenceLost
@@ -43,8 +43,10 @@ from elspeth.web.sessions.models import (
 )
 from tests.helpers.composer_effect_origins import composer_origin
 from tests.helpers.composer_tool_calls import call_declared_tool
+from tests.helpers.proposal_admission import staged_admission
 from tests.helpers.session_fences import seed_live_operation_context
 from tests.helpers.stage_entry import require_stage_entry
+from tests.helpers.tool_calls import execute_tool
 from tests.unit.web.blobs import test_service as service_fixtures
 from tests.unit.web.blobs.test_atomic_deletion_recovery import _fork_cleanup_obligation
 from tests.unit.web.blobs.test_composer_replacement_recovery import _proposed_record
@@ -890,6 +892,7 @@ async def test_admission_preserves_pending_proposal_retention_without_invented_e
         base_state_id=None,
         actor="composer-web:user:test-user",
         session_operation_context=compose_context,
+        admission=staged_admission(proposal_tool, arguments, session_id=session_id),
     )
     if not pending:
         with db_engine.begin() as connection:

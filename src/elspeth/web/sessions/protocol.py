@@ -40,6 +40,7 @@ from elspeth.contracts.chargeable_admission import (
     ChargeableAdmissionPolicy,
     ChargeableOperation,
 )
+from elspeth.contracts.composer_admission import AdmittedOperation
 from elspeth.contracts.composer_effect_receipts import ComposerEffectReceiptFinding, EffectArgumentsDigest, EffectOrigin, SessionAuditExport
 from elspeth.contracts.composer_interpretation import (
     InterpretationChoice,
@@ -857,17 +858,28 @@ class AuthoritativePipelineProposal:
     proposal: PipelineProposal
     creation_event_id: UUID
     custody_result: Literal["not_required", "ready"]
+    admission_reference: str
+    candidate_evidence_id: str | None
     composer_operation: ComposerOperationBinding | None = None
-    creation_schema: Literal["pipeline_proposal_created.v2", "pipeline_proposal_created.v3"] = "pipeline_proposal_created.v2"
     creation_actor: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class AuthoritativeCompositionProposal:
-    """One exact creation-event classification used by generic routes."""
+    """One exact creation-event classification used by generic routes.
+
+    ``admission`` is the operation an ordinary proposal recorded beside the
+    arguments its row stores. A pipeline is stored after preparation, so its
+    own bindings identify it and it only refers to the admission of its call.
+    """
 
     row: CompositionProposalRecord
     pipeline: AuthoritativePipelineProposal | None
+    admission: AdmittedOperation | None
+
+    def __post_init__(self) -> None:
+        if (self.pipeline is None) != (type(self.admission) is AdmittedOperation):
+            raise AuditIntegrityError("Composition proposal has no operation to accept")
 
 
 @final
@@ -891,6 +903,7 @@ class PipelineDispatchRecovery:
 
     binding: PipelineDispatchAuditBinding
     executor_content_hash: str
+    version_before: int
 
 
 class PendingInterpretationPolicy(StrEnum):
@@ -1820,6 +1833,37 @@ class RunNotFoundError(Exception):
     """The requested run ID has no durable run row."""
 
 
+#: What a user reads about a run whose stored record is damaged.
+DAMAGED_RUN_DETAIL = (
+    "This run's record is damaged, so ELSPETH cannot continue or finish the run. An administrator has to repair the record."
+)
+
+
+@dataclass(frozen=True, slots=True)
+class DamagedRunRow:
+    """A run whose session-store row fails its own checks: only what a list needs to name it."""
+
+    id: UUID
+    state_id: UUID
+    status: SessionRunStatus
+    started_at: datetime
+    landscape_run_id: str | None
+
+
+class DamagedRunRecordError(AuditIntegrityError):
+    """One run's own stored record cannot be read as its writers store it.
+
+    It names damage to that run alone, so a caller can refuse the run and keep
+    serving every other session. The stored record is not changed.
+    ``error_type`` is the class name of the failure that showed the damage.
+    """
+
+    def __init__(self, run_id: str, *, error_type: str) -> None:
+        self.run_id = run_id
+        self.error_type = error_type
+        super().__init__(f"The stored record of run {run_id} is damaged ({error_type})")
+
+
 class RunAlreadyActiveError(Exception):
     """Raised when attempting to create a run while one is already active.
 
@@ -2211,6 +2255,8 @@ class SessionOperationRunMutations(Protocol):
     ) -> RunStartPermitRecord: ...
 
     def observe_start_permit_for_cleanup(self, *, run_id: UUID) -> RunStartPermitRecord: ...
+
+    def verify_start_permit_for_recovery(self, *, run_id: UUID) -> None: ...
 
     def complete_admission_refusal(self, *, run_id: UUID) -> None: ...
 
@@ -2835,6 +2881,7 @@ class SessionServiceProtocol(Protocol):
         arguments_redacted_json: Mapping[str, Any],
         base_state_id: UUID | None,
         actor: str,
+        admission: AdmittedOperation,
         user_message_id: UUID | None = None,
         composer_model_identifier: str | None = None,
         composer_model_version: str | None = None,
@@ -2995,6 +3042,7 @@ class SessionServiceProtocol(Protocol):
         actor: str,
         session_operation_context: SessionOperationContext,
         refusal: ProposalAcceptanceRefusal | None = None,
+        admission: AdmittedOperation | None = None,
     ) -> CompositionProposalRecord: ...
 
     async def accept_composition_proposal(
@@ -3006,6 +3054,7 @@ class SessionServiceProtocol(Protocol):
         state: CompositionStateData | None,
         actor: str,
         session_operation_context: SessionOperationContext,
+        admission: AdmittedOperation | None,
         prepared_interpretations: tuple[PreparedInterpretationEventDraft, ...] = (),
     ) -> CompositionProposalRecord: ...
 
@@ -3654,13 +3703,23 @@ class SessionServiceProtocol(Protocol):
 
     async def get_run_execution_input(self, run_id: UUID) -> RunExecutionInput | None: ...
 
-    async def list_recoverable_run_records(self) -> tuple[RunRecord, ...]: ...
+    async def list_recoverable_run_records(self) -> tuple[RunRecord | DamagedRunRecordError, ...]:
+        """Return the runs recovery has to visit; a run whose own row cannot be read is the error that names it."""
+        ...
+
+    async def read_recoverable_run_record(self, run_id: UUID) -> RunRecord | None:
+        """Read one run as recovery's discovery would, whoever holds its session; ``None`` once it is no candidate."""
+        ...
+
+    async def verify_recoverable_start_permit(self, run: RunRecord) -> None:
+        """Read the start permit that recovery would decide on; a damaged one raises the error that names the run."""
+        ...
 
     async def get_run(self, run_id: UUID) -> RunRecord: ...
 
     async def find_run(self, run_id: UUID) -> RunRecord | None: ...
 
-    async def list_runs_for_session(self, session_id: UUID) -> list[RunRecord]: ...
+    async def list_runs_for_session(self, session_id: UUID) -> list[RunRecord | DamagedRunRow]: ...
 
     async def update_run_status(
         self,

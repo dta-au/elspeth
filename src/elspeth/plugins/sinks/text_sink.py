@@ -18,6 +18,7 @@ from elspeth.contracts.plugin_semantics import InputSemanticRequirements
 from elspeth.contracts.sink import OutputValidationResult
 from elspeth.contracts.sink_effects import (
     SINK_EFFECT_PROTOCOL_VERSION,
+    ReplanningSinkEffectCapability,
     ResolvedSinkEffectMode,
     RestrictedSinkEffectContext,
     SinkEffectCommitResult,
@@ -40,6 +41,7 @@ from elspeth.plugins.sinks._local_file_effects import (
     continuation_emission,
     inspect_local_effect,
     iter_path_chunks,
+    local_effect_needs_new_plan,
     predecessor_local_path,
     prepare_local_effect,
     reconcile_local_effect,
@@ -76,13 +78,13 @@ class TextSinkConfig(LocalFileSinkConfig):
         return self
 
 
-class TextSink(BaseSink):
+class TextSink(BaseSink, ReplanningSinkEffectCapability):
     """Write one configured string field per canonical LF-delimited record."""
 
     name = "text"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:c2d1229ec6413011"
+    source_file_hash: str | None = "sha256:4f485f9bdf8d31c8"
     config_model = TextSinkConfig
     supports_resume = True
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
@@ -275,7 +277,13 @@ class TextSink(BaseSink):
 
     def reconcile_effect(self, plan: SinkEffectPlan, ctx: RestrictedSinkEffectContext) -> SinkEffectReconcileResult:
         del ctx
-        return reconcile_local_effect(plan)
+        return reconcile_local_effect(plan, replaces_target=self._replaces_target())
+
+    def _replaces_target(self) -> bool:
+        return self._mode != "append" and self._collision_policy != "fail_if_exists"
+
+    def effect_needs_new_plan(self, plan: SinkEffectPlan, *, commit_started: bool) -> bool:
+        return self._replaces_target() and local_effect_needs_new_plan(plan, commit_started=commit_started)
 
     def write(self, rows: list[dict[str, Any]], ctx: SinkContext) -> SinkWriteResult:
         del rows, ctx

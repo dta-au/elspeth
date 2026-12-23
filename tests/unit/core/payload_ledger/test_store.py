@@ -81,7 +81,8 @@ class StoreCases:
             for sealed in (first, hit, adopted):
                 with ledger_db.connection() as conn:
                     assert matches_attempt_on(conn, store.binding, sealed)
-                assert sealed.members[0].byte_receipt == seen[0][1]
+                # The first install carries the digest as its receipt; later attempts keep it.
+                assert sealed.members[0].byte_receipt == _KEY
                 assert store.read_held(sealed, _KEY) == _DATA
                 assert store.read_held(sealed, _KEY, max_bytes=len(_DATA) - 1) is None
 
@@ -110,16 +111,22 @@ class StoreCases:
             read.assert_not_called()
             verify.assert_not_called()
 
-    def test_wrong_receipt_never_reaches_the_filesystem(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("missing", [False, True])
+    def test_a_wrong_receipt_gets_no_content_and_records_nothing(self, ledger_db: LandscapeDB, tmp_path: Path, missing: bool) -> None:
         store = _store(ledger_db, tmp_path)
         sealed = store.acquire(_DATA, deadline=monotonic() + 10)
         foreign = replace(sealed, members=(replace(sealed.members[0], byte_receipt="wrong"),))
-        with patch.object(files, "read_held") as read:
-            with pytest.raises(PayloadLedgerError):
-                store.read_held(foreign, _KEY)
-            with pytest.raises(PayloadLedgerError):
-                store.read_held(sealed, "a" * 64)
-            read.assert_not_called()
+        if missing:
+            _path(store).unlink()
+        with (
+            patch.object(LedgerStore, "_record_miss") as record,
+            pytest.raises(PayloadLedgerError, match="No matching live payload seal"),
+        ):
+            store.read_held(foreign, _KEY)
+        record.assert_not_called()
+        with patch.object(files, "read_held") as read, pytest.raises(PayloadLedgerError):
+            store.read_held(sealed, "a" * 64)
+        read.assert_not_called()
 
     @pytest.mark.parametrize("phase", [PendingAttempt, SealedAttempt])
     def test_unknown_decision_stops_without_retry(self, ledger_db: LandscapeDB, tmp_path: Path, phase: type) -> None:

@@ -91,6 +91,7 @@ from elspeth.engine.orchestrator.run_status import (
 from elspeth.engine.orchestrator.shutdown import shutdown_handler_context
 from elspeth.engine.orchestrator.source_compatibility import admit_source_configuration
 from elspeth.engine.orchestrator.source_replay import prepare_audited_sources
+from elspeth.engine.spans import _canonical_trace_started_at
 
 if TYPE_CHECKING:
     import threading
@@ -464,7 +465,7 @@ class RunLifecycleCoordinator:
             try:
                 self._record_deferred_secret_resolutions(factory, secret_resolutions, coordination_token=coordination_token)
                 started = RunStarted(
-                    timestamp=run.started_at,
+                    timestamp=_canonical_trace_started_at(run.started_at),
                     run_id=run.run_id,
                     config_hash=run.config_hash,
                     source_plugin=first_source.name,

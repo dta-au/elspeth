@@ -156,7 +156,7 @@ def test_export_effect_import_must_dominate_publication_in_its_cleanup_body(sink
             "src/elspeth/engine/executors/sink.py",
             "if ctx.run_mode is RunMode.LIVE and failsink.needs_resume_field_resolution",
             "if failsink.needs_resume_field_resolution",
-            "sink-effect original-header supplier changed _handle_failsink_effect_diversions",
+            "sink-effect original-header supplier changed _publish_fallback_effect",
         ),
         (
             "src/elspeth/engine/orchestrator/audit_export_effects.py",

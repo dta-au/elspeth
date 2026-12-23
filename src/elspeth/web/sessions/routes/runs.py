@@ -5,7 +5,7 @@ from typing import Annotated
 
 from elspeth.web.execution.schemas import RunAccounting, RunAccountingCorruption
 from elspeth.web.execution.settlement import stored_recovery_settlement
-from elspeth.web.sessions.protocol import RunNotFoundError
+from elspeth.web.sessions.protocol import DAMAGED_RUN_DETAIL, DamagedRunRow, RunNotFoundError
 
 from ._helpers import (
     SESSION_TERMINAL_RUN_STATUS_VALUES,
@@ -50,7 +50,9 @@ def register_run_routes(router: APIRouter) -> None:
         from elspeth.web.execution.discard_summary import load_discard_summaries_for_settings
 
         terminal_landscape_run_ids = tuple(
-            run.landscape_run_id for run in runs if run.status in SESSION_TERMINAL_RUN_STATUS_VALUES and run.landscape_run_id is not None
+            run.landscape_run_id
+            for run in runs
+            if not isinstance(run, DamagedRunRow) and run.status in SESSION_TERMINAL_RUN_STATUS_VALUES and run.landscape_run_id is not None
         )
         accounting_by_run_id: Mapping[str, RunAccounting] = {}
         corruption_by_run_id: Mapping[str, RunAccountingCorruption] = {}
@@ -88,6 +90,7 @@ def register_run_routes(router: APIRouter) -> None:
         # A state id missing from this session's map (absent, or another
         # session's) is Tier 1 corruption — crash, don't hide.
         state_versions = await service.get_state_version_numbers(session.id)
+        damaged_run_ids = request.app.state.execution_service.get_damaged_run_ids()
         responses: list[RunResponse] = []
         for run in runs:
             state_key = str(run.state_id)
@@ -96,6 +99,20 @@ def register_run_routes(router: APIRouter) -> None:
                     f"Run {run.id} references composition state {run.state_id}, which is not a state of session {session.id}."
                 )
             version = state_versions[state_key]
+            if isinstance(run, DamagedRunRow):
+                responses.append(
+                    RunResponse(
+                        id=str(run.id),
+                        session_id=str(session.id),
+                        status=run.status,
+                        accounting_corruption=RunAccountingCorruption(
+                            landscape_run_id=run.landscape_run_id or str(run.id), violations=[DAMAGED_RUN_DETAIL]
+                        ),
+                        started_at=run.started_at,
+                        composition_version=version,
+                    )
+                )
+                continue
             discard_summary = None
             if run.landscape_run_id is not None and run.landscape_run_id in discard_summaries:
                 discard_summary = discard_summaries[run.landscape_run_id]
@@ -105,6 +122,14 @@ def register_run_routes(router: APIRouter) -> None:
                 accounting = accounting_by_run_id[run.landscape_run_id]
             if run.landscape_run_id is not None and run.landscape_run_id in corruption_by_run_id:
                 accounting_corruption = corruption_by_run_id[run.landscape_run_id]
+            if str(run.id) in damaged_run_ids:
+                # Recovery found the run's stored record damaged. The session
+                # row still holds its last status, so the marker says which
+                # listed status is not to be believed.
+                accounting = None
+                accounting_corruption = RunAccountingCorruption(
+                    landscape_run_id=run.landscape_run_id or str(run.id), violations=[DAMAGED_RUN_DETAIL]
+                )
             if accounting_corruption is None:
                 # The status/accounting contract presumes trustworthy
                 # accounting; a corrupt run replaces it with the explicit

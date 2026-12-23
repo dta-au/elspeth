@@ -16,15 +16,16 @@ from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance, 
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.protocol import CatalogService
-from elspeth.web.composer.audit import begin_dispatch, finish_success
+from elspeth.web.composer.audit import finish_success
 from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.discovery_cache import admitted_result_from_cached_discovery_payload, cached_discovery_payload
 from elspeth.web.composer.discovery_response import admit_discovery_result, serialize_admitted_discovery_result
 from elspeth.web.composer.pipeline_planner import _ParsedToolCall, _serialize_provider_discovery_result
 from elspeth.web.composer.state import CompositionState
-from elspeth.web.composer.tools import ToolResult, execute_tool
+from elspeth.web.composer.tools import ToolResult
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from tests.helpers.tool_calls import begin_dispatch, execute_tool
 from tests.unit.web.composer.test_tools import _empty_state
 
 _TOOL = "get_plugin_assistance"

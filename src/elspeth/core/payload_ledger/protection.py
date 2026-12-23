@@ -699,6 +699,10 @@ class PayloadProtectionError(PayloadLedgerError):
     """An outstanding decision prevents acquiring or retiring this member."""
 
 
+class PayloadFrozenError(PayloadProtectionError):
+    """Retention is deciding the content. The caller can ask again when it has decided."""
+
+
 def require_unfrozen_on(conn: Connection, binding: PayloadBinding, versions: Iterable[tuple[str, int]]) -> None:
     """Gate exact incarnations under namespace arbitration held by the caller.
 
@@ -722,7 +726,18 @@ def require_unfrozen_on(conn: Connection, binding: PayloadBinding, versions: Ite
             p.sha256.in_([digest for digest, _ in page]),
         )
         if conn.scalar(select(blocked.exists() | issued.exists())):
-            raise PayloadProtectionError("Payload is frozen for retention")
+            raise PayloadFrozenError("Payload is frozen for retention")
+
+
+def frozen_claim() -> ColumnElement[bool]:
+    """The rule of :func:`require_unfrozen_on` for a claim of the enclosing statement."""
+    m, p, claim = members.c, permits.c, claims.c
+    frozen = tuple(literal(state, type_=String, literal_execute=True) for state in FROZEN_MEMBER_STATES)
+    blocked = select(m.work_id).where(
+        m.namespace == claim.namespace, m.state.in_(frozen), m.sha256 == claim.sha256, m.incarnation == claim.incarnation
+    )
+    issued = select(p.issuance_id).where(p.namespace == claim.namespace, p.state == PayloadPermitState.ISSUING, p.sha256 == claim.sha256)
+    return blocked.correlate(claims).exists() | issued.correlate(claims).exists()
 
 
 def require_open_on(conn: Connection, binding: PayloadBinding, *, sha256: str, incarnation: int) -> None:

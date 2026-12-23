@@ -215,7 +215,7 @@ async def _produce_feedback(
         )
     )
     guidance = "GUIDANCE_START " + "界" * 1500 + '\n"quoted field" https://catalog.example.test GUIDANCE_END'
-    name = "request_advisor_hint" if producer == "advisor" else "未知の道具"
+    name = "request_advisor_hint" if producer == "advisor" else "set_metadata"
     error = f"Tool '{name}' arguments must be a JSON object, got list."
     needle = guidance if producer == "advisor" else error
     current.detector_text = needle

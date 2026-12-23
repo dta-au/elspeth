@@ -14,8 +14,8 @@ from elspeth.composer_mcp.session import SessionManager
 from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
 from elspeth.contracts.hashing import canonical_json, stable_hash
 from elspeth.web.composer.state import CompositionState, OutputSpec
-from elspeth.web.composer.tools import execute_tool
 from elspeth.web.dependencies import create_catalog_service
+from tests.helpers.tool_calls import execute_tool
 from tests.unit.composer_mcp.test_call_tool_audit import _call_handler
 from tests.unit.web.composer.test_output_rejection_contracts import _context
 from tests.unit.web.composer.test_tools import _empty_state

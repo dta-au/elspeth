@@ -31,6 +31,7 @@ import pytest
 
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ToolArgumentErrorCategory
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
+from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.catalog.schemas import PluginSchemaInfo, PluginSummary
@@ -1667,6 +1668,20 @@ async def test_invalid_advisor_call_preserves_budget_for_next_valid_call() -> No
     invocations = [inv for inv in result.tool_invocations if inv.tool_name == "request_advisor_hint"]
     assert [inv.tool_call_id for inv in invocations] == ["invalid", "valid", "exhausted"]
     invalid_invocation, valid_invocation, exhausted_invocation = invocations
+    assert invalid_invocation.admission is None
+    admitted = valid_invocation.admission
+    assert admitted is not None
+    assert exhausted_invocation.admission == admitted
+    assert admitted.scope.subject_hash == stable_hash({"session_scope": f"session:{session_id}"})
+    sent = json.loads(valid_invocation.arguments_canonical)
+    assert "schema_excerpt" not in sent
+    assert admitted.arguments_hash == stable_hash(
+        {
+            "values": {**sent, "schema_excerpt": None},
+            "supplied_paths": [[name] for name in RequestAdvisorHintArgumentsModel.model_fields if name in sent],
+        }
+    )
+    assert "stuck on llm config" not in admitted.canonical
     assert invalid_invocation.status.name == "ARG_ERROR"
     assert invalid_invocation.version_before == state.version
     assert invalid_invocation.version_after is None
@@ -1757,6 +1772,7 @@ async def test_f3b_advisor_rejects_oversized_prompt() -> None:
     assert huge_string not in _result_canonical(invs[0])
     assert invs[0].status.name == "ARG_ERROR", "advisor oversized prompt rejection must use the audit ARG_ERROR status, not SUCCESS"
     assert invs[0].error_category is ToolArgumentErrorCategory.PROMPT_BUDGET
+    assert invs[0].admission is not None
 
 
 @pytest.mark.asyncio

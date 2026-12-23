@@ -27,7 +27,7 @@ from elspeth.web.composer.redaction import redact_tool_call_response
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.service import ComposerAvailability
 from elspeth.web.composer.state import CompositionState, OutputSpec, ValidationSummary
-from elspeth.web.composer.tools import execute_tool, sources
+from elspeth.web.composer.tools import sources
 from elspeth.web.composer.tools._common import ToolContext, ToolResult, _validate_source_path, normalize_tool_result_validation
 from elspeth.web.composer.tools._dispatch import finalize_tool_result
 from elspeth.web.composer.tools.blobs import _persist_prepared_blob_create, _prepare_blob_create, _sync_get_blob
@@ -40,6 +40,7 @@ from elspeth.web.sessions.models import blobs_table, sessions_table
 from tests.helpers.composer_effect_origins import composer_origin
 from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.tool_calls import execute_tool
 from tests.unit.web.blobs.test_service import _seed_pending_blob
 from tests.unit.web.composer import test_set_source_from_blobs as plural_blob_tests
 from tests.unit.web.composer._helpers import _composer_service_with_session, _persisted_tool_responses

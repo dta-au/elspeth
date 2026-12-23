@@ -363,7 +363,7 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
     name = "aws_textract_document_analysis"
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:1a9e590122f3ebed"
+    source_file_hash: str | None = "sha256:c9492e3674b9d090"
     config_model = AWSTextractDocumentAnalysisConfig
     passes_through_input = True
     content_trust = ContentTrust.UNTRUSTED
@@ -616,6 +616,10 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
                 self._s3_sdk_client = None
             raise
 
+    @property
+    def longest_call_seconds(self) -> float:
+        return self._effective_batch_wait_timeout_seconds
+
     def connect_output(self, output: OutputPort, max_pending: int = 30) -> None:
         if self._batch_initialized:
             raise RuntimeError("connect_output() already called")
@@ -624,7 +628,7 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
             output=output,
             name=self.name,
             max_workers=max_pending,
-            batch_wait_timeout=self._effective_batch_wait_timeout_seconds,
+            batch_wait_timeout=self.longest_call_seconds,
         )
         if isinstance(output, BatchCompletionSink):
             self._completion_sink = output

@@ -499,8 +499,8 @@ def run_end_of_input_barrier_flush(
     later sink write) — otherwise a still-in-flight work item could deposit a
     barrier arrival AFTER the "final" batch flushed, silently splitting it.
     A peer may still own an earlier claim or take a continuation emitted by
-    this flush. Wait for as long as the workers advance, and repeat intake
-    before forcing any subsequent barrier.
+    this flush. Wait until no peer holds one, however long its calls take, and
+    repeat intake before forcing any subsequent barrier.
 
     Step 3 — loop ``{ journal-first intake -> trigger evaluation
     (END_OF_SOURCE) -> flush }`` until no BLOCKED barrier holds remain and
@@ -526,23 +526,15 @@ def run_end_of_input_barrier_flush(
         _record_cut_end_of_input_pass(processor)
         return
 
-    def refuse_flush(unquiesced: int) -> None:
+    unquiesced = processor.count_unquiesced_scheduler_work()
+    if unquiesced and peer_drain is None:
         summary = "; ".join(processor.summarize_unquiesced_scheduler_work()) or "<unknown>"
-        cause = "At N=1 the drain returns quiesced" if peer_drain is None else peer_drain.describe_stalled_peers()
-        if not has_barriers:
-            raise OrchestrationInvariantError(
-                f"Run '{processor.run_id}' left non-terminal scheduler work after peer wait. {cause}; unquiesced work: {summary}."
-            )
         raise OrchestrationInvariantError(
             f"End-of-input barrier flush refused for run '{processor.run_id}': {unquiesced} journal work "
             "item(s) could still deposit new barrier arrivals (ADR-030 §D step 2 requires zero READY and "
-            "zero non-pending-sink LEASED rows before the final flush). "
-            f"{cause}; unquiesced work: {summary}."
+            "zero non-pending-sink LEASED rows before the final flush). At N=1 the drain returns quiesced; "
+            f"unquiesced work: {summary}."
         )
-
-    unquiesced = processor.count_unquiesced_scheduler_work()
-    if unquiesced and peer_drain is None:
-        refuse_flush(unquiesced)
 
     # A quiescent journal stays quiescent until a drain can publish more
     # claims. Snapshot only after the initial, unconditional journal check
@@ -561,9 +553,8 @@ def run_end_of_input_barrier_flush(
         if drain_ran():
             generation = processor.scheduler_drain_generation
             unquiesced = processor.count_unquiesced_scheduler_work()
-        if unquiesced:
-            if peer_drain is None or not peer_drain.wait_for_peer_leases():
-                refuse_flush(unquiesced)
+        if unquiesced and peer_drain is not None:
+            peer_drain.wait_for_peer_leases()
             unquiesced = processor.count_unquiesced_scheduler_work()
             if unquiesced:
                 # A peer can leave READY children or be reaped to READY.

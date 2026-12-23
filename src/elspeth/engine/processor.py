@@ -36,7 +36,7 @@ from elspeth.contracts import (
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.audit_evidence import AuditEvidenceBase
 from elspeth.contracts.barrier_scalars import BarrierScalars, CoalescePendingScalars
-from elspeth.contracts.coordination import DEFAULT_ITEM_STALL_BUDGET_SECONDS, CoordinationToken, WorkerMembershipToken
+from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.freeze import deep_freeze
 from elspeth.contracts.identity import LineageFrame, innermost_own_frame, truncate_at_closer_frame
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
@@ -56,6 +56,7 @@ from elspeth.engine.barrier_coordination import (
     _LiveBarrierHold,
 )
 from elspeth.engine.dag_navigator import DAGNavigator
+from elspeth.engine.item_stall import item_stall_seconds
 from elspeth.engine.scheduler_drain import (
     MAX_WORK_QUEUE_ITERATIONS as MAX_WORK_QUEUE_ITERATIONS,  # re-export: tests import from here
 )
@@ -158,7 +159,6 @@ from elspeth.contracts.scheduler import (
     BarrierEmission,
     BarrierTerminalOutcomeSpec,
     GroupLossSpec,
-    RemainingWork,
     SourceIngestSpec,
     TokenWorkItem,
     TokenWorkStatus,
@@ -928,6 +928,7 @@ class RowProcessor:
             scheduler_lease_owner=self._scheduler_lease_owner,
             scheduler_lease_seconds=scheduler_lease_seconds,
             scheduler_heartbeat_seconds=scheduler_heartbeat_seconds,
+            item_stall_seconds=item_stall_seconds(self._node_to_plugin.values()),
             resume_checkpoint_id=self._resume_checkpoint_id,
             live_barrier_holds=self._live_barrier_holds,
             pending_group_losses=self._pending_group_losses,
@@ -2569,6 +2570,7 @@ class RowProcessor:
                 operation=execute_attempt,
                 is_retryable=is_retryable,
                 shutdown_event=ctx.shutdown_event,
+                renew_claim=self._heartbeat_active_claim,
             )
         except InterruptedError as e:
             if (
@@ -4172,33 +4174,21 @@ class RowProcessor:
         """
         return bool(self.peer_active_lease_owners())
 
-    def peer_lease_wait_budget_seconds(self) -> float:
-        """Return the bounded wait budget for peer-held active item leases."""
-        return float(self._scheduler_lease_seconds) + DEFAULT_ITEM_STALL_BUDGET_SECONDS
-
     def peer_active_lease_owners(self) -> tuple[str, ...]:
         """Return the distinct owners of peer producer claims.
 
-        Diagnostic surface for the leader's bounded peer-wait: names the peers
-        still blocking finalization when the wait times out.
+        Diagnostic surface for the leader's peer wait: names the peers it
+        still waits for.
         """
         return self._scheduler.reads.peer_producer_owners(
             run_id=self._run_id,
             caller_owner=self._scheduler_lease_owner,
         )
 
-    def remaining_work(self) -> RemainingWork:
-        """Measure the work the run still owes, for a wait that checks whether its peers advance."""
-        return self._scheduler.reads.remaining_work(run_id=self._run_id, caller_owner=self._scheduler_lease_owner)
-
-    def peer_claim_deadlines(self) -> Mapping[str, datetime]:
-        """Lease deadlines of the producer claims peers hold, by work item id."""
-        return self._scheduler.reads.peer_claim_deadlines(run_id=self._run_id, caller_owner=self._scheduler_lease_owner)
-
     def reap_expired_peer_leases(self) -> int:
         """Drive lease maintenance once so dead peers are actively reaped.
 
-        ADR-030: the leader's bounded peer-wait calls this each iteration so a
+        ADR-030: the leader's peer wait calls this each iteration so a
         peer that died mid-lease (heartbeat stopped, lease expired) is recovered
         to READY within the liveness window instead of waiting out the full item
         lease TTL.  Returns the number of leases recovered this pass.

@@ -49,6 +49,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 from pydantic import Field, field_validator, model_validator
 
 from elspeth.contracts import Determinism
+from elspeth.contracts.batch_runtime import TimeBoundedCall
 from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.contract_propagation import narrow_contract_to_output
 from elspeth.contracts.errors import PluginContractViolation
@@ -57,6 +58,7 @@ from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.config_base import DataPluginConfig, PluginConfigError
+from elspeth.plugins.infrastructure.local_work import local_call_seconds
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.sources.field_normalization import is_normalized_field_name
 
@@ -175,6 +177,10 @@ def _build_json_explode_input_requirements(
     )
 
 
+# The default of max_expand_group_width; the longest call is stated for it.
+_MAX_ROWS_IN_CALL_ESTIMATE = 100_000
+
+
 class JSONExplodeConfig(DataPluginConfig):
     """Configuration for JSON explode transform.
 
@@ -263,7 +269,7 @@ class JSONExplodeConfig(DataPluginConfig):
         return self
 
 
-class JSONExplode(BaseTransform):
+class JSONExplode(BaseTransform, TimeBoundedCall):
     """Explode a JSON array field into multiple rows.
 
     This is a deaggregation transform that expands one input row into multiple
@@ -300,7 +306,7 @@ class JSONExplode(BaseTransform):
     name = "json_explode"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:cd089370a480b33f"
+    source_file_hash: str | None = "sha256:69d94364e692bdc8"
     config_model = JSONExplodeConfig
     usage_when_to_use: str = (
         "Use when one JSON array field in each row must become multiple rows, with the surrounding "
@@ -504,6 +510,11 @@ class JSONExplode(BaseTransform):
             audit_fields=cfg.schema_config.audit_fields,
             required_fields=cfg.schema_config.required_fields,
         )
+
+    @property
+    def longest_call_seconds(self) -> float:
+        """For an array as wide as an expansion may be by default."""
+        return local_call_seconds(output_rows=_MAX_ROWS_IN_CALL_ESTIMATE)
 
     def process(self, row: PipelineRow, ctx: TransformContext) -> TransformResult:
         """Explode array field into multiple rows.

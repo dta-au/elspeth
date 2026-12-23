@@ -16,8 +16,10 @@ Landscape subsystem.
 
 [`schema.py`](../../src/elspeth/core/landscape/schema.py) owns the SQLAlchemy
 metadata, constraints, indexes, and `SQLITE_SCHEMA_EPOCH`. The current release
-requires Landscape epoch 54 and Sessions epoch 83. Startup accepts an empty
-unstamped target or the exact current schema. Epoch 54 links each failed row
+requires Landscape epoch 55 and Sessions epoch 84. Startup accepts an empty
+unstamped target or the exact current schema. Epoch 55 lets the
+end of a payload pin and of a run's reservation move later while its owner makes
+progress. Epoch 54 links each failed row
 awaiting sink delivery to the decision that routed it there. Recovery checks
 that decision against the original scheduler event before claiming the row.
 Epoch 53 introduced the payload ledger and bound a payload store to its
@@ -149,8 +151,10 @@ Every supported sink publication follows one persisted lifecycle:
 RESERVED -> PREPARED -> IN_FLIGHT -> FINALIZED
 ```
 
-- `sink_effect_streams` orders effects for one target/role and prevents a
-  successor from overtaking an uncertain predecessor.
+- `sink_effect_streams` orders all effects of one output in a run and prevents
+  a successor from overtaking an uncertain predecessor. An output that is a
+  normal target and another output's fallback has one stream; each effect and
+  member records in which role its rows came.
 - `sink_effects` stores the immutable target binding and plan, current fenced
   lease generation, reconciliation result, and final descriptor.
 - `sink_effect_members` binds the ordered pipeline tokens and per-member
@@ -177,6 +181,9 @@ not a lineage path. `group_records` and `group_losses` retain group lifecycle
 and losses; `collector_group_failures` records a failed collector verdict even
 when no member arrived. The [token lifecycle](token-lifecycle.md) explains how
 these records relate to terminal outcomes and recovery.
+
+`ix_group_losses_unadopted`, partial on `(run_id, recorded_at, loss_id)` where
+`adopted_epoch IS NULL`, holds the losses that a leader still has to replay.
 
 ### Multi-source ingestion (ADR-025)
 
@@ -288,9 +295,10 @@ Constraints:
 
 Indexes:
 
-- `ix_token_work_items_claim_order` on `(run_id, status, ingest_sequence,
-  step_index, created_at, work_item_id)` — both claims (`claim_ready` and
-  `claim_pending_sink`) read their first item from it without a sort.
+- `ix_token_work_items_ready` and `ix_token_work_items_pending_sink`, partial
+  on `(run_id, ingest_sequence, step_index, created_at, work_item_id)` where
+  `status='ready'` and `status='pending_sink'` — `claim_ready` and
+  `claim_pending_sink` read their first item from them without a sort.
 - `ix_token_work_items_intake` partial on `(run_id, barrier_key,
   ingest_sequence, work_item_id)` where `status='blocked'`,
   `barrier_key IS NOT NULL` and `barrier_adopted_epoch IS NULL` — the

@@ -158,6 +158,24 @@ class PayloadAttemptError(PayloadLedgerError):
     """An attempted transition does not cover the exact current acquisition."""
 
 
+class PayloadUnderRemovalError(PayloadAttemptError):
+    """Retention is removing the content. The acquisition claimed nothing and waits for the removal."""
+
+
+# What the operator can do when a run waited for a removal that nobody is working on. They name no payload and no path.
+PAYLOAD_REMOVAL_STOPPED = (
+    "The run stores content whose removal was begun and has stopped before its end. "
+    "Run {command} again: it finishes the removal. "
+    "Then `elspeth resume` continues the run; start it again if resume is refused."
+)
+PAYLOAD_REMOVAL_UNRESOLVED = (
+    "The run stores content whose removal was requested, and the command ended before it recorded the result. "
+    "Run {command} again: it names the file. Then follow the guidance for an unresolved issuance in "
+    "docs/runbooks/database-maintenance.md. When that is settled, `elspeth resume` continues the run; "
+    "start it again if resume is refused."
+)
+
+
 class PayloadUnregisteredError(PayloadAttemptError):
     """The store has no usable registration for a digest whose bytes were not supplied.
 
@@ -308,7 +326,9 @@ class UsePin:
         _validate_id(self.owner_id, 128)
         _check_time(self.issued_at)
         _check_time(self.expires_at)
-        if not isinstance(self.holder, HolderKey) or not timedelta(0) < self.expires_at - self.issued_at <= _MAX_DURATION:
+        # The interval of an issuance is bounded where it is issued. A recorded
+        # end can lie later, because its owner's progress moves it.
+        if not isinstance(self.holder, HolderKey) or self.expires_at <= self.issued_at:
             raise PayloadPinError("Invalid pin holder or duration")
         _check_members(self.members)
         # Immutable members let each page check the full header without

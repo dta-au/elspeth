@@ -54,6 +54,7 @@ from elspeth.web.plugin_policy.models import (
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry, RuntimeWebPluginConfig
 from elspeth.web.plugin_policy.validation import validate_plugin_policy
 from elspeth.web.sessions.converters import state_from_committed_record
+from elspeth.web.sessions.time_normalization import restore_utc
 
 # Mirror of validation.py's private constant — duplicated to keep the
 # dependency unidirectional (audit_readiness depends on the result shape,
@@ -70,7 +71,7 @@ def load_sink_effect_diagnostic(db: LandscapeDB, effect_id: str) -> SinkEffectRe
     effect = history.effect
 
     def timestamp(value: str | None) -> datetime | None:
-        return None if value is None else datetime.fromisoformat(value)
+        return None if value is None else restore_utc(datetime.fromisoformat(value))
 
     attempts = tuple(
         SinkEffectAttemptDiagnostic(

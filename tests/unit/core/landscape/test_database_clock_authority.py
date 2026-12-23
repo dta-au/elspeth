@@ -197,7 +197,9 @@ _AUTHORITY_SCOPE_PREFIXES = (
 # transaction callbacks that consume that readback.
 # Scheduler discovery and rotation preparation use their own decision clocks.
 # RunCoordinationRepository.leader_gone reads its own decision time under the seat lock.
-_CLOCK_BOUNDARY_DIGEST = "aff837a37287b2baa29e1f366ef8c5a2bfb599ce07ae66838072bfecf905ca5b"
+# SinkEffectLifecycle.reopen_plan opens one fenced_leader_transaction: +1 identity. Re-derived by
+# RUNNING the gate.
+_CLOCK_BOUNDARY_DIGEST = "b99bf30535d1b2fc099053c7b5f54420501dad27dc764e45133e5164d8104e5f"
 
 
 def _name_has_clock_marker(name: str) -> bool:
@@ -308,6 +310,7 @@ _REVIEWED_CLOCK_BOUNDARY_IDENTITIES = frozenset(
         ("src/elspeth/core/landscape/execution/sink_effect_lifecycle.py", "SinkEffectLifecycle.heartbeat_lease"),
         ("src/elspeth/core/landscape/execution/sink_effect_lifecycle.py", "SinkEffectLifecycle.mark_response_lost"),
         ("src/elspeth/core/landscape/execution/sink_effect_lifecycle.py", "SinkEffectLifecycle.record_attempt_result"),
+        ("src/elspeth/core/landscape/execution/sink_effect_lifecycle.py", "SinkEffectLifecycle.reopen_plan"),
         ("src/elspeth/core/landscape/execution/sink_effect_lifecycle.py", "SinkEffectLifecycle.takeover_expired"),
         ("src/elspeth/core/landscape/execution/sink_effect_reservation.py", "SinkEffectReservation._reserve_export"),
         ("src/elspeth/core/landscape/execution/sink_effect_reservation.py", "SinkEffectReservation.reserve"),
@@ -3233,12 +3236,12 @@ class _ClockScanner(ast.NodeVisitor):
         key = (self._path, self._symbol())
         if key == ("src/elspeth/core/landscape/scheduler/leases.py", "SchedulerLeaseRepository._candidate_on"):
             shape = (
-                "select(token_work_items_table).where(items.run_id == run_id, items.status == status.value)",
+                "select(token_work_items_table).where(items.run_id == run_id, waiting_work_clause(status))",
                 "query.where(items.available_at <= read_landscape_decision_time(conn))",
                 "query.add_columns(pending_sink_bundle_clause().label('_pending_sink_bundle_complete'))",
                 "conn.execute(query.order_by(items.ingest_sequence, items.step_index, items.created_at, items.work_item_id).limit(1))",
             )
-            clause = "pending_sink_bundle_clause"
+            clauses = ("waiting_work_clause", "pending_sink_bundle_clause")
         elif key == ("src/elspeth/core/landscape/scheduler/payloads.py", "SchedulerPayloads.prepare_rotations"):
             shape = (
                 "select(token_work_items_table).where(items.run_id == run_id)",
@@ -3247,7 +3250,7 @@ class _ClockScanner(ast.NodeVisitor):
                 "items.lease_owner.is_distinct_from(expired_peer_of), items.lease_expires_at < read_landscape_decision_time(conn))",
                 "conn.execute(query)",
             )
-            clause = "undecided_failed_work_clause"
+            clauses = ("undecided_failed_work_clause",)
         else:
             return False
         if len(self._binding_scopes[-1].get("query", [])) != 3 or ast.unparse(node) != shape[-1]:
@@ -3267,7 +3270,7 @@ class _ClockScanner(ast.NodeVisitor):
             "read_landscape_decision_time": "elspeth.core.landscape.database_clock.read_landscape_decision_time",
             "token_work_items_table": "elspeth.core.landscape.schema.token_work_items_table",
             "TokenWorkStatus": "elspeth.contracts.scheduler.TokenWorkStatus",
-            clause: f"elspeth.core.landscape.schema.{clause}",
+            **{clause: f"elspeth.core.landscape.schema.{clause}" for clause in clauses},
         }
         return all(
             self._imports.get(name) == expected
@@ -8457,18 +8460,27 @@ def test_connection_context_provenance_rejects_dependency_mutations(mutation: st
 
 
 @pytest.mark.parametrize(
-    ("module", "symbol", "first", "second"),
+    ("module", "symbol", "first", "second", "clauses"),
     (
-        ("leases", "SchedulerLeaseRepository._candidate_on", "query = query.where(", "query = query.add_columns("),
+        (
+            "leases",
+            "SchedulerLeaseRepository._candidate_on",
+            "query = query.where(",
+            "query = query.add_columns(",
+            ("waiting_work_clause", "pending_sink_bundle_clause"),
+        ),
         (
             "payloads",
             "SchedulerPayloads.prepare_rotations",
             "query = query.where(undecided_failed_work_clause())",
             "query = query.where(\n",
+            ("undecided_failed_work_clause",),
         ),
     ),
 )
-def test_scheduler_clock_requires_the_exact_discovery_select_in_both_branches(module: str, symbol: str, first: str, second: str) -> None:
+def test_scheduler_clock_requires_the_exact_discovery_select_in_both_branches(
+    module: str, symbol: str, first: str, second: str, clauses: tuple[str, ...]
+) -> None:
     path = f"src/elspeth/core/landscape/scheduler/{module}.py"
     source = (_ROOT / path).read_text(encoding="utf-8")
 
@@ -8482,6 +8494,8 @@ def test_scheduler_clock_requires_the_exact_discovery_select_in_both_branches(mo
         changed = source.replace(before, before.replace("query = ", "query = other if flag else "))
         assert "dynamic-authority-raw-sql" in findings(changed)
     assert "dynamic-authority-raw-sql" in findings(source.replace("from sqlalchemy import ", "from foreign import "))
+    for clause in clauses:
+        assert "dynamic-authority-raw-sql" in findings(f"{source}\nfrom foreign import {clause}\n")
     assert findings(source.replace("read_landscape_decision_time(conn)", "datetime.now()"))
 
 

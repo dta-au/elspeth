@@ -94,7 +94,8 @@ def _held() -> VerifiedMember:
 def test_claim_install_seal_dedup_and_adopt(root: _Root) -> None:
     first, competing = root.claim(), root.claim()
     proof = _verify(root, first)
-    assert proof.byte_receipt == first.members[0].temp_id
+    # The first install of a digest carries the digest as its receipt, whichever writer installs it.
+    assert proof.byte_receipt == KEY != first.members[0].temp_id
     assert proof.incarnation == 1 and proof.attempt_id == first.attempt_id
     with root.db.write_connection() as conn:
         sealed = seal_on(conn, root.binding, first, verified=(proof,))
@@ -800,13 +801,23 @@ def test_competing_replacement_during_sync_requires_fresh_readback(root: _Root, 
     assert not os.path.samestat(synced[0], root.path.stat())
 
 
-@pytest.mark.parametrize("exhausted", [False, True])
-def test_four_writers_reverify_each_replacement_within_runtime_budget(
-    root: _Root, monkeypatch: pytest.MonkeyPatch, exhausted: bool
-) -> None:
+@pytest.mark.parametrize("limit", ["within", "slow", "count", "clock"])
+def test_four_writers_reverify_each_replacement_within_runtime_budget(root: _Root, monkeypatch: pytest.MonkeyPatch, limit: str) -> None:
+    """Every replacement is verified again, until the count or the clock of the budget ends it.
+
+    The clock is the test's own, so a loaded machine cannot end the budget early. It starts at the
+    first repeat: in the slow case the first verification alone takes ten budgets, and the one
+    identical install that follows is still verified again and accepted.
+    """
     policy = RunPayloadPolicy().reopen_policy
     pending = root.claim()
-    competing = policy.max_reopens + 1 if exhausted else 3
+    now = [1000.0]
+    monkeypatch.setattr(files, "monotonic", lambda: now[0])
+    competing = {"within": 3, "slow": 1, "count": policy.max_reopens + 1, "clock": 4}[limit]
+    # In the clock case each replacement costs 0.4 of the budget, which starts at the first repeat:
+    # the fourth replacement ends it, long before the count does.
+    step = policy.budget_seconds * 0.4 if limit == "clock" else 0.0
+    assert competing <= policy.max_reopens or limit == "count"
     sync = os.fsync
     synced: list[os.stat_result] = []
 
@@ -814,24 +825,27 @@ def test_four_writers_reverify_each_replacement_within_runtime_budget(
         sync(fd)
         if root.path.exists() and os.path.samestat(os.fstat(fd), root.path.stat()):
             synced.append(os.fstat(fd))
+            if limit == "slow" and len(synced) == 1:
+                now[0] += policy.budget_seconds * 10
             if len(synced) <= competing:
                 other = root.path.with_name("peer")
                 other.write_bytes(DATA)
                 other.replace(root.path)
+                now[0] += step
 
     monkeypatch.setattr(os, "fsync", install_peer)
-    if exhausted:
-        with pytest.raises(files.PayloadUnavailableError, match="Cannot verify the installed payload") as refusal:
-            files.verify_member(root.binding, pending, pending.members[0], content=DATA, policy=policy)
-        assert refusal.value.observation is None
-        assert len(synced) == competing
-        assert not os.path.samestat(synced[-1], root.path.stat())
-    else:
+    if limit in ("within", "slow"):
         proof = files.verify_member(root.binding, pending, pending.members[0], content=DATA, policy=policy)
         assert len(synced) == competing + 1
         assert os.path.samestat(synced[-1], root.path.stat())
         with root.db.write_connection() as conn:
             seal_on(conn, root.binding, pending, verified=(proof,))
+    else:
+        with pytest.raises(files.PayloadUnavailableError, match="Cannot verify the installed payload") as refusal:
+            files.verify_member(root.binding, pending, pending.members[0], content=DATA, policy=policy)
+        assert refusal.value.observation is None
+        assert len(synced) == competing
+        assert not os.path.samestat(synced[-1], root.path.stat())
 
 
 @pytest.mark.parametrize("where", ["orphan", "postinstall", "held", "bounded"])

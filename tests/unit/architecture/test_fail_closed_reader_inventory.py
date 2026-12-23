@@ -83,6 +83,18 @@ _REVIEWED_UNRESOLVED: dict[tuple[str, str], str] = {
         "elspeth.web.coordination.composer_operation_authority._sound_records",
     ): "Raw SQL execute on the caller's connection; a page the driver cannot load is read again one row at a time.",
     (
+        "src/elspeth/web/coordination/run_recovery_authority.py",
+        "elspeth.web.coordination.run_recovery_authority.RepositoryGlobalRunRecoveryAuthority.list_recoverable_run_records",
+    ): "Raw SQL execute of one run's row; a value that cannot be loaded or decoded takes the run's place as its own damage.",
+    (
+        "src/elspeth/web/coordination/run_recovery_authority.py",
+        "elspeth.web.coordination.run_recovery_authority.RepositoryGlobalRunRecoveryAuthority.read_recoverable_run_record",
+    ): "Raw SQL execute of one run's row; a value that cannot be loaded or decoded is raised as the run's own damage.",
+    (
+        "src/elspeth/web/coordination/run_recovery_authority.py",
+        "elspeth.web.coordination.run_recovery_authority.RepositoryGlobalRunRecoveryAuthority.verify_recoverable_start_permit",
+    ): "Raw SQL execute of one run's start permit; a value that cannot be loaded or verified is raised as the run's own damage.",
+    (
         "src/elspeth/web/doctor.py",
         "elspeth.web.doctor._initialize_via_engine",
     ): "Schema initialization SQL execute does not dispatch a session reader.",
@@ -186,7 +198,7 @@ _REVIEWED_CALLBACKS: dict[tuple[str, str], str] = {
     ): "Checkpoint failure after recording a discard stops processing with a chained AuditIntegrityError.",
     (
         "src/elspeth/engine/executors/sink.py",
-        "elspeth.engine.executors.sink.SinkExecutor.write",
+        "elspeth.engine.executors.sink.SinkExecutor._write_group",
     ): "Checkpoint failure after a durable sink effect becomes an AuditIntegrityError to prevent silent replay.",
     (
         "src/elspeth/engine/executors/sink_effects.py",

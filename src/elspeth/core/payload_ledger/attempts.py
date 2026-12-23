@@ -25,6 +25,7 @@ from elspeth.contracts.payload_identity import (
     PayloadAuthority,
     PayloadBinding,
     PayloadHolderKind,
+    PayloadUnderRemovalError,
     PayloadUnregisteredError,
     _check_id,
     _check_text,
@@ -48,7 +49,7 @@ from elspeth.core.landscape.schema import payload_namespaces_table as namespaces
 from elspeth.core.landscape.schema import payload_quarantine_table as quarantine
 from elspeth.core.payload_ledger.authority import _require_writer, require_authority_on
 from elspeth.core.payload_ledger.binding import recheck_payload_binding
-from elspeth.core.payload_ledger.protection import has_live_sources_on, refresh_hints_on, require_unfrozen_on
+from elspeth.core.payload_ledger.protection import frozen_claim, has_live_sources_on, refresh_hints_on, require_unfrozen_on
 from elspeth.core.payload_ledger.transitions import DigestVersion, transition_digest
 
 # The widest member insert has nine bind parameters per row.
@@ -195,7 +196,7 @@ def _acquire_page(
         row = current.get(key)
         prior = DigestVersion(PayloadDigestState(row.state), row.incarnation) if row is not None else None
         if prior is not None and prior.state is PayloadDigestState.DELETING:
-            raise PayloadAttemptError("Cannot acquire a deleting payload")
+            raise PayloadUnderRemovalError("Payload is under removal")
         receipt = row.byte_receipt if row is not None else None
         if not member.supplied and receipt is None:
             raise PayloadAttemptError("Payload adoption requires a current receipt")
@@ -363,9 +364,19 @@ def _coverage_on(
 
 def matches_attempt_on(conn: Connection, binding: PayloadBinding, handle: PendingAttempt | SealedAttempt) -> bool:
     """Read back an exact commit without granting fresh permission to use it."""
-    if not isinstance(handle, (PendingAttempt, SealedAttempt)) or not isinstance(binding, PayloadBinding):
-        raise PayloadAttemptError("Expected an attempt and its payload binding")
-    key = handle.authority.holder
+    return matches_attempts_on(conn, binding, (handle,))
+
+
+def matches_attempts_on(conn: Connection, binding: PayloadBinding, handles: Sequence[PendingAttempt | SealedAttempt]) -> bool:
+    """Read back a bounded page of distinct attempts of one holder, all of them or none."""
+    if (
+        not handles
+        or any(not isinstance(handle, (PendingAttempt, SealedAttempt)) for handle in handles)
+        or not isinstance(binding, PayloadBinding)
+    ):
+        raise PayloadAttemptError("Expected attempts and their payload binding")
+    authority = handles[0].authority
+    key = authority.holder
     h, n = holders.c, namespaces.c
     bound = (
         select(h.reservation_id)
@@ -379,13 +390,13 @@ def matches_attempt_on(conn: Connection, binding: PayloadBinding, handle: Pendin
             h.kind == key.kind,
             h.holder_id == key.holder_id,
             h.generation == key.generation,
-            h.reservation_id == handle.authority.reservation_id,
+            h.reservation_id == authority.reservation_id,
         )
     )
     if not conn.scalar(select(bound.exists())):
         return False
     try:
-        _member_evidence_on(conn, binding, handle, lock=False, check_publication=False)
+        _attempts_evidence_on(conn, binding, handles, lock=False, check_publication=False)
     except PayloadAttemptError:
         return False
     return True
@@ -667,6 +678,75 @@ def require_seals_on(conn: Connection, binding: PayloadBinding, authority: Paylo
     return now
 
 
+def require_recorded_seals_on(
+    conn: Connection, binding: PayloadBinding, authority: PayloadAuthority, seals: Sequence[SealedAttempt]
+) -> None:
+    """Compare a page of one holder's attempts with their records, without a lock and without proving the authority."""
+    if any(not isinstance(sealed, SealedAttempt) or sealed.authority != authority for sealed in seals):
+        raise PayloadAttemptError("Expected sealed payload attempts of the current authority")
+    for page in batched(seals, _PAGE, strict=False):
+        _attempts_evidence_on(conn, binding, page, lock=False, check_publication=True)
+
+
+def count_publishable_on(conn: Connection, binding: PayloadBinding, holder: HolderKey, *, after: str | None, last: str) -> int:
+    """Lock and count a holder's sealed members in one range of digests that a publication may name now.
+
+    The caller has compared each seal with its records. Those do not change,
+    so this checks only what another writer can change: the protection of the
+    member, the state of its digest, a freeze for retention and a discrepancy
+    that the acquisition has not seen.
+    """
+    claim, acquired, digest = claims.c, acquisitions.c, digests.c
+    unseen = (
+        select(quarantine.c.original_event_id)
+        .where(
+            quarantine.c.namespace == claim.namespace,
+            quarantine.c.sha256 == claim.sha256,
+            quarantine.c.clearance_event_id.is_(None),
+            ~select(quarantine_links.c.original_event_id)
+            .where(
+                quarantine_links.c.attempt_id == claim.attempt_id,
+                quarantine_links.c.namespace == quarantine.c.namespace,
+                quarantine_links.c.sha256 == quarantine.c.sha256,
+                quarantine_links.c.original_event_id == quarantine.c.original_event_id,
+            )
+            .correlate(quarantine, claims)
+            .exists(),
+        )
+        .correlate(claims)
+        .exists()
+    )
+    held = (
+        select(claim.sha256)
+        .select_from(claims)
+        .join(acquisitions, and_(acquired.attempt_id == claim.attempt_id, acquired.sha256 == claim.sha256))
+        .join(digests, and_(digest.namespace == claim.namespace, digest.sha256 == claim.sha256))
+        .where(
+            claim.namespace == binding.namespace,
+            claim.kind == holder.kind,
+            claim.holder_id == holder.holder_id,
+            claim.generation == holder.generation,
+            claim.sha256 <= last,
+            claim.state == PayloadClaimState.SEALED,
+            claim.protection_ended_by.is_(None),
+            claim.retirement_id.is_(None),
+            acquired.incarnation == claim.incarnation,
+            acquired.protection_ended_by.is_(None),
+            digest.incarnation == claim.incarnation,
+            digest.state == PayloadDigestState.ACTIVE,
+            digest.protection_hint == 1,
+            or_(acquired.byte_receipt.is_(None), acquired.byte_receipt == digest.byte_receipt),
+            ~frozen_claim(),
+            ~unseen,
+        )
+        .order_by(claim.sha256)
+        .with_for_update(of=digests)
+    )
+    if after is not None:
+        held = held.where(claim.sha256 > after)
+    return conn.scalar(select(func.count()).select_from(held.subquery())) or 0
+
+
 def _claim_pair() -> ColumnElement[bool]:
     c, a = claims.c, acquisitions.c
     return and_(
@@ -810,15 +890,23 @@ def end_attempt_protection_on(
 def require_holder_attempt_dispositions_on(conn: Connection, binding: PayloadBinding, *, holder: HolderKey) -> None:
     """Check all attempts, including previously aborted and reaped members, on retirement and retry."""
     t = attempts.c
-    missing = select(t.attempt_id).where(
+    identity = (
         t.namespace == binding.namespace,
         t.kind == holder.kind,
         t.holder_id == holder.holder_id,
         t.generation == holder.generation,
-        ~attempt_disposition_complete(),
     )
-    if conn.scalar(select(missing.exists())):
+    settled = (PayloadAttemptState.INVALIDATED, PayloadAttemptState.REAPED, PayloadAttemptState.RETIRED)
+    if conn.scalar(select(select(t.attempt_id).where(*identity, t.state.not_in(settled)).exists())):
         raise PayloadAttemptError("Incomplete staging attempt dispositions")
+    for state in settled:
+        # One statement for a large holder would grow with it.
+        page = select(t.attempt_id, attempt_disposition_complete()).where(*identity, t.state == state).order_by(t.attempt_id).limit(_PAGE)
+        rows = conn.execute(page).all()
+        while rows:
+            if not all(complete for _, complete in rows):
+                raise PayloadAttemptError("Incomplete staging attempt dispositions")
+            rows = conn.execute(page.where(t.attempt_id > rows[-1].attempt_id)).all() if len(rows) == _PAGE else []
 
 
 def abort_on(conn: Connection, binding: PayloadBinding, pending: PendingAttempt, *, disposition_id: str) -> None:

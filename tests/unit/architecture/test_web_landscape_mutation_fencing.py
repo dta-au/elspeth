@@ -334,6 +334,7 @@ _MUTATION_APIS: tuple[MutationApi, ...] = (
             "reserve",
             "claim_preparation",
             "complete_plan",
+            "reopen_plan",
             "acquire_lease",
             "heartbeat_lease",
             "takeover_expired",
@@ -371,7 +372,8 @@ _EXPECTED_API_CATEGORY_COUNTS = {
     "execution": 22,
     # QR (lane 5887): 23 -> 24, TokenSchedulerRepository.ingest_quarantine_row_with_pending_sink.
     "scheduler": 24,
-    "sink-effect": 11,
+    # reopen_plan: 11 -> 12, a first write whose target changed before the swap is planned again.
+    "sink-effect": 12,
     "checkpoint": 2,
     "audit-export": 3,
 }
@@ -714,8 +716,15 @@ def _verb_authority_scope(path: str, method: str) -> str:
 # The ledger's remaining writes, cancellation seat and paired renewal add
 # 85 net sites. The two operation completion paths share a single CAS.
 # Both empty and nonempty releases use the same group_records insert.
+# Inline payload registration adds six inserts, all in inline._register_on: the same six
+# tables the two-phase claim and seal write. The write set is unchanged.
 # record_group_losses marks a loss adopted once its claim has told the closer.
-_EXPECTED_DML_COUNT = 257
+# A source pin and a RUN reservation move their end while their owner makes progress:
+# pins._renew_live_pin and authority.renew_staging_on, one update each. A staged header
+# writes its prepared associations and obligations in publication._write_staged_on.
+# The members of a source pin are inserted by pins.store_drafted_pin_on, before the namespace
+# is locked; those of a share pin still by pins._issue.
+_EXPECTED_DML_COUNT = 270
 # D8.1 (P4-D8 elspeth-43ddb79074): 6ca139a7… → 504d39e2…. Count 139 and the write set
 # unchanged; twelve construction FINGERPRINTS moved because the constructions
 # themselves were rewritten to fence first / execute once: the eleven
@@ -860,12 +869,17 @@ _EXPECTED_DML_COUNT = 257
 # _adopt_committed_losses is the one new site. _transition_on also keeps the row of
 # a failed item whose children still need their work; same fenced update.
 # Returning reserved payloads before a refused purge moves four payload statements into
-# shared helpers: closure._unassign_seed and issuance._return_member. Same 257 sites and
+# shared helpers: closure._unassign_seed and issuance._return_member. Same sites and
 # write set; only the reservation update's disposition value has another name.
 # The publication insert writes one page of members in one statement: the fingerprint of
 # publication._write_on moves a47a619ce88571e1 -> f23d981adc719bdc. Measured by the gate's
 # scanner against an archive of the base: one moved, 257 remain, write set unchanged.
-_EXPECTED_DML_INVENTORY_SHA256 = "5fb58bd5645c296df39ab28821d09de210be51bf1286e4a5085145375409fa96"
+# SinkEffectLifecycle.reopen_plan clears an unpublished plan inside one leader fence: two
+# updates arrive, sink_effects and sink_effect_members. Measured by the gate's scanner
+# against the base tree: 257 -> 259, no departures, write set unchanged. With the six inserts
+# of the inline payload registration the merged tree has 265, and with the four writes of the
+# renewals and the staged header 269.
+_EXPECTED_DML_INVENTORY_SHA256 = "0f2ab727537028bd9b8c7b82fc6feabe02b69f46f0ea97945361f51591852044"
 _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
     {
         ("aggregation_result_members", "insert"),
@@ -1147,7 +1161,7 @@ _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
 # A confirmed Web failure before engine handoff now consumes the matching
 # unstarted permit through a freshly constructed recorder.
 # The collector guard delegates one atomic release in place of separate flush, hold and quarantine writes.
-_EXPECTED_CALL_COUNT = 272
+_EXPECTED_CALL_COUNT = 273
 # Release integration retains the ACA callers and the Dataverse lifecycle
 # wrapper: six validation writes move from load() to _load_rows().
 # AGG-ERROR-EDGE: 0b7a9382… -> d82c45a5…, the one caller added above.
@@ -1192,7 +1206,8 @@ _EXPECTED_CALL_COUNT = 272
 # activated store is installed on a separate factory only after acquisition.
 # expand_token moves from handle_transform_node to _mint_expansion with the same
 # authority arguments: a re-claim after an expansion mints through it too.
-_EXPECTED_PRODUCTION_CALLER_SHA256 = "82c405727bae2b3396a7492a7878390626a874244f521084e80f1d790d283af4"
+# SinkEffectCoordinator._execute_effect_under_lease -> reopen_plan: one arrival, 272 -> 273.
+_EXPECTED_PRODUCTION_CALLER_SHA256 = "2e7150bfa7386ff8e27d650fe760842c88ab438b4dee89fbddee6b9b68c0c769"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
 # ExecutionRepository.complete_aggregation_failure -> insert_batch_transform_errors_on,
 # -> NodeStateRepository.record_routing_event_on, -> NodeStateRepository.complete_node_state_on,
@@ -1252,12 +1267,29 @@ _EXPECTED_PRODUCTION_CALLER_SHA256 = "82c405727bae2b3396a7492a7878390626a874244f
 # The release uses its locked connection for holds, flush and quarantines. The scheduler event carries the follower result.
 # A refused payload reference records its decision under the caller's worker fence:
 # _save_refused -> _insert_event_on. One arrival.
+# A temporary payload that no acquisition names records its decision and its outcome:
+# cleanup_orphan_temp -> _insert_event_on, twice. Measured by scripts/fencing_inventory.py
+# --baseline against 9f2e59b19d: one arrived edge of multiplicity two, none departed or moved.
+# Inline payload registration: inline._register_on is called from the settle phase and from
+# _record_on, and completes an open first install through transitions.transition_digest.
 # An item outcome writes its member losses inside its own fenced transaction:
 # record_token_outcome -> record_group_losses. The close of that claim marks such
 # a loss adopted: record_group_losses -> _adopt_committed_losses. Two arrivals.
+# The inline registration and the temporary-payload cleanup arrive together. Measured by
+# scripts/fencing_inventory.py --baseline against the tree without either: five arrived edges
+# (_settle.register -> _register_on, _record_on -> _register_on, _register_on -> transition_digest,
+# write_publication_on -> _write_on, cleanup_orphan_temp -> _insert_event_on), none departed or moved.
 # Returning reserved payloads adds eight payload helper edges (closure: _save and
 # _unassign_seed, issuance: _return_member) and replaces three.
-_EXPECTED_SUBORDINATE_EDGE_COUNT = 252
+# The checks that also move an end call the two renewals: three edges to _renew_live_pin
+# (whole pin, page, share use) and seven to renew_staging_on (manifest twice, borrowed members,
+# source pin twice, store, preparation page). _write_on -> _write_staged_on is the last arrival;
+# _publish_on -> _write_on moves cd0fbca9c150fabe -> cd8f67d6fd2aad5d. None departed.
+# The rows of a source pin and of a staged header go in before the namespace is locked. Seven edges
+# to _insert_pin_on, _insert_headers_on, _insert_declarations_on and store_drafted_pin_on and one from
+# store_staged_rows_on arrive; two to renew_staging_on, issue_source_pin_on -> _issue and
+# _write_on -> _write_staged_on depart, and _publish_on -> _write_on moves back.
+_EXPECTED_SUBORDINATE_EDGE_COUNT = 273
 # Export retry repair: 154 edges remain; _reserve_export -> _lock_stream moves
 # 30cdda6842ae896d -> 79fef0a1995bd81d because create excludes existing winners.
 # Measured by the gate's scanner against 49c184508: one moved, no arrivals/departures.
@@ -1292,7 +1324,13 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 252
 # rejections: _insert_event_on is called from the phase bodies _save_rejection.save and
 # _save_refused.save instead of record_rejection and record_refused_references. Same helper and
 # call fingerprints; measured against an archive of the base: two moved, no arrivals or departures.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "3fbb5c25349bdb0e160d4095313273a368eb839e7a04e77490c04c7cccd56a8d"
+# An executing run's payloads are registered a page at a time on the same connection:
+# inline._record_on and inline._settle.register pass all entries to one _register_on,
+# which passes the worker of each entry's own seal to transition_digest, and
+# publication.write_publications_on passes a page to _write_on. Measured by the gate's
+# scanner against the merge before this step: four moved, one of them with its caller
+# renamed, no arrivals or departures.
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "2ca27f247947dcd27d3d3fa3376dc5f3d11c6dc4a94531f30beb80b797fa7e94"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -1306,13 +1344,14 @@ _EXPECTED_SUBORDINATE_EDGE_SHA256 = "3fbb5c25349bdb0e160d4095313273a368eb839e7a0
 # calls departed together with its export seat. No new callers arrived.
 _EXPECTED_COORDINATION_CALL_COUNT = 29
 _EXPECTED_COORDINATION_CALL_SHA256 = "635716512f8a3bec4151db0974e9cfd857be059bbf031f4615b64428baff1e30"
-_EXPECTED_INTERNAL_EDGE_COUNT = 93
+_EXPECTED_INTERNAL_EDGE_COUNT = 94
 # QR (lane 5887): d1af3e66… -> the value below, 92 -> 93: the internal
 # insert_row_with_token_on edge moves from DataFlowRepository.create_quarantine_row_with_token
 # (deleted) to SchedulerQueueRepository.ingest_quarantine_row_with_pending_sink, and the
 # facade edge TokenSchedulerRepository.ingest_quarantine_row_with_pending_sink -> self.queue
 # arrives (commit 1 pinned an intermediate tree without it; measured on 874fdb7c7).
-_EXPECTED_INTERNAL_EDGE_SHA256 = "b8de17b877a81648f74537a86b1f119e5f49684d9f6d8ec29ad92e4890ca0b68"
+# SinkEffectRepository.reopen_plan -> SinkEffectLifecycle.reopen_plan: one arrival, 93 -> 94.
+_EXPECTED_INTERNAL_EDGE_SHA256 = "34b179f143dee5815fce80017db920a7343e6ed96cb4f2f7e747e2cf16300405"
 
 
 def _repo_root() -> Path:
@@ -6599,7 +6638,7 @@ _reserve_CANCEL_ROUTE_PATH = "src/elspeth/web/sessions/routes/composer/operation
 _reserve_CANCEL_ROUTE_SHA256 = "d765fb0354e409b65dd6214f176c45b2015431ed11def9b3987d289b82a8524f"
 _reserve_CANCEL_CONSUMERS = {
     "src/elspeth/web/composer_watch_reads.py": "099b7e92f3617d5d9f39b479c1f21f229375e24e20208d294c822d7099cf6e3f",
-    "src/elspeth/web/sessions/composer_turn.py": "ee051ff50c4d7f6d1f54bb22d28b162d04d4730b2a4cb89ea4016e701a01d468",
+    "src/elspeth/web/sessions/composer_turn.py": "e55e114c8686f3002d8f3dac3ad102e1dd0b302d3634392a2bb9418bfbda9555",
     "src/elspeth/web/sessions/composer_async_worker.py": "6f401e07f254066a90e0941356d6e4f7bf62748704ae67773f9323560bbd210f",
 }
 
@@ -11009,10 +11048,10 @@ def _reserve_local_owner_call_receipts(units):
 _reserve_SINK_OWNER_DIGESTS = {
     "RecorderFactory": "d352f6b584213b95e54b12b9648fad48d4d78ce3e1c11854a33691a1b6afabd9",
     # Reviewed: get_group_member_keys reads the same rows and checks each stored key's type. No sink effect use changed.
-    "ExecutionRepository": "462e9c8760034ee5485ac8c734340e2f9764ba2bf3480eb7b43baa2894953545",
-    "SinkEffectRepository": "40d004f6f34f0ee76106cdb65f93a84920eeb27a44c7b18a089c99ac2f0d4c7b",
-    "SinkEffectReservation": "618ed68134033fd1a3c5c903463610d3697581745c95ef9db62b692b078098ac",
-    "SinkEffectCoordinator": "2c98673e47270c1d11c29112bae536726c470993a36c98a3c5a052bd08208794",
+    "ExecutionRepository": "a5e7528d7a50255a2c4745f4a05fc8e912b7e50a48114bd84e621107652fad20",
+    "SinkEffectRepository": "11a27c6b8b74d75795ae2663e988b4c1494598d90c900427515c62d3680c020e",
+    "SinkEffectReservation": "55f27e596bdd31da5dd223fc356abe780df025512eb734556e071b404a59e61b",
+    "SinkEffectCoordinator": "2a27ff703e4743f6c56312e935caeed0d80f1d4ef6ccc69369f19678207e8ed0",
 }
 # Every member the coordinator keeps, with the value its constructor gives it.
 _reserve_SINK_COORDINATOR_MEMBERS = (
@@ -11045,9 +11084,14 @@ _reserve_SINK_COORDINATOR_USES = {
     "_held_lease_remaining_seconds": ("self._effects.lease_validity_seconds()",),
     "_member_attempt_context": ("self._factory.execution",),
     "_execute_effect": (
+        "self._factory.data_flow.get_node_contracts()",
+        "self._plan_and_execute(sink)",
+        "self._plan_and_execute(sink)",
+    ),
+    "_plan_and_execute": (
         "self._effects",
         "self._execute_effect_under_lease(sink)",
-        "self._factory.data_flow.get_node_contracts()",
+        "self._needs_new_plan(sink)",
         "self._prepare(sink)",
     ),
     "_execute_effect_under_lease": (
@@ -11056,9 +11100,16 @@ _reserve_SINK_COORDINATOR_USES = {
         "cast(sink)",
         "self._commit(sink)",
         "self._effects.get_attempts()",
+        "self._effects.reopen_plan()",
         "self._is_member_effect_adapter(sink)",
         "self._is_restaging_adapter(sink)",
+        "self._needs_new_plan(sink)",
         "self._reconcile(sink)",
+    ),
+    "_needs_new_plan": (
+        "isinstance(sink)",
+        "self._effects.get_attempts()",
+        "sink.effect_needs_new_plan()",
     ),
     "_is_restaging_adapter": ("isinstance(sink)",),
     "_is_member_effect_adapter": ("isinstance(sink)",),
@@ -11120,9 +11171,9 @@ _reserve_SINK_COORDINATOR_USES = {
     "_reconcile": (
         "self._effects.begin_attempt()",
         "self._effects.get_attempts()",
-        "self._effects.get_attempts()",
         "self._effects.mark_response_lost()",
         "self._effects.record_attempt_result()",
+        "self._needs_new_plan(sink)",
         "sink.effect_call_type",
         "sink.reconcile_effect()",
     ),
@@ -11654,7 +11705,11 @@ def _reserve_sink_effect_disjoint_receipts(units):
         no_fault_hook_callers.add((caller_path, id(calls[0])))
     inline_requests = set()
     sink_unit = indexed.get("src/elspeth/engine/executors/sink.py")
-    for method_name, sink_name in (("_write_primary_effect", "sink"), ("_handle_failsink_effect_diversions", "failsink")):
+    # Rows refused before their output are recorded without it, so its headers are not bound for them.
+    for method_name, sink_name, only_for in (
+        ("_write_primary_effect", "sink", "refusals is None and "),
+        ("_publish_fallback_effect", "failsink", ""),
+    ):
         method = _reserve_node_at(sink_unit, "SinkExecutor." + method_name) if sink_unit is not None else None
         calls = (
             []
@@ -11682,7 +11737,8 @@ def _reserve_sink_effect_disjoint_receipts(units):
         constructor = calls[0].func.value
         header_binders = [ast.unparse(keyword.value) for keyword in constructor.keywords if keyword.arg == "bind_original_headers"]
         if any(keyword.arg is None for keyword in constructor.keywords) or header_binders != [
-            f"{sink_name}.bind_original_header_contract if ctx.run_mode is RunMode.LIVE and {sink_name}.needs_resume_field_resolution else None"
+            f"{sink_name}.bind_original_header_contract "
+            f"if {only_for}ctx.run_mode is RunMode.LIVE and {sink_name}.needs_resume_field_resolution else None"
         ]:
             return ["sink-effect original-header supplier changed " + method_name], {}
         inline_requests.add((sink_unit.path, id(calls[0].args[0])))
@@ -11728,12 +11784,12 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/core/payload_ledger/runtime.py",
             "RunPayloadStore",
-            "28f3a40d251eb83df835738ebd36a424d708271ef43e7240d418af16fc5785fa",
+            "a7a8d2152e20d5a93cb617be7b34ba0a6b88606fbe316149d70253c0301b72b1",
         ),
         (
             "src/elspeth/core/payload_ledger/runtime.py",
             "RunPayloadContext",
-            "53f993534da3cf70d899018628abc31f6073e2954847635fd37da2eb68870429",
+            "ebf01043559e43c99ed52bba5aeb6abcce8cdc7f0b1597c7617baf8fa898e465",
         ),
         (
             "src/elspeth/core/payload_ledger/permit.py",
@@ -15757,7 +15813,7 @@ def _payload_mismatch_read(node: ast.Call, resolver: _Resolver) -> bool:
     if (
         ast.unparse(node) != "conn.execute(self.query.add_columns(*columns).limit(1))"
         or hashlib.sha256(_registry_executable_ast(unit.source).encode()).hexdigest()
-        != "a80f511c2f9e84b45e3ab11ab08ee6d776732a0290a86bcc09de0cd697da2aa0"
+        != "99d3eb269e8f7351420a6c1d2622d2e0a8ba7a5ac89c62aa40b7bca1e300fcb8"
         or stable_ast_dump(unit.tree) != stable_ast_dump(ast.parse(unit.source))
     ):
         return False
@@ -16154,9 +16210,10 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     # Engines report the state of a refused psycopg2 connect, and an SQLite error without a result
     # code is read as such. Locked EMPTY admission, occupancy and stamping are unchanged.
     # A run at work asks for a busy write lock as long as it is held, engines probe a silent
-    # server, and two index names of the work queue changed. Locked EMPTY admission, occupancy
+    # server, and two index names of the work queue changed. One stream per output changes two
+    # required schema names, and four index names join them. Locked EMPTY admission, occupancy
     # and stamping are unchanged.
-    "src/elspeth/core/landscape/database.py": "6de692c5f23f0f1d268162fba42f905b18b6b28d7c7951b594f45d1a97e9871c",
+    "src/elspeth/core/landscape/database.py": "fd21654f61fd0df219347786661fe92ec7a6ea721dd96418e2ad49322a1b4468",
     "src/elspeth/core/schema_shape.py": "5b32f7faf09a03a7c482b48a092eb0f7cf5811eb927302ad72820fde81ceccb0",
 }
 
@@ -18276,8 +18333,11 @@ _REVIEWED_REGISTRY_MODULES = {
     # everybody else keeps the liveness window. The repeat still starts before the transaction begins.
     # Both writable constructors call keep_connections_alive after report_refused_sessions: it adds
     # connect options and one SET after connect. Two index names of the work queue changed.
+    # One stream per output: the required names lose ck_sink_effect_streams_role and take
+    # uq_sink_effect_stream_output. Four indexes join _REQUIRED_INDEXES: empty groups, waiting
+    # sink rows, held rows and losses that no leader replayed.
     # Guard installation and order, write intent and clock issuance are unchanged.
-    "src/elspeth/core/landscape/database.py": "2d704e5b585b8254a130724491bdf326256be5dd43cd6ffa73f6e57f804da1b6",
+    "src/elspeth/core/landscape/database.py": "7671f30bd65d9b873fb9c6a0b54e7b9bf703416040ac59e5c9ddebcfae623215",
     # ed3327b4… -> the value below: a confirmation read that has an arbitration budget of
     # its own is repeated in a loop inside the confirmation. The guard, the commit route
     # checks, the independent transaction and the required lookup are unchanged, and the
@@ -18315,6 +18375,11 @@ _REVIEWED_REGISTRY_MODULES = {
     # LOCAL statements, their readback, the binding recheck and "never repeat after COMMIT was sent"
     # are unchanged.
     _PAYLOAD_ARBITRATION_PATH: "05e3bf75175e36bde70f6b3b50ae18cdbe212bd13a2c2633b103ecf719f2450c",
+    # The rule for a session that no server judged, which the arbitration digest held until it moved
+    # here. Reviewed: a connect error with no statement counts only when the failed connection reports
+    # no backend, no password used and none asked for; psycopg2 reads that at connect, psycopg from
+    # the error. A change to the rule needs a new review of what the heartbeat and a ledger step repeat.
+    "src/elspeth/core/landscape/refused_sessions.py": "5edc90c980c377f318534c7184bc579ea10ef3c2cfc67dee678644c8f9dfc35b",
 }
 
 
@@ -19602,7 +19667,10 @@ _DEADLINE_REGISTRY_NAMESPACES = frozenset(
 
 
 _PAYLOAD_CONTRACTS = {
-    "src/elspeth/contracts/payload_identity.py": "89b40a5308fc25376f70e0baa08cd384e3bb44dc05d88a261fe8a1f9078367d1",
+    # 89b40a53… -> the value below: two string constants, PAYLOAD_REMOVAL_STOPPED and PAYLOAD_REMOVAL_UNRESOLVED,
+    # the texts a run ends with when it waited for a removal that nobody works on, and PayloadUnderRemovalError,
+    # a PayloadAttemptError that adds no field and no check. No other class, field or check changed.
+    "src/elspeth/contracts/payload_identity.py": "9eb7e757ad456d95fda3561faa13297f0def0039b40963516899b943e62bcc6e",
     "src/elspeth/contracts/payload_admission.py": "8550b50cae7381369fecd312479f7a513bc07c299ce9f8191cbba90c4a161fff",
     # 506712bb… -> the value below: ArbitrationLimits gains confirmation_timeout_ms and the
     # shipped lock, statement, idle and operation limits are longer. No field that names
@@ -19610,8 +19678,9 @@ _PAYLOAD_CONTRACTS = {
     # 4c3d1cb2… -> the value below: ArbitrationLimits gains completion_timeout_ms, the time
     # that a committed claim has for its seal or abort. Nothing else changed.
     # 3b644d43… -> the value below: adds OperationDeadline, a deadline that waiting for others and own
-    # work can move, and own_work. No field that names an authority, a holder or a storage class changed.
-    "src/elspeth/contracts/payload_policy.py": "3ecef889d34c4be1b1d9c27d98cbc77d3b760e7925d69d04c2c6b3be6083d7b4",
+    # work can move, and own_work. The budget of a step that reads a whole manifest grows with its
+    # pages. No field that names an authority, a holder or a storage class changed.
+    "src/elspeth/contracts/payload_policy.py": "986fd3be6ebccc24b864c86d48557c25508fe807418ca1464b090eb7a7506495",
     "src/elspeth/contracts/row_data.py": "d961f98aaea1a8c8cb8fd932addf0dafc3b35aa845e83d518537bf55ef5b3ea3",
 }
 
@@ -19620,9 +19689,9 @@ _FINALIZATION_PAYLOAD_MODULES = {
     **_PAYLOAD_CONTRACTS,
     # Exact active-owner promotion (or fully retired, cancelled staging),
     # verified publication seals, and same-seat prior-epoch invalidation.
-    f"{_PAYLOAD_LEDGER_PREFIX}admission.py": "a83f53853ec25e2b4fd8301a014371b670f5be02a4ad820590ae4e2ca36f6efa",
-    f"{_PAYLOAD_LEDGER_PREFIX}authority.py": "865bc9e56ddbfd414d0ddf36166c4c1a62bf508362d83983903eb6f2e9d9c79d",
-    f"{_PAYLOAD_LEDGER_PREFIX}publication.py": "cdf572e64280bfdbe4430c7b1c23092256ee26c5e474ff5b1df53e38f9bcfde1",
+    f"{_PAYLOAD_LEDGER_PREFIX}admission.py": "fa716c3562b075ea3431b730eb5d245b4de72cf4aa3c2986cc53bd180afd8a19",
+    f"{_PAYLOAD_LEDGER_PREFIX}authority.py": "1917bad68dd8cbc5c4673f2f5cf159211f593b457a4f10f658d6b47d9f4e6066",
+    f"{_PAYLOAD_LEDGER_PREFIX}publication.py": "aebe646e7597a5549cf7ffc800515dbba5965340ac1f100dfbb32ed6aee382d4",
     f"{_PAYLOAD_LEDGER_PREFIX}seat.py": "ccfc0b50494f5a2019588923af2339277ee1122091b1f2ba49712c82f063aaf5",
 }
 _FINALIZATION_PAYLOAD_PATHS = frozenset({_PAYLOAD_DURABILITY_PATH, _PAYLOAD_ARBITRATION_PATH, *_FINALIZATION_PAYLOAD_MODULES})
@@ -19726,7 +19795,7 @@ def _payload_contract_argument(unit, resolver, node, argument_name):
             and argument_name == f"elspeth.contracts.payload_identity.PayloadHolderKind.{kind}"
             and callee == "elspeth.core.payload_ledger.closure._due_page"
             and ast.unparse(node) == f"_due_page(conn, binding, PayloadHolderKind.{kind}, cutoff, after, limit, snapshot=snapshot)"
-            and _payload_value_consumer(unit, "_due_page", "fa0e7aea81431e60ca404125f4ea68a1e273006da65a505075265dff6252fa94")
+            and _payload_value_consumer(unit, "_due_page", "36768d5decfeb7cc51679acc95e6dae3b0307781b677a889c0a8861fa16f6dce")
         )
     if unit.path == f"{_PAYLOAD_LEDGER_PREFIX}grants.py":
         parent = next(_ancestors(node), None)
@@ -20157,7 +20226,7 @@ def begin_run(self, config: Mapping[str, Any], canonical_version: str, *, run_id
     if isinstance(payload_admission, RunPayloadAdmission) and (not cancelled):
         stage = payload_admission.staging
         publication_id, operation_id = run_header_publication_keys(stage.reservation_id)
-        publication = prepare_receipt(payload_admission.binding, stage, publication_id=publication_id, operation_id=operation_id, owner_table='runs', owner_key=run.run_id, seals=payload_admission.sealed, associations=payload_associations, source_load=None)
+        publication = prepare_staging(payload_admission.binding, stage, publication_id=publication_id, operation_id=operation_id, owner_table='runs', owner_key=run.run_id, seals=payload_admission.sealed, associations=payload_associations)
 
     def observe(conn: Connection) -> Run | None:
         current = self._observe_header_on(conn, run.run_id, run_start_permit, config_hash=config_hash, rate_limit_policy_json=run.rate_limit_policy_json, canonical_version=canonical_version, openrouter_catalog_sha256=openrouter_catalog_sha256, openrouter_catalog_source=openrouter_catalog_source, initiated_by_user_id=initiated_by_user_id, auth_provider_type=auth_provider_type, source_schema_json=source_schema_json, runtime_val_manifest_json=runtime_val_manifest_json, web_plugin_policy_evidence=web_plugin_policy_evidence, run_prompt_inputs=run_prompt_inputs)
@@ -20166,17 +20235,20 @@ def begin_run(self, config: Mapping[str, Any], canonical_version: str, *, run_id
         return current
 
     def confirm(conn: Connection) -> bool:
-        return matches_admission_on(conn, run_id=run.run_id, admission=payload_admission, permit=run_start_permit) and observe(conn) is not None and (publication is None or matches_publication_on(conn, publication))
+        return matches_admission_on(conn, run_id=run.run_id, admission=payload_admission, permit=run_start_permit) and observe(conn) is not None and (publication is None or matches_publication_on(conn, publication.receipt))
     worker_id = leader_worker_id or mint_worker_id(run.run_id)
     coordination = self._coordination_repo
     try:
+        checked = check_admission(self._db, payload_admission, permit=run_start_permit)
         with durable_transaction(self._db, confirm=confirm) as conn:
-            with admit_run_on(conn, run_id=run.run_id, admission=payload_admission, permit=run_start_permit) as admitted:
+            if isinstance(payload_admission, RunPayloadAdmission) and publication is not None:
+                store_staged_rows_on(conn, payload_admission.binding, payload_admission.staging, publication, source_pin=payload_admission.source_pin)
+            with admit_run_on(conn, run_id=run.run_id, admission=payload_admission, permit=run_start_permit, checked=checked) as admitted:
                 if admitted.existing:
                     if isinstance(payload_admission, AuditOnlyAdmission):
                         raise LandscapeRecordError('begin_run — audit record already exists')
                     existing = observe(conn)
-                    if existing is None or (publication is not None and (not matches_publication_on(conn, publication))):
+                    if existing is None or (publication is not None and (not matches_publication_on(conn, publication.receipt))):
                         raise AuditIntegrityError('RUN retry changed staged payload evidence')
                     return existing
                 conn.execute(runs_table.insert().values(run_id=run.run_id, started_at=run.started_at, config_hash=run.config_hash, settings_json=run.settings_json, rate_limit_policy_json=run.rate_limit_policy_json, canonical_version=run.canonical_version, status=run.status.value, payload_mode=admitted.mode, payload_generation=admitted.generation, payload_admission_hash=admitted.admission_hash, completed_at=run.completed_at, run_mode=run.run_mode.value, replay_from_run_id=run.replay_from_run_id, reproducibility_grade=run.reproducibility_grade, source_schema_json=source_schema_json, runtime_val_manifest_json=runtime_val_manifest_json, llm_call_count=run.llm_call_count, seeded_from_cache=False, cache_key=None, openrouter_catalog_sha256=openrouter_catalog_sha256, openrouter_catalog_source=openrouter_catalog_source))
@@ -20193,7 +20265,7 @@ def begin_run(self, config: Mapping[str, Any], canonical_version: str, *, run_id
                 else:
                     leader_token = coordination.register_run_leader_on(conn, run_id=run.run_id, worker_id=worker_id, window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, entry_point='run')
                 if isinstance(payload_admission, RunPayloadAdmission) and publication is not None:
-                    publish_staging_on(conn, payload_admission.binding, payload_admission.staging, admission=admitted, publication_id=publication.publication_id, operation_id=publication.operation_id, owner_table=publication.owner_table, owner_key=publication.owner_key, seals=payload_admission.sealed, associations=publication.associations, source_load=None)
+                    publish_staging_on(conn, payload_admission.binding, payload_admission.staging, admission=admitted, publication=publication)
             if not cancelled:
                 coordination._finalize_leader_registration_on(conn, token=leader_token, window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS)
     except PayloadAdmissionError:
@@ -20323,8 +20395,10 @@ _COORDINATION_FINALIZATION_DEPENDENCIES = {
         "run_header_publication_keys": "elspeth.core.payload_ledger.admission.run_header_publication_keys",
         "PayloadAssociation": "elspeth.contracts.payload_identity.PayloadAssociation",
         "matches_publication_on": "elspeth.core.payload_ledger.publication.matches_publication_on",
-        "prepare_receipt": "elspeth.core.payload_ledger.publication.prepare_receipt",
+        "check_admission": "elspeth.core.payload_ledger.admission_check.check_admission",
+        "prepare_staging": "elspeth.core.payload_ledger.publication.prepare_staging",
         "publish_staging_on": "elspeth.core.payload_ledger.publication.publish_staging_on",
+        "store_staged_rows_on": "elspeth.core.payload_ledger.publication.store_staged_rows_on",
         "durable_transaction": "elspeth.core.payload_ledger.durability.durable_transaction",
         "Run": "elspeth.contracts.Run",
         "RateLimitPolicy": "elspeth.contracts.rate_limit.RateLimitPolicy",
@@ -21249,7 +21323,7 @@ def test_finalization_binds_admission_publication_and_displaced_epoch(finalizati
         ("admission", "workers.c.worker_id == row.leader_worker_id", "True"),
         ("admission", "row.expire_unadmitted is not stage.expire_unadmitted", "False"),
         ("admission", "stage.staging_permit != permit", "False"),
-        ("admission", "h.expires_at > now,", "True,"),
+        ("admission", "row.state != PayloadHolderState.STAGING", "False"),
         ("admission", 'stable_hash(("run-header", reservation_id))', 'stable_hash(("run-header", ""))'),
         ("authority", "h.namespace == binding.namespace,", "True,"),
         ("authority", "_executing(run_id),", "True,"),
@@ -21490,14 +21564,18 @@ def test_finalization_refuses_coordination_graph_mutants(finalization_source_uni
         ("with durable_transaction(self._db, confirm=confirm) as conn:", "with foreign_transaction() as conn:"),
         ("_AUDIT_ONLY: Final = AuditOnlyAdmission()", "_AUDIT_ONLY: Final = other"),
         ("run_header_publication_keys(stage.reservation_id)", "run_header_publication_keys(other)"),
-        ("with admit_run_on(conn,", "with admit_run_on(other_conn,"),
+        ("with admit_run_on(\n                    conn,", "with admit_run_on(\n                    other_conn,"),
+        ("run_start_permit, checked=checked", "run_start_permit, checked=foreign"),
+        ("check_admission(self._db, payload_admission,", "check_admission(self._db, other,"),
         ("coordination.register_cancelled_run_on(conn, run_id=run.run_id)", "coordination.register_cancelled_run_on(conn, run_id=foreign)"),
         ("                if not cancelled:\n", "                if True:\n"),
         ("if row.payloads_purged_at is not None:", "if False:"),
         ("payload_generation=admitted.generation", "payload_generation=None"),
         ("if admitted.existing:", "if False:"),
         ("publish_staging_on(\n                            conn,", "publish_staging_on(\n                            foreign,"),
-        ("matches_publication_on(conn, publication)", "True"),
+        ("store_staged_rows_on(\n                        conn,", "store_staged_rows_on(\n                        foreign,"),
+        ("source_pin=payload_admission.source_pin,", "source_pin=None,"),
+        ("matches_publication_on(conn, publication.receipt)", "True"),
         ("from elspeth.core.payload_ledger.admission import", "from foreign import"),
         ("from elspeth.contracts.payload_admission import", "from foreign import"),
         ("from elspeth.contracts.payload_identity import", "from foreign import"),
@@ -21958,7 +22036,7 @@ def _effect_row_values(conn: Connection, request: SinkEffectReservationRequest, 
     timestamp = read_landscape_transaction_time(conn)
     primary_effect_ids = {member.primary_effect_id for member in identity.members if member.primary_effect_id is not None}
     common_primary_effect_id = next(iter(primary_effect_ids)) if len(primary_effect_ids) == 1 else None
-    return {'effect_id': identity.effect_id, 'run_id': request.run_id, 'sink_node_id': request.sink_node_id, 'role': request.role.value, 'state': SinkEffectState.RESERVED.value, 'protocol_version': SINK_EFFECT_PROTOCOL_VERSION, 'input_kind': request.input_kind.value, 'required_member_ordinal': 0 if request.input_kind is SinkEffectInputKind.PIPELINE_MEMBERS else None, 'required_snapshot_slot': 0 if request.input_kind is SinkEffectInputKind.AUDIT_EXPORT_SNAPSHOT else None, 'config_hash': request.config_hash, 'membership_or_manifest_hash': identity.membership_or_manifest_hash, 'group_payload_hash': identity.group_payload_hash, 'artifact_id': identity.artifact_id, 'artifact_idempotency_key': identity.artifact_idempotency_key, 'target_json': _EMPTY_TARGET_JSON, 'inspection_mode': None, 'inspection_attempt_id': None, 'plan_json': None, 'plan_hash': None, 'descriptor_mode': None, 'expected_descriptor_hash': None, 'precondition_hash': None, 'prepared_at': None, 'lease_owner': None, 'generation': 0, 'lease_expires_at': None, 'lease_heartbeat_at': None, 'reconcile_kind': None, 'reconcile_evidence_hash': None, 'result_descriptor_hash': None, 'publication_performed': None, 'publication_evidence_kind': None, 'primary_effect_id': common_primary_effect_id, 'stream_id': stream_id, 'stream_sequence': stream_sequence, 'predecessor_effect_id': predecessor_effect_id, 'created_at': timestamp, 'updated_at': timestamp, 'finalized_at': None}
+    return {'effect_id': identity.effect_id, 'run_id': request.run_id, 'sink_node_id': request.sink_node_id, 'role': request.role.value, 'state': SinkEffectState.RESERVED.value, 'protocol_version': SINK_EFFECT_PROTOCOL_VERSION, 'input_kind': request.input_kind.value, 'required_member_ordinal': 0 if request.input_kind is SinkEffectInputKind.PIPELINE_MEMBERS else None, 'required_snapshot_slot': 0 if request.input_kind is SinkEffectInputKind.AUDIT_EXPORT_SNAPSHOT else None, 'config_hash': request.config_hash, 'membership_or_manifest_hash': identity.membership_or_manifest_hash, 'group_payload_hash': identity.group_payload_hash, 'artifact_id': identity.artifact_id, 'artifact_idempotency_key': identity.artifact_idempotency_key, 'target_json': EMPTY_TARGET_JSON, 'inspection_mode': None, 'inspection_attempt_id': None, 'plan_json': None, 'plan_hash': None, 'descriptor_mode': None, 'expected_descriptor_hash': None, 'precondition_hash': None, 'prepared_at': None, 'lease_owner': None, 'generation': 0, 'lease_expires_at': None, 'lease_heartbeat_at': None, 'reconcile_kind': None, 'reconcile_evidence_hash': None, 'result_descriptor_hash': None, 'publication_performed': None, 'publication_evidence_kind': None, 'primary_effect_id': common_primary_effect_id, 'stream_id': stream_id, 'stream_sequence': stream_sequence, 'predecessor_effect_id': predecessor_effect_id, 'created_at': timestamp, 'updated_at': timestamp, 'finalized_at': None}
 """
 
 _NULL_DEADLINE_RECIPES[
@@ -21980,7 +22058,7 @@ def _insert_or_compare_effect(self, conn: Connection, request: SinkEffectReserva
     immutable_fields = ((row.run_id, request.run_id), (row.sink_node_id, request.sink_node_id), (row.role, request.role.value), (row.protocol_version, SINK_EFFECT_PROTOCOL_VERSION), (row.input_kind, request.input_kind.value), (row.required_member_ordinal, values['required_member_ordinal']), (row.required_snapshot_slot, values['required_snapshot_slot']), (row.config_hash, request.config_hash), (row.membership_or_manifest_hash, identity.membership_or_manifest_hash), (row.group_payload_hash, identity.group_payload_hash), (row.artifact_id, identity.artifact_id), (row.artifact_idempotency_key, identity.artifact_idempotency_key), (row.primary_effect_id, values['primary_effect_id']), (row.stream_id, values['stream_id']), (row.stream_sequence, values['stream_sequence']), (row.predecessor_effect_id, values['predecessor_effect_id']))
     if any((observed != expected for observed, expected in immutable_fields)):
         raise ValueError('sink effect identity winner is divergent')
-    if inserted and row.target_json != _EMPTY_TARGET_JSON:
+    if inserted and row.target_json != EMPTY_TARGET_JSON:
         raise ValueError('new sink effect did not preserve its empty target sentinel')
     return (inserted, self._effect_loader.load(row))
 """
@@ -22307,6 +22385,7 @@ _NULL_DEADLINE_IMPORT_RECIPES = {
         "ImportFrom(module='elspeth.core.landscape.database', names=[alias(name='LandscapeDB')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.database_clock', names=[alias(name='read_landscape_transaction_time')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.execution.result_payloads', names=[alias(name='SinkMemberPayload'), alias(name='SinkPayloads')], level=0)",
+        "ImportFrom(module='elspeth.core.landscape.execution.sink_effect_identity', names=[alias(name='EMPTY_TARGET_JSON')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.model_loaders', names=[alias(name='SinkEffectLoader')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.run_coordination_repository', names=[alias(name='fenced_leader_transaction')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.schema', names=[alias(name='audit_export_snapshots_table'), alias(name='node_states_table'), alias(name='operations_table'), alias(name='rows_table'), alias(name='runs_table'), alias(name='sink_effect_export_snapshots_table'), alias(name='sink_effect_members_table'), alias(name='sink_effect_streams_table'), alias(name='sink_effects_table'), alias(name='tokens_table')], level=0)",
@@ -22327,6 +22406,7 @@ _NULL_DEADLINE_IMPORT_RECIPES = {
         "ImportFrom(module='elspeth.contracts.scheduler', names=[alias(name='BarrierEmission'), alias(name='SchedulerEventType'), alias(name='TokenWorkItem'), alias(name='TokenWorkStatus')], level=0)",
         "ImportFrom(module='elspeth.contracts.types', names=[alias(name='CollectorName')], level=0)",
         "ImportFrom(module='elspeth.core.config', names=[alias(name='validate_runtime_node_name')], level=0)",
+        "ImportFrom(module='elspeth.core.landscape._helpers', names=[alias(name='mismatch_diagnostic_value')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.bind_budget', names=[alias(name='bind_budget_chunks')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.errors', names=[alias(name='LandscapeRecordError')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.scheduler.events', names=[alias(name='SchedulerEventRecord')], level=0)",
@@ -23161,9 +23241,9 @@ _PREPARATION_TRANSACTIONS = {
         "read_only_connection",
         "d1e870bf8c01c4979266df893d98249ca3ed3695aa1ccf5553d367a69e5f0f97",
     ),
-    (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore._check_hold"): (
+    (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore.check_holds"): (
         "read_only_connection",
-        "d05d48b08e105cc05e51869e14e86c292bd06fb9f14d5caeb2543c35d4ae8a1f",
+        "8cf6d7354b12be757a3c5651e5c95c5cf20a86a1c6db912d7297e6fdef9e8f7d",
     ),
     # The decisions of this port that write nothing (_unheld, _check_pin and
     # require_inherited) share one repeated transaction.
@@ -23201,7 +23281,12 @@ _PREPARATION_TRANSACTIONS = {
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}runtime.py", "RunPayloadContext.retire_staging"): (
         "durable_transaction",
-        "a65f2b2d28ee47186181143613508070a057bac8aeee42c75ab8ca2676fdf6f7",
+        "f5d139f1eda0caa2f978950aaff314c42abb2a2a3a00da62ee39de88c88b194e",
+    ),
+    # Registers one staged attempt, or a page of them, in its own transaction, under the caller's deadline, as a bounded repeat.
+    (f"{_PAYLOAD_LEDGER_PREFIX}inline.py", "_settle"): (
+        "durable_phase",
+        "9a67fb2bedfe17f0df1db88792bee2153a8ffaccf2867600456437f53ea95883",
     ),
 }
 
@@ -23354,15 +23439,39 @@ def _preparation_callback(node: ast.Call, argument: ast.expr, resolver: _Resolve
     if not node.args or node.args[0] is not argument or resolver.qualified_name(node.func, use=node) != "functools.partial":
         return False
     owner = _owner_function(node)
-    return owner is not None and any(
-        (isinstance(block, ast.With) and _owned_preparation_block(block, resolver)) or _owned_preparation_phase(block, resolver)
-        for block in (*_walk_same_scope(owner), *owner.body)
+    if owner is None:
+        return False
+    if any(isinstance(block, ast.With) and _owned_preparation_block(block, resolver) for block in _walk_same_scope(owner)):
+        return True
+    # A reviewed phase opens its transaction itself. The partial is then the opener of the one
+    # ``durable_phase`` call that runs the owner's reviewed body, and nothing else in the owner.
+    parents = _ancestors(node)
+    keyword = next(parents, None)
+    phase = next(parents, None)
+    if (
+        not isinstance(keyword, ast.keyword)
+        or keyword.arg != "transaction"
+        or not isinstance(phase, ast.Call)
+        or resolver.qualified_name(phase.func, use=phase) != _DURABLE_PHASE
+    ):
+        return False
+    bodies = [item.value for item in phase.keywords if item.arg == "body"]
+    return (
+        len(bodies) == 1
+        and isinstance(bodies[0], ast.Name)
+        and any(
+            isinstance(local, ast.FunctionDef)
+            and local.name == bodies[0].id
+            and _durable_phase_owner(local, resolver) is owner
+            and _owned_preparation_phase(local, resolver)
+            for local in owner.body
+        )
     )
 
 
 def test_payload_preparation_proves_only_the_reviewed_private_transactions() -> None:
     """Discovery and publication use their own transactions before the business verb enters its fence."""
-    paths = [f"{_PAYLOAD_LEDGER_PREFIX}{name}.py" for name in ("store", "runtime", "rejections")]
+    paths = [f"{_PAYLOAD_LEDGER_PREFIX}{name}.py" for name in ("store", "runtime", "rejections", "inline")]
     paths.append(f"{_LANDSCAPE_PREFIX}scheduler/leases.py")
     observed = set()
     for path in paths:
@@ -23403,7 +23512,7 @@ def test_arbitration_transaction_callback_requires_exact_local_partial_and_consu
         _parse_source(path, (_repo_root() / path).read_text(encoding="utf-8"))
         for path in (_PAYLOAD_ARBITRATION_PATH, f"{_LANDSCAPE_PREFIX}database.py")
     )
-    for name in ("store", "runtime", "rejections"):
+    for name in ("store", "runtime", "rejections", "inline"):
         path = f"{_PAYLOAD_LEDGER_PREFIX}{name}.py"
         source = (_repo_root() / path).read_text(encoding="utf-8")
         unit = _parse_source(path, source)
@@ -23433,6 +23542,7 @@ def test_arbitration_transaction_callback_requires_exact_local_partial_and_consu
         "_save_refused",
         "RunPayloadContext.stage",
         "RunPayloadContext.retire_staging",
+        "_settle",
     }
 
 
@@ -27624,6 +27734,9 @@ def test_target_lock_refuses_connection_callable_alias_escape(action):
             "_INSTALL_LOCK = Lock()",
             "_INSTALL_LOCK = Lock()\nread_landscape_decision_time = lambda conn: datetime.now(UTC)",
         ),
+        ("refused_sessions", "link.backend_pid == 0 and not link.used_password", "not link.used_password"),
+        ("refused_sessions", "isinstance(cause.__cause__, SessionNotOpened)", "True"),
+        ("refused_sessions", "cause.sqlstate is None and (", "("),
     ],
 )
 def test_issued_deadline_registry_dependency_binding_rejects_semantic_mutations(module, before, after):
@@ -29277,7 +29390,7 @@ def test_landscape_mutation_api_inventory_is_literal_complete_and_cardinality_on
     # CODEX-R2 (elspeth-5887fb7928 R4): 92 -> 93, ExecutionRepository.complete_collector_failure.
     # QR (lane 5887): 93 unchanged — DataFlowRepository.create_quarantine_row_with_token leaves,
     # TokenSchedulerRepository.ingest_quarantine_row_with_pending_sink (the fenced quarantine ingest) arrives.
-    assert len(_MUTATION_APIS) == 94
+    assert len(_MUTATION_APIS) == 95
     assert Counter(api.category for api in _MUTATION_APIS) == Counter(_EXPECTED_API_CATEGORY_COUNTS)
     assert len({(api.path, api.symbol) for api in _MUTATION_APIS}) == len(_MUTATION_APIS)
 
@@ -29994,7 +30107,7 @@ def _payload_retirement_mark_is_proven(sources: Mapping[str, str]) -> bool:
     authority = f"{_PAYLOAD_LEDGER_PREFIX}authority.py"
     reviewed = {
         authority: _FINALIZATION_PAYLOAD_MODULES[authority],
-        retirement: "4039be2de2cf00bcba964d669d2ba4ca393c71250c130e693dbb0f635a477deb",
+        retirement: "ee53c6df82fcf53ef495446bc268bba722ae18df2131bde2eee922bd622a758f",
     }
     if not reviewed.keys() <= sources.keys():
         return False
@@ -30021,8 +30134,10 @@ def _retirement_writer_is_proven(units: tuple[SourceUnit, ...]) -> bool:
     The executor groups by holder, acquires the observed terminal subject,
     binds the exact scoped fence, confirms on a fresh reader and releases on
     both the success and failure paths. The qualification step reads the
-    server's settings and can only refuse. The alternative opener takes the
-    holder lock before the namespace and cannot mark a RUN without a token.
+    server's settings and can only refuse. The clean-up step releases pins
+    and staged reservations that reached their end and marks no run. The
+    alternative opener takes the holder lock before the namespace and cannot
+    mark a RUN without a token.
     """
     required = {_PAYLOAD_EXECUTOR_PATH, _PAYLOAD_RETIREMENT_PATH, _RUN_COORDINATION_PATH}
     selected = [unit for unit in units if unit.path in required]
@@ -30030,7 +30145,7 @@ def _retirement_writer_is_proven(units: tuple[SourceUnit, ...]) -> bool:
         return False
     executor = next(u for u in selected if u.path == _PAYLOAD_EXECUTOR_PATH)
     if hashlib.sha256(_registry_executable_ast(executor.source).encode()).hexdigest() != (
-        "7dc4d05398d4cc6cfc133ac3192c9bac9ec2c64e95afb6f6a4f27f259d70b72b"
+        "6dab6e7fd041cfa902fe4188cf690a9f435ae469e51c2af0c8ffd9277bc16227"
     ):
         return False
     if any(stable_ast_dump(u.tree) != stable_ast_dump(ast.parse(u.source)) for u in selected):

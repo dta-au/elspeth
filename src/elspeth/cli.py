@@ -610,7 +610,7 @@ def main(
     configure_logging(json_output=json_logs, level=log_level)
 
     if managed:
-        if ctx.invoked_subcommand not in PIPELINE_COMMANDS | {"web", "purge", "composer"} or env_file is not None:
+        if ctx.invoked_subcommand not in PIPELINE_COMMANDS | {"web", "purge", "reconcile-payloads", "composer"} or env_file is not None:
             raise click.ClickException("Managed activation requires a supported deployment command without an environment file.")
     elif activation_configured():
         raise click.ClickException("Deployment activation requires --managed.")
@@ -1987,6 +1987,7 @@ def _orchestrator_context(
         sink_effect_admission=sink_effect_admission,
         sink_effect_bindings=execution_sink_bindings_for_runtime(config, plugins.sink_effect_bindings),
         escalation_fixpoint_bound=graph.escalation_fixpoint_bound,
+        max_expand_group_width=config.max_expand_group_width,
     )
 
     # EventBus + formatters. Programmatic dependency execution uses the
@@ -3299,6 +3300,174 @@ def purge(
         raise click.ClickException(
             f"Purge stopped ({type(exc).__name__}). Check the activation record, settings, stores and audit before retrying."
         ) from exc
+
+
+@app.command("reconcile-payloads", cls=ElspethCommand)
+def reconcile_payloads(
+    ctx: typer.Context,
+    settings: Path = typer.Option(
+        ..., "--settings", exists=True, dir_okay=False, readable=True, help="Pipeline settings for this deployment."
+    ),
+    min_age_hours: int = typer.Option(
+        24, "--min-age-hours", min=1, max=87600, help="Leave any file changed more recently than this many hours."
+    ),
+    delete: bool = typer.Option(False, "--delete", help="Remove the reported files. Without it nothing changes."),
+    yes: bool = typer.Option(False, "--yes", help="Confirm removal without prompting. Needs --delete."),
+    database_is_current: bool = typer.Option(
+        False,
+        "--database-is-current",
+        help="State that this is the newest copy of the database, when files are newer than every run it records. "
+        "Needs --delete. --yes does not imply it.",
+    ),
+) -> None:
+    """Report payload files that no ledger record accounts for. Requires --managed before reconcile-payloads.
+
+    A run that stops between writing a payload file and recording it can leave
+    the file, or its temporary file, behind. Retention does not find these.
+    This command lists them and, with --delete, removes them. Each removal is
+    decided again in the database, so a file a run has since recorded is kept.
+    A file that a run still live in this store may have written is left too.
+    Names it does not recognise are listed and left. Safe to stop and repeat.
+
+    With --delete the folder is counted first, and the question names the
+    database, the folder, and the number, size and times of the files.
+
+    The database and the payload folder must come from the same backup moment.
+    After a database is restored to an earlier point, files recorded since
+    then look unrecorded. A file written when no run recorded in the database
+    was active is counted, explained and never removed. When any unrecorded
+    file is newer than every run on record, --delete removes nothing and
+    exits 1 unless --database-is-current is given. Do not use --delete on a
+    restored or copied database while a newer copy may still be used: files
+    recorded in the first minutes after the copy was made cannot be told from
+    leftovers.
+
+    The report and --delete need the enrolled local ext4, XFS or Btrfs store.
+    Neither is available for a payload folder on network storage. Unrecorded
+    files there stay in place and do not affect results.
+    """
+    import sqlite3
+
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from elspeth.cli_helpers import resolve_audit_passphrase
+    from elspeth.cli_purge import LeftoverReport, stop_after_disposition
+    from elspeth.contracts.payload_store import IntegrityError as PayloadFolderError
+    from elspeth.core.landscape import LandscapeDB
+    from elspeth.core.payload_ledger.closure import PayloadClosureError
+    from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
+    from elspeth.core.payload_ledger.issuance import PayloadIssuanceError
+    from elspeth.core.payload_ledger.leftovers import LeftoverTotals, open_shards
+    from elspeth.core.payload_store import FilesystemPayloadStore
+    from elspeth.core.retention.leftovers import LeftoverManager
+    from elspeth.core.retention.report import leftover_removal_line
+    from elspeth.managed import activation_target
+
+    options = ctx.find_root().obj
+    if type(options) is not _LaunchOptions or not options.managed:
+        raise click.ClickException("Use elspeth --managed reconcile-payloads on the enrolled host.")
+    if yes and not delete:
+        raise click.UsageError("--yes needs --delete.")
+    if database_is_current and not delete:
+        raise click.UsageError("--database-is-current needs --delete.")
+    try:
+        target = activation_target()
+        with target.launch(inspect_only=not delete) as active:
+            config = load_settings(settings)
+            store = config.payload_store
+            if store.shared or store.backend != "filesystem":
+                raise click.ClickException("Payload reconciliation requires local filesystem storage.")
+            active.require_payload_root(store.base_path.expanduser())
+            url = config.landscape.url
+            active.require_landscape(url)
+            try:
+                passphrase = resolve_audit_passphrase(config.landscape)
+                active.verify_existing(landscape_url=url, passphrase=passphrase)
+                if active.has_web_stores:
+                    from elspeth.web.managed_launch import admit_managed_web
+
+                    admit_managed_web(active)
+            except (RuntimeError, sqlite3.Error) as exc:
+                raise click.ClickException(
+                    f"Payload reconciliation setup failed ({type(exc).__name__}). Check the settings, service environment, "
+                    "audit key configuration and enrolled stores before retrying."
+                ) from None
+            with (
+                _open_writable_landscape(config, db_url=url, passphrase=passphrase, create_tables=False)
+                if delete
+                else LandscapeDB.from_url(url, passphrase=passphrase, create_tables=False, read_only=True)
+            ) as db:
+                binding = ready_binding(db, store)
+                manager = LeftoverManager(db, FilesystemPayloadStore.open_existing(binding))
+                report = LeftoverReport(binding.root_id)
+                # Name the database without its credentials or options, as the opened engine holds it.
+                opened = db.engine.url
+                database = "/".join(part for part in (opened.host, opened.database) if part)
+
+                def confirm(found: LeftoverTotals) -> None:
+                    # Asked after the folder is counted, so the question states what the answer removes.
+                    typer.echo(leftover_removal_line(database, str(binding.root), found))
+                    if found.leftovers + found.temps and not yes:
+                        typer.confirm(
+                            f"Remove these files, each older than {min_age_hours} hours, on {active.activation_id}? This cannot be undone.",
+                            default=False,
+                            abort=True,
+                        )
+
+                with stop_after_disposition() as stop:
+                    if delete:
+                        try:
+                            totals = manager.remove_leftovers(
+                                target=target,
+                                min_age_seconds=min_age_hours * 3600,
+                                actor_id="reconcile-" + generate_id(),
+                                confirm=confirm,
+                                database_is_current=database_is_current,
+                                observe=report.step,
+                                stop=stop,
+                            )
+                        except PayloadFolderError as exc:
+                            raise _leftover_folder_error(exc, open_shards(binding)) from None
+                    else:
+                        try:
+                            totals = manager.report_leftovers(
+                                active=active, min_age_seconds=min_age_hours * 3600, observe=report.step, stop=stop
+                            )
+                        except PayloadFolderError as exc:
+                            raise _leftover_folder_error(exc, open_shards(binding)) from None
+                report.finish(totals, delete=delete)
+                if totals.exit_code:
+                    raise typer.Exit(totals.exit_code)
+    except (PayloadClosureError, PayloadCommitUnknown, PayloadIssuanceError) as exc:
+        raise click.ClickException(
+            f"Payload reconciliation stopped ({type(exc).__name__}): a record changed while this command was working on it. "
+            "This happens when a purge or another reconcile-payloads runs on the same store at the same time. "
+            "No file is removed twice. Run the command again."
+        ) from exc
+    except PayloadLedgerError as exc:
+        _emit_payload_error(exc, "text")
+        raise typer.Exit(1) from exc
+    except (ValueError, OSError, SQLAlchemyError, yaml.YAMLError, YamlParserError, YamlScannerError) as exc:
+        # Settings and driver messages may contain database credentials.
+        folder = exc.filename if isinstance(exc, OSError) else None
+        where = (
+            f" at payload folder entry {folder!a}"
+            if type(folder) is str and len(folder) == 2 and set(folder) <= set("0123456789abcdef")
+            else ""
+        )
+        raise click.ClickException(
+            f"Payload reconciliation stopped ({type(exc).__name__}){where}. Check the activation record, settings, stores and "
+            "audit before retrying."
+        ) from exc
+
+
+def _leftover_folder_error(error: Exception, open_folders: tuple[str, ...]) -> click.ClickException:
+    """An entry of the payload folder is not a private folder or a single regular file. Name what can be named."""
+    named = ", ".join(open_folders[:20]) or "none found"
+    return click.ClickException(
+        f"Payload reconciliation stopped: {error}. Folders under the payload folder that a group or others can write to: "
+        f"{named}. Make each one private to the service user (mode 0700) and run the command again."
+    )
 
 
 def _execute_resume_with_instances(
@@ -4806,6 +4975,7 @@ def join(
             sink_effect_admission=sink_effect_admission,
             sink_effect_bindings=execution_sink_bindings,
             escalation_fixpoint_bound=execution_graph.escalation_fixpoint_bound,
+            max_expand_group_width=settings_config.max_expand_group_width,
         )
 
         import threading

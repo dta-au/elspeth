@@ -27,7 +27,7 @@ from typing import Any
 
 import pytest
 
-from elspeth.contracts.composer_audit import ComposerToolStatus
+from elspeth.contracts.composer_audit import ComposerToolStatus, ToolArgumentErrorCategory
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
@@ -44,6 +44,7 @@ from elspeth.web.composer.pipeline_planner import (
 )
 from elspeth.web.composer.recovery_controls import recovery_tool_definitions
 from elspeth.web.composer.state import CompositionState
+from elspeth.web.composer.tool_offer import ToolOffer
 from elspeth.web.composer.tools._common import ToolContext
 from elspeth.web.composer.tools._dispatch import get_tool_definitions
 from elspeth.web.composer.tools.wire_projection import encode_semantic_arguments, stamp_planner_terminal
@@ -231,10 +232,10 @@ async def test_get_pipeline_state_in_the_freeform_palette_is_decoded_and_dispatc
     assert recorder.planner_attempts[0].new_information == ()
 
 
-def test_the_parser_requires_the_dialect_and_the_sent_tool_names() -> None:
+def test_the_parser_requires_the_dialect_and_the_offer() -> None:
     """D10: no defaulted form, so no caller can get a parse that silently decodes nothing.
 
-    A defaulted ``dialect`` / ``sent_tool_names`` would leave a strict W's
+    A defaulted ``dialect`` / ``offer`` would leave a strict W's
     ``null`` at a promoted position unstripped for any caller that omits
     them, and S would reject it (§1.6). Omitting either keyword is refused
     at the call. Control: give either keyword a default and this test goes
@@ -243,11 +244,11 @@ def test_the_parser_requires_the_dialect_and_the_sent_tool_names() -> None:
     response = _response(("list_models", {"provider": None, "limit": None}))
     without_either: dict[str, Any] = {"max_tool_calls": 3}
     without_names: dict[str, Any] = {"max_tool_calls": 3, "dialect": _STRICT}
-    without_dialect: dict[str, Any] = {"max_tool_calls": 3, "sent_tool_names": frozenset({"list_models"})}
+    without_dialect: dict[str, Any] = {"max_tool_calls": 3, "offer": ToolOffer(("list_models",))}
 
-    with pytest.raises(TypeError, match="'dialect' and 'sent_tool_names'"):
+    with pytest.raises(TypeError, match="'dialect' and 'offer'"):
         _parse_response_tool_calls(response, **without_either)
-    with pytest.raises(TypeError, match="'sent_tool_names'"):
+    with pytest.raises(TypeError, match="'offer'"):
         _parse_response_tool_calls(response, **without_names)
     with pytest.raises(TypeError, match="'dialect'"):
         _parse_response_tool_calls(response, **without_dialect)
@@ -263,16 +264,16 @@ def _palette_without(name: str) -> PlannerDiscoveryPolicy:
 
 
 @pytest.mark.asyncio
-async def test_a_dispatched_discovery_name_outside_the_sent_palette_reaches_s_undecoded(
+async def test_a_discovery_name_outside_the_sent_palette_is_refused_undecoded(
     tmp_path: Path,
     tool_context: ToolContext,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """C21: the palette is not enforced at dispatch, so an unsent discovery name is still dispatched.
+    """C21: the sent palette decides, so an unsent discovery name is neither decoded nor run.
 
-    With ``list_models`` left out of the sent palette, its ``provider: null``
-    is not decoded and S rejects it exactly as today, with no wire facts.
-    Control: pass the full 19 as ``sent_tool_names`` and the call succeeds.
+    With ``list_models`` left out of the sent palette, its call is recorded
+    as refused with no wire facts and no arguments, and planning goes on.
+    Control: ``test_tool_offer.py`` runs the same call with the tool offered.
     """
     # This pins dispatch/decoding semantics, independent of host scheduling.
     # A controlled pause before candidate validation reproduces the unrelated
@@ -299,7 +300,8 @@ async def test_a_dispatched_discovery_name_outside_the_sent_palette_reaches_s_un
     [invocation] = recorder.invocations
     assert invocation.tool_name == "list_models"
     assert invocation.status is ComposerToolStatus.ARG_ERROR
-    assert invocation.arguments_canonical == canonical_json({"provider": None})
+    assert invocation.error_category is ToolArgumentErrorCategory.TOOL_NOT_OFFERED
+    assert invocation.arguments_canonical == canonical_json({"_redaction_status": "tool_not_offered"})
     assert (invocation.strict_sent, invocation.wire_conformant) == (None, None)
 
 

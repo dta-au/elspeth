@@ -340,3 +340,18 @@ def _make_settings(**overrides: Any) -> WebSettings:
     }
     defaults.update(overrides)
     return WebSettings(**defaults)
+
+
+def with_loop_offer(completion: Any) -> Any:
+    """Give a directly built completion the offer of the list the loop sends (``none`` dialect).
+
+    The provider gateway sets the offer from the request it sent. A test that
+    hands a completion straight to the batch dispatcher states its offer here.
+    """
+    from dataclasses import replace
+
+    from elspeth.contracts.composer_llm_audit import ToolContractDialect
+    from elspeth.web.composer.provider_gateway import composer_loop_tool_definitions
+    from elspeth.web.composer.tool_offer import ToolOffer
+
+    return replace(completion, offer=ToolOffer.from_sent_tools(composer_loop_tool_definitions(ToolContractDialect.NONE)))

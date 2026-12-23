@@ -318,6 +318,7 @@ class _StubFactory:
 
     def __init__(self, *, running: bool = True) -> None:
         self.run_lifecycle = _StubRunLifecycle(running=running)
+        self.payload_store = None
 
 
 class _CountingDrainProcessor:
@@ -481,6 +482,65 @@ class TestFollowerTerminalRun:
 
         # depart called once
         assert len(coord_repo.depart_calls) == 1
+
+
+class TestFollowerRegistersStagedPayloads:
+    """A follower registers what it staged while it still can: when idle in a RUNNING run, and before it departs."""
+
+    def test_idle_registers_before_the_wait_and_departure_registers_before_the_depart(self) -> None:
+        events: list[str] = []
+        coord_repo: Any = _StubRunCoordRepo(lifecycle_events=events)
+        factory: Any = _StubFactory(running=True)
+
+        def _wait(seconds: float) -> None:
+            events.append("wait")
+            factory.run_lifecycle._running = False
+
+        def settle(seen: object, *, run_id: str) -> None:
+            assert seen is factory and run_id == RUN_ID
+            events.append("settle:" + ("running" if factory.run_lifecycle._running else "terminal"))
+
+        follower = FollowerProcessor(
+            processor=_CountingDrainProcessor(),
+            member_token=WorkerMembershipToken(run_id=RUN_ID, worker_id=WORKER_ID),
+            run_coordination=coord_repo,
+            factory=factory,
+            wait_fn=_wait,
+        )
+        with (
+            patch("elspeth.engine.orchestrator.follower.RunHeartbeatThread", return_value=_StubHeartbeat()),
+            patch("elspeth.engine.orchestrator.follower.settle_staged_payloads", side_effect=settle),
+        ):
+            follower.run(ctx=_ctx())
+        assert events == ["settle:running", "wait", "settle:terminal", "worker_depart"]
+
+    def test_a_pass_that_found_work_registers_nothing_until_the_follower_is_idle(self) -> None:
+        events: list[str] = []
+        coord_repo: Any = _StubRunCoordRepo()
+        factory: Any = _StubFactory(running=True)
+
+        class _WorkThenIdle(_CountingDrainProcessor):
+            def drain_follower_ready_work(self, ctx: PluginContext, *, before_claim: Any = None) -> list[Any]:
+                events.append("drain")
+                return [object()] if events.count("drain") < 3 else []
+
+        def _wait(seconds: float) -> None:
+            events.append("wait")
+            factory.run_lifecycle._running = False
+
+        follower = FollowerProcessor(
+            processor=_WorkThenIdle(),
+            member_token=WorkerMembershipToken(run_id=RUN_ID, worker_id=WORKER_ID),
+            run_coordination=coord_repo,
+            factory=factory,
+            wait_fn=_wait,
+        )
+        with (
+            patch("elspeth.engine.orchestrator.follower.RunHeartbeatThread", return_value=_StubHeartbeat()),
+            patch("elspeth.engine.orchestrator.follower.settle_staged_payloads", side_effect=lambda *a, **k: events.append("settle")),
+        ):
+            follower.run(ctx=_ctx())
+        assert events == ["drain", "drain", "drain", "settle", "wait", "settle"]
 
 
 # ---------------------------------------------------------------------------

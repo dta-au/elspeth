@@ -8,14 +8,15 @@ on its own connection and can match that same receipt after a lost reply.
 from __future__ import annotations
 
 from bisect import bisect_left
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from functools import partial
 from hashlib import sha256
 from itertools import batched
 from pathlib import Path
-from threading import RLock
+from threading import RLock, local
 from uuid import uuid4
 
 from sqlalchemy import Connection, select
@@ -26,6 +27,7 @@ from elspeth.contracts.payload_admission import PayloadAdmissionError, RunPayloa
 from elspeth.contracts.payload_dependencies import ROW_READ_KINDS, DependencyManifest
 from elspeth.contracts.payload_identity import (
     PayloadAssociation,
+    PayloadAttemptError,
     PayloadAuthority,
     PayloadAuthorityError,
     PayloadBinding,
@@ -34,6 +36,7 @@ from elspeth.contracts.payload_identity import (
     PayloadPublicationError,
     PayloadRunMode,
     PayloadUnregisteredError,
+    PinMember,
     UsePin,
     _check_digest,
     _check_version,
@@ -53,6 +56,7 @@ from elspeth.core.landscape.schema import payload_holders_table as holders
 from elspeth.core.landscape.schema import run_start_admissions_table as permits
 from elspeth.core.landscape.schema import runs_table as runs
 from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
+from elspeth.core.payload_ledger import inline
 from elspeth.core.payload_ledger.admission import (
     _check_manifest,
     matches_admission_on,
@@ -64,12 +68,13 @@ from elspeth.core.payload_ledger.attempts import require_holder_attempt_disposit
 from elspeth.core.payload_ledger.authority import require_authority_on, reserve_holder_on, retire_staging_on
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_ledger.durability import durable_transaction
-from elspeth.core.payload_ledger.inherited_roles import inherited_incarnation_on, source_roles_on
+from elspeth.core.payload_ledger.inherited_roles import inherited_members_on, source_roles_on
 from elspeth.core.payload_ledger.liveness import _verify_identity
-from elspeth.core.payload_ledger.pins import lock_source_and_target_on, require_source_pin_on, require_source_pin_page_on
+from elspeth.core.payload_ledger.pins import lock_source_and_target_on, require_source_pin_page_on
 from elspeth.core.payload_ledger.protection import has_live_sources_on
 from elspeth.core.payload_ledger.provisioning import _open_root, _owned_fd, _read_registration_on, provision_payload_root
 from elspeth.core.payload_ledger.publication import (
+    PUBLICATION_RECEIPT_PAGE_SIZE,
     PublicationReceipt,
     SourceLoadDeclaration,
     matches_publication_on,
@@ -81,6 +86,9 @@ from elspeth.core.payload_ledger.publication import (
     require_prior_publication_page_on,
 )
 from elspeth.core.payload_ledger.store import LedgerStore
+
+# One statement or transaction names at most this many payloads.
+_ROLE_PAGE = 100
 
 
 def _policy(db: LandscapeDB, policy: RunPayloadPolicy | None) -> RunPayloadPolicy:
@@ -125,7 +133,7 @@ class RunPayloadRequest:
                 h.request_id == self.request_id,
                 h.state == PayloadHolderState.STAGING,
                 h.reserved_until == self.expires_at,
-                h.expires_at == self.expires_at,
+                h.expires_at >= self.expires_at,
                 h.expire_unadmitted.is_(ledger.authority.expire_unadmitted),
             )
         )
@@ -189,6 +197,17 @@ class _Receipts:
             self.roles[key] = association
 
 
+class _Reads(local):
+    """What the current thread has read in an open page and not yet checked."""
+
+    page: dict[str, SealedAttempt] | None = None
+
+
+def _pinned(pin: UsePin, ref: str) -> PinMember | None:
+    index = bisect_left(pin.members, ref, key=lambda item: item.sha256)
+    return pin.members[index] if index < len(pin.members) and pin.members[index].sha256 == ref else None
+
+
 @dataclass(frozen=True, slots=True)
 class RunPayloadPublication:
     """Immutable publication inputs, including exact proof for commit readback."""
@@ -209,9 +228,21 @@ class RunPayloadPublication:
         if actual != ledger.authority:
             raise PayloadAuthorityError("Unexpected RUN authority for publication")
 
+    def _inline(self, conn: Connection) -> bool:
+        """An executing RUN proves its authority and seals with the inline checks, not the two-phase ones."""
+        ledger = self._ledger
+        return conn.engine is ledger.db.engine and ledger.authority.active_run and ledger.prepared_permit is None
+
     def validate_on(self, conn: Connection) -> None:
-        """Validate fresh authority and proof for a caller reusing an immutable earlier publication."""
-        self._require_active_on(conn)
+        """Validate fresh authority and proof for a caller reusing an immutable earlier publication. Writes nothing."""
+        self._validated_on(conn)
+
+    def _validated_on(self, conn: Connection) -> inline.Decision | None:
+        inline_checks = self._inline(conn)
+        if inline_checks:
+            inline.prove_on(conn, self._ledger)
+        else:
+            self._require_active_on(conn)
         receipt = self.receipt
         expected = prepare_receipt(
             self._ledger.binding,
@@ -226,14 +257,20 @@ class RunPayloadPublication:
         )
         if expected != receipt:
             raise PayloadPublicationError("Unexpected RUN publication proof")
+        if inline_checks:
+            return _decide_page_on(conn, (self,))
         for seal in self.seals:
             require_seal_on(conn, self._ledger.binding, seal)
+        return None
 
     def publish_on(self, conn: Connection) -> PublicationReceipt:
         """Run inside the caller's fenced business transaction, without byte I/O."""
-        self._require_active_on(conn)
         ledger = self._ledger
         receipt = self.receipt
+        if self._inline(conn):
+            publish_page_on(conn, (self,))
+            return receipt
+        self._require_active_on(conn)
         return publish_on(
             conn,
             ledger.binding,
@@ -253,42 +290,77 @@ class RunPayloadPublication:
 
     def require_prior_on(self, conn: Connection) -> None:
         """Validate a cold retry without replacing the original publication."""
-        self.validate_on(conn)
+        decision = self._validated_on(conn)
+        if decision is not None:
+            # The retrying writer keeps its own registered attempt on the bytes it has just verified.
+            inline.record_on(conn, decision, ())
         require_prior_publication_on(conn, self.receipt)
 
 
-def _one_writer(page: Sequence[RunPayloadPublication]) -> RunPayloadPublication:
-    """A page proves its authority once, so all of it must come from the same writer."""
+def _derived(page: Sequence[RunPayloadPublication]) -> LedgerStore:
+    """A page proves its authority once, so all of it comes from one writer, whose seals give each receipt."""
     if not page or any(type(publication) is not RunPayloadPublication for publication in page):
         raise PayloadPublicationError("Expected a page of RUN publications")
-    first = page[0]
-    if any(publication._ledger is not first._ledger for publication in page):
+    ledger = page[0]._ledger
+    if any(publication._ledger is not ledger for publication in page):
         raise PayloadAuthorityError("Expected publications of one payload writer")
-    return first
+    for publication in page:
+        require_derived_receipt(publication.receipt, ledger.binding, ledger.authority, publication.seals)
+    return ledger
+
+
+def _read_pages(page: Sequence[RunPayloadPublication]) -> Iterator[tuple[RunPayloadPublication, ...]]:
+    """Split a page so that one read names a bounded number of payloads. A single publication is never split."""
+    part: list[RunPayloadPublication] = []
+    named = 0
+    for publication in page:
+        members = sum(len(seal.members) for seal in publication.seals)
+        if part and named + members > PUBLICATION_RECEIPT_PAGE_SIZE:
+            yield tuple(part)
+            part, named = [], 0
+        part.append(publication)
+        named += members
+    yield tuple(part)
+
+
+def _decide_page_on(conn: Connection, page: Sequence[RunPayloadPublication]) -> inline.Decision:
+    """Prove the writer's authority and check every seal of the page, each once. Nothing is written."""
+    ledger = page[0]._ledger
+    seals = {seal.attempt_id: seal for publication in page for seal in publication.seals}
+    if any(seals[seal.attempt_id] != seal for publication in page for seal in publication.seals):
+        raise PayloadAttemptError("Payload seal does not match acquisition")
+    decision, unknown = inline.decide_on(conn, ledger, seals.values(), tuple(publication.receipt for publication in page))
+    if unknown:
+        require_seals_on(conn, ledger.binding, ledger.authority, unknown)
+    return decision
 
 
 def publish_page_on(conn: Connection, page: Sequence[RunPayloadPublication]) -> None:
-    """Publish a bounded page inside the caller's fenced transaction, with the checks of ``RunPayloadPublication.publish_on``.
+    """Publish a bounded page of an executing RUN inside the caller's fenced transaction.
 
-    The transaction keeps the locks that prove the writer's authority, so one proof covers the page.
+    The checks are those of one publication. The transaction keeps the locks that prove the
+    writer's authority, so one proof covers the page. What the seals still lack is registered
+    with the publications, as one group for each read.
     """
-    first = _one_writer(page)
-    first._require_active_on(conn)
-    ledger = first._ledger
-    publish_receipt_page_on(conn, ledger.binding, ledger.authority, tuple((publication.receipt, publication.seals) for publication in page))
+    ledger = _derived(page)
+    for part in _read_pages(page):
+        decision = _decide_page_on(conn, part)
+        receipts = tuple(publication.receipt for publication in part)
+        inline.record_on(conn, decision, () if decision.prior else receipts)
+        if decision.prior:
+            # Each earlier publication is compared exactly, and what the part adds is written there.
+            publish_receipt_page_on(
+                conn, ledger.binding, ledger.authority, tuple((publication.receipt, publication.seals) for publication in part)
+            )
 
 
 def require_prior_page_on(conn: Connection, page: Sequence[RunPayloadPublication]) -> None:
     """Validate a cold retry of a bounded page without replacing any original publication."""
-    first = _one_writer(page)
-    first._require_active_on(conn)
-    ledger = first._ledger
-    for publication in page:
-        require_derived_receipt(publication.receipt, ledger.binding, ledger.authority, publication.seals)
-    seals = {seal.attempt_id: seal for publication in page for seal in publication.seals}
-    if seals:
-        require_seals_on(conn, ledger.binding, ledger.authority, tuple(seals.values()))
-    require_prior_publication_page_on(conn, tuple(publication.receipt for publication in page))
+    _derived(page)
+    for part in _read_pages(page):
+        # The retrying writer keeps its own registered attempts on the bytes it has just verified.
+        inline.record_on(conn, _decide_page_on(conn, part), ())
+        require_prior_publication_page_on(conn, tuple(publication.receipt for publication in part))
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -300,6 +372,7 @@ class RunPayloadStore:
     _source_pin: UsePin | None = None
     dependencies: PayloadDependencyPlan | None = field(default=None, kw_only=True)
     _receipts: _Receipts = field(default_factory=_Receipts, kw_only=True, repr=False)
+    _reads: _Reads = field(default_factory=_Reads, kw_only=True, repr=False)
 
     def __post_init__(self) -> None:
         if (
@@ -359,7 +432,7 @@ class RunPayloadStore:
         key = sha256(content).hexdigest()
         association = PayloadAssociation(field_name, key, critical)
         if self.authority.active_run:
-            self._receipts.remember(self._ledger.acquire(content, deadline=self._policy.deadline()))
+            self._receipts.remember(self._ledger.acquire(content, deadline=self._policy.deadline(), deferred=True))
             return key
         # A staged digest can occur under multiple roles. Promotion must
         # cover every staged attempt and exactly one seal per digest.
@@ -372,8 +445,18 @@ class RunPayloadStore:
             self._receipts.associate(association)
         return key
 
+    def settle_staged(self) -> tuple[int, int]:
+        """Register what this process staged for this RUN and no transaction has registered yet.
+
+        For an orderly end of the process's work on the RUN, while its authority still holds.
+        Returns the number registered and the number forgotten.
+        """
+        require_no_active_transaction(self.db.engine)
+        return inline.settle_held(self._ledger, deadline=self._policy.deadline)
+
     def _unheld(self, key: str) -> None:
         """Only an authoritative absence can become a miss on this port."""
+        inline.settle_naming(self._ledger, (key,), deadline=self._policy.deadline())
 
         def require_present(conn: Connection) -> None:
             self._ledger._authorize(conn)
@@ -386,7 +469,7 @@ class RunPayloadStore:
         raise PayloadAuthorityError("No verified payload hold for this RUN")
 
     def _check[T](self, deadline: float, ledger_step: Callable[[Connection], T]) -> T:
-        """Take the locks of one decision that writes nothing, and take them again in a new transaction after a wait."""
+        """Take the locks of one check, and take them again in a new transaction after a wait. It writes at most a later end."""
         waits = PhaseWaits(self.db, deadline, "check")
         while True:
             try:
@@ -395,80 +478,83 @@ class RunPayloadStore:
             except (PayloadDeadlineError, PayloadContentionError, DBAPIError) as exc:
                 waits.absorb(exc)
 
-    def _check_pin(self, pin: UsePin, deadline: float, *, key: str | None = None) -> None:
-        if key is not None:
-            # A newly supplied staging input need not belong to the source.
-            index = bisect_left(pin.members, key, key=lambda item: item.sha256)
-            if index == len(pin.members) or pin.members[index].sha256 != key:
-                return
-            page = (pin.members[index],)
+    def _check_pin(self, pin: UsePin, page: tuple[PinMember, ...], deadline: float) -> tuple[PayloadAssociation, ...]:
+        """Require one page of the source pin, renew both holds, and return the roles that the source gave these members."""
 
-            def require_member(conn: Connection) -> None:
-                require_source_pin_page_on(conn, self.binding, pin, owner_id=self.authority.reservation_id, page=page)
-
-            self._check(deadline, require_member)
-            return
-
-        def require_pin(conn: Connection) -> None:
+        def require_page(conn: Connection) -> tuple[PayloadAssociation, ...]:
             lock_source_and_target_on(conn, self.binding, pin, target=self.authority.holder)
             self._ledger._authorize(conn)
-            require_source_pin_on(conn, self.binding, pin, owner_id=self.authority.reservation_id)
+            require_source_pin_page_on(conn, self.binding, pin, owner_id=self.authority.reservation_id, page=page)
+            return source_roles_on(conn, pin, page)
 
-        self._check(deadline, require_pin)
+        return self._check(deadline, require_page)
 
     def require_inherited(self, ref: str, *, source_run_id: str, field_name: str) -> None:
         """Validate one exact inherited role and hold it under the current caller."""
+        self.require_inherited_roles({(ref, field_name)}, source_run_id=source_run_id)
+
+    def require_inherited_roles(self, roles: Collection[tuple[str, str]], *, source_run_id: str) -> None:
+        """Validate exact inherited roles, digest and field name, and hold them under the current caller."""
         require_no_active_transaction(self.db.engine)
         _validate_id(source_run_id, 64)
-        _check_digest(ref)
-        _validate_id(field_name, 512)
-        deadline = self._policy.deadline()
+        for ref, field_name in roles:
+            _check_digest(ref)
+            _validate_id(field_name, 512)
+        for page in batched(sorted(set(roles)), _ROLE_PAGE, strict=False):
+            self._require_inherited_page(frozenset(page), source_run_id)
+
+    def _require_inherited_page(self, roles: frozenset[tuple[str, str]], source_run_id: str) -> None:
+        refs = sorted({ref for ref, _ in roles})
         pin = self._source_pin
 
-        def inherited(conn: Connection) -> int:
+        def inherited(conn: Connection) -> dict[str, tuple[int, str | None]]:
             if pin is not None:
-                index = bisect_left(pin.members, ref, key=lambda item: item.sha256)
-                if pin.holder.holder_id != source_run_id or index == len(pin.members) or pin.members[index].sha256 != ref:
+                members = tuple(member for ref in refs if (member := _pinned(pin, ref)) is not None)
+                if pin.holder.holder_id != source_run_id or len(members) != len(refs):
                     raise PayloadAuthorityError("Expected an inherited member from this source")
-                member = pin.members[index]
                 lock_source_and_target_on(conn, self.binding, pin, target=self.authority.holder)
                 self._ledger._authorize(conn)
-                require_source_pin_page_on(conn, self.binding, pin, owner_id=self.authority.reservation_id, page=(member,))
-                if not any(role.field_name == field_name for role in source_roles_on(conn, pin, (member,))):
+                require_source_pin_page_on(conn, self.binding, pin, owner_id=self.authority.reservation_id, page=members, contiguous=False)
+                if not roles <= {(role.sha256, role.field_name) for role in source_roles_on(conn, pin, members)}:
                     raise PayloadAuthorityError("Missing inherited role from this source")
-                return member.incarnation
+                return {member.sha256: (member.incarnation, None) for member in members}
             self._active_only()
             self._ledger._authorize(conn)
-            return inherited_incarnation_on(conn, self.binding, self.authority, ref=ref, source_run_id=source_run_id, field_name=field_name)
+            return {**inherited_members_on(conn, self.binding, self.authority, roles=roles, source_run_id=source_run_id)}
 
-        incarnation = self._check(deadline, inherited)
+        held = self._check(self._policy.deadline(), inherited)
         with self._receipts.lock:
-            if pin is not None and (field_name, ref) not in self._receipts.roles:
+            if pin is not None and any((field_name, ref) not in self._receipts.roles for ref, field_name in roles):
                 raise PayloadAuthorityError("Role is absent from staging")
-        self._hold_incarnation(ref, incarnation)
+        self._hold_incarnations(held)
 
     def require_current(self, ref: str, *, incarnation: int) -> None:
         """Hold the exact member of a publication independently checked by its owner."""
         require_no_active_transaction(self.db.engine)
         self._active_only()
         _check_version(ref, incarnation)
-        self._hold_incarnation(ref, incarnation)
+        self._hold_incarnations({ref: (incarnation, None)})
 
-    def _hold_incarnation(self, ref: str, incarnation: int) -> None:
+    def _hold_incarnations(self, held: Mapping[str, tuple[int, str | None]]) -> None:
+        """Hold exact incarnations. An attempt is named when the caller has just read its live claim under this authority."""
         with self._receipts.lock:
-            cold = ref not in self._receipts.by_digest
-            if cold:
-                # A new leader must acquire its own fresh attempt, even for
-                # an independently protected, already published dependency.
-                self._active_only()
-                sealed = self._ledger.adopt(ref, deadline=self._policy.deadline())
-            else:
-                sealed = self._receipts.by_digest[ref]
-                self._ledger._check_hold(sealed)
-            if not any(m.sha256 == ref and m.incarnation == incarnation for m in sealed.members):
-                raise PayloadAuthorityError("Held receipt differs from the published incarnation")
-            if cold:
-                self._receipts.remember(sealed)
+            unproven: list[SealedAttempt] = []
+            for ref, (incarnation, proven) in held.items():
+                cold = ref not in self._receipts.by_digest
+                if cold:
+                    # A new leader must acquire its own fresh attempt, even for
+                    # an independently protected, already published dependency.
+                    self._active_only()
+                    sealed = self._ledger.adopt(ref, deadline=self._policy.deadline(), deferred=True)
+                else:
+                    sealed = self._receipts.by_digest[ref]
+                    if sealed.attempt_id != proven:
+                        unproven.append(sealed)
+                if not any(m.sha256 == ref and m.incarnation == incarnation for m in sealed.members):
+                    raise PayloadAuthorityError("Held receipt differs from the published incarnation")
+                if cold:
+                    self._receipts.remember(sealed)
+            self._ledger.check_holds(unproven)
 
     def _read(self, key: str, max_bytes: int | None) -> bytes | None:
         require_no_active_transaction(self.db.engine)
@@ -477,12 +563,56 @@ class RunPayloadStore:
             if key not in self._receipts.by_digest:
                 self._unheld(key)
             sealed = self._receipts.by_digest[key]
-        if self._source_pin is not None:
-            self._check_pin(self._source_pin, self._policy.deadline(), key=key)
-        content = self._ledger.read_held(sealed, key, max_bytes=max_bytes)
-        if self._source_pin is not None:
-            self._check_pin(self._source_pin, self._policy.deadline(), key=key)
+        page = self._reads.page
+        try:
+            content = self._ledger.read_held(sealed, key, max_bytes=max_bytes, checked_later=page is not None)
+        except (PayloadLedgerError, IntegrityError):
+            # As in the ledger's own read, the reason of a failure is only known once the holds are checked.
+            self._check_reads({key: sealed}, held=True)
+            raise
+        if page is None:
+            self._check_reads({key: sealed}, held=True)
+        else:
+            page[key] = sealed
+            if len(page) == _ROLE_PAGE:
+                self._check_reads(page)
+                page.clear()
         return content
+
+    def _check_reads(self, reads: Mapping[str, SealedAttempt], *, held: bool = False) -> None:
+        """Prove that content which was read is still held. ``held`` says that the ledger has checked the seals."""
+        if not held:
+            self._ledger.check_holds(reads.values())
+        pin = self._source_pin
+        members = () if pin is None else tuple(member for key in sorted(reads) if (member := _pinned(pin, key)) is not None)
+        if pin is None or not members:
+            # A newly supplied staging input need not belong to the source.
+            return
+
+        def require_members(conn: Connection) -> None:
+            # Preflight may read every payload of a large source. Each page keeps both the pin and the reservation.
+            lock_source_and_target_on(conn, self.binding, pin, target=self.authority.holder)
+            self._ledger._authorize(conn)
+            require_source_pin_page_on(conn, self.binding, pin, owner_id=self.authority.reservation_id, page=members, contiguous=False)
+
+        self._check(self._policy.deadline(), require_members)
+
+    @contextmanager
+    def reading_page(self) -> Iterator[None]:
+        """Check the holds of everything that this thread reads inside once for each page, at the latest at the end.
+
+        The caller must not act on what it read before the block has ended.
+        Content that was given up meanwhile ends the block with a refusal.
+        """
+        if self._reads.page is not None:
+            raise PayloadAuthorityError("A page of payload reads is already open")
+        page = self._reads.page = {}
+        try:
+            yield
+            if page:
+                self._check_reads(page)
+        finally:
+            self._reads.page = None
 
     def retrieve(self, content_hash: str) -> bytes:
         content = self._read(content_hash, None)
@@ -541,7 +671,7 @@ class RunPayloadStore:
         """Acquire a fresh verified attempt before using an externally supplied ref."""
         require_no_active_transaction(self.db.engine)
         self._active_only()
-        sealed = self._ledger.adopt(content_hash, deadline=self._policy.deadline())
+        sealed = self._ledger.adopt(content_hash, deadline=self._policy.deadline(), deferred=True)
         self._receipts.remember(sealed)
         return sealed
 
@@ -577,7 +707,7 @@ class RunPayloadStore:
                         self._ledger._check_hold(existing)
                         return JournalHold(self._ledger, existing)
         adopted = tuple(sorted(keys.difference(sha256(payload).hexdigest() for payload in supplied)))
-        sealed = self._ledger.acquire_many(supplied=supplied, adopt=adopted, deadline=deadline)
+        sealed = self._ledger.acquire_many(supplied=supplied, adopt=adopted, deadline=deadline, deferred=True)
         self._receipts.remember(sealed)
         return JournalHold(self._ledger, sealed)
 
@@ -631,7 +761,8 @@ class RunPayloadStore:
                         chosen.append(existing)
                         keys.difference_update(held)
         for batch in batched(sorted(keys), self._policy.max_members, strict=False):
-            fresh = self._ledger.acquire_many(supplied=(), adopt=batch, deadline=self._policy.deadline())
+            # Each batch is one operation. A step may name any number of payloads.
+            fresh = self._ledger.acquire_many(supplied=(), adopt=batch, deadline=self._policy.deadline(), deferred=True)
             self._receipts.remember(fresh)
             chosen.append(fresh)
         return tuple(chosen)
@@ -767,8 +898,7 @@ class RunPayloadContext:
         owner = admission.staging.holder.holder_id
         header = _header_receipt(admission, associations)
         store = RunPayloadStore(ledger, effective, admission.source_pin)
-        deadline = effective.deadline()
-        with _transaction(db, effective.limits, deadline) as conn:
+        with _transaction(db, effective.limits, effective.deadline(members=len(header.obligations))) as conn:
             if conn.scalar(select(runs.c.run_id).where(runs.c.run_id == owner)) is not None:
                 if not matches_admission_on(conn, run_id=owner, admission=admission, permit=permit) or not matches_publication_on(
                     conn, header
@@ -840,7 +970,7 @@ class RunPayloadContext:
 
         with durable_transaction(
             self.db,
-            transaction=partial(_transaction, self.db, store._policy.limits, store._policy.deadline()),
+            transaction=partial(_transaction, self.db, store._policy.limits, store._policy.deadline(members=len(self.admission.sealed))),
             confirm=confirmed,
         ) as conn:
             h = holders.c
@@ -881,7 +1011,7 @@ class RunPayloadContext:
             policy=effective,
             dependencies=dependencies,
         )
-        with _transaction(db, effective.limits, effective.deadline(), read_only=True) as conn:
+        with _transaction(db, effective.limits, effective.deadline(members=len(header.obligations)), read_only=True) as conn:
             # EXECUTING must still match the immutable permit on the header.
             row = conn.execute(select(permits).where(permits.c.run_id == self.run_id)).one_or_none()
             original = None if row is None else RunStartPermitBinding(self.run_id, row.permit_id, row.permit_epoch, row.subject_hash)
@@ -917,10 +1047,14 @@ class RunPayloadContext:
         if not isinstance(pin, UsePin):
             raise PayloadAdmissionError("Expected an exact source pin")
         store = self.store
+        # Others that write payloads wait for each check, so each covers one
+        # page. The pages are contiguous: together they prove that the stored
+        # pin has exactly these members.
         if store._source_pin is not None:
             if store._source_pin != pin:
                 raise PayloadAdmissionError("Staging already has a different source pin")
-            store._check_pin(pin, store._policy.deadline())
+            for page in batched(pin.members, 100, strict=False):
+                store._check_pin(pin, page, store._policy.deadline())
             return self
         with store._receipts.lock:
             if store._receipts.by_digest:
@@ -929,15 +1063,10 @@ class RunPayloadContext:
         for page in batched(pin.members, min(100, store._policy.max_members), strict=False):
             # A page is one operation. The source run may have any number of them.
             deadline = store._policy.deadline()
-            with _transaction(self.db, store._policy.limits, deadline) as conn:
-                lock_source_and_target_on(conn, store.binding, pin, target=store.authority.holder)
-                store._ledger._authorize(conn)
-                require_source_pin_page_on(conn, store.binding, pin, owner_id=store.authority.reservation_id, page=page)
-                for role in source_roles_on(conn, pin, page):
-                    copied._receipts.associate(role)
+            for role in store._check_pin(pin, page, deadline):
+                copied._receipts.associate(role)
             sealed = store._ledger.acquire_many(supplied=(), adopt=tuple(m.sha256 for m in page), deadline=deadline)
             if tuple((m.sha256, m.incarnation) for m in sealed.members) != tuple((m.sha256, m.incarnation) for m in page):
                 raise PayloadAdmissionError("Acquired incarnation differs from the source pin")
             copied._receipts.remember(sealed)
-        copied._check_pin(pin, store._policy.deadline())
         return RunPayloadContext(copied, self._request_id)

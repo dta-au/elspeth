@@ -17,6 +17,7 @@ from typing import Annotated, Any, Literal, cast
 from pydantic import Field, model_validator
 
 from elspeth.contracts import Call, Determinism
+from elspeth.contracts.batch_runtime import TimeBoundedCall
 from elspeth.contracts.binary_documents import BINARY_DOCUMENT_MAX_BYTES, binary_document_signature_matches
 from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.contexts import LifecycleContext, TransformContext
@@ -40,6 +41,7 @@ from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.core.replay_payload_store import SourceBoundPayloadStore
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.config_base import TransformDataConfig
+from elspeth.plugins.infrastructure.local_work import local_call_seconds
 from elspeth.plugins.infrastructure.rasterize.identity import renderer_identity
 from elspeth.plugins.infrastructure.rasterize.protocol import (
     DocumentRefusal,
@@ -449,7 +451,7 @@ class _InvariantRenderer:
         pass
 
 
-class PDFRasterize(BaseTransform):
+class PDFRasterize(BaseTransform, TimeBoundedCall):
     """Render each page of a PDF into a PNG payload and emit one row per page."""
 
     output_naming_config_keys = frozenset(
@@ -467,7 +469,7 @@ class PDFRasterize(BaseTransform):
     name = "pdf_rasterize"
     determinism = Determinism.IO_READ
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:a76348dd390a6030"
+    source_file_hash: str | None = "sha256:9e3cd6462c299e70"
     config_model = PDFRasterizeConfig
     usage_when_to_use: str = (
         "Use when each row carries a payload-store content hash for a PDF (from the blob_rows source or blob_fetch) "
@@ -628,6 +630,12 @@ class PDFRasterize(BaseTransform):
     def close(self) -> None:
         self._renderer.close()
         super().close()
+
+    @property
+    def longest_call_seconds(self) -> float:
+        """Reading the document, rendering it within its timeout, then storing the pages."""
+        stored_bytes = self._limits.max_total_bytes
+        return self._limits.render_timeout_seconds + local_call_seconds(input_bytes=self._max_input_bytes + stored_bytes)
 
     def process(self, row: PipelineRow, ctx: TransformContext) -> TransformResult:
         field_name = self._blob_ref_field

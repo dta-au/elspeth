@@ -9,7 +9,7 @@ from typing import Any, cast, final
 
 from pydantic import ValidationError as PydanticValidationError
 
-from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, PrivateFailureFacts
+from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, PrivateFailureFacts, ToolArgumentErrorCategory
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json as primitive_canonical_json
@@ -47,6 +47,7 @@ from elspeth.web.composer.tool_error_payloads import (
     unknown_tool_arguments_redaction,
     unknown_tool_response_redaction,
 )
+from elspeth.web.composer.tool_offer import refused_call_arguments
 from elspeth.web.sessions._persist_payload import AuditMessageDraft
 from elspeth.web.sessions.composer_operations import ComposerOperationError
 
@@ -300,6 +301,8 @@ def _redacted_arguments(
     *,
     telemetry: OtelRedactionTelemetry,
 ) -> dict[str, object]:
+    if invocation.error_category is ToolArgumentErrorCategory.TOOL_NOT_OFFERED:
+        return dict(refused_call_arguments())
     if invocation.status == ComposerToolStatus.ARG_ERROR:
         return dict(arg_error_arguments_projection(error_class=invocation.error_class, field_count=len(arguments)))
     if invocation.tool_name not in MANIFEST:
@@ -346,10 +349,8 @@ def _redacted_result_canonical(
     _validate_successful_result(invocation.status, result)
     if invocation.status in {ComposerToolStatus.PLUGIN_CRASH, ComposerToolStatus.CANCELLED}:
         return None
-    if invocation.tool_name not in MANIFEST:
-        return canonical_json(unknown_tool_response_redaction()) if result is not None else None
     if result is None:
-        return invocation.result_canonical
+        return None
     if invocation.status == ComposerToolStatus.ARG_ERROR:
         return canonical_json(
             redact_arg_error_response(
@@ -359,6 +360,8 @@ def _redacted_result_canonical(
                 result=result,
             )
         )
+    if invocation.tool_name not in MANIFEST:
+        return canonical_json(unknown_tool_response_redaction())
     return canonical_json(redact_tool_call_response(invocation.tool_name, result, telemetry=telemetry))
 
 
@@ -503,6 +506,7 @@ def private_tool_invocation_draft(
         tool_call_id=invocation.tool_call_id,
         tool_name=invocation.tool_name,
         status=invocation.status.value,
+        admission=invocation.admission,
         arguments_canonical=authoring.arguments_canonical if authoring is not None else invocation.arguments_canonical,
         authority_arguments_canonical=(
             authoring.authority_arguments_canonical if authoring is not None else invocation.authority_arguments_canonical

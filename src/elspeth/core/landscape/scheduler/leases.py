@@ -61,6 +61,7 @@ from elspeth.core.landscape.schema import (
     token_work_items_table,
     tokens_table,
     undecided_failed_work_clause,
+    waiting_work_clause,
 )
 from elspeth.core.payload_ledger.runtime import RunPayloadPublication, RunPayloadStore
 
@@ -122,7 +123,7 @@ class SchedulerLeaseRepository:
     def _candidate_on(conn: Connection, *, run_id: str, status: TokenWorkStatus) -> RowMapping | None:
         """Discovery only. Both claims lock and re-read the actual candidate before their CAS."""
         items = token_work_items_table.c
-        query = select(token_work_items_table).where(items.run_id == run_id, items.status == status.value)
+        query = select(token_work_items_table).where(items.run_id == run_id, waiting_work_clause(status))
         if status is TokenWorkStatus.READY:
             query = query.where(items.available_at <= read_landscape_decision_time(conn))
         else:
@@ -558,8 +559,9 @@ class SchedulerLeaseRepository:
            longer become reap targets on every maintenance sweep.
 
         2. ``lease_stalled`` — the owner IS registry-live BUT the lease has
-           been expired for longer than ``stall_budget_seconds`` (default
-           2x scheduler_lease). A genuinely wedged worker (heartbeat thread
+           been expired for longer than ``stall_budget_seconds``. The engine
+           passes the default plus the longest call that the transforms state,
+           so a call within its stated time never loses its row. A genuinely wedged worker (heartbeat thread
            alive, drain loop stuck) triggers this arm. The rotation emits a
            ``worker_stalled`` coordination event in the SAME transaction,
            naming the owner and the reaped item (§A.5 :145).

@@ -183,7 +183,7 @@ def retired_holder_predicate() -> ColumnElement[bool]:
     )
     staging = and_(
         g.holder_id.is_(None),
-        h.expires_at == h.reserved_until,
+        h.expires_at >= h.reserved_until,
         unpublished,
         or_(
             r.run_id.is_(None),

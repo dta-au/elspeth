@@ -753,7 +753,6 @@ class SinkEffectStream:
     stream_id: str
     run_id: str
     sink_node_id: str
-    role: SinkEffectRole
     requested_target_hash: str
     resolved_target: str | None
     next_sequence: int
@@ -763,7 +762,6 @@ class SinkEffectStream:
 
     def __post_init__(self) -> None:
         _validate_hash(self.stream_id, "stream_id")
-        _validate_enum(self.role, SinkEffectRole, "role")
         _validate_hash(self.requested_target_hash, "requested_target_hash")
         require_int(self.next_sequence, "next_sequence", min_value=0)
         _validate_hash(self.tail_effect_id, "tail_effect_id", optional=True)

@@ -342,7 +342,9 @@ In each case a resume is safe: it writes nothing twice.
 Where a metrics exporter is installed, the counters
 `payload_ledger_phase_waits_total`, `payload_ledger_phase_retries_total` and
 `payload_ledger_phase_budget_exhausted_total` show such waits by step and
-reason before a run fails.
+reason before a run fails. The reason `removal` is a run that waits for
+content which `purge` or `reconcile-payloads` is removing; see
+[Interpret progress and retry](database-maintenance.md#interpret-progress-and-retry).
 
 The time that a step itself needs does not use the budget up: to write, read
 and check its payload files, and to run and commit its transaction. On

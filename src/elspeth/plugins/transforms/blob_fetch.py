@@ -11,7 +11,9 @@ from pydantic import AfterValidator, BaseModel, Field, field_validator, model_va
 
 from elspeth.contracts import CallType, Determinism
 from elspeth.contracts.audit import Call
+from elspeth.contracts.batch_runtime import TimeBoundedCall
 from elspeth.contracts.call_data import HTTPCallRequest
+from elspeth.contracts.call_mode import SourceRequestNotSentError
 from elspeth.contracts.contexts import LifecycleContext, TransformContext
 from elspeth.contracts.contract_propagation import narrow_contract_to_output
 from elspeth.contracts.enums import RunMode
@@ -33,6 +35,7 @@ from elspeth.core.security.web import (
     SSRFSafeRequest,
     configured_url_refusal_message,
     parse_http_origin,
+    parse_http_target,
     validate_allowed_http_origin,
     validate_archived_ssrf_request,
     validate_configured_url_for_ssrf,
@@ -48,6 +51,7 @@ from elspeth.plugins.infrastructure.clients.http import (
 )
 from elspeth.plugins.infrastructure.clients.response_text import has_no_content, response_media_type
 from elspeth.plugins.infrastructure.config_base import TransformDataConfig
+from elspeth.plugins.infrastructure.local_work import local_call_seconds
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.transforms.web_scrape_errors import (
@@ -62,6 +66,7 @@ from elspeth.plugins.transforms.web_scrape_errors import (
     ServerError,
     UnauthorizedError,
     WebScrapeError,
+    repeat_url_refusal,
     row_url_policy_refusal,
     row_url_value_refusal,
 )
@@ -297,7 +302,7 @@ def _build_blob_fetch_output_schema_config(schema_config: SchemaConfig, cfg: Blo
     )
 
 
-class BlobFetch(BaseTransform):
+class BlobFetch(BaseTransform, TimeBoundedCall):
     """Fetch an HTTP(S) URL into the run payload store and emit a blob reference."""
 
     # url_field is the INPUT column (the URL to fetch); every option below is
@@ -316,7 +321,7 @@ class BlobFetch(BaseTransform):
     name = "blob_fetch"
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:9faef6293ceaa3d6"
+    source_file_hash: str | None = "sha256:850223460c2f51ee"
     config_model = BlobFetchConfig
     passes_through_input = True
     fetches_http = True
@@ -525,6 +530,11 @@ class BlobFetch(BaseTransform):
         self._limiter = ctx.rate_limit_registry
         self._telemetry_emit = ctx.telemetry_emit
 
+    @property
+    def longest_call_seconds(self) -> float:
+        """``timeout`` covers the request with its redirects and its body; storing the body follows."""
+        return self._timeout + local_call_seconds(input_bytes=self._max_body_bytes)
+
     def process(self, row: PipelineRow, ctx: TransformContext) -> TransformResult:
         try:
             if self._url is not None:
@@ -538,6 +548,7 @@ class BlobFetch(BaseTransform):
             if self._url is None:
                 validate_row_url_syntax(url)
             validate_allowed_http_origin(url, self._allowed_origins)
+            target = parse_http_target(url)
             session = ctx.call_mode_session
             if session is not None and session.mode is RunMode.REPLAY:
                 archived = session.replay_ssrf_request(
@@ -547,7 +558,7 @@ class BlobFetch(BaseTransform):
                     current_state_id=ctx.state_id,
                     current_operation_id=None,
                 )
-                safe_request = validate_archived_ssrf_request(url, archived, allowed_ranges=self._allowed_ranges)
+                safe_request = validate_archived_ssrf_request(target, archived, allowed_ranges=self._allowed_ranges)
             elif session is not None and session.mode is RunMode.VERIFY:
                 archived = session.replay_ssrf_request(
                     original_url=url,
@@ -556,7 +567,7 @@ class BlobFetch(BaseTransform):
                     current_state_id=ctx.state_id,
                     current_operation_id=None,
                 )
-                archived_safe = validate_archived_ssrf_request(url, archived, allowed_ranges=self._allowed_ranges)
+                archived_safe = validate_archived_ssrf_request(target, archived, allowed_ranges=self._allowed_ranges)
                 pre_dns_request = HTTPCallRequest(
                     method="GET",
                     url=fingerprint_url(url),
@@ -574,15 +585,16 @@ class BlobFetch(BaseTransform):
                     current_state_id=ctx.state_id,
                     current_operation_id=None,
                 )
-                safe_request = validate_url_for_ssrf(url, allowed_ranges=self._allowed_ranges)
+                safe_request = validate_url_for_ssrf(target, allowed_ranges=self._allowed_ranges)
             else:
-                safe_request = validate_url_for_ssrf(url, allowed_ranges=self._allowed_ranges)
+                safe_request = validate_url_for_ssrf(target, allowed_ranges=self._allowed_ranges)
         # Missing row fields, security violations, DNS failures, and invalid
         # URL value types are row-level validation failures, not retries.
-        except SSRFBlockedError as exc:
-            return TransformResult.error(row_url_policy_refusal(exc))
-        except SSRFNetworkError as exc:
-            return TransformResult.error(row_url_policy_refusal(exc))
+        except (SourceRequestNotSentError, SSRFBlockedError, SSRFNetworkError) as exc:
+            refused = (
+                repeat_url_refusal(exc, target, ctx, allowed_ranges=self._allowed_ranges) if type(exc) is SourceRequestNotSentError else exc
+            )
+            return TransformResult.error(row_url_policy_refusal(refused))
         except TypeError as exc:
             return TransformResult.error(row_url_value_refusal(URL_NOT_A_STRING, exc))
         except KeyError as exc:

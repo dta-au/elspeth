@@ -18,6 +18,7 @@ import pytest
 from sqlalchemy import Connection, create_engine, event, literal, make_url, select
 from tests.helpers.postgres_target import postgres_test_target, provisioned_postgres_url
 from tests.unit.core.payload_ledger.test_durability import _INSERT, create_cases, exact_readback
+from tests.unit.core.payload_ledger.test_inline import _attempts, _leader, _publish
 
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
@@ -135,6 +136,25 @@ def test_recognised_service_refuses_a_relaxed_last_statement(marked: str, tmp_pa
             conn.exec_driver_sql("SET LOCAL synchronous_commit = off")
         with db.read_only_connection() as conn:
             assert not exact_readback(conn)
+
+
+@pytest.mark.parametrize("level", ["on", "local"])
+def test_a_payload_registers_beside_its_record_by_the_same_rule(marked: str, tmp_path: Path, level: str) -> None:
+    """The registering transaction reads the route in a statement of its own, not in the fixed one."""
+    with LandscapeDB.from_url(marked) as db:
+        store, token = _leader(db, tmp_path)
+        before = _attempts(db)
+        reference = store.store(b"content")
+        with _admin(marked) as admin:
+            admin.execute(f'ALTER DATABASE "{make_url(marked).database}" SET synchronous_commit = {level}')
+        db.engine.dispose()
+        if level == "on":
+            _publish(store, token, reference)
+            assert len(_attempts(db) - before) == 1 and store.retrieve(reference) == b"content"
+            return
+        with pytest.raises(PayloadDurabilityError, match=r"synchronous_commit=local \(required: on\)"):
+            _publish(store, token, reference)
+        assert _attempts(db) == before
 
 
 def test_ordinary_role_cannot_imitate_the_service(plain: str) -> None:

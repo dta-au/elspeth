@@ -39,6 +39,7 @@ from elspeth.contracts.chargeable_admission import (
     ChargeableAdmissionRefused,
     ChargeableOperation,
 )
+from elspeth.contracts.composer_admission import AdmittedOperation
 from elspeth.contracts.composer_effect_receipts import ComposerEffectReceiptFinding, EffectKind, SessionAuditExport
 from elspeth.contracts.composer_interpretation import (
     InterpretationChoice,
@@ -252,7 +253,11 @@ from elspeth.web.sessions.models import (
     session_operation_receipts_table,
     sessions_table,
 )
-from elspeth.web.sessions.mutation_capabilities import _SessionComposerMutationTransaction, ordinary_rejection_payloads_for_tool
+from elspeth.web.sessions.mutation_capabilities import (
+    _SessionComposerMutationTransaction,
+    ordinary_rejection_outcome,
+    ordinary_rejection_payloads_for_tool,
+)
 from elspeth.web.sessions.operation_receipts import (
     bind_operation_receipt,
     read_operation_receipt,
@@ -372,6 +377,8 @@ from elspeth.web.sessions.protocol import (
     CompositionStateProvenance,
     CompositionStateRecord,
     CompositionValidationError,
+    DamagedRunRecordError,
+    DamagedRunRow,
     GlobalRunRecoveryAuthority,
     InterpretationEventAlreadyResolvedError,
     InterpretationEventNotFoundError,
@@ -3182,6 +3189,7 @@ class SessionServiceImpl:
         arguments_redacted_json: Mapping[str, Any],
         base_state_id: UUID | None,
         actor: str,
+        admission: AdmittedOperation,
         user_message_id: UUID | None = None,
         composer_model_identifier: str | None = None,
         composer_model_version: str | None = None,
@@ -3190,7 +3198,12 @@ class SessionServiceImpl:
         tool_arguments_hash: str | None = None,
         session_operation_context: SessionOperationContext,
     ) -> CompositionProposalRecord:
-        """Create a pending composer proposal and its forward audit event."""
+        """Create a pending composer proposal and its forward audit event.
+
+        ``admission`` is the operation the proposing call was admitted as.
+        """
+        if type(admission) is not AdmittedOperation:
+            raise AuditIntegrityError("proposal creation requires the admission of its call")
         composer_provenance = _normalize_proposal_composer_provenance(
             composer_model_identifier=composer_model_identifier,
             composer_model_version=composer_model_version,
@@ -3227,6 +3240,7 @@ class SessionServiceImpl:
                     actor=actor,
                     user_message_id=user_message_id,
                     composer_provenance=composer_provenance,
+                    admission=admission,
                 )
 
         return cast(CompositionProposalRecord, await self._run_sync(_sync))
@@ -3375,6 +3389,7 @@ class SessionServiceImpl:
                 )
                 assert all(value is not None for value in normalized.values())
                 payload = _pipeline_created_payload(
+                    session_id=session_id,
                     plan=plan,
                     user_message_id=user_message_id,
                     composer_model_identifier=cast(str, normalized["composer_model_identifier"]),
@@ -3916,7 +3931,7 @@ class SessionServiceImpl:
                                 actor=authority.creation_actor if authority.creation_actor is not None else "",
                             )
                             require_composer_settlement_actor_on_connection(conn, running, actor=actor)
-                            if authority.creation_schema != "pipeline_proposal_created.v3" or authority.composer_operation != binding:
+                            if authority.composer_operation != binding:
                                 raise AuditIntegrityError("required revocation creation binding mismatch")
                             return _ComposerRevocationRequired(running, authority, dispatch, actor, state_content_hash), False
                         if running is not None:
@@ -3979,12 +3994,8 @@ class SessionServiceImpl:
                     running=running,
                 )
                 if settlement_binding is not None:
-                    if (
-                        running is None
-                        or authority.creation_schema != "pipeline_proposal_created.v3"
-                        or authority.composer_operation != settlement_binding
-                    ):
-                        raise AuditIntegrityError("durable auto-settlement requires this operation's v3 creation")
+                    if running is None or authority.composer_operation != settlement_binding:
+                        raise AuditIntegrityError("durable auto-settlement requires this operation's own creation")
                     require_composer_settlement_actor_on_connection(conn, running, actor=actor)
                 current_row = conn.execute(
                     select(composition_states_table)
@@ -4310,8 +4321,7 @@ class SessionServiceImpl:
         )
         require_composer_settlement_actor_on_connection(conn, running, actor=actor)
         if (
-            authority.creation_schema != "pipeline_proposal_created.v3"
-            or authority.composer_operation != binding
+            authority.composer_operation != binding
             or authority.row.session_id != running.claim.session_id
             or authority.row.status != "pending"
             or authority.row.user_message_id is None
@@ -4941,8 +4951,11 @@ class SessionServiceImpl:
         actor: str,
         session_operation_context: SessionOperationContext,
         refusal: ProposalAcceptanceRefusal | None = None,
+        admission: AdmittedOperation | None = None,
     ) -> CompositionProposalRecord:
         """Reject a pending proposal, or return an exact prior rejection.
+
+        ``admission`` records an acceptance attempt that ran and was refused.
 
         Raise contract, in order: ``KeyError`` when no proposal row exists for
         ``proposal_id`` in this session, and ``ProposalStateConflictError``
@@ -4984,10 +4997,12 @@ class SessionServiceImpl:
                         or terminal_rows[0].event_type != "proposal.rejected"
                         or row.audit_event_id != terminal_rows[0].id
                         or row.committed_state_id is not None
-                        or terminal_rows[0].payload not in ordinary_rejection_payloads_for_tool(row.tool_name)
                     ):
                         raise AuditIntegrityError("rejected proposal terminal binding mismatch")
-                    if terminal_rows[0].actor == actor and terminal_rows[0].payload == expected_payload:
+                    outcome = ordinary_rejection_outcome(terminal_rows[0].payload, tool_name=row.tool_name, session_id=sid)
+                    if outcome not in ordinary_rejection_payloads_for_tool(row.tool_name):
+                        raise AuditIntegrityError("rejected proposal terminal binding mismatch")
+                    if terminal_rows[0].actor == actor and outcome == expected_payload:
                         return _proposal_record_from_row(row)
                 if row.status != "pending":
                     raise ProposalStateConflictError(f"Proposal {pid} must be pending to reject; got {row.status!r}")
@@ -4997,6 +5012,7 @@ class SessionServiceImpl:
                     event_id=event_id,
                     actor=actor,
                     refusal=refusal,
+                    admission=admission,
                 )
                 updated_row = conn.execute(select(composition_proposals_table).where(composition_proposals_table.c.id == pid)).one()
                 return _proposal_record_from_row(updated_row)
@@ -5012,6 +5028,7 @@ class SessionServiceImpl:
         state: CompositionStateData | None,
         actor: str,
         session_operation_context: SessionOperationContext,
+        admission: AdmittedOperation | None,
         prepared_interpretations: tuple[PreparedInterpretationEventDraft, ...] = (),
     ) -> CompositionProposalRecord:
         """Accept one ordinary proposal, its optional new state and that state's review cards atomically.
@@ -5080,6 +5097,7 @@ class SessionServiceImpl:
                     expected_current_state_id=expected_current_state_id,
                     state=state,
                     actor=actor,
+                    admission=admission,
                     state_id=state_id,
                 )
                 if prepared_events:
@@ -8323,13 +8341,22 @@ class SessionServiceImpl:
             ),
         )
 
-    async def list_recoverable_run_records(self) -> tuple[RunRecord, ...]:
+    async def list_recoverable_run_records(self) -> tuple[RunRecord | DamagedRunRecordError, ...]:
         return cast(
-            "tuple[RunRecord, ...]",
+            "tuple[RunRecord | DamagedRunRecordError, ...]",
             await self._run_sync(
                 RepositoryGlobalRunRecoveryAuthority(self._engine).list_recoverable_run_records,
             ),
         )
+
+    async def read_recoverable_run_record(self, run_id: UUID) -> RunRecord | None:
+        return cast(
+            "RunRecord | None",
+            await self._run_sync(RepositoryGlobalRunRecoveryAuthority(self._engine).read_recoverable_run_record, run_id),
+        )
+
+    async def verify_recoverable_start_permit(self, run: RunRecord) -> None:
+        await self._run_sync(RepositoryGlobalRunRecoveryAuthority(self._engine).verify_recoverable_start_permit, run)
 
     async def get_run_execution_input(self, run_id: UUID) -> RunExecutionInput | None:
         from elspeth.web.execution.envelope import RunExecutionInput
@@ -8379,8 +8406,8 @@ class SessionServiceImpl:
             raise RunNotFoundError(f"Run not found: {run_id}")
         return run
 
-    async def list_runs_for_session(self, session_id: UUID) -> list[RunRecord]:
-        """List all runs for a session, newest first."""
+    async def list_runs_for_session(self, session_id: UUID) -> list[RunRecord | DamagedRunRow]:
+        """List all runs for a session, newest first; one damaged row does not hide the others."""
         sid = str(session_id)
 
         def _sync() -> Any:
@@ -8390,7 +8417,7 @@ class SessionServiceImpl:
                 ).fetchall()
 
         rows = await self._run_sync(_sync)
-        return [self._row_to_run_record(row) for row in rows]
+        return [self._row_to_listed_run(row) for row in rows]
 
     async def append_run_event(
         self,
@@ -9565,6 +9592,19 @@ class SessionServiceImpl:
             else None,
         )
 
+    def _row_to_listed_run(self, row: Row[Any]) -> RunRecord | DamagedRunRow:
+        """Convert a row for a list. A malformed run or state id names nothing to list and still raises."""
+        try:
+            return self._row_to_run_record(row)
+        except (AuditIntegrityError, ValueError):
+            return DamagedRunRow(
+                id=UUID(row.id),
+                state_id=UUID(row.state_id),
+                status=row.status,
+                started_at=restore_utc(row.started_at),
+                landscape_run_id=row.landscape_run_id,
+            )
+
     def _row_to_run_event_record(self, row: Any) -> RunEventRecord:
         """Convert a SQLAlchemy row to a RunEventRecord."""
         if row.event_type not in SESSION_RUN_EVENT_TYPE_VALUES:
@@ -10382,7 +10422,12 @@ class SessionServiceImpl:
         composition_state_id: str | None,
     ) -> tuple[AuditMessageDraft, ...]:
         """Validate exact private replays under the held session write lock."""
-        from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence, is_diagnostic_evidence_envelope
+        from elspeth.web.composer.diagnostic_evidence import (
+            DIAGNOSTIC_EVIDENCE_KIND,
+            DIAGNOSTIC_EVIDENCE_SCHEMA,
+            ComposerDiagnosticEvidence,
+            is_diagnostic_evidence_envelope,
+        )
 
         incoming: dict[tuple[str, int, str], tuple[str, str | None]] = {}
         candidates: list[tuple[AuditMessageDraft, tuple[str, int, str] | None]] = []
@@ -10433,8 +10478,8 @@ class SessionServiceImpl:
                 chat_messages_table.c.composition_state_id,
             ).where(
                 or_(
-                    envelope_json["_kind"].as_string() == "composer_diagnostic_evidence",
-                    payload_json["schema_version"].as_string() == "composer.private-tool-evidence.v1",
+                    envelope_json["_kind"].as_string() == DIAGNOSTIC_EVIDENCE_KIND,
+                    payload_json["schema_version"].as_string() == DIAGNOSTIC_EVIDENCE_SCHEMA,
                 ),
                 # Keep session_id in both branches. Factoring it out makes
                 # SQLite scan the session on databases without statistics.

@@ -106,20 +106,23 @@ See the [release notes](CHANGELOG.md) for the specific behaviour and upgrade
 actions.
 
 Before upgrading, use the earlier application to finish interrupted runs and
-export what you need, including pipeline YAML. Sessions epoch 83 records
-the tools required by each post-call hint and omits hints from stored
-source and sink inventories. Epoch 82 records shared pipeline imports,
+export what you need, including pipeline YAML. Sessions epoch 84 records
+the operation that every completed web Composer tool call was admitted as.
+Epoch 83 records the tools required by each post-call hint and omits hints
+from stored source and sink inventories.
+Epoch 82 records shared pipeline imports,
 their files and publication attempts. The current schema retains the Composer
 tool effect receipt table introduced in epoch 80 and the two indexed keys
 for replaying private Composer evidence introduced in epoch 81.
 ELSPETH refuses Sessions stores from earlier releases on open. It also
-refuses epoch-80, epoch-81 and epoch-82 stores from earlier 0.8.21 builds.
-Preserve the old store and provision a new epoch-83 Sessions store.
+refuses epoch-80, epoch-81, epoch-82 and epoch-83 stores from earlier 0.8.21 builds.
+Preserve the old store and provision a new epoch-84 Sessions store.
 There is no migration.
 
 ELSPETH refuses epoch-51 Landscape stores, including those from 0.8.20.
-It also refuses epoch-52 and epoch-53 stores from earlier 0.8.21 builds.
-Preserve the old Landscape store and provision a new epoch-54 Landscape store.
+It also refuses epoch-52, epoch-53 and epoch-54 stores from earlier 0.8.21 builds.
+Preserve the old Landscape store and provision a new epoch-55 Landscape store.
+Epoch 55 lets a run that is being prepared hold stored payloads while it makes progress.
 Epoch 54 records which decision routed a failed row to a sink.
 Epoch 53 introduced the payload ledger. Keep the old payload store with its
 original database and use a fresh, empty payload directory for the new one.

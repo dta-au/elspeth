@@ -38,7 +38,6 @@ from elspeth.web.composer.state import (
     ValidationEntry,
     ValidationSummary,
 )
-from elspeth.web.composer.tools import execute_tool as _strict_execute_tool
 from elspeth.web.composer.tools import generation
 from elspeth.web.composer.tools._common import ToolContext, ToolResult
 from elspeth.web.composer.tools._dispatch import finalize_tool_result
@@ -49,15 +48,15 @@ from elspeth.web.composer.tools.generation import (
 )
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from tests.helpers.tool_calls import execute_tool as _strict_execute_tool
 from tests.unit.composer_mcp.test_call_tool_audit import _call_handler
 from tests.unit.web.composer.test_tools import _mock_catalog
 
 
-def test_only_shared_discovery_codes_cross_the_planner_and_public_registries() -> None:
-    assert ComposerPlannerCode.DISCOVERY_ONLY.value == ToolArgumentErrorCategory.DISCOVERY_ONLY.value
-    assert REGISTERED_ERROR_CODES.intersection(code.value for code in ComposerPlannerCode) == {"discovery_only", "discovery_no_gain"}
+def test_only_the_shared_discovery_code_crosses_the_planner_and_public_registries() -> None:
+    assert REGISTERED_ERROR_CODES.intersection(code.value for code in ComposerPlannerCode) == {"discovery_no_gain"}
     assert ComposerPlannerCode.DISCOVERY_NO_GAIN.value in NON_EMITTING_REGISTERED_ERROR_CODES
-    assert ComposerPlannerCode.DISCOVERY_ONLY.value not in NON_EMITTING_REGISTERED_ERROR_CODES
+    assert ToolArgumentErrorCategory.DISCOVERY_ONLY.value not in NON_EMITTING_REGISTERED_ERROR_CODES
     assert all(code == code.lower() for code in REGISTERED_ERROR_CODES)
 
 

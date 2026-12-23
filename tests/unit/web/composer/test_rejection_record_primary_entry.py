@@ -26,11 +26,11 @@ from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer._compose_loop_carriers import _AdmittedToolCall, _AdmittedToolFunction, _ToolOutcome
 from elspeth.web.composer.state import CompositionState, PipelineMetadata, ValidationEntry, ValidationSummary
 from elspeth.web.composer.tools._common import ToolResult, _failure_result, _merged_component_rejection_result
-from elspeth.web.composer.tools._dispatch import execute_tool
 from elspeth.web.composer.turn_audit import build_rejection_records
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions._persist_payload import RejectionRecord
+from tests.helpers.tool_calls import execute_tool
 
 MISSING_BLOB_REFUSAL = "Blob '00000000-0000-4000-8000-000000000000' not found."
 

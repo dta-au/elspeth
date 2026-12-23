@@ -35,6 +35,7 @@ import pytest
 import structlog
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
+from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
 from tests.helpers.composer_lease import install_fenced_compose_adapter
 from tests.helpers.session_fences import acquire_compose_context
 from tests.helpers.stage_entry import require_stage_entry
@@ -59,7 +60,6 @@ from elspeth.web.composer.interpretation_surfacing import (
 from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.service import ComposerAvailability, ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, NodeSpec
-from elspeth.web.composer.tools import execute_tool as production_execute_tool
 from elspeth.web.coordination.repository import _RepositoryInterpretationMutations
 from elspeth.web.interpretation_state import (
     PROMPT_SHIELD_USER_TERM,
@@ -83,7 +83,6 @@ from elspeth.web.sessions.protocol import (
     SessionPendingInterpretationCommand,
     SessionPendingInterpretationValidator,
 )
-from elspeth.web.sessions.routes.composer import proposals as proposal_routes
 
 NODE = "code_themes"
 FILE_TEXT = "Assess this row from a file: {{ row.text }}"
@@ -365,7 +364,7 @@ async def _harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trust_mode: 
     monkeypatch.setattr(service, "_inline_blob_read", lambda context, blob_id: blob_service.read_blob_content_sync(blob_id, context))
     catalog = _mock_catalog()
     snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
-    policy_catalog = PolicyCatalogView.for_trained_operator(catalog, snapshot)
+    PolicyCatalogView.for_trained_operator(catalog, snapshot)
     with patch(
         "elspeth.web.composer.service.compute_availability",
         return_value=ComposerAvailability(available=True, model="test-model", provider="test"),
@@ -383,10 +382,8 @@ async def _harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trust_mode: 
     # made by ANY transition, the accept included, is counted.
     monkeypatch.setattr("litellm.acompletion", provider)
 
-    def trained_dispatch(name: str, arguments: dict[str, object], state: object, _route_catalog: object, **kwargs: Any) -> object:
-        return production_execute_tool(name, arguments, state, policy_catalog, **{**kwargs, "plugin_snapshot": snapshot})
-
-    monkeypatch.setattr(proposal_routes, "execute_tool", trained_dispatch)
+    app.state.catalog_service = catalog
+    app.state.plugin_snapshot_factory = StaticPluginSnapshotFactory(snapshot)
     session = await service.create_session("alice", "Prompt edit", "local")
     await service.update_composer_preferences(session.id, trust_mode=trust_mode, density_default="high", actor="user:alice")
 

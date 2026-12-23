@@ -34,6 +34,7 @@ from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_transaction_time
 from elspeth.core.landscape.execution.result_payloads import SinkMemberPayload, SinkPayloads
+from elspeth.core.landscape.execution.sink_effect_identity import EMPTY_TARGET_JSON
 from elspeth.core.landscape.model_loaders import SinkEffectLoader
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
 from elspeth.core.landscape.schema import (
@@ -59,7 +60,6 @@ _LOWER_HEX_64: Final = re.compile(r"[0-9a-f]{64}\Z")
 # 999 bound-parameter ceiling with headroom for the fixed predicates
 # (same convention as node_states.py and data_flow/outcomes.py).
 _TOKEN_ID_CHUNK_SIZE = 500
-_EMPTY_TARGET_JSON: Final = "{}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,7 +154,6 @@ def _pipeline_identity(request: SinkEffectReservationRequest, members: Sequence[
         "sink-effect-stream-v1",
         {
             "requested_target_hash": request.requested_target_hash,
-            "role": request.role.value,
             "run_id": request.run_id,
             "sink_node_id": request.sink_node_id,
         },
@@ -208,7 +207,6 @@ def _export_identity(request: SinkEffectReservationRequest, snapshot: Row[Any]) 
         "sink-effect-stream-v1",
         {
             "requested_target_hash": request.requested_target_hash,
-            "role": request.role.value,
             "run_id": request.run_id,
             "sink_node_id": request.sink_node_id,
         },
@@ -258,7 +256,7 @@ def _effect_row_values(
         "group_payload_hash": identity.group_payload_hash,
         "artifact_id": identity.artifact_id,
         "artifact_idempotency_key": identity.artifact_idempotency_key,
-        "target_json": _EMPTY_TARGET_JSON,
+        "target_json": EMPTY_TARGET_JSON,
         "inspection_mode": None,
         "inspection_attempt_id": None,
         "plan_json": None,
@@ -715,6 +713,14 @@ class SinkEffectReservation:
         *,
         create: bool,
     ) -> Row[Any] | None:
+        """Lock the one stream of this output in this run.
+
+        The stream orders every effect that replaces the output's target,
+        whatever role its rows have. An output that is both a normal target
+        and another output's fallback has one file, so each effect must
+        build on the last one of either role; the role is recorded on the
+        effect and on its members.
+        """
         if not request.replacing_target:
             return None
         if create:
@@ -727,7 +733,6 @@ class SinkEffectReservation:
                 "stream_id": stream_id,
                 "run_id": request.run_id,
                 "sink_node_id": request.sink_node_id,
-                "role": request.role.value,
                 "requested_target_hash": request.requested_target_hash,
                 "resolved_target": None,
                 "next_sequence": 0,
@@ -735,7 +740,7 @@ class SinkEffectReservation:
                 "head_effect_id": None,
                 "head_descriptor_hash": None,
             }
-            natural_key = ["run_id", "sink_node_id", "role", "requested_target_hash"]
+            natural_key = ["run_id", "sink_node_id", "requested_target_hash"]
             if conn.dialect.name == "sqlite":
                 conn.execute(sqlite_insert(sink_effect_streams_table).values(**values).on_conflict_do_nothing(index_elements=natural_key))
             elif conn.dialect.name == "postgresql":
@@ -749,7 +754,6 @@ class SinkEffectReservation:
             .where(
                 sink_effect_streams_table.c.run_id == request.run_id,
                 sink_effect_streams_table.c.sink_node_id == request.sink_node_id,
-                sink_effect_streams_table.c.role == request.role.value,
                 sink_effect_streams_table.c.requested_target_hash == request.requested_target_hash,
             )
             .with_for_update()
@@ -913,7 +917,7 @@ class SinkEffectReservation:
         )
         if any(observed != expected for observed, expected in immutable_fields):
             raise ValueError("sink effect identity winner is divergent")
-        if inserted and row.target_json != _EMPTY_TARGET_JSON:
+        if inserted and row.target_json != EMPTY_TARGET_JSON:
             raise ValueError("new sink effect did not preserve its empty target sentinel")
         return inserted, self._effect_loader.load(row)
 

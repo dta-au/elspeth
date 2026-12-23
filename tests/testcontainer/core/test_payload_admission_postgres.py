@@ -3,7 +3,7 @@
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 from threading import Event
 from uuid import uuid4
@@ -21,8 +21,8 @@ from tests.unit.core.payload_ledger.test_admission import (
     _seat,
 )
 
-from elspeth.contracts.payload_admission import AuditOnlyAdmission
-from elspeth.contracts.payload_identity import PayloadAuthorityError, PayloadHolderKind, PayloadLedgerError, PayloadRunMode
+from elspeth.contracts.payload_admission import AuditOnlyAdmission, PayloadAdmissionError
+from elspeth.contracts.payload_identity import PayloadHolderKind, PayloadLedgerError, PayloadRunMode
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
@@ -197,17 +197,9 @@ def test_concurrent_retry_observes_the_exact_committed_header(ledger_db: Landsca
         assert reader.execute(select(run_coordination_table.c.leader_epoch)).scalars().all() == [1]
 
 
-def test_expiry_is_sampled_after_waiting_for_the_holder_and_namespace(
-    ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_start_that_waited_for_the_purge_of_its_reservation_records_no_run(ledger_db: LandscapeDB, tmp_path: Path) -> None:
     request = _reserve(ledger_db, tmp_path)
     waiting = Event()
-    locked: list[str] = []
-    samples: list[tuple[str, ...]] = []
-
-    def after_lock(connection: Connection) -> datetime:
-        samples.append(tuple(locked))
-        return deadline
 
     def promote() -> None:
         with ledger_db.write_connection() as second:
@@ -217,27 +209,16 @@ def test_expiry_is_sampled_after_waiting_for_the_holder_and_namespace(
                 if "FROM payload_holders" in statement and "FOR UPDATE" in statement:
                     waiting.set()
 
-            @event.listens_for(second, "after_cursor_execute")
-            def after(conn: Connection, cursor: object, statement: str, parameters: object, context: object, many: bool) -> None:
-                if "FOR UPDATE" in statement:
-                    for table in ("payload_holders", "payload_namespaces"):
-                        if f"FROM {table}" in statement and table not in locked:
-                            locked.append(table)
-
             with admit_run_on(second, run_id=_RUN, admission=request, permit=None):
-                pytest.fail("expired stage reached the caller's header INSERT")
+                pytest.fail("released stage reached the caller's header INSERT")
 
-    # Hold the real PostgreSQL row. Move the decision sample exactly to
-    # expiry on the waiting connection, without racing a wall-clock sleep.
+    # The reservation is still staged when the start asks for the row, and retired when it gets it.
     with ThreadPoolExecutor(max_workers=1) as worker:
         with ledger_db.write_connection() as first:
-            deadline = first.execute(select(payload_holders_table.c.expires_at).with_for_update()).scalar_one()
-            monkeypatch.setattr(authority_module, "read_landscape_decision_time", after_lock)
+            authority_module.retire_staging_on(first, request.binding, request.staging, retirement_id=request.staging.reservation_id)
             blocked = worker.submit(promote)
             assert waiting.wait(20)
-            assert not locked
-        with pytest.raises(PayloadAuthorityError, match="expired"):
+        with pytest.raises(PayloadAdmissionError, match="a purge gave up the stored content"):
             blocked.result()
-    assert samples == [("payload_holders", "payload_namespaces")]
     with ledger_db.engine.connect() as reader:
         assert reader.execute(select(runs_table)).all() == []

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import math
+from collections.abc import Collection
 from dataclasses import dataclass, field, replace
 from functools import partial
+from itertools import batched
 from time import monotonic
 from uuid import uuid4
 
@@ -22,6 +24,7 @@ from elspeth.contracts.payload_identity import (
     PayloadHolderKind,
     PayloadLedgerError,
     PayloadRunMode,
+    PayloadUnderRemovalError,
     _validate_id,
 )
 from elspeth.contracts.payload_policy import ArbitrationLimits, OperationDeadline, ReopenPolicy, deadline_end, own_work
@@ -42,13 +45,22 @@ from elspeth.core.landscape.schema import run_start_admissions_table as permits
 from elspeth.core.landscape.schema import run_workers_table as workers
 from elspeth.core.landscape.schema import runs_table as runs
 from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
-from elspeth.core.payload_ledger import discrepancy, files, liveness
+from elspeth.core.payload_ledger import discrepancy, files, inline, liveness, removals
 from elspeth.core.payload_ledger.admission import resolve_run_authority_on
 from elspeth.core.payload_ledger.arbitration import ArbitrationScope, PayloadContentionError, PayloadDeadlineError, _transaction, arbitrate
-from elspeth.core.payload_ledger.attempts import abort_on, claim_on, matches_attempt_on, seal_on
-from elspeth.core.payload_ledger.authority import member_current_on, require_authority_on
+from elspeth.core.payload_ledger.attempts import abort_on, claim_on, matches_attempt_on, matches_attempts_on, seal_on
+from elspeth.core.payload_ledger.authority import (
+    PREPARATION_RELEASED,
+    member_current_on,
+    preparation_released_on,
+    renew_staging_on,
+    require_authority_on,
+)
 from elspeth.core.payload_ledger.durability import durable_phase
 from elspeth.core.payload_ledger.liveness import LockMode, NestedAcquisitionError
+from elspeth.core.payload_ledger.protection import PayloadFrozenError
+
+_HOLD_PAGE = 100
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +102,11 @@ class LedgerStore:
             if self.authority.token is None:
                 raise PayloadAuthorityError("Operation outputs require an active RUN")
 
+    @property
+    def staging(self) -> inline.StagedMap:
+        """This process's deferred attempts on this database and root, shared by every writer bound to them."""
+        return inline.staging_of(self.db, self.binding)
+
     def _authorize(self, conn: Connection, *, admitting: bool = False) -> None:
         """The first deciding DML on an active RUN fences its own worker scope."""
         if self.authority.member_token is not None:
@@ -115,7 +132,7 @@ class LedgerStore:
             if actual != self.authority:
                 raise PayloadAuthorityError("RUN authority changed before payload acquisition")
         else:
-            require_authority_on(conn, self.binding, self.authority)
+            renew_staging_on(conn, self.binding, self.authority)
             if not self._current_on(conn):
                 raise PayloadAuthorityError("Payload acquisition requires a live staging reservation")
 
@@ -138,10 +155,12 @@ class LedgerStore:
                 h.state == PayloadHolderState.STAGING,
                 h.owner_id == self.authority.worker_id,
                 h.expire_unadmitted.is_(self.authority.expire_unadmitted),
-                h.expires_at > read_landscape_decision_time(conn),
             )
             if key.kind is PayloadHolderKind.RUN:
+                # A staged RUN is held until it is retired. Its end only says when a purge may do that.
                 live = live.where(~select(runs.c.run_id).where(runs.c.run_id == key.holder_id).exists())
+            else:
+                live = live.where(h.expires_at > read_landscape_decision_time(conn))
         else:
             r, seat, worker, permit = runs.c, seats.c, workers.c, permits.c
             live = (
@@ -178,14 +197,24 @@ class LedgerStore:
     def _matches(self, conn: Connection, attempt: PendingAttempt | SealedAttempt) -> bool:
         return attempt.authority == self.authority and matches_attempt_on(conn, self.binding, attempt) and self._current_on(conn)
 
-    def acquire(self, content: bytes, *, deadline: float) -> SealedAttempt:
-        return self.acquire_many(supplied=(content,), adopt=(), deadline=deadline)
+    def acquire(self, content: bytes, *, deadline: float, deferred: bool = False) -> SealedAttempt:
+        return self.acquire_many(supplied=(content,), adopt=(), deadline=deadline, deferred=deferred)
 
-    def adopt(self, sha256: str, *, deadline: float) -> SealedAttempt:
-        return self.acquire_many(supplied=(), adopt=(sha256,), deadline=deadline)
+    def adopt(self, sha256: str, *, deadline: float, deferred: bool = False) -> SealedAttempt:
+        return self.acquire_many(supplied=(), adopt=(sha256,), deadline=deadline, deferred=deferred)
 
-    def acquire_many(self, *, supplied: tuple[bytes, ...], adopt: tuple[str, ...], deadline: float) -> SealedAttempt:
-        """Claim the complete bounded manifest once before verifying any member."""
+    def acquire_many(
+        self, *, supplied: tuple[bytes, ...], adopt: tuple[str, ...], deadline: float, deferred: bool = False
+    ) -> SealedAttempt:
+        """Claim the complete bounded manifest once before verifying any member.
+
+        ``deferred`` lets an executing RUN return a verified seal that its
+        owner's transaction registers beside the publication. The caller must
+        publish, hold or read through this writer for the seal to gain a claim.
+
+        Content that retention is removing is waited for, however long the
+        removal works. The time until ``deadline`` then starts again.
+        """
         require_no_active_transaction(self.db.engine)
         if type(supplied) is not tuple or type(adopt) is not tuple or not 1 <= len(supplied) + len(adopt) <= self.max_members:
             raise PayloadAttemptError("Expected a nonempty bounded payload acquisition")
@@ -199,7 +228,21 @@ class LedgerStore:
             if key in contents and contents[key] != payload:
                 raise PayloadAttemptError("Conflicting payload supply declarations")
             contents[key] = payload
+        budget = max(0.0, deadline_end(deadline) - monotonic())
+        while True:
+            try:
+                return self._acquire(contents, deadline=deadline, deferred=deferred)
+            except (PayloadUnderRemovalError, PayloadFrozenError):
+                # The refusal came before the claim, so nothing is held while waiting.
+                removals.wait_for_removal(self, tuple(contents), period=budget)
+            deadline = OperationDeadline(monotonic() + budget)
+
+    def _acquire(self, contents: dict[str, bytes | None], *, deadline: float, deferred: bool) -> SealedAttempt:
         requests = tuple(ClaimRequest(key, content is not None) for key, content in contents.items())
+        # Whatever staging cannot prove takes the protocol below, which also names every refusal.
+        staged = inline.stage(self, contents, deadline=deadline, deferred=deferred)
+        if staged is not None:
+            return staged
         with arbitrate(self.db, self.binding, LockMode.SHARED, limits=self.limits, deadline=deadline) as scope:
             observations: dict[str, files.PayloadObservation] = {}
             # Each phase is one durable transaction keyed by its attempt. A
@@ -364,12 +407,33 @@ class LedgerStore:
         )
 
     def _check_hold(self, sealed: SealedAttempt) -> None:
-        with self.db.read_only_connection() as conn:
-            if not self._matches(conn, sealed):
-                raise PayloadAttemptError("No matching live payload seal")
+        self.check_holds((sealed,))
 
-    def read_held(self, sealed: SealedAttempt, sha256: str, *, max_bytes: int | None = None) -> bytes | None:
-        """Read under an independently confirmed hold. Never acquire a file lock here."""
+    def check_holds(self, seals: Collection[SealedAttempt]) -> None:
+        """Prove that every one of these seals is live now, with one read for a page of them."""
+        distinct = {sealed.attempt_id: sealed for sealed in seals}
+        if any(distinct[sealed.attempt_id] != sealed or sealed.authority != self.authority for sealed in seals):
+            raise PayloadAttemptError("No matching live payload seal")
+        recorded = [sealed for sealed in distinct.values() if not inline.check_hold(self, sealed)]
+        for page in batched(recorded, _HOLD_PAGE, strict=False):
+            with self.db.read_only_connection() as conn:
+                if not matches_attempts_on(conn, self.binding, page) or not self._current_on(conn):
+                    released = preparation_released_on(conn, self.authority)
+                    raise PayloadAttemptError(PREPARATION_RELEASED if released else "No matching live payload seal")
+
+    def read_held(self, sealed: SealedAttempt, sha256: str, *, max_bytes: int | None = None, checked_later: bool = False) -> bytes | None:
+        """Read under an independently confirmed hold. Never acquire a file lock here.
+
+        One check after the read is enough. A hold that has ended never comes
+        back, so a hold that is live after the read was live throughout it,
+        and no removal can have touched the file. The bytes are also compared
+        with the digest and the sealed receipt. A read that fails is judged
+        only after the same check, so content that was given up between two
+        steps ends with that reason and never as a miss.
+
+        ``checked_later`` leaves the check of a read that succeeded to the
+        caller, which makes it once for a page of reads with ``check_holds``.
+        """
         require_no_active_transaction(self.db.engine)
         if liveness._active.get():
             raise NestedAcquisitionError("held read inside a payload acquisition")
@@ -378,14 +442,18 @@ class LedgerStore:
         member = next((item for item in sealed.members if item.sha256 == sha256), None)
         if member is None:
             raise PayloadAttemptError("Digest is not a member of the supplied payload seal")
-        self._check_hold(sealed)
         try:
             content = files.read_held(self.binding, member, policy=self.reopen_policy, max_bytes=max_bytes)
         except (files.MissingPayloadError, files.PayloadUnavailableError) as exc:
-            if exc.observation is not None:
+            self._check_hold(sealed)
+            if exc.observation is not None and inline.protect(self, sealed):
                 self._record_miss(sealed, exc.observation)
             raise
-        self._check_hold(sealed)
+        except IntegrityError:
+            self._check_hold(sealed)
+            raise
+        if not checked_later:
+            self._check_hold(sealed)
         return content
 
     def _record_miss(self, sealed: SealedAttempt, observation: files.PayloadObservation) -> None:

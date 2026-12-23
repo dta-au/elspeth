@@ -166,7 +166,7 @@ def _recover(db: LandscapeDB, root: Path, permit: RunStartPermitBinding, *, canc
         )
         run = conn.execute(header).one_or_none()
         if run is None:
-            if row.state != PayloadHolderState.STAGING or row.expires_at != row.reserved_until:
+            if row.state != PayloadHolderState.STAGING or row.expires_at < row.reserved_until:
                 raise PayloadAdmissionError("Web payload reservation is no longer staged")
             if cancelling:
                 return _Recovered(_cancelled(binding, stage, request_id))
