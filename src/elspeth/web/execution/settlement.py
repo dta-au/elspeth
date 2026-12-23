@@ -20,12 +20,15 @@ class RecoveryDeferralCause(StrEnum):
 class RunRecoveryDeferred(Exception):
     """This run cannot be decided now: the next pass looks at it again.
 
-    The one outcome of a recovery pass that records nothing lasting. Raise it
-    from the pass's own call stack for a run whose evidence cannot be read at
-    this moment; the pass releases the run, carries on with the other runs
-    and does not count the run as a failure of the pass. A condition that the
-    next pass cannot outlive is not this outcome: it needs a settlement or its
-    own error.
+    The one outcome of a recovery pass that decides nothing. Raise it from the
+    pass's own call stack for a run whose evidence cannot be read at this
+    moment; the pass releases the run, carries on with the other runs and does
+    not count the run as a failure of the pass. What the pass had already
+    written for that run stands, an abandon in the audit record included: the
+    next pass starts from there. Never raise it from a task the lease owns:
+    the lease records such an error as a failure of its own. A condition that
+    the next pass cannot outlive is not this outcome: it needs a settlement or
+    its own error.
     """
 
     def __init__(self, cause: RecoveryDeferralCause) -> None:

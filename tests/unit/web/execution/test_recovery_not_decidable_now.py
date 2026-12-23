@@ -13,6 +13,7 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 from uuid import UUID
 
 import pytest
@@ -21,6 +22,7 @@ from sqlalchemy import Engine, create_engine, select
 from sqlalchemy.exc import DatabaseError, OperationalError
 from structlog.testing import capture_logs
 
+from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.core.landscape._database_ops import ReadOnlyDatabaseOps
@@ -30,10 +32,10 @@ from elspeth.web import app as app_module
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.coordination.contracts import RecoveryRequiredReason, RunSagaState
 from elspeth.web.execution import recovery
-from elspeth.web.execution.recovery import RunRecoveryCoordinator
+from elspeth.web.execution.recovery import RecoveryObservation, RunRecoveryCoordinator
 from elspeth.web.landscape_access import audit_store_did_not_answer
 from elspeth.web.sessions.engine import create_session_engine
-from elspeth.web.sessions.models import run_events_table
+from elspeth.web.sessions.models import run_events_table, sessions_table
 from elspeth.web.sessions.protocol import RunRecord
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
@@ -124,7 +126,7 @@ def _run_events(engine: Engine, run_id: UUID) -> list[str]:
 async def test_unanswered_audit_store_leaves_that_run_for_the_next_pass_and_the_pass_goes_on(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execution_fixture: ExecutionTestCustody
 ) -> None:
-    """Acceptance case 9: one run's unanswered audit store does not end the pass; the next run is handled."""
+    """One run's unanswered audit store does not end the pass; the next run is handled."""
     engine, sessions = _sessions(tmp_path)
     unanswered = await _running_run_without_baseline(engine, sessions)
     answered = await _running_run_without_baseline(engine, sessions)
@@ -321,6 +323,115 @@ def _wrapped_by_a_repository_read() -> tuple[LandscapeRecordError, Engine]:
     with pytest.raises(LandscapeRecordError) as caught:
         ReadOnlyDatabaseOps(_ConnectsNowhere(engine)).execute_fetchone(select(1))
     return caught.value, engine
+
+
+async def _pass_with_observations(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    execution_fixture: ExecutionTestCustody,
+    *,
+    audit_engine: Engine,
+    observations: list[RecoveryObservation | Exception],
+    cancelled_by_its_user: bool = False,
+) -> tuple[RunRecord, RunRecord, list[str], list[str], Mock, AsyncMock]:
+    """One real pass over one running run whose audit record reads as listed.
+
+    Returns the run before and after, its events, the deferrals logged for it,
+    the abandon and the hand-over (which declines).
+    """
+    engine, sessions = _sessions(tmp_path)
+    # The abandon opens this store itself; only the listed reads fail. It and its payload binding are stand-ins.
+    _, landscape_url, _ = _sqlite_audit_store(tmp_path)
+    try:
+        before = await _running_run_without_baseline(engine, sessions)
+        if cancelled_by_its_user:
+            with engine.connect() as connection:
+                owner = connection.execute(select(sessions_table).where(sessions_table.c.id == str(before.session_id))).one()
+            before = await sessions.request_run_cancellation(
+                before.id, session_id=before.session_id, user_id=owner.user_id, auth_provider_type=owner.auth_provider_type
+            )
+        monkeypatch.setattr(recovery, "observe_run", Mock(spec=recovery.observe_run, side_effect=observations))
+        abandon = Mock(spec=recovery.abandon_leaderless_run)
+        monkeypatch.setattr(recovery, "abandon_leaderless_run", abandon)
+        execution, _, _ = _execution_service(asyncio.get_running_loop(), execution_fixture)
+        hand_over = AsyncMock(spec=execution.recover_run, return_value=False)
+        monkeypatch.setattr(execution, "recover_run", hand_over)
+        monkeypatch.setattr(execution, "recovery_payload_binding", Mock(spec=execution.recovery_payload_binding))
+        coordinator = RunRecoveryCoordinator(
+            sessions,
+            execution,
+            BlobServiceImpl(engine, tmp_path),
+            landscape_url=landscape_url,
+            create_tables=False,
+            audit_engine=audit_engine,
+        )
+        with capture_logs() as logs:
+            await coordinator.recover()
+        assert recovery.observe_run.call_count == len(observations)
+        deferred = [entry["run_id"] for entry in logs if entry["event"] == "run_recovery_deferred"]
+        return before, await sessions.get_run(before.id), _run_events(engine, before.id), deferred, abandon, hand_over
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_no_answer_wrapped_by_a_repository_read_leaves_the_run_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execution_fixture: ExecutionTestCustody
+) -> None:
+    no_answer, audit_engine = _wrapped_by_a_repository_read()
+    before, after, events, deferred, _, _ = await _pass_with_observations(
+        tmp_path, monkeypatch, execution_fixture, audit_engine=audit_engine, observations=[no_answer]
+    )
+    assert deferred == [str(before.id)]
+    assert (after.status, after.saga_state, after.recovery_required_reason, events) == ("running", before.saga_state, None, [])
+
+
+@pytest.mark.asyncio
+async def test_no_answer_after_the_pass_ended_the_audit_record_leaves_the_session_record_for_the_next_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execution_fixture: ExecutionTestCustody
+) -> None:
+    """The abandon stands; Sessions is not told an outcome that this pass could not read back."""
+    no_answer, audit_engine = _refused_connect()
+    mid_read = RecoveryObservation(RunStatus.RUNNING, False, None, sources_complete=False)
+    before, after, events, deferred, abandon, hand_over = await _pass_with_observations(
+        tmp_path, monkeypatch, execution_fixture, audit_engine=audit_engine, observations=[mid_read, no_answer]
+    )
+    abandon.assert_called_once()
+    hand_over.assert_not_awaited()
+    assert deferred == [str(before.id)]
+    assert (after.status, after.saga_state, after.recovery_required_reason, after.error, events) == (
+        "running",
+        before.saga_state,
+        None,
+        None,
+        [],
+    )
+
+
+@pytest.mark.asyncio
+async def test_no_answer_after_a_declined_hand_over_keeps_the_users_cancel_for_the_next_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execution_fixture: ExecutionTestCustody
+) -> None:
+    no_answer, audit_engine = _refused_connect()
+    live = RecoveryObservation(RunStatus.RUNNING, False, None, sources_complete=True)
+    before, after, events, deferred, abandon, hand_over = await _pass_with_observations(
+        tmp_path,
+        monkeypatch,
+        execution_fixture,
+        audit_engine=audit_engine,
+        observations=[live, no_answer],
+        cancelled_by_its_user=True,
+    )
+    hand_over.assert_awaited_once()
+    abandon.assert_not_called()
+    assert deferred == [str(before.id)]
+    assert before.saga_state is RunSagaState.CANCEL_PENDING
+    assert (after.status, after.saga_state, after.cancel_requested_at, events) == (
+        "running",
+        RunSagaState.CANCEL_PENDING,
+        before.cancel_requested_at,
+        [],
+    )
 
 
 def test_refused_connect_is_no_answer_as_raised_and_one_hop_down() -> None:
