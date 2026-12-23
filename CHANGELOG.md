@@ -607,6 +607,7 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   next server allows other plugins, has other credentials or rate limits, finds
   a changed secret, or cannot use the saved progress. The run ends with a
   message that says what changed, and what it has written is kept. Run it again.
+  The same now holds for a run that was interrupted before its first step.
 - An interrupted run continues by itself when a credential or the fingerprint
   key was missing on the next server and is back. Until then the run waits, the
   server log says so once, and its user can cancel it.

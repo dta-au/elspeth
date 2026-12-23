@@ -38,6 +38,7 @@ from elspeth.web.execution.service import ExecutionServiceImpl, WorkerRecoveryRe
 from elspeth.web.execution.settlement import (
     BUILD_CHANGED_IMPLEMENTATION,
     MID_READ,
+    POLICY_CHANGED,
     PROGRESS_UNUSABLE,
     RATE_LIMITS_CHANGED,
     RecoverySettlement,
@@ -1656,25 +1657,33 @@ async def test_pre_start_cancel_fails_closed_on_an_executing_admission(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("sources_complete", "admission_prepared", "settles"),
+    ("sources_complete", "admission_prepared"),
     [
-        # Admitted but never started: its effects never began, so base
-        # restarts it on the current build. Drift is not consulted.
-        pytest.param(False, True, False, id="prepared-restarts"),
-        # Every source finished reading, and the build can no longer resume it.
-        pytest.param(True, False, True, id="sources-complete-settles"),
+        # Admitted, and no effect begun: it has read nothing, so it is not an interrupted read.
+        pytest.param(False, True, id="prepared"),
+        pytest.param(True, False, id="sources-complete"),
     ],
 )
-async def test_drift_settles_a_running_run_only_once_its_sources_are_complete(
-    world_factory, monkeypatch: pytest.MonkeyPatch, sources_complete: bool, admission_prepared: bool, settles: bool
+@pytest.mark.parametrize(
+    ("reason", "settlement"),
+    [
+        (EnvelopeRecoveryReason.IMPLEMENTATION_CHANGED, BUILD_CHANGED_IMPLEMENTATION),
+        (EnvelopeRecoveryReason.POLICY_CHANGED, POLICY_CHANGED),
+        (EnvelopeRecoveryReason.SECRET_VERSION_UNAVAILABLE, None),
+    ],
+)
+async def test_a_refused_envelope_ends_a_running_run_or_leaves_it_to_wait(
+    world_factory,
+    monkeypatch: pytest.MonkeyPatch,
+    sources_complete: bool,
+    admission_prepared: bool,
+    reason: EnvelopeRecoveryReason,
+    settlement: RecoverySettlement | None,
 ) -> None:
-    """A running run that is not settled mid-read reaches the drift verdict only with complete sources."""
+    """The cause decides for every running run that was not interrupted while it read its input."""
     world = await world_factory(status="running", finalize_fails=False)
     _admitted_input(world, monkeypatch)
-    if settles:
-        _envelope_refusing_recover_run(world, EnvelopeRecoveryReason.IMPLEMENTATION_CHANGED)
-    else:
-        world.execution.recover_run = AsyncMock(spec=ExecutionServiceImpl.recover_run, return_value=False)
+    _envelope_refusing_recover_run(world, reason)
     settle = AsyncMock(spec=world.coordinator._settle_recovery)
     monkeypatch.setattr(world.coordinator, "_settle_recovery", settle)
 
@@ -1685,13 +1694,8 @@ async def test_drift_settles_a_running_run_only_once_its_sources_are_complete(
     )
 
     world.execution.recover_run.assert_awaited_once()
-    if settles:
-        settle.assert_awaited_once()
-        assert settle.await_args.args[3] is BUILD_CHANGED_IMPLEMENTATION
-    else:
-        settle.assert_not_awaited()
-        # No settle callback: an envelope refusal here is recorded exactly as base records it.
-        assert world.execution.recover_run.await_args.kwargs == {"resume_existing": True}
+    assert world.execution.recover_run.await_args.kwargs["resume_existing"] is True
+    assert [call.args[3] for call in settle.await_args_list] == ([] if settlement is None else [settlement])
 
 
 # Each cross-thread wait in the worker tests ends here, above the execution

@@ -11,7 +11,7 @@ from structlog.testing import capture_logs
 
 from elspeth.web import app as app_module
 from elspeth.web.coordination.contracts import RunSagaState
-from tests.helpers.recovered_run_app import admit_runs, ended, lose_workers, recovery_app, request
+from tests.helpers.recovered_run_app import admit_runs, ended, kill_before_the_first_effect, lose_workers, recovery_app, request
 
 _PROFILE = {"provider": "openrouter", "model": "test/model", "credential_scope": "server", "credential_ref": "OPENROUTER_API_KEY"}
 _PLUGIN = {
@@ -59,6 +59,24 @@ async def test_a_run_waits_for_a_missing_credential_and_continues_when_it_is_bac
 
     monkeypatch.setenv(name, "the value at the start of the run")
     third = recovery_app(tmp_path, **settings)
+    async with third.router.lifespan_context(third):
+        assert (await ended(third, run)).status == "completed"
+
+
+@pytest.mark.asyncio
+async def test_a_run_killed_before_its_first_effect_waits_for_a_missing_credential_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = await kill_before_the_first_effect(monkeypatch, tmp_path, **_PLUGIN)
+
+    monkeypatch.delenv("AZURE_CONTENT_SAFETY_KEY")
+    second = recovery_app(tmp_path, **_PLUGIN)
+    async with second.router.lifespan_context(second):
+        held = await second.state.session_service.get_run(run.id)
+        assert (held.status, held.saga_state, held.error) == ("running", RunSagaState.RUNNING, None)
+
+    monkeypatch.setenv("AZURE_CONTENT_SAFETY_KEY", "the value at the start of the run")
+    third = recovery_app(tmp_path, **_PLUGIN)
     async with third.router.lifespan_context(third):
         assert (await ended(third, run)).status == "completed"
 

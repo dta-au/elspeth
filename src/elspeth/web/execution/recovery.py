@@ -787,11 +787,9 @@ class RunRecoveryCoordinator:
             # next pass observes a changed run, so recording recovery-required
             # here would claim a mismatch for a run whose state is now another
             # actor's. The pre-fix drift step deferred the same way.
-            settlement = select_recovery_settlement(
-                sources_complete=observation.sources_complete,
-                cause=refused.reason,
-                user_intent=False,
-            )
+            # A run interrupted while reading its input was settled before this
+            # route; one whose sources are not complete here has not begun any.
+            settlement = select_recovery_settlement(sources_complete=None, cause=refused.reason, user_intent=False)
             if settlement is None:
                 if waits_for_a_secret(refused.reason):
                     self._secret_away.add(str(run.id))
@@ -1102,14 +1100,9 @@ class RunRecoveryCoordinator:
             # cancel and the archived/owner check; base restores before it
             # assesses admission in that mode, so the verdict precedes
             # admission there. A run refused by any of these checks takes
-            # base's route unchanged.
-            transferred = await self._reconcile_or_transfer(
-                run,
-                observation,
-                lease,
-                settle_drift=observation.status is None
-                or (observation.status == RunStatus.RUNNING and observation.sources_complete is True),
-            )
+            # base's route unchanged. A run whose audit header is still PREPARED
+            # restarts unless its envelope is refused, and then ends the same way.
+            transferred = await self._reconcile_or_transfer(run, observation, lease, settle_drift=True)
         finally:
             if not transferred and not obligation.completion_required:
                 await close_execute_lease_before_transfer(lease, primary=sys.exception())

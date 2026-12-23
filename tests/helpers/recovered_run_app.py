@@ -9,7 +9,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
+import threading
 from collections.abc import Callable
+from contextlib import closing
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -18,7 +22,11 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport
+from sqlalchemy import update
+from sqlalchemy.engine import make_url
 
+from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.run_start_admission import RunStartAdmissionRepository
 from elspeth.web.app import create_app
 from elspeth.web.auth.local import LocalAuthProvider
 from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata, SourceSpec
@@ -26,8 +34,11 @@ from elspeth.web.config import WebSettings
 from elspeth.web.coordination.contracts import SessionOperationKind
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.execution.service import ExecutionServiceImpl
+from elspeth.web.sessions.engine import create_session_engine
+from elspeth.web.sessions.models import session_operation_fences_table
 from elspeth.web.sessions.protocol import CompositionStateData, RunRecord
 from tests.fixtures.identities import grant_test_pipeline_user
+from tests.fixtures.landscape import expire_leader_seat
 from tests.fixtures.process_watchdog import OwnedTestProcessWatchdog
 
 _USER = "recovery-user"
@@ -152,6 +163,43 @@ def lose_workers(monkeypatch: pytest.MonkeyPatch) -> Callable[[], None]:
         lost = False
 
     return workers_are_back
+
+
+async def kill_before_the_first_effect(monkeypatch: pytest.MonkeyPatch, data_dir: Path, **settings: Any) -> RunRecord:
+    """The stores of a server that was killed when its run had an audit header and had not begun any effect.
+
+    Both databases are copied while the worker is at that boundary. The server
+    then stops as usual, and the copies are put back with its leases run out.
+    """
+    copied = threading.Event()
+    app = recovery_app(data_dir, **settings)
+    session_url, landscape_url = str(app.state.session_engine.url), app.state.settings.get_landscape_url()
+    stores = [Path(str(make_url(url).database)) for url in (session_url, landscape_url)]
+
+    def copy_and_stop(*_args: Any, **_kwargs: Any) -> None:
+        for store in stores:
+            with closing(sqlite3.connect(store)) as live, closing(sqlite3.connect(store.with_suffix(".killed"))) as copy:
+                live.backup(copy)
+        copied.set()
+        raise RuntimeError("the server is gone")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(RunStartAdmissionRepository, "mark_executing", copy_and_stop)
+        async with app.router.lifespan_context(app):
+            (run,) = await admit_runs(app, data_dir, 1)
+            await ended(app, run)
+    assert copied.is_set()
+    for store in stores:
+        for left in store.parent.glob(f"{store.name}-*"):
+            left.unlink()
+        store.with_suffix(".killed").replace(store)
+    engine = create_session_engine(session_url)
+    with engine.begin() as conn:
+        conn.execute(update(session_operation_fences_table).values(lease_expires_at=datetime(2000, 1, 1, tzinfo=UTC)))
+    engine.dispose()
+    with LandscapeDB.from_url(landscape_url, create_tables=False) as db:
+        expire_leader_seat(db, str(run.id))
+    return run
 
 
 async def retained_path(app: FastAPI, run: RunRecord) -> Path:

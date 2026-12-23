@@ -77,7 +77,7 @@ async def test_live_seat_defers_and_dispatch_transfers_only_on_acceptance(
     monkeypatch, tmp_path, execution_fixture: ExecutionTestCustody, live_leader, dispatch_accepts, rebind_refused
 ):
     import asyncio
-    from unittest.mock import AsyncMock, Mock, patch
+    from unittest.mock import ANY, AsyncMock, Mock, patch
     from uuid import uuid4
 
     from elspeth.web.blobs.service import BlobServiceImpl
@@ -152,7 +152,7 @@ async def test_live_seat_defers_and_dispatch_transfers_only_on_acceptance(
     assert tuple(original_binding) == (None, None, None)
     dispatch_bindings = []
 
-    async def observe_dispatch(dispatched_run, dispatched_lease, *, resume_existing):
+    async def observe_dispatch(dispatched_run, dispatched_lease, *, resume_existing, settle_envelope_refusal):
         assert dispatched_run is run and dispatched_lease is acquired[0]
         assert resume_existing is True
         with engine.connect() as connection:
@@ -222,7 +222,7 @@ async def test_live_seat_defers_and_dispatch_transfers_only_on_acceptance(
         assert tuple(rebound) == dispatch_bindings[0]
         assert rebound.owner_instance_id == "recoverer"
         assert rebound.owner_epoch == lease.context.fence.operation_epoch
-        recover_run.assert_awaited_once_with(run, lease, resume_existing=True)
+        recover_run.assert_awaited_once_with(run, lease, resume_existing=True, settle_envelope_refusal=ANY)
     assert lease.closed is (live_leader or rebind_refused or not dispatch_accepts)
 
 

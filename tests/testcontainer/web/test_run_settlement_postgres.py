@@ -529,6 +529,19 @@ def _start_in_flight(harness: _Harness, *, sealed: bool, hard: bool) -> tuple[st
     return session_id, run_id
 
 
+def _start_prepared(harness: _Harness) -> tuple[str, str]:
+    """A run whose owner is killed when the audit header exists and no effect has begun."""
+    owner, pipe = harness.spawn(_owner_process, sealed=False, hold_prepared=True)
+    session_id, run_id = harness.receive(pipe, "started")
+    assert harness.receive(pipe, "prepared") == run_id
+    assert harness.landscape_view(run_id)["rows"] == 0
+    harness.stop(owner, pipe, hard=True)
+    owner_id = harness.run(run_id).owner_instance_id
+    assert owner_id is not None
+    harness.wait(lambda: harness.dead_owner_expired(session_id, owner_id, run_id))
+    return session_id, run_id
+
+
 def _successor(harness: _Harness, *, changed: bool, another_host: bool = False, other_settings: dict[str, object] | None = None):
     build = harness.different_build() if changed else None
     process, pipe = harness.spawn(_successor_process, build=build, another_host=another_host, other_settings=other_settings)
@@ -612,20 +625,37 @@ def test_hard_kill_before_a_settings_change_settles_and_frees_slot(
 
 
 def test_prepared_admission_restarts_after_owner_kill(harness: _Harness) -> None:
-    owner, pipe = harness.spawn(_owner_process, sealed=False, hold_prepared=True)
-    session_id, run_id = harness.receive(pipe, "started")
-    assert harness.receive(pipe, "prepared") == run_id
-    assert harness.landscape_view(run_id)["rows"] == 0
-    harness.stop(owner, pipe, hard=True)
-    owner_id = harness.run(run_id).owner_instance_id
-    assert owner_id is not None
-    harness.wait(lambda: harness.dead_owner_expired(session_id, owner_id, run_id))
+    _session_id, run_id = _start_prepared(harness)
     _process, successor_pipe = _successor(harness, changed=False)
     row = harness.wait_for_saga(run_id, "terminal")
     assert row.status == "completed"
     assert row.cancellation_source is None
     status, body = _request(harness, successor_pipe, "get", run_id)
     assert status == 200 and body["settlement"] is None
+
+
+@pytest.mark.parametrize(
+    ("changed", "other_settings", "reason", "message"),
+    [
+        pytest.param(
+            False, {"plugin_allowlist": ("transform:passthrough",)}, "compatibility_mismatch", _PLUGINS_CHANGED_MESSAGE, id="plugins"
+        ),
+        pytest.param(True, None, "implementation_drift", _BUILD_CHANGED_MESSAGE, id="upgrade"),
+    ],
+)
+def test_prepared_admission_ends_after_a_change_and_frees_slot(
+    harness: _Harness, changed: bool, other_settings: dict[str, object] | None, reason: str, message: str
+) -> None:
+    session_id, run_id = _start_prepared(harness)
+    _process, pipe = _successor(harness, changed=changed, other_settings=other_settings)
+    row = harness.wait_for_saga(run_id, "terminal")
+    assert (row.status, row.cancellation_source, row.recovery_required_reason, row.error) == ("cancelled", "reconciler", reason, message)
+    after = harness.landscape_view(run_id)
+    assert (after["status"], after["rows"]) == ("interrupted", 0)
+    status, body = _request(harness, pipe, "get", run_id)
+    assert status == 200 and body["settlement"] == "stopped_by_system" and body["error"] == message
+    status, _ = _request(harness, pipe, "execute", session_id)
+    assert status == 202
 
 
 @pytest.mark.parametrize("sealed", [True, False], ids=["sealed", "mid-read"])
