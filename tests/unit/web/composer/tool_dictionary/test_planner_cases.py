@@ -36,7 +36,7 @@ def test_absent_grammar_aid_cannot_earn_credit() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ("read", "extra", "root-repair", "false-marker", "repeat"))
+@pytest.mark.parametrize("case", ("read", "extra", "root-repair", "false-marker", "repeat", "array"))
 async def test_planner_discovery_and_receiving_request(tmp_path: Path, live: RegistrarSnapshot, case: str) -> None:
     runs = await run_planner_case(live, tmp_path, _GRAMMAR, case)
     assert tuple(run.surface.member.dialect for run in runs) == _DIALECTS
@@ -44,6 +44,25 @@ async def test_planner_discovery_and_receiving_request(tmp_path: Path, live: Reg
         assert_planner_meaning(run)
     variants = tuple(run.observation() for run in runs)
     assert_observed(case_bytes(_GRAMMAR, case, "test", variants), _GRAMMAR, case, "test", variants)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ("unmarked", "text-marker", "marked-extra"))
+async def test_planner_marker_cases_run_only_where_the_wire_has_a_marker(tmp_path: Path, live: RegistrarSnapshot, case: str) -> None:
+    (run,) = await run_planner_case(live, tmp_path, _GRAMMAR, case)
+    assert run.surface.member.dialect is ToolContractDialect.OPENAI_STRICT
+    assert_planner_meaning(run)
+
+
+@pytest.mark.asyncio
+async def test_observation_names_the_credit_of_each_attempt(tmp_path: Path, live: RegistrarSnapshot) -> None:
+    for run in await run_planner_case(live, tmp_path / "repeat", _GRAMMAR, "repeat"):
+        first, second = run.observation().steps
+        assert first.resources.information == (("expression.grammar",), ("expression.grammar",))
+        assert second.resources.information == (("expression.grammar",), ())
+    for run in await run_planner_case(live, tmp_path / "array", _GRAMMAR, "array"):
+        (frame,) = run.observation().steps
+        assert frame.resources.information == ((), ()) and frame.wire is None and not frame.evidence.receipts
 
 
 @pytest.mark.asyncio

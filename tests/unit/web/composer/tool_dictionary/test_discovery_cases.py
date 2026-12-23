@@ -32,6 +32,7 @@ def live() -> RegistrarSnapshot:
         ("inspect_prompt_targets", "extra", "multipart"),
         ("get_expression_grammar", "read", None),
         ("get_expression_grammar", "extra", "read"),
+        ("get_expression_grammar", "array", "read"),
     ),
 )
 def test_standalone_discovery(live: RegistrarSnapshot, tmp_path: Path, name: str, case: str, repair: str | None) -> None:
@@ -52,6 +53,13 @@ def test_standalone_discovery(live: RegistrarSnapshot, tmp_path: Path, name: str
         reversed_calls = replace(variant, steps=variant.steps[::-1])
         with pytest.raises(AssertionError, match="observation differs"):
             assert_observed(baseline, tool, case, "test", (reversed_calls,))
+
+
+def test_repeated_discovery_call_reaches_the_tool_again(live: RegistrarSnapshot, tmp_path: Path) -> None:
+    first, second = run_discovery_case(live, ToolId("get_expression_grammar"), "repeat", tmp_path)
+    assert_discovery_meaning((first, second))
+    with pytest.raises(AssertionError):
+        assert_discovery_meaning((first, replace(second, binding_reached=False)))
 
 
 def test_rebaselining_cannot_admit_excluded_mutation(live: RegistrarSnapshot, tmp_path: Path) -> None:

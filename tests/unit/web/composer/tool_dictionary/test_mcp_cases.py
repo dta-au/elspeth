@@ -11,7 +11,14 @@ import pytest
 from elspeth.contracts.composer_audit import ComposerToolStatus
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
 from elspeth.web.composer.tool_dictionary.owners import ToolId
-from tests.unit.web.composer.tool_dictionary.mcp_cases import McpDifference, assert_mcp_meaning, run_mcp_case
+from tests.unit.web.composer.tool_dictionary.mcp_cases import (
+    McpDifference,
+    assert_mcp_frame_meaning,
+    assert_mcp_meaning,
+    run_mcp_calls,
+    run_mcp_case,
+    run_mcp_frame,
+)
 from tests.unit.web.composer.tool_dictionary.observations import assert_observed, case_bytes
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
 
@@ -51,6 +58,29 @@ async def test_registered_mcp_capture_and_reloaded_outcome(
     baseline = case_bytes(tool, case, "test", (variant,))
     repeated = await run_mcp_case(live, tmp_path / "second", tool, case)
     assert_observed(baseline, tool, case, "test", (repeated.observation(),))
+
+
+@pytest.mark.asyncio
+async def test_repeated_mcp_call_is_executed_and_recorded_again(tmp_path: Path, live: RegistrarSnapshot) -> None:
+    first, second = await run_mcp_calls(live, tmp_path, ToolId("get_expression_grammar"), "repeat", 2)
+    for run in (first, second):
+        assert assert_mcp_meaning(run) is None
+    assert first.invocation.tool_call_id != second.invocation.tool_call_id
+    assert first.admitted == second.admitted == "{}" and first.wire.blocks[0].text == second.wire.blocks[0].text
+    with pytest.raises(AssertionError):
+        assert_mcp_meaning(replace(second, invocation=replace(second.invocation, cache_hit=True)))
+
+
+@pytest.mark.asyncio
+async def test_mcp_request_with_a_list_for_arguments_is_refused_by_the_protocol(tmp_path: Path, live: RegistrarSnapshot) -> None:
+    tool = ToolId("get_expression_grammar")
+    variant = await run_mcp_frame(live, tmp_path, tool, "[]")
+    assert_mcp_frame_meaning(variant)
+    assert not list(tmp_path.rglob("*.jsonl"))
+    (step,) = variant.steps
+    changed = replace(variant, steps=(replace(step, actual=replace(step.actual, code="-32603")),))
+    with pytest.raises(AssertionError):
+        assert_mcp_frame_meaning(changed)
 
 
 @pytest.mark.asyncio

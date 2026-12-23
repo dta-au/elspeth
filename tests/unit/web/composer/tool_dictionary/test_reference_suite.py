@@ -17,7 +17,18 @@ from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_regis
 
 def test_reference_cases_are_closed_and_unique() -> None:
     cases = {
-        "get_expression_grammar": ("read", "extra", "root-repair", "false-marker", "repeat", "omitted"),
+        "get_expression_grammar": (
+            "read",
+            "extra",
+            "root-repair",
+            "false-marker",
+            "repeat",
+            "array",
+            "unmarked",
+            "text-marker",
+            "marked-extra",
+            "omitted",
+        ),
         "inspect_prompt_targets": ("multipart", "missing", "extra", "root-repair", "empty", "malformed"),
         "set_metadata": ("rename", "extra", "root-repair", "approval-accept", "approval-reject", "approval-stale", "approval-equal"),
     }
@@ -48,6 +59,7 @@ async def test_composite_reference_order_and_repeatability(tmp_path: Path) -> No
         "direct.default",
         "direct.schema-raising",
         "direct.schema-returning",
+        "direct.audited",
         "discovery",
         "web.none",
         "web.openai_strict",

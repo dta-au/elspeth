@@ -3,25 +3,40 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from hashlib import sha256
+from itertools import count
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
-from elspeth.contracts.composer_audit import SchemaViolation, SchemaViolationCode, ToolArgumentErrorCategory
+from elspeth.contracts.composer_audit import (
+    ComposerToolInvocation,
+    ComposerToolStatus,
+    SchemaViolation,
+    SchemaViolationCode,
+    ToolArgumentErrorCategory,
+)
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.hashing import canonical_json
 from elspeth.core.expression_parser import ExpressionParser
+from elspeth.web.composer import audit
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
+from elspeth.web.composer.tool_admission import AdmissionCapture
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
 from elspeth.web.composer.tool_dictionary.eligibility import AdmissionMode, Carrier, EntryPath, SurfaceKey, eligibility_for
 from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tool_dictionary.records import InventoryRecord, ObservationRef
+from elspeth.web.composer.tool_error_payloads import arg_error_payload
 from elspeth.web.composer.tools._common import ToolContext, ToolResult
 from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME
 from elspeth.web.composer.tools.binding import BoundToolCall, ReceivedToolArguments, ToolArgumentBinding
 from elspeth.web.composer.tools.declarations import ToolEffects
-from tests.helpers.tool_calls import execute_tool
+from tests.helpers.tool_calls import execute_tool, open_call
 from tests.unit.web.composer.test_output_rejection_contracts import _context
 from tests.unit.web.composer.test_prompt_patch_reviews import _amended_approved_state
 from tests.unit.web.composer.test_tools import _empty_state
@@ -30,6 +45,7 @@ from tests.unit.web.composer.tool_dictionary.facts import surface_facts
 from tests.unit.web.composer.tool_dictionary.observations import (
     EvidenceObservation,
     Missing,
+    Receipt,
     ResourceObservation,
     VariantObservation,
     capture_step,
@@ -48,11 +64,23 @@ class DirectExecution:
     binding_reached: bool
     admitted: str | None
     meaningful_fields: tuple[str, ...]
+    call_id: str
+    invocation: ComposerToolInvocation | None = None
 
     def observation(self) -> VariantObservation:
         na = Missing.NOT_APPLICABLE
+        evidence = EvidenceObservation(na, na, na, na)
+        if self.invocation is not None:
+            row = self.invocation
+            assert row.result_canonical is not None and row.result_hash is not None
+            evidence = EvidenceObservation(
+                Receipt(row.arguments_canonical, row.arguments_hash, row),
+                Missing.ABSENT,
+                na,
+                Receipt(row.result_canonical, row.result_hash, row),
+            )
         step = capture_step(
-            call_id=self.ref.variant_id,
+            call_id=self.call_id,
             actual=self.actual,
             before=self.before,
             after=self.actual.updated_state if type(self.actual) is ToolResult else self.before,
@@ -61,12 +89,56 @@ class DirectExecution:
             meaningful_fields=self.meaningful_fields,
             wire=None,
             resources=ResourceObservation(None, None, None),
-            evidence=EvidenceObservation(na, na, na, na),
+            evidence=evidence,
         )
         return VariantObservation(self.ref, self.surface, (step,))
 
 
-def _execute(ref: ObservationRef, surface: SurfaceKey, before: CompositionState, context: ToolContext) -> DirectExecution:
+def _settle[T](call: Coroutine[Any, Any, T]) -> T:
+    """Finish an envelope that awaits only a synchronous tool. A real suspension would be an error here."""
+    try:
+        call.send(None)
+    except StopIteration as done:
+        value: T = done.value
+        return value
+    call.close()
+    raise AssertionError("the audited call suspended")
+
+
+def _audited(
+    name: str, arguments: Any, call_id: str, version: int, admission: AdmissionCapture, run: Callable[[], ToolResult]
+) -> tuple[ToolResult | ToolArgumentError, ComposerToolInvocation]:
+    """Run one call inside the envelope that every audited owner opens. Both share the one admission."""
+    recorder = audit.BufferingRecorder()
+    outcome: ToolResult | ToolArgumentError
+
+    async def dispatch() -> ToolResult:
+        return run()
+
+    async def envelope() -> ToolResult:
+        done = await audit.dispatch_with_audit(
+            recorder=recorder,
+            audit=audit.begin_dispatch(call_id, name, arguments, version_before=version, actor="direct-audited", admission=admission),
+            do_dispatch=dispatch,
+            version_after_provider=lambda result: result.updated_state.version,
+            arg_error_payload_factory=lambda error: arg_error_payload(error, name),
+        )
+        result: ToolResult = done.result
+        return result
+
+    ticks = count(0, 1_000_000)
+    with pytest.MonkeyPatch.context() as clock:
+        clock.setattr(audit, "datetime", SimpleNamespace(now=lambda tz: datetime(2026, 1, 1, tzinfo=UTC).astimezone(tz)))
+        clock.setattr(audit, "time", SimpleNamespace(monotonic_ns=lambda: next(ticks)))
+        try:
+            outcome = _settle(envelope())
+        except ToolArgumentError as error:
+            outcome = error
+    (invocation,) = recorder.invocations
+    return outcome, invocation
+
+
+def _execute(ref: ObservationRef, surface: SurfaceKey, before: CompositionState, context: ToolContext, call_id: str) -> DirectExecution:
     name = ref.tool.value
     received = _INPUTS[name, ref.case_id]
     arguments = json.loads(received)
@@ -90,22 +162,32 @@ def _execute(ref: ObservationRef, surface: SurfaceKey, before: CompositionState,
         admissions.append(bound)
         return bound
 
+    admission = open_call(name, before, context)
+
+    def run() -> ToolResult:
+        return execute_tool(
+            name,
+            arguments,
+            before,
+            context.catalog,
+            plugin_snapshot=context.plugin_snapshot,
+            current_state_id=context.current_state_id,
+            validate_arguments=surface.admission is not AdmissionMode.DEFAULT,
+            raise_schema_argument_errors=surface.admission in (AdmissionMode.SCHEMA_RAISING, AdmissionMode.ADAPTER),
+            admission=admission,
+        )
+
     actual: ToolResult | ToolArgumentError
+    invocation: ComposerToolInvocation | None = None
     with pytest.MonkeyPatch.context() as observer:
         observer.setattr(ToolArgumentBinding, "admit", observe)
-        try:
-            actual = execute_tool(
-                name,
-                arguments,
-                before,
-                context.catalog,
-                plugin_snapshot=context.plugin_snapshot,
-                current_state_id=context.current_state_id,
-                validate_arguments=surface.admission is not AdmissionMode.DEFAULT,
-                raise_schema_argument_errors=surface.admission is AdmissionMode.SCHEMA_RAISING,
-            )
-        except ToolArgumentError as error:
-            actual = error
+        if surface.carrier is Carrier.AUDITED:
+            actual, invocation = _audited(name, arguments, call_id, before.version, admission, run)
+        else:
+            try:
+                actual = run()
+            except ToolArgumentError as error:
+                actual = error
     assert len(calls) <= 1
     if calls:
         assert deep_thaw(calls[0].value) == json.loads(received)
@@ -117,10 +199,11 @@ def _execute(ref: ObservationRef, surface: SurfaceKey, before: CompositionState,
         admitted = model.model_dump_json(exclude_unset=True)
         values = json.loads(admitted)
         supplied = tuple(values["patch"] if name == "set_metadata" else values)
-    return DirectExecution(ref, surface, before, actual, received, bool(calls), admitted, supplied)
+    return DirectExecution(ref, surface, before, actual, received, bool(calls), admitted, supplied, call_id, invocation)
 
 
-def run_direct_case(snapshot: RegistrarSnapshot, tool: ToolId, case_id: str) -> tuple[DirectExecution, ...]:
+def run_direct_case(snapshot: RegistrarSnapshot, tool: ToolId, case_id: str, *, again: bool = False) -> tuple[DirectExecution, ...]:
+    """Run one case on the three argument modes and in the audit envelope. ``again`` only names a second call."""
     name = tool.value
     if (name, case_id) not in _INPUTS:
         raise ValueError(f"unknown direct case: {name}/{case_id}")
@@ -133,25 +216,41 @@ def run_direct_case(snapshot: RegistrarSnapshot, tool: ToolId, case_id: str) -> 
         else replace(_empty_state(), version=7, metadata=PipelineMetadata(name="Orders", description="Saved description"))
     )
     context = _context(current_state_id=_REVISION)
+    runs = []
+    for fact in surface_facts(snapshot, record):
+        surface = fact.surface
+        if surface.member.path is EntryPath.DIRECT:
+            variant = "direct.audited" if surface.carrier is Carrier.AUDITED else f"direct.{surface.admission.value}"
+            call_id = f"{variant}.again" if again else variant
+            runs.append(_execute(ObservationRef(tool, case_id, variant), surface, before, context, call_id))
+    return tuple(runs)
+
+
+def direct_observations(rounds: tuple[tuple[DirectExecution, ...], ...]) -> tuple[VariantObservation, ...]:
+    """Join the calls that one surface answered in turn."""
     return tuple(
-        _execute(ObservationRef(tool, case_id, f"direct.{fact.surface.admission.value}"), fact.surface, before, context)
-        for fact in surface_facts(snapshot, record)
-        if fact.surface.member.path is EntryPath.DIRECT and fact.surface.carrier is Carrier.DIRECT
+        VariantObservation(calls[0].ref, calls[0].surface, tuple(call.observation().steps[0] for call in calls))
+        for calls in zip(*rounds, strict=True)
     )
 
 
-def _assert_extra(run: DirectExecution) -> None:
+def _assert_unread(run: DirectExecution) -> None:
+    """Arguments that break the schema at the root. The tool never sees them."""
     name = run.ref.tool.value
+    extra = run.ref.case_id == "extra"
     mode = run.surface.admission
     result = run.actual
     assert not run.binding_reached
     assert run.admitted is None and not run.meaningful_fields
-    if mode in (AdmissionMode.DEFAULT, AdmissionMode.SCHEMA_RAISING):
+    if mode is not AdmissionMode.SCHEMA_RETURNING:
         assert type(result) is ToolArgumentError
         assert result.code == "schema_validation" and result.category is ToolArgumentErrorCategory.SCHEMA_SHAPE
-        assert result.schema_violations == (
-            SchemaViolation((), SchemaViolationCode.UNEXPECTED, remove_root_extras=name != "inspect_prompt_targets"),
+        violation = (
+            SchemaViolation((), SchemaViolationCode.UNEXPECTED, remove_root_extras=name != "inspect_prompt_targets")
+            if extra
+            else SchemaViolation((), SchemaViolationCode.INVALID_TYPE)
         )
+        assert result.schema_violations == (violation,)
     else:
         assert type(result) is ToolResult and result.success is False
         assert result.updated_state == run.before and result.affected_nodes == ()
@@ -163,11 +262,15 @@ def _assert_extra(run: DirectExecution) -> None:
             "success": False,
             "error_code": "schema_validation",
             "error": first.message,
-            "validation_errors": [{"loc": [], "msg": "Unexpected value", "type": "unexpected"}],
+            "validation_errors": [
+                {"loc": [], "msg": "Unexpected value", "type": "unexpected"}
+                if extra
+                else {"loc": [], "msg": "Value has invalid type", "type": "invalid_type"}
+            ],
         }
-        if name == "set_metadata":
+        if extra and name == "set_metadata":
             expected["repair_instruction"] = "Remove unsupported root properties. Allowed properties: patch."
-        elif name == "get_expression_grammar":
+        elif extra and name == "get_expression_grammar":
             expected["repair_instruction"] = "This tool takes no arguments. Call it with {}."
         assert deep_thaw(result.data) == expected
 
@@ -203,12 +306,34 @@ def _assert_inspection(run: DirectExecution, result: ToolResult) -> None:
     assert deep_thaw(result.data) == {"state_id": _REVISION, "targets": expected}
 
 
+def _assert_audited(run: DirectExecution) -> None:
+    """The envelope records the received arguments and exactly the outcome of the call."""
+    row = run.invocation
+    if run.surface.carrier is not Carrier.AUDITED:
+        assert row is None
+        return
+    assert row is not None and row.tool_call_id == run.call_id and row.tool_name == run.ref.tool.value
+    assert row.arguments_canonical == canonical_json(json.loads(run.received))
+    assert row.version_before == run.before.version and row.cache_hit is False
+    assert row.result_canonical is not None
+    if type(run.actual) is ToolArgumentError:
+        assert row.status is ComposerToolStatus.ARG_ERROR and row.version_after is None
+        assert row.error_category is run.actual.category
+        assert json.loads(row.result_canonical) == arg_error_payload(run.actual, row.tool_name)
+        return
+    assert type(run.actual) is ToolResult
+    assert row.status is (ComposerToolStatus.SUCCESS if run.actual.success else ComposerToolStatus.FAILED)
+    assert row.version_after == run.actual.updated_state.version
+    assert row.result_canonical == canonical_json(run.actual.to_dict())
+
+
 def assert_direct_meaning(run: DirectExecution) -> None:
     """Check admitted values, state and the returned Python product without reading a capture."""
     name, case = run.ref.tool.value, run.ref.case_id
     assert run.received == _INPUTS[name, case]
-    if case == "extra":
-        _assert_extra(run)
+    _assert_audited(run)
+    if case in ("extra", "array"):
+        _assert_unread(run)
         return
     assert run.binding_reached and run.admitted is not None
     assert json.loads(run.admitted) == json.loads(run.received)

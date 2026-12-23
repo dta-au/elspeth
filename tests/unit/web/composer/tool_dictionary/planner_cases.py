@@ -48,13 +48,16 @@ from tests.unit.web.composer.test_pipeline_planner import (
     _session_context,
     _text_response,
 )
+from tests.unit.web.composer.test_pipeline_planner_protocol_rejections import _MALFORMED_NOTICE
 from tests.unit.web.composer.test_planner_strict_dialect import _PLANNER_MODEL
 from tests.unit.web.composer.test_private_evidence_persistence import _private_rows
 from tests.unit.web.composer.tool_dictionary.case_groups import INPUTS as _INPUTS
 from tests.unit.web.composer.tool_dictionary.observations import (
     EvidenceObservation,
+    FrameBoundary,
     Missing,
     Receipt,
+    RefusedFrameObservation,
     ResourceObservation,
     StepObservation,
     VariantObservation,
@@ -62,7 +65,7 @@ from tests.unit.web.composer.tool_dictionary.observations import (
     capture_step,
 )
 from tests.unit.web.composer.tool_dictionary.snapshot import _provider_names
-from tests.unit.web.composer.tool_dictionary.web_cases import _feedback, _instruction
+from tests.unit.web.composer.tool_dictionary.web_cases import _MARKERS, _feedback, _instruction
 
 _STRICT = ToolContractDialect.OPENAI_STRICT
 _GRAMMAR = "get_expression_grammar"
@@ -78,7 +81,7 @@ class PlannerStep:
     invocation: ComposerToolInvocation
     wire: WireObservation
 
-    def observation(self) -> StepObservation:
+    def observation(self, attempt: ComposerPlannerAttempt) -> StepObservation:
         inv = self.invocation
         assert inv.result_canonical is not None and inv.result_hash is not None
         return capture_step(
@@ -90,7 +93,7 @@ class PlannerStep:
             admitted_arguments_json=self.admitted,
             meaningful_fields=(),
             wire=self.wire,
-            resources=ResourceObservation(None, None, None),
+            resources=ResourceObservation(None, None, None, _information(attempt)),
             evidence=EvidenceObservation(
                 Receipt(inv.arguments_canonical, inv.arguments_hash, inv),
                 Missing.ABSENT,
@@ -100,18 +103,48 @@ class PlannerStep:
         )
 
 
+def _information(attempt: ComposerPlannerAttempt) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    return tuple(item.value for item in attempt.requested_information), tuple(item.value for item in attempt.new_information)
+
+
+@dataclass(frozen=True, slots=True)
+class PlannerFrame:
+    """A reply that the planner could not read as a call. It records no invocation and asks the model again."""
+
+    before: CompositionState
+    received: str
+    notice: dict[str, Any]
+
+    def observation(self, attempt: ComposerPlannerAttempt) -> StepObservation:
+        assert attempt.planner_code is not None
+        return capture_step(
+            call_id="call_0",
+            actual=RefusedFrameObservation(FrameBoundary.PLANNER_REPLY, attempt.planner_code.value, self.notice["content"]),
+            before=self.before,
+            after=self.before,
+            received_arguments_json=self.received,
+            admitted_arguments_json=None,
+            meaningful_fields=(),
+            wire=None,
+            resources=ResourceObservation(None, None, None, _information(attempt)),
+            evidence=EvidenceObservation(Missing.ABSENT, Missing.ABSENT, Missing.NOT_APPLICABLE, Missing.ABSENT),
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class PlannerExecution:
     ref: ObservationRef
     surface: SurfaceKey
     attempts: tuple[ComposerPlannerAttempt, ...]
-    steps: tuple[PlannerStep, ...]
+    steps: tuple[PlannerStep | PlannerFrame, ...]
 
     def observation(self) -> VariantObservation:
-        return VariantObservation(self.ref, self.surface, tuple(step.observation() for step in self.steps))
+        return VariantObservation(
+            self.ref, self.surface, tuple(step.observation(attempt) for step, attempt in zip(self.steps, self.attempts, strict=False))
+        )
 
 
-def _inputs(name: str, case: str, strict: bool) -> tuple[dict[str, object], ...]:
+def _inputs(name: str, case: str, strict: bool) -> tuple[Any, ...]:
     if case == "excluded":
         return (json.loads(_INPUTS[name, "rename" if name == "set_metadata" else "missing"]),)
     assert name == _GRAMMAR
@@ -129,6 +162,10 @@ def _inputs(name: str, case: str, strict: bool) -> tuple[dict[str, object], ...]
         return {"_elspeth_no_arguments": False}, read
     if case == "omitted":
         return ({},)
+    if case == "array":
+        return ([],)
+    if case in _MARKERS and strict:
+        return (_MARKERS[case],)
     raise ValueError(case)
 
 
@@ -192,6 +229,7 @@ async def _execute(snapshot: RegistrarSnapshot, tmp_path: Path, ref: Observation
     )
     recorder = audit.BufferingRecorder()
     state = _empty_state()
+    frame = case == "array"
     outcomes: list[ToolResult | ToolArgumentError] = []
     admissions: dict[int, str] = {}
     admit = ToolArgumentBinding.admit
@@ -282,7 +320,8 @@ async def _execute(snapshot: RegistrarSnapshot, tmp_path: Path, ref: Observation
     assert len(offers) == (1 if case in {"omitted", "excluded"} else 0)
     for offer in offers:
         assert offer.names == tuple(tool["function"]["name"] for tool in completion.requests[0]["tools"]) and not offer.admits(name)
-    assert len(completion.requests) == len(recorder.planner_attempts) == len(outcomes) + 1
+    assert len(completion.requests) == len(recorder.planner_attempts) == len(inputs) + 1
+    assert len(outcomes) == (0 if frame else len(inputs))
     for request in completion.requests:
         assert _provider_names(request["tools"], dialect) == palette
     aid = json.loads(completion.requests[0]["messages"][1]["content"])["authoring_aids"]["expression_grammar"]
@@ -292,6 +331,12 @@ async def _execute(snapshot: RegistrarSnapshot, tmp_path: Path, ref: Observation
         assert "expression_grammar" not in manifest["supplied"] and "expression.grammar" in manifest["discoverable_classes"]
     else:
         assert aid["grammar"] == get_expression_grammar() and manifest["supplied"]["expression_grammar"] == "authoring_aids"
+    if frame:
+        assert not recorder.invocations and not received and not admissions
+        first, second = (request["messages"] for request in completion.requests)
+        # The refused reply leaves no trace in the conversation. The next request only adds the notice.
+        assert second[:-1] == first
+        return PlannerExecution(ref, surface, recorder.planner_attempts, (PlannerFrame(state, json.dumps(inputs[0]), second[-1]),))
     steps = []
     for i, (actual, inv, raw) in enumerate(zip(outcomes, recorder.invocations, received, strict=True)):
         blocks = _feedback(completion.requests[i + 1]["messages"], inv.tool_call_id)
@@ -308,6 +353,8 @@ async def run_planner_case(snapshot: RegistrarSnapshot, tmp_path: Path, tool: To
         assert (row.reach is Reach.EXCLUDED) is (case_id == "excluded")
         surface = replace(row.surface, offer_profile=OfferProfile.NARROWED) if case_id == "omitted" else row.surface
         assert surface.member.dialect is not None
+        if case_id in ("unmarked", "text-marker", "marked-extra") and surface.member.dialect is not _STRICT:
+            continue
         ref = ObservationRef(tool, case_id, f"planner.{surface.member.dialect.value}")
         runs.append(await _execute(snapshot, tmp_path, ref, surface))
     return tuple(runs)
@@ -318,9 +365,18 @@ def assert_planner_meaning(run: PlannerExecution) -> None:
     strict = run.surface.member.dialect is _STRICT
     *discoveries, terminal = run.attempts
     assert terminal.outcome is ComposerPlannerAttemptOutcome.DECLINED
+    if case == "array":
+        (frame,), (attempt,) = run.steps, discoveries
+        assert type(frame) is PlannerFrame and frame.received == "[]"
+        assert frame.notice == {"role": "user", "content": _MALFORMED_NOTICE}
+        assert attempt.outcome is ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE
+        assert attempt.planner_code is ComposerPlannerCode.MALFORMED_RESPONSE
+        assert not attempt.selected_tools and _information(attempt) == ((), ())
+        return
     if case in {"omitted", "excluded"}:
         # The request did not offer the tool: the call is refused undecoded and planning goes on.
         (step,), (attempt,) = run.steps, discoveries
+        assert type(step) is PlannerStep
         inv = step.invocation
         name = run.ref.tool.value
         (raw,) = _inputs(name, case, strict)
@@ -344,10 +400,11 @@ def assert_planner_meaning(run: PlannerExecution) -> None:
         return
     inputs = _inputs(_GRAMMAR, case, strict)
     for index, (step, attempt, raw) in enumerate(zip(run.steps, discoveries, inputs, strict=True)):
+        assert type(step) is PlannerStep
         inv = step.invocation
         assert inv.tool_name == _GRAMMAR and inv.tool_call_id == f"call_{index}" and inv.cache_hit is False
         assert step.received == json.dumps(raw) and inv.version_before == step.before.version
-        refused = index == 0 and case in {"extra", "root-repair", "false-marker"}
+        refused = index == 0 and case in {"extra", "root-repair", *_MARKERS}
         assert step.wire.strict_stamp is (True if strict else None)
         assert step.wire.wire_conformant is (not refused)
         assert attempt.outcome is ComposerPlannerAttemptOutcome.DISCOVERY_EXECUTED

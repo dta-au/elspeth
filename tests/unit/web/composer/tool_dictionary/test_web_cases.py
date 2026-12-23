@@ -34,6 +34,8 @@ def live() -> RegistrarSnapshot:
         ("get_expression_grammar", "read"),
         ("get_expression_grammar", "extra"),
         ("get_expression_grammar", "root-repair"),
+        ("get_expression_grammar", "repeat"),
+        ("get_expression_grammar", "array"),
     ),
 )
 async def test_web_reference_meaning_and_wire(live: RegistrarSnapshot, name: str, case: str) -> None:
@@ -45,6 +47,34 @@ async def test_web_reference_meaning_and_wire(live: RegistrarSnapshot, name: str
     variants = tuple(run.observation() for run in runs)
     captured = case_bytes(tool, case, "test", variants)
     assert_observed(captured, tool, case, "test", variants)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ("unmarked", "false-marker", "text-marker", "marked-extra"))
+async def test_web_marker_cases_run_only_where_the_wire_has_a_marker(live: RegistrarSnapshot, case: str) -> None:
+    (run,) = await run_web_case(live, ToolId("get_expression_grammar"), case)
+    assert run.surface.member.dialect is ToolContractDialect.OPENAI_STRICT
+    assert_web_meaning(run)
+
+
+@pytest.mark.asyncio
+async def test_g11_web_cache_hit_and_refused_frame_keep_their_meaning(live: RegistrarSnapshot) -> None:
+    tool = ToolId("get_expression_grammar")
+    repeated = (await run_web_case(live, tool, "repeat"))[0]
+    first, second = repeated.steps
+    assert json.loads(second.wire.blocks[0].text) == json.loads(first.wire.blocks[0].text)
+    uncached = replace(second, invocation=replace(second.invocation, cache_hit=False))
+    refused = (await run_web_case(live, tool, "array"))[0]
+    (frame,) = refused.steps
+    for run, changed in (
+        (repeated, (first, uncached)),
+        (repeated, (replace(first, invocation=replace(first.invocation, cache_hit=True)), second)),
+        (refused, (replace(frame, actual=replace(frame.actual, code="schema_shape")),)),
+        (refused, (replace(frame, after=first.before.with_metadata({"name": "Changed"})),)),
+    ):
+        assert_web_meaning(run)
+        with pytest.raises(AssertionError):
+            assert_web_meaning(replace(run, steps=changed))
 
 
 @pytest.mark.asyncio

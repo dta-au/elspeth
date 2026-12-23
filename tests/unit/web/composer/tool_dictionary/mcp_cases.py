@@ -11,10 +11,23 @@ from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 from uuid import UUID
 
+import anyio
 import pytest
-from mcp.types import CallToolResult, ListToolsRequest, TextContent
+from mcp.shared.memory import create_client_server_memory_streams
+from mcp.shared.message import SessionMessage
+from mcp.types import (
+    INVALID_PARAMS,
+    LATEST_PROTOCOL_VERSION,
+    CallToolResult,
+    JSONRPCError,
+    JSONRPCMessage,
+    JSONRPCResponse,
+    ListToolsRequest,
+    TextContent,
+)
 
 from elspeth.composer_mcp import server
 from elspeth.composer_mcp.audit import events_sidecar_path, verify_events_sidecar_integrity
@@ -32,10 +45,13 @@ from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.composer.tools.binding import ToolArgumentBinding
 from elspeth.web.dependencies import create_catalog_service
 from tests.unit.composer_mcp.test_call_tool_audit import _call_handler
+from tests.unit.web.composer.test_tools import _empty_state
 from tests.unit.web.composer.tool_dictionary.observations import (
     EvidenceObservation,
+    FrameBoundary,
     Missing,
     Receipt,
+    RefusedFrameObservation,
     ResourceObservation,
     ReturnedObservation,
     StateObservation,
@@ -90,12 +106,18 @@ class McpExecution:
         return VariantObservation(self.ref, self.surface, (step,))
 
 
-def _reload(path: Path, name: str) -> ComposerToolInvocation:
-    """Read before save_session can add a third row. The real reader checks hashes and both tags."""
+def _reload(path: Path, name: str) -> tuple[ComposerToolInvocation, ...]:
+    """Read before save_session can add another row. The real reader checks hashes and both tags."""
     verify_events_sidecar_integrity(path)
-    loaded, row = (json.loads(line) for line in path.read_bytes().splitlines())
+    loaded, *rows = (json.loads(line) for line in path.read_bytes().splitlines())
     assert loaded["tool_name"] == "load_session" and loaded["status"] == "success"
-    assert row["tool_name"] == name and row["tool_call_id"] != loaded["tool_call_id"]
+    ids = [loaded["tool_call_id"], *(row["tool_call_id"] for row in rows)]
+    assert len(ids) == len(set(ids))
+    return tuple(_invocation(row, name, loaded["tool_call_id"]) for row in rows)
+
+
+def _invocation(row: dict[str, Any], name: str, loaded_id: str) -> ComposerToolInvocation:
+    assert row["tool_name"] == name and row["tool_call_id"] != loaded_id
     expected = "argument_error" if row["status"] == "arg_error" else "completed"
     assert row.pop("display_result_variant") == row.pop("result_variant") == expected
     invocation = ComposerToolInvocation(
@@ -111,14 +133,25 @@ def _reload(path: Path, name: str) -> ComposerToolInvocation:
     return invocation
 
 
-async def run_mcp_case(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, case: str) -> McpExecution:
-    """Run the registered tools/list and tools/call routes against a fresh checkout."""
-    name = tool.value
+def _surface(snapshot: RegistrarSnapshot, name: str) -> SurfaceKey:
     (surface,) = (
         row.surface
         for row in eligibility_for(snapshot, name).rows
         if row.surface.member.path is EntryPath.MCP and row.capability is SurfaceCapability.CALLABLE and row.reach is Reach.ELIGIBLE
     )
+    return surface
+
+
+async def run_mcp_case(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, case: str) -> McpExecution:
+    """Run the registered tools/list and tools/call routes against a fresh checkout."""
+    (run,) = await run_mcp_calls(snapshot, root, tool, case, 1)
+    return run
+
+
+async def run_mcp_calls(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, case: str, times: int) -> tuple[McpExecution, ...]:
+    """Send the same call one or more times to one server."""
+    name = tool.value
+    surface = _surface(snapshot, name)
     # An independent, meaning-checked direct execution supplies the same input recipe and data control.
     direct = run_direct_case(snapshot, tool, case)[1]
     assert_direct_meaning(direct)
@@ -172,43 +205,100 @@ async def run_mcp_case(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, ca
             observer.setattr(server, "_validate_tool_arguments", observe_validation)
             observer.setattr(server, "execute_tool", observe_execution)
             observer.setattr(ToolArgumentBinding, "admit", observe_admission)
-            reply = (await _call_handler(handlers, name, arguments)).root
-        assert type(reply) is CallToolResult
-        (content,) = reply.content
-        assert type(content) is TextContent
-        assert reply.model_dump(by_alias=True, exclude_none=True) == {
-            "content": [{"type": "text", "text": content.text}],
-            "isError": reply.isError,
-        }
-        invocation = _reload(events_sidecar_path(root, session_id), name)
-        wire = WireObservation((WireBlock("text", invocation.tool_call_id, content.text),), None, None, reply.isError, 0)
+            replies = [(await _call_handler(handlers, name, arguments)).root for _ in range(times)]
+        invocations = _reload(events_sidecar_path(root, session_id), name)
+        wires = []
+        for reply, invocation in zip(replies, invocations, strict=True):
+            assert type(reply) is CallToolResult
+            (content,) = reply.content
+            assert type(content) is TextContent
+            assert reply.model_dump(by_alias=True, exclude_none=True) == {
+                "content": [{"type": "text", "text": content.text}],
+                "isError": reply.isError,
+            }
+            wires.append(WireObservation((WireBlock("text", invocation.tool_call_id, content.text),), None, None, reply.isError, 0))
         saved = (await _call_handler(handlers, "save_session", {"session_id": session_id})).root
         assert not saved.isError
     after = SessionManager(root).checkout(session_id).state
-    (actual,) = outcomes
-    if type(actual) is ReturnedObservation:
-        (admission,) = admitted
-        (revision,) = revisions
-        assert type(direct.actual) is ToolResult
-        expected_data = json.dumps(deep_thaw(direct.actual.data))
-    else:
-        assert not admitted and not revisions
+    runs = []
+    for index, (actual, wire, invocation) in enumerate(zip(outcomes, wires, invocations, strict=True)):
         admission = revision = expected_data = None
-    assert admission == direct.admitted
-    return McpExecution(
-        ObservationRef(tool, case, "mcp"),
-        surface,
-        actual,
-        wire,
-        invocation,
-        before,
-        after,
-        direct.received,
-        admission,
-        direct.meaningful_fields,
-        revision,
-        expected_data,
+        if type(actual) is ReturnedObservation:
+            assert len(admitted) == len(revisions) == times
+            admission, revision = admitted[index], revisions[index]
+            assert type(direct.actual) is ToolResult
+            expected_data = json.dumps(deep_thaw(direct.actual.data))
+        else:
+            assert not admitted and not revisions
+        assert admission == direct.admitted
+        runs.append(
+            McpExecution(
+                ObservationRef(tool, case, "mcp"),
+                surface,
+                actual,
+                wire,
+                invocation,
+                before,
+                after,
+                direct.received,
+                admission,
+                direct.meaningful_fields,
+                revision,
+                expected_data,
+            )
+        )
+    return tuple(runs)
+
+
+async def run_mcp_frame(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, raw: str) -> VariantObservation:
+    """Send a tools/call request whose arguments are not an object over the SDK's own transport."""
+    arguments = json.loads(raw)
+    assert type(arguments) is not dict
+    state = _empty_state()
+    sdk = server.create_server(create_catalog_service(), root, runtime_preflight=None, runtime_preflight_settings_hash=None)
+    executed = Mock(wraps=server._dispatch_tool)
+
+    async def answer(request: dict[str, Any]) -> JSONRPCResponse | JSONRPCError:
+        await send.send(SessionMessage(JSONRPCMessage.model_validate({"jsonrpc": "2.0", **request})))
+        reply = await receive.receive()
+        assert type(reply) is SessionMessage and type(reply.message.root) in (JSONRPCResponse, JSONRPCError)
+        return reply.message.root
+
+    with pytest.MonkeyPatch.context() as observer:
+        observer.setattr(server, "_dispatch_tool", executed)
+        async with (
+            create_client_server_memory_streams() as ((receive, send), (server_receive, server_send)),
+            anyio.create_task_group() as group,
+        ):
+            group.start_soon(sdk.run, server_receive, server_send, sdk.create_initialization_options())
+            hello = {"protocolVersion": LATEST_PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "contract", "version": "1"}}
+            assert type(await answer({"id": 1, "method": "initialize", "params": hello})) is JSONRPCResponse
+            await send.send(SessionMessage(JSONRPCMessage.model_validate({"jsonrpc": "2.0", "method": "notifications/initialized"})))
+            refused = await answer({"id": 2, "method": "tools/call", "params": {"name": tool.value, "arguments": arguments}})
+            # The refused request does not end the session.
+            assert type(await answer({"id": 3, "method": "ping"})) is JSONRPCResponse
+            group.cancel_scope.cancel()
+    assert type(refused) is JSONRPCError and refused.id == 2
+    executed.assert_not_called()
+    absent = Missing.ABSENT
+    step = StepObservation(
+        "2",
+        RefusedFrameObservation(FrameBoundary.MCP_REQUEST, str(refused.error.code), refused.error.message),
+        StateObservation(state, state),
+        raw,
+        None,
+        (),
+        None,
+        ResourceObservation(None, None, None),
+        EvidenceObservation(absent, absent, Missing.NOT_APPLICABLE, absent),
     )
+    return VariantObservation(ObservationRef(tool, "array", "mcp"), _surface(snapshot, tool.value), (step,))
+
+
+def assert_mcp_frame_meaning(variant: VariantObservation) -> None:
+    (step,) = variant.steps
+    assert type(step.actual) is RefusedFrameObservation and step.actual.code == str(INVALID_PARAMS)
+    assert step.state.before_json == step.state.after_json
 
 
 def assert_mcp_meaning(run: McpExecution) -> McpDifference | None:
@@ -217,7 +307,7 @@ def assert_mcp_meaning(run: McpExecution) -> McpDifference | None:
     name, case = run.ref.tool.value, run.ref.case_id
     (block,) = run.wire.blocks
     assert row.tool_name == name and row.tool_call_id == block.call_id
-    assert row.version_before == run.before.version and row.actor == "composer-mcp:cli"
+    assert row.version_before == run.before.version and row.actor == "composer-mcp:cli" and row.cache_hit is False
     assert row.result_canonical is not None
     assert row.result_hash == sha256(row.result_canonical.encode()).hexdigest()
     assert row.arguments_hash == sha256(row.arguments_canonical.encode()).hexdigest()

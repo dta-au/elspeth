@@ -46,7 +46,7 @@ from tests.unit.web.composer.test_compose_loop_wire_decode import _persisted_ass
 from tests.unit.web.composer.test_private_evidence_persistence import _private_rows
 from tests.unit.web.composer.tool_dictionary.facts import surface_facts
 from tests.unit.web.composer.tool_dictionary.observations import ResourceObservation, VariantObservation, WireObservation, case_bytes
-from tests.unit.web.composer.tool_dictionary.web_cases import WebStep, _arguments, _extra_refusal, _feedback, _observe_schema_rejection
+from tests.unit.web.composer.tool_dictionary.web_cases import WebStep, _arguments, _feedback, _observe_schema_rejection, _refusal
 from tests.unit.web.sessions.test_routes import _APP_SESSION_ENGINES, _make_app, _save_test_composition_state
 
 _TOOL = ToolId("set_metadata")
@@ -173,7 +173,7 @@ async def _compose(
             assert feedback["success"] is False
             assert snapshots[1] == base
             if fault == "extra":
-                assert feedback == _extra_refusal("set_metadata", strict)
+                assert feedback == _refusal("set_metadata", "extra", strict)
                 repaired = dict(bad)
                 del repaired["extra"]
             else:
@@ -430,7 +430,7 @@ def assert_approval_meaning(run: ApprovalRun) -> None:
         assert err.category is ToolArgumentErrorCategory.SCHEMA_SHAPE and err.code == "schema_validation"
         if run.refusal == "extra":
             assert err.schema_violations == (SchemaViolation((), SchemaViolationCode.UNEXPECTED, remove_root_extras=True),)
-            body = _extra_refusal("set_metadata", strict)
+            body = _refusal("set_metadata", "extra", strict)
         else:
             assert run.refusal == "invalid-description"
             assert err.schema_violations == (SchemaViolation(("patch", "description"), SchemaViolationCode.INVALID_TYPE),)

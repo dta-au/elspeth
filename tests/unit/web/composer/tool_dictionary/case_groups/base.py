@@ -5,9 +5,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
-PYTHON = ("direct.default", "direct.schema-raising", "direct.schema-returning", "discovery")
+PYTHON = ("direct.default", "direct.schema-raising", "direct.schema-returning", "direct.audited", "discovery")
 WEB = ("web.none", "web.openai_strict")
 PLANNER = ("planner.none", "planner.openai_strict")
+STRICT = ("web.openai_strict", "planner.openai_strict")
 COMMON = (*PYTHON, *WEB, "mcp")
 FULL = (*PYTHON, *WEB, *PLANNER, "mcp")
 

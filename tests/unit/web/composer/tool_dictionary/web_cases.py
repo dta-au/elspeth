@@ -55,8 +55,10 @@ from tests.unit.web.composer.tool_dictionary.case_groups import INPUTS as _INPUT
 from tests.unit.web.composer.tool_dictionary.facts import surface_facts
 from tests.unit.web.composer.tool_dictionary.observations import (
     EvidenceObservation,
+    FrameBoundary,
     Missing,
     Receipt,
+    RefusedFrameObservation,
     ResourceObservation,
     StepObservation,
     VariantObservation,
@@ -74,6 +76,23 @@ _REPAIR = {
 }
 
 
+_READS = ("read", "repeat")
+_REFUSED = ("extra", "array", "unmarked", "false-marker", "text-marker", "marked-extra")
+_MARKERS: dict[str, dict[str, object]] = {
+    "unmarked": {},
+    "false-marker": {"_elspeth_no_arguments": False},
+    "text-marker": {"_elspeth_no_arguments": "yes"},
+    "marked-extra": {"_elspeth_no_arguments": True, "extra": True},
+}
+
+
+def _sequence(name: str, case: str) -> tuple[str, ...]:
+    """The calls that the scripted provider makes in turn."""
+    if case == "root-repair":
+        return "extra", _REPAIR[name]
+    return ("repeat", "repeat") if case == "repeat" else (case,)
+
+
 def _instruction(name: str, strict: bool) -> str:
     if name == "get_expression_grammar":
         if strict:
@@ -83,7 +102,9 @@ def _instruction(name: str, strict: bool) -> str:
     return "Remove unsupported root properties. Allowed properties: patch."
 
 
-def _extra_refusal(name: str, strict: bool) -> dict[str, object]:
+def _refusal(name: str, case: str, strict: bool) -> dict[str, object]:
+    if case == "array":
+        return {"error": f"Tool '{name}' arguments must be a JSON object, got list."}
     if strict and name == "get_expression_grammar":
         return {"success": False, "error_code": "invalid_wire_envelope", "error": _instruction(name, strict)}
     body: dict[str, object] = {
@@ -97,7 +118,7 @@ def _extra_refusal(name: str, strict: bool) -> dict[str, object]:
     return body
 
 
-def _observe_schema_rejection(patch: pytest.MonkeyPatch, outcomes: list[ToolResult | ToolArgumentError]) -> None:
+def _observe_schema_rejection(patch: pytest.MonkeyPatch, outcomes: list[ToolResult | ToolArgumentError | RefusedFrameObservation]) -> None:
     validate = tool_batch.require_schema_valid_arguments
 
     def observe_schema(tool_name: str, arguments: object) -> None:
@@ -110,11 +131,14 @@ def _observe_schema_rejection(patch: pytest.MonkeyPatch, outcomes: list[ToolResu
     patch.setattr(tool_batch, "require_schema_valid_arguments", observe_schema)
 
 
-def _arguments(name: str, case: str, strict: bool) -> dict[str, Any]:
+def _arguments(name: str, case: str, strict: bool) -> Any:
+    if case in _MARKERS:
+        assert strict and name == "get_expression_grammar"
+        return _MARKERS[case]
     arguments = json.loads(_INPUTS[name, case])
     if strict and name == "set_metadata":
         arguments["patch"]["description"] = None
-    if strict and name == "get_expression_grammar" and case == "read":
+    if strict and name == "get_expression_grammar" and case in _READS:
         return {"_elspeth_no_arguments": True}
     return arguments
 
@@ -128,7 +152,7 @@ def _feedback(messages: list[dict[str, Any]], call_id: str) -> tuple[WireBlock, 
 class WebStep:
     before: CompositionState
     after: CompositionState
-    actual: ToolResult | ToolArgumentError
+    actual: ToolResult | ToolArgumentError | RefusedFrameObservation
     admitted: str | None
     invocation: ComposerToolInvocation
     stored: ComposerDiagnosticEvidence
@@ -204,7 +228,7 @@ async def _execute(ref: ObservationRef, surface: SurfaceKey) -> WebExecution:
     dialect = surface.member.dialect
     assert dialect is not None
     strict = dialect is _STRICT
-    cases = ("extra", _REPAIR[name]) if ref.case_id == "root-repair" else (ref.case_id,)
+    cases = _sequence(name, ref.case_id)
     session_id = UUID(int=1, version=4)
     sid = str(session_id)
     settings = _settings_for(dialect)
@@ -229,7 +253,7 @@ async def _execute(ref: ObservationRef, surface: SurfaceKey) -> WebExecution:
         )
     requests: list[dict[str, Any]] = []
     batches: list[tuple[CompositionState, _DispatchOutcome]] = []
-    outcomes: list[ToolResult | ToolArgumentError] = []
+    outcomes: list[ToolResult | ToolArgumentError | RefusedFrameObservation] = []
     admissions: dict[int, str] = {}
     ids = tuple(f"call_{index}" for index in range(len(cases)))
     pending: list[int] = []
@@ -243,10 +267,12 @@ async def _execute(ref: ObservationRef, surface: SurfaceKey) -> WebExecution:
         if index >= len(cases):
             assert index <= len(cases) + 2, kwargs["messages"][-1]
             return _make_llm_response(content="Done.")
-        if index:
+        if index and cases[index - 1] in _REFUSED:
             feedback = json.loads(_feedback(kwargs["messages"], ids[index - 1])[0].text)
-            assert feedback == _extra_refusal(name, strict)
-        return _tool_batch_response((ids[index], name, _arguments(name, cases[index], strict)))
+            assert feedback == _refusal(name, cases[index - 1], strict)
+        reply = _tool_batch_response((ids[index], name, {}))
+        reply.choices[0].message.tool_calls[0].function.arguments = json.dumps(_arguments(name, cases[index], strict))
+        return reply
 
     batch = tool_batch.run_tool_batch
     admit = ToolArgumentBinding.admit
@@ -257,6 +283,16 @@ async def _execute(ref: ObservationRef, surface: SurfaceKey) -> WebExecution:
         initial = acc.state
         dispatch, used = await batch(acc=acc, **kwargs)
         batches.append((initial, dispatch))
+        if len(outcomes) < len(batches):
+            # No executor ran: the call was answered from the cache, or its arguments were not an object.
+            (answered,) = dispatch.tool_outcomes
+            (record,) = dispatch.private_invocations
+            if type(answered.response) is ToolResult:
+                assert record.cache_hit is True
+                outcomes.append(answered.response)
+            else:
+                assert record.error_category is ToolArgumentErrorCategory.WIRE_NOT_OBJECT and record.result_canonical is not None
+                outcomes.append(RefusedFrameObservation(FrameBoundary.WEB_REPLY, record.error_category.value, record.result_canonical))
         return dispatch, used
 
     def observe_admit(self: ToolArgumentBinding, tool_name: str, *args: Any, **kwargs: Any) -> BoundToolCall:
@@ -348,8 +384,10 @@ async def _execute(ref: ObservationRef, surface: SurfaceKey) -> WebExecution:
 
 
 async def run_web_case(snapshot: RegistrarSnapshot, tool: ToolId, case_id: str) -> tuple[WebExecution, ...]:
+    """Run the case on each dialect that has it. The marker cases exist only where the wire has a marker."""
     name = tool.value
-    if name not in _REPAIR or (case_id != "root-repair" and (name, case_id) not in _INPUTS):
+    marker = name == "get_expression_grammar" and case_id in _MARKERS
+    if name not in _REPAIR or (case_id != "root-repair" and not marker and (name, case_id) not in _INPUTS):
         raise ValueError(f"unknown Web case: {name}/{case_id}")
     record = InventoryRecord(
         tool, snapshot.origins()[name], dict(snapshot.declared_kinds)[name], (), eligibility_for(snapshot, name).members
@@ -359,6 +397,8 @@ async def run_web_case(snapshot: RegistrarSnapshot, tool: ToolId, case_id: str) 
         surface = fact.surface
         if surface.carrier is Carrier.WEB_TURN and surface.lifecycle is Lifecycle.CALL:
             assert surface.member.dialect is not None
+            if marker and surface.member.dialect is not _STRICT:
+                continue
             runs.append(await _execute(ObservationRef(tool, case_id, f"web.{surface.member.dialect.value}"), surface))
     return tuple(runs)
 
@@ -389,7 +429,7 @@ def _assert_targets(state: CompositionState, data: dict[str, Any]) -> None:
 def assert_web_meaning(run: WebExecution) -> None:
     name, case = run.ref.tool.value, run.ref.case_id
     strict = run.surface.member.dialect is _STRICT
-    cases = ("extra", _REPAIR[name]) if case == "root-repair" else (case,)
+    cases = _sequence(name, case)
     for index, (step, expected) in enumerate(zip(run.steps, cases, strict=True)):
         step.check_reload()
         inv = step.invocation
@@ -398,15 +438,27 @@ def assert_web_meaning(run: WebExecution) -> None:
         assert inv.version_before == step.before.version
         assert step.before == run.steps[0].before
         assert step.resources.pending_proposals == (0, 0)
-        assert step.wire.wire_conformant is (expected != "extra")
+        assert step.wire.wire_conformant is (expected not in _REFUSED)
+        # Only a repeated read may come from the cache of this turn.
+        assert inv.cache_hit is (expected == "repeat" and index == 1)
         assert step.wire.strict_stamp is (True if strict else None)
         assert inv.private_authoring is not None and inv.private_authoring.raw_arguments == json.dumps(_arguments(name, expected, strict))
         assert step.stored.arguments.content is not None
-        assert json.loads(step.stored.arguments.content) == json.loads(_INPUTS[name, expected])
+        if expected == "array":
+            assert json.loads(step.stored.arguments.content) == {"_decoded_non_object": []}
+        else:
+            semantic = _MARKERS[expected] if expected in _MARKERS else json.loads(_INPUTS[name, expected])
+            assert json.loads(step.stored.arguments.content) == semantic
         tool = step.wire.blocks[0]
         assert tool.role == "tool" and tool.call_id == inv.tool_call_id
         payload = json.loads(tool.text)
-        if expected == "extra":
+        if expected == "array":
+            assert type(actual) is RefusedFrameObservation and step.admitted is None
+            assert step.after == step.before and inv.version_after is None and inv.status is ComposerToolStatus.ARG_ERROR
+            assert actual.code == inv.error_category == ToolArgumentErrorCategory.WIRE_NOT_OBJECT
+            assert payload == _refusal(name, expected, strict) == json.loads(actual.answer)
+            continue
+        if expected in _REFUSED:
             assert type(actual) is ToolArgumentError and step.admitted is None
             assert step.after == step.before and inv.version_after is None
             assert inv.status is ComposerToolStatus.ARG_ERROR and inv.error_category is actual.category
@@ -418,7 +470,7 @@ def assert_web_meaning(run: WebExecution) -> None:
                 assert actual.schema_violations == (
                     SchemaViolation((), SchemaViolationCode.UNEXPECTED, remove_root_extras=name != "inspect_prompt_targets"),
                 )
-            assert tool.text == json.dumps(_extra_refusal(name, strict))
+            assert tool.text == json.dumps(_refusal(name, expected, strict))
             assert inv.result_canonical is not None and json.loads(inv.result_canonical) == payload
             continue
         assert type(actual) is ToolResult and actual.updated_state == step.after

@@ -30,8 +30,10 @@ from tests.unit.web.composer.test_tools import _empty_state
 from tests.unit.web.composer.tool_dictionary.observations import (
     CrashObservation,
     EvidenceObservation,
+    FrameBoundary,
     Missing,
     Receipt,
+    RefusedFrameObservation,
     ResourceObservation,
     ReturnedObservation,
     TerminalObservation,
@@ -217,3 +219,41 @@ def test_wire_bytes_flags_terminal_and_block_order_are_independent_of_nominal_re
     sdk = WireObservation((WireBlock("text", "tc-1", "opaque\n"),), None, None, False, 0)
     mcp = VariantObservation(replace(_REF, variant_id="mcp"), _MCP, (replace(step, wire=sdk),))
     assert json.loads(case_bytes(_TOOL, "empty", "test", (mcp,)))["variants"][0]["steps"][0]["wire"]["sdk_is_error"] is False
+
+
+@pytest.mark.parametrize(
+    ("surface", "boundary", "accepted"),
+    [
+        (_MCP, FrameBoundary.MCP_REQUEST, True),
+        (_MCP, FrameBoundary.PLANNER_REPLY, False),
+        (_WEB, FrameBoundary.WEB_REPLY, False),
+        (_DIRECT, FrameBoundary.MCP_REQUEST, False),
+    ],
+    ids=["mcp", "other-path", "web-without-answer", "python"],
+)
+def test_refused_frame_is_bound_to_the_path_that_refuses_it(surface: SurfaceKey, boundary: FrameBoundary, accepted: bool) -> None:
+    absent = Missing.ABSENT
+
+    def observe() -> VariantObservation:
+        step = capture_step(
+            call_id="tc-1",
+            actual=RefusedFrameObservation(boundary, "-32602", "Invalid request parameters"),
+            before=_empty_state(),
+            after=_empty_state(),
+            received_arguments_json="[]",
+            admitted_arguments_json=None,
+            meaningful_fields=(),
+            wire=None,
+            resources=_RESOURCES,
+            evidence=EvidenceObservation(absent, absent, _NA, absent),
+        )
+        return VariantObservation(_REF, surface, (step,))
+
+    if not accepted:
+        with pytest.raises(ValueError):
+            observe()
+        return
+    variant = observe()
+    assert json.loads(case_bytes(_TOOL, "empty", "test", (variant,)))["variants"][0]["steps"][0]["actual"]["kind"] == "refused-frame"
+    with pytest.raises(ValueError, match="never admitted"):
+        replace(variant.steps[0], admitted_arguments_json="{}")
