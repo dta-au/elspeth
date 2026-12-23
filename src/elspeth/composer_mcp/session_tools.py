@@ -3,19 +3,14 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Final, TypedDict
+from typing import Final
 
-from pydantic import BaseModel, ConfigDict, JsonValue
+from pydantic import BaseModel, ConfigDict
 
-
-class _SessionToolDefinition(TypedDict):
-    name: str
-    description: str
-    parameters: dict[str, JsonValue]
-
+from elspeth.contracts.composer_provider_request import ToolDefinition
 
 # Session tool definitions (added on top of filtered composer tools).
-SESSION_TOOL_DEFS: tuple[_SessionToolDefinition, ...] = (
+SESSION_TOOL_DEFS: tuple[ToolDefinition, ...] = (
     {
         "name": "new_session",
         "description": "Create a new empty composition session. Returns session_id.",

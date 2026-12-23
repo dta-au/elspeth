@@ -56,6 +56,7 @@ from elspeth.contracts.composer_messages import (
     lower_for_provider,
 )
 from elspeth.contracts.composer_progress import ComposerProgressEvent, ComposerProgressSink, ProviderSizeReason
+from elspeth.contracts.composer_provider_request import FunctionTool
 from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata, carries_audit_integrity_failure
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardTrust
@@ -1584,7 +1585,7 @@ class ComposerServiceImpl:
         self,
         *,
         messages: list[ComposerMessage],
-        tools: list[dict[str, Any]],
+        tools: list[FunctionTool],
         recorder: BufferingRecorder,
         turn_evidence: TurnEvidence | None,
         budget_frame: _ContextBudgetFrame,
@@ -1596,7 +1597,7 @@ class ComposerServiceImpl:
         progress: ComposerProgressSink | None,
         reply_stage: bool = False,
         shed_all_history: bool = False,
-    ) -> tuple[list[ComposerMessage], list[dict[str, Any]], BlobDeliveryAttempt | None, ComposerContextBudgetRecord]:
+    ) -> tuple[list[ComposerMessage], list[FunctionTool], BlobDeliveryAttempt | None, ComposerContextBudgetRecord]:
         """Freeze the selected input, fit it to the context budget, and derive the gateway's exact marked hash.
 
         Shedding is applied to the copy before cache markers are added, so the
@@ -1698,7 +1699,7 @@ class ComposerServiceImpl:
         self,
         *,
         messages: list[ComposerMessage],
-        tools: list[dict[str, Any]],
+        tools: list[FunctionTool],
         frame: _ContextBudgetFrame,
         recorder: BufferingRecorder,
         refusal_scope: _ContextBudgetRefusalScope,
@@ -1963,7 +1964,7 @@ class ComposerServiceImpl:
         self,
         *,
         llm_messages: list[ComposerMessage],
-        tools: list[dict[str, Any]],
+        tools: list[FunctionTool],
         state: CompositionState,
         initial_version: int,
         deadline: float,
@@ -2307,7 +2308,7 @@ class ComposerServiceImpl:
         turn_evidence: TurnEvidence,
         persist: _PersistOutcome,
         llm_messages: list[ComposerMessage],
-        tools: list[dict[str, Any]],
+        tools: list[FunctionTool],
         recorder: BufferingRecorder,
         anti_anchor: AntiAnchorTracker,
         progress: ComposerProgressSink | None,
@@ -4074,7 +4075,7 @@ class ComposerServiceImpl:
     async def _call_llm_before_deadline(
         self,
         messages: list[ComposerMessage],
-        tools: list[dict[str, Any]],
+        tools: list[FunctionTool],
         state: CompositionState,
         initial_version: int,
         deadline: float,

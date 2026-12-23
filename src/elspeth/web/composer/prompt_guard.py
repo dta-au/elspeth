@@ -20,6 +20,7 @@ from uuid import UUID, uuid4
 
 from elspeth.contracts.composer_audit import ComposerToolInvocation
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall
+from elspeth.contracts.composer_provider_request import FunctionTool
 from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata
 from elspeth.contracts.hashing import is_lower_sha256_hex
 from elspeth.contracts.literal_values import literal_values
@@ -278,7 +279,7 @@ def _request(
     policy_fingerprint: str,
     role: PromptGuardRole,
     messages: Sequence[Mapping[str, Any]],
-    tools: Sequence[Mapping[str, Any]],
+    tools: Sequence[FunctionTool],
     user_prompt: str | None,
     trusted_message_indexes: frozenset[int],
     content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
@@ -852,7 +853,7 @@ async def enforce_prompt_guard(
     role: PromptGuardRole,
     provider_custody: ProviderCallCustody | None,
     messages: Sequence[Mapping[str, Any]],
-    tools: Sequence[Mapping[str, Any]] = (),
+    tools: Sequence[FunctionTool] = (),
     user_prompt: str | None = None,
     trusted_message_indexes: frozenset[int] = frozenset(),
     content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,

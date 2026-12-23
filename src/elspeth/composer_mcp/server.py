@@ -52,6 +52,7 @@ from elspeth.contracts.composer_audit import (
     ToolArgumentErrorCategory,
 )
 from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
+from elspeth.contracts.composer_provider_request import ToolDefinition
 from elspeth.contracts.composer_result_origin import ToolResultVariant
 from elspeth.contracts.composer_state import CompositionStatePayload
 from elspeth.contracts.errors import AuditIntegrityError, carries_audit_integrity_failure, is_confined_to_session_state
@@ -231,7 +232,7 @@ def _session_tool_validators() -> dict[str, Draft202012Validator]:
 _SESSION_TOOL_VALIDATOR_BY_NAME: dict[str, Draft202012Validator] = _session_tool_validators()
 
 
-def _build_tool_defs() -> list[dict[str, Any]]:
+def _build_tool_defs() -> list[ToolDefinition]:
     """Build the combined list of tool definitions for MCP registration.
 
     Filters the web composer tool definitions to only include discovery
@@ -239,11 +240,10 @@ def _build_tool_defs() -> list[dict[str, Any]]:
     the session management tools.
 
     Returns:
-        List of tool definition dicts with ``name``, ``description``,
-        and ``parameters`` keys.
+        The tool definitions in registration order.
     """
     composer_defs = [d for d in get_tool_definitions() if d["name"] in _COMPOSER_TOOL_NAMES]
-    tool_defs = composer_defs + [dict(definition) for definition in _SESSION_TOOL_DEFS]
+    tool_defs = [*composer_defs, *(definition.copy() for definition in _SESSION_TOOL_DEFS)]
     require_owned_tools("mcp", (definition["name"] for definition in tool_defs))
     return tool_defs
 

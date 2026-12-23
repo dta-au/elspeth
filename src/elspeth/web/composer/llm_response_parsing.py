@@ -53,6 +53,7 @@ from elspeth.contracts.composer_llm_audit import (
 )
 from elspeth.contracts.composer_messages import ComposerMessage, SystemMessage, UserMessage
 from elspeth.contracts.composer_provider_context import PrivateProviderContext
+from elspeth.contracts.composer_provider_request import FunctionTool
 from elspeth.contracts.credential_material import CONSERVATIVE_PATTERN_SPECS, find_credential_material
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.provider_rejection import ReasonSource
@@ -785,7 +786,7 @@ def _safe_llm_error_message(error_message: str | None) -> str | None:
     return raw_message
 
 
-def _hash_and_measure_request(messages: list[Any], tools: list[Any] | None) -> tuple[str, str | None, ComposerLLMRequestByteSplit]:
+def _hash_and_measure_request(messages: list[Any], tools: list[FunctionTool] | None) -> tuple[str, str | None, ComposerLLMRequestByteSplit]:
     """Hash the sent messages and tools and measure their components in one pass.
 
     ``messages_hash`` / ``tools_spec_hash`` are ``stable_hash`` of the exact
@@ -825,7 +826,7 @@ def build_llm_call_record(
     model_requested: str,
     pricing_model: str | None = None,
     messages: list[dict[str, Any]],
-    tools: list[dict[str, Any]] | None,
+    tools: list[FunctionTool] | None,
     status: ComposerLLMCallStatus,
     started_at: datetime,
     started_ns: int,
@@ -1016,10 +1017,10 @@ def supports_anthropic_prompt_cache_markers(model: str | None) -> bool:
 
 def apply_anthropic_cache_markers(
     messages: Sequence[ComposerMessage],
-    tools: list[dict[str, Any]] | None,
+    tools: list[FunctionTool] | None,
     *,
     mark_history_tail: bool = False,
-) -> tuple[list[ComposerMessage], list[dict[str, Any]] | None]:
+) -> tuple[list[ComposerMessage], list[FunctionTool] | None]:
     """Return new messages/tools lists with Anthropic ``cache_control`` markers.
 
     Behavior (at most four breakpoints total — Anthropic's limit):
@@ -1070,7 +1071,7 @@ def apply_anthropic_cache_markers(
     if mark_history_tail and new_messages and not new_messages[-1].cache_control:
         new_messages[-1] = replace(new_messages[-1], cache_control=True)
 
-    new_tools: list[dict[str, Any]] | None = None
+    new_tools: list[FunctionTool] | None = None
     if tools:
         new_tools = list(tools)
         # Cache-key contract: the marker is placed on the trailing tool because

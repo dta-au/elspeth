@@ -66,6 +66,7 @@ from elspeth.contracts.composer_planner_audit import (
     ComposerPlannerInformationClass,
 )
 from elspeth.contracts.composer_progress import ComposerProgressSink, ProviderSizeReason
+from elspeth.contracts.composer_provider_request import FunctionTool
 from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.composer_state import CompositionStatePayload
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
@@ -1776,14 +1777,14 @@ class _PlannerTerminalPayload(BaseModel):
 def planner_terminal_tool_definition(
     *,
     dialect: ToolContractDialect,
-) -> dict[str, Any]:
+) -> FunctionTool:
     """Return the canonical full-document terminal, stamped for ``dialect``.
 
     The terminal is never strict-capable in S1: ``openai_strict`` adds an
     explicit ``strict: false`` and ``none`` keeps today's bytes. The
     ``parameters`` are the same on both dialects.
     """
-    definition = {
+    definition: FunctionTool = {
         "type": "function",
         "function": {
             "name": _TERMINAL_TOOL_NAME,
@@ -1805,7 +1806,7 @@ def build_planner_request_kwargs(
     *,
     model: str,
     messages: Sequence[Mapping[str, Any]],
-    tools: Sequence[Mapping[str, Any]],
+    tools: Sequence[FunctionTool],
     max_completion_tokens: int,
     temperature: float | None,
     seed: int | None,
@@ -1847,7 +1848,7 @@ def planner_tool_definitions(
     policy: PlannerDiscoveryPolicy | None = None,
     *,
     dialect: ToolContractDialect,
-) -> list[dict[str, Any]]:
+) -> list[FunctionTool]:
     """Return ordered discovery, recovery controls and proposal, stamped for ``dialect``.
 
     The discovery entries are the loop's own wire entries for ``dialect``
@@ -1868,7 +1869,7 @@ def planner_tool_definitions(
     return tools
 
 
-def _assert_tools_stamped_for(tools: Sequence[Mapping[str, Any]], dialect: ToolContractDialect) -> None:
+def _assert_tools_stamped_for(tools: Sequence[FunctionTool], dialect: ToolContractDialect) -> None:
     """Raise unless every tool carries an exact-bool ``strict`` exactly when ``dialect`` is ``openai_strict``."""
     stamped = dialect == ToolContractDialect.OPENAI_STRICT
     for tool in tools:
@@ -3276,7 +3277,7 @@ def _hatch_transcript_message(transcript: AdvisorVisibleTranscript) -> UserMessa
     )
 
 
-def _planner_request_size(messages: Sequence[Mapping[str, Any]], tools: Sequence[Mapping[str, Any]]) -> int:
+def _planner_request_size(messages: Sequence[Mapping[str, Any]], tools: Sequence[FunctionTool]) -> int:
     """Wire bytes of a planner request as sent: what ``max_request_bytes`` bounds (see :func:`request_wire_bytes`)."""
     return detached_request_wire_bytes(messages, tools)
 
@@ -3342,7 +3343,7 @@ def _planner_mutable_positions(
 def _fit_planner_context_budget(
     *,
     messages: list[ComposerMessage],
-    tools: list[dict[str, Any]],
+    tools: list[FunctionTool],
     request_conversation_context: PlannerConversationContext | None,
     hatch_transcript_index: int | None,
     hatch_transcript: AdvisorVisibleTranscript | None,
@@ -3929,7 +3930,7 @@ async def _plan_pipeline_inner(
     async def call_model_body(
         *,
         model_override: str | None = None,
-        tools_override: list[dict[str, Any]] | None = None,
+        tools_override: list[FunctionTool] | None = None,
         allow_text_reply: bool = False,
         reasoning_effort: str | None = None,
         attempt_phase_hint: ComposerPlannerAttemptPhase = ComposerPlannerAttemptPhase.RESPONSE,
@@ -4000,7 +4001,7 @@ async def _plan_pipeline_inner(
         if type(call_input_snapshot) is not dict:
             raise AuditIntegrityError("planner call input snapshot must be an exact object")
         marked_messages = cast(list[dict[str, Any]], call_input_snapshot["messages"])
-        marked_tools = cast(list[dict[str, Any]], call_input_snapshot["tools"])
+        marked_tools: list[Any] = call_input_snapshot["tools"]
         # The offer is read from the list this request carries. It decides
         # which calls of the answer may run.
         offer = ToolOffer.from_sent_tools(marked_tools)
@@ -4648,7 +4649,7 @@ async def _plan_pipeline_inner(
     async def call_model_legacy(
         *,
         model_override: str | None = None,
-        tools_override: list[dict[str, Any]] | None = None,
+        tools_override: list[FunctionTool] | None = None,
         allow_text_reply: bool = False,
         reasoning_effort: str | None = None,
         attempt_phase_hint: ComposerPlannerAttemptPhase = ComposerPlannerAttemptPhase.RESPONSE,
@@ -4664,7 +4665,7 @@ async def _plan_pipeline_inner(
     async def call_model(
         *,
         model_override: str | None = None,
-        tools_override: list[dict[str, Any]] | None = None,
+        tools_override: list[FunctionTool] | None = None,
         allow_text_reply: bool = False,
         reasoning_effort: str | None = None,
         attempt_phase_hint: ComposerPlannerAttemptPhase = ComposerPlannerAttemptPhase.RESPONSE,

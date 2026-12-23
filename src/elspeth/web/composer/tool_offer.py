@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from typing import Final, final
 
 from elspeth.contracts.composer_audit import ComposerArgErrorPayload, ToolArgumentErrorCategory
+from elspeth.contracts.composer_provider_request import FunctionTool
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.composer.protocol import ToolArgumentError
 
@@ -41,7 +42,7 @@ class ToolOffer:
             raise AuditIntegrityError("A tool offer cannot name one tool twice")
 
     @classmethod
-    def from_sent_tools(cls, tools: Sequence[object] | None) -> ToolOffer:
+    def from_sent_tools(cls, tools: Sequence[FunctionTool] | None) -> ToolOffer:
         """Read the offer from the tool list of the request itself (``None`` or empty: no tools).
 
         Each entry must be the function form this server sends:

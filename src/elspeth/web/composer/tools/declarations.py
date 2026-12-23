@@ -57,6 +57,7 @@ from typing import TYPE_CHECKING, Any
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 
+from elspeth.contracts.composer_provider_request import FrozenToolDefinition
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.response_contracts import ResponseContract
@@ -314,35 +315,22 @@ def derive_name_set_for(tools: Iterable[ToolDeclaration], kind: ToolKind) -> fro
 
 def derive_tool_definitions_by_name(
     tools: Iterable[ToolDeclaration],
-) -> Mapping[str, Mapping[str, Any]]:
-    """Return name → ``get_tool_definitions()``-shaped frozen mapping for every declaration.
+) -> Mapping[str, FrozenToolDefinition]:
+    """Return name → frozen tool definition for every declaration.
 
-    Each value has the legacy ``{"name", "description", "parameters"}`` shape
-    used by the LLM tool-list. ``_dispatch.py:get_tool_definitions()`` reads
-    this map and ``deep_thaw``s each entry per call to produce fresh mutable
-    structures for the LLM-facing tool list.
+    ``_dispatch.py:get_tool_definitions()`` reads this map and thaws each entry
+    per call to produce fresh mutable structures for the LLM-facing tool list.
 
     The returned mapping is deeply immutable: the outer mapping is a
-    ``MappingProxyType``; each value is a ``MappingProxyType`` over its three
-    fields; ``parameters`` is the declaration's already-deep-frozen
+    ``MappingProxyType``; each value is a frozen record; ``parameters`` is the declaration's already-deep-frozen
     ``json_schema``. This prevents the alias-mutation bug where
     ``get_tool_definitions()[i]["parameters"]`` would have been the same
     mutable dict across every call (Python-engineer H1 review finding,
-    2026-05-23). Callers that need mutable JSON-shaped structures must
-    ``deep_thaw`` the values they obtain — emission paths under
-    ``_dispatch.py:get_tool_definitions`` do this.
+    2026-05-23). Callers that need mutable JSON-shaped structures take
+    ``FrozenToolDefinition.thawed()``.
     """
     return MappingProxyType(
-        {
-            decl.name: MappingProxyType(
-                {
-                    "name": decl.name,
-                    "description": decl.description,
-                    "parameters": decl.json_schema,
-                }
-            )
-            for decl in tools
-        }
+        {decl.name: FrozenToolDefinition(name=decl.name, description=decl.description, parameters=decl.json_schema) for decl in tools}
     )
 
 

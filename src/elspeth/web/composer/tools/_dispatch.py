@@ -30,6 +30,7 @@ from sqlalchemy import Engine
 from elspeth.contracts.composer_audit import SCHEMA_VIOLATION_MAX_LOC_DEPTH, SchemaViolation, SchemaViolationCode, ToolArgumentErrorCategory
 from elspeth.contracts.composer_effect_receipts import ComposerToolCall, ProposalAcceptance
 from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
+from elspeth.contracts.composer_provider_request import FrozenToolDefinition, ToolDefinition
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.freeze import deep_freeze, deep_thaw
 from elspeth.contracts.secrets import WebSecretResolver
@@ -110,7 +111,7 @@ __all__ = [
 # ---------------------------------------------------------------------------
 
 
-def _validate_and_freeze_tool_definition(defn: dict[str, Any]) -> Mapping[str, Any]:
+def _validate_and_freeze_tool_definition(defn: ToolDefinition) -> FrozenToolDefinition:
     """Meta-validate ``defn["parameters"]`` against JSON Schema Draft 2020-12, then deep-freeze.
 
     Declared tools meta-validate their ``json_schema`` inside
@@ -130,11 +131,10 @@ def _validate_and_freeze_tool_definition(defn: dict[str, Any]) -> Mapping[str, A
     arrays the deep-freeze produces.
     """
     Draft202012Validator.check_schema(defn["parameters"])
-    frozen: Mapping[str, Any] = deep_freeze(defn)
-    return frozen
+    return FrozenToolDefinition(**defn)
 
 
-_REQUEST_ADVISOR_HINT_DEFINITION: Final[Mapping[str, Any]] = _validate_and_freeze_tool_definition(
+_REQUEST_ADVISOR_HINT_DEFINITION: Final = _validate_and_freeze_tool_definition(
     {
         "name": "request_advisor_hint",
         "description": (
@@ -217,7 +217,7 @@ _REQUEST_ADVISOR_HINT_DEFINITION: Final[Mapping[str, Any]] = _validate_and_freez
 # The description below is normative documentation for the LLM (mirrored
 # in the composer skill markdown) and is reviewed by the audit panel as
 # part of the request_interpretation_review event row's provenance.
-_REQUEST_INTERPRETATION_REVIEW_DEFINITION: Final[Mapping[str, Any]] = _validate_and_freeze_tool_definition(
+_REQUEST_INTERPRETATION_REVIEW_DEFINITION: Final = _validate_and_freeze_tool_definition(
     {
         "name": "request_interpretation_review",
         "description": (
@@ -311,7 +311,7 @@ _REQUEST_INTERPRETATION_REVIEW_DEFINITION: Final[Mapping[str, Any]] = _validate_
 )
 
 
-def get_tool_definitions() -> list[dict[str, Any]]:
+def get_tool_definitions() -> list[ToolDefinition]:
     """Return JSON Schema tool definitions for the LLM.
 
     ``request_advisor_hint`` is always part of the LLM-visible list —
@@ -332,19 +332,19 @@ def get_tool_definitions() -> list[dict[str, Any]]:
     ``--check``, which regenerates the block from the same declaration
     registry (plus the two inline carve-outs) and fails on any difference.
     """
-    # Every entry on every call is freshly ``deep_thaw``ed from the deeply
+    # Every entry on every call is freshly thawed from the deeply
     # immutable module-level registry. This guarantees mutually-isolated
     # mutable copies — a caller modifying ``result[0]["parameters"]["required"]``
     # cannot taint the registry's source-of-truth, nor a subsequent call's
     # output (Python-engineer H1 review finding, 2026-05-23). The cost is
     # one deep-walk per emission; ``get_tool_definitions`` is called once per
     # compose turn, so the cost is negligible against correctness.
-    declared = [deep_thaw(defn) for name, defn in _TOOL_DEFS_BY_NAME.items() if name != "wire_secret_ref"]
+    declared = [defn.thawed() for name, defn in _TOOL_DEFS_BY_NAME.items() if name != "wire_secret_ref"]
     return [
         *declared,
-        deep_thaw(_REQUEST_ADVISOR_HINT_DEFINITION),
-        deep_thaw(_REQUEST_INTERPRETATION_REVIEW_DEFINITION),
-        deep_thaw(_TOOL_DEFS_BY_NAME["wire_secret_ref"]),
+        _REQUEST_ADVISOR_HINT_DEFINITION.thawed(),
+        _REQUEST_INTERPRETATION_REVIEW_DEFINITION.thawed(),
+        _TOOL_DEFS_BY_NAME["wire_secret_ref"].thawed(),
     ]
 
 
