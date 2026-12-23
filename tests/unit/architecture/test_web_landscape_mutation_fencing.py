@@ -19626,7 +19626,7 @@ _FINALIZATION_PAYLOAD_MODULES = {
     # verified publication seals, and same-seat prior-epoch invalidation.
     f"{_PAYLOAD_LEDGER_PREFIX}admission.py": "a83f53853ec25e2b4fd8301a014371b670f5be02a4ad820590ae4e2ca36f6efa",
     f"{_PAYLOAD_LEDGER_PREFIX}authority.py": "865bc9e56ddbfd414d0ddf36166c4c1a62bf508362d83983903eb6f2e9d9c79d",
-    f"{_PAYLOAD_LEDGER_PREFIX}publication.py": "0343d06bb91ff07050eba4661e5be784c29590146880a522f92c65929746d884",
+    f"{_PAYLOAD_LEDGER_PREFIX}publication.py": "cdf572e64280bfdbe4430c7b1c23092256ee26c5e474ff5b1df53e38f9bcfde1",
     f"{_PAYLOAD_LEDGER_PREFIX}seat.py": "ccfc0b50494f5a2019588923af2339277ee1122091b1f2ba49712c82f063aaf5",
 }
 _FINALIZATION_PAYLOAD_PATHS = frozenset({_PAYLOAD_DURABILITY_PATH, _PAYLOAD_ARBITRATION_PATH, *_FINALIZATION_PAYLOAD_MODULES})
@@ -21259,7 +21259,15 @@ def test_finalization_binds_admission_publication_and_displaced_epoch(finalizati
         ("authority", "_executing(run_id),", "True,"),
         ("authority", "expire_unadmitted=kind is PayloadHolderKind.RUN and permit is None,", "expire_unadmitted=True,"),
         ("publication", "admission.require_staging_on(conn, binding, authority, seals)", "pass"),
-        ("publication", "not matches_publication_on(conn, receipt)", "False"),
+        ("publication", "if prior and not matches_publication_page_on(conn, tuple(prior.values())):", "if False:"),
+        (
+            "publication",
+            "matches_publication_page_on(conn, tuple(prior.values()))",
+            "matches_publication_page_on(conn, tuple(prior.values())[:1])",
+        ),
+        ("publication", "not matches_publication_page_on(conn, prior)", "False"),
+        ("publication", "for receipt in receipts\n    )\n    if not matches", "for receipt in receipts[:1]\n    )\n    if not matches"),
+        ("publication", "len(recorded) != len(keys)", "False"),
         ("publication", "not _same_header(recorded[receipt.publication_id], receipt)", "False"),
         ("publication", "PUBLICATION_RECEIPT_PAGE_SIZE = 100", "PUBLICATION_RECEIPT_PAGE_SIZE = 101"),
         ("seat", "a.seat_epoch == receipt.epoch", "True"),
