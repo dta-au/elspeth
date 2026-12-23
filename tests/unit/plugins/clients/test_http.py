@@ -48,6 +48,7 @@ from elspeth.core.security.web import SSRFBlockedError, SSRFSafeRequest
 from elspeth.engine.orchestrator.call_mode_session import AuditedCallModeSession
 from elspeth.plugins.infrastructure.clients.base import CallTiming
 from elspeth.plugins.infrastructure.clients.deadline import DeadlineBoundTransport, DeadlineHTTPTransport, GuardedClient
+from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_url
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient, HTTPResponseBodyRefused, ResponseParse
 from tests.fixtures.factories import accept_http_response
 from tests.fixtures.landscape import make_recorder_with_run, register_test_node
@@ -1182,6 +1183,49 @@ def test_ssrf_http_replay_uses_archived_pin_without_network_client(
     assert response.content == b"ok"
     assert final_url == f"https://{retained_authority}/raw"
     assert mock_execution.record_call.call_args[1]["source_call_id"] == "source-call"
+
+
+@pytest.mark.parametrize("damaged", ["request_url", "logical_url"])
+def test_replay_refuses_a_recorded_address_with_a_hidden_part(mock_execution, mock_telemetry_emit, monkeypatch, damaged):
+    """Live keeps no response for such an address, so only a damaged record has one."""
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-key-for-fingerprinting")
+    monkeypatch.delenv("ELSPETH_ALLOW_RAW_SECRETS", raising=False)
+    address = "https://api.example.com/raw?token=value-1"
+    recorded = fingerprint_url(address)
+    transport = {"body_b64": base64.b64encode(b"ok").decode("ascii"), "headers": [], "request_url": recorded, "logical_url": recorded}
+    payload = {"status_code": 200, "headers": {}, "body_size": 2, "body": "ok", "transport": transport}
+
+    class _ReplaySession:
+        mode = RunMode.REPLAY
+        source_run_id = "source-run"
+
+        def replay_call(self, **_kwargs: Any) -> ReplayCallEvidence:
+            return ReplayCallEvidence("source-call", CallStatus.SUCCESS, payload, None, 1.0)
+
+    client = AuditedHTTPClient(
+        **mock_audit_authority(),
+        execution=mock_execution,
+        state_id="test-state-001",
+        run_id="replay-run",
+        telemetry_emit=mock_telemetry_emit,
+        call_mode_session=_ReplaySession(),
+    )
+    safe_request = SSRFSafeRequest(
+        original_url=address,
+        resolved_ip="93.184.216.34",
+        host_header="api.example.com",
+        port=443,
+        path="/raw?token=value-1",
+        scheme="https",
+        bare_hostname="api.example.com",
+    )
+    if damaged == "request_url":
+        with pytest.raises(AuditIntegrityError, match="unsafe transport URL"):
+            client.get(address, response_classifier=accept_http_response)
+    else:
+        with pytest.raises(AuditIntegrityError, match="unsafe logical URL"):
+            client.request_ssrf_safe("GET", safe_request, response_classifier=accept_http_response)
+    assert mock_execution.record_call.call_count == 0
 
 
 @pytest.mark.parametrize("archived_auth", [False, True])
