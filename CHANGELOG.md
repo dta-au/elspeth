@@ -685,6 +685,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- A pipeline with a step behind an inner join runs also when the inner branches
+  have no step of their own. It passed validation, but its run did not start.
 - A run that stopped after an aggregation's result was saved and before its rows
   went on can be resumed when the aggregation is behind a coalesce. The resume
   failed because the rows still named the coalesce that they had left.
