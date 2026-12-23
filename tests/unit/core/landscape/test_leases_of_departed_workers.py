@@ -295,16 +295,21 @@ def test_a_living_worker_can_make_each_of_the_writes(write: str) -> None:
     assert _contents(writer.setup.db) != before
 
 
-@pytest.mark.parametrize("recovered", [False, True], ids=["row still leased", "row taken back"])
+@pytest.mark.parametrize("row", ["still leased", "taken back", "failed by the worker and taken back"])
 @pytest.mark.parametrize("how", _LEFT)
 @pytest.mark.parametrize("write", _WRITES)
-def test_a_worker_that_left_can_make_none_of_them(write: str, how: str, recovered: bool) -> None:
+def test_a_worker_that_left_can_make_none_of_them(write: str, how: str, row: str) -> None:
     writer = _writer()
     if write == "take a row":
         assert _enqueue(writer)
+    scheduler, seat = writer.setup.factory.scheduler, writer.setup.coordination_token
+    if row.startswith("failed"):
+        scheduler.mark_failed(**writer.scheduler)
     _leave(writer.setup, writer.member, how)
-    if recovered:
-        assert writer.setup.factory.scheduler.recover_expired_leases(coordination_token=writer.setup.coordination_token) == 1
+    if row == "taken back":
+        assert scheduler.recover_expired_leases(coordination_token=seat) == 1
+    elif row.startswith("failed"):
+        assert scheduler.leases.requeue_undecided_failed_work(coordination_token=seat, of_departed_workers=True) == 1
     before, refusals = _contents(writer.setup.db), _refusals(writer.setup.db)
     with pytest.raises(RunMembershipLostError):
         _WRITES[write](writer)

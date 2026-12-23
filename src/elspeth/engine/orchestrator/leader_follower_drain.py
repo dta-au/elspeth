@@ -38,7 +38,6 @@ from typing import TYPE_CHECKING, Protocol
 import structlog
 
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
-from elspeth.contracts.errors import OrchestrationInvariantError
 
 if TYPE_CHECKING:
     import threading
@@ -125,10 +124,7 @@ class LeaderFollowerDrain:
         """
         told = False
         while (seconds_left := self._processor.seconds_until_open_write_rows_are_free()) is not None:
-            if self._shutdown_event is not None and self._shutdown_event.is_set():
-                raise self._make_shutdown_error()
-            if self._check_coordination_latch is not None:
-                self._check_coordination_latch()
+            self._raise_if_the_leader_must_end()
             if self._processor.reap_expired_peer_leases():
                 continue
             if not told:
@@ -198,32 +194,41 @@ class LeaderFollowerDrain:
         """Return to READY the rows that a worker failed without an outcome before it left the run.
 
         Return whether there were any; the caller then processes them. A worker
-        that failed a row this way ends, so a row whose worker is still
-        registered as active is left alone until that worker has left or
-        maintenance has evicted it. The rounds are bounded by the workers that
-        leave: a row that fails again in the leader ends the run with its error.
+        that failed a row this way ends. Until it has, it is still a member of
+        the run, and membership alone admits some of its writes for the row, so
+        the leader waits until it has left or maintenance has evicted it for a
+        heartbeat that stopped. The wait has no limit of its own: a worker that
+        closes slowly is no error of the run. The rounds are bounded by the
+        workers that leave: a row that fails again in the leader ends the run
+        with its error.
         """
-        deadline: float | None = None
+        next_notice = self._monotonic() + DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
         while peers := self._processor.peers_that_left_failed_work():
-            if self._shutdown_event is not None and self._shutdown_event.is_set():
-                raise self._make_shutdown_error()
-            if self._check_coordination_latch is not None:
-                self._check_coordination_latch()
+            self._raise_if_the_leader_must_end()
             if any(peers.values()):
                 # More work is owed than at the last check of a peer wait.
                 self._last_check = None
                 return self._processor.requeue_rows_of_departed_workers() > 0
             self._processor.reap_expired_peer_leases()
-            wait_seconds = self._processor.peer_lease_wait_budget_seconds()
-            if deadline is None:
-                deadline = self._monotonic() + wait_seconds
-            elif self._monotonic() >= deadline:
-                raise OrchestrationInvariantError(
-                    f"Workers {', '.join(sorted(peers))} stopped on a row and did not leave the run for {wait_seconds:g} seconds. "
-                    "Stop these workers, then resume the run."
+            if self._monotonic() >= next_notice:
+                next_notice = self._monotonic() + self._processor.peer_lease_wait_budget_seconds()
+                slog.warning(
+                    f"The run waits for {', '.join(sorted(peers))} to end: it stopped on a row and is still running. "
+                    "Its row is processed again after that. You can stop that worker, or this run, at any time."
                 )
             self._sleep(self._poll_interval)
         return False
+
+    def _raise_if_the_leader_must_end(self) -> None:
+        """Raise for a lost seat, then for a stop.
+
+        A caller that lost its authority sets the stop event as well, and the
+        run must not end as if a user had stopped it.
+        """
+        if self._check_coordination_latch is not None:
+            self._check_coordination_latch()
+        if self._shutdown_event is not None and self._shutdown_event.is_set():
+            raise self._make_shutdown_error()
 
     def describe_stalled_peers(self) -> str:
         """Say what a wait that returned False had waited for."""

@@ -27,7 +27,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
-from elspeth.contracts.errors import OrchestrationInvariantError, RunWorkerEvictedError
+from elspeth.contracts.errors import RunWorkerEvictedError
 from elspeth.contracts.scheduler import RemainingWork
 from elspeth.engine.orchestrator.leader_follower_drain import LeaderFollowerDrain
 
@@ -224,20 +224,49 @@ def test_a_failed_row_is_taken_back_when_its_worker_has_left_and_not_before() ->
     assert drain.take_back_rows_of_departed_workers() is False
 
 
-def test_a_worker_that_failed_a_row_and_never_leaves_is_named() -> None:
-    proc = _FakeProcessor()
+def test_a_worker_that_closes_slowly_is_named_now_and_then_and_never_ends_the_run() -> None:
+    """It needs far longer than any budget. The notices come after 80 seconds and then once per peer-wait budget of 900."""
+    now, polls = [0.0], 0
+
+    def advance(_seconds: float) -> None:
+        now[0] += 10.0
+
+    proc = _FakeProcessor(wait_budget=900.0)
     proc.failed_work_of = {"peer-a": False}
-    drain = _make(proc, monotonic=_FakeClock([0.0, 4.9, 5.0]), sleeps=[])
-    with pytest.raises(OrchestrationInvariantError, match=r"^Workers peer-a stopped on a row.* Stop these workers, then resume the run\.$"):
-        drain.take_back_rows_of_departed_workers()
-    assert (proc.taken_back, proc.reap_count) == (0, 3)
+
+    def leave(peer: _FakeProcessor) -> None:
+        nonlocal polls
+        polls += 1
+        peer.failed_work_of = {"peer-a": polls == 200}
+
+    proc.on_reap = leave
+    drain = LeaderFollowerDrain(
+        processor=proc,
+        run_id="run-x",
+        shutdown_event=None,
+        check_coordination_latch=None,
+        make_shutdown_error=lambda: pytest.fail("no stop was requested"),
+        monotonic=lambda: now[0],
+        sleep=advance,
+    )
+    with capture_logs() as logs:
+        assert drain.take_back_rows_of_departed_workers() is True
+    assert now[0] == 2000.0 and proc.taken_back == 1
+    assert [entry["event"] for entry in logs] == [
+        "The run waits for peer-a to end: it stopped on a row and is still running. "
+        "Its row is processed again after that. You can stop that worker, or this run, at any time."
+    ] * 3
 
 
 def test_a_row_that_was_taken_back_starts_a_new_measure_of_the_peer_wait() -> None:
     """More work is owed than at the last check, which must not read as a stall."""
     proc = _FakeProcessor(peer_active=True)
-    drain = _make(proc, monotonic=_FakeClock([0.0, 100.0]), sleeps=[])
-    proc.on_reap = lambda peer: setattr(peer, "peer_active", peer.reap_count % 2 == 1)
+    drain = _make(proc, monotonic=_FakeClock([0.0, 0.0, 100.0]), sleeps=[])
+
+    def end_the_second_time(peer: _FakeProcessor) -> None:
+        peer.peer_active = peer.reap_count % 2 == 1
+
+    proc.on_reap = end_the_second_time
     assert drain.wait_for_peer_leases() is True
     proc.failed_work_of = {"peer-a": True}
     assert drain.take_back_rows_of_departed_workers() is True
@@ -245,17 +274,19 @@ def test_a_row_that_was_taken_back_starts_a_new_measure_of_the_peer_wait() -> No
     assert drain.wait_for_peer_leases() is True
 
 
-@pytest.mark.parametrize("ends", ["stop", "lost seat"])
-def test_a_stop_and_a_lost_seat_end_the_wait_for_a_worker_to_leave(ends: str) -> None:
+@pytest.mark.parametrize("wait", [LeaderFollowerDrain.take_back_rows_of_departed_workers, LeaderFollowerDrain.wait_for_rows_of_open_writes])
+@pytest.mark.parametrize("ends", ["stop", "lost seat", "lost seat that also set the stop event"])
+def test_a_lost_seat_and_then_a_stop_end_the_waits_of_a_leader(ends: str, wait: Callable[[LeaderFollowerDrain], object]) -> None:
     proc = _FakeProcessor()
-    proc.failed_work_of = {"peer-a": False}
+    proc.failed_work_of, proc.rows_of_open_writes_held = {"peer-a": False}, 1
 
     def lost() -> None:
         raise RunWorkerEvictedError(worker_id="leader", run_id="run-x", reason="lost")
 
-    drain = _make(proc, monotonic=_FakeClock([0.0]), sleeps=[], shutdown_set=ends == "stop", latch=lost if ends == "lost seat" else None)
+    drain = _make(proc, monotonic=_FakeClock([0.0]), sleeps=[], shutdown_set="stop" in ends, latch=lost if "lost" in ends else None)
     with pytest.raises(_ShutdownSentinel if ends == "stop" else RunWorkerEvictedError):
-        drain.take_back_rows_of_departed_workers()
+        wait(drain)
+    assert proc.reap_count == 0
 
 
 def test_a_released_continuation_does_not_renew_the_wait() -> None:

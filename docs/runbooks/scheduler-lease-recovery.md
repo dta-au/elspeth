@@ -710,7 +710,9 @@ leaves the row's item `failed` with no outcome. At the end of its input the
 leader waits until that worker has left the run, returns the row to the queue
 (a `resume_requeue_failed` scheduler event) and processes it. The row may
 therefore be processed again, with one more model call. An error that the row
-raises in the leader as well ends the run.
+raises in the leader as well ends the run. While that worker is still closing,
+the leader waits and names it in the log now and then: `The run waits for … to
+end: it stopped on a row and is still running.` The wait never ends the run.
 
 **Distinguish the follower exits.** When a follower process itself exits,
 read its exit code and the ledger:

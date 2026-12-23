@@ -7,6 +7,7 @@ input the leader takes the row back and processes it, in a run and in a resume.
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -21,6 +22,7 @@ from elspeth.contracts.payload_identity import RunTakenOverError
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.tier_registry import FrameworkBugError
 from elspeth.core.landscape.schema import run_workers_table, scheduler_events_table
+from elspeth.engine.orchestrator.follower import FollowerProcessor
 from elspeth.engine.orchestrator.leader_follower_drain import LeaderFollowerDrain
 from elspeth.engine.processor import RowProcessor
 from elspeth.plugins.infrastructure.results import TransformResult
@@ -160,9 +162,13 @@ def test_a_cut_after_the_output_was_written_writes_no_row_twice(tmp_path: Path, 
 
 @pytest.mark.timing_sensitive
 def test_a_resume_finishes_the_row_that_a_living_follower_gives_up(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The leader dies, a resume takes the run over, and the follower's next write is refused while the resume waits for it."""
+    """The leader dies, a resume takes the run over, and the follower's next write is refused while the resume waits for it.
+
+    The follower then closes for longer than any wait of the leader for its peers.
+    """
     claimed, resume_waits = Event(), Event()
     original, wait = ValueTransform.process, LeaderFollowerDrain.wait_for_peer_leases
+    depart = FollowerProcessor._best_effort_depart
     ended_with: list[BaseException] = []
 
     def process(self: ValueTransform, row: PipelineRow, ctx: PluginContext) -> TransformResult:
@@ -175,6 +181,11 @@ def test_a_resume_finishes_the_row_that_a_living_follower_gives_up(tmp_path: Pat
         resume_waits.set()
         return wait(self)
 
+    def depart_late(self: FollowerProcessor) -> None:
+        time.sleep(2.0)
+        depart(self)
+
+    monkeypatch.setattr(FollowerProcessor, "_best_effort_depart", depart_late)
     monkeypatch.setattr(ValueTransform, "process", process)
     monkeypatch.setattr(LeaderFollowerDrain, "wait_for_peer_leases", waits)
     with _paused_leader(tmp_path, "in a transform") as (env, child, _):
