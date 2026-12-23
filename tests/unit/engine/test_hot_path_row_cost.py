@@ -107,7 +107,7 @@ _PINS: dict[str, dict[str, dict[str, object]]] = {
                 "commits": (95, 12),
                 "core.canonical.canonical_json": (20, 14),
                 "core.canonical.stable_hash": (17, 15),
-                "contracts.hashing.canonical_json": (136, 92),
+                "contracts.hashing.canonical_json": (138, 92),
                 "contracts.hashing.stable_hash": (51, 51),
             },
             "sql_buckets": _bucket_pins("""
@@ -215,7 +215,7 @@ UPDATE token_work_items 1 2
                 "commits": (104, 50),
                 "core.canonical.canonical_json": (24, 36),
                 "core.canonical.stable_hash": (21, 27),
-                "contracts.hashing.canonical_json": (144, 194),
+                "contracts.hashing.canonical_json": (146, 194),
                 "contracts.hashing.stable_hash": (55, 112),
             },
             "sql_buckets": _bucket_pins("""
@@ -334,7 +334,7 @@ UPDATE token_work_items 1 11
                 "commits": (95, 12),
                 "core.canonical.canonical_json": (20, 14),
                 "core.canonical.stable_hash": (17, 15),
-                "contracts.hashing.canonical_json": (136, 92),
+                "contracts.hashing.canonical_json": (138, 92),
                 "contracts.hashing.stable_hash": (51, 51),
             },
             "sql_buckets": {
@@ -439,7 +439,7 @@ UPDATE token_work_items 1 11
                 "commits": (104, 50),
                 "core.canonical.canonical_json": (24, 36),
                 "core.canonical.stable_hash": (21, 27),
-                "contracts.hashing.canonical_json": (144, 194),
+                "contracts.hashing.canonical_json": (146, 194),
                 "contracts.hashing.stable_hash": (55, 112),
             },
             "sql_buckets": {
