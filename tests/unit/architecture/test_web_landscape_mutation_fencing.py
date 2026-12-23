@@ -11937,6 +11937,12 @@ def _reserve_sink_effect_disjoint_receipts(units):
             "b3e3c88245ccaebced412555eeab212e15f61eb764936a805e8cc17e4c0a0a28",
         ),
         (
+            "src/elspeth/web/execution/service.py",
+            # Reviewed: the wait policy around the staging above. It hands on no store and no callback but the lease's guard.
+            "_waits_of_a_start",
+            "2c18477c9c5b5f6ab037870c7e123ad82aa27b8a545e1a2c84fb2f830536d40d",
+        ),
+        (
             "src/elspeth/core/landscape/execution/result_payloads.py",
             "SinkPayloads",
             # Reviewed: the new payloads of one write are acquired together through journal_holds.
@@ -12033,13 +12039,15 @@ def _reserve_sink_effect_disjoint_receipts(units):
             "    binding = require_ready_payload_root(landscape_db, root)\n"
             "    payload_store = FilesystemPayloadStore.open_existing(binding)\n"
             "else:\n"
-            "    payload_context = _stage_web_payloads(landscape_db, root=root, run_id=run_id, permit=run_start_permit, "
-            "expected_blobs=blob_roles, policy=payload_policy)\n"
+            "    with _waits_of_a_start(landscape_db, run_id, stop=shutdown_event, lease=session_operation_lease, prepared=prepared_start):\n"
+            "        payload_context = repeat_while_held(landscape_db, lambda: _stage_web_payloads(landscape_db, root=root, run_id=run_id, "
+            "permit=run_start_permit, expected_blobs=blob_roles, policy=payload_policy), policy=payload_policy)\n"
             "    payload_store = payload_context.store"
         )
     ]
     if (
-        len(declaration) != 1
+        not _imports_the_start_runner(web_unit.tree)
+        or len(declaration) != 1
         or len(producer) != 1
         or _reserve_named_stores(web_run, "payload_store")
         != [declaration[0].target, producer[0].body[1].targets[0], producer[0].orelse[1].targets[0]]
@@ -12937,7 +12945,7 @@ def _reserve_supported_boundary(units):
         or not sink_request_constructors <= actual_nodes
         or len(sink_no_fault_hook_callers) != 2
         or not sink_no_fault_hook_callers <= actual_nodes
-        or len(sink_receipt["normal_callback_sources"]) != 38
+        or len(sink_receipt["normal_callback_sources"]) != 39
         or not sink_receipt["normal_callback_sources"] <= actual_nodes
         or len(route_calls) != 3
         or len(six_calls) != 6
