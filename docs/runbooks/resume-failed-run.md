@@ -318,9 +318,13 @@ names the file and the row field. The run continues with the other rows.
 
 Wait a few minutes, then run the affected rows again. A resume or a replay of
 the same run gives the step the same error, also if the file shows by then.
-If an earlier step split one row into several, and the file was late for only
-some of them, a replay refuses the file to all of them. The replay then reports
-a difference from the source run.
+
+There is one exception. If an earlier step split one row into several, and the
+file was late for only some of them, a replay refuses the file to all of them.
+The run itself is right, but its replay ends with exit code 4 and reports a
+difference from the source run. If you need a run that can be replayed, start
+the pipeline again as a new run once the file shows. Do not edit the audit
+record.
 
 - A `blob_rows` source checks its files before its first row. If one is not
   visible, the run stops before any row. Start it again.
@@ -336,6 +340,18 @@ a difference from the source run.
   mount.
 - A file that is missing from local storage, or that holds other bytes, still
   stops the run.
+
+---
+
+### "Payload reference is absent from source-run audit evidence" in a replay
+
+A run cannot be replayed or verified if a step such as `value_transform`,
+`type_coerce` or `reference_join` sets the field that holds a file reference,
+and a later step reads that file. The same holds for other steps that declare
+the field as new output. The run itself and its output are right, but the
+replay or verification ends with exit code 4. To copy a reference into another
+field, use `field_mapper`. Then start the pipeline again as a new run. That run
+can be replayed and verified.
 
 ---
 

@@ -35,9 +35,19 @@ def _file(pipeline: PayloadPipeline, digest: str) -> Path:
     return pipeline.root / "payloads" / digest[:2] / digest
 
 
+# One look for a late file waits eight times, and no test here needs a second one. This many waits mean a search without an end.
+_ENDLESS = 100
+
+
 @pytest.fixture(autouse=True)
 def _no_waits(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(files, "sleep", lambda _: None)
+    waits: list[float] = []
+
+    def wait(seconds: float) -> None:
+        waits.append(seconds)
+        assert len(waits) < _ENDLESS, "The engine looks for the late file without an end"
+
+    monkeypatch.setattr(files, "sleep", wait)
 
 
 def test_a_file_that_is_late_from_the_start_is_one_row_error(tmp_path: Path) -> None:
