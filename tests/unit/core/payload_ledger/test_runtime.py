@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from dataclasses import FrozenInstanceError, replace
 from datetime import UTC, timedelta
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from unittest.mock import patch
@@ -367,15 +368,17 @@ class RuntimeCases:
         assert stage.store.store(_DATA) == _KEY
         with pytest.raises(PayloadAdmissionError):
             RunPayloadContext.stage(ledger_db, root=tmp_path / "payload", run_id=_RUN, request=request)
-        # The stored payload was progress and moved the end past the one requested.
+        # The stored payload was progress and moved the end past the one requested. The end alone stops nothing.
         with ledger_db.read_only_connection() as conn:
             end = conn.execute(select(payload_holders_table.c.expires_at)).scalar_one().replace(tzinfo=UTC)
         assert end > request.expires_at
-        with patch("elspeth.core.payload_ledger.store.read_landscape_decision_time", return_value=end):
-            with pytest.raises(PayloadLedgerError):
-                stage.store.retrieve(_KEY)
-            with pytest.raises(PayloadLedgerError):
-                stage.store.store(_DATA)
+        with patch("elspeth.core.payload_ledger.authority.read_landscape_decision_time", return_value=end):
+            assert stage.store.retrieve(_KEY) == _DATA
+            assert stage.store.store(_DATA) == _KEY
+        stage.retire_staging()
+        for use in (partial(stage.store.retrieve, _KEY), partial(stage.store.store, _DATA), partial(stage.store.store, b"more")):
+            with pytest.raises(PayloadLedgerError, match="a purge gave up the stored content"):
+                use()
 
     def test_caller_connection_and_hold_boundaries(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         context = staged(ledger_db, tmp_path)

@@ -1155,7 +1155,7 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         (
             "RunPayloadContext.activate",
             "route",
-            "active._ledger.acquire_many(supplied=(), adopt=tuple((m.sha256 for m in seal.members)), deadline=deadline)",
+            "active._ledger.acquire_many(supplied=(), adopt=tuple((m.sha256 for m in seal.members)), deadline=effective.deadline())",
         ),
         ("RunPayloadContext.activate", "returns", "RunPayloadStore"),
         ("RunPayloadContext.inherit", "store value", "store = self.store"),
@@ -1183,6 +1183,8 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ),
         ("RunPayloadContext.inherit", "construct", "RunPayloadContext(copied, self._request_id)"),
         ("RunPayloadContext.inherit", "returns", "RunPayloadContext"),
+        ("RunPayloadContext.inherit", "store value", "store._policy"),
+        ("RunPayloadContext.inherit", "store value", "store._policy"),
     ),
     # The wait of an acquisition for a removal. It reads the ledger and the folder's lock, and removes nothing.
     "core/payload_ledger/removals.py": (

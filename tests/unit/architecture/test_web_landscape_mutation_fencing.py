@@ -19627,8 +19627,8 @@ _FINALIZATION_PAYLOAD_MODULES = {
     **_PAYLOAD_CONTRACTS,
     # Exact active-owner promotion (or fully retired, cancelled staging),
     # verified publication seals, and same-seat prior-epoch invalidation.
-    f"{_PAYLOAD_LEDGER_PREFIX}admission.py": "eb6e6761e8fe6861acafebe4464e1e617a1018afaff27b83703158493817a41c",
-    f"{_PAYLOAD_LEDGER_PREFIX}authority.py": "2c182a0619d917f4b2379b7ea542930613f3da6698bfa0429963b999ed6ee4fb",
+    f"{_PAYLOAD_LEDGER_PREFIX}admission.py": "dc2963e521558b2af58b9cb3628068326ae1b010bc37a5cc316385e2d4a9367f",
+    f"{_PAYLOAD_LEDGER_PREFIX}authority.py": "1917bad68dd8cbc5c4673f2f5cf159211f593b457a4f10f658d6b47d9f4e6066",
     f"{_PAYLOAD_LEDGER_PREFIX}publication.py": "07de653e0c5f8809cd96ad8b8c19516f5a26880817e5cbeafd5db7fde56dd6d6",
     f"{_PAYLOAD_LEDGER_PREFIX}seat.py": "ccfc0b50494f5a2019588923af2339277ee1122091b1f2ba49712c82f063aaf5",
 }
@@ -21256,7 +21256,7 @@ def test_finalization_binds_admission_publication_and_displaced_epoch(finalizati
         ("admission", "workers.c.worker_id == row.leader_worker_id", "True"),
         ("admission", "row.expire_unadmitted is not stage.expire_unadmitted", "False"),
         ("admission", "stage.staging_permit != permit", "False"),
-        ("admission", "h.expires_at > now,", "True,"),
+        ("admission", "row.state != PayloadHolderState.STAGING", "False"),
         ("admission", 'stable_hash(("run-header", reservation_id))', 'stable_hash(("run-header", ""))'),
         ("authority", "h.namespace == binding.namespace,", "True,"),
         ("authority", "_executing(run_id),", "True,"),
@@ -23171,7 +23171,7 @@ _PREPARATION_TRANSACTIONS = {
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore._check_hold"): (
         "read_only_connection",
-        "4137c41f846ffe712b62f9a701b8d7794aefed46c8aa918ff56053b173fffbcd",
+        "58230de3ce3e037ff6d067acb68466e2a14e08edd1b5060e6a83f1d99ba3256c",
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}runtime.py", "RunPayloadStore._unheld"): (
         "_transaction",

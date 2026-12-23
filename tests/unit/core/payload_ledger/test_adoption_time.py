@@ -1,25 +1,29 @@
-"""The time of a source pin and of a RUN reservation bounds a standstill, never the size of the source run."""
+"""The end of a source pin or a RUN reservation says when a purge may release it, never when its owner must stop."""
 
 from __future__ import annotations
 
 import sys
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
-from time import monotonic
+from threading import Event
+from time import monotonic, sleep
+from types import ModuleType
 from typing import Any
 from unittest.mock import patch
 
 import pytest
-from sqlalchemy import ColumnElement, Connection, Table, event, func, select
+from sqlalchemy import ColumnElement, Connection, Table, event, func, select, text
 from sqlalchemy.exc import IntegrityError
 
 from elspeth.contracts import ReproducibilityGrade as Grade
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.payload_admission import SealedAttempt
-from elspeth.contracts.payload_identity import PayloadHolderKind, PayloadLedgerError, PayloadPinError, UsePin
+from elspeth.contracts.payload_identity import PayloadAuthorityError, PayloadHolderKind, PayloadLedgerError, PayloadPinError, UsePin
 from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
@@ -29,17 +33,18 @@ from elspeth.core.landscape.schema import payload_pin_members_table as pin_membe
 from elspeth.core.landscape.schema import payload_pins_table as pins
 from elspeth.core.payload_ledger import cleanup, publication
 from elspeth.core.payload_ledger.arbitration import arbitrate
-from elspeth.core.payload_ledger.authority import reserve_holder_on
+from elspeth.core.payload_ledger.authority import PREPARATION_RELEASED, renew_staging_on, reserve_holder_on
 from elspeth.core.payload_ledger.grants import ShareGrants
 from elspeth.core.payload_ledger.inheritance import prepare_source_pin, release_source_pin
 from elspeth.core.payload_ledger.liveness import LockMode
-from elspeth.core.payload_ledger.pins import lock_pin_holder_on, release_pin_on
+from elspeth.core.payload_ledger.pins import lock_pin_holder_on, release_pin_on, require_source_pin_page_on
 from elspeth.core.payload_ledger.provisioning import provision_payload_root, provision_share_root
 from elspeth.core.payload_ledger.runtime import RunPayloadContext, _header_receipt
 from elspeth.core.payload_ledger.store import LedgerStore
 from tests.unit.core.payload_ledger.test_arbitration import limits, purge
 from tests.unit.core.payload_ledger.test_executor import _cutoff, _pass
 from tests.unit.core.payload_ledger.test_grants import _FILES, _SNAPSHOT
+from tests.unit.core.payload_ledger.test_inline import _another_process
 from tests.unit.core.payload_ledger.test_publication import _Writer
 from tests.unit.core.payload_ledger.test_retirement import _finish
 from tests.unit.core.payload_ledger.test_runtime import promoted, staged
@@ -132,10 +137,44 @@ def _open_pins(db: LandscapeDB) -> tuple[int, int]:
 
 
 def _clean(db: LandscapeDB, context: RunPayloadContext, clock: _Clock) -> tuple[int, int]:
+    patient = replace(limits(), lock_timeout_ms=5_000, statement_timeout_ms=10_000)
     with arbitrate(
-        db, context.store.binding, LockMode.EXCLUSIVE, limits=limits(), deadline=clock.process() + 10, owner_id="purger"
+        db, context.store.binding, LockMode.EXCLUSIVE, limits=patient, deadline=clock.process() + 10, owner_id="purger"
     ) as scope:
         return cleanup.expire_source_pins(scope, limit=10), cleanup.expire_staging(scope, limit=10)
+
+
+def _go_on(conn: Connection, context: RunPayloadContext, pin: UsePin, hold: str) -> None:
+    binding, owner = context.store.binding, context.store.authority
+    if hold == "pin":
+        require_source_pin_page_on(conn, binding, pin, owner_id=pin.owner_id, page=pin.members)
+    else:
+        renew_staging_on(conn, binding, owner)
+
+
+@contextmanager
+def _signalled(module: ModuleType, name: str, reached: Event) -> Iterator[None]:
+    """Set ``reached`` before each call of ``name``. The purge has then nominated, and has no lock yet."""
+    original = vars(module)[name]
+
+    def signal(*args: Any, **options: Any) -> Any:
+        reached.set()
+        return original(*args, **options)
+
+    with patch.object(module, name, signal):
+        yield
+
+
+def _wait_until_blocked(db: LandscapeDB) -> None:
+    """Return once a session of this database waits for a row lock on PostgreSQL."""
+    until = monotonic() + 20
+    blocked = text("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'")
+    while monotonic() < until:
+        with db.engine.connect() as conn:
+            if conn.scalar(blocked):
+                return
+        sleep(0.05)
+    pytest.fail("Nobody waits for the lock")
 
 
 class AdoptionTimeCases:
@@ -165,8 +204,8 @@ class AdoptionTimeCases:
         assert _open_pins(ledger_db) == (0, 0)
         assert _state(ledger_db) == PayloadHolderState.ACTIVE
 
-    @pytest.mark.parametrize("pause", [timedelta(minutes=6), timedelta(minutes=11)])
-    def test_a_standstill_ends_the_start_and_the_same_command_can_be_repeated(
+    @pytest.mark.parametrize("pause", [timedelta(minutes=6), timedelta(minutes=11), timedelta(days=2)])
+    def test_an_owner_that_stood_still_goes_on_while_no_purge_released_its_hold(
         self, ledger_db: LandscapeDB, tmp_path: Path, clock: _Clock, pause: timedelta
     ) -> None:
         _completed(ledger_db, tmp_path)
@@ -176,20 +215,17 @@ class AdoptionTimeCases:
             if page == 3:
                 clock.ahead += pause
 
-        with _after_each_page(stall), pytest.raises(PayloadLedgerError) as refused:
-            context.inherit(pin)
-        minutes = 10 if pause > timedelta(minutes=10) else 5
-        assert f"The run was not started: its preparation made no progress for {minutes} minutes. Nothing was changed." in str(
-            refused.value
-        )
-        assert "Repeat the same elspeth run command" in str(refused.value)
-        # What was reached stays reached, for the pin and for the reservation.
-        with pytest.raises(PayloadLedgerError, match="no progress"):
-            context.inherit(pin)
-        context.retire_staging()
-        release_source_pin(ledger_db, admission=context.admission, pin=pin)
-        again, pin = _begin(ledger_db, tmp_path, run_id="again")
-        promoted(again.inherit(pin))
+        with _after_each_page(stall):
+            adopted = context.inherit(pin)
+        # Between the adoption and the start of the run, and while the run is being started.
+        clock.ahead += pause
+        assert sha256(adopted.store.retrieve(pin.members[0].sha256)).hexdigest() == pin.members[0].sha256
+        clock.ahead += pause
+        token = promoted(adopted)
+        with _after_each_page(stall):
+            active = adopted.activate(token=token)
+        assert {active.retrieve(member.sha256) for member in pin.members} == {f"source payload {n}".encode() for n in range(4 * _PAGES)}
+        assert _clean(ledger_db, context, clock) == (1, 0)
 
     def test_retention_releases_what_a_killed_start_left_and_says_so_to_a_late_owner(
         self, ledger_db: LandscapeDB, tmp_path: Path, clock: _Clock
@@ -209,13 +245,77 @@ class AdoptionTimeCases:
         clock.ahead += timedelta(minutes=2)
         assert _clean(ledger_db, context, clock) == (1, 0)
         assert _open_pins(ledger_db) == (0, 0)
-        # A process that was only suspended finds its pin gone.
-        with pytest.raises(PayloadPinError, match="made no progress for 5 minutes"):
+        # A process that was only suspended finds its pin gone, and the reason.
+        with pytest.raises(PayloadPinError) as refused:
             context.inherit(pin)
+        assert str(refused.value) == PREPARATION_RELEASED
         clock.ahead += timedelta(minutes=11)
         assert _clean(ledger_db, context, clock) == (0, 1)
         assert _state(ledger_db) == PayloadHolderState.RETIRED
+        with pytest.raises(PayloadAuthorityError) as retired:
+            context.store.store(b"one more")
+        assert str(retired.value) == PREPARATION_RELEASED
         assert _clean(ledger_db, context, clock) == (0, 0)
+        # The same command starts again.
+        again, pin = _begin(ledger_db, tmp_path, run_id="again")
+        promoted(again.inherit(pin))
+
+    @pytest.mark.parametrize("hold", ["pin", "reservation"])
+    def test_a_purge_that_waits_for_an_owner_that_goes_on_releases_nothing(
+        self, ledger_db: LandscapeDB, tmp_path: Path, clock: _Clock, hold: str
+    ) -> None:
+        """The end has passed for the purge when it nominates. The owner has moved it, and commits while the purge waits."""
+        _completed(ledger_db, tmp_path, payloads=4)
+        context, pin = _begin(ledger_db, tmp_path)
+        clock.ahead += timedelta(minutes=11)
+        nominated = Event()
+        step = "lock_pin_holder_on" if hold == "pin" else "lock_run_admission_on"
+        with _signalled(cleanup, step, nominated), _another_process(ledger_db) as other, ThreadPoolExecutor(1) as purger:
+            with ledger_db.write_connection() as conn:
+                _go_on(conn, context, pin, hold)
+                cleaned = purger.submit(_clean, other, context, clock)
+                if conn.dialect.name == "postgresql":
+                    assert nominated.wait(20)
+                    _wait_until_blocked(ledger_db)
+                else:
+                    # SQLite locks the whole database, so the purge waits before it reads the end again.
+                    sleep(0.3)
+            pins_released, stages_expired = cleaned.result(timeout=60)
+        assert (pins_released if hold == "pin" else stages_expired) == 0
+        # The other hold had no owner that went on. It is released.
+        assert _open_pins(ledger_db) == ((1, 4) if hold == "pin" else (0, 0))
+        assert _state(ledger_db) == (PayloadHolderState.RETIRED if hold == "pin" else PayloadHolderState.STAGING)
+
+    @pytest.mark.parametrize("hold", ["pin", "reservation"])
+    def test_an_owner_that_waits_for_a_purge_sees_that_its_hold_was_released(
+        self, ledger_db: LandscapeDB, tmp_path: Path, clock: _Clock, hold: str
+    ) -> None:
+        """The purge has released the hold, and commits while the owner that goes on waits for its lock."""
+        _completed(ledger_db, tmp_path, payloads=4)
+        context, pin = _begin(ledger_db, tmp_path)
+        clock.ahead += timedelta(minutes=11)
+
+        def go_on(other: LandscapeDB) -> None:
+            with other.write_connection() as conn:
+                _go_on(conn, context, pin, hold)
+
+        name = "expire_pin_on" if hold == "pin" else "retire_staging_on"
+        release = vars(cleanup)[name]
+        with _another_process(ledger_db) as other, ThreadPoolExecutor(1) as owner:
+            waiting: list[Future[None]] = []
+
+            def released(conn: Connection, *args: Any, **options: Any) -> None:
+                release(conn, *args, **options)
+                waiting.append(owner.submit(go_on, other))
+                if conn.dialect.name == "postgresql":
+                    _wait_until_blocked(ledger_db)
+
+            with patch.object(cleanup, name, released):
+                cleaned = _clean(ledger_db, context, clock)
+            assert cleaned == (1, 1)
+            with pytest.raises(PayloadLedgerError) as refused:
+                waiting[0].result(timeout=60)
+        assert str(refused.value) == PREPARATION_RELEASED
 
     def test_retention_between_two_pages_never_takes_a_living_owners_pin(
         self, ledger_db: LandscapeDB, tmp_path: Path, clock: _Clock
@@ -291,8 +391,7 @@ class AdoptionTimeCases:
         release_source_pin(ledger_db, admission=first.admission, pin=first_pin)
         # The end of one leaves the pin of the other as it is.
         assert _open_pins(ledger_db) == (1, len(second_pin.members))
-        with pytest.raises(PayloadPinError, match="no progress"):
-            finished[0].store.retrieve(second_pin.members[0].sha256)
+        assert sha256(finished[0].store.retrieve(second_pin.members[0].sha256)).hexdigest() == second_pin.members[0].sha256
 
     def test_a_share_that_is_read_slowly_stays_held_until_its_grant_ends(
         self, ledger_db: LandscapeDB, tmp_path: Path, clock: _Clock

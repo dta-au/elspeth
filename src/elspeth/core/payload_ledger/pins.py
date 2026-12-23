@@ -50,7 +50,7 @@ from elspeth.core.landscape.schema import payload_pins_table as pins
 from elspeth.core.landscape.schema import payload_publications_table as publications
 from elspeth.core.landscape.schema import runs_table as runs
 from elspeth.core.payload_ledger.attempts import require_seal_on
-from elspeth.core.payload_ledger.authority import _lock_holder, _require_writer, _utc, preparation_stood_still
+from elspeth.core.payload_ledger.authority import PREPARATION_RELEASED, _lock_holder, _require_writer, _utc
 from elspeth.core.payload_ledger.binding import recheck_payload_binding
 from elspeth.core.payload_ledger.protection import published_claim, require_unfrozen_on
 from elspeth.core.payload_ledger.publication import PublicationReceipt, matches_publication_on, publish_on
@@ -594,8 +594,7 @@ def _issue(
         deadline = min(deadline, grant.expires_at)
     pin = UsePin(pin_id, binding.namespace, holder, owner_id, issued_at, deadline, members)
     if previous is not None:
-        end = _recorded(conn, pin, require_unreleased=True)
-        if end is None or not issued_at <= now < end:
+        if _recorded(conn, pin, require_unreleased=True) is None or now < issued_at:
             raise PayloadPinError("Pin does not match the original live request")
         return pin
     with conn.begin_nested():
@@ -678,18 +677,19 @@ def _renew_live_pin(
 ) -> datetime:
     """Recheck a pin, and start its time again in the transaction of its owner's progress.
 
-    The time bounds a standstill, not the whole use. An end that was reached
-    or a pin that was released stays so.
+    The end says from when a purge MAY release the hold, not when the owner
+    must stop. Until then every unreleased pin protects its payloads, so the
+    owner moves the end later also after it has passed. The purge reads the
+    end again under the same lock of the source holder, which the caller has
+    taken. A released pin stays released.
     """
     end = _recorded(conn, pin, require_unreleased=True, page=page)
     period = pin.expires_at - pin.issued_at
     now = read_landscape_decision_time(conn)
-    # Retention releases the pin of a RUN that stood still, so both say the same.
-    if pin.holder.kind is PayloadHolderKind.RUN and (now >= end if end is not None else matches_release_on(conn, pin)):
-        raise PayloadPinError(preparation_stood_still(period, web=False))
     if end is None:
-        raise PayloadPinError("No matching unreleased pin")
-    if not pin.issued_at <= now < end:
+        released = pin.holder.kind is PayloadHolderKind.RUN and matches_release_on(conn, pin)
+        raise PayloadPinError(PREPARATION_RELEASED if released else "No matching unreleased pin")
+    if now < pin.issued_at:
         raise PayloadPinError("Pin is outside its authorized interval")
     later = now + period if latest is None else min(now + period, latest)
     if later > end:
@@ -708,13 +708,6 @@ def _renew_live_pin(
         if renewed.rowcount != 1:
             raise PayloadPinError("Expected exactly one renewed pin")
     return now
-
-
-def source_pin_live_on(conn: Connection, pin: UsePin, *, now: datetime) -> bool:
-    """Compare the present end only. The caller has checked this exact pin in the same transaction."""
-    p = pins.c
-    end = conn.scalar(select(p.expires_at).where(p.pin_id == pin.pin_id, p.released_at.is_(None)))
-    return end is not None and now < _utc(end)
 
 
 def _require_source_owner(conn: Connection, binding: PayloadBinding, pin: UsePin, owner_id: str) -> None:

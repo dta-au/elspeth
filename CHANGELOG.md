@@ -667,11 +667,10 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - A payload that a run stored and never recorded, as a retried call leaves
   one, is registered when the run ends, so retention removes it with the
   run's other payloads.
-- Replay and verify take over the stored payloads of a source run of any size. The time limits of that step end it only
-  when it makes no progress, 5 minutes for the source run and 10 minutes for the new one. The message says so, that
-  nothing was changed, and which command to repeat.
-- `purge` releases the hold on a source run that a replay or verify left behind when its process was ended, once that
-  hold has made no progress for 5 minutes.
+- Replay and verify take over the stored payloads of a source run of any size. No time limit ends that step as a whole.
+  When it stands still, `purge` may release its hold on the source run after 5 minutes and that of the new run after 10
+  minutes. A step that goes on after such a release ends, and the message gives the reason and the command to repeat.
+- `purge` also releases the hold on a source run that a replay or verify left behind when its process was ended.
 - When a payload write meets another writer, the one-second limit on checking
   the payload file again starts at the first repeat, so the time of the first
   check does not count against it.

@@ -1,6 +1,7 @@
 """Replay and verify rely on exact, committed source ledger evidence before preflight."""
 
 from collections.abc import Iterator
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -12,7 +13,15 @@ from sqlalchemy.exc import IntegrityError
 from elspeth.contracts import payload_identity
 from elspeth.contracts.enums import RunMode, RunStatus
 from elspeth.contracts.payload_admission import AuditOnlyAdmission, RunPayloadAdmission
-from elspeth.contracts.payload_identity import PayloadAssociation, PayloadLedgerError, PinMember, UsePin
+from elspeth.contracts.payload_identity import (
+    PayloadAssociation,
+    PayloadAuthority,
+    PayloadAuthorityError,
+    PayloadBinding,
+    PayloadLedgerError,
+    PinMember,
+    UsePin,
+)
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
@@ -119,8 +128,10 @@ class InheritanceCases:
             end = authority._utc(end)
             assert end > pin.expires_at
             patch.setattr(pin_service, "read_landscape_decision_time", lambda _: end)
-            with pytest.raises(PayloadLedgerError, match="made no progress for 5 minutes"):
-                pin_service.require_source_pin_page_on(conn, target.binding, pin, owner_id=pin.owner_id, page=page)
+            # The end has passed and nobody released the pin, so its owner moves the end on.
+            pin_service.require_source_pin_page_on(conn, target.binding, pin, owner_id=pin.owner_id, page=page)
+            later = conn.scalar(select(pins.c.expires_at).where(pins.c.pin_id == pin.pin_id))
+            assert later is not None and authority._utc(later) == end + (pin.expires_at - pin.issued_at)
 
         with ledger_db.write_connection() as conn:
             _freeze(conn, target.binding, pin.members[0].sha256, pin.members[0].incarnation)
@@ -360,8 +371,9 @@ class InheritanceCases:
         with pytest.raises(PayloadLedgerError):
             prepare_source_pin(ledger_db, admission=target, source_run_id="origin", mode=RunMode.REPLAY)
 
-    def test_expired_target_during_issuance_rolls_back_pin(
-        self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("released", [False, True])
+    def test_only_a_released_target_rolls_back_the_pin_that_was_being_issued(
+        self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, released: bool
     ) -> None:
         _finish(_source(ledger_db, tmp_path))
         target = _reserve(ledger_db, tmp_path)
@@ -375,12 +387,20 @@ class InheritanceCases:
             observed.append(issued)
             return now + timedelta(hours=1)
 
+        renew = inheritance.renew_staging_on
+
+        def renew_after_issue(conn: Connection, binding: PayloadBinding, stage: PayloadAuthority) -> None:
+            if released and conn.scalar(select(pins.c.pin_id)) is not None:
+                authority.retire_staging_on(conn, binding, stage, retirement_id="purged")
+            renew(conn, binding, stage)
+
         monkeypatch.setattr(authority, "read_landscape_decision_time", after_issue)
-        with pytest.raises(PayloadLedgerError, match="made no progress for"):
+        monkeypatch.setattr(inheritance, "renew_staging_on", renew_after_issue)
+        with pytest.raises(PayloadAuthorityError, match="a purge gave up the stored content") if released else nullcontext():
             prepare_source_pin(ledger_db, admission=target, source_run_id="origin", mode=RunMode.VERIFY)
-        assert len(observed) == 1
+        assert observed
         with ledger_db.read_only_connection() as conn:
-            assert conn.scalar(select(pins.c.pin_id)) is None
+            assert (conn.scalar(select(pins.c.pin_id)) is None) == released
 
     def test_release_can_settle_only_its_own_abandoned_generation(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         _finish(_source(ledger_db, tmp_path))

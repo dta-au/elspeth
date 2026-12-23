@@ -2,7 +2,7 @@
 
 from collections.abc import Iterator
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -21,7 +21,14 @@ from elspeth.contracts.payload_admission import (
     SealedAttempt,
     VerifiedMember,
 )
-from elspeth.contracts.payload_identity import PayloadAuthorityError, PayloadBinding, PayloadHolderKind, PayloadLedgerError, PayloadRunMode
+from elspeth.contracts.payload_identity import (
+    PayloadAuthorityError,
+    PayloadBinding,
+    PayloadHolderKind,
+    PayloadLedgerError,
+    PayloadPinError,
+    PayloadRunMode,
+)
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.run_start import RunStartPermitBinding
 from elspeth.core.landscape.database import LandscapeDB
@@ -33,16 +40,17 @@ from elspeth.core.landscape.schema import (
     PayloadHolderState,
     payload_attempts_table,
     payload_holders_table,
-    payload_pins_table,
     run_coordination_table,
     run_start_admissions_table,
     run_workers_table,
     runs_table,
 )
 from elspeth.core.payload_ledger import admission as admission_module
+from elspeth.core.payload_ledger import authority as authority_module
+from elspeth.core.payload_ledger import pins as pin_module
 from elspeth.core.payload_ledger.admission import RunAdmissionResult, admit_run_on, resolve_run_authority_on
 from elspeth.core.payload_ledger.attempts import claim_on, seal_on
-from elspeth.core.payload_ledger.authority import _utc, permit_stage_identity, reserve_holder_on
+from elspeth.core.payload_ledger.authority import permit_stage_identity, reserve_holder_on
 from elspeth.core.payload_ledger.binding import PayloadBindingError
 from elspeth.core.payload_ledger.durability import durable_transaction
 from elspeth.core.payload_ledger.provisioning import provision_payload_root
@@ -369,17 +377,15 @@ class AdmissionCases:
             _header(conn, result, permit=None, replay_from_run_id="other")
             _seat(conn, coordinator)
         with (
-            monkeypatch.context() as patch,
+            pytest.raises(PayloadPinError, match="a purge gave up the stored content"),
             ledger_db.write_connection() as conn,
-            pytest.raises(PayloadAdmissionError, match="pin expired"),
-            admit_run_on(conn, run_id=_RUN, admission=target, permit=None) as result,
         ):
-            _header(conn, result, permit=None, replay_from_run_id="origin")
-            _seat(conn, coordinator)
-            # The checks renew the pin once more before the decision. Its stored end is the one that counts.
-            stored = select(payload_pins_table.c.expires_at).where(payload_pins_table.c.pin_id == pin.pin_id)
-            assert _utc(conn.execute(stored).scalar_one()) > pin.expires_at
-            patch.setattr(admission_module, "read_landscape_decision_time", lambda c: _utc(c.execute(stored).scalar_one()))
+            release_pin_on(conn, source.binding, pin)
+            with admit_run_on(conn, run_id=_RUN, admission=target, permit=None):
+                pytest.fail("A released source pin admitted the RUN")
+        # Nobody released the pin or the reservation. Their ends have passed, and the RUN still starts.
+        for module in (authority_module, pin_module):
+            monkeypatch.setattr(module, "read_landscape_decision_time", lambda c: read_landscape_decision_time(c) + timedelta(hours=1))
         with ledger_db.write_connection() as conn, admit_run_on(conn, run_id=_RUN, admission=target, permit=None) as result:
             assert not result.existing
             _header(conn, result, permit=None, replay_from_run_id="origin")
@@ -390,22 +396,13 @@ class AdmissionCases:
         with ledger_db.write_connection() as conn, admit_run_on(conn, run_id=_RUN, admission=target, permit=None) as prior:
             assert prior == replace(result, existing=True)
 
-    @pytest.mark.parametrize(
-        "failure", ["missing-seat", "wrong-permit", "wrong-hash", "extra-attempt", "early-commit", "expired", "caller"]
-    )
+    @pytest.mark.parametrize("failure", ["missing-seat", "wrong-permit", "wrong-hash", "extra-attempt", "early-commit", "caller"])
     def test_caught_failure_aborts_the_entire_header_transaction(
         self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
     ) -> None:
         request = _reserve(ledger_db, tmp_path, permit=_PERMIT)
         coordinator = RunCoordinationRepository(ledger_db.engine)
         with ledger_db.write_connection() as conn:
-            sampled: list[datetime] = []
-
-            def expired(connection: Connection) -> datetime:
-                assert connection is conn
-                sampled.append(_utc(conn.execute(select(payload_holders_table.c.expires_at)).scalar_one()))
-                return sampled[-1]
-
             with pytest.raises(PayloadAdmissionError), admit_run_on(conn, run_id=_RUN, admission=request, permit=_PERMIT) as result:
                 inserted = replace(result, admission_hash="0" * 64) if failure == "wrong-hash" else result
                 _header(conn, inserted, permit=replace(_PERMIT, permit_epoch=2) if failure == "wrong-permit" else _PERMIT)
@@ -415,12 +412,9 @@ class AdmissionCases:
                     claim_on(conn, request.binding, request.staging, attempt_id=uuid4().hex, members=(ClaimRequest("a" * 64, True),))
                 if failure == "early-commit":
                     conn.commit()
-                if failure == "expired":
-                    monkeypatch.setattr(admission_module, "read_landscape_decision_time", expired)
                 if failure == "caller":
                     raise PayloadAdmissionError("repository refused evidence")
             assert not conn.in_transaction()
-            assert len(sampled) == (failure == "expired")
         with ledger_db.engine.connect() as observer:
             for table in (runs_table, run_start_admissions_table, run_coordination_table, run_workers_table, payload_attempts_table):
                 assert observer.execute(select(table)).all() == []

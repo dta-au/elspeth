@@ -47,7 +47,13 @@ from elspeth.core.payload_ledger import discrepancy, files, inline, liveness, re
 from elspeth.core.payload_ledger.admission import resolve_run_authority_on
 from elspeth.core.payload_ledger.arbitration import ArbitrationScope, PayloadContentionError, PayloadDeadlineError, _transaction, arbitrate
 from elspeth.core.payload_ledger.attempts import abort_on, claim_on, matches_attempt_on, seal_on
-from elspeth.core.payload_ledger.authority import member_current_on, renew_staging_on, require_authority_on
+from elspeth.core.payload_ledger.authority import (
+    PREPARATION_RELEASED,
+    member_current_on,
+    preparation_released_on,
+    renew_staging_on,
+    require_authority_on,
+)
 from elspeth.core.payload_ledger.durability import durable_phase, durable_transaction
 from elspeth.core.payload_ledger.liveness import LockMode, NestedAcquisitionError
 from elspeth.core.payload_ledger.protection import PayloadFrozenError
@@ -145,10 +151,12 @@ class LedgerStore:
                 h.state == PayloadHolderState.STAGING,
                 h.owner_id == self.authority.worker_id,
                 h.expire_unadmitted.is_(self.authority.expire_unadmitted),
-                h.expires_at > read_landscape_decision_time(conn),
             )
             if key.kind is PayloadHolderKind.RUN:
+                # A staged RUN is held until it is retired. Its end only says when a purge may do that.
                 live = live.where(~select(runs.c.run_id).where(runs.c.run_id == key.holder_id).exists())
+            else:
+                live = live.where(h.expires_at > read_landscape_decision_time(conn))
         else:
             r, seat, worker, permit = runs.c, seats.c, workers.c, permits.c
             live = (
@@ -396,7 +404,8 @@ class LedgerStore:
             return
         with self.db.read_only_connection() as conn:
             if not self._matches(conn, sealed):
-                raise PayloadAttemptError("No matching live payload seal")
+                released = preparation_released_on(conn, self.authority)
+                raise PayloadAttemptError(PREPARATION_RELEASED if released else "No matching live payload seal")
 
     def read_held(self, sealed: SealedAttempt, sha256: str, *, max_bytes: int | None = None) -> bytes | None:
         """Read under an independently confirmed hold. Never acquire a file lock here."""

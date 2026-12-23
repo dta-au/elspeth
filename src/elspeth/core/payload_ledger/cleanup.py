@@ -185,8 +185,9 @@ def source_pins_due_on(conn: Connection, binding: PayloadBinding) -> bool:
 def expire_source_pins(scope: ArbitrationScope, *, limit: int) -> int:
     """Release the pins that a replay or verification kept on its source run when its process ended.
 
-    A living owner moves the end of its pin with each step. Its release then
-    refuses here, because the end is read again under the lock of the holder.
+    The end says from when a purge MAY release the hold, not when the owner
+    must stop. An owner that goes on moves the end later. The end is read
+    again here under the lock of the holder, so such a pin is left alone.
     """
     size = _limit(scope, limit)
     p = pins.c

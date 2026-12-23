@@ -29,7 +29,6 @@ from elspeth.contracts.payload_identity import (
 )
 from elspeth.contracts.run_start import RunStartPermitBinding
 from elspeth.core.landscape.database import WRITE_INTENT_OPTION
-from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.lease_deadlines import rollback_failed_commit
 from elspeth.core.landscape.run_start_admission import RunStartAdmissionState
 from elspeth.core.landscape.schema import SQLITE_SCHEMA_EPOCH, PayloadAttemptState, PayloadHolderState, PayloadProvisioningState
@@ -42,7 +41,13 @@ from elspeth.core.landscape.schema import run_start_admissions_table as permits
 from elspeth.core.landscape.schema import run_workers_table as workers
 from elspeth.core.landscape.schema import runs_table as runs
 from elspeth.core.payload_ledger.attempts import require_seals_on
-from elspeth.core.payload_ledger.authority import lock_run_admission_on, renew_staging_on, require_authority_on, retire_staging_on
+from elspeth.core.payload_ledger.authority import (
+    PREPARATION_RELEASED,
+    lock_run_admission_on,
+    renew_staging_on,
+    require_authority_on,
+    retire_staging_on,
+)
 from elspeth.core.payload_ledger.binding import recheck_payload_binding
 
 _SCOPE = "elspeth_run_payload_admission"
@@ -230,15 +235,9 @@ def _check_manifest(conn: Connection, admission: RunPayloadAdmission) -> None:
 
 def _promote(conn: Connection, admission: RunPayloadAdmission) -> None:
     _check_manifest(conn, admission)
+    # The check holds the locks of both holders until the caller commits, so
+    # no purge can release the reservation or the source pin from here on.
     stage = admission.staging
-    # A digest lock, publication or leader registration may have outlasted the
-    # initial check. Sample after those operations for the deciding CAS.
-    now = read_landscape_decision_time(conn)
-    if admission.source_pin is not None:
-        from elspeth.core.payload_ledger.pins import source_pin_live_on
-
-        if not source_pin_live_on(conn, admission.source_pin, now=now):
-            raise PayloadAdmissionError("Source pin expired before promotion")
     h = holders.c
     changed = conn.execute(
         holders.update()
@@ -252,12 +251,11 @@ def _promote(conn: Connection, admission: RunPayloadAdmission) -> None:
             h.owner_id == stage.worker_id,
             h.expire_unadmitted.is_(stage.expire_unadmitted),
             h.state == PayloadHolderState.STAGING,
-            h.expires_at > now,
         )
         .values(state=PayloadHolderState.ACTIVE, expires_at=None)
     )
     if changed.rowcount != 1:
-        raise PayloadAdmissionError("Staged RUN expired or changed before promotion")
+        raise PayloadAdmissionError("Staged RUN changed before promotion")
 
 
 def _reject_early_commit(conn: Connection) -> None:
@@ -314,7 +312,8 @@ def admit_run_on(
         result = RunAdmissionResult(admission.mode, stage.holder.generation, admission.fingerprint(permit), existing)
         if not existing:
             if row.state != PayloadHolderState.STAGING:
-                raise PayloadAdmissionError("Expected a current staging reservation")
+                released = row.state == PayloadHolderState.RETIRED and stage.expire_unadmitted
+                raise PayloadAdmissionError(PREPARATION_RELEASED if released else "Expected a current staging reservation")
             if admission.mode is PayloadRunMode.RUNNABLE:
                 _check_manifest(conn, admission)
         elif admission.mode is PayloadRunMode.CANCELLED:

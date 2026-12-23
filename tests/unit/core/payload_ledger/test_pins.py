@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -25,7 +25,7 @@ from elspeth.contracts.payload_identity import (
 )
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
-from elspeth.core.landscape.schema import PayloadHolderState
+from elspeth.core.landscape.schema import PayloadHolderState, payload_pins_table
 from elspeth.core.landscape.schema import payload_holders_table as holders
 from elspeth.core.payload_ledger import pins
 from elspeth.core.payload_ledger.attempts import claim_on, seal_on
@@ -142,7 +142,7 @@ class PinCases:
     def test_pin_member_omission_rolls_back_head_and_first_member(
         self, share: Share, skip_member: None, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from elspeth.core.landscape.schema import payload_pin_members_table, payload_pins_table
+        from elspeth.core.landscape.schema import payload_pin_members_table
 
         monkeypatch.setattr(pins, "_PAGE", 1)
         with share.db.write_connection() as conn:
@@ -423,11 +423,18 @@ class PinCases:
                 pins.expire_grant_on(conn, share.binding, grant, retirement_id="expiry")
         with share.db.write_connection() as conn:
             monkeypatch.setattr(pins, "read_landscape_decision_time", lambda _: pin.expires_at)
-            with pytest.raises(PayloadLedgerError):
-                _accept(conn, share, grant, pin)
+            # The end has passed and nobody released the pin, so its owner goes on and moves the end.
+            pins.require_share_pin_on(conn, share.binding, grant, pin, owner_id=pin.owner_id)
+            with pytest.raises(PayloadLedgerError, match="cannot be settled yet"):
+                pins.expire_pin_on(conn, share.binding, pin)
             assert pins.matches_pin_on(conn, pin)
+            moved = conn.scalars(select(payload_pins_table.c.expires_at)).one().replace(tzinfo=UTC)
+            assert pin.expires_at < moved <= grant.expires_at
+            monkeypatch.setattr(pins, "read_landscape_decision_time", lambda _: moved)
             pins.expire_pin_on(conn, share.binding, pin)
             assert not pins.matches_pin_on(conn, pin)
+            with pytest.raises(PayloadLedgerError):
+                pins.require_share_pin_on(conn, share.binding, grant, pin, owner_id=pin.owner_id)
             close = grant.expires_at - timedelta(seconds=1)
             monkeypatch.setattr(pins, "read_landscape_decision_time", lambda _: close)
             last = share.issue(conn, grant, pin_id="last")

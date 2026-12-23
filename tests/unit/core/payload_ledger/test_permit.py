@@ -132,7 +132,7 @@ class PermitCases:
         assert prepared.store._policy is second
         assert web.cancellation_for_permit(ledger_db, root=root, permit=_PERMIT, policy=second) == prepared.admission
 
-    def test_lost_staging_reply_recovers_once_but_staging_expiry_stops_preflight(
+    def test_lost_staging_reply_recovers_once_also_after_the_end_of_the_reservation(
         self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         with monkeypatch.context() as patch:
@@ -149,8 +149,8 @@ class PermitCases:
                 end = authority._utc(conn.execute(select(holders.c.expires_at)).scalar_one())
             assert end >= authority._utc(original.reserved_until)
             patch.setattr(authority, "read_landscape_decision_time", lambda conn: end)
-            with pytest.raises(PayloadAuthorityError):
-                _stage(ledger_db, tmp_path, _FIRST)
+            # A Web reservation ends with its permit. The time alone does not end it.
+            assert _stage(ledger_db, tmp_path, _FIRST).admission.staging == context.admission.staging
             assert _cancel(ledger_db, tmp_path).staging == context.admission.staging
 
     def test_unpromoted_permit_cannot_be_abandoned_as_a_direct_run(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
