@@ -88,7 +88,7 @@ def test_a_removed_claim_takes_its_obligations_away(live: RegistrarSnapshot, run
     ("case", "sentences"),
     [
         ("clear", ("Pass an empty string to clear it.",)),
-        ("empty", ("When it is empty nothing changed, and `message` says so.",)),
+        ("empty", ("When nothing changed it is empty, and `message` says so.",)),
         ("blank-name", ("Name can only be replaced with a nonblank string.", "Cannot be cleared; a pipeline always has a name.")),
     ],
 )

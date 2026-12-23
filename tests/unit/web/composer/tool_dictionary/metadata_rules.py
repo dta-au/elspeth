@@ -300,9 +300,14 @@ def _edited(step: Step) -> bool:
 
 
 def _listed(step: Step) -> bool:
-    if not _edited(step) or _waits(step):
+    if not _edited(step):
         return False
-    assert step.actual["members"]["data"] == {"changed_fields": _changed(step)}
+    data = step.actual["members"]["data"]
+    if _waits(step):
+        # The sentence speaks of an applied change. Here nothing is applied, and no list may say otherwise.
+        assert "changed_fields" not in data and step.after == step.before
+    else:
+        assert data == {"changed_fields": _changed(step)}
     return True
 
 
@@ -320,8 +325,8 @@ _SENTENCES: Mapping[str, Callable[[Step], bool]] = MappingProxyType(
         "Omit description to leave it unchanged.": _kept("description"),
         "Pass an empty string to clear it.": _cleared,
         "Name can only be replaced with a nonblank string.": _blank_refused,
-        "Result `changed_fields` lists the fields whose values changed.": _listed,
-        "When it is empty nothing changed, and `message` says so.": _nothing_changed,
+        "When the change is applied, `changed_fields` lists the fields whose values changed.": _listed,
+        "When nothing changed it is empty, and `message` says so.": _nothing_changed,
         "Partial metadata update.": _edited,
         "Only included fields are changed.": lambda step: _kept("name")(step) or _kept("description")(step),
         "Pipeline name.": lambda step: _edited(step) and "name" in _changed(step),
