@@ -72,6 +72,7 @@ from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.contracts.types import CollectorName, NodeID, RowUnionName
 from elspeth.core.dag.group_bindings import GroupBindingRegistry
 from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
+from elspeth.core.landscape.scheduler.read_model import SchedulerReadModel
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import (
     run_coordination_events_table,
@@ -222,6 +223,10 @@ class _RecordingScheduler:
 
     def count_blocked_barrier_items(self, *, run_id: str) -> int:
         return self._inner.count_blocked_barrier_items(run_id=run_id)
+
+    @property
+    def reads(self) -> SchedulerReadModel:
+        return self._inner.reads
 
     def list_unadopted_group_losses(self, *args: Any, **kwargs: Any) -> Any:
         return self._inner.list_unadopted_group_losses(*args, **kwargs)
