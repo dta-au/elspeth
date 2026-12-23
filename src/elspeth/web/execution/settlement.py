@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Literal
 
@@ -44,6 +44,9 @@ class RecoverySettlementKind(StrEnum):
     CONTINUATIONS_USED_UP = "continuations_used_up"
 
 
+WRITTEN_AGAIN = "Rows that were already written stay in the output, and a new run writes them again."
+
+
 @dataclass(frozen=True)
 class RecoverySettlement:
     kind: RecoverySettlementKind
@@ -51,11 +54,15 @@ class RecoverySettlement:
     message: str
     abandon_running: bool
 
+    def with_written_rows(self) -> RecoverySettlement:
+        """This settlement for a run that has written rows: every message asks for a new run, which starts from the beginning."""
+        return replace(self, message=f"{self.message} {WRITTEN_AGAIN}")
+
 
 MID_READ = RecoverySettlement(
     kind=RecoverySettlementKind.INTERRUPTED_MID_READ,
     reason=RecoveryRequiredReason.INCOMPLETE_SOURCE,
-    message="This run was interrupted while reading its input; run it again.",
+    message="This run was interrupted while reading its input. Its output is missing or incomplete. Run it again.",
     abandon_running=True,
 )
 BUILD_CHANGED_IMPLEMENTATION = RecoverySettlement(

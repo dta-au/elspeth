@@ -65,6 +65,7 @@ from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMet
 from elspeth.web.coordination.contracts import RecoveryRequiredReason, SessionOperationKind
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.coordination.run_cancellation_authority import RepositoryRunCancellationAuthority
+from elspeth.web.execution.settlement import WRITTEN_AGAIN
 from elspeth.web.schema_probe import SchemaState, init_landscape_schema, init_session_schema, probe_landscape_schema, probe_session_schema
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import (
@@ -93,7 +94,7 @@ _SAGA_CEILING_SECONDS = 900.0
 _SAGA_POLL_SECONDS = 1.0
 # The engine's default scheduler item lease (300 s) plus slack.
 _ITEM_LEASE_DEADLINE = 360.0
-_MID_READ_MESSAGE = "This run was interrupted while reading its input; run it again."
+_MID_READ_MESSAGE = "This run was interrupted while reading its input. Its output is missing or incomplete. Run it again."
 _BUILD_CHANGED_MESSAGE = "ELSPETH was updated while this run was in progress, and the run cannot continue on the new version; run it again."
 
 
@@ -512,12 +513,20 @@ def _request(harness: _Harness, pipe: Connection, command: str, value: str) -> t
     return int(status), dict(body)
 
 
+def _told(harness: _Harness, message: str) -> str:
+    """What the page says of a run that ended here: with rows in its output, also that a new run writes them again."""
+    lines = [len(path.read_bytes().splitlines()) for path in (harness.data_dir / "outputs").rglob("output.csv")]
+    return f"{message} {WRITTEN_AGAIN}" if any(count > 1 for count in lines) else message
+
+
 def _artifact_download_statuses(harness: _Harness, pipe: Connection, run_id: str) -> list[int]:
     """HTTP status of every artifact the Run outputs panel would offer for download."""
     status, body = _request(harness, pipe, "outputs", run_id)
     assert status == 200, body
     statuses = []
     for artifact in body["artifacts"]:
+        if not artifact["downloadable"]:
+            continue
         content_status, _ = _request(harness, pipe, "content", f"{run_id}/outputs/{artifact['artifact_id']}")
         statuses.append(content_status)
     return statuses
@@ -540,13 +549,13 @@ def test_hard_kill_after_upgrade_settles_and_frees_slot(
         "cancelled",
         "reconciler",
         reason,
-        message,
+        _told(harness, message),
     )
     assert harness.landscape_view(run_id)["status"] == "interrupted"
     if sealed:
         assert harness.landscape_view(run_id)["abandoned"] == 0
     status, body = _request(harness, pipe, "get", run_id)
-    assert status == 200 and body["settlement"] == settlement and body["error"] == message
+    assert status == 200 and body["settlement"] == settlement and body["error"] == _told(harness, message)
     status, _ = _request(harness, pipe, "execute", session_id)
     assert status == 202
 
@@ -595,13 +604,13 @@ def test_drain_mid_read_settles_and_frees_slot(harness: _Harness, changed: bool)
     row = harness.wait_for_saga(run_id, "terminal")
     assert (row.status, row.error, row.cancellation_source, row.recovery_required_reason) == (
         "cancelled",
-        _MID_READ_MESSAGE,
+        _told(harness, _MID_READ_MESSAGE),
         "reconciler",
         "incomplete_source",
     )
     assert harness.landscape_view(run_id)["status"] == "interrupted"
     status, body = _request(harness, pipe, "get", run_id)
-    assert status == 200 and body["settlement"] == "stopped_by_system" and body["error"] == _MID_READ_MESSAGE
+    assert status == 200 and body["settlement"] == "stopped_by_system" and body["error"] == _told(harness, _MID_READ_MESSAGE)
     status, _ = _request(harness, pipe, "execute", session_id)
     assert status == 202
     # The drained run's sink file stays downloadable after settlement (no output blob rows exist to finalize).
@@ -616,24 +625,32 @@ def test_hard_kill_same_build_mid_read_settles(harness: _Harness) -> None:
         "cancelled",
         "reconciler",
         "incomplete_source",
-        _MID_READ_MESSAGE,
+        _told(harness, _MID_READ_MESSAGE),
     )
     assert harness.landscape_view(run_id)["status"] == "interrupted"
     status, body = _request(harness, pipe, "get", run_id)
-    assert status == 200 and body["settlement"] == "stopped_by_system" and body["error"] == _MID_READ_MESSAGE
+    assert status == 200 and body["settlement"] == "stopped_by_system" and body["error"] == _told(harness, _MID_READ_MESSAGE)
     status, _ = _request(harness, pipe, "execute", session_id)
     assert status == 202
 
 
 @pytest.mark.parametrize("changed", [False, True])
-def test_drained_sealed_run_preserves_terminal_projection(harness: _Harness, changed: bool) -> None:
+def test_a_sealed_run_stopped_with_its_server_is_continued_or_says_why_not(harness: _Harness, changed: bool) -> None:
     session_id, run_id = _start_in_flight(harness, sealed=True, hard=False)
+    assert harness.landscape_view(run_id)["status"] == "interrupted"
+    assert harness.run(run_id).status == "running"
     _process, pipe = _successor(harness, changed=changed)
     row = harness.wait_for_saga(run_id, "terminal")
-    # Today's exact outcome (D1 drain routing stays un-built): silent cancel, no settlement.
-    assert (row.status, row.error, row.cancellation_source) == ("cancelled", None, None)
     status, body = _request(harness, pipe, "get", run_id)
-    assert status == 200 and body["settlement"] is None
+    if changed:
+        assert (row.status, row.error, row.cancellation_source) == ("cancelled", f"{_BUILD_CHANGED_MESSAGE} {WRITTEN_AGAIN}", "reconciler")
+        assert status == 200 and body["settlement"] == "stopped_by_system"
+    else:
+        assert (row.status, row.rows_failed, row.error, row.cancellation_source) == ("completed", 0, None, None)
+        (output,) = (harness.data_dir / "outputs").rglob("output.csv")
+        written = output.read_text().splitlines()[1:]
+        assert (len(written), len(set(written))) == (_ROWS, _ROWS)
+        assert status == 200 and body["settlement"] is None
     status, _ = _request(harness, pipe, "execute", session_id)
     assert status == 202
     assert _artifact_download_statuses(harness, pipe, run_id) == [200]

@@ -18,6 +18,7 @@ from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, 
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.errors import AbandonRefusedError, AuditIntegrityError, WriteLockHeldError
 from elspeth.contracts.scheduler import TokenWorkStatus
+from elspeth.contracts.sink_effects import SinkEffectDescriptorMode, SinkEffectInputKind, SinkEffectState
 from elspeth.core.checkpoint.recovery import NonResumableRunError, check_source_lifecycle_resumable
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.errors import LandscapeRecordError
@@ -27,6 +28,7 @@ from elspeth.core.landscape.schema import (
     run_coordination_events_table,
     run_start_admissions_table,
     scheduler_events_table,
+    sink_effects_table,
     token_outcomes_table,
 )
 from elspeth.engine.orchestrator.abandon import abandon_leaderless_run
@@ -85,8 +87,11 @@ class RecoveryObservation:
     # The epoch of the run's newest leadership; None when none is recorded.
     leader_epoch: int | None = None
     # Whether the run advanced during its last ``RESUME_LEADER_EPOCH_CEILING``
-    # leaderships. Asked only of a running run that has had that many.
+    # leaderships. Asked only of a run that can go on and has had that many.
     advances: bool = True
+    # Whether the run wrote rows to an output. Asked only of an interrupted run,
+    # whose user is told that a new run writes those rows again.
+    rows_written: bool = False
 
 
 # A run is handed over for continuation while its leader epoch is below this,
@@ -182,15 +187,38 @@ def _interruption_entry_point(db: LandscapeDB, run_id: str) -> str | None:
     return None
 
 
-def interruption_entry_point(landscape_url: str, run_id: str, *, create_tables: bool, passphrase: str | None = None) -> str | None:
-    """``_interruption_entry_point`` on its own Landscape connection."""
+def _read_interruption(landscape_url: str, run_id: str, *, create_tables: bool, passphrase: str | None) -> tuple[str | None, bool]:
+    """``_interruption_entry_point`` on its own Landscape connection, and whether the run is interrupted now."""
     with LandscapeDB.from_url(landscape_url, create_tables=create_tables, passphrase=passphrase) as db:
-        return _interruption_entry_point(db, run_id)
+        entry_point = _interruption_entry_point(db, run_id)
+        # Read after the leadership: a run that another process has taken over
+        # since it was observed is running again, and that leadership is not
+        # the one that interrupted it.
+        run = RecorderFactory(db).run_lifecycle.get_run(run_id)
+    return entry_point, run is not None and run.status == RunStatus.INTERRUPTED
+
+
+def interruption_entry_point(landscape_url: str, run_id: str, *, create_tables: bool, passphrase: str | None = None) -> str | None:
+    """The entry point of the leadership behind the run's latest status change, or None if not found."""
+    entry_point, _interrupted = _read_interruption(landscape_url, run_id, create_tables=create_tables, passphrase=passphrase)
+    return entry_point
 
 
 def interrupted_by_its_owner(landscape_url: str, run_id: str, *, create_tables: bool, passphrase: str | None = None) -> bool:
-    """Whether Landscape positively shows the run's owner interrupted it; not found is False."""
-    return interruption_entry_point(landscape_url, run_id, create_tables=create_tables, passphrase=passphrase) in _OWNER_ENTRY_POINTS
+    """Whether Landscape positively shows the run interrupted, and by its owner; not found is False."""
+    entry_point, interrupted = _read_interruption(landscape_url, run_id, create_tables=create_tables, passphrase=passphrase)
+    return interrupted and entry_point in _OWNER_ENTRY_POINTS
+
+
+def _rows_reached_an_output(conn: Connection, run_id: str) -> bool:
+    """Whether the run wrote rows to an output, or began a write whose end its audit record does not hold."""
+    written = select(sink_effects_table.c.effect_id).where(
+        sink_effects_table.c.run_id == run_id,
+        sink_effects_table.c.state.in_((SinkEffectState.IN_FLIGHT.value, SinkEffectState.FINALIZED.value)),
+        sink_effects_table.c.input_kind == SinkEffectInputKind.PIPELINE_MEMBERS.value,
+        sink_effects_table.c.descriptor_mode != SinkEffectDescriptorMode.NO_PUBLICATION.value,
+    )
+    return conn.execute(written.limit(1)).first() is not None
 
 
 def _advanced_in_the_last_leaderships(conn: Connection, run_id: str, leaderships: int) -> bool:
@@ -267,11 +295,12 @@ def observe_run(landscape_url: str, run_id: str, *, create_tables: bool, passphr
                 .limit(1)
             ).scalar_one_or_none()
             advances = (
-                run.status != RunStatus.RUNNING
+                run.status not in {RunStatus.RUNNING, RunStatus.INTERRUPTED}
                 or leader_epoch is None
                 or leader_epoch < RESUME_LEADER_EPOCH_CEILING
                 or _advanced_in_the_last_leaderships(conn, run_id, RESUME_LEADER_EPOCH_CEILING)
             )
+            rows_written = run.status == RunStatus.INTERRUPTED and _rows_reached_an_output(conn, run_id)
         admission_prepared = admission_state == "prepared"
         if run.status == RunStatus.RUNNING:
             return RecoveryObservation(
@@ -293,6 +322,8 @@ def observe_run(landscape_url: str, run_id: str, *, create_tables: bool, passphr
                 sources_complete,
                 admission_prepared=admission_prepared,
                 leader_epoch=leader_epoch,
+                advances=advances,
+                rows_written=rows_written,
             )
         return RecoveryObservation(
             run.status,
@@ -679,7 +710,7 @@ class RunRecoveryCoordinator:
         return count if at_epoch == leader_epoch else 0
 
     def _continuations_used_up(self, run_id: str, observation: RecoveryObservation) -> bool:
-        """Whether a RUNNING run has been handed over for continuation as often as it may be.
+        """Whether a run has been handed over for continuation as often as it may be.
 
         The ceiling bounds the hand-overs that took the engine seat and
         brought the run no further; the count bounds those that did not take it.
@@ -707,6 +738,20 @@ class RunRecoveryCoordinator:
         try:
             return await run_sync_in_worker(
                 observe_run,
+                self._landscape_url,
+                run_id,
+                create_tables=self._create_tables,
+                passphrase=self._landscape_passphrase,
+            )
+        except (DBAPIError, LandscapeRecordError) as failure:
+            self._defer_if_unanswered(failure)
+            raise
+
+    async def _interrupted_by_its_owner(self, run_id: str) -> bool:
+        """``interrupted_by_its_owner`` for one run; an audit store that gives no answer defers that run."""
+        try:
+            return await run_sync_in_worker(
+                interrupted_by_its_owner,
                 self._landscape_url,
                 run_id,
                 create_tables=self._create_tables,
@@ -823,11 +868,7 @@ class RunRecoveryCoordinator:
             lease.context,
             lambda tx: repair_terminal_event(tx, run=run, observation=observation),
         )
-        if (
-            _settled_by_recovery(run)
-            and observation.status == RunStatus.INTERRUPTED
-            and await run_sync_in_worker(self._interrupter_of, run) == "abandon"
-        ):
+        if _settled_by_recovery(run) and observation.status == RunStatus.INTERRUPTED and await self._interrupter_of(run) == "abandon":
             # The settlement preserved the outputs of a run recovery took over
             # (``preserve_outputs``); its re-entry after a crash does the same
             # and only closes the output step. A cancelled run's event is
@@ -866,14 +907,22 @@ class RunRecoveryCoordinator:
             blob_errors=[error.exc_type for error in result.errors],
         )
 
-    def _interrupter_of(self, run: RunRecord) -> str | None:
-        """Who interrupted this run (read only for interrupted runs recovery settled)."""
-        return interruption_entry_point(
-            self._landscape_url,
-            str(run.id),
-            create_tables=self._create_tables,
-            passphrase=self._landscape_passphrase,
-        )
+    async def _interrupter_of(self, run: RunRecord) -> str | None:
+        """Who interrupted this run (read only for interrupted runs recovery settled).
+
+        An audit store that gives no answer defers the run.
+        """
+        try:
+            return await run_sync_in_worker(
+                interruption_entry_point,
+                self._landscape_url,
+                str(run.id),
+                create_tables=self._create_tables,
+                passphrase=self._landscape_passphrase,
+            )
+        except (DBAPIError, LandscapeRecordError) as failure:
+            self._defer_if_unanswered(failure)
+            raise
 
     async def _close_failed_attempt(self, run: RunRecord, lease: SessionOperationLease, *, cause: str, blob_errors: list[str]) -> None:
         """Retry a failed closing step on later passes, until the run is too old to keep retrying.
@@ -945,16 +994,20 @@ class RunRecoveryCoordinator:
         observation: RecoveryObservation,
         lease: SessionOperationLease,
         *,
+        goes_on: bool = False,
         settle_drift: bool = False,
     ) -> bool:
         """Base's route: reconcile a terminal Landscape run, else hand the run to ``recover_run``.
+
+        ``goes_on``: the run is handed over although its audit record says
+        interrupted, because its owner stopped it in order.
 
         With ``settle_drift``, an envelope refusal at ``recover_run``'s own
         restore sites (after every check it makes before a restore) settles
         the run when the refusal selects a settlement. Returns whether the
         lease was transferred to an executor.
         """
-        if observation.status is not None and observation.status != RunStatus.RUNNING:
+        if observation.status is not None and observation.status != RunStatus.RUNNING and not goes_on:
             if observation.status in {RunStatus.FAILED, RunStatus.INTERRUPTED}:
                 # Separate from the bounded shared worker pool: the lock
                 # owner waits for async Sessions/blob work on that pool.
@@ -1064,6 +1117,8 @@ class RunRecoveryCoordinator:
             # takes the deferral below, and the next pass reconciles it to
             # ``failed`` as base does.
             if observation.status == RunStatus.INTERRUPTED:
+                if observation.rows_written:
+                    settlement = settlement.with_written_rows()
                 task = lease.create_task(
                     asyncio.to_thread(
                         self._reconcile_resumable_terminal,
@@ -1270,20 +1325,14 @@ class RunRecoveryCoordinator:
                             )
                             await asyncio.shield(task)
                 return
-            if should_settle_mid_read(observation) and (
-                # An interrupted run settles here only when Landscape shows its
-                # owner interrupted it (a drain, or the loss of its session
-                # operation). An abandon, or an
-                # interruption not found, takes base's route below.
-                observation.status == RunStatus.RUNNING
-                or await run_sync_in_worker(
-                    interrupted_by_its_owner,
-                    self._landscape_url,
-                    str(run.id),
-                    create_tables=self._create_tables,
-                    passphrase=self._landscape_passphrase,
-                )
-            ):
+            # A run goes on while its audit record says running, and also when
+            # Landscape shows that its owner stopped it in order: no user asked
+            # for that stop (a stored cancel has returned above). An abandon,
+            # or an interruption not found, takes base's route below.
+            goes_on = observation.status == RunStatus.RUNNING or (
+                observation.status == RunStatus.INTERRUPTED and await self._interrupted_by_its_owner(str(run.id))
+            )
+            if goes_on and should_settle_mid_read(observation):
                 settlement = select_recovery_settlement(sources_complete=False, cause=None, user_intent=False)
                 if settlement is None:
                     raise AuditIntegrityError("An interrupted read must select a recovery settlement")
@@ -1298,7 +1347,7 @@ class RunRecoveryCoordinator:
             # assesses admission in that mode, so the verdict precedes
             # admission there. A run refused by any of these checks takes
             # base's route unchanged.
-            if observation.status == RunStatus.RUNNING and self._continuations_used_up(str(run.id), observation):
+            if goes_on and self._continuations_used_up(str(run.id), observation):
                 # Every earlier hand-over ended without the audit record
                 # ending. Stop handing the run over: end it in the audit
                 # record first, then in Sessions, and tell its user to run it
@@ -1314,17 +1363,17 @@ class RunRecoveryCoordinator:
                 )
                 await self._settle_recovery(run, observation, lease, CONTINUATIONS_USED_UP)
                 return
-            if early and observation.status == RunStatus.RUNNING and str(run.id) in self._handed_over_since_periodic:
+            if early and goes_on and str(run.id) in self._handed_over_since_periodic:
                 slog.info("run_recovery_left_to_the_periodic_pass", run_id=str(run.id), leader_epoch=observation.leader_epoch)
                 return
             transferred = await self._reconcile_or_transfer(
                 run,
                 observation,
                 lease,
-                settle_drift=observation.status is None
-                or (observation.status == RunStatus.RUNNING and observation.sources_complete is True),
+                goes_on=goes_on,
+                settle_drift=observation.status is None or (goes_on and observation.sources_complete is True),
             )
-            if transferred and observation.status == RunStatus.RUNNING:
+            if transferred and goes_on:
                 self._count_handover(str(run.id), observation)
         finally:
             if not transferred and not obligation.completion_required:

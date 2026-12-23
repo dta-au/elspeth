@@ -192,6 +192,11 @@ def _original_leaves(original: BaseException) -> list[BaseException]:
     return [original]
 
 
+# What a child process gets until its checkpoint; one that fails ends the wait at once.
+# Measured: 6 to 7 s, and on a loaded machine 8.5 s for its imports alone and more than 15 s in all.
+CHILD_SECONDS = 60
+
+
 async def _until(predicate) -> None:
     async with asyncio.timeout(5):
         while not predicate():
@@ -427,7 +432,7 @@ def test_actual_failed_release_is_recorded_and_leaves_while_independent_release_
         )
         try:
             checkpoint = tmp_path / "checkpoint.json"
-            deadline = time.monotonic() + 15
+            deadline = time.monotonic() + CHILD_SECONDS
             while not checkpoint.exists() and process.poll() is None and time.monotonic() < deadline:
                 time.sleep(0.01)
             assert checkpoint.exists(), "actual SQL custody child failed before its oracle: " + log.read_text()

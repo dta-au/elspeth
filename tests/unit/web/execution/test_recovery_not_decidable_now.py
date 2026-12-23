@@ -22,6 +22,7 @@ from sqlalchemy import Engine, create_engine, select
 from sqlalchemy.exc import DatabaseError, OperationalError
 from structlog.testing import capture_logs
 
+from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
@@ -31,9 +32,11 @@ from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.web import app as app_module
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.coordination.contracts import RecoveryRequiredReason, RunSagaState
+from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.execution import recovery
 from elspeth.web.execution.recovery import RecoveryObservation, RunRecoveryCoordinator
 from elspeth.web.execution.recovery_requests import EarlyRecoveryPasses
+from elspeth.web.execution.service import WorkerRecoveryRefusalResult
 from elspeth.web.landscape_access import audit_store_did_not_answer
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import run_events_table, sessions_table
@@ -124,10 +127,14 @@ def _run_events(engine: Engine, run_id: UUID) -> list[str]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("question", ["observe_run", "interrupted_by_its_owner"])
 async def test_unanswered_audit_store_leaves_that_run_for_the_next_pass_and_the_pass_goes_on(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execution_fixture: ExecutionTestCustody
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execution_fixture: ExecutionTestCustody, question: str
 ) -> None:
-    """One run's unanswered audit store does not end the pass; the next run is handled."""
+    """One run's unanswered audit store does not end the pass; the next run is handled.
+
+    A pass asks who interrupted a run only when it has seen that run as interrupted.
+    """
     engine, sessions = _sessions(tmp_path)
     unanswered = await _running_run_without_baseline(engine, sessions)
     answered = await _running_run_without_baseline(engine, sessions)
@@ -135,17 +142,24 @@ async def test_unanswered_audit_store_leaves_that_run_for_the_next_pass_and_the_
     landscape_path, landscape_url, audit_engine = _sqlite_audit_store(tmp_path)
 
     observe = recovery.observe_run
+    ask = {"observe_run": observe, "interrupted_by_its_owner": recovery.interrupted_by_its_owner}[question]
     hold_first = {"on": True}
     held: list[str] = []
 
-    def observe_while_the_store_is_held_for_the_first_run(url, run_id, **options):
+    def see_the_first_run_as_interrupted(url, run_id, **options):
+        if run_id == str(unanswered.id) and hold_first["on"]:
+            return RecoveryObservation(RunStatus.INTERRUPTED, False, None, sources_complete=True)
+        return observe(url, run_id, **options)
+
+    def ask_while_the_store_is_held_for_the_first_run(url, run_id, **options):
         if run_id == str(unanswered.id) and hold_first["on"]:
             held.append(run_id)
             with _held_exclusively(landscape_path):
-                return observe(url, run_id, **options)
-        return observe(url, run_id, **options)
+                return ask(url, run_id, **options)
+        return ask(url, run_id, **options)
 
-    monkeypatch.setattr(recovery, "observe_run", observe_while_the_store_is_held_for_the_first_run)
+    monkeypatch.setattr(recovery, "observe_run", see_the_first_run_as_interrupted)
+    monkeypatch.setattr(recovery, question, ask_while_the_store_is_held_for_the_first_run)
     execution, _, _ = _execution_service(asyncio.get_running_loop(), execution_fixture)
     coordinator = RunRecoveryCoordinator(
         sessions,
@@ -475,6 +489,63 @@ async def test_no_answer_after_a_declined_hand_over_keeps_the_users_cancel_for_t
         before.cancel_requested_at,
         [],
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cause", [None, ResumeRefusalCause.PLUGIN_IMPLEMENTATION_CHANGED])
+@pytest.mark.parametrize("question", ["observe_run", "interrupted_by_its_owner"])
+@pytest.mark.parametrize("answers_with_damage", [False, True])
+async def test_a_refused_resume_is_decided_later_when_the_audit_store_gives_no_answer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    execution_fixture: ExecutionTestCustody,
+    question: str,
+    cause: ResumeRefusalCause | None,
+    answers_with_damage: bool,
+) -> None:
+    """The run a server stopped in order meets a refusal at its hand-over; whichever read stays open, nothing is recorded."""
+    failure: DatabaseError
+    failure, audit_engine = _refused_connect()
+    if answers_with_damage:
+        damaged = tmp_path / "damaged.db"
+        damaged.write_bytes(b"this is not a database file" * 400)
+        audit_engine = create_engine(f"sqlite:///{damaged}")
+        with pytest.raises(DatabaseError) as damage, audit_engine.connect() as connection:
+            connection.execute(select(sessions_table.c.id))
+        failure = damage.value
+    stopped = RecoveryObservation(RunStatus.INTERRUPTED, False, None, sources_complete=True)
+    reads: dict[str, Mock] = {
+        "observe_run": Mock(spec=recovery.observe_run, return_value=stopped),
+        "interrupted_by_its_owner": Mock(spec=recovery.interrupted_by_its_owner, return_value=True),
+    }
+    reads[question].side_effect = failure
+    for name, read in reads.items():
+        monkeypatch.setattr(recovery, name, read)
+    engine, sessions = _sessions(tmp_path)
+    try:
+        before = await _running_run_without_baseline(engine, sessions)
+        execution, _, _ = _execution_service(asyncio.get_running_loop(), execution_fixture)
+        monkeypatch.setattr(execution, "_session_service", sessions)
+        monkeypatch.setattr(execution, "_audit_engine", audit_engine)
+        lease = Mock(spec=SessionOperationLease)
+        if answers_with_damage:
+            with pytest.raises(DatabaseError) as raised:
+                await execution._settle_worker_recovery_refusal(before.id, lease, cause)
+            assert raised.value is failure
+        else:
+            decided = await execution._settle_worker_recovery_refusal(before.id, lease, cause)
+            assert decided is WorkerRecoveryRefusalResult.DEFER_TO_RECOVERY
+        assert reads[question].call_count == 1
+        after = await sessions.get_run(before.id)
+        assert (after.status, after.saga_state, after.recovery_required_reason, after.error, _run_events(engine, before.id)) == (
+            "running",
+            before.saga_state,
+            None,
+            None,
+            [],
+        )
+    finally:
+        engine.dispose()
 
 
 def test_refused_connect_is_no_answer_as_raised_and_one_hop_down() -> None:

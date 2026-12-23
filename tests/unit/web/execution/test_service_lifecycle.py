@@ -29,15 +29,18 @@ from sqlalchemy.exc import (
 )
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 
+from elspeth.contracts.coordination import StopCause
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.plugin_policy_audit import WebPluginPolicyEvidence
 from elspeth.contracts.secrets import AdmittedSecretSites
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.core.config import LandscapeExportSettings, load_bounded_pipeline_yaml
+from elspeth.web import async_workers
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.composer.advisor_decision import AdvisorBlockCause, AdvisorSignoffGateFact
 from elspeth.web.dependencies import create_catalog_service
+from elspeth.web.execution import service as service_module
 from elspeth.web.execution.envelope import RunExecutionInput, validate_run_execution_input
 from elspeth.web.execution.errors import CompletionGateIntegrityError, ExecutionReadinessError, PipelineValidationError
 from elspeth.web.execution.progress import ProgressBroadcaster
@@ -1159,6 +1162,13 @@ class TestB2ShutdownEvent:
         assert mock_orch.run.call_args.kwargs["audit_export_content_store_resolver"] is resolver
 
 
+def _cancelled_by_its_user(service: ExecutionServiceImpl, run_id: str, shutdown_event: threading.Event) -> None:
+    """Stop a live run as its user's stored cancel does."""
+    with service._shutdown_events_lock:
+        service._shutdown_events[run_id] = shutdown_event
+    service._stop_for_its_user(run_id, shutdown_event)
+
+
 @pytest.mark.usefixtures("mock_pipeline_config_assembly")
 class TestCancelMechanism:
     @pytest.mark.asyncio
@@ -1170,6 +1180,24 @@ class TestCancelMechanism:
         await service.cancel(run_id, user=UserIdentity(user_id="peer-user", username="peer-user"))
 
         assert event.is_set(), "cancel() must set the threading.Event so the Orchestrator detects it during row processing"
+        assert service._stop_cause(str(run_id)) is StopCause.USER
+
+    @pytest.mark.asyncio
+    async def test_a_servers_stop_is_the_hosts_and_a_users_cancel_beside_it_stays_the_users(self, service: ExecutionServiceImpl) -> None:
+        cancelled, live = uuid4(), uuid4()
+        events = {str(cancelled): threading.Event(), str(live): threading.Event()}
+        service._shutdown_events.update(events)
+        await service.cancel(cancelled, user=UserIdentity(user_id="peer-user", username="peer-user"))
+
+        service.stop_live_runs()
+
+        assert all(event.is_set() for event in events.values())
+        assert service._stop_cause(str(cancelled)) is StopCause.USER
+        assert service._stop_cause(str(live)) is StopCause.HOST
+
+    def test_a_cancel_for_a_run_whose_worker_has_ended_is_not_kept(self, service: ExecutionServiceImpl) -> None:
+        service._stop_for_its_user("a run that ended", threading.Event())
+        assert service._cancelled_by_their_user == set()
 
     @pytest.mark.asyncio
     async def test_get_status_reads_durable_cancel_without_local_event(
@@ -1285,8 +1313,8 @@ class TestCancelMechanism:
         )
 
         shutdown_event = threading.Event()
-        shutdown_event.set()
         run_id = str(uuid4())
+        _cancelled_by_its_user(service, run_id, shutdown_event)
 
         with patch(
             "elspeth.web.execution.service.load_run_accounting_from_db",
@@ -1294,7 +1322,7 @@ class TestCancelMechanism:
         ):
             service._run_pipeline(run_id, "source:\n  plugin: csv", shutdown_event, session_operation_lease=_execute_lease())
 
-        # The test sets shutdown_event BEFORE _run_pipeline, so the early
+        # The cancel comes BEFORE _run_pipeline, so the early
         # shutdown check (line 534) fires — no orchestrator runs, no row counts.
         # Verify status updated to "cancelled" via the early-exit path.
         status_calls = mock_session_service.update_run_status.call_args_list
@@ -1333,20 +1361,23 @@ class TestCancelMechanism:
             mock_orch_cls=mock_orch_cls,
         )
         assert mock_orch is not None
-        mock_orch.run.side_effect = GracefulShutdownError(
-            rows_processed=50,
-            run_id="test-run-gse",
-            rows_succeeded=48,
-            rows_failed=2,
-            rows_routed_success=0,
-            rows_routed_failure=0,
-            rows_quarantined=0,
-        )
-
-        # Do NOT set shutdown_event — let _run_pipeline proceed past the
-        # early check so orchestrator.run() fires and raises the GSE.
+        # The cancel arrives while the engine runs, past the early check.
         shutdown_event = threading.Event()
         run_id = str(uuid4())
+
+        def run_until_cancelled(*_args: object, **_kwargs: object) -> None:
+            _cancelled_by_its_user(service, run_id, shutdown_event)
+            raise GracefulShutdownError(
+                rows_processed=50,
+                run_id="test-run-gse",
+                rows_succeeded=48,
+                rows_failed=2,
+                rows_routed_success=0,
+                rows_routed_failure=0,
+                rows_quarantined=0,
+            )
+
+        mock_orch.run.side_effect = run_until_cancelled
 
         with patch(
             "elspeth.web.execution.service.load_run_accounting_from_db",
@@ -1364,6 +1395,79 @@ class TestCancelMechanism:
         assert gse_call.kwargs["rows_routed_success"] == 0
         assert gse_call.kwargs["rows_routed_failure"] == 0
         assert gse_call.kwargs["rows_quarantined"] == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("ended", [False, True])
+    async def test_a_runs_call_to_the_loop_passes_the_servers_stop_only_when_the_run_has_ended(self, ended: bool) -> None:
+        async def the_calls_mark() -> async_workers.RunWorkerCall | None:
+            return async_workers._RUN_WORKER_CALL.get()
+
+        def on_the_pipeline_thread() -> async_workers.RunWorkerCall | None:
+            service_module._BRIDGED_RUN.set(service_module._BridgedRun("run", ended=ended))
+            return service_module._run_on_loop(the_calls_mark(), loop, MagicMock(spec=["add"]))
+
+        loop = asyncio.get_running_loop()
+        assert await asyncio.to_thread(on_the_pipeline_thread) == async_workers.RunWorkerCall(passes_the_drain=ended)
+        assert await the_calls_mark() is None
+
+    @pytest.mark.parametrize(
+        ("ends", "passes"),
+        [("completed", {True}), ("failed", {True}), ("cancelled by its user", {True}), ("stopped by the server", set())],
+    )
+    def test_only_a_run_that_has_ended_is_recorded_past_the_servers_stop(
+        self, service: ExecutionServiceImpl, ends: str, passes: set[bool]
+    ) -> None:
+        """Its progress and set-up never are. A run that the server stopped has not ended: nothing is recorded for it."""
+        from elspeth.contracts.errors import GracefulShutdownError
+
+        run_id, stop_signal = str(uuid4()), threading.Event()
+        service._shutdown_events[run_id] = stop_signal
+        orchestrator = _orchestrator_stub()
+        result = orchestrator.run.return_value
+        before: set[bool] = set()
+        after: set[bool] = set()
+        seen = before
+
+        bridge = service._call_async
+
+        def seen_by_the_bridge(coro: Coroutine[Any, Any, Any]) -> Any:
+            run = service_module._BRIDGED_RUN.get()
+            assert run is not None
+            seen.add(run.ended)
+            return bridge(coro)
+
+        cast(Any, service)._call_async = seen_by_the_bridge
+
+        def the_engine_ends(*_args: object, **_kwargs: object) -> Any:
+            nonlocal seen
+            seen = after
+            if ends == "completed":
+                return result
+            if ends == "failed":
+                raise RuntimeError("a plugin failed")
+            if ends == "cancelled by its user":
+                service._stop_for_its_user(run_id, stop_signal)
+            else:
+                service.stop_live_runs()
+            raise GracefulShutdownError(rows_processed=1, run_id=run_id, rows_succeeded=1)
+
+        orchestrator.run.side_effect = the_engine_ends
+        with (
+            _admitted_runtime_setup(),
+            patch("elspeth.web.execution.service.open_landscape_db"),
+            patch("elspeth.web.execution.service._stage_web_payloads"),
+            patch("elspeth.web.execution.service.read_audit_run_status", return_value=RunStatus.FAILED),
+            patch(
+                "elspeth.web.execution.service.load_run_accounting_from_db",
+                return_value=_run_accounting_for_status(RunStatus.COMPLETED),
+            ),
+            patch("elspeth.web.execution.service.Orchestrator", return_value=orchestrator),
+            pytest.raises(RuntimeError) if ends == "failed" else contextlib.nullcontext(),
+        ):
+            service._run_pipeline(run_id, _TEST_PIPELINE_YAML, stop_signal, session_operation_lease=_execute_lease())
+
+        assert before == {False}
+        assert after == passes
 
     def test_drain_refusal_does_not_report_a_second_illegal_transition(
         self, service: ExecutionServiceImpl, mock_session_service: MagicMock
@@ -1420,14 +1524,15 @@ class TestCancelMechanism:
         self, service: ExecutionServiceImpl, mock_session_service: MagicMock
     ) -> None:
         shutdown = threading.Event()
-        shutdown.set()
+        run_id = str(uuid4())
+        _cancelled_by_its_user(service, run_id, shutdown)
         refusal = RequiredGenerationUnavailable("generation draining")
         mock_session_service.session_operation_authority.mutate.side_effect = refusal
         try:
             raise ValueError("unrelated caller failure")
         except ValueError:
             with pytest.raises(RequiredGenerationUnavailable) as raised:
-                service._run_pipeline(str(uuid4()), _TEST_PIPELINE_YAML, shutdown, session_operation_lease=_execute_lease())
+                service._run_pipeline(run_id, _TEST_PIPELINE_YAML, shutdown, session_operation_lease=_execute_lease())
         assert raised.value is refusal
 
     @pytest.mark.parametrize("step", ["shutdown_status", "shutdown_event", "recovery_output_settlement"])
@@ -1449,7 +1554,13 @@ class TestCancelMechanism:
         cause, context = OSError("source"), ValueError("context")
         shutdown.__cause__, shutdown.__context__, shutdown.__suppress_context__ = cause, context, False
         orchestrator = _orchestrator_stub()
-        orchestrator.run.side_effect = shutdown
+        stop_signal = threading.Event()
+
+        def run_until_cancelled(*_args: object, **_kwargs: object) -> None:
+            _cancelled_by_its_user(service, run_id, stop_signal)
+            raise shutdown
+
+        orchestrator.run.side_effect = run_until_cancelled
         refusal = RequiredGenerationUnavailable("generation draining")
         if step == "shutdown_status":
             mock_session_service.update_run_status.side_effect = [None, refusal]
@@ -1466,7 +1577,7 @@ class TestCancelMechanism:
             patch("elspeth.web.execution.service.slog") as log,
             pytest.raises(GracefulShutdownError) as raised,
         ):
-            service._run_pipeline(run_id, _TEST_PIPELINE_YAML, threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(run_id, _TEST_PIPELINE_YAML, stop_signal, session_operation_lease=_execute_lease())
 
         assert raised.value is shutdown
         assert shutdown.__cause__ is cause
@@ -1580,12 +1691,12 @@ class TestCancelMechanism:
         service: ExecutionServiceImpl,
         mock_session_service: MagicMock,
     ) -> None:
-        """If shutdown_event is already set when _run_pipeline starts,
+        """If its user has cancelled the run when _run_pipeline starts,
         skip all setup and immediately transition to cancelled."""
         run_id = str(uuid4())
 
         shutdown_event = threading.Event()
-        shutdown_event.set()
+        _cancelled_by_its_user(service, run_id, shutdown_event)
 
         service._run_pipeline(run_id, "source:\n  plugin: csv", shutdown_event, session_operation_lease=_execute_lease())
 
@@ -3052,13 +3163,13 @@ class TestEventBusBridge:
     def test_a_refused_progress_event_is_dropped_only_while_the_process_is_ending(
         self, service: ExecutionServiceImpl, mock_session_service: MagicMock, process_is_ending: bool
     ) -> None:
-        """Before ``shutdown`` has named a run it leaves, too: the refusal comes first."""
+        """The refusal can come before the run itself is told to stop."""
         from elspeth.contracts.cli import ProgressEvent
 
         mock_session_service.append_run_event.side_effect = RequiredGenerationUnavailable("generation unavailable")
         lease = _execute_lease()
         draining = service.execution_lease_release_registry.recovery.instance_draining
-        assert not draining.is_set() and not service._left_to_the_next_process
+        assert not draining.is_set()
         if process_is_ending:
             draining.set()
         refused = contextlib.nullcontext() if process_is_ending else pytest.raises(RequiredGenerationUnavailable)

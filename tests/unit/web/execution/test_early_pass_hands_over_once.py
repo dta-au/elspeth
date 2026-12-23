@@ -38,6 +38,7 @@ class _World:
     run: RunRecord
     hand_over: AsyncMock
     settle: AsyncMock
+    status: RunStatus
     epoch: int = 1
     another_process_leads: bool = False
 
@@ -47,8 +48,10 @@ class _World:
         return self.hand_over.await_count > before
 
 
-@pytest_asyncio.fixture
-async def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execution_fixture: ExecutionTestCustody) -> AsyncIterator[_World]:
+@pytest_asyncio.fixture(params=[RunStatus.RUNNING, RunStatus.INTERRUPTED], ids=["its server died", "its server stopped it in order"])
+async def world(
+    request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execution_fixture: ExecutionTestCustody
+) -> AsyncIterator[_World]:
     engine, sessions = _sessions(tmp_path)
     run = await _running_run_without_baseline(engine, sessions)
     execution, _, _ = _execution_service(asyncio.get_running_loop(), execution_fixture)
@@ -64,17 +67,18 @@ async def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execution_fixtu
     )
     settle = AsyncMock(spec=RunRecoveryCoordinator._settle_recovery)
     monkeypatch.setattr(coordinator, "_settle_recovery", settle)
-    world = _World(coordinator, sessions, run, hand_over, settle)
+    world = _World(coordinator, sessions, run, hand_over, settle, request.param)
     monkeypatch.setattr(
         recovery,
         "observe_run",
         Mock(
             spec=recovery.observe_run,
             side_effect=lambda *_args, **_options: RecoveryObservation(
-                RunStatus.RUNNING, world.another_process_leads, None, sources_complete=True, leader_epoch=world.epoch
+                request.param, world.another_process_leads, None, sources_complete=True, leader_epoch=world.epoch
             ),
         ),
     )
+    monkeypatch.setattr(recovery, "interrupted_by_its_owner", Mock(spec=recovery.interrupted_by_its_owner, return_value=True))
     try:
         yield world
     finally:
@@ -118,11 +122,22 @@ async def test_an_early_pass_ends_a_run_whose_continuations_are_used_up(world: _
 
 
 @pytest.mark.asyncio
-async def test_an_early_pass_carries_out_a_cancel_of_a_run_it_would_not_continue(world: _World) -> None:
+async def test_an_early_pass_carries_out_a_cancel_of_a_run_it_would_not_continue(world: _World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A running run is handed over to end it; a run whose audit record is already interrupted is closed by the pass itself."""
+    close = Mock(spec=world.coordinator._reconcile_resumable_terminal, return_value=False)
+    monkeypatch.setattr(world.coordinator, "_reconcile_resumable_terminal", close)
     assert await world.handed_over_by(early=False)
+    close.assert_not_called()
     with world.sessions._engine.connect() as connection:
         owner = connection.execute(select(sessions_table).where(sessions_table.c.id == str(world.run.session_id))).one()
     await world.sessions.request_run_cancellation(
         world.run.id, session_id=world.run.session_id, user_id=owner.user_id, auth_provider_type=owner.auth_provider_type
     )
-    assert await world.handed_over_by(early=True)
+    handed_over = await world.handed_over_by(early=True)
+    if world.status is RunStatus.RUNNING:
+        assert handed_over
+        close.assert_not_called()
+    else:
+        assert not handed_over
+        close.assert_called_once()
+        assert close.call_args.args[1] is RunStatus.INTERRUPTED

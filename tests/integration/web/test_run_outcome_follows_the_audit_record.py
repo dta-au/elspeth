@@ -37,6 +37,7 @@ from elspeth.web.execution import recovery
 from elspeth.web.execution import service as service_module
 from elspeth.web.execution.recovery import RunRecoveryCoordinator
 from elspeth.web.execution.schemas import RunEvent
+from elspeth.web.execution.settlement import CONTINUATIONS_USED_UP, WRITTEN_AGAIN
 from elspeth.web.sessions.models import runs_table
 from elspeth.web.sessions.protocol import RunEventRecord
 from tests.integration.web import test_execute_terminal_write_held as held
@@ -125,6 +126,11 @@ def _page_record(run: _HeldRun) -> dict[str, Any]:
 def _output_ids(run: _HeldRun) -> list[str]:
     with run.output_file.open(newline="") as handle:
         return [row["id"] for row in csv.DictReader(handle)]
+
+
+def told(run: _HeldRun, message: str) -> str:
+    """What the page says of a run that ended here: with rows in its output, also that a new run writes them again."""
+    return f"{message} {WRITTEN_AGAIN}" if run.output_file.exists() and _output_ids(run) else message
 
 
 def _early_requests(run: _HeldRun, monkeypatch: pytest.MonkeyPatch) -> list[str]:
@@ -383,6 +389,26 @@ def _lease_is_held(run: _HeldRun) -> bool:
 
 @pytest.mark.integration
 @_bounded
+async def test_a_cancel_stored_for_a_run_whose_server_died_ends_it_before_any_setup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """So its user can end a run whose set-up brings each new server down."""
+    async with _started_run_whose_input_is_read(tmp_path, monkeypatch) as run:
+        await _leave_the_run_to_driven_passes(run, monkeypatch)
+        setup = _SetupThatFails(monkeypatch, times=None)
+        cancelled = await run.client.post(f"/api/runs/{run.run_id}/cancel", headers=run.headers)
+        assert cancelled.status_code == 200, cancelled.text
+        assert run.stored_status() == "running"
+
+        await _coordinator(run).recover()
+        await run.until(lambda: run.stored_terminal_events() != [])
+
+        assert (run.stored_status(), run.audit_status(), run.stored_terminal_events()) == ("cancelled", "interrupted", ["cancelled"])
+        assert setup.attempts == 0
+
+
+@pytest.mark.integration
+@_bounded
 async def test_a_continuation_whose_setup_always_fails_is_settled_once_after_the_limit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -407,7 +433,7 @@ async def test_a_continuation_whose_setup_always_fails_is_settled_once_after_the
         assert seen == [("running", "running")] * limit + [("interrupted", "cancelled")] * (_PASSES - limit)
         assert setup.attempts == limit
         record = _page_record(run)
-        assert record["error"] == "This run was continued several times but could not finish, so it was stopped; run it again."
+        assert record["error"] == told(run, CONTINUATIONS_USED_UP.message)
         assert record["recovery_required_reason"] == "unknown"
         assert run.stored_terminal_events() == ["cancelled"]
         assert (await run.status())["settlement"] == "stopped_by_system"
@@ -541,6 +567,7 @@ def _continuations_cut_off(run: _HeldRun, monkeypatch: pytest.MonkeyPatch, *, ti
             window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
             entry_point="resume",
             payload_binding=run.app.state.execution_service.recovery_payload_binding(orchestrator._db, run_id),
+            resumed_by_admitting_service=kwargs["resumed_by_admitting_service"],
         )
         coordination.release_seat(token=token)
         resumed.append(run_id)
@@ -581,4 +608,4 @@ async def test_only_a_run_that_does_not_advance_ends_at_the_ceiling(
             assert sorted(_output_ids(run)) == ["1", "2", "3"]
         else:
             assert (run.audit_status(), run.stored_status(), run.stored_terminal_events()) == ("interrupted", "cancelled", ["cancelled"])
-            assert error == "This run was continued several times but could not finish, so it was stopped; run it again."
+            assert error == told(run, CONTINUATIONS_USED_UP.message)

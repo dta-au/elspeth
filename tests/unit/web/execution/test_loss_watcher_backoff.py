@@ -21,12 +21,13 @@ from collections.abc import Awaitable, Iterator
 from datetime import UTC, datetime
 from types import CoroutineType, SimpleNamespace
 from typing import Any, Literal
-from unittest.mock import MagicMock, create_autospec, patch
+from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy.exc import OperationalError
 
+from elspeth.contracts.coordination import StopCause
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.execution.progress import ProgressBroadcaster
 from elspeth.web.execution.service import ExecutionServiceImpl
@@ -102,6 +103,7 @@ def _watch_and_record_poll_intervals(
     """Run the watcher over scripted poll outcomes; return every requested wait timeout."""
     run_id = uuid4()
     shutdown_event = threading.Event()
+    service._shutdown_events[str(run_id)] = shutdown_event
     timeouts: list[float] = []
     real_wait_for = asyncio.wait_for
 
@@ -134,7 +136,23 @@ def _watch_and_record_poll_intervals(
 
     assert remaining == [], "the watcher returned before consuming every scripted poll"
     assert shutdown_event.is_set()
+    assert service._stop_cause(str(run_id)) is StopCause.USER, "a stored cancel is its user's stop"
     return timeouts
+
+
+def test_a_lost_lease_stops_the_run_for_the_host_and_not_for_its_user(
+    service: ExecutionServiceImpl, session_service: MagicMock, real_loop: asyncio.AbstractEventLoop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_id, shutdown_event = uuid4(), threading.Event()
+    service._shutdown_events[str(run_id)] = shutdown_event
+    lost = MagicMock(spec=SessionOperationLease)
+    lost.wait_until_lost = AsyncMock(spec=SessionOperationLease.wait_until_lost)
+
+    real_loop.run_until_complete(service._signal_shutdown_on_operation_loss(lost, shutdown_event, run_id=run_id))
+
+    session_service.get_run.assert_not_called()
+    assert shutdown_event.is_set()
+    assert service._stop_cause(str(run_id)) is StopCause.HOST
 
 
 def test_consecutive_transient_failures_double_the_interval_up_to_the_cap(

@@ -51,6 +51,7 @@ from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.chargeable_admission import ChargeableAdmissionDecision, ChargeableAdmissionRefused, ChargeableOperation
 from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.cli import ProgressEvent
+from elspeth.contracts.coordination import StopCause
 from elspeth.contracts.database_url import InvalidDatabaseURL
 from elspeth.contracts.enums import CallType, NodeStateStatus, RunStatus, is_llm_authored_creation_modality
 from elspeth.contracts.errors import (
@@ -113,10 +114,13 @@ from elspeth.web.application_finalizers import ApplicationFinalizerCapability, A
 from elspeth.web.async_workers import (
     WORKER_ADMISSION_REFUSED,
     AsyncWorkerAdmissionTimeoutError,
+    RunPlaceWait,
+    RunWorkerCall,
     _raise_lifecycle_originals,
     _retain_cancellation,
     run_application_finalizer_in_worker,
     run_sync_in_worker,
+    run_worker_call,
 )
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.blobs.protocol import (
@@ -678,6 +682,22 @@ class _BridgedRun:
     run_id: str
     #: Set by the first call that ends unsettled. Every later call for this run is refused unsent.
     unsettled: RunBridgeUnsettledError | None = None
+    #: The audit record holds the run's own ending. What the page is told from then on is told also
+    #: while the server stops, so that the page does not wait for the next server to say the same.
+    ended: bool = False
+    #: Whether the run's session lease holds. While it does, the run's calls wait for a free worker.
+    lease_holds: Callable[[], bool] | None = None
+
+
+def _lease_holds(raise_if_lost: Callable[[], None], seconds_left: Callable[[], float | None]) -> bool:
+    """By this process's own knowledge: no renewal has failed and the lease's end has not come. Never blocks."""
+    try:
+        raise_if_lost()
+    except BaseException:
+        # Whatever the renewal ended with; the call that waits is refused, and its run reads the loss itself.
+        return False
+    left = seconds_left()
+    return left is None or left > 0.0
 
 
 #: The run whose pipeline thread is making bridged calls. Other threads have none.
@@ -696,14 +716,18 @@ def _run_on_loop[R](coro: Coroutine[Any, Any, R], loop: asyncio.AbstractEventLoo
     The wait is not abandoned for being slow. It ends without a result in two
     cases only, both with ``RunBridgeUnsettledError``: the loop stopped, or the
     call outlasted the give-up bound. Either way the future is cancelled, and
-    the run is marked so that no later call for it is sent.
+    the run is marked so that no later call for it is sent. The bound does not
+    count the time the call waited for a free worker: nothing was sent then.
     """
     run = _BRIDGED_RUN.get()
     operation = _bridged_operation_name(coro)
     if run is not None and run.unsettled is not None:
         coro.close()
         raise RunBridgeUnsettledError(run.unsettled.reason, operation=operation) from run.unsettled
-    future = asyncio.run_coroutine_threadsafe(coro, loop)
+    place_wait = None if run is None or run.lease_holds is None else RunPlaceWait(lease_holds=run.lease_holds)
+    # The task made on the loop runs in a copy of this thread's context, the mark included.
+    with run_worker_call(RunWorkerCall(passes_the_drain=run is not None and run.ended, place_wait=place_wait)):
+        future = asyncio.run_coroutine_threadsafe(coro, loop)
     started = time.monotonic()
     slow_reported = False
     while True:
@@ -718,7 +742,7 @@ def _run_on_loop[R](coro: Coroutine[Any, Any, R], loop: asyncio.AbstractEventLoo
         reason: Literal["gave_up", "loop_stopped"] | None = None
         if loop.is_closed() or not loop.is_running():
             reason = "loop_stopped"
-        elif waited >= _LOOP_BRIDGE_GIVE_UP_SECONDS:
+        elif waited - (0.0 if place_wait is None else place_wait.waited_seconds) >= _LOOP_BRIDGE_GIVE_UP_SECONDS:
             reason = "gave_up"
         if reason is not None:
             if future.done():
@@ -1555,10 +1579,10 @@ class ExecutionServiceImpl:
         self._failed_submission_cleanup_started: set[ExecutionAcquisitionObligation] = set()
         self._shutdown_events: dict[str, threading.Event] = {}
         self._shutdown_events_lock = threading.Lock()
-        # Runs that were live, and that nobody had asked to stop, when this
-        # process was asked to stop: their workers leave them to the next
-        # process. Guarded by ``_shutdown_events_lock``.
-        self._left_to_the_next_process: set[str] = set()
+        # Live runs with a stored cancel of their user. Named before their stop
+        # signal is set, under ``_shutdown_events_lock``; a signal set for any
+        # other reason is the server's.
+        self._cancelled_by_their_user: set[str] = set()
         self._lease_completion_futures: set[Future[None]] = set()
         # Runs whose worker reached the engine and then left them to recovery,
         # by the obligation that still holds their session lease. The worker
@@ -2379,17 +2403,34 @@ class ExecutionServiceImpl:
         else:
             self._registry_join_outcome = (task, None)
 
+    def stop_live_runs(self) -> None:
+        """Tell every live run that this server stops. Waits for nothing; may be called again."""
+        with self._shutdown_events_lock:
+            for event in self._shutdown_events.values():
+                event.set()
+
+    def _stop_for_its_user(self, run_id: str, shutdown_event: threading.Event) -> None:
+        """Set a live run's stop signal for the cancel that its user has stored."""
+        with self._shutdown_events_lock:
+            # A worker that ended meanwhile has taken its run out already.
+            if run_id in self._shutdown_events:
+                self._cancelled_by_their_user.add(run_id)
+            shutdown_event.set()
+
+    def _stop_cause(self, run_id: str) -> StopCause:
+        """Whose stop a run has in hand; asked only once its signal is set.
+
+        The user's only when their cancel is stored. A server that stops, a
+        lost lease and a watcher that failed end the work here, not the run.
+        """
+        with self._shutdown_events_lock:
+            return StopCause.USER if run_id in self._cancelled_by_their_user else StopCause.HOST
+
     async def shutdown(self) -> None:
         """Join independent physical owners before projecting any original fault."""
         registry = self.execution_lease_release_registry
         registry.seal()
-        with self._shutdown_events_lock:
-            events = tuple(self._shutdown_events.values())
-            # The same event carries a user's cancel. A run whose event is not
-            # set has had no such request, so its worker is told apart here.
-            self._left_to_the_next_process.update(live for live, event in self._shutdown_events.items() if not event.is_set())
-        for event in events:
-            event.set()
+        self.stop_live_runs()
         for watcher_owner in self._loss_watcher_owners:
             watcher_owner.close_requested.set()
         failures: list[BaseException] = []
@@ -3411,11 +3452,14 @@ class ExecutionServiceImpl:
 
         A user cancel is materialized first. A run whose Landscape record has
         ended goes to the main recovery route, which projects the run's own
-        recorded outcome; only an owner's mid-read interruption settles here.
-        On a run still running, an engine cause may select a settlement; any
-        other refusal keeps the caller's own handling.
+        recorded outcome. A run that is still running, or that its owner
+        stopped in order, is decided here: a mid-read interruption or an
+        engine cause may select a settlement; any other refusal keeps the
+        caller's own handling. An audit store that gives no answer decides
+        nothing: nothing is written, and the next pass looks again.
         """
         from elspeth.contracts.enums import RunStatus
+        from elspeth.core.landscape.errors import LandscapeRecordError
         from elspeth.web.blobs.service import BlobServiceImpl
         from elspeth.web.execution.recovery import RunRecoveryCoordinator, interrupted_by_its_owner, observe_run, should_settle_mid_read
         from elspeth.web.sessions.service import SessionServiceImpl
@@ -3442,24 +3486,32 @@ class ExecutionServiceImpl:
                 )
                 return WorkerRecoveryRefusalResult.DEFER_TO_RECOVERY
             return WorkerRecoveryRefusalResult.SETTLED
-        observation = await run_sync_in_worker(
-            observe_run,
-            self._settings.get_landscape_url(),
-            str(run_id),
-            create_tables=False,
-            passphrase=self._settings.landscape_passphrase,
-        )
-        if observation.status == RunStatus.INTERRUPTED:
-            # Only an owner's mid-read interruption settles here. The main
-            # route reconciles every other interruption to its own outcome.
-            if not should_settle_mid_read(observation) or not await run_sync_in_worker(
+        try:
+            observation = await run_sync_in_worker(
+                observe_run,
+                self._settings.get_landscape_url(),
+                str(run_id),
+                create_tables=False,
+                passphrase=self._settings.landscape_passphrase,
+            )
+            stopped_by_its_owner = observation.status == RunStatus.INTERRUPTED and await run_sync_in_worker(
                 interrupted_by_its_owner,
                 self._settings.get_landscape_url(),
                 str(run_id),
                 create_tables=False,
                 passphrase=self._settings.landscape_passphrase,
-            ):
+            )
+        except (DBAPIError, LandscapeRecordError) as unread:
+            if self._audit_engine is None or not audit_store_did_not_answer(unread, self._audit_engine):
+                raise
+            slog.warning("run_audit_record_not_read", run_id=str(run_id), exc_class=type(unread).__name__, unanswered=True)
+            return WorkerRecoveryRefusalResult.DEFER_TO_RECOVERY
+        if observation.status == RunStatus.INTERRUPTED:
+            # The main route reconciles an interruption that is not its owner's.
+            if not stopped_by_its_owner:
                 return WorkerRecoveryRefusalResult.DEFER_TO_RECOVERY
+            if cause is None and not should_settle_mid_read(observation):
+                return WorkerRecoveryRefusalResult.DECLINED
         elif observation.status != RunStatus.RUNNING:
             # No Landscape record still takes base handling. An ended run
             # belongs to the main route, preserving its recorded outcome.
@@ -4007,6 +4059,9 @@ class ExecutionServiceImpl:
             )
             try:
                 await asyncio.wait_for(session_operation_lease.wait_until_lost(), timeout=poll_seconds)
+                # The lease is lost: no user's stop.
+                shutdown_event.set()
+                return
             except TimeoutError:
                 if close_requested is not None and close_requested.is_set():
                     return
@@ -4042,10 +4097,9 @@ class ExecutionServiceImpl:
                     _log_loss_watcher_poll_failed(exc, run_id=run_id)
                     raise
                 consecutive_poll_failures = 0
-                if run.cancel_requested_at is None:
-                    continue
-            shutdown_event.set()
-            return
+                if run.cancel_requested_at is not None:
+                    self._stop_for_its_user(str(run_id), shutdown_event)
+                    return
 
     async def get_status(
         self,
@@ -4302,7 +4356,7 @@ class ExecutionServiceImpl:
         with self._shutdown_events_lock:
             event = self._shutdown_events.get(str(run_id))
         if event is not None:
-            event.set()
+            self._stop_for_its_user(str(run_id), event)
         elif self._early_recovery_passes is not None and requested.status not in SESSION_TERMINAL_RUN_STATUS_VALUES:
             self._early_recovery_passes.request(str(run_id))
 
@@ -4361,14 +4415,17 @@ class ExecutionServiceImpl:
         # be None or an unrelated exception handled by the caller.
         diagnosed_failure: BaseException | None = None
         transition_conflict_confirmed = False
+
         # Not reset: this thread runs pipelines only, the cleanup below still
         # bridges calls for this run, and the next run sets its own.
-        bridged_run = _BridgedRun(run_id)
+        bridged_run = _BridgedRun(
+            run_id, lease_holds=partial(_lease_holds, session_operation_lease.raise_if_lost, session_operation_lease.seconds_left)
+        )
         _BRIDGED_RUN.set(bridged_run)
         try:
             # A worker that starts after the stop: an ending process refuses
             # its first session call, which is not a failure of the run.
-            self._refuse_if_left_to_the_next_process(run_id)
+            self._run_is_asked_to_stop(run_id, shutdown_event)
             session_operation_lease.guard_external_effect()
             approval_inputs: ApprovalGateInputs | None = None
             if durable_admission and self._settings.workflow_governance == "on":
@@ -4453,7 +4510,7 @@ class ExecutionServiceImpl:
                 latest_run = self._call_async(self._session_service.get_run(run_uuid))
                 cancel_requested = latest_run.cancel_requested_at is not None
                 if cancel_requested:
-                    shutdown_event.set()
+                    self._stop_for_its_user(run_id, shutdown_event)
                 if (cancel_requested or self._run_is_asked_to_stop(run_id, shutdown_event)) and not resume_existing:
                     self._call_async(
                         self._materialize_durable_cancellation(latest_run, session_operation_lease, effects_may_have_begun=False)
@@ -5281,7 +5338,8 @@ class ExecutionServiceImpl:
                         settings=settings,
                         shutdown_event=shutdown_event,
                         pre_effect_guard=session_operation_lease.guard_running_pipeline,
-                        check_coordination_latch=partial(self._check_run_may_go_on, run_id, session_operation_lease),
+                        check_coordination_latch=session_operation_lease.guard_running_pipeline,
+                        stop_cause=partial(self._stop_cause, run_id),
                         resumed_by_admitting_service=True,
                     )
                 else:
@@ -5312,10 +5370,13 @@ class ExecutionServiceImpl:
                             admission_decision=admission_decision,
                         ),
                         run_prompt_inputs=_run_prompt_input_evidence(prompt_snapshots),
-                        check_coordination_latch=partial(self._check_run_may_go_on, run_id, session_operation_lease),
+                        check_coordination_latch=session_operation_lease.guard_running_pipeline,
+                        stop_cause=partial(self._stop_cause, run_id),
                         pre_effect_guard=session_operation_lease.guard_running_pipeline,
                         run_start_permit=run_start_permit,
                     )
+
+            bridged_run.ended = True
 
             # Orchestrator.run() returns normally ONLY on completion.
             # If shutdown was requested, it raises GracefulShutdownError
@@ -5564,15 +5625,21 @@ class ExecutionServiceImpl:
             # The finally block still retires worker-local resources.
             raise
 
-        except _ProcessStopping:
-            # The process ends, not the run. Record nothing: the run stays
-            # running, its lease is released, and the next process's recovery
-            # pass continues it, or settles a cancel the user asked for.
+        except _WorkerStopping:
+            loss = session_operation_lease.renewal_error
+            if isinstance(loss, SessionOperationFenceLost):
+                # The stop was the loss of the run's authority: it leaves as
+                # itself, as from every other step of this worker.
+                raise_keeping_own_links(loss)
+            # The engine has not begun, so there is nothing to end in order.
+            # Record nothing: the run stays as it is, its lease is released,
+            # and a recovery pass starts or continues it, or settles a cancel
+            # the user asked for.
             slog.info(
                 "run_left_to_the_next_process",
                 run_id=run_id,
                 handed_to_engine=handed_to_engine,
-                operator_action="none; the next server process continues this run",
+                operator_action="none; a recovery pass starts or continues this run",
             )
             return None
 
@@ -5667,6 +5734,19 @@ class ExecutionServiceImpl:
                 # the way, this thread must not record an outcome for the run:
                 # recovery settles it from the audit store.
                 raise
+            if self._stop_cause(run_id) is StopCause.HOST:
+                # The engine wrote the finished rows and ended the audit record
+                # in order. No user asked this run to stop, so its page is told
+                # nothing: a recovery pass continues the run, or says why it
+                # cannot.
+                slog.info(
+                    "run_stopped_in_order",
+                    run_id=run_id,
+                    rows_processed=gse.rows_processed,
+                    operator_action="none; a recovery pass continues this run or says why it cannot",
+                )
+                return None
+            bridged_run.ended = True
             # Orchestrator detected shutdown during processing and raised
             # after flushing in-progress work. Finalize → status → broadcast.
             _log_failure_before_recording(
@@ -5797,6 +5877,9 @@ class ExecutionServiceImpl:
                 if exc_is_signal or exc is diagnosed_failure:
                     raise
                 return None
+            # A run that failed in the engine has ended, also when the server
+            # stops; one that failed in its set-up may have met that stop.
+            bridged_run.ended = handed_to_engine and may_have_an_audit_record
             if durable_admission and isinstance(exc, (SinkEffectCapabilityError, IncompleteSourceResumeError)):
                 reason = (
                     RecoveryRequiredReason.UNSAFE_EFFECT
@@ -6088,7 +6171,7 @@ class ExecutionServiceImpl:
                 # pop-with-default would mask a broken invariant.
                 if run_id in self._shutdown_events:
                     del self._shutdown_events[run_id]
-                self._left_to_the_next_process.discard(run_id)
+                self._cancelled_by_their_user.discard(run_id)
             if landscape_db is not None:
                 landscape_db.close()
             if rate_limit_registry is not None:
@@ -6151,33 +6234,13 @@ class ExecutionServiceImpl:
         with self._shutdown_events_lock:
             self._left_to_recovery[obligation] = run_id
 
-    def _refuse_if_left_to_the_next_process(self, run_id: str) -> None:
-        """Stop this worker, not the run, when the process is ending and no user asked the run to stop."""
-        with self._shutdown_events_lock:
-            left = run_id in self._left_to_the_next_process
-        if left:
-            raise _ProcessStopping
-
     def _run_is_asked_to_stop(self, run_id: str, shutdown_event: threading.Event) -> bool:
-        """Whether this run, not only its process, is asked to stop; a worker whose process alone stops is stopped here.
-
-        ``shutdown`` names the runs it leaves before it sets their events, so a
-        set event is never read as a request to the run when it is not one.
-        """
+        """Whether its user stops this run before the engine begins; any other stop ends only this worker."""
         if not shutdown_event.is_set():
             return False
-        self._refuse_if_left_to_the_next_process(run_id)
+        if self._stop_cause(run_id) is StopCause.HOST:
+            raise _WorkerStopping
         return True
-
-    def _check_run_may_go_on(self, run_id: str, session_operation_lease: SessionOperationLease) -> None:
-        """The engine's coordination check: this process goes on, and this worker still owns the run.
-
-        The engine asks it before it records a stop or a failure, so a run that
-        only its process stops is never recorded as stopped by its user, and
-        one whose worker stopped waiting for the session store never as failed.
-        """
-        self._refuse_if_left_to_the_next_process(run_id)
-        session_operation_lease.guard_running_pipeline()
 
     def _admit_run_llm_call(
         self,
@@ -6810,8 +6873,8 @@ type _RunPipelineOutcome = Literal["graceful_shutdown_handled"] | None
 _RUN_PIPELINE_GRACEFUL_SHUTDOWN_HANDLED: Literal["graceful_shutdown_handled"] = "graceful_shutdown_handled"
 
 
-class _ProcessStopping(Exception):
-    """This server process is ending while the run is not: its worker lets go of it."""
+class _WorkerStopping(Exception):
+    """A worker that has not reached the engine is stopped, and nobody asked its run to stop: it lets go of the run."""
 
 
 class _RunRecoveryRequired(Exception):

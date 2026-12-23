@@ -1124,7 +1124,8 @@ def test_cancelled_worker_settles_saga_after_terminal_status(
     mock_session_service.session_operation_authority.mutate.side_effect = lambda context, mutation: mutation(transaction)
     cast(Any, service)._call_async = real_loop.run_until_complete
     shutdown = threading.Event()
-    shutdown.set()
+    service._shutdown_events[run_id] = shutdown
+    service._stop_for_its_user(run_id, shutdown)
     if not finalization_succeeds:
         blob_service = _blob_service_stub()
         blob_service.finalize_run_output_blobs.side_effect = OSError("output storage unavailable")

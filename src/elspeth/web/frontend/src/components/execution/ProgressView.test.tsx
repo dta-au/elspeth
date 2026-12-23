@@ -331,7 +331,7 @@ describe("ProgressView", () => {
   });
 
   it("uses a typed settlement for the visible and spoken terminal message", () => {
-    const message = "This run was interrupted while reading its input; run it again.";
+    const message = "This run was interrupted while reading its input. Its output is missing or incomplete. Run it again.";
     (useWebSocket as ReturnType<typeof vi.fn>).mockReturnValue({
       activeRunId: "run-1", wsDisconnected: false, progress: progressFixture({ status: "cancelled" }),
     });

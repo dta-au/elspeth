@@ -403,6 +403,12 @@ export function RunOutputsPanel({ runId }: RunOutputsPanelProps) {
               >
                 <ArtifactRow
                   artifact={artifact}
+                  replacedLater={
+                    !artifact.downloadable &&
+                    manifest.artifacts.some(
+                      (other) => other.downloadable && other.path_or_uri === artifact.path_or_uri,
+                    )
+                  }
                   expanded={expanded}
                   onTogglePreview={() => void togglePreview(artifact)}
                   onDownload={() => void handleDownload(artifact)}
@@ -426,12 +432,14 @@ export function RunOutputsPanel({ runId }: RunOutputsPanelProps) {
 
 interface ArtifactRowProps {
   artifact: RunOutputArtifact;
+  /** The run wrote this entry's file again, and the later entry has the download. */
+  replacedLater: boolean;
   expanded: boolean;
   onTogglePreview: () => void;
   onDownload: () => void;
 }
 
-function ArtifactRow({ artifact, expanded, onTogglePreview, onDownload }: ArtifactRowProps) {
+function ArtifactRow({ artifact, replacedLater, expanded, onTogglePreview, onDownload }: ArtifactRowProps) {
   const isFile = isFileArtifact(artifact);
   const displayName = artifactDisplayName(artifact);
   const shortHash = artifact.content_hash.slice(0, HASH_DISPLAY_LENGTH);
@@ -470,6 +478,7 @@ function ArtifactRow({ artifact, expanded, onTogglePreview, onDownload }: Artifa
       {isFile && (
         <ArtifactActions
           artifact={artifact}
+          replacedLater={replacedLater}
           expanded={expanded}
           onTogglePreview={onTogglePreview}
           onDownload={onDownload}
@@ -481,12 +490,14 @@ function ArtifactRow({ artifact, expanded, onTogglePreview, onDownload }: Artifa
 
 interface ArtifactActionsProps {
   artifact: RunOutputArtifact;
+  /** The run wrote this entry's file again, and the later entry has the download. */
+  replacedLater: boolean;
   expanded: boolean;
   onTogglePreview: () => void;
   onDownload: () => void;
 }
 
-function ArtifactActions({ artifact, expanded, onTogglePreview, onDownload }: ArtifactActionsProps) {
+function ArtifactActions({ artifact, replacedLater, expanded, onTogglePreview, onDownload }: ArtifactActionsProps) {
   if (!artifact.exists_now) {
     return (
       <span
@@ -494,6 +505,16 @@ function ArtifactActions({ artifact, expanded, onTogglePreview, onDownload }: Ar
         title={artifactDisplayTitle(artifact)}
       >
         no longer available on disk
+      </span>
+    );
+  }
+  if (replacedLater) {
+    return (
+      <span
+        className="run-output-artifact-unavailable"
+        title="The later entry of this file has its present content."
+      >
+        Replaced by a later write of this run.
       </span>
     );
   }

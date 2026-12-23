@@ -1,5 +1,7 @@
 """Recovery settlement decisions use typed refusal causes, not stored reason guesses."""
 
+from dataclasses import replace
+
 import pytest
 
 from elspeth.contracts.checkpoint import ResumeRefusalCause
@@ -8,10 +10,13 @@ from elspeth.web.coordination.contracts import RecoveryRequiredReason
 from elspeth.web.execution.envelope import EnvelopeRecoveryReason
 from elspeth.web.execution.recovery import RecoveryObservation, should_settle_mid_read
 from elspeth.web.execution.settlement import (
+    BUILD_CHANGED_GENERATION,
     BUILD_CHANGED_IMPLEMENTATION,
+    CONTINUATIONS_USED_UP,
     ENGINE_CANNOT_CONTINUE,
     MID_READ,
     RUNTIME_CHANGED,
+    RecoverySettlement,
     RecoverySettlementKind,
     select_recovery_settlement,
     stored_recovery_settlement,
@@ -108,6 +113,18 @@ def test_prepared_admission_restarts_but_executing_mid_read_settles() -> None:
     reading = RecoveryObservation(RunStatus.RUNNING, False, None, sources_complete=False, admission_prepared=False)
     assert not should_settle_mid_read(prepared)
     assert should_settle_mid_read(reading)
+
+
+@pytest.mark.parametrize(
+    "settlement",
+    [MID_READ, BUILD_CHANGED_IMPLEMENTATION, BUILD_CHANGED_GENERATION, RUNTIME_CHANGED, ENGINE_CANNOT_CONTINUE, CONTINUATIONS_USED_UP],
+    ids=lambda settlement: f"{settlement.kind.value}-{settlement.reason.value}",
+)
+def test_every_text_that_asks_for_a_new_run_says_when_that_writes_rows_again(settlement: RecoverySettlement) -> None:
+    assert settlement.message.lower().endswith("run it again.")
+    written = settlement.with_written_rows()
+    assert written.message == (f"{settlement.message} Rows that were already written stay in the output, and a new run writes them again.")
+    assert replace(written, message=settlement.message) == settlement
 
 
 _BUILD_CHANGED_MESSAGE = "ELSPETH was updated while this run was in progress, and the run cannot continue on the new version; run it again."

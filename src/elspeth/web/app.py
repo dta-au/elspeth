@@ -1341,6 +1341,9 @@ async def _service_lifespan(app: FastAPI) -> AsyncIterator[None]:
                 app.state.process_recovery.begin_shutdown()
             except BaseException as failure:
                 shutdown_failures.append(failure)
+        # Session work is refused from here on, so the live runs are told before anything is waited for.
+        if execution_service is not None:
+            execution_service.stop_live_runs()
         await observe_shutdown(app.state.web_instance_membership.begin_drain)
         if orphan_task is not None:
             shutdown_failures.extend(await _join_cancelled_orphan_task(orphan_task))
