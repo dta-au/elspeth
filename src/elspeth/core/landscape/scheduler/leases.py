@@ -49,7 +49,12 @@ from elspeth.core.landscape.scheduler.fencing import (
 from elspeth.core.landscape.scheduler.payload_codec import scrubbed_row_payload_json
 from elspeth.core.landscape.scheduler.payloads import PreparedRotation, SchedulerPayloads
 from elspeth.core.landscape.scheduler.pending_decisions import validate_pending_decisions
-from elspeth.core.landscape.scheduler.work_items import item_from_mapping, work_item_id
+from elspeth.core.landscape.scheduler.work_items import (
+    EARLIER_CLAIM_LOST_COLUMN,
+    earlier_claim_lost_clause,
+    item_from_mapping,
+    work_item_id,
+)
 from elspeth.core.landscape.schema import (
     active_worker_fence_clause,
     claim_verb_fence_clause,
@@ -179,6 +184,7 @@ class SchedulerLeaseRepository:
                     lease_owner=lease_owner,
                     lease_seconds=lease_seconds,
                     membership_fenced=True,
+                    names_earlier_claims=True,
                 )
                 if claimed is None:
                     # A peer can take this candidate while its siblings remain
@@ -190,7 +196,8 @@ class SchedulerLeaseRepository:
                         return None
                     continue
                 scoped.publish_on(conn, prepared, work_item=claimed, replay=True)
-            return item_from_mapping(claimed)
+            # SQLite answers EXISTS with 0 or 1.
+            return item_from_mapping(claimed, earlier_claim_lost=bool(claimed[EARLIER_CLAIM_LOST_COLUMN]))
 
     def claim_ready_row(
         self,
@@ -202,8 +209,15 @@ class SchedulerLeaseRepository:
         lease_seconds: int,
         membership_fenced: bool = False,
         strict_membership_fenced: bool = False,
+        names_earlier_claims: bool = False,
     ) -> RowMapping | None:
         """CAS update to claim a READY row under a lease.
+
+        ``names_earlier_claims=True`` (set only by the public ``claim_ready``
+        verb) adds one column to the returned row, read by the statement that
+        reads the claimed row back: whether another work item of the same
+        token was claimed more than once (``earlier_claim_lost_clause``). A
+        source row's first work item is claimed at ingest and never asks.
 
         Reads the Landscape database clock on the caller's ``conn`` (ADR-047):
         after acquiring membership and item locks: availability, the lease
@@ -346,10 +360,12 @@ class SchedulerLeaseRepository:
             to_lease_expires_at=lease_expires_at,
             caller_owner=lease_owner,
         )
+        claimed_row = select(token_work_items_table)
+        if names_earlier_claims:
+            claimed_row = claimed_row.add_columns(earlier_claim_lost_clause().label(EARLIER_CLAIM_LOST_COLUMN))
         claimed = (
             conn.execute(
-                select(token_work_items_table)
-                .where(token_work_items_table.c.work_item_id == row["work_item_id"])
+                claimed_row.where(token_work_items_table.c.work_item_id == row["work_item_id"])
                 .where(token_work_items_table.c.run_id == run_id)
                 .where(token_work_items_table.c.status == TokenWorkStatus.LEASED.value)
                 .where(token_work_items_table.c.lease_owner == lease_owner)

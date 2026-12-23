@@ -203,6 +203,7 @@ def build_pipeline(
         sinks=sinks,
         aggregations=bundle.aggregations,
         gates=list(settings.gates),
+        queues=settings.queues,
         collectors=bundle.collectors,
         scope_settings=list(settings.scopes),
         max_bound_region_depth=settings.max_bound_region_depth,

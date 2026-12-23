@@ -37,7 +37,7 @@ from typing import Any, ClassVar
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, event, select, update
 
 from elspeth.config_loading import load_settings_from_yaml_string
 from elspeth.contracts import Determinism, PluginSchema, RunStatus
@@ -965,23 +965,30 @@ def scenario_reclaim_after_upstream_retries_and_downstream_loss(tmp_path: Path, 
 
 
 @pytest.mark.parametrize(
-    ("scheduler_attempt", "resume_attempt_offset", "recorded_attempts", "expected_offset"),
+    ("scheduler_attempt", "earlier_claim_lost", "resume_attempt_offset", "recorded_attempts", "expected_offset"),
     [
-        pytest.param(1, 0, (0, 1, 2), 0, id="first_claim_ignores_attempts_at_other_steps"),
-        pytest.param(2, 0, (0,), 1, id="plain_rotation_keeps_the_rotation_offset"),
-        pytest.param(2, 0, (0, 1), 2, id="rotation_after_an_in_claim_retry_rises_above_the_record"),
-        pytest.param(2, 4, (0, 3), 1, id="restored_token_with_nothing_new_is_not_double_counted"),
-        pytest.param(2, 4, (0, 3, 4, 5), 2, id="restored_token_whose_lost_claim_retried_rises_above_the_record"),
+        pytest.param(1, False, 0, (0, 1, 2), 0, id="first_claim_ignores_attempts_at_other_steps"),
+        pytest.param(2, False, 0, (0,), 1, id="plain_rotation_keeps_the_rotation_offset"),
+        pytest.param(2, False, 0, (0, 1), 2, id="rotation_after_an_in_claim_retry_rises_above_the_record"),
+        pytest.param(2, False, 4, (0, 3), 1, id="restored_token_with_nothing_new_is_not_double_counted"),
+        pytest.param(2, False, 4, (0, 3, 4, 5), 2, id="restored_token_whose_lost_claim_retried_rises_above_the_record"),
+        pytest.param(1, True, 0, (0, 1, 2), 3, id="first_claim_of_later_work_rises_above_everything_after_a_lost_claim"),
+        pytest.param(1, True, 3, (0, 1, 2), 0, id="first_claim_of_later_work_counts_a_restored_base_once"),
+        pytest.param(1, True, 3, (0, 1, 2, 3, 4), 2, id="first_claim_of_later_work_rises_above_a_record_past_the_restored_base"),
     ],
 )
 def test_the_claim_attempt_base_is_derived_from_the_recorded_attempts(
     tmp_path: Path,
     scheduler_attempt: int,
+    earlier_claim_lost: bool,
     resume_attempt_offset: int,
     recorded_attempts: tuple[int, ...],
     expected_offset: int,
 ) -> None:
-    """The base is above every recorded attempt of the token, counting the token's own resume base once."""
+    """The base is above every recorded attempt of the token, counting the token's own resume base once.
+
+    A first claim of a token that lost no claim reads nothing for it.
+    """
     run = _begin_run(
         tmp_path,
         lambda bust, _clock: [_ScriptedTransform((_OK,), input_connection="inbound", on_success="output", bust=bust)],
@@ -1005,10 +1012,26 @@ def test_the_claim_attempt_base_is_derived_from_the_recorded_attempts(
         resume_checkpoint_id="checkpoint-under-test" if resume_attempt_offset else None,
     )
 
-    offset = processor._scheduler_drain.claim_attempt_offset(replace(claimed, attempt=scheduler_attempt), token)
+    statements: list[str] = []
+
+    def count(_conn: object, _cursor: object, statement: str, _parameters: object, _context: object, _many: bool) -> None:
+        statements.append(statement)
+
+    event.listen(run.db.engine, "before_cursor_execute", count)
+    try:
+        offset = processor._scheduler_drain.claim_attempt_offset(
+            replace(claimed, attempt=scheduler_attempt, earlier_claim_lost=earlier_claim_lost), token
+        )
+    finally:
+        event.remove(run.db.engine, "before_cursor_execute", count)
 
     assert offset == expected_offset
-    assert resume_attempt_offset + offset > max(recorded_attempts) or scheduler_attempt == 1
+    nothing_to_rise_above = scheduler_attempt == 1 and not earlier_claim_lost
+    assert resume_attempt_offset + offset > max(recorded_attempts) or nothing_to_rise_above
+    if nothing_to_rise_above:
+        assert statements == []
+    else:
+        assert len([statement for statement in statements if "FROM node_states" in statement]) == 1, statements
 
 
 # ---------------------------------------------------------------------------

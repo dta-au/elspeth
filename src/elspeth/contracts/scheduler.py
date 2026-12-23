@@ -256,6 +256,11 @@ class TokenWorkItem:
     # journal-first intake filters on IS NULL.
     barrier_adopted_epoch: int | None = None
     pending_decision: PendingDecisionRef | None = None
+    # Named by ``claim_ready`` with the claim, and False on every other read:
+    # another work item of this token was claimed more than once. The token
+    # may then hold node states of a claim that did not finish, at this item's
+    # steps too, and this claim numbers its attempts above all of them.
+    earlier_claim_lost: bool = False
 
 
 BARRIER_EMISSION_ATTEMPT = 1
