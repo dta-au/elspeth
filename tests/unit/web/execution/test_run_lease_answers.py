@@ -12,32 +12,35 @@ import sqlite3
 import sys
 import threading
 import time
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from types import FrameType
 from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import Connection, event, select
+from sqlalchemy import Connection, event, insert, select
 from sqlalchemy.exc import OperationalError, ProgrammingError
 from structlog.testing import capture_logs
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web import async_workers
+from elspeth.web.coordination.lifecycle import release_ended_run_leases
 from elspeth.web.coordination.repository import SessionOperationConflictError, _SessionOperationAuthorityRepository
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.execution.service import close_execute_lease_before_transfer
 from elspeth.web.execution_lease_cleanup import ExecutionLeaseReleaseRegistry
 from elspeth.web.sessions.engine import create_session_engine
-from elspeth.web.sessions.models import session_operation_fences_table
+from elspeth.web.sessions.models import composition_states_table, runs_table, session_operation_fences_table
 from elspeth.web.sessions.schema import initialize_session_schema
 from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
 from tests.helpers.session_fences import seed_session_operation_fence
 from tests.unit.web.conftest import _make_session
+from tests.unit.web.execution.test_session_operation_lease import _execution_service
 
 execution_fixture = execution_custody.execution_fixture
 
@@ -299,8 +302,6 @@ async def test_a_start_that_no_statement_answers_gives_up_that_start_only(store:
         assert not _recovery_requested(registry)
         assert not registry.has_pending_physical_owners()
         assert _reports_of_the_store(logs) == [("session_operation.execution_lease_given_up", "error", "start", "unanswered")]
-        # On SQLite a row that was written frees the session when it runs out: nothing is remembered.
-        assert not registry.session_was_given_up(store.session_id)
         # The store answers again: the next start in the same session is served.
         lease = await _start(execution_fixture, registry, store)
         await lease.close()
@@ -405,52 +406,14 @@ async def test_a_close_that_no_statement_answers_gives_up_that_lease_only(store:
         assert str(lease.disposition) == "given_up"
         assert not registry.has_pending_physical_owners()
         assert _reports_of_the_store(logs) == [("session_operation.execution_lease_given_up", "error", "close", "unanswered")]
-        # Nothing was released: the row is this lease's until it runs out, and on SQLite it then frees the session.
+        # Nothing was released: the row is this lease's until the next recovery pass releases it.
         fence = store.fence()
         assert fence["released_at"] is None and fence["operation_id"] == lease.context.fence.operation_id
-        assert not registry.session_was_given_up(store.session_id)
         # The store answers again and the lease has run out: the next start in the same session is served.
         await asyncio.sleep(1.2)
         again = await _start(execution_fixture, registry, store)
         await again.close()
         assert str(again.disposition) == "released"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("statement", ["start", "close"])
-async def test_a_lease_given_up_without_an_answer_where_only_the_servers_end_frees_its_row_is_remembered_until_a_start_succeeds(
-    store: _Store, execution_fixture: ExecutionTestCustody, monkeypatch: pytest.MonkeyPatch, statement: str
-) -> None:
-    """The store's rule is planted, as PostgreSQL has it. Whose the row is could not be read, so the session is remembered unseen."""
-    monkeypatch.setattr(SQLiteLocalSessionOperationAuthority, "expired_lease_frees_the_session", property(lambda _self: False))
-    async with _registry(execution_fixture) as registry:
-        lease = None if statement == "start" else await _start(execution_fixture, registry, store, lease_seconds=3)
-        store.answers_nobody = True
-        try:
-            if lease is None:
-                with pytest.raises(OperationalError):
-                    await _start(execution_fixture, registry, store, lease_seconds=3)
-            else:
-                try:
-                    await lease.close()
-                except BaseException as error:
-                    await _the_loop_has_run()
-                    _witness_all(execution_fixture, registry)
-                    pytest.fail(f"the close raised ({type(error).__name__}); recovery requested: {_recovery_requested(registry)}")
-            await _the_loop_has_run()
-        finally:
-            store.answers_nobody = False
-        recorded = list(registry._failures)
-        _witness_all(execution_fixture, registry)
-        assert recorded == []
-        assert not _recovery_requested(registry)
-        assert registry.session_was_given_up(store.session_id)
-        assert not registry.session_was_given_up(uuid4())
-        # Once this server holds the session again, the note is gone.
-        await asyncio.sleep(1.2)
-        again = await _start(execution_fixture, registry, store)
-        assert not registry.session_was_given_up(store.session_id)
-        await again.close()
 
 
 def _damage() -> ProgrammingError:
@@ -620,30 +583,6 @@ async def test_a_close_whose_lease_ran_out_before_it_is_a_lost_lease_and_no_more
         assert str(lease.disposition) == "lost"
         assert store.fence()["released_at"] is None
         assert not registry.has_pending_physical_owners()
-        # SQLite's row frees the session when it runs out: the usual conflict answer stays the true one.
-        assert not registry.session_was_given_up(store.session_id)
-
-
-@pytest.mark.asyncio
-async def test_a_lease_that_ran_out_and_that_only_the_servers_end_frees_is_remembered(
-    store: _Store, execution_fixture: ExecutionTestCustody, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The store's rule is planted, as above: the row of a lease that ran out stays this server's until the server ends."""
-    monkeypatch.setattr(
-        SQLiteLocalSessionOperationAuthority, "expired_lease_frees_the_session", property(lambda _self: False), raising=False
-    )
-    looked_at = _plant_a_look_nobody_answers(monkeypatch)
-    async with _registry(execution_fixture) as registry:
-        lease = await _start(execution_fixture, registry, store, lease_seconds=1)
-        time.sleep(1.3)
-        try:
-            await close_execute_lease_before_transfer(lease)
-        except BaseException as error:
-            await _the_loop_has_run()
-            pytest.fail(f"the close of a lease that had run out raised ({error!r}); recorded: {registry._failures!r}")
-        assert looked_at == [] and registry._failures == []
-        assert registry.session_was_given_up(store.session_id)
-        assert not registry.session_was_given_up(uuid4())
 
 
 @pytest.mark.asyncio
@@ -694,45 +633,165 @@ async def test_a_fault_of_the_look_that_is_not_the_stores_answer_is_recorded_too
         assert not registry.has_pending_physical_owners()
 
 
-# ---- the session whose lease was given up -------------------------------------------------------
+# ---- the row a lease leaves behind, and the first step of the recovery pass ----------------------
+
+
+def _pass_releases(registry: ExecutionLeaseReleaseRegistry, store: _Store) -> Awaitable[int]:
+    """The first step of a recovery pass, as the pass makes it; no run has a worker here."""
+    return release_ended_run_leases(registry, store.authority, owner_instance_id=_OWNER, live_run_ids=frozenset())
 
 
 @pytest.mark.asyncio
-async def test_a_given_up_lease_that_runs_out_by_itself_is_not_remembered(store: _Store, execution_fixture: ExecutionTestCustody) -> None:
-    """On SQLite the row frees the session when it runs out, so the usual conflict answer is the true one."""
-    async with _registry(execution_fixture) as registry:
-        lease = await _start(execution_fixture, registry, store, lease_seconds=3)
-        store.refused["release"] = 10_000
-        try:
-            await lease.close()
-        except OperationalError:
-            pytest.fail("the close raised its statement's error")
-        assert str(lease.disposition) == "given_up"
-        assert not registry.session_was_given_up(store.session_id)
-
-
-@pytest.mark.asyncio
-async def test_a_given_up_lease_that_only_the_servers_end_frees_is_remembered_until_a_start_succeeds(
-    store: _Store, execution_fixture: ExecutionTestCustody, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("answer", ["none", "damage"])
+async def test_the_pass_releases_the_row_of_a_given_up_lease_once_it_has_run_out(
+    store: _Store, execution_fixture: ExecutionTestCustody, answer: str
 ) -> None:
-    """The store's rule is planted: the statements are SQLite's, the answer to "does the row free itself" is PostgreSQL's."""
-    monkeypatch.setattr(SQLiteLocalSessionOperationAuthority, "expired_lease_frees_the_session", property(lambda _self: False))
+    """A release that no try answers, and a release that is answered with damage: either leaves the row, and the pass takes it."""
     async with _registry(execution_fixture) as registry:
-        lease = await _start(execution_fixture, registry, store, lease_seconds=3)
+        lease = await _start(execution_fixture, registry, store, lease_seconds=2)
+        if answer == "damage":
+            store.refusal = _damage
         store.refused["release"] = 10_000
         try:
             await lease.close()
-        except OperationalError:
+        except (OperationalError, ProgrammingError):
             pytest.fail("the close raised its statement's error")
         assert str(lease.disposition) == "given_up"
-        assert registry.session_was_given_up(store.session_id)
-        assert not registry.session_was_given_up(uuid4())
-        # Once this server holds the session again, the note is gone.
         store.refused["release"] = 0
-        await asyncio.sleep(3.2)
+        left = store.fence()
+        assert left["released_at"] is None and left["operation_id"] == lease.context.fence.operation_id
+        if answer == "damage":
+            # The answer came at once and the lease has not run out: the pass leaves the row to its deadline.
+            assert await _pass_releases(registry, store) == 0
+            assert store.fence() == left
+        await asyncio.sleep(2.2 if answer == "damage" else 1.2)
+        with capture_logs() as logs:
+            assert await _pass_releases(registry, store) == 1
+            # Nothing is left for the pass after it.
+            assert await _pass_releases(registry, store) == 0
+        released = store.fence()
+        assert released["released_at"] is not None
+        assert {**released, "released_at": None} == dict(left)
+        assert [(entry["event"], entry["count"]) for entry in logs if entry["event"].startswith("session_operation.ended")] == [
+            ("session_operation.ended_run_leases_released", 1)
+        ]
+        assert registry._failures == [] and not _recovery_requested(registry)
         again = await _start(execution_fixture, registry, store)
-        assert not registry.session_was_given_up(store.session_id)
         await again.close()
+        assert str(again.disposition) == "released"
+
+
+@pytest.mark.asyncio
+async def test_the_pass_leaves_a_lease_that_ran_out_while_its_obligation_is_open_and_its_close_is_then_no_fault(
+    store: _Store, execution_fixture: ExecutionTestCustody
+) -> None:
+    """The worker under the lease may still be in a call: its row is not released from under it, and never twice."""
+    async with _registry(execution_fixture) as registry:
+        lease = await _start(execution_fixture, registry, store, lease_seconds=1)
+        # Nothing runs on the loop while the lease runs out, its renewal included.
+        time.sleep(1.3)
+        assert await _pass_releases(registry, store) == 0
+        held = store.fence()
+        assert held["released_at"] is None and held["operation_id"] == lease.context.fence.operation_id
+        try:
+            await close_execute_lease_before_transfer(lease)
+        except BaseException as error:
+            await _the_loop_has_run()
+            pytest.fail(f"the close of a lease that had run out raised ({error!r}); recorded: {registry._failures!r}")
+        await _the_loop_has_run()
+        assert str(lease.disposition) == "lost"
+        assert not registry.has_pending_physical_owners()
+        # Its obligation is settled: the next pass releases the row, once.
+        assert await _pass_releases(registry, store) == 1
+        assert await _pass_releases(registry, store) == 0
+        assert store.fence()["released_at"] is not None
+        assert registry._failures == [] and not _recovery_requested(registry)
+
+
+@pytest.mark.asyncio
+async def test_a_store_that_gives_the_pass_no_answer_ends_it_with_that_error_and_the_next_pass_releases(
+    store: _Store, execution_fixture: ExecutionTestCustody
+) -> None:
+    async with _registry(execution_fixture) as registry:
+        lease = await _start(execution_fixture, registry, store, lease_seconds=1)
+        time.sleep(1.3)
+        await close_execute_lease_before_transfer(lease)
+        await _the_loop_has_run()
+        store.answers_nobody = True
+        try:
+            with pytest.raises(OperationalError) as raised:
+                await _pass_releases(registry, store)
+        finally:
+            store.answers_nobody = False
+        assert raised.value in store.planted
+        assert store.fence()["released_at"] is None
+        assert registry._failures == [] and not _recovery_requested(registry)
+        assert await _pass_releases(registry, store) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_pass_takes_only_the_applications_own_registry_and_authority(
+    store: _Store, execution_fixture: ExecutionTestCustody
+) -> None:
+    async with _registry(execution_fixture) as registry:
+        stand_in: Any = object()
+        with pytest.raises(AuditIntegrityError):
+            await release_ended_run_leases(registry, stand_in, owner_instance_id=_OWNER, live_run_ids=frozenset())
+        with pytest.raises(AuditIntegrityError):
+            await release_ended_run_leases(stand_in, store.authority, owner_instance_id=_OWNER, live_run_ids=frozenset())
+
+
+@pytest.mark.asyncio
+async def test_the_service_keeps_from_the_pass_what_its_own_process_still_holds(
+    store: _Store, execution_fixture: ExecutionTestCustody
+) -> None:
+    """The step as the recovery pass asks the execution service for it: an open obligation holds a lease, and so does a live worker."""
+    service, _, _ = _execution_service(asyncio.get_running_loop(), execution_fixture)
+    registry = service.execution_lease_release_registry
+
+    def step() -> Awaitable[int]:
+        return service.release_ended_run_leases(store.authority, owner_instance_id=_OWNER)
+
+    lease = await _start(execution_fixture, registry, store, lease_seconds=1)
+    # Nothing runs on the loop while the lease runs out, its renewal included.
+    time.sleep(1.3)
+    assert await step() == 0
+    await close_execute_lease_before_transfer(lease)
+    await _the_loop_has_run()
+    assert str(lease.disposition) == "lost" and not registry.has_pending_physical_owners()
+    held = store.fence()
+    assert held["released_at"] is None
+
+    # No obligation is open any more, and a worker of this process still works on a run of the session.
+    state_id, run_id, now = str(uuid4()), str(uuid4()), datetime.now(UTC)
+    with store.engine.begin() as connection:
+        connection.execute(
+            insert(composition_states_table).values(
+                id=state_id, session_id=str(store.session_id), version=1, is_valid=True, provenance="session_seed", created_at=now
+            )
+        )
+        connection.execute(
+            insert(runs_table).values(
+                id=run_id,
+                session_id=str(store.session_id),
+                state_id=state_id,
+                status="running",
+                started_at=now,
+                rows_processed=0,
+                rows_failed=0,
+            )
+        )
+    with service._shutdown_events_lock:
+        service._shutdown_events[run_id] = threading.Event()
+    assert service.get_live_run_ids() == frozenset({run_id})
+    assert await step() == 0
+    assert store.fence() == held
+
+    with service._shutdown_events_lock:
+        del service._shutdown_events[run_id]
+    assert await step() == 1
+    assert {**store.fence(), "released_at": None} == dict(held)
+    assert registry._failures == [] and not _recovery_requested(registry)
 
 
 @pytest.mark.asyncio

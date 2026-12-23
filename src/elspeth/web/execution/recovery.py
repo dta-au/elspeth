@@ -619,6 +619,11 @@ class RunRecoveryCoordinator:
         """
         if not early:
             self._handed_over_since_periodic.clear()
+        # First the leases of this server that ran out and that nothing here holds: they are in the way of the rest.
+        await self._execution.release_ended_run_leases(
+            self._sessions.session_operation_authority,
+            owner_instance_id=self._sessions.session_operation_owner_instance_id,
+        )
         candidates = await self._sessions.list_recoverable_run_records()
         self._undecided = set()
         await self._forget_handovers_of_ended_runs({str(candidate.id) for candidate in candidates})

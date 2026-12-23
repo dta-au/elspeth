@@ -419,8 +419,6 @@ class ExecutionLeaseSQLSubmission:
                         self.obligation.release_succeeded = True
                         registry._settle(self.obligation, ExecutionSettlement.RELEASED)
                         registry._retire_settled_if_complete(self.obligation)
-                    else:
-                        registry._given_up_sessions.discard(self.obligation.session_id)
             if failed_cleanup is not None:
                 registry.record_failure(failed_cleanup)
         except BaseException as original:
@@ -780,9 +778,6 @@ class ExecutionLeaseReleaseRegistry:
         self._pending: dict[int, ExecutionAcquisitionObligation] = {}
         self._failures: list[BaseException] = []
         self._recovery_requested = False
-        # Sessions whose lease this server gave up while the store still shows it
-        # held, where only this server's end frees it. In memory only.
-        self._given_up_sessions: set[UUID] = set()
         self._given_up_unreported = 0
         self._given_up_reported_at: float | None = None
 
@@ -1024,10 +1019,6 @@ class ExecutionLeaseReleaseRegistry:
             self._settle(obligation, ExecutionSettlement.GIVEN_UP if given_up else ExecutionSettlement.FAILED)
             self._retire_settled_if_complete(obligation)
 
-    def note_given_up_session(self, session_id: UUID) -> None:
-        with self._lock:
-            self._given_up_sessions.add(session_id)
-
     def take_given_up_report(self, now: float, *, every_seconds: float) -> int:
         """Count one given-up lease; return how many are to be reported now, or 0 when the last report is too recent."""
         with self._lock:
@@ -1038,10 +1029,10 @@ class ExecutionLeaseReleaseRegistry:
             unreported, self._given_up_unreported = self._given_up_unreported, 0
             return unreported
 
-    def session_was_given_up(self, session_id: UUID) -> bool:
-        """Whether this server gave up a lease of this session that only its own end frees."""
+    def open_operations(self) -> frozenset[OperationIdentity]:
+        """The identity of every lease this process still has an open obligation for."""
         with self._lock:
-            return session_id in self._given_up_sessions
+            return frozenset(obligation.identity for obligation in self._pending.values())
 
     def _retire_settled_if_complete(self, obligation: ExecutionAcquisitionObligation) -> None:
         self._require_obligation(obligation)

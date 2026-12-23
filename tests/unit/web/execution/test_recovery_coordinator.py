@@ -650,6 +650,9 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
 class _Candidates:
     """Discovery double: the recoverable runs a pass sees, in order."""
 
+    session_operation_authority = None
+    session_operation_owner_instance_id = "web-test"
+
     def __init__(self, runs):
         self._runs = tuple(runs)
 
@@ -663,6 +666,9 @@ class _LiveRuns:
 
     def get_live_run_ids(self):
         return self._live
+
+    async def release_ended_run_leases(self, authority, *, owner_instance_id):
+        return 0
 
 
 def _loop_coordinator(monkeypatch, runs, failures, *, live_ids=()):
@@ -682,6 +688,66 @@ def _loop_coordinator(monkeypatch, runs, failures, *, live_ids=()):
 
     monkeypatch.setattr(coordinator, "_recover_candidate", recover_candidate)
     return coordinator, visited
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("early", [False, True])
+async def test_a_pass_first_releases_this_servers_ended_run_leases_and_then_lists_its_candidates(early):
+    """The first step of every pass, with the session store's own authority and this server's id."""
+    from elspeth.web.execution.recovery import RunRecoveryCoordinator
+
+    steps = []
+
+    class Sessions(_Candidates):
+        session_operation_authority = object()
+        session_operation_owner_instance_id = "web-this-server"
+
+        async def list_recoverable_run_records(self):
+            steps.append("candidates listed")
+            return await super().list_recoverable_run_records()
+
+    class Execution(_LiveRuns):
+        async def release_ended_run_leases(self, authority, *, owner_instance_id):
+            steps.append(("ended run leases released", authority is Sessions.session_operation_authority, owner_instance_id))
+            return 0
+
+    coordinator = RunRecoveryCoordinator(Sessions(()), Execution(), None, landscape_url="sqlite://", create_tables=False)
+    await coordinator.recover(early=early)
+
+    assert steps == [("ended run leases released", True, "web-this-server"), "candidates listed"]
+
+
+@pytest.mark.asyncio
+async def test_a_first_step_that_the_store_does_not_answer_ends_the_pass_with_that_error():
+    """As a pass ends whose list of candidates gets no answer: nothing more is done in it, and the next pass tries again."""
+    from sqlalchemy.exc import OperationalError
+
+    from elspeth.web.execution.recovery import RunRecoveryCoordinator, is_retryable_recovery_failure
+
+    steps = []
+
+    class Sessions(_Candidates):
+        async def list_recoverable_run_records(self):
+            steps.append("candidates listed")
+            return await super().list_recoverable_run_records()
+
+    class Execution(_LiveRuns):
+        answers = False
+
+        async def release_ended_run_leases(self, authority, *, owner_instance_id):
+            if not self.answers:
+                raise _operational_error()
+            return 0
+
+    execution = Execution()
+    coordinator = RunRecoveryCoordinator(Sessions(()), execution, None, landscape_url="sqlite://", create_tables=False)
+    with pytest.raises(OperationalError) as raised:
+        await coordinator.recover()
+    assert is_retryable_recovery_failure(raised.value) and steps == []
+
+    execution.answers = True
+    await coordinator.recover()
+    assert steps == ["candidates listed"]
 
 
 def _operational_error():

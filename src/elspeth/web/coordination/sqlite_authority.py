@@ -44,10 +44,6 @@ class SQLiteLocalSessionOperationAuthority(_SessionOperationAuthorityRepository)
             lease_upkeep_authority=lease_upkeep_authority,
         )
 
-    @property
-    def expired_lease_frees_the_session(self) -> bool:
-        return True
-
     @contextmanager
     def _locked_transaction(self, session_id: str) -> Iterator[Connection]:
         with locked_session_transaction(self._engine, session_id) as conn:

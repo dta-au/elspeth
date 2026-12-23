@@ -9,11 +9,11 @@
   },
   "src/elspeth/web/coordination/lifecycle.py": {
     "protected_exports": [],
-    "sha256": "d42c201af72c304a7250278da0af36d9678b529de4ebc56cbc7c17a91dba25fc"
+    "sha256": "4d8bb10e055264761b0de90072853548a53ae1b0f10f76010b0f143a681266d8"
   },
   "src/elspeth/web/execution_lease_cleanup.py": {
     "protected_exports": [],
-    "sha256": "fd8fba78638a84c219188a240d04654a27bae7dde2ee836eecaad9214054e89d"
+    "sha256": "3616c63eaf36d033c010c8ea2d926612acff848f2f4a22835364df0e688d1626"
   },
   "src/elspeth/web/required_executor.py": {
     "protected_exports": [],

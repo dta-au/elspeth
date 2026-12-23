@@ -139,7 +139,7 @@ from elspeth.web.coordination.approval_authority import (
     runtime_val_manifest_sha256,
 )
 from elspeth.web.coordination.contracts import RecoveryRequiredReason, SessionOperationFenceLost
-from elspeth.web.coordination.lifecycle import SessionOperationLease
+from elspeth.web.coordination.lifecycle import SessionOperationLease, release_ended_run_leases
 from elspeth.web.coordination.quota_authority import TokenUsageEntry
 from elspeth.web.deployment_contract import resolve_deployment_state_mode
 from elspeth.web.execution._semantic_helpers import semantic_affected_component_id
@@ -262,6 +262,7 @@ from elspeth.web.sessions.protocol import (
     RunNotFoundError,
     RunRecord,
     SessionNotFoundError,
+    SessionOperationAuthority,
     SessionRunStatus,
     SessionServiceProtocol,
 )  # B1: canonical definition
@@ -2304,6 +2305,19 @@ class ExecutionServiceImpl:
         """
         with self._shutdown_events_lock:
             return frozenset(self._shutdown_events)
+
+    async def release_ended_run_leases(self, authority: SessionOperationAuthority, *, owner_instance_id: str) -> int:
+        """The first step of a recovery pass: release this server's run leases that ran out and that nothing here holds.
+
+        What holds a lease here is an open obligation in this service's
+        registry, or a worker that still lives for a run of its session.
+        """
+        return await release_ended_run_leases(
+            self.execution_lease_release_registry,
+            authority,
+            owner_instance_id=owner_instance_id,
+            live_run_ids=self.get_live_run_ids(),
+        )
 
     def cleanup_session_lock(self, session_id: str) -> None:
         """Remove the per-session asyncio lock for a deleted session.
