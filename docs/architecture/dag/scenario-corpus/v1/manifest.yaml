@@ -4373,7 +4373,7 @@ scenarios:
           status: completed
           output_rows: 1
           required_audit_record_types: [run]
-          resumed_full_projection_sha256: 2d9412dab8c8360a0a068e7aa99604c255bb97861be7a5552eadf980cadc5a53
+          resumed_full_projection_sha256: d575cf36110324ddfa418ccc7b4c26fba6423058879fa6c73598c041e4dab3d1
     dimensions:
       config: *config_pass
       build: *build_pass
