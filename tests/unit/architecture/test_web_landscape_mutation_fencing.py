@@ -11773,7 +11773,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/engine/orchestrator/authority_guard.py",
             "CallerAuthorityGuard",
-            "5341d4522ebb1ee19e10bb8a578f14ca47c0ebfbe1b8ceb873c0655769acb75c",
+            "0d557259148d35810b19acab61774da803f156dd022d171b6dd1f0ea323e295f",
         ),
         (
             "src/elspeth/web/coordination/lifecycle.py",

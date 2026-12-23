@@ -284,12 +284,24 @@ class RunHeartbeatThread:
         Membership loss is deliberately separate: finalization may already
         have departed the membership, but cannot excuse an integrity failure.
         """
-        if self._fatal_event.is_set():
-            if self._fatal_exc is None:
-                # Unreachable by construction (exc stored before the event is
-                # set, same thread) — but a bare latch must still fail closed.
-                raise contract_errors.OrchestrationInvariantError("fatal heartbeat latch set without a stored exception")
-            raise self._fatal_exc
+        failure = self.fatal_failure()
+        if failure is not None:
+            raise failure
+
+    def fatal_failure(self) -> BaseException | None:
+        """The fatal thread failure, if any, for an owner that only asks.
+
+        Raising a stored error while another one is handled replaces its
+        implicit context, and that context can hold a finding. An owner that
+        judges the error therefore gets it as it was stored.
+        """
+        if not self._fatal_event.is_set():
+            return None
+        if self._fatal_exc is None:
+            # Unreachable by construction (exc stored before the event is
+            # set, same thread) — but a bare latch must still fail closed.
+            return contract_errors.OrchestrationInvariantError("fatal heartbeat latch set without a stored exception")
+        return self._fatal_exc
 
     # ------------------------------------------------------------------
     # Internal — the beat loop

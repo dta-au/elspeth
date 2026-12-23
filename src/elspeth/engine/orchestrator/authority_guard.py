@@ -56,7 +56,7 @@ class CallerAuthorityGuard:
                 # run's record is no longer this caller's to write. Classes
                 # only: an error text may quote row data.
                 logger.warning(
-                    "The caller no longer owns this run (%s), so the error that was ending it is not recorded: %s",
+                    "The caller took this run back from this process (%s), so the error that was ending it is not recorded: %s",
                     type(exc).__name__,
                     type(pending).__name__,
                 )

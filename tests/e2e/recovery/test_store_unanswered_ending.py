@@ -269,9 +269,8 @@ def test_an_outage_that_outlasts_the_leader_leaves_a_seat_that_lapses(tmp_path: 
     _complete_and_check_output(crashed)
 
 
-def test_a_finding_of_the_heartbeat_thread_still_fails_the_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The heartbeat found damage and the run's own thread met an outage before it could hear of it."""
-    crashed = _crashed_with_one_pending_row(tmp_path)
+def _the_heartbeat_finds_damage(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
+    """Every beat finds damage once the returned list holds something."""
     beat = RunCoordinationRepository.worker_heartbeat
     damaged: list[bool] = []
 
@@ -281,6 +280,13 @@ def test_a_finding_of_the_heartbeat_thread_still_fails_the_run(tmp_path: Path, m
         return beat(self, **arguments)
 
     monkeypatch.setattr(RunCoordinationRepository, "worker_heartbeat", beat_or_find_damage)
+    return damaged
+
+
+def test_a_finding_of_the_heartbeat_thread_still_fails_the_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The heartbeat found damage and the run's own thread met an outage before it could hear of it."""
+    crashed = _crashed_with_one_pending_row(tmp_path)
+    damaged = _the_heartbeat_finds_damage(monkeypatch)
     with _successor(crashed) as first:
         fault = first.fault("busy", tmp_path / "faults")
 
@@ -633,6 +639,30 @@ def test_a_blip_after_a_fresh_run_has_read_its_input_leaves_the_run_for_a_succes
         assert successor.sink.results == _SOURCE_ROWS
     assert _status(left) is RunStatus.COMPLETED
     assert _duplicate_terminal_outcome_tokens(left.db, left.run_id) == []
+
+
+def test_a_finding_of_the_heartbeat_thread_still_fails_a_fresh_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, audit_db: LandscapeDB
+) -> None:
+    """The same outage as above, but the heartbeat found damage before the run could hear of it."""
+    fresh = FreshRun.on(audit_db, tmp_path)
+    fault = StatementFault(audit_db.engine, real_sqlite_error("busy", tmp_path / "faults"))
+    damaged = _the_heartbeat_finds_damage(monkeypatch)
+
+    def damage_then_outage() -> None:
+        damaged.append(True)
+        fault.arm()
+
+    around_the_end_of_input(monkeypatch, after=damage_then_outage)
+
+    # The heartbeat beats once more when it is stopped: that beat finds it.
+    with pytest.raises((*_DATABASE_FAILURE, AuditIntegrityError)):
+        fresh.start(store_unanswered=_LEAVE)
+
+    assert fault.raised == 1
+    failed = fresh.recorded()
+    assert _status(failed) is RunStatus.FAILED
+    assert _seat_holder(failed) is None
 
 
 def test_a_blip_while_a_successful_operation_is_closed_leaves_the_run_for_a_successor(

@@ -56,12 +56,7 @@ class RunFinalization:
         It is on no error chain of the run's own thread, so an ending that
         depends on what went wrong has to ask for it.
         """
-        if heartbeat is not None:
-            try:
-                heartbeat.raise_fatal_failure()
-            except BaseException as exc:
-                return exc
-        return None
+        return None if heartbeat is None else heartbeat.fatal_failure()
 
     @staticmethod
     def check_final_heartbeat(heartbeat: RunHeartbeatThread | None) -> None:
