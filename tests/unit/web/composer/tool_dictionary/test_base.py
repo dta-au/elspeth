@@ -9,7 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from scripts.cicd.check_composer_tool_dictionary import base_witness_reader, compare_named_base
+from scripts.cicd.check_composer_tool_dictionary import base_witness_reader, compare_named_base, compare_shared_base
 
 from elspeth.web.composer.tool_dictionary.checker import BacklogMismatch, RegistrarSnapshot, check_inventory
 from elspeth.web.composer.tool_dictionary.owners import REGISTRAR_OWNERS, PythonOwnerRef, SymbolRef, ToolId
@@ -751,6 +751,47 @@ def test_g4_shared_claim_replacement_refused(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match=r"^shared claim cannot replace a backlog member: framing\.q1b_i$"):
         parse_shared(shared)
+
+
+_SHARED_SUCCESSOR = _SHARED_CLAIM.replace("framing.q1b_i", "framing.answered")
+_SHARED_REPLACES = "    replaces:\n      - namespace: shared\n        claim_id: framing.q1b_i\n"
+
+
+@pytest.mark.parametrize(
+    ("current", "message"),
+    [
+        (_SHARED_CLAIM, None),
+        (_SHARED_CLAIM.replace("Identifiable framing.", "Any framing."), "shared claim meaning changed"),
+        ("schema_version: 1\nnamespace: shared\nclaims: []\n", "shared claims removed without a replacement"),
+        (_SHARED_CLAIM + _SHARED_SUCCESSOR.partition("claims:\n")[2], "new shared claim must replace a removed one: framing.answered"),
+        (_SHARED_SUCCESSOR, "new shared claim must replace a removed one: framing.answered"),
+        (_SHARED_SUCCESSOR + _SHARED_REPLACES, None),
+        (
+            _SHARED_CLAIM + _SHARED_SUCCESSOR.partition("claims:\n")[2] + _SHARED_REPLACES,
+            "new shared claim must replace a removed one: framing.answered",
+        ),
+    ],
+    ids=["same", "reworded", "deleted", "second", "renamed", "replaced", "replaced-but-kept"],
+)
+def test_g4_shared_claims_are_held_to_the_base(tmp_path: Path, current: str, message: str | None) -> None:
+    repo, _ = _repo(tmp_path)
+    path = repo / "config/cicd/composer-tool-contracts/shared.yaml"
+    path.write_text(_SHARED_CLAIM, encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "shared")
+    base = _git(repo, "rev-parse", "HEAD")
+    path.write_text(current, encoding="utf-8")
+    if message is None:
+        compare_shared_base(repo, base, parse_shared(path))
+        return
+    with pytest.raises(ValueError, match=message):
+        compare_shared_base(repo, base, parse_shared(path))
+
+
+def test_g4_tool_claim_cannot_replace_a_shared_claim() -> None:
+    row = _reviewed_row("effects.single", "framing.q1b_i").replace("namespace: set_metadata", "namespace: shared")
+    with pytest.raises(ValueError, match=r"^tool claim cannot replace a shared claim: set_metadata/effects\.single$"):
+        parse_entry_text(_entry_text(row), "set_metadata")
 
 
 @pytest.mark.parametrize("with_exception", [False, True], ids=["no-exception", "exception"])

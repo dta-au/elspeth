@@ -299,8 +299,11 @@ def parse_entry_text(
         if not {"rule", "implementation_owner", "assertion"} <= row.keys():
             raise ValueError("reviewed claim requires rule, owner and assertion")
         replacements = tuple(Replacement(_claim_ref(item)) for item in _sequence(row["replaces"])) if "replaces" in row else ()
-        if replacements and namespace.value == "shared":
-            raise ValueError(f"shared claim cannot replace a backlog member: {claim_id}")
+        for replacement in replacements:
+            if (replacement.old.namespace is SharedNamespace.SHARED) != (namespace.value == "shared"):
+                if namespace.value == "shared":
+                    raise ValueError(f"shared claim cannot replace a backlog member: {claim_id}")
+                raise ValueError(f"tool claim cannot replace a shared claim: {namespace.value}/{claim_id}")
         replaced: set[ClaimRef] = set()
         for replacement in replacements:
             old = replacement.old

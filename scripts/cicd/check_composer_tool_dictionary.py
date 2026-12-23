@@ -17,12 +17,14 @@ from elspeth.web.composer.tool_dictionary.yaml_contracts import (
     Backlog,
     EntryDocument,
     ReviewedClaim,
+    SharedDocument,
     parse_backlog_text,
     parse_entry_text,
 )
 
 BACKLOG_PATH = "config/cicd/composer-tool-contract-backlog.yaml"
 CHECKER_PATH = "scripts/cicd/check_composer_tool_dictionary.py"
+SHARED_PATH = "config/cicd/composer-tool-contracts/shared.yaml"
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,6 +222,35 @@ def compare_named_base(
     return BaseComparison(named_ref, base_commit, merge_base, False, added, removed, discharged - (base_claims - old_members))
 
 
+def compare_shared_base(repo: Path, merge_base: str, current: SharedDocument) -> None:
+    """Hold the shared claims to the base. They speak for every tool, and no backlog names them.
+
+    A shared claim keeps its meaning. To correct or retire one, give the new rule its own name and let it name the
+    old claim that it replaces. No shared claim comes without such a predecessor.
+    """
+    raw = _base_blob(repo, merge_base, SHARED_PATH)
+    if raw is None:
+        return
+    try:
+        document = parse_entry_text(raw.decode("utf-8"), "shared")
+    except (UnicodeDecodeError, yaml.YAMLError, ValueError) as exc:
+        raise ValueError(f"base shared claim file unreadable: {exc}") from exc
+    before = {claim.id: claim for claim in document.claims}
+    after = {claim.id: claim for claim in current.claims}
+    changed = sorted(name for name in before.keys() & after.keys() if before[name] != after[name])
+    if changed:
+        raise ValueError(f"shared claim meaning changed: {changed}")
+    replaced: set[str] = set()
+    for name in sorted(after.keys() - before.keys()):
+        old = {replacement.old.claim_id for replacement in after[name].replaces}
+        if not old or not old <= before.keys() - after.keys():
+            raise ValueError(f"new shared claim must replace a removed one: {name}")
+        replaced |= old
+    lost = before.keys() - after.keys() - replaced
+    if lost:
+        raise ValueError(f"shared claims removed without a replacement: {sorted(lost)}")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dictionary-base", required=True)
@@ -240,7 +271,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         current_path = root / BACKLOG_PATH
         current = parse_backlog(current_path)
-        parse_shared(entries_dir / "shared.yaml")
+        shared = parse_shared(entries_dir / "shared.yaml")
         entries = tuple(parse_entry(path) for path in sorted(entries_dir.glob("*.yaml")) if path.name != "shared.yaml")
         # No entry holds a reviewed claim yet, so there is no proof to compute and every tool owes all its claims.
         assessments: tuple[FloorAssessment, ...] = ()
@@ -257,6 +288,7 @@ def main(argv: list[str] | None = None) -> int:
         comparison = compare_named_base(
             root, args.dictionary_base, current_path.read_bytes(), current_entries=entries, discharged=discharged
         )
+        compare_shared_base(root, comparison.merge_base, shared)
         page = (root / PAGE_PATH).read_text(encoding="utf-8")
         generated = with_block(page, render_block(records, verdicts))
         if args.write_page:
