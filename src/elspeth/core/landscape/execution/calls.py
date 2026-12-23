@@ -75,6 +75,7 @@ from elspeth.core.landscape.verification_reads import (
     get_verification_decisions_for_run,
     iter_verification_decisions_for_run,
 )
+from elspeth.core.payload_ledger.files import PayloadUnavailableError
 from elspeth.core.payload_ledger.member import for_claim
 from elspeth.core.payload_ledger.published import published_incarnation_on
 from elspeth.core.payload_ledger.runtime import RunPayloadPublication, RunPayloadStore
@@ -1869,6 +1870,9 @@ class CallAuditRepository:
             payload_bytes = self._payload_store.retrieve(row.request_ref)
         except PayloadNotFoundError:
             return CallDataResult(state=CallDataState.PURGED, data=None)
+        except PayloadUnavailableError:
+            # Storage did not answer for this file. That is no statement about the recorded bytes.
+            raise
         except (PayloadIntegrityError, PayloadLedgerError, OSError) as exc:
             raise AuditIntegrityError(f"Call request payload retrieval failed for call_id={call_id}") from exc
         try:
@@ -1920,6 +1924,8 @@ class CallAuditRepository:
             payload_bytes = self._payload_store.retrieve(row.response_ref)
         except PayloadNotFoundError:
             return CallDataResult(state=CallDataState.PURGED, data=None)
+        except PayloadUnavailableError:
+            raise
         except (PayloadIntegrityError, PayloadLedgerError) as e:
             raise AuditIntegrityError(f"Payload integrity check failed for call_id={call_id} (ref={row.response_ref}): {e}") from e
         except OSError as e:

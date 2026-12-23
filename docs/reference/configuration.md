@@ -3921,7 +3921,7 @@ payload_store:
 |-------|------|---------|-------------|
 | `backend` | string | `filesystem` | Storage backend |
 | `base_path` | path | `.elspeth/payloads` | Base path for filesystem backend |
-| `shared` | boolean | `false` | Set to `true` for a shared mount or if local visibility is uncertain. The CLI retries missing payload reads for a bounded interval and reports unresolved visibility as temporary. This setting grants no deletion authority. |
+| `shared` | boolean | `false` | Set to `true` for a shared mount or if local visibility is uncertain. ELSPETH looks again for a missing payload file for up to a second. A file that still does not show fails [the row that reads it](../runbooks/resume-failed-run.md#the-storage-has-not-shown-this-file-yet), not the run. This setting grants no deletion authority. |
 | `retention_days` | int | `90` | Positive whole days for explicit managed purge. Override with `--retention-days` for new work. |
 
 Set `payload_store.retention_days` to a positive YAML integer such as `90`.

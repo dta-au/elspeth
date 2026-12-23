@@ -305,6 +305,32 @@ the dry run reports `Resumable: yes`, use `elspeth resume` instead.
 
 ---
 
+### "The storage has not shown this file yet"
+
+On shared network storage (`payload_store.shared: true`), a file that one
+server wrote can become visible to another server late. ELSPETH looks again
+for up to a second. If the file still does not show, the step that reads it
+fails for that row only. The row follows the step's `on_error`, and the error
+names the file and, if the file was late when the row was recorded, the row
+field. The run continues with the other rows.
+
+Wait a few minutes, then run the affected rows again. A resume or a replay of
+the same run keeps the error of a row whose file was late when the row was
+recorded.
+
+- A `blob_rows` source checks its files before its first row. If one is not
+  visible, the run stops before any row. Start it again.
+- If a row names a late file that no step reads, the output contains the row
+  with its reference unchanged. This run then does not protect that file from
+  retention.
+- A late file that holds the run's own records, or that is late when another
+  worker or a resume takes over a recorded row, still stops the run. Resume the
+  run after a few minutes.
+- If the file never shows, check the mount. A file that is missing from local
+  storage, or that holds other bytes, still stops the run.
+
+---
+
 ### The database was slow or stuck
 
 A payload ledger step that meets a lock wait, a time limit or a lost

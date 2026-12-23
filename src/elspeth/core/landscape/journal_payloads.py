@@ -101,6 +101,8 @@ def prepare_field(
     """Read from the configured destination or consume its verified same-root bytes."""
     if ref is None:
         return None
+    from elspeth.core.payload_ledger.files import PayloadUnavailableError
+
     try:
         if supplied is not None:
             if type(supplied) is not bytes or sha256(supplied).hexdigest() != ref:
@@ -117,7 +119,7 @@ def prepare_field(
         return PreparedField(ref, _Failure("integrity", str(exc)))
     except PayloadNotFoundError as exc:
         return PreparedField(ref, _Failure("missing", str(exc)))
-    except OSError as exc:
+    except (OSError, PayloadUnavailableError) as exc:
         return PreparedField(ref, _Failure("io", str(exc)))
     except UnicodeDecodeError as exc:
         return PreparedField(ref, _Failure("decode", str(exc), (exc.encoding, exc.object, exc.start, exc.end, exc.reason)))

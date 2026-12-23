@@ -661,6 +661,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- On shared network storage, a file named in row data that shows late fails only
+  the row that reads it. Once the file shows, it can be read and stored normally.
 - `elspeth resume` writes each CSV, text and JSON Lines output in its configured
   mode and with its configured collision policy, so the files are those of an
   uninterrupted run.
