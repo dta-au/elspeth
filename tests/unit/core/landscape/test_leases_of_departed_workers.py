@@ -15,7 +15,7 @@ import pytest
 from sqlalchemy import delete, event, insert, select, update
 
 from elspeth.contracts import CallStatus, CallType
-from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.audit import NodeAttempt, TokenRef
 from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipLost, WorkerMembershipToken, mint_worker_id
 from elspeth.contracts.enums import NodeStateStatus, TerminalOutcome, TerminalPath
@@ -276,7 +276,7 @@ _WRITES: dict[str, Callable[[_Writer], object]] = {
         error_hash="0123456789abcdef",
     ),
     "node state begun": lambda w: w.setup.execution.begin_node_state(
-        w.claim.token_id, "normalize", 1, {"id": 1}, member_token=w.member, attempt=1
+        w.claim.token_id, "normalize", 1, {"id": 1}, member_token=w.member, attempt=NodeAttempt(number=1, claim_first=0)
     ),
     "node state completed": lambda w: w.setup.execution.complete_node_state(
         w.state_id,
@@ -380,7 +380,9 @@ def test_a_call_that_returns_after_the_stop_is_recorded_once_for_the_next_attemp
     assert scheduler.recover_expired_leases(coordination_token=second) == 1
     claim = scheduler.claim_ready(member_token=second.membership, lease_owner=second.worker_id, lease_seconds=30)
     assert claim is not None and claim.attempt == writer.claim.attempt + 1
-    state = setup.execution.begin_node_state(claim.token_id, "normalize", 1, {"id": 1}, member_token=second.membership, attempt=1)
+    state = setup.execution.begin_node_state(
+        claim.token_id, "normalize", 1, {"id": 1}, member_token=second.membership, attempt=NodeAttempt.begins_claim(1)
+    )
     successor = _Writer(setup, second.membership, claim, state.state_id)
 
     refusals = _refusals(setup.db)
