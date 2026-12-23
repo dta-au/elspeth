@@ -675,7 +675,7 @@ def _loop_coordinator(monkeypatch, runs, failures, *, live_ids=()):
     coordinator = RunRecoveryCoordinator(_Candidates(candidates), _LiveRuns(live_ids), None, landscape_url="sqlite://", create_tables=False)
     visited = []
 
-    async def recover_candidate(candidate):
+    async def recover_candidate(candidate, *, early):
         visited.append(candidate.id)
         if candidate.id in failures:
             raise failures[candidate.id]

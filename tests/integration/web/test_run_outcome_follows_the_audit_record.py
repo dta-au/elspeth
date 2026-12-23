@@ -174,6 +174,21 @@ async def _leave_the_run_running(run: _HeldRun) -> None:
     assert run.audit_status() == "running"
 
 
+async def _leave_the_run_to_driven_passes(run: _HeldRun, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """As above, with the seat lapsed; every later pass is the test's own, and early ones are only asked for.
+
+    The application's own early pass takes such a run too, whenever it comes after the seat has lapsed.
+    """
+    requests: list[str] = []
+    monkeypatch.setattr(run.app.state.execution_service._early_recovery_passes, "request", requests.append)
+    await _leave_the_run_running(run)
+    await run.until(lambda: not _lease_is_held(run))
+    await run.until(lambda: requests == [run.run_id])
+    requests.clear()
+    _let_the_seat_lapse(run)
+    return requests
+
+
 @pytest.mark.integration
 @_bounded
 async def test_a_run_the_audit_store_could_not_answer_for_is_continued_by_the_same_server(
@@ -373,10 +388,7 @@ async def test_a_continuation_whose_setup_always_fails_is_settled_once_after_the
 ) -> None:
     """Setup takes no engine seat, so only the pass's own count can end this; both records then say the same."""
     async with _started_run_whose_input_is_read(tmp_path, monkeypatch) as run:
-        await _leave_the_run_running(run)
-        await run.until(lambda: not _lease_is_held(run))
-        _let_the_seat_lapse(run)
-        requests = _early_requests(run, monkeypatch)
+        requests = await _leave_the_run_to_driven_passes(run, monkeypatch)
         setup = _SetupThatFails(monkeypatch, times=None)
         coordinator = _coordinator(run)
 
@@ -410,13 +422,8 @@ async def test_an_audit_store_held_for_more_passes_than_the_limit_does_not_use_u
 ) -> None:
     """A held write lock still lets a pass read the run and hand it over; only the takeover finds the lock."""
     async with _started_run_whose_input_is_read(tmp_path, monkeypatch) as run:
-        await _leave_the_run_running(run)
-        await run.until(lambda: not _lease_is_held(run))
-        _let_the_seat_lapse(run)
+        await _leave_the_run_to_driven_passes(run, monkeypatch)
         execution = run.app.state.execution_service
-        # The passes are driven here; the application's own early pass is only asked for.
-        requests: list[str] = []
-        monkeypatch.setattr(execution._early_recovery_passes, "request", requests.append)
         coordinator = _coordinator(run)
         refused: list[str] = []
 
@@ -445,9 +452,7 @@ async def test_an_audit_store_held_for_more_passes_than_the_limit_does_not_use_u
 @_bounded
 async def test_a_continuation_whose_setup_fails_once_goes_on_and_completes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     async with _started_run_whose_input_is_read(tmp_path, monkeypatch) as run:
-        await _leave_the_run_running(run)
-        await run.until(lambda: not _lease_is_held(run))
-        _let_the_seat_lapse(run)
+        await _leave_the_run_to_driven_passes(run, monkeypatch)
         setup = _SetupThatFails(monkeypatch, times=1)
         coordinator = _coordinator(run)
 
@@ -470,9 +475,7 @@ async def test_a_continuation_that_fails_before_it_opens_the_audit_store_leaves_
 ) -> None:
     """The run has an audit record whether or not this worker had come to open it."""
     async with _started_run_whose_input_is_read(tmp_path, monkeypatch) as run:
-        await _leave_the_run_running(run)
-        await run.until(lambda: not _lease_is_held(run))
-        _let_the_seat_lapse(run)
+        await _leave_the_run_to_driven_passes(run, monkeypatch)
         opened = service_module.open_landscape_db
         refused: list[str] = []
 
@@ -557,16 +560,10 @@ async def test_only_a_run_that_does_not_advance_ends_at_the_ceiling(
     ceiling = 4
     monkeypatch.setattr(recovery, "RESUME_LEADER_EPOCH_CEILING", ceiling)
     async with _started_run_whose_input_is_read(tmp_path, monkeypatch) as run:
-        await _leave_the_run_running(run)
-        await run.until(lambda: not _lease_is_held(run))
-        _let_the_seat_lapse(run)
+        requests = await _leave_the_run_to_driven_passes(run, monkeypatch)
         # The rows the first worker processed are the run's only advance: inside the last four leaderships, or before them.
         _date_the_first_leadership(run, seconds=-60 if advances else 60)
         resumed = _continuations_cut_off(run, monkeypatch, times=ceiling - 1 if advances else None)
-        # The passes are driven here, so the application's own early pass is only asked for, not made.
-        early = run.app.state.execution_service._early_recovery_passes
-        requests: list[str] = []
-        monkeypatch.setattr(early, "request", requests.append)
         coordinator = _coordinator(run)
         for _ in range(_PASSES):
             await coordinator.recover()
