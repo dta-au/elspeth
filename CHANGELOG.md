@@ -583,6 +583,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   locks and the checks of each row do not change.
   It syncs every payload file, and each payload directory once for the whole
   write, before the ledger records any of the payloads.
+- A transform that changes the fields of its rows records each output
+  contract once for each worker, not with every row.
 - A running pipeline registers each payload in the same transaction as the
   row or record that refers to it. On the pinned linear workload a row costs
   142 statements and 15 commits on SQLite and 107 and 15 on PostgreSQL; on
