@@ -330,6 +330,32 @@ def test_a_write_behind_refused_rows_only_is_planned_again(
 
 
 @pytest.mark.parametrize("found", ["name\nother\n", None], ids=["other_rows", "gone"])
+@pytest.mark.parametrize("cut", [SinkEffectExecutionSeam.AFTER_PLAN_CAS, SinkEffectExecutionSeam.BEFORE_EFFECT], ids=str)
+def test_a_write_behind_one_that_found_its_own_bytes_is_planned_again(
+    setup: RecorderSetup, tmp_path: Path, cut: SinkEffectExecutionSeam, found: str | None
+) -> None:
+    """This run never wrote the file it found, so it replaces another one too, with the rows of both writes."""
+    target, output = tmp_path / "out.csv", _csv(tmp_path, "write")
+    # Byte for byte what the first write would write.
+    target.write_bytes(b"name\r\nann\r\n")
+    first = _request(setup, output.sink.name, output.row, replacing_target=True)
+    effect = _execute(setup, output, first).effect
+    (member,) = setup.factory.execution.sink_effects.get_members(effect.effect_id)
+    (artifact,) = setup.factory.execution.get_artifacts(setup.run_id)
+    assert (effect.state, member.prepared_disposition, artifact.publication_performed) == (SinkEffectState.FINALIZED, "accepted", False)
+    later = _request(setup, output.sink.name, {"name": "bob"}, replacing_target=True, after=first)
+    with pytest.raises(SinkEffectInjectedFault):
+        _execute(setup, output, later, cut=cut)
+    target.unlink()
+    if found is not None:
+        target.write_text(found, encoding="utf-8")
+
+    for _ in range(2):
+        assert _execute(setup, output, later).effect.state is SinkEffectState.FINALIZED
+        assert target.read_text(encoding="utf-8").split() == ["name", "ann", "bob"]
+
+
+@pytest.mark.parametrize("found", ["name\nother\n", None], ids=["other_rows", "gone"])
 @pytest.mark.parametrize("asked", ["coordinator", "repository"])
 @pytest.mark.parametrize(
     "earlier",
