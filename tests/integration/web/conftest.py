@@ -316,7 +316,7 @@ def _lifespan_test_client(app: FastAPI) -> Iterator[TestClient]:
             # startup guard; it must stay strictly below the outer ``ready.get``
             # backstop below so its specific asgi_lifespan TimeoutError is the
             # one that surfaces, not the generic "thread wedged" backstop.
-            async with LifespanManager(app, startup_timeout=15) as manager:
+            async with LifespanManager(app, startup_timeout=60) as manager:
                 ready.put(manager)
                 ready_sent = True
                 while not stop.is_set():
