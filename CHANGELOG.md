@@ -50,6 +50,14 @@ or an image.
   `<session_id>.events.recovered.jsonl`. Alert on the code if you relied on
   the server stopping. Damage that the server cannot tie to one session, or
   cannot record, still stops it. See the [lifecycle guide](docs/guides/composer-mcp-lifecycle.md#tool-call-records).
+- **Send the sign-in cookies with `POST /api/auth/sso/complete`.** A single
+  sign-on sign-in completes in the browser that started it, and an API
+  client completes it from that browser session,
+  [with its cookies](docs/reference/remote-desktop-api/0.8.21.md#complete-single-sign-on-in-the-browser-that-started-it).
+- **Sign in after verifying an email address.** With
+  `registration_mode: email_verified`, `POST /api/auth/verify-email` answers
+  [a status](docs/reference/remote-desktop-api/0.8.21.md#sign-in-after-an-email-address-is-verified),
+  and the person signs in with their password.
 - **Supply deployment values for connection options.** Saved pipelines with
   unfilled example values fail validation, including the marked table name
   in the database sink example. Replace them before starting a run. Finish
@@ -712,6 +720,10 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - Loading the page or signing in while the server is briefly away no longer signs you out. The page says that the server
   could not be reached and offers "Try again" and "Sign out". Only a sign-in that the server rejects is removed.
 - When you sign out and the server cannot confirm it, the sign-in page now says so until you next sign in.
+- A page acts with the account it shows. A page takes the browser's latest sign-in when it loads and keeps it, also when
+  you sign in to another account in a second tab. Signing out ends the sign-in of that page, and of the other tabs that
+  opened with it. A tab whose sign-in has ended returns to the sign-in page at its next request. If the browser still
+  holds another account's sign-in after you sign out, the sign-in page names that account and offers to sign it out too.
 - When the audit database, sessions database, rate-limit store or local account store fails to start, ELSPETH now closes the database connections and files it had opened before reporting the original error.
 - Switching chat sessions opens the new transcript at the right place: an empty one at the top and a loaded one at its latest message, reached without an animated scroll. The jump-to-latest button no longer stays visible or flashes after a switch or when the transcript is cleared.
 - Composer: validation repair guidance now describes each fix as an edit to the pipeline proposal, names only tools the planner can use, and states the conditions a repair must meet, so following it no longer leads to a further refusal in the covered cases. A connection named like a pipeline output is now repaired by renaming both its producer and its readers, and a pipeline cycle has its own repair naming the routes that can close it. A step's suggested destinations no longer include its own input. The shared fork-branch message names two barriers and counts the rest.

@@ -97,7 +97,9 @@ export ELSPETH_KEYVAULT_ALLOWED_VAULT_URLS="https://elspeth-prod-vault.vault.azu
 Controls local Composer registration. `open` creates active local users
 immediately, `email_verified` creates pending users and writes one-use
 verification links to `data/email-verifications.jsonl`, and `closed` disables
-self-registration.
+self-registration. A verification link verifies the address. The user then signs
+in with their password, and the account waits for an administrator from that
+first sign-in on.
 
 Non-local `email_verified` deployments must also set
 `ELSPETH_WEB__PUBLIC_BASE_URL` to a public origin, for example

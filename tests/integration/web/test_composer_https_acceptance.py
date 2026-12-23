@@ -924,6 +924,7 @@ window.custodyAcceptance = {
   async boot(token, sid) {
     sessionId = sid;
     localStorage.setItem('auth_token', token);
+    useAuthStore.setState({ token });
     const user = await api.fetchCurrentUser({ logoutOnUnauthorized: false });
     const config = await api.fetchAuthConfig();
     if (user.user_id !== scope.principalId || config.provider !== scope.authProvider) throw new Error('Authenticated custody scope mismatch');
