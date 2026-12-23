@@ -326,7 +326,9 @@ class UsePin:
         _validate_id(self.owner_id, 128)
         _check_time(self.issued_at)
         _check_time(self.expires_at)
-        if not isinstance(self.holder, HolderKey) or not timedelta(0) < self.expires_at - self.issued_at <= _MAX_DURATION:
+        # The interval of an issuance is bounded where it is issued. A recorded
+        # end can lie later, because its owner's progress moves it.
+        if not isinstance(self.holder, HolderKey) or self.expires_at <= self.issued_at:
             raise PayloadPinError("Invalid pin holder or duration")
         _check_members(self.members)
         # Immutable members let each page check the full header without

@@ -42,6 +42,7 @@ _OPERATIONS: dict[str, tuple[str, ...]] = {
     "attempts.reap_on": (),
     "attempts.retire_holder_attempts_on": ("attempts.end_attempt_protection_on", "protection.refresh_hints_on"),
     "attempts.seal_on": ("transitions.transition_digest",),
+    "authority.renew_staging_on": (),
     "authority.reserve_holder_on": (),
     "authority.retire_staging_on": ("attempts.retire_holder_attempts_on",),
     "closure._add_member": (),
@@ -119,6 +120,7 @@ _OPERATIONS: dict[str, tuple[str, ...]] = {
     "pins._close": (),
     "pins._issue": (),
     "pins._release": (),
+    "pins._renew_live_pin": (),
     "pins.accept_import_on": (),
     "pins.activate_share_on": ("publication.publish_on",),
     "pins.close_grant_on": ("pins._close",),
@@ -155,7 +157,8 @@ _OPERATIONS: dict[str, tuple[str, ...]] = {
 # check the resolved imports and transferred connection separately.
 _OWNERS: dict[str, tuple[str, tuple[str, ...]]] = {
     "arbitration._window": ("97c23850c0a8d4a9e0eb3b0b", ("arbitration._reserve_on", "arbitration._clear_on")),
-    "cleanup.expire_staging": ("55f77bf0f3cf9c73555ba74a", ("authority.retire_staging_on",)),
+    "cleanup.expire_source_pins": ("ad1d126abf064746a7cf7d3c", ("pins.expire_pin_on",)),
+    "cleanup.expire_staging": ("9e0d1d8ae3c3131daa600637", ("authority.retire_staging_on",)),
     "cleanup.reap_invalidated": ("ed4471ed8f49b685390c8a20", ("attempts.reap_on",)),
     "effects.PayloadIssuer.__init__": ("059e0363736498e932c3a3d4", ("issuance.open_epoch_on",)),
     "effects.PayloadIssuer._record": ("fdba5814d3c6cc3364e5fb40", ("issuance.issue_on", "issuance.retry_on")),
@@ -190,11 +193,14 @@ _OWNERS: dict[str, tuple[str, tuple[str, ...]]] = {
     # Staged attempts that must gain their claims before the owner publishes them register alone, under their own
     # authority, as one bounded repeat: the phase form of the store's three, proven by ``_phase_owner``.
     "inline._settle": ("9a67fb2bedfe17f0df1db887", ("inline._register_on",)),
-    "inheritance.prepare_source_pin": ("1092cdd822720b50a3311e05", ("pins.issue_source_pin_on",)),
+    "inheritance.prepare_source_pin": (
+        "bcb5867a0899e6cf857b1986",
+        ("authority.renew_staging_on", "pins.issue_source_pin_on", "authority.renew_staging_on"),
+    ),
     "inheritance.release_source_pin": ("71c2f8a032dcbc825c58162f", ("pins.release_pin_on",)),
     "rejections.record_rejection": ("0ee2b45127dec52b2c55adbc", ("discrepancy._insert_event_on",)),
     "rejections.record_refused_references": ("8c415467ec958ea019de8277", ("discrepancy._insert_event_on",)),
-    "runtime.RunPayloadContext.retire_staging": ("0ada05fdbae1317741619f27", ("authority.retire_staging_on",)),
+    "runtime.RunPayloadContext.retire_staging": ("f0a2cb9cea251ea7d5bfe321", ("authority.retire_staging_on",)),
     "runtime.RunPayloadContext.stage": ("919038bfcf5e8aaaa0d8e68a", ("authority.reserve_holder_on",)),
     # The three phases of an acquisition are bounded repeats. Each hands a local
     # body to ``durable_phase``, which opens the durable transaction itself;
@@ -231,8 +237,8 @@ _PAGED = {
     "closure.finish_closure_on": "ccfbb3e91abc02af51d4cdbb",
     "issuance.close_epoch_on": "66be4e91744f59b8a6c6644e",
     "issuance.return_page_on": "7169c28a9513ab2fa0f4651f",
-    "pins._issue": "c989bf818f25ed6d05d74358",
-    "pins._release": "97216101c3ff263ccf7cc17e",
+    "pins._issue": "bdaa788d2c55d9d32d42cb52",
+    "pins._release": "7fdbd06ca4e868ea7dfa1e10",
     "protection.refresh_hints_on": "24089a9a929765e013b25f78",
     "publication._connect_on": "f534e01f8fab85627db10a5c",
     "publication._publish_on": "48161542648b733404bb16d4",
@@ -254,7 +260,7 @@ _UNCALLED = {
 # Higher-order factories, before-binding callbacks, and authorization on
 # the existing business transaction are part of the same decision.
 _CALLBACKS = {
-    "admission.admit_run_on": "961f26b42e0a8782f04ebabd",
+    "admission.admit_run_on": "4010d989a37458c2f21f73f3",
     _BRIDGE: "3e6a7a81871020f6090a048b",
     # Seal pages use the digest and incarnation of each locked acquisition.
     "attempts._coverage_on": "b7e45f2e29d61ba9851ef8cc",
@@ -265,7 +271,7 @@ _CALLBACKS = {
     "cleanup._expired": "3191dc2139f53d3cf797771d",
     "cleanup._unadmitted": "7cc978f8641a701502c9ea38",
     "cleanup._limit": "2b53083e3694407092d52fc0",
-    "cleanup._Stage.identity": "20fe1684ec6e5d61cc3db08c",
+    "cleanup._Stage.identity": "6a23433aa5159df1edf50787",
     "cleanup._Stage.lock_on": "44b7f5597191660a68500f36",
     "cleanup._Stage.confirmed_on": "7059d61ffb625fd3501d5c84",
     "executor._Batch._confirm_transfer": "9cd7938ccee8705f67a6ea62",
@@ -284,7 +290,21 @@ _CALLBACKS = {
     # A page is split only so that one read names a bounded number of payloads.
     "runtime._read_pages": "056a0d2d57f8c94f718960de",
     "runtime._decide_page_on": "e2dc8e9a96e36eb96a7d0251",
-    "store.LedgerStore._authorize": "adfd265cd7667569f98ec172",
+}
+
+# These checks also renew what they have just proven, in the transaction of
+# their caller. A renewal only moves the stored end of a live pin or staging
+# reservation later, which the schema enforces, so it grants no new route to
+# a write. Bind the complete check, with every renewal in it. The staging
+# context and its store, which open those transactions, are pinned as a whole
+# among the callback sources of the finalization gate.
+_RENEWALS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "admission._check_manifest": ("dccf0dfcb3f6c7dc14736b09", ("authority.renew_staging_on", "authority.renew_staging_on")),
+    "inheritance._members_on": ("17fc61d22e590af328e9c38e", ("authority.renew_staging_on",)),
+    "pins._require_share_use": ("19ac37fa1ed6aa1a09a6de07", ("pins._renew_live_pin",)),
+    "pins.require_source_pin_on": ("9638140ac4a71552cb8c8c3f", ("pins._renew_live_pin",)),
+    "pins.require_source_pin_page_on": ("79317616bcbc2a7f98a51088", ("pins._renew_live_pin",)),
+    "store.LedgerStore._authorize": ("b79811842d6b285cc1713fe9", ("authority.renew_staging_on",)),
 }
 
 # Business callers remain subject to the Landscape gate. A method of the
@@ -363,9 +383,9 @@ _RELAYS = {
 }
 _EXTERNAL = _FORWARD | _FENCED | _ESTABLISHMENT
 _CALLS = _OPERATIONS | {name: calls for name, (_, calls) in _OWNERS.items()}
-_ROUTES = _CALLS | _EXTERNAL
-_SHAPES = _PAGED | _UNCALLED | _CALLBACKS | {name: digest for name, (digest, _) in _OWNERS.items()}
-_REVIEWED = _CALLS.keys() | _CALLBACKS.keys()
+_ROUTES = _CALLS | {name: calls for name, (_, calls) in _RENEWALS.items()} | _EXTERNAL
+_SHAPES = _PAGED | _UNCALLED | _CALLBACKS | {name: digest for name, (digest, _) in (_OWNERS | _RENEWALS).items()}
+_REVIEWED = _CALLS.keys() | _CALLBACKS.keys() | _RENEWALS.keys()
 _REFERENCES = {_PREFIX + symbol: symbol for symbol in _OPERATIONS}
 _TERMINALS = {name.rsplit(".", 1)[-1] for name in _OPERATIONS} | _BRIDGE_METHODS
 _FACTORIES = {
@@ -521,7 +541,7 @@ def _within_owner(symbol: str, function: _Function, call: ast.Call, resolver: fe
                 else contexts[0].fence in fence._FENCE_QUALIFIED_BY_SCOPE[fence._verb_authority_scope(resolver.unit.path, function.name)]
             )
         )
-    if symbol in _FORWARD or symbol in _OPERATIONS:
+    if symbol in _FORWARD or symbol in _OPERATIONS or symbol in _RENEWALS:
         return True
     if _phase_owner(call, resolver) is function:
         # Only an acquisition of the store and the registration of a staged attempt repeat their phases.
@@ -570,8 +590,8 @@ def _shape_issue(symbol: str, fn: _Function, resolver: fence._Resolver, calls: l
             return problem
     if symbol in _OPERATIONS and (problem := _operation_problem(symbol, fn, resolver)):
         return problem
-    if symbol in _FORWARD and not _connection_parameter(fn, resolver):
-        return "business relay requires a fixed Connection parameter"
+    if (symbol in _FORWARD or symbol in _RENEWALS) and not _connection_parameter(fn, resolver):
+        return "a relay requires a fixed Connection parameter"
     for call, _ in calls:
         if fence._lexical_scope(call) is not fn and _phase_owner(call, resolver) is not fn:
             return f"unproven direct connection argument at {call.lineno}"

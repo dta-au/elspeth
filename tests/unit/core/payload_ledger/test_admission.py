@@ -33,6 +33,7 @@ from elspeth.core.landscape.schema import (
     PayloadHolderState,
     payload_attempts_table,
     payload_holders_table,
+    payload_pins_table,
     run_coordination_table,
     run_start_admissions_table,
     run_workers_table,
@@ -375,7 +376,10 @@ class AdmissionCases:
         ):
             _header(conn, result, permit=None, replay_from_run_id="origin")
             _seat(conn, coordinator)
-            patch.setattr(admission_module, "read_landscape_decision_time", lambda _: pin.expires_at)
+            # The checks renew the pin once more before the decision. Its stored end is the one that counts.
+            stored = select(payload_pins_table.c.expires_at).where(payload_pins_table.c.pin_id == pin.pin_id)
+            assert _utc(conn.execute(stored).scalar_one()) > pin.expires_at
+            patch.setattr(admission_module, "read_landscape_decision_time", lambda c: _utc(c.execute(stored).scalar_one()))
         with ledger_db.write_connection() as conn, admit_run_on(conn, run_id=_RUN, admission=target, permit=None) as result:
             assert not result.existing
             _header(conn, result, permit=None, replay_from_run_id="origin")
@@ -395,13 +399,12 @@ class AdmissionCases:
         request = _reserve(ledger_db, tmp_path, permit=_PERMIT)
         coordinator = RunCoordinationRepository(ledger_db.engine)
         with ledger_db.write_connection() as conn:
-            deadline = _utc(conn.execute(select(payload_holders_table.c.reserved_until)).scalar_one())
             sampled: list[datetime] = []
 
             def expired(connection: Connection) -> datetime:
                 assert connection is conn
-                sampled.append(deadline)
-                return deadline
+                sampled.append(_utc(conn.execute(select(payload_holders_table.c.expires_at)).scalar_one()))
+                return sampled[-1]
 
             with pytest.raises(PayloadAdmissionError), admit_run_on(conn, run_id=_RUN, admission=request, permit=_PERMIT) as result:
                 inserted = replace(result, admission_hash="0" * 64) if failure == "wrong-hash" else result
@@ -417,7 +420,7 @@ class AdmissionCases:
                 if failure == "caller":
                     raise PayloadAdmissionError("repository refused evidence")
             assert not conn.in_transaction()
-            assert sampled == ([deadline] if failure == "expired" else [])
+            assert len(sampled) == (failure == "expired")
         with ledger_db.engine.connect() as observer:
             for table in (runs_table, run_start_admissions_table, run_coordination_table, run_workers_table, payload_attempts_table):
                 assert observer.execute(select(table)).all() == []

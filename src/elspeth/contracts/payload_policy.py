@@ -101,6 +101,10 @@ _LIMITS = ArbitrationLimits(
 _REOPEN = ReopenPolicy(shared=False, max_reopens=8, retry_seconds=0, budget_seconds=1)
 
 
+# Members that a check of a whole manifest reads at a time.
+_MANIFEST_PAGE = 100
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class RunPayloadPolicy:
     """Bound each operation independently within a DB-timed staging lease."""
@@ -132,8 +136,9 @@ class RunPayloadPolicy:
         ):
             raise PayloadLedgerError("Expected explicit positive payload runtime limits")
 
-    def deadline(self) -> float:
-        return monotonic() + self.operation_seconds
+    def deadline(self, *, members: int = 0) -> float:
+        """The end of one operation. One that reads a whole manifest has the time of an operation for each page of it."""
+        return monotonic() + self.operation_seconds * max(1, -(-members // _MANIFEST_PAGE))
 
     @classmethod
     def for_storage(cls, *, shared: bool) -> RunPayloadPolicy:

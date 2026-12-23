@@ -236,7 +236,7 @@ def test_expiry_is_sampled_after_waiting_for_the_holder_and_namespace(
             blocked = worker.submit(promote)
             assert waiting.wait(20)
             assert not locked
-        with pytest.raises(PayloadAuthorityError, match="expired"):
+        with pytest.raises(PayloadAuthorityError, match="made no progress for"):
             blocked.result()
     assert samples == [("payload_holders", "payload_namespaces")]
     with ledger_db.engine.connect() as reader:

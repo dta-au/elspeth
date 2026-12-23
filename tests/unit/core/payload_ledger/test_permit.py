@@ -5,10 +5,11 @@ from dataclasses import replace
 from datetime import timedelta
 from hashlib import sha256
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import Row, select
 
 from elspeth.contracts.coordination import mint_worker_id
 from elspeth.contracts.enums import RunStatus
@@ -81,6 +82,10 @@ def _pending(db: LandscapeDB, context: RunPayloadContext) -> str:
     return claim.attempt_id
 
 
+def _but_for_the_end(row: Row[Any]) -> dict[str, object]:
+    return {name: value for name, value in row._mapping.items() if name != "expires_at"}
+
+
 class PermitCases:
     def test_a_promoted_holder_without_its_header_publication_cannot_be_rehydrated(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         admission = _stage(ledger_db, tmp_path).admission
@@ -118,7 +123,10 @@ class PermitCases:
         restored = web.stage_for_permit(ledger_db, root=root, permit=_PERMIT, policy=second)
         assert restored.store._policy is second and restored.admission == context.admission
         with ledger_db.read_only_connection() as conn:
-            assert conn.execute(select(holders)).one() == row
+            renewed = conn.execute(select(holders)).one()
+        # Recovery is progress. It starts the period of the first policy again, never the longer one of the second.
+        assert _but_for_the_end(renewed) == _but_for_the_end(row)
+        assert row.expires_at <= renewed.expires_at < row.created_at + second.staging_duration
         _begin(restored)
         prepared = web.stage_for_permit(ledger_db, root=root, permit=_PERMIT, policy=second)
         assert prepared.store._policy is second
@@ -137,7 +145,10 @@ class PermitCases:
         assert context.admission.staging.reservation_id == original.reservation_id
         context.store.store_as(_BODY, field_name=_FIRST.field_name, critical=True)
         with monkeypatch.context() as patch:
-            patch.setattr(authority, "read_landscape_decision_time", lambda conn: authority._utc(original.reserved_until))
+            with ledger_db.read_only_connection() as conn:
+                end = authority._utc(conn.execute(select(holders.c.expires_at)).scalar_one())
+            assert end >= authority._utc(original.reserved_until)
+            patch.setattr(authority, "read_landscape_decision_time", lambda conn: end)
             with pytest.raises(PayloadAuthorityError):
                 _stage(ledger_db, tmp_path, _FIRST)
             assert _cancel(ledger_db, tmp_path).staging == context.admission.staging
@@ -211,7 +222,8 @@ class PermitCases:
         recovered.store.store_as(b"third", field_name=_OTHER.field_name, critical=True)
         assert len(recovered.admission.sealed) == 2
         with ledger_db.read_only_connection() as conn:
-            assert conn.execute(select(holders)).one() == before
+            after = conn.execute(select(holders)).one()
+            assert _but_for_the_end(after) == _but_for_the_end(before) and after.expires_at >= before.expires_at
             assert len(conn.execute(select(attempts)).all()) == 2
             assert conn.scalar(select(runs.c.run_id)) is None
 

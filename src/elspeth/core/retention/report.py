@@ -73,7 +73,9 @@ def purge_summary(root_id: str, result: PurgePass) -> tuple[tuple[str, ...], str
             f"more work {'yes' if batch.more else 'no'}, stop or deadline {'yes' if batch.stopped else 'no'}."
         )
         _report_batch_details(lines, batch)
-        lines.append(f"Expired stages {batch.expired_stages}, reaped attempts {batch.reaped_attempts}.")
+        lines.append(
+            f"Expired stages {batch.expired_stages}, reaped attempts {batch.reaped_attempts}, expired source pins {batch.expired_source_pins}."
+        )
     members = result.pending_members
     for member in _details(lines, members, "pending members"):
         lines.append(f"Pending member {_member(member)}.")

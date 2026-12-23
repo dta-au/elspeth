@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from itertools import batched
 
 from sqlalchemy import Connection, event, select
 from sqlalchemy.engine import RootTransaction
@@ -40,8 +41,8 @@ from elspeth.core.landscape.schema import run_coordination_table as seats
 from elspeth.core.landscape.schema import run_start_admissions_table as permits
 from elspeth.core.landscape.schema import run_workers_table as workers
 from elspeth.core.landscape.schema import runs_table as runs
-from elspeth.core.payload_ledger.attempts import require_seal_on
-from elspeth.core.payload_ledger.authority import lock_run_admission_on, require_authority_on, retire_staging_on
+from elspeth.core.payload_ledger.attempts import require_seals_on
+from elspeth.core.payload_ledger.authority import lock_run_admission_on, renew_staging_on, require_authority_on, retire_staging_on
 from elspeth.core.payload_ledger.binding import recheck_payload_binding
 
 _SCOPE = "elspeth_run_payload_admission"
@@ -182,8 +183,18 @@ def _check_header(
 
 
 def _check_manifest(conn: Connection, admission: RunPayloadAdmission) -> None:
-    """Every surviving staging attempt must be sealed and independently covered."""
+    """Every surviving staging attempt must be sealed and independently covered.
+
+    A large manifest takes long, and each page of it is progress, so the
+    reservation and the source pin are renewed with each.
+    """
     stage = admission.staging
+    renew_staging_on(conn, admission.binding, stage)
+    pin = admission.source_pin
+    if pin is not None:
+        from elspeth.core.payload_ledger.pins import require_source_pin_on, require_source_pin_page_on
+
+        require_source_pin_on(conn, admission.binding, pin, owner_id=stage.reservation_id)
     keys = {s.attempt_id for s in admission.sealed}
     a = attempts.c
     identity = (
@@ -199,13 +210,11 @@ def _check_manifest(conn: Connection, admission: RunPayloadAdmission) -> None:
             keys.remove(row.attempt_id)
     if keys:
         raise PayloadAdmissionError("Missing staged RUN attempt")
-    for seal in admission.sealed:
-        require_seal_on(conn, admission.binding, seal)
-    pin = admission.source_pin
-    if pin is not None:
-        from elspeth.core.payload_ledger.pins import require_source_pin_on
-
-        require_source_pin_on(conn, admission.binding, pin, owner_id=stage.reservation_id)
+    for page in batched(admission.sealed, 100, strict=False):
+        require_seals_on(conn, admission.binding, stage, page)
+        renew_staging_on(conn, admission.binding, stage)
+        if pin is not None:
+            require_source_pin_page_on(conn, admission.binding, pin, owner_id=stage.reservation_id, page=pin.members[:1])
     if admission.sealed or pin is not None:
         acquired = acquisitions.c
         borrowed = (
@@ -225,8 +234,11 @@ def _promote(conn: Connection, admission: RunPayloadAdmission) -> None:
     # A digest lock, publication or leader registration may have outlasted the
     # initial check. Sample after those operations for the deciding CAS.
     now = read_landscape_decision_time(conn)
-    if admission.source_pin is not None and admission.source_pin.expires_at <= now:
-        raise PayloadAdmissionError("Source pin expired before promotion")
+    if admission.source_pin is not None:
+        from elspeth.core.payload_ledger.pins import source_pin_live_on
+
+        if not source_pin_live_on(conn, admission.source_pin, now=now):
+            raise PayloadAdmissionError("Source pin expired before promotion")
     h = holders.c
     changed = conn.execute(
         holders.update()
@@ -304,7 +316,6 @@ def admit_run_on(
             if row.state != PayloadHolderState.STAGING:
                 raise PayloadAdmissionError("Expected a current staging reservation")
             if admission.mode is PayloadRunMode.RUNNABLE:
-                require_authority_on(conn, admission.binding, stage)
                 _check_manifest(conn, admission)
         elif admission.mode is PayloadRunMode.CANCELLED:
             if row.state != PayloadHolderState.RETIRED or row.retirement_id != admission.cancellation_id:

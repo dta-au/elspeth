@@ -7,7 +7,7 @@ scanning every past operation that reported the same directed link.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from itertools import batched
@@ -54,6 +54,8 @@ from elspeth.core.payload_ledger.binding import recheck_payload_binding
 
 _PAGE = 100
 PUBLICATION_RECEIPT_PAGE_SIZE = 100
+# Rows of recorded evidence that one statement compares.
+_COMPARED_ROWS = 1000
 # Even when the driver's default is higher, an individual SQLite connection
 # can have the traditional 999-variable limit. Each obligation binds all columns.
 _OBLIGATION_BATCH = min(_PAGE, 999 // len(obligations.c))
@@ -373,6 +375,33 @@ def _same_rows(
     return len(observed) == len(expected) and {frozenset(r.items()) for r in observed} == {frozenset(r.items()) for r in expected}
 
 
+def _digest_ranges[T: (_ObligationRow, _AssociationRow)](expected: list[T]) -> Iterator[tuple[str | None, str | None, list[T]]]:
+    """Split expected rows into adjacent digest ranges, so that no statement grows with the publication.
+
+    A range is open at its start and closed at its end. The first has no
+    start and the last no end, so an unexpected row falls into one of them.
+    All rows of one digest stay together.
+    """
+    if len(expected) <= _COMPARED_ROWS:
+        yield None, None, expected
+        return
+    ordered = sorted(expected, key=lambda row: row["sha256"])
+    start, after = 0, None
+    while start < len(ordered):
+        end = min(start + _COMPARED_ROWS, len(ordered))
+        while end < len(ordered) and ordered[end]["sha256"] == ordered[end - 1]["sha256"]:
+            end += 1
+        last = ordered[end - 1]["sha256"]
+        yield after, last if end < len(ordered) else None, ordered[start:end]
+        start, after = end, last
+
+
+def _within(digest: ColumnElement[str], after: str | None, last: str | None) -> tuple[ColumnElement[bool], ...]:
+    return tuple(
+        bound for bound in (None if after is None else digest > after, None if last is None else digest <= last) if bound is not None
+    )
+
+
 def _same_header(row: RowMapping | None, receipt: PublicationReceipt) -> bool:
     return (
         row is not None
@@ -530,22 +559,16 @@ def matches_publication_page_on(conn: Connection, receipts: tuple[PublicationRec
         [rows.declaration for rows in projected],
     ):
         return False
-    members = [member for rows in projected for member in rows.members]
-    if not _same_rows(
-        conn.execute(select(obligations).where(obligations.c.publication_id.in_(keys)).limit(len(members) + 1)).mappings().all(),
-        members,
-    ):
-        return False
-    if (
-        members
-        and conn.scalar(select(obligations.c.sha256).where(obligations.c.publication_id.in_(keys), ~_matching_claim()).limit(1)) is not None
-    ):
-        return False
-    fields = [field for rows in projected for field in rows.fields]
-    if not _same_rows(
-        conn.execute(select(columns).where(columns.c.publication_id.in_(keys)).limit(len(fields) + 1)).mappings().all(), fields
-    ):
-        return False
+    for after, last, members in _digest_ranges([member for rows in projected for member in rows.members]):
+        held = (obligations.c.publication_id.in_(keys), *_within(obligations.c.sha256, after, last))
+        if not _same_rows(conn.execute(select(obligations).where(*held).limit(len(members) + 1)).mappings().all(), members):
+            return False
+        if members and conn.scalar(select(obligations.c.sha256).where(*held, ~_matching_claim()).limit(1)) is not None:
+            return False
+    for after, last, fields in _digest_ranges([field for rows in projected for field in rows.fields]):
+        named = (columns.c.publication_id.in_(keys), *_within(columns.c.sha256, after, last))
+        if not _same_rows(conn.execute(select(columns).where(*named).limit(len(fields) + 1)).mappings().all(), fields):
+            return False
     links = [link for rows in projected for link in rows.links]
     if not _same_rows(conn.execute(select(edges).where(edges.c.publication_id.in_(keys)).limit(len(links) + 1)).mappings().all(), links):
         return False

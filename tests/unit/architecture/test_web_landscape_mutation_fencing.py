@@ -11742,12 +11742,12 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/core/payload_ledger/runtime.py",
             "RunPayloadStore",
-            "793b93149316d250c01fdcb89c41832f2103e5345601b7c38dda8150d30b4bcb",
+            "a981acacb45f81ec87eda94d26ea715956c7608665b6c4ef7004a3df52410c20",
         ),
         (
             "src/elspeth/core/payload_ledger/runtime.py",
             "RunPayloadContext",
-            "8693bb290495f3793894b61d5f7f9018e1f811930deb801402d14d3e323a637e",
+            "1cc76819451a386e48ebc42f148e74dcf97d40486cd7394ba676ff513f8fe3a9",
         ),
         (
             "src/elspeth/core/payload_ledger/permit.py",
@@ -19611,14 +19611,14 @@ _PAYLOAD_CONTRACTS = {
     # 89b40a53… -> the value below: two string constants, PAYLOAD_REMOVAL_STOPPED and PAYLOAD_REMOVAL_UNRESOLVED,
     # the texts a run ends with when it waited for a removal that nobody works on, and PayloadUnderRemovalError,
     # a PayloadAttemptError that adds no field and no check. No other class, field or check changed.
-    "src/elspeth/contracts/payload_identity.py": "b8226374738f509540398a4f11a4b34d2c38ff00277f47ce7f36716c9f7c1079",
+    "src/elspeth/contracts/payload_identity.py": "9eb7e757ad456d95fda3561faa13297f0def0039b40963516899b943e62bcc6e",
     "src/elspeth/contracts/payload_admission.py": "8550b50cae7381369fecd312479f7a513bc07c299ce9f8191cbba90c4a161fff",
     # 506712bb… -> the value below: ArbitrationLimits gains confirmation_timeout_ms and the
     # shipped lock, statement, idle and operation limits are longer. No field that names
     # an authority, a holder or a storage class changed.
     # 4c3d1cb2… -> the value below: ArbitrationLimits gains completion_timeout_ms, the time
     # that a committed claim has for its seal or abort. Nothing else changed.
-    "src/elspeth/contracts/payload_policy.py": "3b644d4383ec395160b6cb17bf5a40b31d02c3c3d3333aa7066b161d0d449944",
+    "src/elspeth/contracts/payload_policy.py": "3ecf89c2def709b91ddac41d8ebcadfe6aecf9210e554a004d6c9c4dbdcf4fbf",
     "src/elspeth/contracts/row_data.py": "d961f98aaea1a8c8cb8fd932addf0dafc3b35aa845e83d518537bf55ef5b3ea3",
 }
 
@@ -19627,9 +19627,9 @@ _FINALIZATION_PAYLOAD_MODULES = {
     **_PAYLOAD_CONTRACTS,
     # Exact active-owner promotion (or fully retired, cancelled staging),
     # verified publication seals, and same-seat prior-epoch invalidation.
-    f"{_PAYLOAD_LEDGER_PREFIX}admission.py": "a83f53853ec25e2b4fd8301a014371b670f5be02a4ad820590ae4e2ca36f6efa",
-    f"{_PAYLOAD_LEDGER_PREFIX}authority.py": "865bc9e56ddbfd414d0ddf36166c4c1a62bf508362d83983903eb6f2e9d9c79d",
-    f"{_PAYLOAD_LEDGER_PREFIX}publication.py": "f99247ed4996c4b0079a51331eb34b0f50a4197bb4cdf6a2daa533b8eab44812",
+    f"{_PAYLOAD_LEDGER_PREFIX}admission.py": "eb6e6761e8fe6861acafebe4464e1e617a1018afaff27b83703158493817a41c",
+    f"{_PAYLOAD_LEDGER_PREFIX}authority.py": "2c182a0619d917f4b2379b7ea542930613f3da6698bfa0429963b999ed6ee4fb",
+    f"{_PAYLOAD_LEDGER_PREFIX}publication.py": "07de653e0c5f8809cd96ad8b8c19516f5a26880817e5cbeafd5db7fde56dd6d6",
     f"{_PAYLOAD_LEDGER_PREFIX}seat.py": "ccfc0b50494f5a2019588923af2339277ee1122091b1f2ba49712c82f063aaf5",
 }
 _FINALIZATION_PAYLOAD_PATHS = frozenset({_PAYLOAD_DURABILITY_PATH, _PAYLOAD_ARBITRATION_PATH, *_FINALIZATION_PAYLOAD_MODULES})
@@ -23179,7 +23179,7 @@ _PREPARATION_TRANSACTIONS = {
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}runtime.py", "RunPayloadStore._check_pin"): (
         "_transaction",
-        "987be93c6ec05c21784d2d252d5f812f8e6076dcd81c2d4363455767163f91ae",
+        "54a23c9a08f80c3482999b15a834d79d44136fb2c146e2006064576b70aaa4e1",
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore._claim"): (
         "durable_phase",
@@ -23211,7 +23211,7 @@ _PREPARATION_TRANSACTIONS = {
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}runtime.py", "RunPayloadContext.retire_staging"): (
         "durable_transaction",
-        "a65f2b2d28ee47186181143613508070a057bac8aeee42c75ab8ca2676fdf6f7",
+        "f5d139f1eda0caa2f978950aaff314c42abb2a2a3a00da62ee39de88c88b194e",
     ),
     # Registers one staged attempt, or a page of them, in its own transaction, under the caller's deadline, as a bounded repeat.
     (f"{_PAYLOAD_LEDGER_PREFIX}inline.py", "_settle"): (
@@ -30039,7 +30039,7 @@ def _payload_retirement_mark_is_proven(sources: Mapping[str, str]) -> bool:
     authority = f"{_PAYLOAD_LEDGER_PREFIX}authority.py"
     reviewed = {
         authority: _FINALIZATION_PAYLOAD_MODULES[authority],
-        retirement: "4039be2de2cf00bcba964d669d2ba4ca393c71250c130e693dbb0f635a477deb",
+        retirement: "ee53c6df82fcf53ef495446bc268bba722ae18df2131bde2eee922bd622a758f",
     }
     if not reviewed.keys() <= sources.keys():
         return False
@@ -30066,8 +30066,10 @@ def _retirement_writer_is_proven(units: tuple[SourceUnit, ...]) -> bool:
     The executor groups by holder, acquires the observed terminal subject,
     binds the exact scoped fence, confirms on a fresh reader and releases on
     both the success and failure paths. The qualification step reads the
-    server's settings and can only refuse. The alternative opener takes the
-    holder lock before the namespace and cannot mark a RUN without a token.
+    server's settings and can only refuse. The clean-up step releases pins
+    and staged reservations that reached their end and marks no run. The
+    alternative opener takes the holder lock before the namespace and cannot
+    mark a RUN without a token.
     """
     required = {_PAYLOAD_EXECUTOR_PATH, _PAYLOAD_RETIREMENT_PATH, _RUN_COORDINATION_PATH}
     selected = [unit for unit in units if unit.path in required]
@@ -30075,7 +30077,7 @@ def _retirement_writer_is_proven(units: tuple[SourceUnit, ...]) -> bool:
         return False
     executor = next(u for u in selected if u.path == _PAYLOAD_EXECUTOR_PATH)
     if hashlib.sha256(_registry_executable_ast(executor.source).encode()).hexdigest() != (
-        "2a32c32bb5efb7334c3235174be03dc715c2a78c041c37465083b6ff85df935a"
+        "85e21275fb393a2c4f6fbca8b606ee736112a9749de74fe1cd76fe9c0eb99083"
     ):
         return False
     if any(stable_ast_dump(u.tree) != stable_ast_dump(ast.parse(u.source)) for u in selected):

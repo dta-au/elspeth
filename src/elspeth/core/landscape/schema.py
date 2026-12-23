@@ -512,7 +512,9 @@ def _optional_enum_in_check(column_name: str, enum_type: type[StrEnum]) -> str:
 #        Landscape and matching payload store.
 #   54 → pending sink failures retain the producing decision through
 #        terminalization. Earlier stores cannot identify it unambiguously.
-SQLITE_SCHEMA_EPOCH = 54
+#   55 → the end of a payload pin and of a RUN reservation may move later
+#        while its owner makes progress. It never moves back.
+SQLITE_SCHEMA_EPOCH = 55
 
 schema_identity_table = create_schema_identity_table(metadata)
 
@@ -793,7 +795,7 @@ payload_holders_table = Table(
     _payload_text_storage("retirement_id", 64, nullable=True),
     CheckConstraint(
         "reserved_until > created_at AND (state = 'RETIRED' OR "
-        "(state = 'STAGING' AND expires_at IS NOT NULL AND expires_at = reserved_until) OR "
+        "(state = 'STAGING' AND expires_at IS NOT NULL AND (expires_at = reserved_until OR (kind = 'RUN' AND expires_at > reserved_until))) OR "
         "(state = 'ACTIVE' AND ((kind = 'RUN' AND expires_at IS NULL) OR "
         "(kind = 'SHARE' AND expires_at IS NOT NULL AND expires_at > created_at AND expires_at <= reserved_until))))",
         name="ck_payload_holder_deadline",
@@ -2004,8 +2006,10 @@ _PAYLOAD_UPDATE_RULES = (
     ),
     (
         payload_pins_table,
-        _retain_columns(payload_pins_table, changing=frozenset({"released_at"}))
-        + " AND OLD.released_at IS NULL AND NEW.released_at IS NOT NULL",
+        # A pin is released with the end it has, or its end moves later. Never both.
+        _retain_columns(payload_pins_table, changing=frozenset({"released_at", "expires_at"}))
+        + " AND OLD.released_at IS NULL AND ((NEW.released_at IS NOT NULL AND NEW.expires_at = OLD.expires_at) OR "
+        "(NEW.released_at IS NULL AND NEW.expires_at > OLD.expires_at))",
     ),
     (
         payload_pin_members_table,
@@ -2056,6 +2060,7 @@ _PAYLOAD_UPDATE_RULES = (
         payload_holders_table,
         _retain_columns(payload_holders_table, changing=frozenset({"state", "expires_at", "retired_at", "retirement_id"}))
         + " AND ((OLD.state = 'STAGING' AND NEW.state = 'ACTIVE') OR "
+        "(OLD.state = 'STAGING' AND NEW.state = 'STAGING' AND NEW.kind = 'RUN' AND NEW.expires_at > OLD.expires_at) OR "
         "(OLD.state IN ('STAGING', 'ACTIVE') AND NEW.state = 'RETIRED' AND "
         "((OLD.expires_at IS NULL AND NEW.expires_at IS NULL) OR "
         "(OLD.expires_at IS NOT NULL AND NEW.expires_at IS NOT NULL AND OLD.expires_at = NEW.expires_at))))",

@@ -50,7 +50,7 @@ from elspeth.core.landscape.schema import payload_pins_table as pins
 from elspeth.core.landscape.schema import payload_publications_table as publications
 from elspeth.core.landscape.schema import runs_table as runs
 from elspeth.core.payload_ledger.attempts import require_seal_on
-from elspeth.core.payload_ledger.authority import _lock_holder, _require_writer, _utc
+from elspeth.core.payload_ledger.authority import _lock_holder, _require_writer, _utc, preparation_stood_still
 from elspeth.core.payload_ledger.binding import recheck_payload_binding
 from elspeth.core.payload_ledger.protection import published_claim, require_unfrozen_on
 from elspeth.core.payload_ledger.publication import PublicationReceipt, matches_publication_on, publish_on
@@ -479,10 +479,15 @@ def _check_source(conn: Connection, binding: PayloadBinding, source: HolderKey, 
     _check_protection(conn, binding, source, members)
 
 
-def _recorded(conn: Connection, pin: UsePin, *, require_unreleased: bool, page: tuple[PinMember, ...] | None = None) -> bool:
+def _recorded(conn: Connection, pin: UsePin, *, require_unreleased: bool, page: tuple[PinMember, ...] | None = None) -> datetime | None:
+    """Return the present end of exactly this pin, or nothing.
+
+    ``pin`` names the end it was issued with. Its owner may have moved the
+    stored end later since then, and nothing moves it earlier.
+    """
     p, m = pins.c, pin_members.c
     key = pin.holder
-    head = select(p.released_at).where(
+    head = select(p.released_at, p.expires_at).where(
         p.pin_id == pin.pin_id,
         p.namespace == pin.namespace,
         p.kind == key.kind,
@@ -490,7 +495,7 @@ def _recorded(conn: Connection, pin: UsePin, *, require_unreleased: bool, page: 
         p.generation == key.generation,
         p.owner_id == pin.owner_id,
         p.issued_at == pin.issued_at,
-        p.expires_at == pin.expires_at,
+        p.expires_at >= pin.expires_at,
         p.member_count == len(pin.members),
         p.manifest_hash == pin.manifest_hash,
     )
@@ -498,7 +503,7 @@ def _recorded(conn: Connection, pin: UsePin, *, require_unreleased: bool, page: 
         head = head.where(p.released_at.is_(None))
     header = conn.execute(head).one_or_none()
     if header is None:
-        return False
+        return None
     statement = (
         select(m.sha256, m.incarnation, m.attempt_id, m.released_at)
         .where(m.pin_id == pin.pin_id, m.namespace == pin.namespace)
@@ -508,7 +513,7 @@ def _recorded(conn: Connection, pin: UsePin, *, require_unreleased: bool, page: 
         start = bisect_left(pin.members, page[0].sha256, key=lambda member: member.sha256)
         end = start + len(page)
         if pin.members[start:end] != page:
-            return False
+            return None
         # Use the adjacent keys as exclusive bounds. Filtering to the
         # requested digests would hide unexpected members in gaps or at
         # either end. One extra row is enough to expose a discrepancy.
@@ -519,23 +524,47 @@ def _recorded(conn: Connection, pin: UsePin, *, require_unreleased: bool, page: 
         statement = statement.limit(len(page) + 1)
     expected_members = pin.members if page is None else page
     with conn.execute(statement.execution_options(yield_per=_PAGE)) as rows:
-        return all(
+        exact = all(
             row is not None and row.released_at == header.released_at and PinMember(row.sha256, row.incarnation, row.attempt_id) == expected
             for row, expected in zip_longest(rows, expected_members)
         )
+    return _utc(header.expires_at) if exact else None
 
 
 def matches_pin_on(conn: Connection, pin: object) -> bool:
     """Confirm committed protection. Elapsed time alone never releases a pin."""
-    return isinstance(pin, UsePin) and _recorded(conn, pin, require_unreleased=True)
+    return isinstance(pin, UsePin) and _recorded(conn, pin, require_unreleased=True) is not None
 
 
 def matches_release_on(conn: Connection, pin: object) -> bool:
     """Confirm affirmative settlement of exactly the held pin and its members."""
-    if not isinstance(pin, UsePin) or not _recorded(conn, pin, require_unreleased=False):
+    if not isinstance(pin, UsePin) or _recorded(conn, pin, require_unreleased=False) is None:
         return False
     released = conn.scalar(select(pins.c.released_at).where(pins.c.pin_id == pin.pin_id))
     return released is not None and _utc(released) >= pin.issued_at
+
+
+def load_pin_on(conn: Connection, binding: PayloadBinding, pin_id: str) -> UsePin:
+    """Read a recorded pin back with its present end, for its settlement by somebody other than its owner."""
+    p, m = pins.c, pin_members.c
+    head = conn.execute(select(pins).where(p.pin_id == pin_id, p.namespace == binding.namespace)).one_or_none()
+    if head is None:
+        raise PayloadPinError("Expected the original payload pin")
+    query = select(m.sha256, m.incarnation, m.attempt_id).where(m.pin_id == pin_id, m.namespace == binding.namespace).order_by(m.sha256)
+    with conn.execute(query.execution_options(yield_per=_PAGE)) as rows:
+        members = tuple(PinMember(*row) for row in rows)
+    pin = UsePin(
+        pin_id,
+        binding.namespace,
+        HolderKey(PayloadHolderKind(head.kind), head.holder_id, head.generation),
+        head.owner_id,
+        _utc(head.issued_at),
+        _utc(head.expires_at),
+        members,
+    )
+    if len(members) != head.member_count or pin.manifest_hash != head.manifest_hash:
+        raise PayloadPinError("Pin manifest differs from its decision")
+    return pin
 
 
 def _issue(
@@ -565,7 +594,8 @@ def _issue(
         deadline = min(deadline, grant.expires_at)
     pin = UsePin(pin_id, binding.namespace, holder, owner_id, issued_at, deadline, members)
     if previous is not None:
-        if not issued_at <= now < deadline or not matches_pin_on(conn, pin):
+        end = _recorded(conn, pin, require_unreleased=True)
+        if end is None or not issued_at <= now < end:
             raise PayloadPinError("Pin does not match the original live request")
         return pin
     with conn.begin_nested():
@@ -643,13 +673,48 @@ def _check_pin_identity(binding: PayloadBinding, pin: UsePin) -> None:
         raise PayloadPinError("Expected a use pin in this namespace")
 
 
-def _require_live_pin(conn: Connection, pin: UsePin, *, page: tuple[PinMember, ...] | None = None) -> datetime:
-    if not _recorded(conn, pin, require_unreleased=True, page=page):
-        raise PayloadPinError("No matching unreleased pin")
+def _renew_live_pin(
+    conn: Connection, pin: UsePin, *, page: tuple[PinMember, ...] | None = None, latest: datetime | None = None
+) -> datetime:
+    """Recheck a pin, and start its time again in the transaction of its owner's progress.
+
+    The time bounds a standstill, not the whole use. An end that was reached
+    or a pin that was released stays so.
+    """
+    end = _recorded(conn, pin, require_unreleased=True, page=page)
+    period = pin.expires_at - pin.issued_at
     now = read_landscape_decision_time(conn)
-    if not pin.issued_at <= now < pin.expires_at:
+    # Retention releases the pin of a RUN that stood still, so both say the same.
+    if pin.holder.kind is PayloadHolderKind.RUN and (now >= end if end is not None else matches_release_on(conn, pin)):
+        raise PayloadPinError(preparation_stood_still(period, web=False))
+    if end is None:
+        raise PayloadPinError("No matching unreleased pin")
+    if not pin.issued_at <= now < end:
         raise PayloadPinError("Pin is outside its authorized interval")
+    later = now + period if latest is None else min(now + period, latest)
+    if later > end:
+        p = pins.c
+        renewed = conn.execute(
+            pins.update()
+            .where(
+                p.pin_id == pin.pin_id,
+                p.namespace == pin.namespace,
+                p.owner_id == pin.owner_id,
+                p.released_at.is_(None),
+                p.expires_at < later,
+            )
+            .values(expires_at=later)
+        )
+        if renewed.rowcount != 1:
+            raise PayloadPinError("Expected exactly one renewed pin")
     return now
+
+
+def source_pin_live_on(conn: Connection, pin: UsePin, *, now: datetime) -> bool:
+    """Compare the present end only. The caller has checked this exact pin in the same transaction."""
+    p = pins.c
+    end = conn.scalar(select(p.expires_at).where(p.pin_id == pin.pin_id, p.released_at.is_(None)))
+    return end is not None and now < _utc(end)
 
 
 def _require_source_owner(conn: Connection, binding: PayloadBinding, pin: UsePin, owner_id: str) -> None:
@@ -663,7 +728,7 @@ def _require_source_owner(conn: Connection, binding: PayloadBinding, pin: UsePin
 def require_source_pin_page_on(
     conn: Connection, binding: PayloadBinding, pin: UsePin, *, owner_id: str, page: tuple[PinMember, ...]
 ) -> None:
-    """Authorize one contiguous copy page under the original immutable manifest.
+    """Authorize one contiguous copy page under the original immutable manifest, and renew the pin.
 
     This proves no other member. Completion and RUN admission still require
     the entire pin, including all live claims and the exact member count.
@@ -672,20 +737,20 @@ def require_source_pin_page_on(
     if type(page) is not tuple or not 1 <= len(page) <= _PAGE:
         raise PayloadPinError("Expected one bounded source page")
     _check_source(conn, binding, pin.holder, page)
-    _require_live_pin(conn, pin, page=page)
+    _renew_live_pin(conn, pin, page=page)
 
 
 def require_source_pin_on(conn: Connection, binding: PayloadBinding, pin: UsePin, *, owner_id: str) -> None:
-    """Recheck every member before completing a copy or admitting the target RUN."""
+    """Recheck every member before completing a copy or admitting the target RUN, and renew the pin."""
     _require_source_owner(conn, binding, pin, owner_id)
     _check_source(conn, binding, pin.holder, pin.members)
-    _require_live_pin(conn, pin)
+    _renew_live_pin(conn, pin)
 
 
 def _require_share_use(conn: Connection, binding: PayloadBinding, grant: ShareGrant, row: Row[Any], pin: UsePin) -> datetime:
     if pin.holder != grant.holder or pin.expires_at > grant.expires_at or pin.members != _share_members(conn, binding, grant):
         raise PayloadPinError("Pin does not cover this SHARE grant")
-    now = _require_live_pin(conn, pin)
+    now = _renew_live_pin(conn, pin, latest=grant.expires_at)
     _require_open_grant(row, grant, now)
     return now
 
@@ -705,18 +770,19 @@ def _release(conn: Connection, binding: PayloadBinding, pin: UsePin, *, expired:
     _check_pin_identity(binding, pin)
     lock_pin_holder_on(conn, binding, pin.holder)
     recheck_payload_binding(conn, binding)
-    if not _recorded(conn, pin, require_unreleased=False):
+    end = _recorded(conn, pin, require_unreleased=False)
+    if end is None:
         raise PayloadPinError("No matching pin to release")
     p = pins.c
     previous = conn.scalar(select(p.released_at).where(p.pin_id == pin.pin_id).with_for_update())
     if previous is not None:
         if _utc(previous) < pin.issued_at:
             raise PayloadPinError("Pin release predates issuance")
-        if expired and _utc(previous) < pin.expires_at:
+        if expired and _utc(previous) < end:
             raise PayloadPinError("Pin was released before expiry")
         return
     now = read_landscape_decision_time(conn)
-    if now < pin.issued_at or (expired and now < pin.expires_at):
+    if now < pin.issued_at or (expired and now < end):
         raise PayloadPinError("Pin cannot be settled yet")
     with conn.begin_nested():
         changed = conn.execute(

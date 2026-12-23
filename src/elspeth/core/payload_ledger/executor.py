@@ -159,6 +159,7 @@ class PurgeProgress:
     stopped: bool
     contention: bool
     expired_stages: int = 0
+    expired_source_pins: int = 0
     reaped_attempts: int = 0
 
     @property
@@ -306,6 +307,7 @@ class _Batch:
     planner_id: str = field(default_factory=lambda: uuid4().hex)
     retired: list[retirement.RetirementReceipt] = field(default_factory=list)
     expired_stages: int = 0
+    expired_source_pins: int = 0
     reaped_attempts: int = 0
     settled: list[PurgeDisposition] = field(default_factory=list)
     unresolved: list[issuance.Issuance] = field(default_factory=list)
@@ -362,6 +364,8 @@ class _Batch:
         with scope.transaction() as conn:
             closure._cutoff(conn, self.cutoff)
         self._admitting()
+        self.expired_source_pins = cleanup.expire_source_pins(scope, limit=limit)
+        self._admitting()
         self.expired_stages = cleanup.expire_staging(scope, limit=limit)
         self._admitting()
         self.reaped_attempts = cleanup.reap_invalidated(scope, limit=limit)
@@ -370,6 +374,8 @@ class _Batch:
             # Newly retired stages can sort before the previous page.
             self.cursor = replace(self.cursor, retirement=None)
         with scope.transaction() as conn:
+            if self.expired_source_pins == limit:
+                self.more |= cleanup.source_pins_due_on(conn, self.binding)
             if self.expired_stages == limit:
                 self.more |= cleanup.staging_due_on(conn, self.binding)
             if self.reaped_attempts == limit:
@@ -1160,6 +1166,7 @@ class _Batch:
             occupied=tuple(self.occupied),
             retirements=tuple(self.retired),
             expired_stages=self.expired_stages,
+            expired_source_pins=self.expired_source_pins,
             reaped_attempts=self.reaped_attempts,
             dispositions=tuple(self.settled),
             unresolved=tuple(self.unresolved),

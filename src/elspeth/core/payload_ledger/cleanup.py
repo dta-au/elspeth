@@ -25,6 +25,7 @@ from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.schema import PayloadAttemptState, PayloadHolderState
 from elspeth.core.landscape.schema import payload_attempts_table as attempts
 from elspeth.core.landscape.schema import payload_holders_table as holders
+from elspeth.core.landscape.schema import payload_pins_table as pins
 from elspeth.core.landscape.schema import run_start_admissions_table as admissions
 from elspeth.core.landscape.schema import runs_table as runs
 from elspeth.core.payload_ledger.arbitration import ArbitrationScope
@@ -36,6 +37,7 @@ from elspeth.core.payload_ledger.attempts import (
 )
 from elspeth.core.payload_ledger.authority import _utc, lock_run_admission_on, retire_staging_on
 from elspeth.core.payload_ledger.durability import durable_transaction
+from elspeth.core.payload_ledger.pins import expire_pin_on, load_pin_on, lock_pin_holder_on, matches_release_on
 from elspeth.core.payload_ledger.runtime import _registered_on
 
 
@@ -100,6 +102,7 @@ def reap_invalidated(scope: ArbitrationScope, *, limit: int) -> int:
 class _Stage:
     authority: PayloadAuthority
     request_id: str
+    reserved_until: datetime
     expires_at: datetime
 
     def identity(self, binding: PayloadBinding) -> tuple[ColumnElement[bool], ...]:
@@ -113,7 +116,7 @@ class _Stage:
             h.reservation_id == stage.reservation_id,
             h.request_id == self.request_id,
             h.expire_unadmitted.is_(True),
-            h.reserved_until == self.expires_at,
+            h.reserved_until == self.reserved_until,
             h.expires_at == self.expires_at,
         )
 
@@ -135,6 +138,10 @@ class _Stage:
             return False
         require_holder_attempt_dispositions_on(conn, binding, holder=self.authority.holder)
         return True
+
+
+class _ChangedPin(Exception):
+    """The owner renewed or released its pin after the nomination."""
 
 
 class _ChangedStage(Exception):
@@ -161,6 +168,49 @@ def _expired(conn: Connection, binding: PayloadBinding) -> tuple[ColumnElement[b
     )
 
 
+def _expired_source_pins(conn: Connection, binding: PayloadBinding) -> tuple[ColumnElement[bool], ...]:
+    p = pins.c
+    return (
+        p.namespace == binding.namespace,
+        p.kind == PayloadHolderKind.RUN,
+        p.released_at.is_(None),
+        p.expires_at <= read_landscape_decision_time(conn),
+    )
+
+
+def source_pins_due_on(conn: Connection, binding: PayloadBinding) -> bool:
+    return bool(conn.scalar(select(select(pins.c.pin_id).where(*_expired_source_pins(conn, binding)).exists())))
+
+
+def expire_source_pins(scope: ArbitrationScope, *, limit: int) -> int:
+    """Release the pins that a replay or verification kept on its source run when its process ended.
+
+    A living owner moves the end of its pin with each step. Its release then
+    refuses here, because the end is read again under the lock of the holder.
+    """
+    size = _limit(scope, limit)
+    p = pins.c
+    with scope.coordination_transaction(scope.db.engine, read_only=True) as conn:
+        due = conn.scalars(
+            select(p.pin_id).where(*_expired_source_pins(conn, scope.binding)).order_by(p.expires_at, p.pin_id).limit(size)
+        ).all()
+        expired = tuple(load_pin_on(conn, scope.binding, pin_id) for pin_id in due)
+    released = 0
+    for pin in expired:
+        lock = partial(lock_pin_holder_on, binding=scope.binding, holder=pin.holder)
+        try:
+            with durable_transaction(
+                scope.db, transaction=partial(scope.transaction, before_binding=lock), confirm=partial(matches_release_on, pin=pin)
+            ) as conn:
+                if conn.scalar(select(p.pin_id).where(p.pin_id == pin.pin_id, *_expired_source_pins(conn, scope.binding))) is None:
+                    raise _ChangedPin
+                expire_pin_on(conn, scope.binding, pin)
+        except _ChangedPin:
+            continue
+        released += 1
+    return released
+
+
 def staging_due_on(conn: Connection, binding: PayloadBinding) -> bool:
     return bool(conn.scalar(select(select(holders.c.holder_id).where(*_expired(conn, binding)).exists())))
 
@@ -177,7 +227,7 @@ def expire_staging(scope: ArbitrationScope, *, limit: int) -> int:
     h = holders.c
     with scope.coordination_transaction(scope.db.engine, read_only=True) as conn:
         rows = conn.execute(
-            select(h.holder_id, h.generation, h.owner_id, h.reservation_id, h.request_id, h.expires_at)
+            select(h.holder_id, h.generation, h.owner_id, h.reservation_id, h.request_id, h.reserved_until, h.expires_at)
             .where(*_expired(conn, scope.binding))
             .order_by(h.expires_at, h.holder_id, h.generation)
             .limit(size)
@@ -186,7 +236,7 @@ def expire_staging(scope: ArbitrationScope, *, limit: int) -> int:
     for row in rows:
         key = HolderKey(PayloadHolderKind.RUN, row.holder_id, row.generation)
         authority = PayloadAuthority(key, row.owner_id, None, reservation_id=row.reservation_id)
-        stage = _Stage(authority, row.request_id, _utc(row.expires_at))
+        stage = _Stage(authority, row.request_id, _utc(row.reserved_until), _utc(row.expires_at))
         lock = partial(stage.lock_on, binding=scope.binding)
         confirm = partial(stage.confirmed_on, binding=scope.binding)
         try:

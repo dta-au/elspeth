@@ -113,8 +113,13 @@ class InheritanceCases:
                 pin_service.require_source_pin_page_on(conn, target.binding, pin, owner_id="different", page=page)
             with pytest.raises(PayloadLedgerError):
                 pin_service.require_source_pin_page_on(conn, target.binding, changed, owner_id=pin.owner_id, page=page)
-            patch.setattr(pin_service, "read_landscape_decision_time", lambda _: pin.expires_at)
-            with pytest.raises(PayloadLedgerError, match="interval"):
+            # The page above renewed the pin, so its stored end is later than the one it was issued with.
+            end = conn.scalar(select(pins.c.expires_at).where(pins.c.pin_id == pin.pin_id))
+            assert end is not None
+            end = authority._utc(end)
+            assert end > pin.expires_at
+            patch.setattr(pin_service, "read_landscape_decision_time", lambda _: end)
+            with pytest.raises(PayloadLedgerError, match="made no progress for 5 minutes"):
                 pin_service.require_source_pin_page_on(conn, target.binding, pin, owner_id=pin.owner_id, page=page)
 
         with ledger_db.write_connection() as conn:
@@ -371,7 +376,7 @@ class InheritanceCases:
             return now + timedelta(hours=1)
 
         monkeypatch.setattr(authority, "read_landscape_decision_time", after_issue)
-        with pytest.raises(PayloadLedgerError, match="expired"):
+        with pytest.raises(PayloadLedgerError, match="made no progress for"):
             prepare_source_pin(ledger_db, admission=target, source_run_id="origin", mode=RunMode.VERIFY)
         assert len(observed) == 1
         with ledger_db.read_only_connection() as conn:

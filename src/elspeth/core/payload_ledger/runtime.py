@@ -130,7 +130,7 @@ class RunPayloadRequest:
                 h.request_id == self.request_id,
                 h.state == PayloadHolderState.STAGING,
                 h.reserved_until == self.expires_at,
-                h.expires_at == self.expires_at,
+                h.expires_at >= self.expires_at,
                 h.expire_unadmitted.is_(ledger.authority.expire_unadmitted),
             )
         )
@@ -458,6 +458,9 @@ class RunPayloadStore:
             if index == len(pin.members) or pin.members[index].sha256 != key:
                 return
             with _transaction(self.db, self._policy.limits, deadline) as conn:
+                # Preflight may read every payload of a large source. Each read keeps both the pin and the reservation.
+                lock_source_and_target_on(conn, self.binding, pin, target=self.authority.holder)
+                self._ledger._authorize(conn)
                 require_source_pin_page_on(conn, self.binding, pin, owner_id=self.authority.reservation_id, page=(pin.members[index],))
             return
         with _transaction(self.db, self._policy.limits, deadline) as conn:
@@ -818,8 +821,7 @@ class RunPayloadContext:
         owner = admission.staging.holder.holder_id
         header = _header_receipt(admission, associations)
         store = RunPayloadStore(ledger, effective, admission.source_pin)
-        deadline = effective.deadline()
-        with _transaction(db, effective.limits, deadline) as conn:
+        with _transaction(db, effective.limits, effective.deadline(members=len(header.obligations))) as conn:
             if conn.scalar(select(runs.c.run_id).where(runs.c.run_id == owner)) is not None:
                 if not matches_admission_on(conn, run_id=owner, admission=admission, permit=permit) or not matches_publication_on(
                     conn, header
@@ -891,7 +893,7 @@ class RunPayloadContext:
 
         with durable_transaction(
             self.db,
-            transaction=partial(_transaction, self.db, store._policy.limits, store._policy.deadline()),
+            transaction=partial(_transaction, self.db, store._policy.limits, store._policy.deadline(members=len(self.admission.sealed))),
             confirm=confirmed,
         ) as conn:
             h = holders.c
@@ -932,8 +934,7 @@ class RunPayloadContext:
             policy=effective,
             dependencies=dependencies,
         )
-        deadline = effective.deadline()
-        with _transaction(db, effective.limits, deadline, read_only=True) as conn:
+        with _transaction(db, effective.limits, effective.deadline(members=len(header.obligations)), read_only=True) as conn:
             # EXECUTING must still match the immutable permit on the header.
             row = conn.execute(select(permits).where(permits.c.run_id == self.run_id)).one_or_none()
             original = None if row is None else RunStartPermitBinding(self.run_id, row.permit_id, row.permit_epoch, row.subject_hash)
@@ -956,7 +957,9 @@ class RunPayloadContext:
                     current = cached[key]
                     active._ledger._check_hold(current)
                 else:
-                    current = active._ledger.acquire_many(supplied=(), adopt=tuple(m.sha256 for m in seal.members), deadline=deadline)
+                    current = active._ledger.acquire_many(
+                        supplied=(), adopt=tuple(m.sha256 for m in seal.members), deadline=effective.deadline()
+                    )
                     self._active.remember(current)
                 active._receipts.remember(current)
         return active
@@ -967,17 +970,18 @@ class RunPayloadContext:
         if not isinstance(pin, UsePin):
             raise PayloadAdmissionError("Expected an exact source pin")
         store = self.store
-        deadline = store._policy.deadline()
         if store._source_pin is not None:
             if store._source_pin != pin:
                 raise PayloadAdmissionError("Staging already has a different source pin")
-            store._check_pin(pin, deadline)
+            store._check_pin(pin, store._policy.deadline(members=len(pin.members)))
             return self
         with store._receipts.lock:
             if store._receipts.by_digest:
                 raise PayloadAdmissionError("Inherit source evidence before staging preflight inputs")
         copied = RunPayloadStore(store._ledger, store._policy, pin)
         for page in batched(pin.members, min(100, store._policy.max_members), strict=False):
+            # A page is one operation. The source run may have any number of them.
+            deadline = store._policy.deadline()
             with _transaction(self.db, store._policy.limits, deadline) as conn:
                 lock_source_and_target_on(conn, store.binding, pin, target=store.authority.holder)
                 store._ledger._authorize(conn)
@@ -988,5 +992,5 @@ class RunPayloadContext:
             if tuple((m.sha256, m.incarnation) for m in sealed.members) != tuple((m.sha256, m.incarnation) for m in page):
                 raise PayloadAdmissionError("Acquired incarnation differs from the source pin")
             copied._receipts.remember(sealed)
-        copied._check_pin(pin, deadline)
+        copied._check_pin(pin, store._policy.deadline(members=len(pin.members)))
         return RunPayloadContext(copied, self._request_id)

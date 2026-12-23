@@ -47,7 +47,7 @@ from elspeth.core.payload_ledger import discrepancy, files, inline, liveness, re
 from elspeth.core.payload_ledger.admission import resolve_run_authority_on
 from elspeth.core.payload_ledger.arbitration import ArbitrationScope, PayloadContentionError, PayloadDeadlineError, _transaction, arbitrate
 from elspeth.core.payload_ledger.attempts import abort_on, claim_on, matches_attempt_on, seal_on
-from elspeth.core.payload_ledger.authority import member_current_on, require_authority_on
+from elspeth.core.payload_ledger.authority import member_current_on, renew_staging_on, require_authority_on
 from elspeth.core.payload_ledger.durability import durable_phase, durable_transaction
 from elspeth.core.payload_ledger.liveness import LockMode, NestedAcquisitionError
 from elspeth.core.payload_ledger.protection import PayloadFrozenError
@@ -122,7 +122,7 @@ class LedgerStore:
             if actual != self.authority:
                 raise PayloadAuthorityError("RUN authority changed before payload acquisition")
         else:
-            require_authority_on(conn, self.binding, self.authority)
+            renew_staging_on(conn, self.binding, self.authority)
             if not self._current_on(conn):
                 raise PayloadAuthorityError("Payload acquisition requires a live staging reservation")
 

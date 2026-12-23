@@ -811,15 +811,23 @@ def end_attempt_protection_on(
 def require_holder_attempt_dispositions_on(conn: Connection, binding: PayloadBinding, *, holder: HolderKey) -> None:
     """Check all attempts, including previously aborted and reaped members, on retirement and retry."""
     t = attempts.c
-    missing = select(t.attempt_id).where(
+    identity = (
         t.namespace == binding.namespace,
         t.kind == holder.kind,
         t.holder_id == holder.holder_id,
         t.generation == holder.generation,
-        ~attempt_disposition_complete(),
     )
-    if conn.scalar(select(missing.exists())):
+    settled = (PayloadAttemptState.INVALIDATED, PayloadAttemptState.REAPED, PayloadAttemptState.RETIRED)
+    if conn.scalar(select(select(t.attempt_id).where(*identity, t.state.not_in(settled)).exists())):
         raise PayloadAttemptError("Incomplete staging attempt dispositions")
+    for state in settled:
+        # One statement for a large holder would grow with it.
+        page = select(t.attempt_id, attempt_disposition_complete()).where(*identity, t.state == state).order_by(t.attempt_id).limit(_PAGE)
+        rows = conn.execute(page).all()
+        while rows:
+            if not all(complete for _, complete in rows):
+                raise PayloadAttemptError("Incomplete staging attempt dispositions")
+            rows = conn.execute(page.where(t.attempt_id > rows[-1].attempt_id)).all() if len(rows) == _PAGE else []
 
 
 def abort_on(conn: Connection, binding: PayloadBinding, pending: PendingAttempt, *, disposition_id: str) -> None:

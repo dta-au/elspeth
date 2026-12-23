@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import FrozenInstanceError, replace
-from datetime import timedelta
+from datetime import UTC, timedelta
 from hashlib import sha256
 from pathlib import Path
 from unittest.mock import patch
@@ -30,7 +30,7 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.run_start_admission import RunStartAdmissionRepository
-from elspeth.core.landscape.schema import PayloadAttemptState, payload_attempts_table, runs_table
+from elspeth.core.landscape.schema import PayloadAttemptState, payload_attempts_table, payload_holders_table, runs_table
 from elspeth.core.payload_ledger import files, inline, runtime
 from elspeth.core.payload_ledger.admission import admit_run_on, run_header_publication_keys
 from elspeth.core.payload_ledger.arbitration import PayloadDeadlineError
@@ -367,7 +367,11 @@ class RuntimeCases:
         assert stage.store.store(_DATA) == _KEY
         with pytest.raises(PayloadAdmissionError):
             RunPayloadContext.stage(ledger_db, root=tmp_path / "payload", run_id=_RUN, request=request)
-        with patch("elspeth.core.payload_ledger.store.read_landscape_decision_time", return_value=request.expires_at):
+        # The stored payload was progress and moved the end past the one requested.
+        with ledger_db.read_only_connection() as conn:
+            end = conn.execute(select(payload_holders_table.c.expires_at)).scalar_one().replace(tzinfo=UTC)
+        assert end > request.expires_at
+        with patch("elspeth.core.payload_ledger.store.read_landscape_decision_time", return_value=end):
             with pytest.raises(PayloadLedgerError):
                 stage.store.retrieve(_KEY)
             with pytest.raises(PayloadLedgerError):

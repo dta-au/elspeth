@@ -2942,7 +2942,10 @@ Keep the original table name in sink settings. In artifact locations,
 `db+quoted://sales%402026@sqlite:///out.db`. Decode the table component
 once for `db+quoted://`. The artifact metadata retains the original name.
 
-### Landscape schema epoch 54
+### Landscape schema epoch 55
+
+Epoch 55 lets the end of a payload pin and of a run's reservation move later
+while the run that owns them makes progress. It never moves back.
 
 Epoch 54 records the decision that routed a failed row to a sink. The
 scheduler stores the decision kind, reference and, for a transform error,
@@ -2971,12 +2974,12 @@ before dispatch has no provider latency. A call with rate limiting disabled
 has no measured wait. Replay uses archived timings without acquiring
 capacity. Verify records fresh timings for live calls.
 
-This release refuses earlier Landscape stores, including epochs 51, 52 and 53.
+This release refuses earlier Landscape stores, including epochs 51, 52, 53 and 54.
 Preserve each database, its payload store and its compatible application.
 Provision an explicitly new, object-free target for a fresh installation.
 There is no in-place upgrade.
 Do not delete, recreate, restamp or downgrade an existing store, or roll an
-older application back over an epoch-54 store. PostgreSQL schema-owner and
+older application back over an epoch-55 store. PostgreSQL schema-owner and
 runtime/DML roles remain separate.
 
 #### Earlier Landscape schema epochs (26 to 51)
@@ -3157,7 +3160,7 @@ compatibility record rather than relying on a structural probe alone.
 `audit-export-v4` includes the decoded `rate_limit_policy` object on the run
 record. Both operation and state call records contain nullable `latency_ms`
 and `limiter_wait_ms` fields. Their meanings match the [Landscape
-columns](#landscape-schema-epoch-54). The extra fields change record hashes.
+columns](#landscape-schema-epoch-55). The extra fields change record hashes.
 Use the earlier application to finish pending exports and verify archived
 bundles. This release refuses `audit-export-v3` settings, bundles and pending
 exports. For new runs, remove an explicit `landscape.export.serialization_version`
@@ -3440,7 +3443,7 @@ Rate limits apply per-service across all uses in a pipeline. For example, if you
 The CLI announces the defaults and service count at run start when rate
 limiting is enabled. JSON mode includes a bounded `rate_limit_policy`
 summary in the `run_started` event.
-See [Landscape](#landscape-schema-epoch-54) for the complete policy.
+See [Landscape](#landscape-schema-epoch-55) for the complete policy.
 
 The request timeout covers the provider call. Waiting for capacity can
 extend wall time beyond that timeout. A run shutdown interrupts a pending
@@ -3883,7 +3886,7 @@ because unread source rows may exist. In that case, start a fresh run. See
 
 Configure storage for large binary payloads. When upgrading to 0.8.21,
 provision a new payload directory with the [new Landscape
-database](#landscape-schema-epoch-54). Preserve the old pair together.
+database](#landscape-schema-epoch-55). Preserve the old pair together.
 
 ```yaml
 payload_store:

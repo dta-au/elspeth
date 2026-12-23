@@ -18,7 +18,7 @@ cannot show their transcript or continue in this release; the pipeline, its
 YAML export and its runs stay readable. Composer reads saved graphs only in the
 current snapshot format, and this release does not migrate stored graphs.
 Payload purge requires explicit enrollment. The session epoch moves to 84
-and the Landscape epoch moves to 54. Preserve both old stores with the
+and the Landscape epoch moves to 55. Preserve both old stores with the
 application that recorded them and provision new stores. Earlier releases
 refuse stores created by 0.8.21. Resuming a run
 across a release is not supported; finish or abandon interrupted runs before
@@ -193,7 +193,7 @@ or an image.
   formatting. It keeps destinations even for links inside code.
   Pages exceeding the tree or conversion limits produce a row error. Request
   a smaller page, or choose text output for a Markdown conversion limit.
-- **Sessions epoch 84 and Landscape epoch 54.** Sessions epoch 84 records
+- **Sessions epoch 84 and Landscape epoch 55.** Sessions epoch 84 records
   the operation that every completed web Composer tool call was admitted as.
   Private tool records use `composer.private-tool-evidence.v2` and describe
   that operation in `admission`. Stored tool records, pipeline dispatch
@@ -245,13 +245,14 @@ or an image.
   messages API, capture a fresh response with tool rows included. A listed
   result may contain rendered hints. Its stored hash identifies the original
   result in Sessions.
-- **Preserve the old Landscape store and provision a new epoch-54 Landscape store.**
+- **Preserve the old Landscape store and provision a new epoch-55 Landscape store.**
+  Epoch 55 lets a run that is being prepared keep its hold on stored payloads for as long as it makes progress.
   Epoch 54 links pending sink work to the decision that routed the row.
   Recovery checks the original decision and the recorded error before
   releasing the row. Epoch 53 added the payload ledger. Preserve that
   ledger and its payload directory with the database that owns them.
   ELSPETH refuses epoch-51 Landscape stores, including those from 0.8.20,
-  and epoch-52 and epoch-53 stores from earlier 0.8.21 builds. Adding
+  and epoch-52, epoch-53 and epoch-54 stores from earlier 0.8.21 builds. Adding
   indexes cannot supply the run policy, call timing, payload records,
   journal offsets or original routing evidence.
   Preserve and replace earlier development stores missing either the group
@@ -666,6 +667,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - A payload that a run stored and never recorded, as a retried call leaves
   one, is registered when the run ends, so retention removes it with the
   run's other payloads.
+- Replay and verify take over the stored payloads of a source run of any size. The time limits of that step end it only
+  when it makes no progress, 5 minutes for the source run and 10 minutes for the new one. The message says so, that
+  nothing was changed, and which command to repeat.
+- `purge` releases the hold on a source run that a replay or verify left behind when its process was ended, once that
+  hold has made no progress for 5 minutes.
 - When a payload write meets another writer, the one-second limit on checking
   the payload file again starts at the first repeat, so the time of the first
   check does not count against it.

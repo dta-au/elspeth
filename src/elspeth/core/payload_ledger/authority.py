@@ -77,6 +77,15 @@ def _utc(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
+def preparation_stood_still(period: timedelta, *, web: bool) -> str:
+    """What the user reads when a start ends before its run exists. Replay and verification have no Web start."""
+    again = "Repeat the same elspeth run command" + (", or press Run pipeline again in the Web interface." if web else ".")
+    return (
+        f"The run was not started: its preparation made no progress for {period.total_seconds() / 60:.3g} minutes. "
+        f"Nothing was changed. {again}"
+    )
+
+
 def _staging_authority(
     row: Row[Any], key: HolderKey, *, owner_id: str, request_id: str, expires_at: datetime, permit: RunStartPermitBinding | None
 ) -> PayloadAuthority:
@@ -88,7 +97,7 @@ def _staging_authority(
         or row.request_id != request_id
         or _utc(row.reserved_until) != expires_at
         or row.expires_at is None
-        or _utc(row.expires_at) != expires_at
+        or _utc(row.expires_at) < expires_at
     ):
         raise PayloadAuthorityError("Payload reservation does not match the staging request")
     return PayloadAuthority(key, owner_id, None, reservation_id=row.reservation_id, staging_permit=permit)
@@ -366,12 +375,57 @@ def _lock_holder(conn: Connection, binding: PayloadBinding, authority: PayloadAu
 
 def require_authority_on(conn: Connection, binding: PayloadBinding, authority: PayloadAuthority) -> datetime:
     """Recheck authority and return the locked clock sample for the decision's writes."""
+    return _require_current(conn, binding, authority)[1]
+
+
+def renew_staging_on(conn: Connection, binding: PayloadBinding, authority: PayloadAuthority) -> None:
+    """Recheck a reservation, and start the time of a staged RUN again in the transaction of its progress.
+
+    The time bounds a standstill, not the whole preparation. Only the live
+    owner moves the end, and only before it is reached. ``reserved_until``
+    keeps the end that was requested.
+    """
+    row, now = _require_current(conn, binding, authority)
+    key = authority.holder
+    if row.state != PayloadHolderState.STAGING or key.kind is not PayloadHolderKind.RUN:
+        return
+    end = now + (_utc(row.reserved_until) - _utc(row.created_at))
+    if end <= _utc(row.expires_at):
+        return
+    h = payload_holders_table.c
+    renewed = conn.execute(
+        payload_holders_table.update()
+        .where(
+            h.kind == key.kind,
+            h.holder_id == key.holder_id,
+            h.generation == key.generation,
+            h.namespace == binding.namespace,
+            h.reservation_id == authority.reservation_id,
+            h.owner_id == authority.worker_id,
+            h.state == PayloadHolderState.STAGING,
+            h.expires_at == row.expires_at,
+        )
+        .values(expires_at=end)
+    )
+    if renewed.rowcount != 1:
+        raise PayloadAuthorityError("Expected exactly one renewed RUN reservation")
+
+
+def _require_current(conn: Connection, binding: PayloadBinding, authority: PayloadAuthority) -> tuple[Row[Any], datetime]:
     row = _lock_holder(conn, binding, authority)
     now = read_landscape_decision_time(conn)
     if row.state == PayloadHolderState.ACTIVE and authority.holder.kind is PayloadHolderKind.RUN:
         if not authority.active_run or row.expires_at is not None:
             raise PayloadAuthorityError("Active run requires its current leader or member")
-        return now
+        return row, now
+    if (
+        row.state == PayloadHolderState.STAGING
+        and authority.holder.kind is PayloadHolderKind.RUN
+        and not authority.active_run
+        and row.owner_id == authority.worker_id
+        and _utc(row.expires_at) <= now
+    ):
+        raise PayloadAuthorityError(preparation_stood_still(_utc(row.reserved_until) - _utc(row.created_at), web=True))
     if (
         row.state not in (PayloadHolderState.STAGING, PayloadHolderState.ACTIVE)
         or authority.active_run
@@ -380,7 +434,7 @@ def require_authority_on(conn: Connection, binding: PayloadBinding, authority: P
         or _utc(row.expires_at) <= now
     ):
         raise PayloadAuthorityError("Payload holder is expired, retired or owned by another worker")
-    return now
+    return row, now
 
 
 def retire_staging_on(

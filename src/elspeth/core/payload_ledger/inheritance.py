@@ -34,7 +34,7 @@ from elspeth.core.landscape.schema import payload_pins_table as pins
 from elspeth.core.landscape.schema import payload_publications_table as publications
 from elspeth.core.landscape.schema import runs_table as runs
 from elspeth.core.payload_ledger.admission import run_header_publication_keys
-from elspeth.core.payload_ledger.authority import require_authority_on
+from elspeth.core.payload_ledger.authority import renew_staging_on
 from elspeth.core.payload_ledger.durability import durable_transaction
 from elspeth.core.payload_ledger.pins import (
     _lock_key,
@@ -48,6 +48,8 @@ from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
 from elspeth.core.payload_ledger.publication import PublicationReceipt, _matching_claim, matches_publication_on
 
 _PAGE = 100
+# How long the source stays held without progress of the run that copies from it.
+_SOURCE_PIN_PERIOD = timedelta(minutes=5)
 _MODES = (RunMode.REPLAY, RunMode.VERIFY)
 _SOURCE_STATUSES = (RunStatus.COMPLETED, RunStatus.COMPLETED_WITH_FAILURES, RunStatus.EMPTY)
 
@@ -217,7 +219,7 @@ def _members_on(conn: Connection, admission: RunPayloadAdmission, source: Holder
     )
     members: list[PinMember] = []
     while True:
-        require_authority_on(conn, admission.binding, admission.staging)
+        renew_staging_on(conn, admission.binding, admission.staging)
         page = statement if not members else statement.where(o.sha256 > members[-1].sha256)
         rows = conn.execute(page).all()
         for digest, first, last, attempt in rows:
@@ -296,7 +298,7 @@ def prepare_source_pin(db: LandscapeDB, *, admission: RunPayloadAdmission, sourc
         # Same order as lock_source_and_target_on, before a pin exists.
         for holder in sorted((source, stage.holder), key=lambda key: key.holder_id):
             _lock_key(conn, binding, holder)
-        require_authority_on(conn, binding, stage)
+        renew_staging_on(conn, binding, stage)
         if not _matches_target_on(conn, admission, staging=True):
             raise PayloadPinError("Expected the current uncommitted staging request")
         previous = set(conn.scalars(select(pins.c.pin_id).where(pins.c.pin_id.in_([_pin_id(admission, m) for m in _MODES]))))
@@ -309,13 +311,13 @@ def prepare_source_pin(db: LandscapeDB, *, admission: RunPayloadAdmission, sourc
         members = _members_on(conn, admission, source)
         if members:
             pin = issue_source_pin_on(
-                conn, binding, source=source, members=members, pin_id=pin_id, owner_id=stage.reservation_id, duration=timedelta(minutes=5)
+                conn, binding, source=source, members=members, pin_id=pin_id, owner_id=stage.reservation_id, duration=_SOURCE_PIN_PERIOD
             )
             if attached is not None and attached != pin:
                 raise PayloadPinError("Source pin changed during staging")
         elif previous or not _empty_on(conn, binding, source, header):
             raise PayloadPinError("Missing affirmative empty source publication")
-        require_authority_on(conn, binding, stage)
+        renew_staging_on(conn, binding, stage)
     return pin
 
 
