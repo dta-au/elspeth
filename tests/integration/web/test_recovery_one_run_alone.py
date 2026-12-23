@@ -91,19 +91,36 @@ def _stored_rows(app: FastAPI) -> dict[str, int]:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", [_UnknownFailure, AuditIntegrityError])
 @pytest.mark.parametrize(
-    ("observed", "cancelled", "fails_in"),
+    ("observed", "cancelled", "works"),
     [
-        pytest.param(RecoveryObservation(RunStatus.RUNNING, False, None), True, "_materialize_durable_cancellation", id="cancel"),
-        pytest.param(RecoveryObservation(RunStatus.FAILED, False, None), True, "recovery_payload_binding", id="cancel-of-an-ended-run"),
-        pytest.param(RecoveryObservation(None, False, None), False, "_restore_admitted_run", id="restart"),
         pytest.param(
-            RecoveryObservation(RunStatus.RUNNING, False, None, sources_complete=True), False, "_restore_admitted_run", id="resume"
+            RecoveryObservation(RunStatus.RUNNING, False, None), True, ExecutionServiceImpl._materialize_durable_cancellation, id="cancel"
         ),
-        pytest.param(RecoveryObservation(RunStatus.FAILED, False, None), False, "recovery_payload_binding", id="plain-ending"),
+        pytest.param(
+            RecoveryObservation(RunStatus.FAILED, False, None),
+            True,
+            ExecutionServiceImpl.recovery_payload_binding,
+            id="cancel-of-an-ended-run",
+        ),
+        pytest.param(RecoveryObservation(None, False, None), False, ExecutionServiceImpl._restore_admitted_run, id="restart"),
+        pytest.param(
+            RecoveryObservation(RunStatus.RUNNING, False, None, sources_complete=True),
+            False,
+            ExecutionServiceImpl._restore_admitted_run,
+            id="resume",
+        ),
+        pytest.param(
+            RecoveryObservation(RunStatus.FAILED, False, None), False, ExecutionServiceImpl.recovery_payload_binding, id="plain-ending"
+        ),
     ],
 )
 async def test_any_failure_at_one_run_leaves_the_server_and_the_other_runs_alone(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, observed: RecoveryObservation, cancelled: bool, fails_in: str, failure: type[Exception]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    observed: RecoveryObservation,
+    cancelled: bool,
+    works: Callable[..., Any],
+    failure: type[Exception],
 ) -> None:
     workers_are_back = lose_workers(monkeypatch)
     first = recovery_app(tmp_path)
@@ -126,7 +143,6 @@ async def test_any_failure_at_one_run_leaves_the_server_and_the_other_runs_alone
         return observed if run_id == str(broken.id) else observe_run(landscape_url, run_id, **kwargs)
 
     visits: list[None] = []
-    works = getattr(ExecutionServiceImpl, fails_in)
 
     def fail(self: ExecutionServiceImpl, *args: Any, **kwargs: Any) -> Any:
         if any(argument == str(broken.id) or (isinstance(argument, RunRecord) and argument.id == broken.id) for argument in args):
@@ -135,7 +151,7 @@ async def test_any_failure_at_one_run_leaves_the_server_and_the_other_runs_alone
         return works(self, *args, **kwargs)
 
     monkeypatch.setattr(recovery_module, "observe_run", observe)
-    monkeypatch.setattr(ExecutionServiceImpl, fails_in, fail)
+    monkeypatch.setattr(ExecutionServiceImpl, works.__name__, fail)
     pass_often(monkeypatch)
     with capture_logs() as logs:
         async with second.router.lifespan_context(second):
