@@ -805,16 +805,19 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   letters outside ASCII. It asks whether two addresses lead to the same request. The record keeps the address as given;
   it used to write the query anew.
 - A redirect that names more than one target fails its row. So does an answer of Document Intelligence or Content
-  Understanding whose `Operation-Location` names more than one address. A fragment in that address is ignored.
+  Understanding whose `Operation-Location` names more than one address. A fragment in that address is not used.
 - When Content Safety or Prompt Shield answers with a redirect, the reason of the row is now the status and "redirects
   are not followed". For another error answer of these two, and for a network error of an Azure or Dataverse request, an
   address in the error text has the same form as in the record of the call.
 - The record of a Dataverse call has a fixed marker in place of a response header value that is not ASCII, like the
   record of each other HTTP call. The addresses in `Operation-Location` and `Azure-AsyncOperation` headers have the same
   form in the record as those in `Location`, except that a control character in them stays as received.
-- The record has a fixed marker in place of the address if one address header names more than one address, or if a
-  control character makes it unclear where a part of the address begins or ends. Replay cannot repeat an answer with
-  such a header and ends with exit code 4. A redirect that was refused for it is repeated.
+- The record has a fixed marker in place of an address if a control character makes it unclear where a part of the
+  address begins or ends. This holds for the address of a request, for each address that a redirect leads to and for
+  address headers. An address header that names more than one address gets the same marker.
+- A replay ends with exit code 4 when a recorded answer cannot be reproduced exactly, although the recorded run
+  succeeded. Examples are an address header that names two addresses, or one with a space that is not encoded or a
+  fragment that is not ASCII. A redirect that was refused for such a header is repeated.
 - A redirect to something that is not a web address, such as `mailto:`, fails only its row. So does an address that
   cannot be requested, for example because it is too long. A redirect to an invalid port or IPv6 address is not tried
   again.
