@@ -1315,18 +1315,19 @@ def _lost(sealed: SealedAttempt) -> PayloadAttemptError:
     )
 
 
-def check_hold(store: LedgerStore, sealed: SealedAttempt, *, after_read: bool = False) -> bool:
+def check_hold(store: LedgerStore, sealed: SealedAttempt, *, staged_file_only: bool = False) -> bool:
     """Prove an inline seal outside a transaction with one read. False leaves a two-phase seal to its own check.
 
-    After a read under a seal that no row backs yet, the only question is whether the bytes read were the
-    staged file, which needs no statement.
+    With ``staged_file_only`` a seal that no row backs yet is asked for its file alone, which needs no statement.
+    That is the only question after a read of its bytes. It is enough before a publication as well: the owner's
+    transaction asks for the writer, the digest rows and the file again, under its locks.
     """
     entry = store.staging.find(sealed.attempt_id)
     if entry is None:
         return False
     if entry.sealed != sealed or sealed.authority != store.authority:
         raise PayloadAttemptError("No matching live payload seal")
-    if after_read and not entry.registered and entry.pending is None:
+    if staged_file_only and not entry.registered and entry.pending is None:
         if not _current(store, entry, deadline=_budget(store)):
             raise _lost(sealed)
         return True

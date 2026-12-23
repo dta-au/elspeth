@@ -589,8 +589,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   contract once for each worker, not with every row.
 - A running pipeline registers each payload in the same transaction as the
   row or record that refers to it. On the pinned linear workload a row costs
-  136 statements and 15 commits on SQLite and 101 and 15 on PostgreSQL; on
-  the fork workload it costs 544 and 55 on SQLite and 401 and 55 on
+  124 statements and 12 commits on SQLite and 95 and 12 on PostgreSQL; on
+  the fork workload it costs 524 and 50 on SQLite and 391 and 50 on
   PostgreSQL. A row late in a long run costs what an early one does. A
   payload that the ledger holds for other runs only, as in a second run over
   the same data, takes one short transaction of its own when the run stores

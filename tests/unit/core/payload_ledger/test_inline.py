@@ -425,6 +425,46 @@ class InlineCases:
                 conn.exec_driver_sql("SET LOCAL synchronous_commit = off")
                 first.publish_on(conn)
 
+    def test_a_payload_staged_by_this_writer_is_prepared_for_its_record_without_a_read(
+        self, ledger_db: LandscapeDB, tmp_path: Path
+    ) -> None:
+        """The transaction that records it checks the writer, the digest rows and the file. A changed file is refused at once."""
+        store, token = _leader(ledger_db, tmp_path)
+        ref = store.store(_DATA)
+        with patch.object(inline, "_outside", wraps=inline._outside) as reads:
+            publication = _prepare(store, ref)
+            assert reads.call_count == 0
+            with _leading(store, token) as conn:
+                publication.publish_on(conn)
+            # A row backs the seal now, and retention can end that. It is read.
+            _prepare(store, ref, "two")
+            assert reads.call_count == 1
+            other = store.store(b"other")
+            reads.reset_mock()
+            _path(store, other).unlink()
+            with pytest.raises(PayloadAttemptError):
+                _prepare(store, other, "three")
+            assert reads.call_count == 0
+
+    def test_a_payload_changed_or_a_seat_lost_after_the_preparation_is_refused_by_the_transaction(
+        self, ledger_db: LandscapeDB, tmp_path: Path
+    ) -> None:
+        store, token = _leader(ledger_db, tmp_path)
+        before = _attempts(ledger_db)
+        gone, kept = store.store(b"gone"), store.store(b"kept")
+        first, second = _prepare(store, gone, "first"), _prepare(store, kept, "second")
+        _path(store, gone).unlink()
+        with pytest.raises(inline.PayloadRegistrationRace), _leading(store, token) as conn:
+            first.publish_on(conn)
+        expire_leader_seat(ledger_db, _RUN)
+        RunCoordinationRepository(ledger_db.engine).acquire_run_leadership(
+            run_id=_RUN, worker_id=mint_worker_id(_RUN), window_seconds=300, entry_point="resume", payload_binding=store.binding
+        )
+        with pytest.raises(RunLeadershipLostError), _leading(store, token) as conn:
+            second.publish_on(conn)
+        assert _attempts(ledger_db) == before
+        assert {row.owner_key for row in _all(ledger_db, payload_publications_table)}.isdisjoint({"first", "second"})
+
     def test_a_registered_seal_is_reused_without_another_attempt(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         store, token = _leader(ledger_db, tmp_path)
         ref = store.store(_DATA)
@@ -2016,9 +2056,10 @@ class InlineCases:
                 seals.append(_seal(store, ref))
                 _publish(store, token, ref, f"row-{index}")
                 assert len(staging.entries) <= 130
-        # Staging and the hold check read once each for a payload. The map adds one read at payloads 131, 231 and 331.
+        # Staging reads once for a payload. The hold check before its record asks only for its file, because the
+        # transaction reads the ledger under its locks. The map adds one read at payloads 131, 231 and 331.
         assert settled.call_count == 0
-        assert reads.call_count == 2 * 400 + 3
+        assert reads.call_count == 400 + 3
         assert [len(call.args[2]) for call in reads.call_args_list if len(call.args[2]) > 1] == [100, 100, 100]
         assert {seal.attempt_id for seal in seals} <= _attempts(ledger_db)
         assert len(staging.newest) == len(staging.entries)

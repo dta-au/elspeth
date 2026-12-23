@@ -406,8 +406,8 @@ class LedgerStore:
             confirm=committed,
         )
 
-    def _check_hold(self, sealed: SealedAttempt, *, after_read: bool = False) -> None:
-        if inline.check_hold(self, sealed, after_read=after_read):
+    def _check_hold(self, sealed: SealedAttempt, *, staged_file_only: bool = False) -> None:
+        if inline.check_hold(self, sealed, staged_file_only=staged_file_only):
             return
         with self.db.read_only_connection() as conn:
             if not self._matches(conn, sealed):
@@ -431,7 +431,7 @@ class LedgerStore:
             if exc.observation is not None and backed:
                 self._record_miss(sealed, exc.observation)
             raise
-        self._check_hold(sealed, after_read=True)
+        self._check_hold(sealed, staged_file_only=True)
         return content
 
     def _record_miss(self, sealed: SealedAttempt, observation: files.PayloadObservation) -> None:

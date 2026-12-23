@@ -103,15 +103,15 @@ _PINS: dict[str, dict[str, dict[str, object]]] = {
     "sqlite": {
         "linear": {
             "counters": {
-                "statements": (905, 136),
-                "commits": (94, 15),
+                "statements": (909, 124),
+                "commits": (95, 12),
                 "core.canonical.canonical_json": (20, 14),
                 "core.canonical.stable_hash": (17, 15),
                 "contracts.hashing.canonical_json": (136, 92),
                 "contracts.hashing.stable_hash": (51, 51),
             },
             "sql_buckets": _bucket_pins("""
-BEGIN <expression> 105 15
+BEGIN <expression> 106 12
 DELETE checkpoints 1 0
 INSERT artifacts 1 0
 INSERT calls 3 0
@@ -150,7 +150,7 @@ INSERT token_work_items 0 1
 INSERT tokens 0 1
 PRAGMA foreign_keys 5 0
 PRAGMA journal_mode 5 0
-PRAGMA query_only 98 16
+PRAGMA query_only 100 10
 PRAGMA synchronous 15 4
 RELEASE <expression> 5 5
 SAVEPOINT <expression> 5 5
@@ -161,14 +161,14 @@ SELECT checkpoints 2 0
 SELECT collector_group_failures 1 0
 SELECT group_losses 2 0
 SELECT node_states 9 6
-SELECT nodes 5 3
+SELECT nodes 7 1
 SELECT operations 15 0
 SELECT payload_associations 9 0
 SELECT payload_attempts 3 0
 SELECT payload_declarations 9 0
 SELECT payload_edges 9 0
 SELECT payload_holders 15 6
-SELECT payload_members 6 6
+SELECT payload_members 5 5
 SELECT payload_namespaces 9 0
 SELECT payload_obligations 20 0
 SELECT payload_publications 11 2
@@ -211,15 +211,15 @@ UPDATE token_work_items 1 2
         },
         "fork": {
             "counters": {
-                "statements": (966, 544),
-                "commits": (103, 55),
+                "statements": (970, 524),
+                "commits": (104, 50),
                 "core.canonical.canonical_json": (24, 36),
                 "core.canonical.stable_hash": (21, 27),
                 "contracts.hashing.canonical_json": (144, 194),
                 "contracts.hashing.stable_hash": (55, 112),
             },
             "sql_buckets": _bucket_pins("""
-BEGIN <expression> 120 63
+BEGIN <expression> 121 58
 DELETE checkpoints 1 0
 INSERT artifacts 1 0
 INSERT calls 3 0
@@ -263,7 +263,7 @@ INSERT token_work_items 0 3
 INSERT tokens 0 3
 PRAGMA foreign_keys 5 0
 PRAGMA journal_mode 5 0
-PRAGMA query_only 110 70
+PRAGMA query_only 112 60
 PRAGMA synchronous 15 13
 RELEASE <expression> 5 18
 SAVEPOINT <expression> 5 18
@@ -277,14 +277,14 @@ SELECT collector_group_failures 1 0
 SELECT group_losses 2 0
 SELECT group_records 0 2
 SELECT node_states 9 13
-SELECT nodes 5 8
+SELECT nodes 7 6
 SELECT operations 15 0
 SELECT payload_associations 9 6
 SELECT payload_attempts 3 0
 SELECT payload_declarations 9 6
 SELECT payload_edges 9 6
 SELECT payload_holders 15 22
-SELECT payload_members 6 12
+SELECT payload_members 5 9
 SELECT payload_namespaces 9 0
 SELECT payload_obligations 20 12
 SELECT payload_publications 11 24
@@ -330,8 +330,8 @@ UPDATE token_work_items 1 11
     "postgres": {
         "linear": {
             "counters": {
-                "statements": (776, 101),
-                "commits": (94, 15),
+                "statements": (778, 95),
+                "commits": (95, 12),
                 "core.canonical.canonical_json": (20, 14),
                 "core.canonical.stable_hash": (17, 15),
                 "contracts.hashing.canonical_json": (136, 92),
@@ -383,14 +383,14 @@ UPDATE token_work_items 1 11
                 "SELECT collector_group_failures": (1, 0),
                 "SELECT group_losses": (2, 0),
                 "SELECT node_states": (10, 6),
-                "SELECT nodes": (5, 3),
+                "SELECT nodes": (7, 1),
                 "SELECT operations": (15, 0),
                 "SELECT payload_associations": (9, 0),
                 "SELECT payload_attempts": (3, 0),
                 "SELECT payload_declarations": (9, 0),
                 "SELECT payload_edges": (9, 0),
                 "SELECT payload_holders": (15, 6),
-                "SELECT payload_members": (6, 6),
+                "SELECT payload_members": (5, 5),
                 "SELECT payload_namespaces": (9, 0),
                 "SELECT payload_obligations": (20, 0),
                 "SELECT payload_publications": (11, 2),
@@ -416,7 +416,7 @@ UPDATE token_work_items 1 11
                 "SELECT token_parents": (1, 0),
                 "SELECT token_work_items": (5, 8),
                 "SELECT tokens": (6, 1),
-                "SET <expression>": (66, 8),
+                "SET <expression>": (67, 5),
                 "UPDATE node_states": (1, 2),
                 "UPDATE nodes": (1, 0),
                 "UPDATE operations": (2, 0),
@@ -435,8 +435,8 @@ UPDATE token_work_items 1 11
         },
         "fork": {
             "counters": {
-                "statements": (816, 401),
-                "commits": (103, 55),
+                "statements": (818, 391),
+                "commits": (104, 50),
                 "core.canonical.canonical_json": (24, 36),
                 "core.canonical.stable_hash": (21, 27),
                 "contracts.hashing.canonical_json": (144, 194),
@@ -496,14 +496,14 @@ UPDATE token_work_items 1 11
                 "SELECT group_losses": (2, 0),
                 "SELECT group_records": (0, 2),
                 "SELECT node_states": (10, 14),
-                "SELECT nodes": (5, 8),
+                "SELECT nodes": (7, 6),
                 "SELECT operations": (15, 0),
                 "SELECT payload_associations": (9, 6),
                 "SELECT payload_attempts": (3, 0),
                 "SELECT payload_declarations": (9, 6),
                 "SELECT payload_edges": (9, 6),
                 "SELECT payload_holders": (15, 22),
-                "SELECT payload_members": (6, 12),
+                "SELECT payload_members": (5, 9),
                 "SELECT payload_namespaces": (9, 0),
                 "SELECT payload_obligations": (20, 12),
                 "SELECT payload_publications": (11, 24),
@@ -529,7 +529,7 @@ UPDATE token_work_items 1 11
                 "SELECT token_parents": (4, 0),
                 "SELECT token_work_items": (8, 33),
                 "SELECT tokens": (8, 14),
-                "SET <expression>": (72, 35),
+                "SET <expression>": (73, 30),
                 "UPDATE coalesce_effects": (0, 1),
                 "UPDATE node_states": (1, 3),
                 "UPDATE nodes": (1, 0),

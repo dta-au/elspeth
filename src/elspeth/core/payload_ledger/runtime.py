@@ -697,7 +697,7 @@ class RunPayloadStore:
                     existing = cached[key]
                     held = {m.sha256 for m in existing.members}
                     if held <= keys:
-                        self._ledger._check_hold(existing)
+                        self._ledger._check_hold(existing, staged_file_only=True)
                         chosen.append(existing)
                         keys.difference_update(held)
         for batch in batched(sorted(keys), self._policy.max_members, strict=False):
