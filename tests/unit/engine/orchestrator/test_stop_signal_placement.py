@@ -22,6 +22,7 @@ import sys
 import textwrap
 import threading
 import time
+from typing import Any
 
 import pytest
 
@@ -163,6 +164,44 @@ def test_nothing_of_the_handling_outlives_the_run(received: signal.Signals | Non
             handler(received, None)
             assert event.wait(timeout=_GIVE_UP_AFTER_SECONDS)
             assert named() is StopCause.HOST
+
+    assert set(threading.enumerate()) == before
+
+
+@pytest.mark.parametrize("interrupted_after", ["the_thread_has_started", "the_first_handler_is_restored", "both_handlers_are_restored"])
+def test_an_interrupt_while_the_handling_is_set_up_or_taken_down_leaves_no_thread_behind(
+    monkeypatch: pytest.MonkeyPatch, interrupted_after: str
+) -> None:
+    """Ctrl-C in the few instructions around the run's own handlers: the thread still ends with the run."""
+    before = set(threading.enumerate())
+    handlers_before = (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM))
+    start_the_thread = threading.Thread.start
+    set_the_handler = signal.signal
+    handlers_set: list[int] = []
+
+    def start_and_interrupt(thread: threading.Thread) -> None:
+        start_the_thread(thread)
+        if interrupted_after == "the_thread_has_started":
+            raise KeyboardInterrupt
+
+    def set_and_interrupt(signum: int, handler: Any) -> Any:
+        previous = set_the_handler(signum, handler)
+        handlers_set.append(signum)
+        # The run sets two handlers and restores two.
+        restored = len(handlers_set) - 2
+        if (interrupted_after, restored) in {("the_first_handler_is_restored", 1), ("both_handlers_are_restored", 2)}:
+            raise KeyboardInterrupt
+        return previous
+
+    monkeypatch.setattr(threading.Thread, "start", start_and_interrupt)
+    monkeypatch.setattr(signal, "signal", set_and_interrupt)
+    try:
+        with pytest.raises(KeyboardInterrupt), shutdown_handler_context():
+            pass
+    finally:
+        monkeypatch.undo()
+        set_the_handler(signal.SIGINT, handlers_before[0])
+        set_the_handler(signal.SIGTERM, handlers_before[1])
 
     assert set(threading.enumerate()) == before
 

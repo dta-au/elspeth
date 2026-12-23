@@ -121,7 +121,6 @@ def shutdown_handler_context() -> Iterator[tuple[threading.Event, Callable[[], S
             the_event_is_set.append(True)
 
     relay = threading.Thread(target=_set_the_event_for_the_first_signal, name="elspeth-stop-signal", daemon=True)
-    relay.start()
 
     def _handler(signum: int, _frame: FrameType | None) -> None:
         # SimpleQueue.put may be entered again from the same thread, which a
@@ -137,12 +136,18 @@ def shutdown_handler_context() -> Iterator[tuple[threading.Event, Callable[[], S
             time.sleep(_HANDLER_LOOKS_EVERY_SECONDS)
 
     try:
+        # Started inside the ``try``: an interrupt in any instant from here on
+        # still ends the thread below.
+        relay.start()
         signal.signal(signal.SIGINT, _handler)
         signal.signal(signal.SIGTERM, _handler)
         yield shutdown_event, _the_host_stops
     finally:
-        signal.signal(signal.SIGINT, original_sigint)
-        signal.signal(signal.SIGTERM, original_sigterm)
-        # The thread takes one entry and ends: a signal's, or this one.
-        received.put(None)
-        relay.join()
+        try:
+            signal.signal(signal.SIGINT, original_sigint)
+            signal.signal(signal.SIGTERM, original_sigterm)
+        finally:
+            # The thread takes one entry and ends: a signal's, or this one.
+            received.put(None)
+            if relay.is_alive():
+                relay.join()
