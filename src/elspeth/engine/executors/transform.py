@@ -972,17 +972,14 @@ class TransformExecutor:
                             state_id=guard.state_id,
                         )
                     duration_ms = (time.perf_counter() - start) * 1000
-                except (
-                    SchedulerLeaseLostError,
-                    RunWorkerEvictedError,
-                    RunLeadershipLostError,
-                    RunMembershipLostError,
-                    LeaseDeadlineExpiredError,
-                ):
-                    # A renewal during a limiter wait can refuse the claim while
-                    # the worker still holds this row's FIFO slot.
+                except SchedulerLeaseLostError:
+                    # A renewal during a limiter wait can find the claim gone.
+                    # This worker goes on with other rows then, and they must not
+                    # wait behind this row's FIFO slot.
                     if batch_runtime is not None:
                         batch_runtime.evict_submission(token.token_id, guard.state_id)
+                    raise
+                except (RunWorkerEvictedError, RunLeadershipLostError, RunMembershipLostError, LeaseDeadlineExpiredError):
                     raise
                 except contract_errors.TIER_1_ERRORS:
                     self._verify_ownership_before_terminal_audit()
