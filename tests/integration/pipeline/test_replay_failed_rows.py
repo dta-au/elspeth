@@ -19,7 +19,7 @@ from typer.testing import CliRunner
 
 from elspeth.cli import app
 from elspeth.core.landscape import LandscapeDB
-from elspeth.core.landscape.schema import calls_table, node_states_table, rows_table, tokens_table, transform_errors_table
+from elspeth.core.landscape.schema import calls_table, node_states_table, rows_table, runs_table, tokens_table, transform_errors_table
 from elspeth.plugins.sinks.json_sink import JSONSink
 
 _IP = "104.18.27.120"
@@ -119,6 +119,10 @@ class _Pipeline:
     def database(self) -> LandscapeDB:
         return LandscapeDB.from_url(self.db_url, create_tables=False)
 
+    def last_run(self) -> str:
+        with self.database() as db, db.engine.connect() as connection:
+            return str(connection.execute(select(runs_table.c.run_id).order_by(runs_table.c.started_at.desc())).scalars().first())
+
     def failures(self, run_id: str) -> list[tuple[int, str, dict[str, Any]]]:
         """Each failed row with its destination and its complete recorded reason."""
         with self.database() as db, db.engine.connect() as connection:
@@ -149,6 +153,12 @@ def _run_id(result: Result) -> str:
     last = result.output.strip().splitlines()[-1]
     assert last.startswith("{"), result.output
     return str(json.loads(last)["run_id"])
+
+
+def _assert_mismatch(result: Result, *, rows: int) -> None:
+    assert result.exit_code == 2, result.output
+    assert '"event": "verification_mismatch"' in result.output
+    assert f"Verify row outcomes differ from the source run: {rows} rows" in result.output
 
 
 def _assert_same_run(pipeline: _Pipeline, live: str, result: Result) -> None:
@@ -215,15 +225,39 @@ def test_refused_urls_replay_and_verify_as_the_same_failures(
 def test_verify_reports_a_changed_url_refusal_without_a_request(
     tmp_path: Path, pages: respx.MockRouter, plugin: str, options: dict[str, object], now: str
 ) -> None:
-    pipeline = _Pipeline(tmp_path, plugin, options, _URL_ROWS)
-    pipeline.live(_names())
+    rows = [*_URL_ROWS, {"url": "https://found.example/page?last"}]
+    pipeline = _Pipeline(tmp_path, plugin, options, rows)
+    live = pipeline.live(_names())
     sent = len(pages.calls)
 
     result = pipeline.verify({**_names(), "unknown.example": now})
 
-    assert result.exit_code == 2, result.output
-    assert '"event": "verification_mismatch"' in result.output
-    assert len(pages.calls) == sent + 1  # the row before it
+    _assert_mismatch(result, rows=1)
+    assert len(pages.calls) == sent + 2  # the rows before and after it
+    run_id = pipeline.last_run()
+    assert pipeline.attempts(run_id) == pipeline.attempts(live)
+    failures = pipeline.failures(run_id)
+    assert failures[1:] == pipeline.failures(live)[1:]
+    index, _destination, reason = failures[0]
+    assert (index, reason["error_type"]) == (1, "VerificationMismatchError" if now == _IP else "SSRFBlockedError")
+
+
+def test_verify_counts_each_changed_row(tmp_path: Path, pages: respx.MockRouter) -> None:
+    pipeline = _Pipeline(tmp_path, "web_scrape", _WEB_SCRAPE, _URL_ROWS)
+    pipeline.live(_names())
+    _assert_mismatch(pipeline.verify({**_names(), "unknown.example": _IP, "private.example": _unknown()}), rows=2)
+
+
+def test_verify_uses_the_allowed_ranges_for_a_refused_url(tmp_path: Path, pages: respx.MockRouter) -> None:
+    http = {"abuse_contact": "audit@example.org", "scraping_reason": "Replay test", "allowed_hosts": [f"{_PRIVATE}/32"]}
+    pipeline = _Pipeline(tmp_path, "web_scrape", {**_WEB_SCRAPE, "http": http}, _URL_ROWS[:2])
+    pipeline.live(_names())
+
+    result = pipeline.verify({**_names(), "unknown.example": _PRIVATE})
+
+    _assert_mismatch(result, rows=1)
+    ((_index, _destination, reason),) = pipeline.failures(pipeline.last_run())
+    assert reason["error_type"] == "VerificationMismatchError"  # the address is allowed here
 
 
 def test_page_refused_after_a_delivered_page_replays_and_verifies(tmp_path: Path) -> None:
@@ -247,8 +281,13 @@ def test_page_refused_after_a_delivered_page_replays_and_verifies(tmp_path: Path
         assert pipeline.attempts(live) == [(0, 0, "completed", 1), (1, 0, "failed", 1)]
         replay = pipeline.replay()
         verify = pipeline.verify(names())
+        changed = pipeline.verify({"found.example": _IP})
     for result in (replay, verify):
         _assert_same_run(pipeline, live, result)
+    _assert_mismatch(changed, rows=1)
+    ((_index, _destination, now),) = pipeline.failures(pipeline.last_run())
+    assert now["error_type"] == "VerificationMismatchError"
+    assert now["response"]["pagination_pages"][-1]["stop"] == "not_followed"
 
 
 _SEARCH = {"output_prefix": "kb", "query_field": "question", "endpoint": "https://kb.search.windows.net", "index": "docs"}
@@ -322,25 +361,33 @@ def test_verify_reports_a_changed_search_refusal_without_a_request(
     tmp_path: Path, search: respx.MockRouter, now: str, managed: bool
 ) -> None:
     credential: dict[str, object] = {"use_managed_identity": True} if managed else {"api_key": "test-key"}
-    pipeline = _Pipeline(tmp_path, "azure_ai_search", {**_SEARCH, **credential}, _SEARCH_ROWS[:2])
-    with _identity(managed, "token", "token"):
-        pipeline.live({_SEARCH_HOST: [_IP, _IP, _unknown(), _unknown()]})
+    pipeline = _Pipeline(tmp_path, "azure_ai_search", {**_SEARCH, **credential}, _SEARCH_ROWS[:3])
+    with _identity(managed, "token", "token", "token"):
+        live = pipeline.live({_SEARCH_HOST: [_IP, _IP, _unknown(), _unknown(), _IP]})
     sent = len(search.calls)
 
-    # No third token: the row which failed before is not given one.
-    with _identity(managed, "token", "token"):
-        result = pipeline.verify({_SEARCH_HOST: [_IP, _IP, now]})
+    # No fourth token: the row which failed before is not given one.
+    with _identity(managed, "token", "token", "token"):
+        result = pipeline.verify({_SEARCH_HOST: [_IP, _IP, now, _IP]})
 
-    assert result.exit_code == 2, result.output
-    assert '"event": "verification_mismatch"' in result.output
-    assert len(search.calls) == sent + 2  # the readiness check and the row before it
+    _assert_mismatch(result, rows=1)
+    assert len(search.calls) == sent + 3  # the readiness check and the rows before and after it
+    run_id = pipeline.last_run()
+    assert pipeline.attempts(live) == [(0, 0, "completed", 1), (1, 0, "failed", 0), (1, 1, "failed", 0), (2, 0, "completed", 1)]
+    assert pipeline.attempts(run_id) == [(0, 0, "completed", 1), (1, 0, "failed", 0), (2, 0, "completed", 1)]
 
 
-def test_search_without_a_token_replays_and_verifies(tmp_path: Path, search: respx.MockRouter) -> None:
+@pytest.mark.parametrize("answer", ["error", "empty", "invalid"])
+def test_search_without_a_token_replays_and_verifies(tmp_path: Path, search: respx.MockRouter, answer: str) -> None:
     from azure.core.exceptions import ClientAuthenticationError
 
     pipeline = _Pipeline(tmp_path, "azure_ai_search", {**_SEARCH, "use_managed_identity": True}, _SEARCH_ROWS[:2])
-    refused = ClientAuthenticationError("identity endpoint is unavailable")
+    answers: dict[str, str | Exception] = {
+        "error": ClientAuthenticationError("identity endpoint is unavailable"),
+        "empty": "",
+        "invalid": "two\nlines",
+    }
+    refused = answers[answer]
     with _identity(True, "token", refused, "token"):
         live = pipeline.live({_SEARCH_HOST: _IP})
     assert pipeline.attempts(live) == [(0, 0, "failed", 0), (1, 0, "completed", 1)]
@@ -349,11 +396,14 @@ def test_search_without_a_token_replays_and_verifies(tmp_path: Path, search: res
     with _identity(True, "token", refused, "token"):
         _assert_same_run(pipeline, live, pipeline.verify({_SEARCH_HOST: _IP}))
     sent = len(search.calls)
-    with _identity(True, "token", "token"):
+    with _identity(True, "token", "token", "token"):
         changed = pipeline.verify({_SEARCH_HOST: _IP})
-    assert changed.exit_code == 2, changed.output
-    assert '"event": "verification_mismatch"' in changed.output
-    assert len(search.calls) == sent + 1  # the readiness check
+    _assert_mismatch(changed, rows=1)
+    assert len(search.calls) == sent + 2  # the readiness check and the row after it
+    # The lookup fails now, which a live run would retry. The source row has no second attempt.
+    with _identity(True, "token", "token"):
+        _assert_mismatch(pipeline.verify({_SEARCH_HOST: [_IP, _unknown(), _IP]}), rows=1)
+    assert pipeline.attempts(pipeline.last_run()) == pipeline.attempts(live)
 
 
 @pytest.mark.parametrize("damage", ["no-failure", "other-failure", "unknown-cause", "completed"])

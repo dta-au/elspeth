@@ -9,16 +9,17 @@ from ipaddress import IPv4Network, IPv6Network
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
+from pydantic import JsonValue
+
 from elspeth.contracts.audit import NodeState, NodeStateFailed
-from elspeth.contracts.call_mode import SourceRequestNotSentError
-from elspeth.contracts.enums import RunMode
+from elspeth.contracts.call_mode import CallModeSession, SourceRequestNotSentError
+from elspeth.contracts.enums import CallType, RunMode
 from elspeth.contracts.errors import (
     AuditIntegrityError,
     FrameworkBugError,
     PluginRetryableError,
     TransformErrorCategory,
     TransformErrorReason,
-    VerificationMismatchError,
 )
 from elspeth.contracts.http_policy import DNSFailureKind, SSRFRefusalKind
 from elspeth.contracts.recorded_error import read_node_error
@@ -154,8 +155,18 @@ URL_NOT_A_STRING = "the row's URL value is not a string"
 URL_FIELD_MISSING = "the row has no URL field"
 
 
-def row_url_policy_refusal(exc: PolicySSRFBlockedError | SSRFNetworkError) -> TransformErrorReason:
-    """The validation_failed reason for a row URL the SSRF policy or DNS refused."""
+def row_url_policy_refusal(exc: PolicySSRFBlockedError | SSRFNetworkError | None) -> TransformErrorReason:
+    """The validation_failed reason for a row URL the SSRF policy or DNS refused.
+
+    None is a verify row whose URL is no longer refused. The source run has no
+    request for it, so verify cannot send one.
+    """
+    if exc is None:
+        return {
+            "reason": "validation_failed",
+            "error": "the row's URL host resolves now, but the source run has no request for it",
+            "error_type": "VerificationMismatchError",
+        }
     return {
         "reason": "validation_failed",
         "error": URL_POLICY_REFUSAL_TEXT[exc.kind],
@@ -164,23 +175,56 @@ def row_url_policy_refusal(exc: PolicySSRFBlockedError | SSRFNetworkError) -> Tr
     }
 
 
+def _recorded_pages(reason: Mapping[str, JsonValue]) -> list[dict[str, JsonValue]]:
+    """The delivered pages which a recorded reason names. A page without its evidence is corrupt."""
+    if "response" not in reason:
+        return []
+    response = reason["response"]
+    pages = response["pagination_pages"] if type(response) is dict and "pagination_pages" in response else None
+    if type(pages) is not list or not pages:
+        raise AuditIntegrityError("The recorded row failure lacks its delivered pages")
+    found: list[dict[str, JsonValue]] = []
+    for page in pages:
+        if type(page) is not dict or not {"request_ref", "response_ref", "stop"} <= page.keys():
+            raise AuditIntegrityError("The recorded row failure lacks its delivered pages")
+        found.append(page)
+    return found
+
+
+def _same_pages(recorded: Sequence[Mapping[str, JsonValue]], pages: Sequence[PageProvenance], *, mode: RunMode) -> bool:
+    """Whether the row delivered exactly the recorded pages.
+
+    Replay delivers the recorded content. Verify compares the content of each page with its call.
+    """
+    if len(recorded) != len(pages):
+        return False
+    return mode is RunMode.VERIFY or all(
+        (entry["request_ref"], entry["response_ref"]) == (page.request_ref, page.response_ref)
+        for entry, page in zip(recorded, pages, strict=True)
+    )
+
+
 def repeat_url_refusal(
     unsent: SourceRequestNotSentError,
     target: HttpTarget,
+    ctx: TransformContext,
     *,
     allowed_ranges: Sequence[IPv4Network | IPv6Network],
-    pages_sent: int = 0,
-) -> PolicySSRFBlockedError | SSRFNetworkError:
-    """Repeat the refusal which stopped the source row before it requested this URL.
+    pages: Sequence[PageProvenance] = (),
+) -> PolicySSRFBlockedError | SSRFNetworkError | None:
+    """The refusal of a row whose source row failed before it requested this URL.
 
-    Replay uses the recorded refusal. Verify looks the name up again, as it does
-    for a row with a recorded address, and requires the same refusal. The source
-    row must have sent exactly the pages before this one and recorded a refusal
-    by name resolution. Anything else is a missing request record.
+    Replay repeats the recorded refusal. Verify looks the name up again, as it
+    does for a row with a recorded address, and returns the current refusal, or
+    None if the name resolves to an allowed address now. If the outcome differs,
+    it records the mismatch. The row fails in each case; no request is sent.
+    The source row must have recorded a refusal by name resolution after exactly
+    the pages before this one, and have a call for each. Anything else is a
+    missing request record.
     """
     recorded: PolicySSRFBlockedError | SSRFNetworkError | None = None
     state = unsent.state
-    if type(state) is NodeStateFailed and state.error_json is not None and unsent.recorded_calls == pages_sent:
+    if type(state) is NodeStateFailed and state.error_json is not None and unsent.recorded_calls == len(pages):
         reason = read_node_error(state.error_json)
         if (
             "reason" in reason
@@ -189,19 +233,28 @@ def repeat_url_refusal(
             and "cause" in reason
             and (refusal := recorded_resolution_refusal(reason["cause"], "Recorded URL refusal")) is not None
             and reason["error_type"] == type(refusal).__name__
+            and _same_pages(_recorded_pages(reason), pages, mode=unsent.mode)
         ):
             recorded = refusal
     if recorded is None:
         raise AuditIntegrityError("The source row has neither a request nor a recorded refusal for this URL") from unsent
     if unsent.mode is RunMode.REPLAY:
         return recorded
+    session, state_id = _call_mode(ctx)
     try:
         validate_url_for_ssrf(target, allowed_ranges=allowed_ranges)
     except (PolicySSRFBlockedError, SSRFNetworkError) as live:
-        if live.kind == recorded.kind:
-            return live
-        raise VerificationMismatchError(f"Verify URL refusal differs from the source run: {live.kind}, not {recorded.kind}") from live
-    raise VerificationMismatchError(f"Verify resolved a URL which the source run refused: {recorded.kind}")
+        if live.kind != recorded.kind:
+            session.record_row_mismatch(current_state_id=state_id)
+        return live
+    session.record_row_mismatch(current_state_id=state_id)
+    return None
+
+
+def _call_mode(ctx: TransformContext) -> tuple[CallModeSession, str]:
+    if ctx.call_mode_session is None or ctx.state_id is None:
+        raise FrameworkBugError("Replay and verify need a call session and a state")
+    return ctx.call_mode_session, ctx.state_id
 
 
 def page_time_limit_reason() -> TransformErrorReason:
@@ -209,22 +262,23 @@ def page_time_limit_reason() -> TransformErrorReason:
     return {"reason": "pagination_limit_exceeded", "error": "elapsed time limit exceeded", "cause": "elapsed_time"}
 
 
-def _recorded_page_time_limit(state: NodeState) -> tuple[int, str] | None:
-    """The number of pages and the last page's stop, if the elapsed time stopped the source row."""
+def _recorded_page_time_limit(state: NodeState, *, recorded_calls: Callable[[], int]) -> list[dict[str, JsonValue]] | None:
+    """The delivered pages, if the elapsed time stopped the source row."""
     if type(state) is not NodeStateFailed or state.error_json is None:
         return None
     reason = read_node_error(state.error_json)
     if "reason" not in reason or reason["reason"] != "pagination_limit_exceeded":
         return None
-    if "cause" not in reason or reason["cause"] != "elapsed_time":
-        return None
-    response = reason["response"] if "response" in reason else None
-    pages = response["pagination_pages"] if type(response) is dict and "pagination_pages" in response else None
-    last = pages[-1] if type(pages) is list and pages else None
-    stop = last["stop"] if type(last) is dict and "stop" in last else None
-    if type(pages) is not list or type(stop) is not str:
-        raise AuditIntegrityError("The recorded page time limit has no pages")
-    return len(pages), stop
+    cause = reason["cause"] if "cause" in reason else None
+    if cause in ("body_size", "output_size"):
+        return None  # Both follow from the recorded pages.
+    if cause != "elapsed_time":
+        raise AuditIntegrityError("The recorded pagination limit does not say which limit it was")
+    pages = _recorded_pages(reason)
+    # A row which followed its last page requested one more, which used up the time.
+    if not pages or recorded_calls() != len(pages) + (pages[-1]["stop"] == "followed"):
+        raise AuditIntegrityError("The recorded page time limit does not agree with the recorded requests")
+    return pages
 
 
 class PageTimeLimit:
@@ -239,19 +293,35 @@ class PageTimeLimit:
         self._seconds = seconds
         self._clock = clock
         self._started = started
-        session = ctx.call_mode_session
-        self._live = session is None
-        self._recorded: tuple[int, str] | None = None
-        if session is not None:
-            if ctx.state_id is None:
-                raise FrameworkBugError("ctx.state_id not set by executor")
-            self._recorded = _recorded_page_time_limit(session.source_node_state(current_state_id=ctx.state_id))
+        self._ctx = ctx
+        self._live = ctx.call_mode_session is None
+        self._recorded: list[dict[str, JsonValue]] | None = None
+        if not self._live:
+            session, state_id = _call_mode(ctx)
+            self._recorded = _recorded_page_time_limit(
+                session.source_node_state(current_state_id=state_id),
+                recorded_calls=lambda: session.source_call_count(call_type=CallType.HTTP, current_state_id=state_id),
+            )
 
     def reached(self, pages: Sequence[PageProvenance]) -> bool:
         """Whether the row stops after these pages."""
         if self._live:
             return self._clock() - self._started > self._seconds
-        return self._recorded == (len(pages), str(pages[-1].stop))
+        recorded = self._recorded
+        if recorded is None or len(pages) < len(recorded):
+            return False
+        session, state_id = _call_mode(self._ctx)
+        stop = recorded[-1]["stop"]
+        if _same_pages(recorded, pages, mode=session.mode):
+            if str(pages[-1].stop) == stop:
+                return True
+            if stop == "followed":
+                return False
+        if session.mode is RunMode.REPLAY:
+            raise AuditIntegrityError("The recorded page time limit does not agree with the recorded pages")
+        # A page differs now. The source run has no later page to compare.
+        session.record_row_mismatch(current_state_id=state_id)
+        return True
 
     def remaining(self) -> float:
         """The time left for the next page. A page which the source run requested has the whole limit."""

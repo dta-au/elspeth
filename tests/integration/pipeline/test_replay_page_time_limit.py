@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -13,6 +13,7 @@ import pytest
 import respx
 
 from elspeth.plugins.transforms.web_scrape import WebScrapeTransform
+from tests.integration.pipeline.test_replay_damaged_calls import _MODES, _assert_stops, _damage_calls, _damage_pages
 from tests.integration.pipeline.test_replay_failed_rows import _HTML, _IP, _WEB_SCRAPE, _assert_same_run, _Pipeline
 
 _NAMES = {"found.example": _IP}
@@ -108,14 +109,19 @@ def test_walk_stopped_by_the_clock_replays_and_verifies_at_the_same_page(
     assert reason["cause"] == "elapsed_time"
 
 
-def test_page_which_used_up_the_time_limit_replays_and_verifies(tmp_path: Path, clock: _Clock, pages: respx.MockRouter) -> None:
+def _time_out(clock: _Clock) -> Callable[[httpx.Request], httpx.Response]:
+    """Use up the time limit once, and answer with a read timeout each time."""
     waits = [2 * _LIMIT, 0.0]
 
     def time_out(_request: httpx.Request) -> httpx.Response:
         clock.added += waits.pop(0)
         raise httpx.ReadTimeout("read timed out")
 
-    pages["two"].mock(side_effect=time_out)
+    return time_out
+
+
+def test_page_which_used_up_the_time_limit_replays_and_verifies(tmp_path: Path, clock: _Clock, pages: respx.MockRouter) -> None:
+    pages["two"].mock(side_effect=_time_out(clock))
     pipeline = _pipeline(tmp_path)
     live = pipeline.live(_NAMES)
     ((_index, _destination, reason),) = pipeline.failures(live)
@@ -139,3 +145,62 @@ def test_a_slower_replay_or_verify_keeps_the_recorded_outcome(tmp_path: Path, cl
         assert clock.added > _LIMIT
         _assert_same_run(pipeline, live, pipeline.verify(_NAMES))
     assert _sent(pages) == sent
+
+
+@_MODES
+@pytest.mark.parametrize("status", [200, 503], ids=["walk", "failed-page"])
+@pytest.mark.parametrize("damage", ["first", "last", "duplicate", "page-less", "page-more", "no-pages", "other-stop"])
+def test_page_time_limit_must_agree_with_the_recorded_calls(
+    tmp_path: Path, clock: _Clock, pages: respx.MockRouter, mode: str, status: int, damage: str
+) -> None:
+    if status != 200:
+        pages["two"].respond(status, headers=_HTML)
+    pipeline = _pipeline(tmp_path)
+    with _slow_after(clock, "/two"):
+        live = pipeline.live(_NAMES)
+    if damage in ("first", "last", "duplicate"):
+        _damage_calls(pipeline, live, damage, expected=2)
+    else:
+        _damage_pages(pipeline, live, damage)
+    if mode == "verify" and damage in ("other-stop", "page-less"):
+        # Verify cannot tell this record from a page which changed or arrives now: it reports the difference.
+        result = pipeline.verify(_NAMES)
+        assert result.exit_code == 2, result.output
+        return
+    _assert_stops(pipeline, mode, _NAMES)
+
+
+@_MODES
+@pytest.mark.parametrize("damage", ["first", "last", "duplicate", "page-less", "page-more"])
+def test_page_which_used_up_the_time_limit_must_agree_with_the_recorded_calls(
+    tmp_path: Path, clock: _Clock, pages: respx.MockRouter, mode: str, damage: str
+) -> None:
+    pages["two"].mock(side_effect=_time_out(clock))
+    pipeline = _pipeline(tmp_path)
+    live = pipeline.live(_NAMES)
+    if damage in ("first", "last", "duplicate"):
+        _damage_calls(pipeline, live, damage, expected=2)
+    elif damage == "page-less":
+        _damage_pages(pipeline, live, "no-pages")
+    else:
+        _damage_pages(pipeline, live, damage)
+    _assert_stops(pipeline, mode, _NAMES)
+
+
+@pytest.mark.parametrize("change", ["no-link", "page-arrives"])
+def test_verify_reports_a_changed_page_at_the_time_limit(tmp_path: Path, clock: _Clock, pages: respx.MockRouter, change: str) -> None:
+    pipeline = _pipeline(tmp_path)
+    if change == "page-arrives":
+        pages["two"].mock(side_effect=_time_out(clock))
+        pipeline.live(_NAMES)
+        pages["two"].mock(side_effect=None, return_value=httpx.Response(200, text='<a class="next" href="/three">next</a>', headers=_HTML))
+    else:
+        with _slow_after(clock, "/two"):
+            pipeline.live(_NAMES)
+        pages["two"].respond(200, text="<p>two</p>", headers=_HTML)
+    _sent(pages)
+
+    result = pipeline.verify(_NAMES)
+
+    assert result.exit_code == 2, result.output
+    assert _sent(pages) == _ALL[:3]

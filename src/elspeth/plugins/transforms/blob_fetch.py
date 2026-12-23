@@ -319,7 +319,7 @@ class BlobFetch(BaseTransform):
     name = "blob_fetch"
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:b420c128680347f9"
+    source_file_hash: str | None = "sha256:7f4800d67ef3eacf"
     config_model = BlobFetchConfig
     passes_through_input = True
     fetches_http = True
@@ -584,9 +584,10 @@ class BlobFetch(BaseTransform):
         # Missing row fields, security violations, DNS failures, and invalid
         # URL value types are row-level validation failures, not retries.
         except (SourceRequestNotSentError, SSRFBlockedError, SSRFNetworkError) as exc:
-            if type(exc) is SourceRequestNotSentError:
-                exc = repeat_url_refusal(exc, target, allowed_ranges=self._allowed_ranges)
-            return TransformResult.error(row_url_policy_refusal(exc))
+            refused = (
+                repeat_url_refusal(exc, target, ctx, allowed_ranges=self._allowed_ranges) if type(exc) is SourceRequestNotSentError else exc
+            )
+            return TransformResult.error(row_url_policy_refusal(refused))
         except TypeError as exc:
             return TransformResult.error(row_url_value_refusal(URL_NOT_A_STRING, exc))
         except KeyError as exc:

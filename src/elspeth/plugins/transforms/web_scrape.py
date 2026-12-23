@@ -907,7 +907,7 @@ class WebScrapeTransform(BaseTransform):
     name = "web_scrape"
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:9c4df7d0092987a1"
+    source_file_hash: str | None = "sha256:e5b2977183799872"
     config_model = WebScrapeConfig
     passes_through_input = True
     fetches_http = True
@@ -1573,9 +1573,8 @@ class WebScrapeTransform(BaseTransform):
             else:
                 safe_request = validate_url_for_ssrf(target, allowed_ranges=self._allowed_ranges)
         except (SourceRequestNotSentError, SSRFBlockedError, SSRFNetworkError) as e:
-            if type(e) is SourceRequestNotSentError:
-                e = repeat_url_refusal(e, target, allowed_ranges=self._allowed_ranges)
-            return TransformResult.error(row_url_policy_refusal(e))
+            refused = repeat_url_refusal(e, target, ctx, allowed_ranges=self._allowed_ranges) if type(e) is SourceRequestNotSentError else e
+            return TransformResult.error(row_url_policy_refusal(refused))
 
         # Fetch URL using pinned IP (prevents DNS rebinding between validation and fetch)
         parse = ResponseParse(self._admit_content)
@@ -1708,14 +1707,16 @@ class WebScrapeTransform(BaseTransform):
                 total_body_bytes += len(response.content)
                 if total_body_bytes > pagination.max_total_body_bytes:
                     return _page_error(
-                        {"reason": "pagination_limit_exceeded", "max_body_bytes": pagination.max_total_body_bytes}, pagination_pages
+                        {"reason": "pagination_limit_exceeded", "cause": "body_size", "max_body_bytes": pagination.max_total_body_bytes},
+                        pagination_pages,
                     )
                 page_contents.append(content)
                 content = self._aggregate_page_contents(page_contents)
                 record_count = len(records or ()) + len(page.records or ())
                 if len(content) > pagination.max_total_content_chars or record_count > pagination.max_total_records:
                     return _page_error(
-                        {"reason": "pagination_limit_exceeded", "error": "aggregate output limit exceeded"}, pagination_pages
+                        {"reason": "pagination_limit_exceeded", "error": "aggregate output limit exceeded", "cause": "output_size"},
+                        pagination_pages,
                     )
                 if time_limit.reached(pagination_pages):
                     return _page_error(page_time_limit_reason(), pagination_pages)
@@ -1745,9 +1746,11 @@ class WebScrapeTransform(BaseTransform):
             if next_target is None or not isinstance(outcome, Follow):
                 raise FrameworkBugError("Pagination continued without a selected target")
             try:
-                safe_next = self._validate_pagination_url(
-                    next_target, ctx, request_headers=request_headers, pages_sent=len(pagination_pages)
-                )
+                safe_next = self._validate_pagination_url(next_target, ctx, request_headers=request_headers)
+            except SourceRequestNotSentError as unsent:
+                repeated = repeat_url_refusal(unsent, next_target, ctx, allowed_ranges=self._allowed_ranges, pages=pagination_pages)
+                stop = ResponseRefusedReason.LINK_NOT_ALLOWED if repeated is not None else None
+                return _page_error(row_url_policy_refusal(repeated), pagination_pages, stop=stop)
             except (SSRFBlockedError, SSRFNetworkError) as exc:
                 return _page_error(row_url_policy_refusal(exc), pagination_pages, stop=ResponseRefusedReason.LINK_NOT_ALLOWED)
             # The next page shares the remaining budget with the whole walk.
@@ -1927,24 +1930,19 @@ class WebScrapeTransform(BaseTransform):
             return None, None, first_refusal
         return rows, provenance, None
 
-    def _validate_pagination_url(
-        self, target: HttpTarget, ctx: TransformContext, *, request_headers: dict[str, str], pages_sent: int
-    ) -> SSRFSafeRequest:
+    def _validate_pagination_url(self, target: HttpTarget, ctx: TransformContext, *, request_headers: dict[str, str]) -> SSRFSafeRequest:
         """Admit every discovered GET through the same origin and SSRF gates."""
         url = target.url
         validate_allowed_http_origin(target, self._allowed_origins)
         session = ctx.call_mode_session
         if session is not None and session.mode in (RunMode.REPLAY, RunMode.VERIFY):
-            try:
-                archived = session.replay_ssrf_request(
-                    original_url=url,
-                    audited_url=fingerprint_url(url),
-                    call_type=CallType.HTTP,
-                    current_state_id=ctx.state_id,
-                    current_operation_id=None,
-                )
-            except SourceRequestNotSentError as unsent:
-                raise repeat_url_refusal(unsent, target, allowed_ranges=self._allowed_ranges, pages_sent=pages_sent) from unsent
+            archived = session.replay_ssrf_request(
+                original_url=url,
+                audited_url=fingerprint_url(url),
+                call_type=CallType.HTTP,
+                current_state_id=ctx.state_id,
+                current_operation_id=None,
+            )
             archived_safe = validate_archived_ssrf_request(target, archived, allowed_ranges=self._allowed_ranges)
             if session.mode is RunMode.REPLAY:
                 return archived_safe
