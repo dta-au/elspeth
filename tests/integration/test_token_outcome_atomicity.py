@@ -15,6 +15,7 @@ from sqlalchemy.engine import Connection
 from elspeth.contracts import ExecutionError, NodeStateStatus, NodeType
 from elspeth.contracts.audit import DISCARD_SINK_NAME, TokenRef
 from elspeth.contracts.enums import TerminalOutcome, TerminalPath
+from elspeth.core.landscape import database
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.factory import RecorderFactory
@@ -156,13 +157,15 @@ def test_sqlite_process_cannot_mutate_node_state_between_validation_and_insert(
     assert len(outcomes_count) == 1
 
 
-def test_sqlite_writer_lock_contention_uses_landscape_error_taxonomy(tmp_path: Path) -> None:
+def test_sqlite_writer_lock_contention_uses_landscape_error_taxonomy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     db_path = tmp_path / "outcome-lock-contention.db"
     db, factory, run_id, token_id, _state_id = _build_discard_candidate(db_path)
 
     # The PRAGMA is connection-local and persists when SQLAlchemy returns this
     # DBAPI connection to the pool, keeping the regression fast while a raw
-    # connection holds SQLite's single writer slot.
+    # connection holds SQLite's single writer slot. The write asks again for
+    # the run liveness window, so that is short here too.
+    monkeypatch.setattr(database, "DEFAULT_RUN_LIVENESS_WINDOW_SECONDS", 0.1)
     with db.engine.connect() as conn:
         conn.exec_driver_sql("PRAGMA busy_timeout=50")
 

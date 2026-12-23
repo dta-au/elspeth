@@ -44,6 +44,7 @@ import {
   dispatchArtifactViewIntent,
 } from "./lib/composer-events";
 import { useAuthStore } from "./stores/authStore";
+import { EMAIL_VERIFICATION_RESULT, useEmailVerificationStore } from "./stores/emailVerificationStore";
 import { useMailboxStore } from "./stores/mailboxStore";
 import { initStoreSubscriptions, requestValidate } from "./stores/subscriptions";
 import { useSessionStore } from "./stores/sessionStore";
@@ -120,6 +121,9 @@ function App() {
   const [catalogOpen, setCatalogOpen] = useState(false);
   const logout = useAuthStore((s) => s.logout);
   const authUser = useAuthStore((s) => s.user);
+  const signedInAs = authUser?.username;
+  const emailVerification = useEmailVerificationStore((s) => s.outcome);
+  const dismissEmailVerification = useEmailVerificationStore((s) => s.dismiss);
   const [showPeopleAccess, setShowPeopleAccess] = useState(false);
   // Whether the account menu offers People & access. Asked of the server's
   // capability projection, once per signed-in identity: the entry must not
@@ -638,6 +642,25 @@ function App() {
         ),
       });
     }
+    if (emailVerification !== null && signedInAs !== undefined) {
+      notices.push({
+        kind: "email-verification",
+        role: emailVerification === "verified" ? "status" : "alert",
+        tone: emailVerification === "verified" ? "success" : "error",
+        content: `${EMAIL_VERIFICATION_RESULT[emailVerification]} You are still signed in as ${signedInAs}.`,
+        action: (
+          <Button
+            variant="bare"
+            type="button"
+            className="alert-banner-action"
+            onClick={dismissEmailVerification}
+            aria-label="Dismiss"
+          >
+            Dismiss
+          </Button>
+        ),
+      });
+    }
     if (staleBuildDetected) {
       notices.push({
         kind: "stale-build",
@@ -710,11 +733,14 @@ function App() {
     sharedImportedBy,
     backendAvailable,
     checkHealth,
+    dismissEmailVerification,
+    emailVerification,
     healthChecking,
     lastHealthCheckAt,
     openSecrets,
     preferencesError,
     redirectToast,
+    signedInAs,
     staleBuildDetected,
     systemStatus,
   ]);

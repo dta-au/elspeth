@@ -17,7 +17,7 @@ from threading import Event
 from time import monotonic
 from uuid import uuid4
 
-from sqlalchemy import Connection, and_, select, text
+from sqlalchemy import Connection, and_, func, select, text
 
 from elspeth.contracts import errors as contract_errors
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, mint_worker_id
@@ -28,7 +28,13 @@ from elspeth.contracts.payload_policy import ArbitrationLimits
 from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository, fenced_leader_transaction
-from elspeth.core.landscape.schema import PayloadPermitState, PayloadReservationState, PayloadWorkKind, PayloadWorkState
+from elspeth.core.landscape.schema import (
+    PayloadMemberState,
+    PayloadPermitState,
+    PayloadReservationState,
+    PayloadWorkKind,
+    PayloadWorkState,
+)
 from elspeth.core.landscape.schema import payload_members_table as members
 from elspeth.core.landscape.schema import payload_permits_table as permits
 from elspeth.core.landscape.schema import payload_quarantine_table as quarantine
@@ -38,7 +44,7 @@ from elspeth.core.payload_ledger import arbitration, cleanup, closure, discrepan
 from elspeth.core.payload_ledger.arbitration import ArbitrationScope, PayloadContentionError, PayloadDeadlineError
 from elspeth.core.payload_ledger.binding import PayloadBindingError
 from elspeth.core.payload_ledger.discovery import PurgeCursor, discover_on
-from elspeth.core.payload_ledger.durability import PayloadCommitUnknown, durable_transaction
+from elspeth.core.payload_ledger.durability import PayloadCommitUnknown, PayloadRemovalRefused, durable_transaction, require_removal_route
 from elspeth.core.payload_ledger.liveness import AdvisoryFallback, LockMode
 from elspeth.core.payload_ledger.supervision import LocalSupervisor
 
@@ -97,8 +103,11 @@ class PurgeQualification:
             raise PayloadBindingError("Expected external activation for this purge authority")
 
     def qualify(self, scope: ArbitrationScope) -> effects.LocalQualification:
+        """Every removal needs this result, so refuse here before any work is retired or reserved."""
         self.require_target(scope.db, scope.binding)
         effects._require_exclusive(scope)
+        with scope.transaction() as conn:
+            require_removal_route(conn)
         local = effects.LocalQualification(scope=scope, mount=self.mount)
         with effects._root(scope.binding) as fd:
             effects._require_local(scope, fd, local)
@@ -683,6 +692,15 @@ class _Batch:
             if previous is PayloadWorkState.APPROVED and not self.remaining:
                 break
             if previous is PayloadWorkState.ADMITTED:
+                with self.scope.transaction() as conn:
+                    returning = closure.returning_on(conn, plan)
+                if returning:
+                    # A refused purge began to give this group back. No permit can follow.
+                    if self._quarantine(plan) or not self._return_admitted(plan):
+                        self.pending.append(plan)
+                    else:
+                        self.withdrawn.append(plan.work_id)
+                    return True
                 for reservation in owned:
                     if self._quarantine(plan):
                         break
@@ -953,6 +971,100 @@ class _Batch:
         if self.close is CloseState.NO_EPOCH:
             self.close = CloseState.FAILED
 
+    def _still_held(self, plan: closure.ClosurePlan) -> int:
+        m = members.c
+        with self.scope.transaction() as conn:
+            count = conn.scalar(
+                select(func.count()).select_from(members).where(m.work_id == plan.work_id, m.state == PayloadMemberState.RESERVED)
+            )
+        return 0 if count is None else count
+
+    def _start_withdrawal(self, plan: closure.ClosurePlan) -> closure.ClosurePlan:
+        with durable_transaction(
+            self.db, transaction=self.scope.transaction, confirm=lambda conn: closure.matches_closure_on(conn, self.binding, updated)
+        ) as conn:
+            updated = closure.withdraw_closure_on(conn, self.binding, plan)
+        return updated
+
+    def _return_page(self, plan: closure.ClosurePlan, verified: frozenset[str]) -> closure.ClosurePlan:
+        with durable_transaction(
+            self.db, transaction=self.scope.transaction, confirm=lambda conn: closure.matches_closure_on(conn, self.binding, updated)
+        ) as conn:
+            updated = closure.return_closure_on(conn, self.binding, plan, verified=verified, limit=self.policy.page_size)
+        return updated
+
+    def _withdraw(self, plan: closure.ClosurePlan) -> int:
+        """Give one unfinished closure back. Return how many members must stay held."""
+        held = self._still_held(plan)
+        if held and self._quarantine(plan):
+            return held
+        if plan.state is PayloadWorkState.ADMITTED:
+            return held if held and not self._return_admitted(plan) else 0
+        if plan.state is not PayloadWorkState.WITHDRAWING:
+            plan = self._start_withdrawal(plan)
+        while plan.state is not PayloadWorkState.WITHDRAWN:
+            self._admitting()
+            plan, _ = self._page(plan)
+        return 0
+
+    def _return_admitted(self, plan: closure.ClosurePlan) -> bool:
+        """Return a whole admitted group, or nothing of it if any part was or may yet be removed."""
+        with self.scope.transaction() as conn:
+            unproven = issuance.returnable_on(conn, self.binding, work_id=plan.work_id)
+        if unproven is None:
+            return False
+        # No database lock is held here. Exclusive arbitration keeps each answer true.
+        for key in unproven:
+            self._admitting()
+            if not effects.file_verified(self.scope, key):
+                return False
+        verified = frozenset(unproven)
+        while plan.state is PayloadWorkState.ADMITTED:
+            self._admitting()
+            plan = self._return_page(plan, verified)
+        return True
+
+    def _give_back(self) -> str:
+        """Release the content of unfinished removals while no removal may start.
+
+        A run that writes reserved or frozen content is refused, so a refused
+        purge must not leave its earlier work behind. A group stays held if one
+        of its permits is outstanding, a member was already removed, a file
+        with an earlier permit could not be verified, or it is quarantined.
+        """
+        held, after, complete = 0, None, False
+        try:
+            with arbitration.arbitrate(
+                self.db,
+                self.binding,
+                LockMode.EXCLUSIVE,
+                owner_id=self.planner_id,
+                limits=self.policy.arbitration,
+                deadline=monotonic() + self.policy.batch_seconds,
+            ) as self.scope:
+                while True:
+                    with self.scope.transaction() as conn:
+                        page = closure.pending_closures_on(conn, self.binding, after=after, limit=self.policy.page_size)
+                    for plan in page:
+                        self._admitting()
+                        held += self._withdraw(plan)
+                        after = plan.cursor
+                    if len(page) < self.policy.page_size:
+                        complete = True
+                        break
+        except (effects.EffectStopped, PayloadDeadlineError, PayloadContentionError, PayloadCommitUnknown):
+            # Every page is a decision of its own. The next command reads what was stored.
+            complete = False
+        notes = []
+        if not complete:
+            notes.append("Unfinished removals were not all given back: repeat this command until it no longer says so.")
+        if held:
+            notes.append(
+                f"{held} payload(s) stay held by an unfinished removal, and a run that writes the same content is refused. "
+                "Empty synchronous_standby_names, finish the purge, then set the names again."
+            )
+        return " ".join(notes) if notes else "No unfinished removal holds content that a run needs."
+
     def run(self, scope: ArbitrationScope) -> None:
         self.scope = scope
         self.remaining = scope.batch_limit
@@ -1029,6 +1141,9 @@ class _Batch:
                 ):
                     self.stopped = self.more = True
                     return self._progress(fallback, waited)
+                refusal = primary.__cause__ if isinstance(primary, PayloadCommitUnknown) else primary
+                if isinstance(refusal, PayloadRemovalRefused):
+                    raise PayloadRemovalRefused(f"{refusal} {self._give_back()}") from primary
             raise
         self._finish_after_yield()
         return self._progress(fallback, waited)

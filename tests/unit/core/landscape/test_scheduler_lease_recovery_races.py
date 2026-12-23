@@ -91,6 +91,7 @@ from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecis
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkItem, TokenWorkStatus
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
+from elspeth.core.landscape import database
 from elspeth.core.landscape.bind_budget import BIND_BUDGET_PER_STATEMENT
 from elspeth.core.landscape.database import LandscapeDB, Tier1Engine
 from elspeth.core.landscape.factory import RecorderFactory
@@ -380,13 +381,15 @@ def _is_token_work_items_update(statement: str) -> bool:
     return statement.lstrip().upper().startswith("UPDATE TOKEN_WORK_ITEMS")
 
 
-def _lower_busy_timeout(engine: Tier1Engine, ms: int = 100) -> None:
-    """Shrink the pooled connection's busy_timeout so lock-exclusion paths
-    fail fast in tests instead of polling the production 5000 ms window.
+def _lower_busy_timeout(engine: Tier1Engine, monkeypatch: pytest.MonkeyPatch, ms: int = 100) -> None:
+    """Shrink the pooled connection's busy_timeout, and the window for which a
+    write asks again, so lock-exclusion paths fail fast in tests instead of
+    waiting out the production 5000 ms and 80 s.
 
     The engine's QueuePool holds a single DBAPI connection under sequential
     single-threaded use, so adjusting it directly is deterministic.
     """
+    monkeypatch.setattr(database, "DEFAULT_RUN_LIVENESS_WINDOW_SECONDS", ms / 1000)
     raw = engine.raw_connection()
     try:
         driver = raw.driver_connection
@@ -1140,7 +1143,7 @@ def test_ts06_recovery_cas_rechecks_bundle_and_rolls_back_same_transaction_corru
 
 
 def test_claim_ready_probing_mid_sweep_is_lock_excluded_until_recovery_commits(
-    engines: tuple[Tier1Engine, Tier1Engine],
+    engines: tuple[Tier1Engine, Tier1Engine], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Item (c), interleaving 1 — write-intent discipline: a concurrent
     claimant that probes AFTER the sweep's batch UPDATE has executed but
@@ -1161,7 +1164,7 @@ def test_claim_ready_probing_mid_sweep_is_lock_excluded_until_recovery_commits(
     _seed_run_rows_tokens(sweep_engine, ("token-0",))
     original = _enqueue_tokens(sweep_repo, ("token-0",))["token-0"]
     _expire_leases(sweep_engine, sweep_repo, ("token-0",))
-    _lower_busy_timeout(claim_engine)
+    _lower_busy_timeout(claim_engine, monkeypatch)
 
     mid_sweep_outcomes: list[TokenWorkItem | OperationalError | None] = []
 
@@ -1216,7 +1219,7 @@ def test_claim_ready_probing_mid_sweep_is_lock_excluded_until_recovery_commits(
 
 
 def test_peer_recovery_in_select_update_window_is_lock_excluded_and_loses_cleanly_after_commit(
-    engines: tuple[Tier1Engine, Tier1Engine],
+    engines: tuple[Tier1Engine, Tier1Engine], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Item (c), interleaving 2 — write-intent discipline: a second connection using the same leader token
     that tries to recover the same item inside the caller sweep's
@@ -1237,7 +1240,7 @@ def test_peer_recovery_in_select_update_window_is_lock_excluded_and_loses_cleanl
     _seed_run_rows_tokens(sweep_engine, ("token-0",))
     original = _enqueue_tokens(sweep_repo, ("token-0",))["token-0"]
     _expire_leases(sweep_engine, sweep_repo, ("token-0",))
-    _lower_busy_timeout(peer_engine)
+    _lower_busy_timeout(peer_engine, monkeypatch)
 
     peer_outcomes: list[OperationalError] = []
 
@@ -1279,7 +1282,7 @@ def test_peer_recovery_in_select_update_window_is_lock_excluded_and_loses_cleanl
 
 
 def test_peer_claim_in_select_update_window_is_lock_excluded_single_owner(
-    engines: tuple[Tier1Engine, Tier1Engine],
+    engines: tuple[Tier1Engine, Tier1Engine], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Item (c), interleaving 3 (mirror window inside claim_ready) —
     write-intent discipline: a peer claim attempted between the caller
@@ -1294,7 +1297,7 @@ def test_peer_claim_in_select_update_window_is_lock_excluded_single_owner(
     peer_repo = TokenSchedulerRepository(peer_engine)
     _seed_run_rows_tokens(claim_engine, ("token-0",))
     original = _enqueue_tokens(claim_repo, ("token-0",))["token-0"]
-    _lower_busy_timeout(peer_engine)
+    _lower_busy_timeout(peer_engine, monkeypatch)
 
     peer_outcomes: list[OperationalError] = []
 

@@ -108,6 +108,16 @@ class _MachineOutput:
     parameter: str
     value: str | bool
 
+    @property
+    def events_on_stderr(self) -> bool:
+        """Whether the command writes error events to stderr beside the logs.
+
+        ``--format json`` commands do. A ``--json`` report stands alone on
+        stdout, and its logs stay text: deployment jobs pick the report out
+        of a container log that merges both streams, as its only JSON line.
+        """
+        return self.value == "json"
+
 
 _JSON_FLAG = _MachineOutput("json_output", True)
 _JSON_FORMAT = _MachineOutput("output_format", "json")
@@ -132,7 +142,7 @@ class ElspethCommand(TyperCommand):
     def invoke(self, ctx: click.Context) -> object:
         mode = self.machine_output
         if mode is not None and ctx.params[mode.parameter] == mode.value:
-            route_elspeth_logs_to_stderr()
+            route_elspeth_logs_to_stderr(json_lines=mode.events_on_stderr)
             with reserve_stdout():
                 return self._invoke_leaf(ctx)
         return self._invoke_leaf(ctx)
@@ -4244,7 +4254,7 @@ def export_resume(
                 import json as json_module
 
                 typer.echo(
-                    json_module.dumps({**export_info, "event": "export_resume_refused", "cause": refusal.cause.value}, indent=2),
+                    json_module.dumps({**export_info, "event": "export_resume_refused", "cause": refusal.cause.value}),
                     err=True,
                 )
             else:

@@ -1176,6 +1176,17 @@ def test_runbook_requires_immutable_rds_trust_before_release_promotion() -> None
     assert text.index("landscape_tls") < text.index("0.8.0-RC-290726")
 
 
+def test_commit_route_check_is_named_wherever_the_doctor_checks_are_required() -> None:
+    maintenance = REPO_ROOT / "docs" / "runbooks" / "database-maintenance.md"
+    assert "\n## Commit requirements\n" in maintenance.read_text(encoding="utf-8")
+    for guide in (RUNBOOK, COLD_INSTALL_RUNBOOK, TERRAFORM_README):
+        text = guide.read_text(encoding="utf-8")
+        required = text[text.index("`landscape_tls`") :]
+        assert required.index("`landscape_commit_route`") < required.index("`session_schema`") < required.index("`landscape_schema`")
+        (link,) = re.findall(r"\(([^)\s]*database-maintenance\.md)#commit-requirements\)", text)
+        assert (guide.parent / link).resolve() == maintenance
+
+
 def test_terraform_readme_one_shot_verifier_fails_closed_per_step() -> None:
     """run_one_shot() must never print its ok line after a failed step: each
     of run-task, wait tasks-stopped, and the exit-code test reports a

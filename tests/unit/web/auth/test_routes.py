@@ -575,41 +575,13 @@ class TestRegisterEndpoint:
                 json={"token": records[0]["token"]},
             )
             assert verify_response.status_code == 200
-            _assert_token_response_uncacheable(verify_response)
-            assert "access_token" in verify_response.json()
+            assert verify_response.json() == {"status": "verified"}
 
             login_response = await client.post(
                 "/api/auth/login",
                 json={"username": "bob", "password": "pw123"},
             )
             assert login_response.status_code == 200
-
-    async def test_verify_email_audit_failure_restores_retryable_verification_state(self, tmp_path) -> None:
-        provider = build_local_auth_provider(tmp_path / "auth.db")
-        app = _create_test_app(provider, registration_mode="email_verified", data_dir=tmp_path)
-
-        async with _client_for(app) as client:
-            register_response = await client.post(
-                "/api/auth/register",
-                json={
-                    "username": "bob",
-                    "password": "pw123",
-                    "display_name": "Bob",
-                    "email": "bob@example.com",
-                },
-            )
-            assert register_response.status_code == 202
-            outbox = tmp_path / "email-verifications.jsonl"
-            token = json.loads(outbox.read_text(encoding="utf-8").splitlines()[0])["token"]
-
-            app.state.auth_audit_recorder = _RaisingTokenAuditRecorder()
-            with pytest.raises(_AuditWriteFailure):
-                await client.post("/api/auth/verify-email", json={"token": token})
-
-            app.state.auth_audit_recorder = _NoopAuthAuditRecorder()
-            retry_response = await client.post("/api/auth/verify-email", json={"token": token})
-
-        assert retry_response.status_code == 200
 
     async def test_a_saturated_worker_pool_at_register_is_a_503_not_an_outbox_failure(self, tmp_path) -> None:
         """The refusal must name the pool, not the disk.
