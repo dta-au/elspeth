@@ -951,7 +951,7 @@ async def _service_lifespan(app: FastAPI) -> AsyncIterator[None]:
         await session_service.reconcile_consumed_archives()
         # Inline custody stages are part of the blob integrity protocol, not
         # best-effort orphan bookkeeping. Do not serve until every stage has a
-        # row-authoritative outcome.
+        # row-authoritative outcome or is reported as its own session's damage.
         await app.state.blob_service.reconcile_inline_custody_publications()
 
         # An SSO deployment resolves its IdP endpoints (break-glass override or

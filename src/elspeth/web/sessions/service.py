@@ -170,6 +170,7 @@ from elspeth.web.sessions._persist_payload import (
     StatePayload,
 )
 from elspeth.web.sessions.archive_quarantine import (
+    ArchiveQuarantineError,
     ArchiveQuarantineIdentity,
     archive_quarantine_operation_ids,
     archive_quarantine_session_ids,
@@ -177,6 +178,7 @@ from elspeth.web.sessions.archive_quarantine import (
     list_archive_quarantine_manifests,
     prepare_archive_quarantine,
     purge_archive_quarantine,
+    reports_storage_failure,
     restore_archive_quarantine,
     retire_archive_quarantine,
     stage_archive_quarantine,
@@ -2710,6 +2712,10 @@ class SessionServiceImpl:
         Startup and periodic callers use the same path. Custody drains late
         blob writers and serializes replica cleanup; the DB proof releases its
         transaction before any blocking filesystem work begins.
+
+        A damaged obligation costs only its own session: it is reported, kept
+        for repair by hand, and the pass goes on. A failure of the storage or
+        the database ends the pass. Returns how many obligations were retired.
         """
         if self._data_dir is None:
             return 0
@@ -2717,21 +2723,33 @@ class SessionServiceImpl:
 
         def _sync() -> int:
             retired = 0
-            for session_id in archive_quarantine_session_ids(data_dir):
+            listing = archive_quarantine_session_ids(data_dir)
+            if listing.unassigned_entries:
+                self._log.error("session_archive_leftover_unassigned", entries=listing.unassigned_entries)
+            for session_id in listing.session_ids:
                 with try_blob_custody_session_lock(self._engine, str(session_id)) as acquired:
                     if not acquired:
                         continue
-                    if not self._session_operation_authority.archive_cleanup_is_consumed(session_id):
-                        continue
-                    # Validate all obligations before deleting any one of them.
-                    list_archive_quarantine_manifests(data_dir, session_id)
-                    # A discovery snapshot may precede a peer's retirement.
-                    # Re-list under custody, never act on that stale snapshot.
-                    for identity in archive_quarantine_operation_ids(data_dir, session_id):
-                        canonical = data_dir / "blobs" / str(session_id)
-                        purge_archive_quarantine(data_dir, identity, canonical)
-                        retire_archive_quarantine(data_dir, identity)
-                        retired += 1
+                    try:
+                        if not self._session_operation_authority.archive_cleanup_is_consumed(session_id):
+                            continue
+                        # Validate all obligations before deleting any one of them.
+                        list_archive_quarantine_manifests(data_dir, session_id)
+                        # A discovery snapshot may precede a peer's retirement.
+                        # Re-list under custody, never act on that stale snapshot.
+                        for identity in archive_quarantine_operation_ids(data_dir, session_id):
+                            canonical = data_dir / "blobs" / str(session_id)
+                            purge_archive_quarantine(data_dir, identity, canonical)
+                            retire_archive_quarantine(data_dir, identity)
+                            retired += 1
+                    except (ArchiveQuarantineError, AuditIntegrityError) as damage:
+                        if reports_storage_failure(damage):
+                            raise
+                        self._log.error(
+                            "session_archive_leftover_damaged",
+                            session_id=str(session_id),
+                            error_type=type(damage).__name__,
+                        )
             return retired
 
         return cast(int, await self._run_sync(_sync))

@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Final, Never, TypedDict, TypeVar, cast
 from uuid import UUID, uuid4, uuid5
 
+import structlog
 from opentelemetry import metrics
 from sqlalchemy import Engine, select
 from sqlalchemy.engine import Connection, Row
@@ -79,6 +80,7 @@ from elspeth.web.coordination.quota_authority import (
     refuse_unrecorded_quota_exceeded,
     session_storage_bytes_on_connection,
 )
+from elspeth.web.sessions.archive_quarantine import reports_storage_failure
 from elspeth.web.sessions.converters import pipeline_dict_from_record
 from elspeth.web.sessions.fork_custody import _fork_blob_plan_identity_from_content
 from elspeth.web.sessions.locking import _blob_custody_session_lock as _blob_custody_session_lock
@@ -1890,6 +1892,44 @@ def publish_inline_custody_publication_locked(engine: Engine, publication: Inlin
         _require_stable_custody_root(publication.storage.parent.parent, custody_root_fd)
 
 
+def _report_damaged_inline_custody(session_name: str, *, error_type: str) -> None:
+    """Name the damage and, where the directory names one, its session; never the path."""
+    try:
+        session_id = str(UUID(session_name))
+    except ValueError:
+        session_id = None
+    structlog.get_logger(__name__).error(
+        "session_inline_custody_damaged",
+        session_id=session_id,
+        error_type=error_type,
+    )
+
+
+@contextmanager
+def _confine_inline_custody_damage(
+    session_name: str,
+    *,
+    held_connection: Connection | None,
+    custody_root: Path,
+    custody_root_fd: int,
+) -> Iterator[None]:
+    """Let a damaged stage or blob row cost only its own session.
+
+    The damaged files are kept and every later read of them refuses. A lost
+    custody connection, a replaced blob root and a failure of the storage
+    belong to no one session and still end the reconciliation.
+    """
+    try:
+        yield
+    except (AuditIntegrityError, BlobContentMissingError, BlobIntegrityError) as damage:
+        if held_connection is not None and (held_connection.closed or held_connection.invalidated):
+            raise
+        if reports_storage_failure(damage):
+            raise
+        _require_stable_custody_root(custody_root, custody_root_fd)
+        _report_damaged_inline_custody(session_name, error_type=type(damage).__name__)
+
+
 def reconcile_inline_custody_publications(engine: Engine, data_dir: Path) -> None:
     """Complete committed inline stages and purge stages whose rows rolled back."""
     custody_root = data_dir.expanduser().resolve() / "blobs"
@@ -1901,11 +1941,20 @@ def reconcile_inline_custody_publications(engine: Engine, data_dir: Path) -> Non
             session_observed = os.stat(session_name, dir_fd=custody_root_fd, follow_symlinks=False)
             session_dir = custody_root / session_name
             if stat.S_ISLNK(session_observed.st_mode):
-                raise AuditIntegrityError(f"Inline custody session directory is a symbolic link: {session_dir}")
+                _report_damaged_inline_custody(session_name, error_type=AuditIntegrityError.__name__)
+                continue
             if not stat.S_ISDIR(session_observed.st_mode):
                 continue
             session_id = session_name
-            with _blob_custody_session_lock(engine, session_id) as held_connection:
+            with (
+                _blob_custody_session_lock(engine, session_id) as held_connection,
+                _confine_inline_custody_damage(
+                    session_name,
+                    held_connection=held_connection,
+                    custody_root=custody_root,
+                    custody_root_fd=custody_root_fd,
+                ),
+            ):
                 _require_stable_custody_root(custody_root, custody_root_fd)
                 session_fd = _open_stable_custody_session(
                     custody_root_fd,
@@ -1954,7 +2003,10 @@ def reconcile_inline_custody_publications(engine: Engine, data_dir: Path) -> Non
                         if type(row.storage_path) is not str or type(row.filename) is not str:
                             raise AuditIntegrityError(f"Inline custody artifact for {blob_id} has a non-string storage path")
                         storage = Path(row.storage_path)
-                        sanitized_filename = sanitize_filename(row.filename)
+                        try:
+                            sanitized_filename = sanitize_filename(row.filename)
+                        except ValueError as exc:
+                            raise AuditIntegrityError(f"Inline custody artifact for {blob_id} has an invalid filename") from exc
                         expected_storage = inline_custody_storage_path(
                             data_dir,
                             session_id=session_id,

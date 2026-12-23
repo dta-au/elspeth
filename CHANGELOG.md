@@ -556,6 +556,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - YAML export accepts an imported pipeline whose credential option is exactly
   `${NAME}`, where `NAME` is one of your secrets and may be used there. The
   exported file keeps `${NAME}`.
+- A damaged leftover of one session on disk is reported and kept for repair by hand;
+  the server starts, and the cleanup of all other sessions goes on.
 - One stored Composer operation whose text is not valid UTF-8 no longer stops
   the worker and admission for every other session on SQLite. A lost or
   locked database is still reported as before.
