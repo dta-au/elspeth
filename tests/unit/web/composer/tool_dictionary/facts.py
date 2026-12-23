@@ -286,6 +286,7 @@ def surface_facts(snapshot: RegistrarSnapshot, record: InventoryRecord) -> tuple
         leaves, carried = _result_leaves(surface, tool, data)
         facts.append(
             SurfaceFacts(
+                tool=record.tool,
                 surface=surface,
                 arguments=arguments,
                 model_schema=model_schema,

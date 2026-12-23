@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 from collections.abc import Callable
 from dataclasses import replace
@@ -241,6 +242,18 @@ async def test_the_protocol_refuses_arguments_that_are_no_object_before_any_tool
     for change in changes:
         with pytest.raises(ValueError, match=f"contradicts {claim.id}"):
             _assess(live, altered(refused, "array", "mcp", change), entry)
+
+
+def test_only_the_floor_builds_an_assessment() -> None:
+    root = Path(__file__).parents[5]
+    builders = [
+        path.relative_to(root).as_posix()
+        for folder in ("src/elspeth/web/composer/tool_dictionary", "scripts/cicd")
+        for path in sorted((root / folder).glob("*.py"))
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == FloorAssessment.__name__
+    ]
+    assert builders == ["src/elspeth/web/composer/tool_dictionary/floor.py"]
 
 
 def test_an_open_question_proves_nothing_and_stays_owed(live: RegistrarSnapshot, runs: tuple[Run, ...]) -> None:

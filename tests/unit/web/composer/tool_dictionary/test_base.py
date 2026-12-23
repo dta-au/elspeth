@@ -13,7 +13,14 @@ from scripts.cicd.check_composer_tool_dictionary import base_witness_reader, com
 
 from elspeth.web.composer.tool_dictionary.checker import BacklogMismatch, RegistrarSnapshot, check_inventory
 from elspeth.web.composer.tool_dictionary.owners import REGISTRAR_OWNERS, PythonOwnerRef, SymbolRef, ToolId
-from elspeth.web.composer.tool_dictionary.records import ClaimRef, FloorAssessment, InventoryVerdict, RequirementKind, evaluate_inventory
+from elspeth.web.composer.tool_dictionary.records import (
+    SHARED_EXCEPTION,
+    ClaimRef,
+    FloorAssessment,
+    InventoryVerdict,
+    RequirementKind,
+    evaluate_inventory,
+)
 from elspeth.web.composer.tool_dictionary.yaml_contracts import (
     EntryDocument,
     ImplementationBasis,
@@ -1083,7 +1090,7 @@ def test_g4_backlog_equals_what_the_proof_still_owes() -> None:
     entry = parse_entry_text(_REPLACED_ENTRY, "set_metadata")
     owed, empty = parse_backlog_text(_REPLACED_BACKLOG.decode()), parse_backlog_text(_EMPTY_BACKLOG.decode())
     claims = (ClaimRef(ToolId("set_metadata"), "effects.empty_patch"),)
-    complete = FloorAssessment(ToolId("set_metadata"), claims, (), (), False, False)
+    complete = FloorAssessment(ToolId("set_metadata"), claims, (SHARED_EXCEPTION,), (), (), False, False)
     check_inventory(snapshot, (entry,), owed)
     check_inventory(snapshot, (entry,), empty, (complete,))
     for backlog, assessments in ((empty, ()), (owed, (complete,)), (empty, (replace(complete, outstanding=claims),))):

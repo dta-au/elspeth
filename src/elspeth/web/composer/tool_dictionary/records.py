@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Literal
 
-from elspeth.web.composer.tool_dictionary.eligibility import EntryMember, SurfaceCapability, SurfaceKey, ToolEligibility
+from elspeth.web.composer.tool_dictionary.eligibility import EntryMember, EntryPath, SurfaceCapability, SurfaceKey, ToolEligibility
 from elspeth.web.composer.tool_dictionary.owners import (
     FactOwner,
     PassageOwnerRef,
@@ -227,10 +227,14 @@ class WitnessAssessment:
 
 @dataclass(frozen=True, slots=True)
 class FloorAssessment:
-    """Coverage of the submitted evidence for one tool and exactly the claims it was computed over."""
+    """Coverage of the submitted evidence for one tool and exactly the claims it was computed over.
+
+    ``shared`` names the claims of all tools that the proof had to look at beside the tool's own.
+    """
 
     tool: ToolId
     claims: tuple[ClaimRef, ...]
+    shared: tuple[ClaimRef, ...]
     missing: tuple[ProofCell, ...]
     outstanding: tuple[ClaimRef, ...]
     divergent: bool
@@ -259,6 +263,11 @@ class InventoryRecord:
     members: tuple[EntryMember, ...]
 
 
+def shared_claims_of(members: tuple[EntryMember, ...]) -> tuple[ClaimRef, ...]:
+    """The shared claims that a tool with these paths has to answer for beside its own."""
+    return (SHARED_EXCEPTION,) if any(member.path in {EntryPath.WEB, EntryPath.PLANNER} for member in members) else ()
+
+
 def evaluate_inventory(record: InventoryRecord, assessment: FloorAssessment | None) -> ComputedInventoryVerdict:
     """Compute one tool's verdict from its proof. Without a proof the tool owes every claim."""
     if assessment is None:
@@ -267,6 +276,8 @@ def evaluate_inventory(record: InventoryRecord, assessment: FloorAssessment | No
         raise ValueError(f"assessment belongs to another tool: {assessment.tool.value} != {record.tool.value}")
     if assessment.claims != record.claims:
         raise ValueError(f"assessment was computed over other claims: {record.tool.value}")
+    if assessment.shared != shared_claims_of(record.members):
+        raise ValueError(f"assessment was computed over other shared claims: {record.tool.value}")
     outstanding = tuple(claim for claim in record.claims if claim in assessment.outstanding)
     if assessment.complete:
         verdict = InventoryVerdict.VERIFIED

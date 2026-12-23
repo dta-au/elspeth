@@ -12,7 +12,7 @@ from jsonschema import Draft202012Validator
 from pydantic import JsonValue
 
 from elspeth.web.composer.tool_dictionary.eligibility import Carrier, EntryPath, Reach, SurfaceCapability, SurfaceKey, ToolEligibility
-from elspeth.web.composer.tool_dictionary.owners import Registrar
+from elspeth.web.composer.tool_dictionary.owners import Registrar, ToolId
 from elspeth.web.composer.tool_dictionary.records import (
     Binding,
     ClaimRef,
@@ -95,8 +95,9 @@ class CarriedEnvelope:
 
 @dataclass(frozen=True, slots=True)
 class SurfaceFacts:
-    """Resolved owner inputs for one executable surface. Never populated from the reviewed cases."""
+    """Resolved owner inputs for one tool on one executable surface. Never populated from the reviewed cases."""
 
+    tool: ToolId
     surface: SurfaceKey
     arguments: SchemaDocument
     result_leaves: tuple[ResultLeaf, ...]
@@ -205,6 +206,8 @@ def compile_floor(record: InventoryRecord, eligibility: ToolEligibility, facts: 
     surfaces = {row.surface for row in eligibility.rows if row.reach is Reach.ELIGIBLE and row.capability in _EXECUTABLE}
     if not surfaces or eligibility.members != record.members:
         raise ValueError("executable surfaces differ from inventory members")
+    if any(fact.tool != record.tool for fact in facts):
+        raise ValueError(f"surface facts belong to another tool: {record.tool.value}")
     by_surface = {fact.surface: fact for fact in facts}
     if len(by_surface) != len(facts) or len({(r.surface, r.capability) for r in eligibility.rows}) != len(eligibility.rows):
         raise ValueError("duplicate surface facts or eligibility")
@@ -319,6 +322,7 @@ def assess_floor(
     return FloorAssessment(
         record.tool,
         record.claims,
+        shared_claims,
         tuple(cell for cell in required if cell in missing),
         tuple(claim for claim in claims if claim in outstanding),
         divergent,

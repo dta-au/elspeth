@@ -36,6 +36,7 @@ _SCHEMA = SchemaDocument(
     '"$defs":{"T":{"anyOf":[{"type":"string","minLength":1},{"type":"null"}]}}}',
 )
 _FACTS = SurfaceFacts(
+    _TOOL,
     _DIRECT,
     _SCHEMA,
     (
@@ -136,6 +137,11 @@ def test_f1_member_and_mode_coverage_is_independent_of_supplied_facts() -> None:
         scenarios = {cell.scenario for cell in cells if cell.surface == surface}
         assert scenarios >= {Scenario.ADMITTED, Scenario.SUCCESS, Scenario.REFUSAL, Scenario.EQUAL_CONTENT, Scenario.LIFECYCLE}
     assert any(cell.surface == audited and cell.scenario is Scenario.AUDIT for cell in cells)
+
+
+def test_f1_facts_of_another_tool_are_refused() -> None:
+    with pytest.raises(ValueError, match="facts belong to another tool: synthetic"):
+        compile_floor(_RECORD, ToolEligibility((_ROW,)), (replace(_FACTS, tool=ToolId("other")),))
 
 
 def test_f1_strict_wire_and_semantic_constraints_are_independent() -> None:

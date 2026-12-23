@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -12,8 +13,8 @@ from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
 from elspeth.web.composer.tool_dictionary.eligibility import EntryPath
 from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tool_dictionary.records import FloorAssessment, ProofCell, Scenario
-from tests.unit.web.composer.tool_dictionary import facts
-from tests.unit.web.composer.tool_dictionary.claim_samples import altered, assess_sample, sample_entry
+from tests.unit.web.composer.tool_dictionary import binder, facts
+from tests.unit.web.composer.tool_dictionary.claim_samples import altered, assess_sample, sample_entry, sample_record
 from tests.unit.web.composer.tool_dictionary.discovery_cases import discovery_observation, run_discovery_case
 from tests.unit.web.composer.tool_dictionary.evidence import Run, decode_runs
 from tests.unit.web.composer.tool_dictionary.metadata_cases import EDITS, NAME, REFUSALS
@@ -103,6 +104,18 @@ def test_a_text_is_proven_only_when_each_of_its_sentences_is(
     owed = texts(tuple(name for name in _CLAIMS["metadata_is_taught"] if name != case))
     assert owed == {text for text in every if any(sentence in text for sentence in sentences)}
     assert owed and owed != every
+
+
+def test_no_tool_is_assessed_with_the_facts_of_another(
+    live: RegistrarSnapshot, runs: tuple[Run, ...], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The graph edits have the same kind and the same paths, so that only the name in the facts tells them apart."""
+    record = sample_record(live, sample_entry(_TOOL, runs, _CLAIMS))
+    own, foreign = facts.surface_facts(live, record), facts.surface_facts(live, replace(record, tool=ToolId("clear_source")))
+    assert {fact.surface for fact in foreign} == {fact.surface for fact in own}
+    monkeypatch.setattr(binder, "surface_facts", lambda snapshot, record: foreign)
+    with pytest.raises(ValueError, match="facts belong to another tool: set_metadata"):
+        _assess(live, runs)
 
 
 def test_a_new_sentence_needs_a_stated_meaning(live: RegistrarSnapshot, runs: tuple[Run, ...], monkeypatch: pytest.MonkeyPatch) -> None:

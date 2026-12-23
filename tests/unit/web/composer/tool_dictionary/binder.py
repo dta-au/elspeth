@@ -39,6 +39,7 @@ from elspeth.web.composer.tool_dictionary.records import (
     RequirementAssessment,
     Scenario,
     WitnessAssessment,
+    shared_claims_of,
 )
 from elspeth.web.composer.tool_dictionary.yaml_contracts import (
     ClaimSelector,
@@ -253,7 +254,7 @@ def assess_tool(
         tuple(bindings),
         tuple(proofs),
         tuple(witnesses),
-        shared_claims=(SHARED_EXCEPTION,) if framed else (),
+        shared_claims=shared_claims_of(record.members),
     )
 
 
