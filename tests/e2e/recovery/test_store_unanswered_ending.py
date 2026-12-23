@@ -15,26 +15,33 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
+from sqlalchemy import update
 from sqlalchemy.exc import SQLAlchemyError
 
 from elspeth.contracts import PipelineRow, RunStatus
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
 from elspeth.contracts.coordination import StoreUnansweredPolicy
+from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
 from elspeth.core.config import CheckpointSettings
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape import LandscapeDB
+from elspeth.core.landscape.database_clock import read_landscape_transaction_time
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
-from elspeth.core.landscape.schema import RunSourceLifecycleState
+from elspeth.core.landscape.schema import RunSourceLifecycleState, token_work_items_table
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.clock import MockClock
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
+from elspeth.engine.orchestrator.checkpointing import CheckpointCoordinator
+from elspeth.engine.orchestrator.run_finalization import RunFinalization
 from elspeth.engine.orchestrator.source_lifecycle_recorder import SourceLifecycleRecorder
 from elspeth.plugins.infrastructure.results import TransformResult
 from tests.e2e.recovery.harness import (
@@ -159,6 +166,110 @@ def test_a_blip_while_a_resumed_row_is_processed_leaves_the_run_for_a_successor(
     assert len(_coordination_events(crashed.db, crashed.run_id, "finalize")) == 1
 
     _complete_and_check_output(crashed)
+
+
+def _answers_again_before_the_end(monkeypatch: pytest.MonkeyPatch, fault: StatementFault) -> None:
+    """The database is back when the run's own end is decided, so a failed end could be recorded."""
+    real = RunFinalization.stop_heartbeat
+
+    def stop_heartbeat(self: RunFinalization, heartbeat: Any) -> None:
+        fault.disarm()
+        real(self, heartbeat)
+
+    monkeypatch.setattr(RunFinalization, "stop_heartbeat", stop_heartbeat)
+
+
+def _claims_of_the_departed_leader_run_out(crashed: _CrashedRun) -> None:
+    """Pass the time of the item lease, by the database's clock.
+
+    A leader that could not reach the database could not give back the row it
+    was working on either. The row stays claimed until its lease runs out, and
+    a successor waits for that before it takes the row.
+    """
+    with crashed.db.write_connection() as conn:
+        run_out = read_landscape_transaction_time(conn) - timedelta(seconds=1)
+        conn.execute(
+            update(token_work_items_table)
+            .where(token_work_items_table.c.run_id == crashed.run_id, token_work_items_table.c.status == TokenWorkStatus.LEASED.value)
+            .values(lease_expires_at=run_out)
+        )
+
+
+@pytest.mark.parametrize("statements", [2, 3, 4, 10_000])
+def test_an_outage_that_outlasts_the_failure_handling_leaves_the_run_for_a_successor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, statements: int
+) -> None:
+    """The engine's own bookkeeping of the first error meets the same outage."""
+    crashed = _crashed_with_one_pending_row(tmp_path)
+    with _successor(crashed) as first:
+        fault = first.fault("busy", tmp_path / "faults")
+        _answers_again_before_the_end(monkeypatch, fault)
+        _during_first_transform_call(monkeypatch, lambda: fault.arm(statements))
+
+        with pytest.raises((*_DATABASE_FAILURE, AuditIntegrityError)) as ended:
+            first.resume(store_unanswered=_LEAVE)
+
+        assert fault.raised >= 2, ended.value
+        assert first.sink.results == []
+    assert _status(crashed) is RunStatus.RUNNING, repr(ended.value)
+    assert _seat_holder(crashed) is None
+
+    _claims_of_the_departed_leader_run_out(crashed)
+    _complete_and_check_output(crashed)
+
+
+@pytest.mark.parametrize("statements", [1, 10_000])
+def test_an_outage_right_after_a_row_was_written_leaves_the_run_and_the_row_is_not_written_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, statements: int
+) -> None:
+    crashed = _crashed_with_one_pending_row(tmp_path)
+    real = CheckpointCoordinator.maybe_checkpoint
+    with _successor(crashed) as first:
+        fault = first.fault("busy", tmp_path / "faults")
+        _answers_again_before_the_end(monkeypatch, fault)
+
+        def checkpoint(self: CheckpointCoordinator, *args: Any, **arguments: Any) -> None:
+            if first.sink.results and not fault.raised:
+                fault.arm(statements)
+            real(self, *args, **arguments)
+
+        monkeypatch.setattr(CheckpointCoordinator, "maybe_checkpoint", checkpoint)
+
+        with pytest.raises((*_DATABASE_FAILURE, AuditIntegrityError)) as ended:
+            first.resume(store_unanswered=_LEAVE)
+
+        assert fault.raised >= 1, ended.value
+        assert first.sink.results == [_PENDING_ROW]
+    assert _status(crashed) is RunStatus.RUNNING, repr(ended.value)
+    assert _seat_holder(crashed) is None
+
+    _claims_of_the_departed_leader_run_out(crashed)
+    with _successor(crashed) as successor:
+        assert successor.resume() is RunStatus.COMPLETED
+        assert successor.sink.results == []
+    assert _status(crashed) is RunStatus.COMPLETED
+    assert _duplicate_terminal_outcome_tokens(crashed.db, crashed.run_id) == []
+
+
+def test_a_finding_that_could_not_be_recorded_during_an_outage_still_fails_the_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The outage hides nothing: the error that was being handled when it began was about the audit record itself."""
+    crashed = _crashed_with_one_pending_row(tmp_path)
+    with _successor(crashed) as first:
+        fault = first.fault("busy", tmp_path / "faults")
+        _answers_again_before_the_end(monkeypatch, fault)
+
+        def find_damage_as_the_database_goes_away() -> None:
+            fault.arm(10_000)
+            raise AuditIntegrityError("a stored row does not match its hash")
+
+        _during_first_transform_call(monkeypatch, find_damage_as_the_database_goes_away)
+
+        with pytest.raises((*_DATABASE_FAILURE, AuditIntegrityError)):
+            first.resume(store_unanswered=_LEAVE)
+
+        assert fault.raised >= 1
+    assert _status(crashed) is RunStatus.FAILED
+    assert _seat_holder(crashed) is None
 
 
 def test_a_blip_while_resume_rebuilds_its_state_leaves_the_run_for_a_successor(tmp_path: Path) -> None:

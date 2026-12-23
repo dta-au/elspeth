@@ -15,6 +15,7 @@ only a recorded error is judged, with the dialect of its own engine.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from threading import Lock
 from typing import Literal
 from weakref import WeakKeyDictionary
@@ -24,6 +25,7 @@ from sqlalchemy.engine import ExceptionContext
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
+import elspeth.contracts.errors as contract_errors
 from elspeth.core.landscape.database import SQLiteBeginBusy
 from elspeth.core.landscape.errors import LandscapePostCommitError, LandscapeRecordError
 from elspeth.core.payload_ledger.arbitration import transient_reason
@@ -73,20 +75,53 @@ def _database_reason(exc: SQLAlchemyError) -> UnansweredReason | None:
     return None if reason is None or reason == "statement_timeout" else reason
 
 
+def _linked_errors(exc: BaseException) -> Iterator[BaseException]:
+    """Every other error in ``exc``'s cause and context chain, each once."""
+    seen = {id(exc)}
+    pending = [exc]
+    while pending:
+        current = pending.pop()
+        for linked in (current.__cause__, current.__context__):
+            if linked is not None and id(linked) not in seen:
+                seen.add(id(linked))
+                pending.append(linked)
+                yield linked
+
+
 def store_unanswered_reason(exc: BaseException) -> UnansweredReason | None:
     """Name why a watched Landscape database gave no answer, or None when ``exc`` is anything else.
 
-    One hop only, by owned class:
+    ``exc`` itself is judged, never an error further down its chain. The rest
+    of the chain can only refuse: an integrity finding that was being handled
+    when the database went away is still a finding, so a Tier-1 error in the
+    chain that is not itself the database not answering makes this None.
+    """
+    reason = _reason(exc)
+    if reason is None:
+        return None
+    for linked in _linked_errors(exc):
+        if isinstance(linked, contract_errors.TIER_1_ERRORS) and _reason(linked) is None:
+            return None
+    return reason
+
+
+def _reason(exc: BaseException) -> UnansweredReason | None:
+    """Judge one error by its owned class:
 
     - a database error that a watched engine raised;
     - a ``LandscapeRecordError`` whose direct cause is such an error (the
       repositories wrap a failed statement once). ``LandscapePostCommitError``
       is not one: there the row was written;
     - ``SQLiteBeginBusy``: the write lock was not obtained, nothing ran;
-    - ``PayloadCommitUnknown``: a commit was sent and its answer did not come.
-
-    Longer chains are not walked. An error wrapped twice is not named.
+    - ``PayloadCommitUnknown``: a commit was sent and its answer did not come;
+    - an ``AuditIntegrityError`` whose direct cause is one of the above. While
+      the database is still away the engine cannot record the first failure
+      either, and raises that class from the second one. A subclass has a
+      meaning of its own and is not opened, nor is a second such wrapper.
     """
+    if type(exc) is contract_errors.AuditIntegrityError:
+        wrapped = exc.__cause__
+        return None if wrapped is None or type(wrapped) is contract_errors.AuditIntegrityError else _reason(wrapped)
     if isinstance(exc, LandscapePostCommitError):
         return None
     if isinstance(exc, LandscapeRecordError):

@@ -11,6 +11,7 @@ thing at a moment the test chooses.
 from __future__ import annotations
 
 import sqlite3
+from copy import copy
 from pathlib import Path
 from typing import Literal
 
@@ -89,5 +90,7 @@ class StatementFault:
         if self._remaining > 0 and not statement.lstrip().upper().startswith(_CONTROL):
             self._remaining -= 1
             self.raised += 1
-            raise self._error
+            # A driver makes a new error for each statement. One object raised
+            # twice would lose what was being handled when it was first raised.
+            raise copy(self._error)
         return False

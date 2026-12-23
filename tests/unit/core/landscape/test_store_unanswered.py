@@ -15,6 +15,7 @@ from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.pool import QueuePool
 
+from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError
 from elspeth.core.landscape import unanswered
 from elspeth.core.landscape.database import SQLiteBeginBusy
 from elspeth.core.landscape.errors import LandscapePostCommitError, LandscapeRecordError
@@ -39,12 +40,18 @@ def _failed_statement(engine: Engine, kind: SqliteFault, tmp_path: Path) -> DBAP
     return raised.value
 
 
-def _wrapped(error: BaseException, wrapper: type[LandscapeRecordError] = LandscapeRecordError) -> LandscapeRecordError:
+def _wrapped(error: BaseException, wrapper: type[AuditIntegrityError] = LandscapeRecordError) -> AuditIntegrityError:
     """Wrap as a repository does: an owned error raised from the database error."""
     try:
         raise wrapper("the statement failed") from error
-    except LandscapeRecordError as wrapped:
+    except AuditIntegrityError as wrapped:
         return wrapped
+
+
+def _while_handling(first: BaseException, second: BaseException) -> BaseException:
+    """``second`` as it is when raised by the handler of ``first``."""
+    second.__context__ = first
+    return second
 
 
 def test_a_held_lock_on_a_watched_engine_is_no_answer(tmp_path: Path) -> None:
@@ -63,6 +70,40 @@ def test_an_error_is_followed_for_one_wrap_only(tmp_path: Path) -> None:
     error = _failed_statement(engine, "busy", tmp_path)
 
     assert store_unanswered_reason(_wrapped(_wrapped(error))) is None
+
+
+def test_the_engines_own_failure_to_record_a_failure_is_opened_once(tmp_path: Path) -> None:
+    """While the database is away the engine cannot record the first error either, and wraps the second one."""
+    engine = _engine(tmp_path, "audit.db")
+    watch_engine_errors(engine)
+    error = _failed_statement(engine, "busy", tmp_path)
+
+    assert store_unanswered_reason(_wrapped(error, AuditIntegrityError)) == "lock"
+    assert store_unanswered_reason(_wrapped(_wrapped(error), AuditIntegrityError)) == "lock"
+    assert store_unanswered_reason(_wrapped(SQLiteBeginBusy("no write lock"), AuditIntegrityError)) == "lock"
+    assert store_unanswered_reason(_wrapped(_wrapped(error, AuditIntegrityError), AuditIntegrityError)) is None
+    assert store_unanswered_reason(_wrapped(_wrapped(error, LandscapePostCommitError), AuditIntegrityError)) is None
+    assert store_unanswered_reason(_wrapped(_failed_statement(engine, "full", tmp_path), AuditIntegrityError)) is None
+    assert store_unanswered_reason(_wrapped(RuntimeError("a plugin failed"), AuditIntegrityError)) is None
+    assert store_unanswered_reason(AuditIntegrityError("a finding of its own")) is None
+
+
+@pytest.mark.parametrize(
+    "finding", [AuditIntegrityError("a stored row does not match"), OrchestrationInvariantError("an engine rule broke")]
+)
+def test_a_finding_that_was_being_handled_when_the_database_went_away_is_still_a_finding(tmp_path: Path, finding: Exception) -> None:
+    engine = _engine(tmp_path, "audit.db")
+    watch_engine_errors(engine)
+
+    raw = _while_handling(finding, _failed_statement(engine, "busy", tmp_path))
+    assert store_unanswered_reason(raw) is None
+    assert store_unanswered_reason(_wrapped(raw)) is None
+    assert store_unanswered_reason(_wrapped(_wrapped(raw), AuditIntegrityError)) is None
+
+    # What was being handled was the same outage, or an error of a plugin: neither says anything about the record.
+    for first in (_wrapped(_failed_statement(engine, "busy", tmp_path), AuditIntegrityError), RuntimeError("a plugin failed")):
+        again = _while_handling(first, _failed_statement(engine, "busy", tmp_path))
+        assert store_unanswered_reason(_wrapped(again, AuditIntegrityError)) == "lock"
 
 
 def test_an_error_after_the_row_was_written_is_an_answer(tmp_path: Path) -> None:
