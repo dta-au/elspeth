@@ -474,9 +474,12 @@ same rules on its time. While an open quarantine names it, it stays.
 - The live runs and the file's time are read just before each file's
   removal is recorded, and not again at the removal itself, which follows
   within the purge time limit of ten seconds and normally within a tenth of
-  a second. A run that starts, or reuses the file, inside that moment stops
-  with an error at the row that needed it and nothing false is recorded.
-  Resume it if it had finished reading its source, otherwise start it again.
+  a second. A run that reuses the file inside that moment waits for the
+  removal and stores the content again, or records the file first, and then
+  the command leaves it.
+- Do not run the removal while a run is suspended (its process stopped, or
+  its host asleep). After about five minutes without a heartbeat such a run
+  no longer counts as live.
 - A shard folder that a group or others can write to stops the command
   before it enters that folder. The message names such folders. Make each
   one private to the service user (mode 0700) and run the command again.

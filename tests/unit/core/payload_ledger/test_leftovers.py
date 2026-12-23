@@ -425,7 +425,7 @@ class LeftoverCases:
         assert outcomes[True] >= 2 and outcomes[False] >= 2, outcomes
 
     def test_live_runs_that_adopt_old_leftovers_keep_them(self, root: _Root, tmp_path: Path) -> None:
-        """Runs that start later find files of a stopped run, use them, and wait for hours before they record them."""
+        """Runs that start later find files of a stopped run and use them. Each file is recorded before it is used."""
         _, stopped_token = _leader(root.db, tmp_path, run_id="stopped-run")
         contents = [f"left by the stopped run {index}".encode() for index in range(4)]
         keys = [sha256(content).hexdigest() for content in contents]
@@ -453,14 +453,15 @@ class LeftoverCases:
             after = [_file(root.binding, key).stat().st_mtime for key in keys]
             assert all(new > old for new, old in zip(after[:3], before[:3], strict=True)), "adoption gives the file the time of its use"
             assert after[3] == before[3]
+            assert [_digest(root.db, key) for key in keys] == [("ACTIVE", 1)] * 3 + [None], "a file that was there is recorded at once"
             for run_id in ("live-one", "live-two"):
                 _heartbeat(root.db, run_id, seconds=3 * HOUR)
             with _aged():
                 totals, steps = _run(root.db, root.binding, remove=True)
-        assert sorted(key for step in steps for key in step.held) == sorted(keys[:3])
+        assert [key for step in steps for key in step.held] == []
         assert [key for step in steps for key in step.removed] == [keys[3]], "the file nobody adopted is a leftover"
         assert totals.exit_code == 0
-        # Hours later the live runs record what they staged.
+        # Hours later the live runs publish what they stored.
         assert _registers(first, first_token, keys[0], "one") and _registers(first, first_token, keys[1], "two")
         assert _registers(second_run, second_token, keys[2], "three")
         for key, content in zip(keys[:3], contents[:3], strict=True):

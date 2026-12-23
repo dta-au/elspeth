@@ -471,6 +471,8 @@ _OUTSIDE_MEMBER = _outside_columns.add_columns(_member_live.exists().label("curr
 _OUTSIDE_ITEM = _outside_columns.add_columns(_item_live.exists().label("current"))
 # Inside the owner's transaction the same read also samples the clock behind the locks, counts a prior
 # publication of this operation and, on PostgreSQL, reads the commit route without another round trip.
+# It stays a statement of its own that starts after the namespace lock was granted. As a part of the locking
+# statement it would keep that statement's snapshot: PostgreSQL reads only the locked row again after a wait.
 _INSIDE_POSTGRES = _view.add_columns(func.clock_timestamp().label("now"), _prior.label("prior"), *POSTGRES_DURABILITY_COLUMNS)
 _INSIDE_SQLITE = _view.add_columns(func.strftime("%Y-%m-%d %H:%M:%f", "now", type_=DateTime()).label("now"), _prior.label("prior"))
 
@@ -620,6 +622,12 @@ class _View:
             for key, row in self.rows.items()
             if row.state == PayloadDigestState.ACTIVE and row.incarnation == 1 and (row.byte_receipt is None or row.protection_hint != 1)
         )
+
+    @property
+    def removing(self) -> bool:
+        """Retention or the payload cleanup is deciding or removing one of these digests."""
+        states = {row.state for row in self.rows.values()}
+        return bool(self.first.frozen or self.first.issuing or PayloadDigestState.DELETING in states)
 
     def refuse_changed(self, store: LedgerStore, entry: Staged, *, deadline: float) -> None:
         """The digest rows are what staging saw or the same first install, and the names still hold the verified bytes."""
@@ -834,10 +842,11 @@ def stage(store: LedgerStore, contents: dict[str, bytes | None], *, deadline: fl
     None sends the acquisition to the two-phase protocol, which either
     completes it or raises the refusal that protocol has always raised.
 
-    A digest that only other holders protect can be removed by retention until
-    this RUN has a claim on it. Such an attempt is registered here, before
-    its owner relies on it. If retention was faster, the acquisition starts
-    again, because the caller's bytes are still at hand.
+    Until this RUN has a claim, retention can remove a digest that only other
+    holders protect, and the payload cleanup can remove a file that no digest
+    row names. An attempt on either is registered here, before its owner
+    relies on it. If the removal was faster, the acquisition starts again,
+    because the caller's bytes are still at hand.
     """
     delay = 0.05
     while True:
@@ -852,16 +861,20 @@ def stage(store: LedgerStore, contents: dict[str, bytes | None], *, deadline: fl
                 # Its authority has ended. The two-phase protocol names the refusal.
                 return None
             break
-        except PayloadRegistrationRace:
+        except PayloadRegistrationRace as race:
             delay = _pause(deadline, delay)
             if monotonic() >= deadline:
+                view = _outside(store, sorted(contents), [])
+                if view.removing or any(row.state == PayloadDigestState.DELETED for row in view.rows.values()):
+                    # A removal got in between. The store waits for as long as it works, and starts again with a new budget.
+                    raise PayloadUnderRemovalError("Payload is under removal") from race
                 raise
     _make_room(store, deadline=deadline)
     return entry.sealed
 
 
 def _stage(store: LedgerStore, contents: dict[str, bytes | None], *, deadline: float, deferred: bool) -> tuple[Staged, bool] | None:
-    """One pass of ``stage``: the new entry, and whether retention could remove one of its files."""
+    """One pass of ``stage``: the new entry, and whether a removal could still take one of its files."""
     authority = store.authority
     staging, binding = store.staging, store.binding
     keys = sorted(contents)
@@ -869,6 +882,8 @@ def _stage(store: LedgerStore, contents: dict[str, bytes | None], *, deadline: f
         # The two-phase install replaces the file, which would change it under another writer's staged attempt.
         settle_naming(store, keys, deadline=deadline)
         return None
+    # Looked up before the rows are read: a removal is recorded before its unlink, so the read shows why a name is absent.
+    present = {key for key in keys if os.path.lexists(f"{binding.root}/{key[:2]}/{key}")}
     while True:
         earlier = staging.naming(keys)
         view = _outside(store, keys, [entry.sealed.attempt_id for entry in earlier])
@@ -891,7 +906,7 @@ def _stage(store: LedgerStore, contents: dict[str, bytes | None], *, deadline: f
             continue
         if not view.first.current or view.first.quarantined:
             return None
-        if view.first.frozen or view.first.issuing or any(row.state == PayloadDigestState.DELETING for row in view.rows.values()):
+        if view.removing:
             # Retention is deciding one of these digests. The store waits for it and stages again.
             raise PayloadUnderRemovalError("Payload is under removal")
         break
@@ -908,6 +923,7 @@ def _stage(store: LedgerStore, contents: dict[str, bytes | None], *, deadline: f
     attempt_id = uuid4().hex
     staged: list[_Member] = []
     verified: list[VerifiedMember] = []
+    unrecorded = False
     try:
         with files._bound_root(binding, store._reopen(deadline)) as root_fd:
             for key in keys:
@@ -924,6 +940,7 @@ def _stage(store: LedgerStore, contents: dict[str, bytes | None], *, deadline: f
                 if content is None or temp_id is None:
                     return None
                 found = _verified(root_fd, key, durable=True, deadline=deadline, refresh=True)
+                unrecorded = unrecorded or found is not None or key in present
                 if found is None:
                     found = _install(root_fd, key, content, temp_id, staging.shards)
                 staged.append(_Member(key, True, temp_id, True, found))
@@ -932,8 +949,9 @@ def _stage(store: LedgerStore, contents: dict[str, bytes | None], *, deadline: f
         return None
     entry = Staged(SealedAttempt(authority, attempt_id, tuple(verified)), tuple(staged))
     staging.add(entry)
-    # Retention acts on digest rows, and never on a digest that this RUN holds a registered claim on.
-    return entry, not all(row.covered for row in view.rows.values())
+    # Nothing removes a digest that this RUN holds a registered claim on. Without one, retention can take a digest that
+    # has a row, and the cleanup a file that it saw before this RUN did. It leaves a file that is written from here on.
+    return entry, unrecorded or not all(row.covered for row in view.rows.values())
 
 
 def _make_room(store: LedgerStore, *, deadline: float) -> None:

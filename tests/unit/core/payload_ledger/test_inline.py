@@ -721,8 +721,9 @@ class InlineCases:
         with patch.object(files, "_still_verified", replaced_once):
             ref = store.store(_DATA)
         assert seen == [False, True]
-        # Still staged here: the two-phase protocol would have written its attempt at once.
-        assert _attempts(ledger_db) == before and len(store._ledger.staging.naming([_KEY])) == 1
+        # Recorded at once, because the file was there before, and by this module: the two-phase protocol stages nothing.
+        (entry,) = store._ledger.staging.naming([_KEY])
+        assert entry.registered and _attempts(ledger_db) - before == {entry.sealed.attempt_id}
         _publish(store, token, ref)
         assert store.retrieve(ref) == _DATA
 
@@ -888,8 +889,9 @@ class InlineCases:
             before = _attempts(ledger_db)
             with _touched_while_verified(_path(store, ref), times) as left:
                 assert store.store(_DATA) == ref
-            # Staged, not sent through the two-phase protocol: nothing is written before the publication.
-            assert left == [0] and _attempts(ledger_db) == before
+            # Recorded at once, because the file was there before, and by this module: the two-phase protocol stages nothing.
+            (entry,) = store._ledger.staging.naming([ref])
+            assert left == [0] and entry.registered and _attempts(ledger_db) - before == {entry.sealed.attempt_id}
             assert second.store(_DATA) == ref
             _publish(second, peer, ref, "two")
             _publish(store, token, ref, "one")

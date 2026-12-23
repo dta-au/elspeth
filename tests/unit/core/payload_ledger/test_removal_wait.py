@@ -12,9 +12,11 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
 from time import monotonic, sleep
 from typing import Any
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
@@ -25,16 +27,17 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import (
     payload_digests_table,
     payload_epochs_table,
+    payload_members_table,
     payload_permits_table,
     payload_reservations_table,
     payload_work_table,
     run_workers_table,
 )
-from elspeth.core.payload_ledger import arbitration, effects, removals
+from elspeth.core.payload_ledger import arbitration, effects, inline, removals
 from elspeth.core.payload_ledger.provisioning import LOCK_NAME
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from tests.unit.core.payload_ledger import test_runtime as runtime_cases
-from tests.unit.core.payload_ledger.test_inline import REMOVAL_STOPPED, _leader, being_removed
+from tests.unit.core.payload_ledger.test_inline import REMOVAL_STOPPED, _drop_triggers, _leader, _leftover, being_removed
 from tests.unit.core.payload_ledger.test_pins import _freeze
 
 ledger_db = runtime_cases.ledger_db
@@ -287,3 +290,56 @@ def test_an_executor_lives_until_its_process_ends(monkeypatch: pytest.MonkeyPatc
 @pytest.mark.parametrize("recorded", ["", "executor", "local-", f"local-{'a' * 32}-short", f"shared-{'a' * 32}-{'b' * 64}"])
 def test_an_id_of_no_local_process_does_not_live(recorded: str) -> None:
     assert not effects.local_executor_lives(recorded)
+
+
+@pytest.mark.parametrize("route", ["inline", "two-phase"])
+def test_content_that_retention_is_deciding_on_is_waited_for(ledger_db: LandscapeDB, tmp_path: Path, route: str) -> None:
+    store, _ = _leader(ledger_db, tmp_path)
+    ref = sha256(_DATA).hexdigest()
+    with ledger_db.write_connection() as conn:
+        _freeze(conn, store.binding, ref, 1)
+    _drop_triggers(ledger_db, payload_members_table)
+    _drop_triggers(ledger_db, payload_work_table)
+
+    def give_back() -> None:
+        with ledger_db.write_connection() as conn:
+            conn.execute(payload_members_table.delete().where(payload_members_table.c.sha256 == ref))
+            conn.execute(payload_work_table.delete().where(payload_work_table.c.seed_sha256 == ref))
+
+    with _after(_BUDGET, give_back):
+        sealed = store._ledger.acquire(_DATA, deadline=monotonic() + 20, deferred=route == "inline")
+    assert sealed.members[0].incarnation == 1 and (store.binding.root / ref[:2] / ref).read_bytes() == _DATA
+
+
+@pytest.mark.parametrize("ended", [False, True], ids=["the removal stands", "the removal has ended"])
+def test_a_removal_that_outlasts_the_budget_of_a_claim_does_not_end_the_run(ledger_db: LandscapeDB, tmp_path: Path, ended: bool) -> None:
+    """The time runs out just as the claim is refused, because the file it rests on is being removed."""
+    store, _ = _leader(ledger_db, tmp_path)
+    ref = _leftover(store.binding.root, _DATA)
+    refused: list[int] = []
+    waits: list[int] = []
+    settle, wait = inline._settle, removals.wait_for_removal
+    deadline = monotonic() + 3
+
+    def removal_first(*args: Any) -> None:
+        refused.append(1)
+        being_removed(ledger_db, store, _DATA)
+        (store.binding.root / ref[:2] / ref).unlink()
+        if ended:
+            _finish(ledger_db, ref)
+        try:
+            settle(*args)
+        finally:
+            sleep(max(0.0, deadline - monotonic()))
+
+    def waited(*args: Any, **kwargs: Any) -> None:
+        waits.append(1)
+        if not ended:
+            _finish(ledger_db, ref)
+        wait(*args, **kwargs)
+
+    with patch.object(inline, "_settle", removal_first), patch.object(removals, "wait_for_removal", waited):
+        sealed = store._ledger.acquire(_DATA, deadline=deadline, deferred=True)
+    # The bytes were at hand, so they are stored again as a new incarnation, with a budget of their own.
+    assert refused == waits == [1]
+    assert sealed.members[0].incarnation == 2 and (store.binding.root / ref[:2] / ref).read_bytes() == _DATA

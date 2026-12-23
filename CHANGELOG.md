@@ -642,6 +642,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   the content again. It stops only when nothing works on the removal any
   more, and the error names the command to run again and says that
   `elspeth resume` then continues the run.
+  The same holds when the command takes a file that no record names while a run is about to use it: the run records
+  such a file before it relies on it, and the command leaves a recorded file.
 - The Composer MCP server has about a second less to do when it exits, so a slow or busy machine no longer reaches the
   2 second exit limit in normal use. The limit itself stays, and a server that passes it is still ended.
 - The Composer MCP server now has 30 seconds to start instead of 2. One that does not complete its start in that time is
