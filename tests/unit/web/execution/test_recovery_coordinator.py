@@ -1,6 +1,7 @@
 """Terminal handoff preserves engine truth and atomically commits its event."""
 
 import asyncio
+import errno
 import sqlite3
 from uuid import UUID, uuid4
 
@@ -13,7 +14,12 @@ from structlog.testing import capture_logs
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
+from elspeth.core.payload_ledger.binding import PayloadBindingError
+from elspeth.core.payload_ledger.files import PayloadUnavailableError
+from elspeth.core.payload_ledger.provisioning import PayloadProvisioningError
+from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
 from elspeth.web.execution.recovery import RecoveryObservation, project_terminal
+from elspeth.web.execution.settlement import RecoveryDeferralCause, RunRecoveryDeferred
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import run_events_table
 from elspeth.web.sessions.schema import initialize_session_schema
@@ -546,7 +552,7 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
     async def restore(*args, **kwargs):
         order.append("restore")
         if route == "restore-error":
-            raise OSError("package file unreadable")
+            raise RuntimeError("package metadata damaged")
         if route in {"admitted-no-settlement", "admitted-ended-meanwhile"}:
             # Selects no settlement, so the callback returns False.
             raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.SOURCE_UNAVAILABLE)
@@ -567,7 +573,11 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
         side_effect=execution._settle_admission_refusal if route == "refusal-error" else None,
     )
     if route == "refusal-error":
-        monkeypatch.setattr(service_module, "open_landscape_db", Mock(spec=service_module.open_landscape_db, side_effect=OSError("away")))
+        monkeypatch.setattr(
+            service_module,
+            "open_landscape_db",
+            Mock(spec=service_module.open_landscape_db, side_effect=RuntimeError("audit record unreadable")),
+        )
     monkeypatch.setattr(execution, "_settle_admission_refusal", admission_refusal)
     original_acquire = SessionOperationLease.acquire
     acquired = []
@@ -600,7 +610,7 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
     try:
         with capture_logs() as logs:
             await coordinator.recover()
-        failed = [("run_recovery_candidate_failed", str(run.id), "OSError")]
+        failed = [("run_recovery_candidate_failed", str(run.id), "RuntimeError")]
         assert [event for event in _recovery_events(logs) if event[0].endswith("failed")] == (
             failed if route in {"restore-error", "refusal-error"} else []
         )
@@ -785,6 +795,75 @@ def _refused_admission():
     return WORKER_ADMISSION_REFUSED("shared pool admission refused")
 
 
+def _stale_file():
+    return OSError(errno.ESTALE, "stale file handle")
+
+
+def _payload_binding(cause, kind=PayloadBindingError):
+    error = kind("the payload root's binding")
+    error.__cause__ = cause
+    return error
+
+
+@pytest.mark.parametrize(
+    ("make_failure", "no_answer"),
+    [
+        pytest.param(_stale_file, True, id="stale"),
+        pytest.param(lambda: TimeoutError(errno.ETIMEDOUT, "timed out"), True, id="timed-out"),
+        pytest.param(lambda: PermissionError(errno.EACCES, "refused"), True, id="permission"),
+        pytest.param(lambda: _payload_binding(_stale_file()), True, id="payload-root-record-unread"),
+        pytest.param(lambda: _payload_binding(FileNotFoundError(2, "no record")), True, id="payload-root-record-absent"),
+        pytest.param(lambda: _payload_binding(None), False, id="payload-root-differs"),
+        pytest.param(lambda: _payload_binding(_stale_file(), PayloadProvisioningError), True, id="payload-root-not-opened"),
+        pytest.param(lambda: _payload_binding(None, PayloadProvisioningError), False, id="payload-root-not-private"),
+        pytest.param(lambda: _payload_binding(_stale_file(), PayloadUnavailableError), True, id="payload-file-unread"),
+        pytest.param(lambda: ExceptionGroup("files", [_stale_file(), _stale_file()]), True, id="group"),
+        pytest.param(lambda: ExceptionGroup("mixed", [_stale_file(), _operational_error()]), False, id="group-with-the-database"),
+        pytest.param(lambda: FileNotFoundError(2, "no such file"), False, id="no-such-file"),
+        pytest.param(_refused_admission, False, id="refused-admission"),
+        pytest.param(_operational_error, False, id="database"),
+    ],
+)
+def test_only_an_error_of_the_file_store_itself_is_no_answer_of_it(make_failure, no_answer):
+    from elspeth.web.execution.recovery import file_store_did_not_answer
+
+    assert file_store_did_not_answer(make_failure()) is no_answer
+
+
+def _lost(reason=FenceLossReason.LEASE_EXPIRED):
+    return SessionOperationFenceLost(reason)
+
+
+@pytest.mark.parametrize(
+    ("make_failure", "cause"),
+    [
+        pytest.param(_lost, "session_lease_lost", id="expired"),
+        pytest.param(lambda: _lost(FenceLossReason.STALE_EPOCH), "session_lease_lost", id="taken-by-another"),
+        pytest.param(lambda: _lost(FenceLossReason.RELEASED), "session_lease_lost", id="released"),
+        pytest.param(lambda: _lost(FenceLossReason.OWNER_INACTIVE), "session_lease_lost", id="owner-inactive"),
+        pytest.param(lambda: _lost(FenceLossReason.MISSING), None, id="fence-missing"),
+        pytest.param(lambda: _lost(FenceLossReason.TOKEN_MISMATCH), None, id="fence-not-ours"),
+        pytest.param(_stale_file, "file_store_unanswered", id="file-store"),
+        pytest.param(lambda: RunRecoveryDeferred(RecoveryDeferralCause.AUDIT_STORE_UNANSWERED), "audit_store_unanswered", id="audit-store"),
+        pytest.param(lambda: ExceptionGroup("visit and close", [_lost(), _lost()]), "session_lease_lost", id="group-of-lost"),
+        pytest.param(
+            lambda: ExceptionGroup("visit and close", [_stale_file(), ExceptionGroup("close", [_lost()])]),
+            "session_lease_lost",
+            id="lost-after-the-file-store",
+        ),
+        pytest.param(lambda: ExceptionGroup("files", [_stale_file(), _stale_file()]), "file_store_unanswered", id="group-of-files"),
+        pytest.param(lambda: ExceptionGroup("mixed", [_lost(), RuntimeError("x")]), None, id="lost-with-a-failure"),
+        pytest.param(lambda: ExceptionGroup("mixed", [_lost(), _operational_error()]), None, id="lost-with-the-database"),
+        pytest.param(_operational_error, None, id="database"),
+        pytest.param(lambda: AuditIntegrityError("corrupt"), None, id="audit-integrity"),
+    ],
+)
+def test_what_puts_one_run_off_and_what_fails_the_pass(make_failure, cause):
+    from elspeth.web.execution.recovery import recovery_deferral_cause
+
+    assert recovery_deferral_cause(make_failure()) == cause
+
+
 @pytest.mark.parametrize(
     ("make_failure", "retryable"),
     [
@@ -810,6 +889,7 @@ def _refused_admission():
         pytest.param(lambda: refused(sqlite3.SQLITE_FULL, "database or disk is full"), False, id="full"),
         pytest.param(lambda: refused(sqlite3.SQLITE_ERROR, "no such table: runs"), False, id="no-such-table"),
         pytest.param(undecodable_text, False, id="text-that-is-not-utf-8"),
+        pytest.param(_stale_file, False, id="file-store"),
         pytest.param(lambda: AuditIntegrityError("corrupt"), False, id="audit-integrity"),
         pytest.param(lambda: RuntimeError("restore failed"), False, id="runtime"),
     ],

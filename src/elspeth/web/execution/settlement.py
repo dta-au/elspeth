@@ -53,6 +53,10 @@ class RecoveryDeferralCause(StrEnum):
     """Why a recovery pass left a run undecided for the next one. Logged only; never stored."""
 
     AUDIT_STORE_UNANSWERED = "audit_store_unanswered"
+    # The run's kept input, its output or the payload folder could not be read at this moment.
+    FILE_STORE_UNANSWERED = "file_store_unanswered"
+    # The pass lost its session lease while it worked on the run.
+    SESSION_LEASE_LOST = "session_lease_lost"
     # A credential or a key that the run was admitted with is missing now.
     SECRET_UNAVAILABLE = "secret_unavailable"
     # The visit itself failed. Never raised as a deferral: the pass records it for any other error of one run.

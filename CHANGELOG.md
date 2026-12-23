@@ -737,6 +737,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   recovering, and recovers that run in a later pass. Before, the server could
   stop. If its recovery task ever ends by itself, the server now logs
   `recovery_task_cancelled` and stops; before, it went on without recovery.
+- A file store that does not answer no longer stops recovery or the server
+  while it runs. A run whose kept input or output cannot be read at the moment
+  waits and continues when the store answers. Other runs go on, and the log
+  shows once when a wait begins and once when it ends. With its whole data
+  folder away, a server still does not start.
 - A web server waits for a session database whose file cannot be read or opened
   for a moment, as it waits for a busy one. A row of one run that cannot be read
   sets only that run aside. A run row without a valid id is counted in the log

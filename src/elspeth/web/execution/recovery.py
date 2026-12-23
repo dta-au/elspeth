@@ -42,9 +42,12 @@ from elspeth.core.landscape.schema import (
     token_outcomes_table,
     token_work_items_table,
 )
+from elspeth.core.payload_ledger.binding import PayloadBindingError
+from elspeth.core.payload_ledger.files import PayloadUnavailableError
+from elspeth.core.payload_ledger.provisioning import PayloadProvisioningError, PayloadRootUnreadableError
 from elspeth.engine.orchestrator.abandon import abandon_leaderless_run
 from elspeth.plugins.sinks._local_file_effects import LocalFilePreconditionError
-from elspeth.web.async_workers import run_sync_in_worker
+from elspeth.web.async_workers import WORKER_ADMISSION_REFUSED, run_sync_in_worker
 from elspeth.web.blobs.protocol import BlobNotFoundError, BlobQuotaExceededError, BlobStateError
 from elspeth.web.coordination.contracts import (
     CancellationSource,
@@ -697,6 +700,52 @@ def project_settlement(
     )
 
 
+def file_store_did_not_answer(failure: BaseException) -> bool:
+    """Whether ``failure`` is a file store giving no answer, as opposed to an answer that refuses.
+
+    No answer is an operating system error from reading or closing a run's
+    files: a stale handle, an I/O error, a time limit, a refused permission, a
+    folder that is away. A later read may succeed, and it says nothing about
+    the run. "No such file" in a store that is there and wrong bytes are
+    answers, and stay the errors they are. The payload ledger wraps the system
+    error one hop down; the identity record tells that its root is there, so a
+    root or a record that cannot be found or read is no answer, and a record
+    that differs is. A refused shared-pool admission is an ``OSError`` too, but
+    no file was read. A group is no answer when every member is.
+    """
+    if isinstance(failure, BaseExceptionGroup):
+        return all(file_store_did_not_answer(member) for member in failure.exceptions)
+    if isinstance(failure, (PayloadBindingError, PayloadProvisioningError, PayloadRootUnreadableError, PayloadUnavailableError)):
+        return isinstance(failure.__cause__, OSError)
+    return isinstance(failure, OSError) and not isinstance(failure, (FileNotFoundError, WORKER_ADMISSION_REFUSED))
+
+
+# The lease of a pass ended while it worked on one run: its time ran out, or
+# another process took the session. The other reasons say that the stored fence
+# is not there or is not what this process wrote, and stay failures.
+_LEASE_LOST = frozenset(
+    {FenceLossReason.LEASE_EXPIRED, FenceLossReason.STALE_EPOCH, FenceLossReason.RELEASED, FenceLossReason.OWNER_INACTIVE}
+)
+
+
+def recovery_deferral_cause(failure: BaseException) -> RecoveryDeferralCause | None:
+    """What ``failure`` of a visit makes its one run wait for; None when the visit itself failed.
+
+    A group makes the run wait when every member does, and is a lost lease when
+    one of them is.
+    """
+    if isinstance(failure, RunRecoveryDeferred):
+        return failure.cause
+    if isinstance(failure, SessionOperationFenceLost):
+        return RecoveryDeferralCause.SESSION_LEASE_LOST if failure.reason in _LEASE_LOST else None
+    if isinstance(failure, BaseExceptionGroup):
+        causes = [recovery_deferral_cause(member) for member in failure.exceptions]
+        if None in causes:
+            return None
+        return RecoveryDeferralCause.SESSION_LEASE_LOST if RecoveryDeferralCause.SESSION_LEASE_LOST in causes else causes[0]
+    return RecoveryDeferralCause.FILE_STORE_UNANSWERED if file_store_did_not_answer(failure) else None
+
+
 def is_retryable_recovery_failure(failure: BaseException, session_engine: Engine) -> bool:
     """The one retry classification for recovery passes: whether the session store gave no answer.
 
@@ -722,6 +771,10 @@ class RunOnHold:
 _DEFERRAL_ACTIONS: Mapping[RecoveryDeferralCause, str] = MappingProxyType(
     {
         RecoveryDeferralCause.AUDIT_STORE_UNANSWERED: "none; the next recovery pass looks at this run again",
+        RecoveryDeferralCause.FILE_STORE_UNANSWERED: (
+            "restore the file store if it stays away; each recovery pass looks at this run again"
+        ),
+        RecoveryDeferralCause.SESSION_LEASE_LOST: "none; the next recovery pass looks at this run again",
         RecoveryDeferralCause.SECRET_UNAVAILABLE: (
             "restore the credential, or the local package that its profile needs; each recovery pass looks at this run again"
         ),
@@ -881,12 +934,9 @@ class RunRecoveryCoordinator:
 
     def _leave_for_next_pass(self, run_id: str, failure: Exception) -> None:
         """Put a run that this pass could not finish on the list of runs on hold; log it when its cause is new."""
-        hold = (
-            RunOnHold(failure.cause)
-            if isinstance(failure, RunRecoveryDeferred)
-            else RunOnHold(RecoveryDeferralCause.VISIT_FAILED, error_type=type(failure).__name__)
-        )
-        if isinstance(failure, RunRecoveryDeferred) or self._a_later_try_can_outlive(failure):
+        cause = recovery_deferral_cause(failure)
+        hold = RunOnHold(RecoveryDeferralCause.VISIT_FAILED, error_type=type(failure).__name__) if cause is None else RunOnHold(cause)
+        if cause is not None or self._a_later_try_can_outlive(failure):
             self._undecided_now.add(run_id)
         self._found_on_hold[run_id] = hold
         logged = self._on_hold.get(run_id)
@@ -1157,7 +1207,7 @@ class RunRecoveryCoordinator:
                 session_operation_context=lease.context,
             )
         except _CLOSE_ENVIRONMENT_ERRORS as exc:
-            if settlement is None:
+            if settlement is None or file_store_did_not_answer(exc):
                 raise
             await self._close_failed_attempt(
                 await self._sessions.get_run(run.id), lease, cause="output_finalization_failed", blob_errors=[type(exc).__name__]
@@ -1194,7 +1244,8 @@ class RunRecoveryCoordinator:
         longer than ``_CLOSE_RETRY_WINDOW`` (from ``runs.finished_at``), a
         failed attempt closes the saga with the failure recorded and an
         operator error logged, so the run fails closed and visibly. A refused
-        rebind is not an attempt: a live owner may still be closing.
+        rebind is not an attempt: a live owner may still be closing. Nor is a
+        file store that gives no answer: that run waits for the store.
         """
         # Read before the first write, so that a damaged leadership record leaves the run as it was found.
         outputs_were_preserved = (
@@ -1225,6 +1276,8 @@ class RunRecoveryCoordinator:
                 session_operation_context=lease.context,
             )
         except _CLOSE_ENVIRONMENT_ERRORS as exc:
+            if file_store_did_not_answer(exc):
+                raise
             await self._close_failed_attempt(
                 run,
                 lease,

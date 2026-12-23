@@ -19,6 +19,7 @@ from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.execution.recovery import RunRecoveryCoordinator
 from elspeth.web.sessions.models import session_operation_fences_table
 from tests.helpers.recovered_run_app import ended, kill_before_the_first_effect, pass_often, recovery_app
+from tests.helpers.recovery_passes import wait_log
 
 
 @pytest.mark.asyncio
@@ -63,16 +64,15 @@ async def test_a_pass_whose_lease_is_lost_during_a_step_leaves_the_run_to_the_ne
                 app.state.execution_service._early_recovery_passes.request(str(run.id))
             final = await ended(app, run)
             async with asyncio.timeout(60):
-                while not any(entry["event"] == "run_recovery_candidate_no_longer_fails" for entry in logs):
+                while not any(entry["event"] == "run_recovery_no_longer_deferred" for entry in logs):
                     await asyncio.sleep(0.02)
             assert not app.state.instance_draining.is_set()
     assert (lost_in, final.status) == ([kind], "cancelled")
-    assert [
-        (entry["event"], entry["run_id"], entry["error_type"]) for entry in logs if entry["event"].startswith("run_recovery_candidate")
-    ] == [
-        ("run_recovery_candidate_failed", str(run.id), "SessionOperationFenceLost"),
-        ("run_recovery_candidate_no_longer_fails", str(run.id), "SessionOperationFenceLost"),
+    assert wait_log(logs, run) == [
+        ("run_recovery_deferred", "session_lease_lost"),
+        ("run_recovery_no_longer_deferred", "session_lease_lost"),
     ]
+    assert not [entry for entry in logs if entry["event"].startswith("run_recovery_candidate")]
 
 
 @pytest.mark.asyncio

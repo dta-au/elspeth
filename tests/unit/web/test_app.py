@@ -56,7 +56,7 @@ from elspeth.web.app import (
     lifespan,
 )
 from elspeth.web.application_finalizers import ApplicationFinalizerCapability, ApplicationFinalizerKind
-from elspeth.web.async_workers import run_application_finalizer_in_worker, run_sync_in_worker
+from elspeth.web.async_workers import AsyncWorkerAdmissionTimeoutError, run_application_finalizer_in_worker, run_sync_in_worker
 from elspeth.web.auth.audit import AuthAuditRecorder
 from elspeth.web.auth.providers import get_profile
 from elspeth.web.auth.sso import SsoAuthProvider, SsoRuntime
@@ -3336,17 +3336,64 @@ class TestPeriodicOrphanCleanup:
     """Tests for _periodic_orphan_cleanup background task."""
 
     @pytest.mark.asyncio
-    async def test_archive_mount_failure_retries_are_bounded_and_redacted(self, monkeypatch) -> None:
+    @pytest.mark.parametrize("store_error", [OSError(5, "private archive path", "/private/archive"), OSError(116, "private archive path")])
+    async def test_archive_store_that_does_not_answer_never_ends_the_task(self, monkeypatch, store_error: OSError) -> None:
+        """Runs are looked at in each pass, the cleanup is tried again, and one line marks each end of the wait."""
+        sessions = _RecordingSessionService()
+        away = app_module._ORPHAN_CLEANUP_MAX_CONSECUTIVE_FAILURES * 2 + 1
+        attempts = 0
+        both_waits_over = asyncio.Event()
+
+        async def cleanup() -> int:
+            nonlocal attempts
+            attempts += 1
+            if attempts > 2 * (away + 1):
+                both_waits_over.set()
+            # Two waits, each ended by one pass that reaches the store.
+            if attempts % (away + 1) != 0:
+                raise store_error
+            return 0
+
+        monkeypatch.setattr(sessions, "reconcile_consumed_archives", cleanup)
+        with capture_logs() as logs:
+            task = asyncio.create_task(
+                _periodic_orphan_cleanup(
+                    sessions,
+                    _RecordingExecutionService(),
+                    build_sessions_telemetry(),
+                    session_engine=sqlite_engine(),
+                    interval_seconds=0,
+                    max_age_seconds=900,
+                )
+            )
+            waiter = asyncio.create_task(both_waits_over.wait())
+            await asyncio.wait({task, waiter}, timeout=10, return_when=asyncio.FIRST_COMPLETED)
+            assert both_waits_over.is_set() and not task.done()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        assert len(sessions.cancel_all_orphaned_runs_calls) >= 2 * (away + 1)
+        assert [entry["event"] for entry in logs] == [
+            "periodic_archive_cleanup_waiting",
+            "periodic_archive_cleanup_resumed",
+            "periodic_archive_cleanup_waiting",
+            "periodic_archive_cleanup_resumed",
+            "periodic_archive_cleanup_waiting",
+        ]
+        assert "private" not in str(logs)
+
+    @pytest.mark.asyncio
+    async def test_archive_cleanup_refused_by_the_shared_pool_is_still_bounded(self, monkeypatch) -> None:
+        """Control: a refused admission is an ``OSError`` too, but no file store was asked."""
         sessions = _RecordingSessionService()
         calls = 0
 
-        async def fail_archive_cleanup() -> int:
+        async def refused() -> int:
             nonlocal calls
             calls += 1
-            raise OSError(5, "private archive path must not reach logs", "/private/archive")
+            raise AsyncWorkerAdmissionTimeoutError("no worker was free")
 
-        monkeypatch.setattr(sessions, "reconcile_consumed_archives", fail_archive_cleanup)
-        with capture_logs() as logs, pytest.raises(OSError):
+        monkeypatch.setattr(sessions, "reconcile_consumed_archives", refused)
+        with capture_logs() as logs, pytest.raises(AsyncWorkerAdmissionTimeoutError):
             await asyncio.wait_for(
                 _periodic_orphan_cleanup(
                     sessions,
@@ -3361,8 +3408,7 @@ class TestPeriodicOrphanCleanup:
         assert calls == app_module._ORPHAN_CLEANUP_MAX_CONSECUTIVE_FAILURES
         assert len(sessions.cancel_all_orphaned_runs_calls) == calls - 1
         assert [entry["consecutive_failures"] for entry in logs] == list(range(1, calls))
-        assert all(entry["event"] == "periodic_archive_cleanup_pending" and entry["errno"] == 5 for entry in logs)
-        assert "private" not in str(logs)
+        assert {entry["event"] for entry in logs} == {"periodic_archive_cleanup_pending"}
 
     @pytest.mark.asyncio
     async def test_archive_startup_failure_precedes_inline_custody_and_membership(self, monkeypatch, tmp_path) -> None:

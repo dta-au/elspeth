@@ -14,7 +14,7 @@ import tempfile
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, BinaryIO, cast
+from typing import Any, BinaryIO, Never, cast
 
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.execution.protocol import FrozenRunSettings
@@ -32,11 +32,28 @@ class RetainedInputUnavailable(ValueError):
     """The admitted input cannot be restored without changing its bytes."""
 
 
+class RetainedInputStoreAway(OSError):
+    """The folder of the retained inputs is not there, so the store gave no answer about a file in it."""
+
+
+def _refuse_absent(retained: RetainedRunInput, absent: FileNotFoundError) -> Never:
+    """A file that is not there: missing from the store, or the store itself is away.
+
+    The folder is the store's one sign. The first retained input creates it and
+    nothing removes it, so a run that has a retained input had a folder. A
+    folder left behind on a mount point without its share still reads as the
+    store.
+    """
+    if not Path(retained.retained_path).parent.is_dir():
+        raise RetainedInputStoreAway("The folder of the retained run inputs is not there") from absent
+    raise RetainedInputUnavailable("retained_input_missing") from absent
+
+
 def read_retained_input(retained: RetainedRunInput) -> bytes:
     try:
         content = Path(retained.retained_path).read_bytes()
     except FileNotFoundError as exc:
-        raise RetainedInputUnavailable("retained_input_missing") from exc
+        _refuse_absent(retained, exc)
     if len(content) != retained.size_bytes or hashlib.sha256(content).hexdigest() != retained.content_hash:
         raise RetainedInputUnavailable("retained_input_changed")
     return content
@@ -48,7 +65,7 @@ def verify_retained_input(retained: RetainedRunInput) -> None:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
             size = stream.tell()
     except FileNotFoundError as exc:
-        raise RetainedInputUnavailable("retained_input_missing") from exc
+        _refuse_absent(retained, exc)
     if digest != retained.content_hash or size != retained.size_bytes:
         raise RetainedInputUnavailable("retained_input_changed")
 
