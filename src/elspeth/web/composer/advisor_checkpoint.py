@@ -135,6 +135,7 @@ from elspeth.web.composer.provider_quota import (
     required_provider_audit_scope,
 )
 from elspeth.web.composer.state import CompositionState
+from elspeth.web.composer.tool_admission import AdmissionCapture, admit_intercepted
 from elspeth.web.composer.tools import ADVISOR_TRIGGER_DETERMINISTIC_EARLY, ADVISOR_TRIGGER_DETERMINISTIC_END
 from elspeth.web.composer.tools._dispatch import require_schema_valid_arguments
 from elspeth.web.composer.tools.sessions import ADVISOR_TRIGGER_CANNOT_COMPLETE, RequestAdvisorHintArgumentsModel
@@ -387,7 +388,9 @@ class AdvisorCheckpointOwner:
             files = {key: cached[key] for key in keys}
         return AdvisorPromptFiles(files=files, read=True, screen_limits_enforced=self._prompt_screen_limits_enforced)
 
-    def _validate_advisor_arguments(self, arguments: dict[str, Any]) -> RequestAdvisorHintArgumentsModel | AdvisorArgumentRejection:
+    def _validate_advisor_arguments(
+        self, arguments: dict[str, Any], *, admission: AdmissionCapture | None = None
+    ) -> RequestAdvisorHintArgumentsModel | AdvisorArgumentRejection:
         """Admit complete public input before advisor budget or provider effects.
 
         The arguments are held to the tool's closed-root flat schema S first,
@@ -409,6 +412,9 @@ class AdvisorCheckpointOwner:
                 category=ToolArgumentErrorCategory.MODEL_VALIDATION,
                 code="model_validation",
             )
+
+        if admission is not None:
+            admit_intercepted(admission, validated)
 
         # Approximate provider cost cap: rough 4 chars / token. Compute the
         # exact formatted user-message char count we would emit if the call

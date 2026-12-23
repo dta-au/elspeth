@@ -26,10 +26,11 @@ import pytest
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.state import CompositionState
-from elspeth.web.composer.tools import ToolResult, build_set_pipeline_candidate, execute_tool
+from elspeth.web.composer.tools import ToolResult, build_set_pipeline_candidate
 from elspeth.web.composer.tools._dispatch import get_tool_definitions
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from tests.helpers.tool_calls import execute_tool
 from tests.unit.web.composer.test_set_pipeline_candidate import _empty_state, _structured_llm_args, _trained_context
 
 _NODE = "classify"

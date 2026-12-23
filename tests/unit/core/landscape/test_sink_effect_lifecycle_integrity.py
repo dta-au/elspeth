@@ -1,10 +1,11 @@
 """Public lifecycle refusals keep durable plans, attempts and members unchanged."""
 
+import json
 from dataclasses import replace
 from datetime import timedelta
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from elspeth.contracts import CallType
 from elspeth.contracts.sink_effects import (
@@ -14,6 +15,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectReconcileResult,
     SinkEffectState,
 )
+from elspeth.core.canonical import canonical_json
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.execution.sink_effect_attempt_results import encode_sink_effect_returned_result
 from elspeth.core.landscape.execution.sink_effect_lifecycle import SinkEffectAttemptRequest, SinkEffectAttemptResult
@@ -24,6 +26,7 @@ from elspeth.core.landscape.schema import (
     sink_effect_members_table,
     sink_effects_table,
 )
+from elspeth.engine.executors.sink_effects import SinkEffectCoordinator
 from tests.fixtures.landscape import expire_sink_effect_lease, leader_coordination_token, make_factory, make_landscape_db
 from tests.unit.core.landscape.test_sink_effect_finalization import _descriptor, _prepared
 from tests.unit.core.landscape.test_sink_effect_lifecycle import _claim, _plan, _reserved
@@ -51,44 +54,90 @@ def _attribution(ordinal=0, reason_hash="d" * 64, error_hash="e" * 16):
 
 
 @pytest.mark.parametrize(
-    "evidence, message",
+    "damage",
     [
-        ({"accepted_ordinals": [0]}, "both be present"),
-        ({"diverted_ordinals": []}, "both be present"),
-        ({"accepted_ordinals": "0", "diverted_ordinals": []}, "both be lists"),
-        ({"accepted_ordinals": [0], "diverted_ordinals": {}}, "both be lists"),
-        ({"accepted_ordinals": [True], "diverted_ordinals": []}, "integers"),
-        ({"accepted_ordinals": [0.0], "diverted_ordinals": []}, "integers"),
-        ({"accepted_ordinals": [-1], "diverted_ordinals": []}, "integers"),
-        ({"accepted_ordinals": [0, 0], "diverted_ordinals": []}, "unique ascending"),
-        ({"accepted_ordinals": [1, 0], "diverted_ordinals": []}, "unique ascending"),
-        ({"accepted_ordinals": [], "diverted_ordinals": [True]}, "integers"),
-        ({"accepted_ordinals": [], "diverted_ordinals": []}, "exactly partition"),
-        ({"accepted_ordinals": [0], "diverted_ordinals": [0]}, "exactly partition"),
-        ({"accepted_ordinals": [1], "diverted_ordinals": []}, "exactly partition"),
-        ({"accepted_ordinals": [], "diverted_ordinals": [0], "diversion_attribution": {}}, "must be a list"),
-        ({"accepted_ordinals": [], "diverted_ordinals": [0], "diversion_attribution": ["bad"]}, "field set"),
-        ({"accepted_ordinals": [], "diverted_ordinals": [0], "diversion_attribution": [{"ordinal": 0}]}, "field set"),
-        ({"accepted_ordinals": [], "diverted_ordinals": [0], "diversion_attribution": [_attribution(True)]}, "invalid"),
-        ({"accepted_ordinals": [], "diverted_ordinals": [0], "diversion_attribution": [_attribution(1)]}, "invalid"),
-        ({"accepted_ordinals": [], "diverted_ordinals": [0], "diversion_attribution": [_attribution(reason_hash=7)]}, "invalid"),
-        ({"accepted_ordinals": [], "diverted_ordinals": [0], "diversion_attribution": [_attribution(reason_hash="D" * 64)]}, "invalid"),
-        ({"accepted_ordinals": [], "diverted_ordinals": [0], "diversion_attribution": [_attribution(error_hash=7)]}, "invalid"),
-        ({"accepted_ordinals": [], "diverted_ordinals": [0], "diversion_attribution": [_attribution(error_hash="e" * 64)]}, "invalid"),
-        ({"accepted_ordinals": [], "diverted_ordinals": [0], "diversion_attribution": [_attribution(), _attribution()]}, "invalid"),
-        ({"accepted_ordinals": [], "diverted_ordinals": [0]}, "cover every diverted"),
+        {"accepted_ordinals": "0"},
+        {"diverted_ordinals": {}},
+        {"accepted_ordinals": [True]},
+        {"accepted_ordinals": [0.5]},
+        {"accepted_ordinals": [-1]},
+        {"accepted_ordinals": [1, 1]},
+        {"accepted_ordinals": [2, 1]},
+        {"accepted_ordinals": [0]},
+        {"diverted_ordinals": [False]},
+        {"diversion_attribution": {}},
+        {"diversion_attribution": []},
+        {"diversion_attribution": ["bad"]},
+        {"diversion_attribution": [{"ordinal": 0}]},
+        {"diversion_attribution": [_attribution(True)]},
+        {"diversion_attribution": [_attribution(1)]},
+        {"diversion_attribution": [_attribution(reason_hash=7)]},
+        {"diversion_attribution": [_attribution(reason_hash="D" * 64)]},
+        {"diversion_attribution": [_attribution(error_hash=7)]},
+        {"diversion_attribution": [_attribution(error_hash="e" * 64)]},
+        {"diversion_attribution": [_attribution(), _attribution()]},
     ],
 )
-def test_plan_partition_refusal_rolls_back_preparation(db_factory, evidence, message):
+def test_a_stored_plan_whose_member_lists_were_damaged_is_refused(db_factory, damage):
     db, factory = db_factory
     effect = _reserved(factory)
     claim = _claim(factory, effect.effect_id, run_id=effect.run_id)
     token = leader_coordination_token(factory, effect.run_id)
+    evidence = {"accepted_ordinals": [], "diverted_ordinals": [0], "diversion_attribution": [_attribution()]}
+    plan = replace(_plan(effect.effect_id), safe_evidence=evidence)
+    stored = factory.execution.sink_effects.complete_plan(effect.effect_id, plan, claim=claim, coordination_token=token)
+    assert SinkEffectCoordinator._load_plan(stored) == plan
+    with db.engine.begin() as conn:
+        record = json.loads(conn.scalar(select(sink_effects_table.c.plan_json)))
+        record["safe_evidence"].update(damage)
+        conn.execute(update(sink_effects_table).values(plan_json=canonical_json(record)))
     before = _durable_state(db)
-    with pytest.raises(LandscapeRecordError, match=message):
-        factory.execution.sink_effects.complete_plan(
-            effect.effect_id, replace(_plan(effect.effect_id), safe_evidence=evidence), claim=claim, coordination_token=token
-        )
+    damaged = factory.execution.sink_effects.get_effect(effect.effect_id)
+    with pytest.raises(LandscapeRecordError, match="durable plan is incomplete or divergent"):
+        SinkEffectCoordinator._load_plan(damaged)
+    with pytest.raises(LandscapeRecordError, match="divergent plan"):
+        factory.execution.sink_effects.complete_plan(effect.effect_id, plan, claim=claim, coordination_token=token)
+    assert _durable_state(db) == before
+
+
+@pytest.mark.parametrize(
+    "evidence, refusal",
+    [
+        ({"accepted_ordinals": [], "diverted_ordinals": []}, "exactly partition"),
+        ({"accepted_ordinals": [0, 1], "diverted_ordinals": []}, "exactly partition"),
+        ({"accepted_ordinals": [], "diverted_ordinals": [0]}, "cover every diverted"),
+    ],
+)
+def test_a_plan_that_constructs_is_still_held_against_the_stored_members(db_factory, evidence, refusal):
+    db, factory = db_factory
+    effect = _reserved(factory)
+    claim = _claim(factory, effect.effect_id, run_id=effect.run_id)
+    token = leader_coordination_token(factory, effect.run_id)
+    plan = replace(_plan(effect.effect_id), safe_evidence=evidence)
+    before = _durable_state(db)
+    with pytest.raises(LandscapeRecordError, match=refusal):
+        factory.execution.sink_effects.complete_plan(effect.effect_id, plan, claim=claim, coordination_token=token)
+    assert _durable_state(db) == before
+
+
+def test_a_correct_plan_is_refused_when_a_stored_member_has_another_ordinal(db_factory):
+    db, factory = db_factory
+    effect = _reserved(factory)
+    claim = _claim(factory, effect.effect_id, run_id=effect.run_id)
+    token = leader_coordination_token(factory, effect.run_id)
+    plan = replace(_plan(effect.effect_id), safe_evidence={"accepted_ordinals": [0], "diverted_ordinals": []})
+    with db.engine.connect() as conn:
+        # The member's payload publication refers to it, so the damage needs the check off.
+        # The pragma does nothing inside a transaction: give it to the driver first.
+        driver_conn = conn.connection.driver_connection
+        assert driver_conn is not None
+        driver_conn.execute("PRAGMA foreign_keys = OFF")
+        conn.execute(update(sink_effect_members_table).values(ordinal=1))
+        conn.commit()
+        driver_conn.execute("PRAGMA foreign_keys = ON")
+    before = _durable_state(db)
+    with pytest.raises(LandscapeRecordError, match="exactly partition"):
+        factory.execution.sink_effects.complete_plan(effect.effect_id, plan, claim=claim, coordination_token=token)
     assert _durable_state(db) == before
 
 

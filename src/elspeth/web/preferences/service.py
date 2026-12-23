@@ -36,6 +36,7 @@ from elspeth.web.preferences.models import (
     UpdateComposerPreferencesRequest,
 )
 from elspeth.web.sessions.models import user_preferences_table
+from elspeth.web.sessions.time_normalization import restore_utc
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,10 +159,10 @@ def _decode_tutorial_completed_at(user_id: str, raw_value: object) -> datetime |
     if raw_value is None:
         return None
     if type(raw_value) is datetime:
-        return raw_value
+        return restore_utc(raw_value)
     if type(raw_value) is str:
         try:
-            return datetime.fromisoformat(raw_value.removesuffix("Z") + "+00:00" if raw_value.endswith("Z") else raw_value)
+            return restore_utc(datetime.fromisoformat(raw_value.removesuffix("Z") + "+00:00" if raw_value.endswith("Z") else raw_value))
         except ValueError as exc:
             raise CorruptPreferencesError(
                 user_id,
@@ -236,14 +237,14 @@ class PreferencesService:
         if stage is not None and stage not in _VALID_TUTORIAL_STAGES:
             raise CorruptPreferencesError(user_id, stage, field_name="tutorial_stage")
         return ComposerPreferences(
-            freeform_intro_dismissed_at=row.freeform_intro_dismissed_at,
+            freeform_intro_dismissed_at=(None if row.freeform_intro_dismissed_at is None else restore_utc(row.freeform_intro_dismissed_at)),
             tutorial_completed_at=tutorial_completed_at,
             tutorial_stage=stage,
             tutorial_session_id=row.tutorial_session_id,
             tutorial_run_id=row.tutorial_run_id,
             tutorial_source_data_hash=row.tutorial_source_data_hash,
             show_advanced=bool(row.show_advanced),
-            updated_at=row.updated_at,
+            updated_at=restore_utc(row.updated_at),
         )
 
     async def update_composer_preferences(self, user_id: str, payload: UpdateComposerPreferencesRequest) -> ComposerPreferencesTransition:

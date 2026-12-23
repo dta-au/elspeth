@@ -38,6 +38,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
+from elspeth.web.sessions.time_normalization import UtcInstant
+
 # First-run tutorial resume stage (elspeth-918f4434b3). Mirrors the frontend
 # ``TutorialStep`` union (tutorialMachine.ts) minus ``"welcome"`` — the
 # Welcome bookend is never persisted (nothing has started; ``None`` is the
@@ -97,8 +99,8 @@ class UpdateComposerPreferencesRequest(BaseModel):
 
       - Field absent from JSON → unchanged.
       - JSON ``null`` → clear/reset the tutorial completion gate.
-      - ISO-8601 datetime string → set to that value; requires an explicit
-        ``tutorial_completed_via``.
+      - ISO-8601 datetime string with a zone → set to that instant, stored in
+        UTC; requires an explicit ``tutorial_completed_via``.
 
     This field uses ``model_fields_set`` in the service so the reset
     affordance can distinguish "not mentioned" from "clear it".
@@ -116,8 +118,8 @@ class UpdateComposerPreferencesRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    freeform_intro_dismissed_at: datetime | None = None
-    tutorial_completed_at: datetime | None = None
+    freeform_intro_dismissed_at: UtcInstant | None = None
+    tutorial_completed_at: UtcInstant | None = None
     tutorial_stage: TutorialStage | None = None
     tutorial_session_id: str | None = None
     tutorial_run_id: str | None = None

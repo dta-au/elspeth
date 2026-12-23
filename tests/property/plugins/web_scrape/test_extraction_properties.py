@@ -261,7 +261,8 @@ def test_extract_content_produces_string(html: str, format: str):
     # This is a weak assertion but catches catastrophic failures
 
 
-@given(text(alphabet=characters(blacklist_characters="<>&"), min_size=10, max_size=100))
+# A page is decoded strictly, so its text never holds a lone surrogate.
+@given(text(alphabet=characters(codec="utf-8", blacklist_characters="<>&"), min_size=10, max_size=100))
 @example(content="000000000\x00")
 @example(content="alpha\x00\x00beta")
 def test_extract_content_text_no_html_tags(content: str):

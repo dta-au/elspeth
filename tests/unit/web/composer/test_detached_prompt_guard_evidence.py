@@ -13,6 +13,7 @@ from elspeth.core.canonical import canonical_json
 from elspeth.web.composer.context_budget_apply import detached_request_wire_bytes
 from elspeth.web.composer.llm_response_parsing import apply_anthropic_cache_markers
 from elspeth.web.composer.pipeline_planner import _assistant_tool_calls_message, _parse_response_tool_calls
+from elspeth.web.composer.tool_offer import ToolOffer
 
 
 @pytest.mark.parametrize("edit", ["reorder", "call-id", "content-swap", "cache-shared-row"])
@@ -79,7 +80,7 @@ def test_planner_replay_content_is_preserved_until_canonical_serialization() -> 
         response,
         max_tool_calls=1,
         dialect=ToolContractDialect.OPENAI_STRICT,
-        sent_tool_names=frozenset({"list_sources"}),
+        offer=ToolOffer(("list_sources",)),
     )
     (call,) = calls
     assert call.wire_error is None

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import timedelta
 from unittest.mock import patch
 from uuid import UUID
@@ -22,6 +23,7 @@ from elspeth.web.coordination.database_clock import database_now
 from elspeth.web.sessions.models import session_operation_fences_table
 from elspeth.web.sessions.protocol import CompositionStateData
 from tests.fixtures import composer_operation_store
+from tests.helpers.proposal_admission import current_staged_admission
 from tests.integration.web.composer.test_pipeline_proposal_lifecycle import _plan, _runnable_pipeline
 from tests.unit.web.sessions.test_pipeline_rejection_callers import mounted_app, originals
 
@@ -66,6 +68,7 @@ async def accept_request(operation_store, tmp_path):
     source_file.parent.mkdir(parents=True, exist_ok=True)
     source_file.write_text("value\n1\n", encoding="utf-8")
     plan = _plan(pipeline=pipeline)
+    plan = replace(plan, admission=await current_staged_admission(service, "set_pipeline", pipeline, session_id=sid))
     context = repository.acquire(
         session_id=sid, operation_kind=SessionOperationKind.COMPOSE, owner_instance_id="test-owner", lease_seconds=30
     )

@@ -18,6 +18,7 @@ from elspeth.web.sessions.protocol import StoredGraphIntegrityError
 from elspeth.web.sessions.schemas import SendMessageRequest
 from elspeth.web.sessions.state_envelope import envelope_state_column
 from tests.fixtures.resource_identity import BLOB_UUID, PARK_UUID_SPELLINGS, case_bearing_uuid, park_uuid_spelling
+from tests.helpers.proposal_admission import current_staged_admission
 from tests.unit.web.coordination.test_composer_operation_authority import operation_store as _operation_store_fixture
 from tests.unit.web.coordination.test_composer_operation_authority import start
 from tests.unit.web.coordination.test_graph_recovery_persistence import begin, finish
@@ -349,6 +350,7 @@ async def test_completed_restore_refusal_preserves_head_and_pending_proposal(ope
             arguments_json={"node_id": "draft", "options": {}},
             arguments_redacted_json={"node_id": "draft", "options": {}},
             base_state_id=own_state,
+            admission=await current_staged_admission(service, "update_node", {"node_id": "draft", "options": {}}, session_id=session_id),
             actor="composer-web:alice",
             session_operation_context=context,
         )

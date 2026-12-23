@@ -30,7 +30,7 @@ from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.blobs.service import BlobServiceImpl, content_hash
 from elspeth.web.catalog.policy_view import PolicyCatalogView
-from elspeth.web.composer.audit import BufferingRecorder, begin_dispatch, dispatch_with_audit
+from elspeth.web.composer.audit import BufferingRecorder, dispatch_with_audit
 from elspeth.web.composer.discovery_cache import serialize_tool_result
 from elspeth.web.composer.pipeline_planner import _allowlisted_candidate_feedback
 from elspeth.web.composer.pipeline_proposal import reviewed_anchor_hash
@@ -38,12 +38,7 @@ from elspeth.web.composer.planner_authoring_aids import planner_plugin_contract
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.reviewed_source_authority import resolve_reviewed_source_authority
 from elspeth.web.composer.state import CompositionState, PipelineMetadata, SourceSpec, ValidationEntry, ValidationSummary
-from elspeth.web.composer.tools import (
-    SetPipelineCandidate,
-    ToolContext,
-    build_set_pipeline_candidate,
-    execute_tool,
-)
+from elspeth.web.composer.tools import SetPipelineCandidate, ToolContext, build_set_pipeline_candidate
 from elspeth.web.composer.tools import sessions as sessions_tools
 from elspeth.web.composer.tools._common import (
     _RejectionOperation,
@@ -80,6 +75,7 @@ from tests.fixtures.identities import ensure_test_identity
 from tests.helpers.composer_fences import fenced_tool_context
 from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.tool_calls import begin_dispatch, execute_tool
 from tests.unit.web.composer._probe_lifecycle_helpers import DelegatingPluginManagerDouble
 
 

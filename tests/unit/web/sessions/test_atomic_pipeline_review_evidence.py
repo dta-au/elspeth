@@ -24,7 +24,7 @@ from elspeth.contracts.composer_interpretation import InterpretationKind, Interp
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
-from elspeth.web.composer.audit import begin_dispatch, finish_success
+from elspeth.web.composer.audit import finish_success
 from elspeth.web.composer.pipeline_planner import PipelinePlanResult
 from elspeth.web.composer.pipeline_proposal import AbsentBase, PipelineProposal, PresentBase
 from elspeth.web.composer.redaction import redact_tool_call_arguments
@@ -66,6 +66,8 @@ from elspeth.web.sessions.protocol import (
 from elspeth.web.sessions.routes._helpers import _persist_tool_invocations
 from tests.fixtures import composer_operation_store
 from tests.fixtures.identities import grant_test_pipeline_user
+from tests.helpers.proposal_admission import admitted, current_staged_admission
+from tests.helpers.tool_calls import begin_dispatch
 from tests.unit.web.coordination.test_composer_operation_authority import failed, start
 from tests.unit.web.sessions.test_interpretation_events_service import _llm_node
 from tests.unit.web.sessions.test_token_usage_adapters import _call
@@ -744,6 +746,7 @@ async def _prepared_pipeline(store, *, with_review=False, opted_out=False, older
         model_identifier="model",
         model_version="version",
         provider="test",
+        admission=await current_staged_admission(service, "set_pipeline", pipeline, session_id=sid),
     )
     redacted = redact_tool_call_arguments("set_pipeline", proposal.pipeline, telemetry=NoopRedactionTelemetry())
     row = await service.create_pipeline_composition_proposal(
@@ -760,7 +763,7 @@ async def _prepared_pipeline(store, *, with_review=False, opted_out=False, older
         user_message_id=user.message.id,
         session_operation_context=running.session_operation_context,
     )
-    audit = begin_dispatch(row.tool_call_id, "set_pipeline", proposal.pipeline, version_before=0, actor="composer-web:user:alice")
+    audit = begin_dispatch(row.tool_call_id, "set_pipeline", proposal.pipeline, version_before=1, actor="composer-web:user:alice")
     content_hash = _composition_state_data_content_hash(state)
     invocation = finish_success(
         audit,
@@ -784,7 +787,7 @@ async def _prepared_pipeline(store, *, with_review=False, opted_out=False, older
     (dispatch,) = await _persist_tool_invocations(
         service,
         sid,
-        (invocation,),
+        (admitted(invocation, sid),),
         None,
         plugin_crash_pending=False,
         required_audit=True,
