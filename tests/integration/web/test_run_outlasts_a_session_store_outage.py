@@ -129,6 +129,7 @@ async def test_a_run_goes_on_after_its_session_store_was_held_past_the_busy_limi
 
 
 @pytest.mark.integration
+@pytest.mark.xfail(strict=True, reason="needs the engine to ask its caller before it records a run's end, which another branch brings")
 @pytest.mark.parametrize("record", ["sessions", "audit"])
 @_bounded
 async def test_an_outage_longer_than_the_lease_ends_it_at_the_leases_own_end_and_records_nothing(

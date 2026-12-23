@@ -15,6 +15,7 @@ import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
+from types import FrameType
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -41,10 +42,23 @@ from tests.unit.web.conftest import _make_session
 execution_fixture = execution_custody.execution_fixture
 
 _OWNER = "run-lease-answers"
-_VERBS = {
-    _SessionOperationAuthorityRepository.acquire_identified.__code__: "acquire",
-    _SessionOperationAuthorityRepository.release.__code__: "release",
-}
+
+
+def _lease_statement(opened_by: FrameType | None) -> str | None:
+    """Which of a run's two lease statements opened this transaction: "acquire", "release" or neither.
+
+    A run acquires through ``acquire_identified``, which opens its transaction
+    in the implementation it shares with the ordinary ``acquire``.
+    """
+    repository = _SessionOperationAuthorityRepository
+    if opened_by is None:
+        return None
+    if opened_by.f_code is repository.release.__code__:
+        return "release"
+    caller = opened_by.f_back
+    if opened_by.f_code is repository._acquire.__code__ and caller is not None and caller.f_code is repository.acquire_identified.__code__:
+        return "acquire"
+    return None
 
 
 def _no_answer() -> OperationalError:
@@ -76,7 +90,7 @@ class _Store:
 
         @contextmanager
         def transaction(session_id: str) -> Iterator[Connection]:
-            verb = _VERBS.get(sys._getframe(2).f_code)
+            verb = _lease_statement(sys._getframe(2))
             if verb is None:
                 with actual(session_id) as connection:
                     yield connection

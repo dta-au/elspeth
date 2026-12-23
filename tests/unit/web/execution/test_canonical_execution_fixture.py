@@ -26,6 +26,7 @@ from elspeth.web.composer import yaml_generator
 from elspeth.web.coordination.repository import _SessionOperationAuthorityRepository
 from elspeth.web.execution.progress import ProgressBroadcaster
 from elspeth.web.execution.service import ExecutionServiceImpl
+from elspeth.web.execution_lease_cleanup import ExecutionSettlement
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import session_operation_fences_table
 from elspeth.web.sessions.schema import initialize_session_schema
@@ -183,6 +184,12 @@ def _publish_checkpoint(path: Path, proof: dict) -> None:
     staged = path.with_name(path.name + ".pending")
     staged.write_bytes(json.dumps(proof, sort_keys=True).encode())
     staged.replace(path)
+
+
+def _original_leaves(original: BaseException) -> list[BaseException]:
+    if isinstance(original, BaseExceptionGroup):
+        return [leaf for child in original.exceptions for leaf in _original_leaves(child)]
+    return [original]
 
 
 async def _until(predicate) -> None:
@@ -361,18 +368,23 @@ async def _failed_release_child(root: Path) -> None:
     assert healthy_cap.completion_original_error is None and healthy_cap.completion_observed
     assert healthy_lease.closed and healthy_cap.release_succeeded and healthy_cap.retired
     assert any(error is original for error in registry._failures)
-    assert not failed_cap.release_succeeded and not failed_cap.retired
-    assert registry.owns_submission(release)
-    assert registry.has_pending_physical_owners()
+    # The failure is recorded, and the entry is settled and leaves the registry with it.
+    assert not failed_cap.release_succeeded
+    assert failed_cap.settlement is ExecutionSettlement.FAILED and failed_cap.retired
+    assert not registry.has_pending_physical_owners()
     assert async_workers.outstanding_admissions() == 0
     custody.owner.seal()
     custody.recovery.begin_shutdown()
     shutdown = asyncio.create_task(service.shutdown())
     await _until(lambda: registry.executor_join_succeeded)
-    assert not shutdown.done()
+    # No entry is left, so the shutdown ends, and it ends with the recorded failure.
+    ended, _ = await asyncio.wait({shutdown}, timeout=10)
+    assert ended, "the shutdown did not end although no entry was left"
+    shutdown_failure = shutdown.exception()
+    assert shutdown_failure is not None and any(leaf is original for leaf in _original_leaves(shutdown_failure))
     with pytest.raises(BaseExceptionGroup) as refused:
         registry.assert_completed()
-    assert any(error is original for error in refused.value.exceptions)
+    assert any(leaf is original for leaf in _original_leaves(refused.value))
     assert not custody.recovery.watchdog.completed
     _publish_checkpoint(
         root / "checkpoint.json",
@@ -382,9 +394,9 @@ async def _failed_release_child(root: Path) -> None:
             "actual_counter_and_callback_return": True,
             "exact_captured_generation": True,
             "successful_independent_release": True,
-            "failed_release_retained_pending": True,
+            "failed_release_recorded_and_entry_left": True,
             "private_executor_actual_joined": True,
-            "shutdown_remains_pending": True,
+            "shutdown_ended_with_the_failure": True,
             "COMPLETE_refused": True,
             "watchdog_completion_unsent": True,
         },
@@ -394,7 +406,7 @@ async def _failed_release_child(root: Path) -> None:
     await asyncio.Event().wait()
 
 
-def test_actual_failed_release_stays_pending_while_independent_release_and_private_join_complete(tmp_path: Path):
+def test_actual_failed_release_is_recorded_and_leaves_while_independent_release_and_private_join_complete(tmp_path: Path):
     repo = Path(__file__).resolve().parents[4]
     env = {
         "PATH": str(Path(sys.executable).parent) + ":/usr/bin:/bin",
@@ -426,13 +438,13 @@ def test_actual_failed_release_stays_pending_while_independent_release_and_priva
                 "actual_counter_and_callback_return": True,
                 "exact_captured_generation": True,
                 "successful_independent_release": True,
-                "failed_release_retained_pending": True,
+                "failed_release_recorded_and_entry_left": True,
                 "private_executor_actual_joined": True,
-                "shutdown_remains_pending": True,
+                "shutdown_ended_with_the_failure": True,
                 "COMPLETE_refused": True,
                 "watchdog_completion_unsent": True,
             }
-            assert process.poll() is None, "failed release silently completed its actual pending custody"
+            assert process.poll() is None, "the child ended before its parent reaped it"
         except BaseException as original:
             primary = original
             raise
