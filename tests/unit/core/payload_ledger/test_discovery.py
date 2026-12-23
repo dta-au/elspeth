@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from time import monotonic
 
 import pytest
 from sqlalchemy import Connection, select
@@ -99,10 +100,14 @@ class DiscoveryCases:
         original = semantics.require_complete_on
         refused: list[str] = []
 
+        def once() -> None:
+            # One try: a run waits here, because the process that holds the removal is this one and lives.
+            writer.store._ledger._acquire({key: b"frozen"}, deadline=monotonic() + 20, deferred=False)
+
         def interleave(conn: Connection, selected: PayloadBinding) -> None:
             original(conn, selected)
             with ThreadPoolExecutor(max_workers=1) as pool, pytest.raises(PayloadProtectionError, match="frozen"):
-                pool.submit(writer.store.store, b"frozen").result(timeout=20)
+                pool.submit(once).result(timeout=20)
             refused.append(key)
 
         monkeypatch.setattr(semantics, "require_complete_on", interleave)

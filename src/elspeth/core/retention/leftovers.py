@@ -16,9 +16,8 @@ from elspeth.core.payload_ledger.executor import PurgeQualification
 from elspeth.core.payload_ledger.leftovers import LeftoverProgress, LeftoverSweep, LeftoverTotals, run_sweep
 from elspeth.core.retention.purge import _POLICY, PurgeManager
 
-# The command works under the purge policy and has none of its own. One window of it, with the time to record
-# the result, is shorter than the time a run waits for a payload (RunPayloadPolicy.operation_seconds), so a run
-# that stores the bytes of a file under removal normally outlasts the removal.
+# The command works under the purge policy and has none of its own. A run that stores the bytes of a file under
+# removal waits for the removal as long as this process works (payload_ledger.removals).
 
 
 def _unobserved(step: LeftoverProgress) -> None:

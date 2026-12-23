@@ -78,8 +78,8 @@ EXECUTING_ENTRY_POINTS = ("run", "resume", "prepared-restart", "join")
 # with ten files per window.
 NOMINATIONS_PER_WINDOW = 1
 _STALL_LIMIT = 3
-# While a file's removal is begun and not finished, a run that stores the same bytes waits and then stops.
-# So a sweep that halts on contention or on a commit it could not confirm goes on with that one file, and
+# A run that stores the bytes of a file under removal waits while this process works, and stops when it has
+# ended without finishing the removal. So a sweep that halts on contention or on a commit it could not confirm goes on with that one file, and
 # takes nothing new, for up to this long before it returns. Longer than one ordinary window on purpose.
 SETTLE_SECONDS = 30.0
 _SETTLE_PAUSE_SECONDS = 0.2

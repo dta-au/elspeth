@@ -48,7 +48,6 @@ from elspeth.contracts.errors import RunLeadershipLostError, RunMembershipLostEr
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.payload_admission import SealedAttempt, VerifiedMember
 from elspeth.contracts.payload_identity import (
-    PAYLOAD_BEING_REMOVED,
     HolderKey,
     PayloadAttemptError,
     PayloadAuthority,
@@ -57,6 +56,7 @@ from elspeth.contracts.payload_identity import (
     PayloadHolderKind,
     PayloadLedgerError,
     PayloadRunMode,
+    PayloadUnderRemovalError,
 )
 from elspeth.contracts.payload_store import IntegrityError
 from elspeth.contracts.scheduler import TokenWorkStatus
@@ -114,10 +114,6 @@ class PayloadRegistrationRace(PayloadLedgerError):
 
     Nothing was written. Roll the transaction back, acquire again and rerun the unit of work.
     """
-
-
-# The refusals of a write whose worker, seat, claimed item or RUN is no longer the current one.
-_AUTHORITY_ENDED = (PayloadAuthorityError, RunLeadershipLostError, RunMembershipLostError, SchedulerLeaseLostError)
 
 
 class _Unrecognised(Exception):
@@ -659,6 +655,11 @@ def _outside(store: LedgerStore, keys: list[str], held: list[str]) -> _View:
     return _View.of(_read_outside(store.db, _kind(store.authority), values))
 
 
+def current_outside(store: LedgerStore) -> bool:
+    """Whether the executing worker still holds its place, by one read without a lock."""
+    return bool(_outside(store, [], []).first.current)
+
+
 def _decide(entry: Staged, view: _View) -> None:
     """Replace a remembered outcome with what the claims say."""
     held = view.holds(entry)
@@ -875,7 +876,6 @@ def _stage(store: LedgerStore, contents: dict[str, bytes | None], *, deadline: f
         # The two-phase install replaces the file, which would change it under another writer's staged attempt.
         settle_naming(store, keys, deadline=deadline)
         return None
-    delay = 0.05
     while True:
         earlier = staging.naming(keys)
         view = _outside(store, keys, [entry.sealed.attempt_id for entry in earlier])
@@ -898,15 +898,10 @@ def _stage(store: LedgerStore, contents: dict[str, bytes | None], *, deadline: f
             continue
         if not view.first.current or view.first.quarantined:
             return None
-        deleting = any(row.state == PayloadDigestState.DELETING for row in view.rows.values())
-        if not (deleting or view.first.frozen or view.first.issuing):
-            break
-        # Retention is deciding one of these digests. Its decision is short, so wait for it inside the budget.
-        delay = _pause(deadline, delay)
-        if not delay:
-            if deleting:
-                raise PayloadAttemptError(PAYLOAD_BEING_REMOVED)
-            raise PayloadProtectionError("Payload is frozen for retention")
+        if view.first.frozen or view.first.issuing or any(row.state == PayloadDigestState.DELETING for row in view.rows.values()):
+            # Retention is deciding one of these digests. The store waits for it and stages again.
+            raise PayloadUnderRemovalError("Payload is under removal")
+        break
     for key in keys:
         row = view.row(key)
         if row is None:
@@ -988,7 +983,14 @@ def _register_page(store: LedgerStore, page: list[Staged], *, deadline: float) -
     """Register several attempts of one authority in one transaction, or none of them when one is refused."""
     try:
         _settle_together(store, page, deadline=deadline)
-    except (PayloadRegistrationRace, PayloadAttemptError, *_AUTHORITY_ENDED):
+    except (
+        PayloadRegistrationRace,
+        PayloadAttemptError,
+        PayloadAuthorityError,
+        RunLeadershipLostError,
+        RunMembershipLostError,
+        SchedulerLeaseLostError,
+    ):
         return False
     return True
 
@@ -1005,7 +1007,8 @@ def settle(store: LedgerStore, entry: Staged, *, deadline: float) -> bool:
     except PayloadRegistrationRace:
         store.staging.discard(entry)
         raise
-    except _AUTHORITY_ENDED:
+    except (PayloadAuthorityError, RunLeadershipLostError, RunMembershipLostError, SchedulerLeaseLostError):
+        # The worker, the seat, the claimed item or the RUN is no longer the current one.
         store.staging.discard(entry)
         return False
     return True
@@ -1079,11 +1082,9 @@ def _decide_page(store: LedgerStore, page: Sequence[Staged], *, deadline: float)
     its transaction was rolled back, or its RUN has given up the claim. A wait for the database
     repeats the read within the deadline.
     """
-    holders_of: dict[HolderKey, list[Staged]] = {}
-    for entry in page:
-        if entry.undecided:
-            holders_of.setdefault(entry.sealed.authority.holder, []).append(entry)
-    for entries in holders_of.values():
+    undecided = [entry for entry in page if entry.undecided]
+    for holder in dict.fromkeys(entry.sealed.authority.holder for entry in undecided):
+        entries = [entry for entry in undecided if entry.sealed.authority.holder == holder]
         # The claims of a RUN are the same for each of its writers and claimed items.
         owner = replace(store, authority=entries[0].sealed.authority, open_operation_id=None, prepared_permit=None)
         keys = sorted({member.sha256 for entry in entries for member in entry.members})

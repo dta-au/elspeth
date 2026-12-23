@@ -15754,7 +15754,7 @@ def _payload_mismatch_read(node: ast.Call, resolver: _Resolver) -> bool:
     if (
         ast.unparse(node) != "conn.execute(self.query.add_columns(*columns).limit(1))"
         or hashlib.sha256(_registry_executable_ast(unit.source).encode()).hexdigest()
-        != "a80f511c2f9e84b45e3ab11ab08ee6d776732a0290a86bcc09de0cd697da2aa0"
+        != "f8ffe6d2d8cfcace6c7656b8fbf2db83889f0c97b614888621cf284b6038ab19"
         or stable_ast_dump(unit.tree) != stable_ast_dump(ast.parse(unit.source))
     ):
         return False
@@ -19589,9 +19589,10 @@ _DEADLINE_REGISTRY_NAMESPACES = frozenset(
 
 
 _PAYLOAD_CONTRACTS = {
-    # 89b40a53… -> the value below: one new string constant, PAYLOAD_BEING_REMOVED, the text of the
-    # refusal a run gets while retention removes the content it stores. No class, field or check changed.
-    "src/elspeth/contracts/payload_identity.py": "82e4f51ba07524a8b87daeed674d335be77a09ba09bea7f6ad440c1603efde4d",
+    # 89b40a53… -> the value below: two string constants, PAYLOAD_REMOVAL_STOPPED and PAYLOAD_REMOVAL_UNRESOLVED,
+    # the texts a run ends with when it waited for a removal that nobody works on, and PayloadUnderRemovalError,
+    # a PayloadAttemptError that adds no field and no check. No other class, field or check changed.
+    "src/elspeth/contracts/payload_identity.py": "b8226374738f509540398a4f11a4b34d2c38ff00277f47ce7f36716c9f7c1079",
     "src/elspeth/contracts/payload_admission.py": "8550b50cae7381369fecd312479f7a513bc07c299ce9f8191cbba90c4a161fff",
     # 506712bb… -> the value below: ArbitrationLimits gains confirmation_timeout_ms and the
     # shipped lock, statement, idle and operation limits are longer. No field that names

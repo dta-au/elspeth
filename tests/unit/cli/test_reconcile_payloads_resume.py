@@ -1,15 +1,24 @@
-"""What can be done with a pipeline run that stopped because the bytes it stores were under removal."""
+"""What can be done with a pipeline run that stopped because the removal of the bytes it stores had stopped."""
 
 from __future__ import annotations
 
 import shutil
-import time
 from pathlib import Path
 
 import pytest
 import yaml
 
-from tests.unit.cli.test_reconcile_payloads_run import BEING_REMOVED, ROWS, _cli, _deploy, _files, _output, _sql
+from tests.unit.cli.test_reconcile_payloads_run import (
+    REMOVAL_STOPPED,
+    REMOVAL_UNRESOLVED,
+    ROWS,
+    SHORT_BUDGET,
+    _cli,
+    _deploy,
+    _files,
+    _output,
+    _sql,
+)
 
 CASES = ("stopped at the first row", "stopped after rows were written", "command killed at the unlink")
 
@@ -45,18 +54,16 @@ def assert_stopped_run_can_go_on(tmp_path: Path, url: str, donor_url: str, case:
     total = ROWS + stored.count("\n")
     expected = ['{"id": "9", "name": "zed"}'] * stored.count("\n") + ['{"id": "1", "name": "alice"}'] * ROWS
     clean = ("--managed", "reconcile-payloads", "--settings", str(settings), "--delete", "--yes")
-    flag, release = base / "flag", base / "release"
-    faults = {"RECONCILE_AGE_HOURS": "30", "RECONCILE_KEY": key, "RECONCILE_FLAG": str(flag), "RECONCILE_RELEASE": str(release)}
+    faults = {"RECONCILE_AGE_HOURS": "30", "RECONCILE_KEY": key, "RECONCILE_FLAG": str(base / "flag")}
+    # Killed at the unlink, the request is recorded and its result is not. Killed before it, running the command again finishes the removal.
     killed = case == "command killed at the unlink"
-    cleanup = _cli(base, env, "cleanup", *clean, wait=killed, RECONCILE_MODE="kill" if killed else "hold", **faults)
-    limit = time.time() + 120
-    while not flag.exists() and cleanup.poll() is None and time.time() < limit:
-        time.sleep(0.05)
-    assert flag.exists(), _output(base, "cleanup")
-    stopped = _cli(base, env, "run", *run_args, str(settings))
-    release.write_text("go")
-    cleanup.wait()
-    assert stopped.returncode == 1 and BEING_REMOVED in _output(base, "run"), _output(base, "run")
+    text = REMOVAL_UNRESOLVED if killed else REMOVAL_STOPPED
+    cleanup = _cli(base, env, "cleanup", *clean, RECONCILE_MODE="kill" if killed else "kill before the request", **faults)
+    assert cleanup.returncode == 137, _output(base, "cleanup")
+    stopped = _cli(base, env, "run", *run_args, str(settings), **SHORT_BUDGET)
+    assert stopped.returncode == 1 and text in _output(base, "run"), _output(base, "run")
+    settled = _cli(base, env, "cleanup-again", *clean, RECONCILE_AGE_HOURS="30")
+    assert settled.returncode == (1 if killed else 0), _output(base, "cleanup-again")
     run_id = str(_sql(url, "SELECT run_id FROM runs ORDER BY started_at")[-1][0])
     output = base / "output.jsonl"
 
@@ -69,15 +76,15 @@ def assert_stopped_run_can_go_on(tmp_path: Path, url: str, donor_url: str, case:
     before = state()
     assert before[2:] == (0, "failed", ""), before
     resume = ("--managed", "resume", run_id, "--execute", "--settings", str(settings))
-    result = _cli(base, env, "resume", *resume)
+    result = _cli(base, env, "resume", *resume, **(SHORT_BUDGET if killed else {}))
     said = _output(base, "resume")
     if not snapshot:
         # A source that was still being read is not resumable, whatever stopped the run: the run is started again.
         assert result.returncode == 1 and "source lifecycle is incomplete" in said and "start a fresh run" in said, said
         assert state() == before
-        again = _cli(base, env, "again", *run_args, str(settings))
+        again = _cli(base, env, "again", *run_args, str(settings), **(SHORT_BUDGET if killed else {}))
         if killed:
-            assert again.returncode == 1 and BEING_REMOVED in _output(base, "again")
+            assert again.returncode == 1 and text in _output(base, "again")
             assert not output.exists()
         else:
             assert again.returncode == 0, _output(base, "again")
@@ -87,8 +94,8 @@ def assert_stopped_run_can_go_on(tmp_path: Path, url: str, donor_url: str, case:
         # The removal is still open: resume stops for the same reason, as often as it is tried, and loses nothing.
         for name in ("resume", "resume-2"):
             if name != "resume":
-                result = _cli(base, env, name, *resume)
-            assert result.returncode == 1 and BEING_REMOVED in _output(base, name), _output(base, name)
+                result = _cli(base, env, name, *resume, **SHORT_BUDGET)
+            assert result.returncode == 1 and text in _output(base, name), _output(base, name)
             assert state() == before
         return
     assert result.returncode == 0, said

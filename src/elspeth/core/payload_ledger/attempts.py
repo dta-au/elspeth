@@ -20,12 +20,12 @@ from sqlalchemy import ColumnElement, Connection, Row, RowMapping, Select, and_,
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.payload_admission import AcquiredMember, ClaimRequest, PendingAttempt, SealedAttempt, VerifiedMember
 from elspeth.contracts.payload_identity import (
-    PAYLOAD_BEING_REMOVED,
     HolderKey,
     PayloadAttemptError,
     PayloadAuthority,
     PayloadBinding,
     PayloadHolderKind,
+    PayloadUnderRemovalError,
     PayloadUnregisteredError,
     _check_id,
     _check_text,
@@ -196,7 +196,7 @@ def _acquire_page(
         row = current.get(key)
         prior = DigestVersion(PayloadDigestState(row.state), row.incarnation) if row is not None else None
         if prior is not None and prior.state is PayloadDigestState.DELETING:
-            raise PayloadAttemptError(PAYLOAD_BEING_REMOVED)
+            raise PayloadUnderRemovalError("Payload is under removal")
         receipt = row.byte_receipt if row is not None else None
         if not member.supplied and receipt is None:
             raise PayloadAttemptError("Payload adoption requires a current receipt")

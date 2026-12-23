@@ -511,10 +511,10 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   EFS, Azure Files) neither the managed purge nor this command removes
   payload files yet, so expired and unrecorded files stay there. This is
   planned for the next release. A run that stores the bytes of a file under
-  removal waits for the removal, for up to 30 seconds, and then stores them
-  again; one attempt of the command works under the limits of a purge and
-  normally ends well inside that time. If the
-  wait ends first, the run stops with an error. Resume it if it had finished
+  removal waits for as long as the command works on it, and then stores them
+  again. If the command was killed before it finished the removal, the run
+  stops after about 30 seconds with an error that names the command to run
+  again. Then resume the run if it had finished
   reading its source (as with `snapshot_for_resume: true`); otherwise start
   it again. The
   command finishes the one file it has begun before it returns, also after
@@ -610,10 +610,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - When a payload write meets another writer, the one-second limit on checking
   the payload file again starts at the first repeat, so the time of the first
   check does not count against it.
-- When a run stores content that `purge` or `reconcile-payloads` is removing,
-  the run waits, and an error after that wait says so and what to do: let
-  that command finish (or run it again if it was stopped), then resume the
-  run, or start it again if resume is refused.
+- A run that stores content which `purge` or `reconcile-payloads` is removing
+  logs one warning and waits for as long as that command works, then stores
+  the content again. It stops only when nothing works on the removal any
+  more, and the error names the command to run again and says that
+  `elspeth resume` then continues the run.
 - The Composer MCP server has about a second less to do when it exits, so a slow or busy machine no longer reaches the
   2 second exit limit in normal use. The limit itself stays, and a server that passes it is still ended.
 - The Composer MCP server now has 30 seconds to start instead of 2. One that does not complete its start in that time is

@@ -19,7 +19,7 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import payload_digests_table as digests
 from elspeth.core.landscape.schema import payload_permits_table as permits
 from elspeth.core.landscape.schema import rows_table as rows
-from elspeth.core.payload_ledger import files
+from elspeth.core.payload_ledger import files, removals
 from elspeth.core.payload_ledger.attempts import matches_attempt_on
 from elspeth.core.payload_ledger.liveness import AdvisoryFallback
 from elspeth.core.payload_ledger.protection import PayloadProtectionError, has_live_sources_on
@@ -92,8 +92,13 @@ class DedupCases:
                     with ledger_db.read_only_connection() as conn:
                         assert conn.scalar(select(digests.c.state)) == "DELETING"
                         assert conn.scalar(select(permits.c.sha256).where(permits.c.state == "ISSUING")) == key
-                    with pytest.raises(PayloadProtectionError, match="frozen for retention"):
+                    # This hook is the removal. The acquisition claims nothing and goes to its wait, which could not end here.
+                    with (
+                        patch.object(removals, "wait_for_removal", side_effect=PayloadProtectionError("waits for the removal")) as waits,
+                        pytest.raises(PayloadProtectionError, match="waits for the removal"),
+                    ):
                         worker.submit(store.acquire, _DATA, deadline=monotonic() + 10).result()
+                    waits.assert_called_once()
                     real_unlink(name, dir_fd=dir_fd)
 
                 with (

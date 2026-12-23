@@ -63,9 +63,8 @@ from elspeth.core.landscape.schema import (
     token_work_items_table,
 )
 from elspeth.core.payload_ledger import arbitration, files, inline, protection
-from elspeth.core.payload_ledger.durability import PayloadDurabilityError
+from elspeth.core.payload_ledger.durability import PayloadCommitUnknown, PayloadDurabilityError
 from elspeth.core.payload_ledger.member import for_claim
-from elspeth.core.payload_ledger.protection import PayloadProtectionError
 from elspeth.core.payload_ledger.runtime import RunPayloadPublication, RunPayloadStore
 from elspeth.core.payload_ledger.store import LedgerStore
 from tests.fixtures.landscape import expire_leader_seat
@@ -120,21 +119,21 @@ def _seal(store: RunPayloadStore, ref: str) -> SealedAttempt:
     return store._receipts.by_digest[ref]
 
 
-_BEING_REMOVED = (
-    "The stored content is being removed by `purge` or `reconcile-payloads`. "
-    "Let that command finish (or run it again if it was stopped), then resume the run, "
-    "or start it again if resume is refused."
+REMOVAL_STOPPED = (
+    "The run stores content whose removal was begun and has stopped before its end. "
+    "Run `elspeth --managed purge` or `elspeth --managed reconcile-payloads --delete` again: it finishes the removal. "
+    "Then `elspeth resume` continues the run; start it again if resume is refused."
 )
 
 
-def being_removed(db: LandscapeDB, store: RunPayloadStore, data: bytes) -> str:
+def being_removed(db: LandscapeDB, store: RunPayloadStore, data: bytes, *, executor_id: str = "executor") -> str:
     """Leave the digest of ``data`` as a removal that began and has not finished leaves it."""
     ref = sha256(data).hexdigest()
     namespace = store.binding.namespace
     with db.write_connection() as conn:
         conn.execute(
             payload_epochs_table.insert().values(
-                namespace=namespace, epoch_id="removal", executor_id="executor", storage="local", state="OPEN", opened_at=datetime.now(UTC)
+                namespace=namespace, epoch_id="removal", executor_id=executor_id, storage="local", state="OPEN", opened_at=datetime.now(UTC)
             )
         )
         conn.execute(
@@ -1455,8 +1454,8 @@ class InlineCases:
         with pytest.raises(PayloadAttemptError):
             _prepare(store, ref, "two")
 
-    @pytest.mark.parametrize("route", ["inline", "mixed"])
-    def test_storing_content_that_is_being_removed_says_what_the_operator_can_do(
+    @pytest.mark.parametrize("route", ["inline", "two-phase"])
+    def test_storing_content_whose_removal_stopped_says_what_the_operator_can_do(
         self, ledger_db: LandscapeDB, tmp_path: Path, route: str
     ) -> None:
         store, _ = _leader(ledger_db, tmp_path)
@@ -1466,19 +1465,52 @@ class InlineCases:
         with pytest.raises(PayloadAttemptError) as refused:
             store._ledger.acquire(data, deadline=monotonic() + 0.4, deferred=route == "inline")
         waited = monotonic() - started
-        # The same type as before, raised by the route's own check, with nothing chained that a caller could mistake for the reason.
+        # One owner of the wait for both routes. Its message stands alone: the refusal of the last try is not shown with it.
         assert type(refused.value) is PayloadAttemptError
-        assert refused.traceback[-1].path.name == ("inline.py" if route == "inline" else "attempts.py")
-        assert refused.value.__cause__ is None
-        assert refused.value.args == (_BEING_REMOVED,)
+        assert refused.value.__cause__ is None and refused.value.__suppress_context__
+        assert refused.value.args == (REMOVAL_STOPPED,)
         text = str(refused.value)
         assert ref not in text and data.decode() not in text and str(tmp_path) not in text and "/" not in text
-        # Only the inline route waits for the removal inside its budget.
-        assert (0.3 < waited < 5) if route == "inline" else waited < 5
+        assert 0.3 < waited < 5
         with ledger_db.read_only_connection() as conn:
             assert (
                 conn.execute(select(payload_digests_table.c.state).where(payload_digests_table.c.sha256 == ref)).scalar_one() == "DELETING"
             )
+
+    @pytest.mark.parametrize("committed", [True, False], ids=["reply-lost", "commit-failed"])
+    def test_a_registration_whose_commit_answer_is_lost_is_decided_by_its_claims(
+        self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, committed: bool
+    ) -> None:
+        store, _ = _leader(ledger_db, tmp_path)
+        ref = store.store(_DATA)
+        ledger, entry = store._ledger, store._ledger.staging.find(_seal(store, ref).attempt_id)
+        assert entry is not None
+        commit = ledger_db.engine.dialect.do_commit
+        failed: list[bool] = []
+
+        def lose_the_answer(raw: Any) -> None:
+            if registrations.call_count != 1 or failed:
+                commit(raw)
+                return
+            failed.append(True)
+            if committed:
+                commit(raw)
+            raise OperationalError("COMMIT", {}, ConnectionResetError("reply lost"), connection_invalidated=True)
+
+        monkeypatch.setattr(ledger_db.engine.dialect, "do_commit", lose_the_answer)
+        with patch.object(inline, "_register_on", wraps=inline._register_on) as registrations:
+            if committed:
+                assert inline.settle(ledger, entry, deadline=monotonic() + 20)
+            else:
+                with pytest.raises(PayloadCommitUnknown):
+                    inline.settle(ledger, entry, deadline=monotonic() + 20)
+        # A commit that was sent is never sent again.
+        assert failed == [True] and registrations.call_count == 1
+        assert entry.registered is committed
+        assert _digest_rows(ledger_db, [ref]) == ({ref: ("ACTIVE", 1, ref, 1)} if committed else {})
+        # What was rolled back is still staged, and the next registration writes it.
+        assert inline.settle(ledger, entry, deadline=monotonic() + 20) and entry.registered
+        assert _digest_rows(ledger_db, [ref]) == {ref: ("ACTIVE", 1, ref, 1)}
 
     def test_a_freeze_after_staging_is_refused_and_a_freeze_before_it_is_waited_out(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         store, token = _leader(ledger_db, tmp_path)
@@ -1490,9 +1522,9 @@ class InlineCases:
         with pytest.raises(inline.PayloadRegistrationRace), _leading(store, token) as conn:
             publication.publish_on(conn)
         assert _attempts(ledger_db) == before
-        # While the freeze stands, a new acquisition waits inside its budget and then reports it as before.
+        # While the freeze stands and nobody works on it, a new acquisition waits for one budget and then names the command.
         started = monotonic()
-        with pytest.raises(PayloadProtectionError, match="frozen for retention"):
+        with pytest.raises(PayloadAttemptError, match="Run `elspeth --managed purge` again"):
             store._ledger.acquire(_DATA, deadline=monotonic() + 0.4, deferred=True)
         assert 0.3 < monotonic() - started < 5
 

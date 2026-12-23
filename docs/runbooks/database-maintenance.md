@@ -163,11 +163,14 @@ ownership and protection as it works, including claims made during the scan.
 A confirmed purge does not end a run that is executing. A run that stores
 content which only expired runs hold records its own claim on it before it
 uses it, and the purge leaves claimed content in place. If the removal has
-already begun, the run waits for it, for up to 30 seconds, and then stores the
-content again. Only if that wait ends first does the run stop with an error,
-which says that the stored content is being removed. Nothing false is
-recorded. Let the purge finish, then resume the run if it had finished reading
-its source, otherwise start it again.
+already begun, the run logs one warning, waits for as long as the purge works
+on it, however long that takes, and then stores the content again. The run
+stops only when for 30 seconds nothing has shown that the removal goes on: its
+records do not change, the process that began it has ended, and no removal
+holds the payload folder's lock. The error then names the command to run
+again. Nothing false is recorded. Run that command, then resume the run if it
+had finished reading its source, otherwise start it again. A first Ctrl-C
+asks a waiting run to stop after its wait; a second one ends it at once.
 
 Compare retirements with physical removals, already absent files and logical
 completions. Advisory waits (120 ms for writers, 300 ms for purge) can lead
@@ -329,16 +332,15 @@ nothing: correct the clocks and run it again. Each file is decided again in
 the database when it is removed, with the lock, the recount and the records
 that purge uses. A file that a run has recorded since the listing is kept and counted
 under `Kept because a run recorded them`; this is not a failure. A run that
-stores the same bytes while their removal is in progress waits for it, for up
-to 30 seconds, and then stores the bytes again. One removal normally takes
-a tenth of a second. One attempt of this command works under the limits of
-a purge: ten seconds for the removal and ten to record its result, and the
-read that confirms each of the two can take five seconds more while the
-database stays busy. If the wait still ends, the run stops with an error that
-names the payload under removal (it is the run that stops, not one row), and
-nothing false is recorded. When the command has ended, resume the run if it
-had finished reading its source when it stopped, which a source with
-`snapshot_for_resume: true` has once its snapshot is sealed. Otherwise
+stores the same bytes while their removal is in progress logs one warning,
+waits for as long as this command works on it, and then stores the bytes
+again. One removal normally takes a tenth of a second. If this command was
+killed before it finished the removal, the run stops after about 30 seconds
+with an error (it is the run that stops, not one row), and nothing false is
+recorded. The error names the command to run again. When that command has
+finished the removal, resume the run if it had finished reading its source
+when it stopped, which a source with `snapshot_for_resume: true` has once its
+snapshot is sealed. Otherwise
 `resume` refuses with `source lifecycle is incomplete`, as it does for any
 run that stopped while reading its source: start the run again. While the
 removal is unresolved, a resumed or new run that stores the same bytes stops
@@ -378,7 +380,7 @@ same rules on its time. While an open quarantine names it, it stays.
   no-space error. What happened: the removal was requested and its result is
   not known, so the file may or may not be there. The command then reports
   `unresolved 1` and exits 1 on every run, does not decide that file again,
-  and a run that stores the same bytes stops with an error at that row.
+  and a run that stores the same bytes stops with an error that points here.
   The summary names the file. What to do: do not
   remove the file by hand; correct the storage fault and follow the purge
   guidance above for an unresolved issuance.

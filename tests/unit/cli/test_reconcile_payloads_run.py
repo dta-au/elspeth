@@ -13,16 +13,29 @@ import pytest
 import yaml
 from sqlalchemy import create_engine, text
 
-from elspeth.contracts.payload_identity import PAYLOAD_BEING_REMOVED
+from elspeth.contracts.payload_identity import PAYLOAD_REMOVAL_STOPPED, PAYLOAD_REMOVAL_UNRESOLVED
+from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.core.payload_ledger.activation import ActivationTarget
 from elspeth.enroll import enroll
 from tests.fixtures.public_purge import _write_settings
 
 DRIVER = Path(__file__).with_name("reconcile_fault_driver.py")
 ROWS = 6
-# What a run says when it stores content whose removal has begun: the whole sentence, as one line of words.
-BEING_REMOVED = " ".join(PAYLOAD_BEING_REMOVED.split())
-MODES = ("no removal", "removal held for 3 seconds", "removal held until the run ends", "removal process killed")
+# What a run says when it stores content whose removal nobody works on any more: the whole text, as one line of words.
+COMMAND = "`elspeth --managed reconcile-payloads --delete`"
+REMOVAL_STOPPED = PAYLOAD_REMOVAL_STOPPED.format(command=COMMAND)
+REMOVAL_UNRESOLVED = PAYLOAD_REMOVAL_UNRESOLVED.format(command=COMMAND)
+WAITING = "It goes on waiting while that command works."
+LONG_REMOVAL_SECONDS = 40
+# For a run that must stop. The runs that outlast a removal keep the shipped budget.
+SHORT_BUDGET = {"RECONCILE_BUDGET": "8"}
+MODES = (
+    "no removal",
+    "removal held for 3 seconds",
+    "removal held for longer than an operation's budget",
+    "removal process killed before the request",
+    "removal process killed",
+)
 
 
 def _deploy(base: Path, url: str) -> tuple[Path, dict[str, str]]:
@@ -106,8 +119,8 @@ def assert_run_meets_removal(tmp_path: Path, url: str, donor_url: str, mode: str
     def digest() -> list[tuple[object, ...]]:
         return _sql(url, f"SELECT state, incarnation FROM payload_digests WHERE sha256 = '{key}'")
 
-    def run(name: str) -> tuple[int, int]:
-        proc = _cli(base, env, name, *run_args, str(settings))
+    def run(name: str, **extra: str) -> tuple[int, int]:
+        proc = _cli(base, env, name, *run_args, str(settings), **extra)
         output = base / "output.jsonl"
         written = len(output.read_text().splitlines()) if output.exists() else 0
         if output.exists():
@@ -118,17 +131,26 @@ def assert_run_meets_removal(tmp_path: Path, url: str, donor_url: str, mode: str
         assert run("run") == (0, ROWS), _output(base, "run")
         assert digest() == [("ACTIVE", 1)] and target.exists()
         return
-    if mode == "removal process killed":
-        cleanup = _cli(base, env, "cleanup", *clean, RECONCILE_MODE="kill", **faults)
+    if mode.startswith("removal process killed"):
+        requested = mode == "removal process killed"
+        cleanup = _cli(base, env, "cleanup", *clean, RECONCILE_MODE="kill" if requested else "kill before the request", **faults)
         assert cleanup.returncode == 137 and digest() == [("DELETING", 1)] and target.exists()
-        # The request is recorded and its result is not. A run that needs the bytes stops, and says why.
-        code, written = run("run")
+        # Nobody works on the removal. The run waits for one budget, stops, and names the command.
+        code, written = run("run", **SHORT_BUDGET)
         assert (code, written) == (1, 0), _output(base, "run")
-        assert BEING_REMOVED in _output(base, "run")
+        assert (REMOVAL_UNRESOLVED if requested else REMOVAL_STOPPED) in _output(base, "run")
         again = _cli(base, env, "cleanup-again", *clean, RECONCILE_AGE_HOURS="30")
         said = _output(base, "cleanup-again")
-        assert again.returncode == 1 and "unresolved 1" in said and f"Files: {key}." in said, said
+        if requested:
+            # The request is recorded and its result is not.
+            assert again.returncode == 1 and "unresolved 1" in said and f"Files: {key}." in said, said
+            return
+        assert again.returncode == 0 and digest() == [("DELETED", 1)] and not target.exists(), said
+        assert run("run-afterwards") == (0, ROWS), _output(base, "run-afterwards")
+        assert digest() == [("ACTIVE", 2)] and target.exists()
         return
+    held = 3 if mode == "removal held for 3 seconds" else LONG_REMOVAL_SECONDS
+    assert held == 3 or held > RunPayloadPolicy().operation_seconds + 5
     cleanup = _cli(base, env, "cleanup", *clean, wait=False, RECONCILE_MODE="hold", **faults)
     limit = time.time() + 120
     while not flag.exists() and cleanup.poll() is None and time.time() < limit:
@@ -136,31 +158,22 @@ def assert_run_meets_removal(tmp_path: Path, url: str, donor_url: str, mode: str
     assert flag.exists(), _output(base, "cleanup")
     assert digest() == [("DELETING", 1)]
     proc = _cli(base, env, "run", *run_args, str(settings), wait=False)
-    if mode == "removal held for 3 seconds":
-        time.sleep(3)
-        release.write_text("go")
-    proc.wait()
+    while WAITING not in _output(base, "run") and proc.poll() is None and time.time() < limit:
+        time.sleep(0.05)
+    # The removal lasts this long after the run began to wait for it.
+    time.sleep(held)
+    assert proc.poll() is None and digest() == [("DELETING", 1)], _output(base, "run")
     release.write_text("go")
+    proc.wait()
     cleanup.wait()
     output = base / "output.jsonl"
     written = len(output.read_text().splitlines()) if output.exists() else 0
-    if mode == "removal held for 3 seconds":
-        # The run waits for the removal and then stores the bytes again.
-        assert (proc.returncode, written) == (0, ROWS), _output(base, "run")
-        # The held removal outlasted one attempt of the command, which finished it and says to run it again for the rest.
-        said = _output(base, "cleanup")
-        assert cleanup.returncode in (0, 1) and "Removed files 1" in said and "begun and is not finished" not in said, said
-        assert digest() == [("ACTIVE", 2)] and target.exists()
-        return
-    # The removal outlasts the time a run waits: the run stops and names the cause. Nothing false is recorded.
-    assert (proc.returncode, written) == (1, 0), _output(base, "run")
-    assert BEING_REMOVED in _output(base, "run")
-    # The command finishes the file it began before it returns, so nothing is left under removal.
+    # The run waits for the removal, says so once, and then stores the bytes again.
+    assert (proc.returncode, written) == (0, ROWS), _output(base, "run")
+    assert _output(base, "run").count(WAITING) == 1
+    # The held removal outlasted one attempt of the command, which finished it and says to run it again for the rest.
     said = _output(base, "cleanup")
-    assert digest() == [("DELETED", 1)] and not target.exists(), said
-    assert "begun and is not finished" not in said
-    # The same input then goes through.
-    assert run("run-afterwards") == (0, ROWS), _output(base, "run-afterwards")
+    assert cleanup.returncode in (0, 1) and "Removed files 1" in said and "begun and is not finished" not in said, said
     assert digest() == [("ACTIVE", 2)] and target.exists()
 
 

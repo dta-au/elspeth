@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
+from time import monotonic
 
 import pytest
 from sqlalchemy import Connection, Insert, Update, event, select
@@ -18,7 +19,8 @@ from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.coordination import CoordinationToken, mint_worker_id
 from elspeth.contracts.errors import AuditIntegrityError, RunLeadershipLostError, SchedulerLeaseLostError
 from elspeth.contracts.payload_admission import SealedAttempt
-from elspeth.contracts.payload_identity import PAYLOAD_BEING_REMOVED, PayloadAttemptError
+from elspeth.contracts.payload_identity import PayloadAttemptError
+from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.core.canonical import canonical_json
@@ -34,7 +36,6 @@ from elspeth.core.landscape.schema import payload_attempts_table as attempts
 from elspeth.core.landscape.schema import payload_obligations_table as obligations
 from elspeth.core.landscape.schema import payload_publications_table as publications
 from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
-from elspeth.core.payload_ledger import inline
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_ledger.member import member_payload_store
 from elspeth.core.payload_ledger.runtime import RunPayloadContext, RunPayloadStore
@@ -43,7 +44,7 @@ from elspeth.core.payload_store import FilesystemPayloadStore
 from tests.fixtures.landscape import leader_coordination_token
 from tests.fixtures.stores import MockPayloadStore
 from tests.unit.core.payload_ledger.test_dependencies import _receipt
-from tests.unit.core.payload_ledger.test_inline import being_removed
+from tests.unit.core.payload_ledger.test_inline import REMOVAL_STOPPED, being_removed
 
 _RUN = "run-calls"
 _REQUEST = b'{"prompt":1}'
@@ -540,8 +541,8 @@ class CallPublicationCases:
     ) -> None:
         with _run(call_url, tmp_path, journal=False) as run:
             ref = being_removed(run.db, run.store, _REQUEST)
-            # The wait for the removal is spent at once. The store's own tests cover the wait.
-            monkeypatch.setattr(inline, "_pause", lambda deadline, delay: 0.0)
+            # One operation's budget, and so the wait, is short here. The store's own tests cover the wait.
+            monkeypatch.setattr(RunPayloadPolicy, "deadline", lambda policy: monotonic() + 0.4)
             with pytest.raises(LandscapeRecordError, match="adoption") as refused:
                 run.factory.execution.record_operation_call(
                     run.operation_id,
@@ -553,7 +554,7 @@ class CallPublicationCases:
                 )
             cause = refused.value.__cause__
             assert type(cause) is PayloadAttemptError
-            assert cause.args == (PAYLOAD_BEING_REMOVED,)
+            assert cause.args == (REMOVAL_STOPPED,)
             with run.db.read_only_connection() as conn:
                 assert conn.execute(select(calls_table)).all() == []
 

@@ -571,6 +571,15 @@ def local_executor_id(*, machine_id: str, boot_id: str, pid_namespace: int, pid:
     return f"local-{nonce}-{hashlib.sha256(key.encode('ascii')).hexdigest()}"
 
 
+def _host_identity() -> tuple[str, str, int]:
+    """This host, its boot and the process namespace in which its process numbers count."""
+    return (
+        Path("/etc/machine-id").read_text(encoding="ascii").strip(),
+        Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip(),
+        Path("/proc/self/ns/pid").stat().st_ino,
+    )
+
+
 def _current_local_executor(nonce: str) -> str:
     try:
         # comm (field 2) can contain spaces and parentheses. Field 22 is
@@ -581,16 +590,46 @@ def _current_local_executor(nonce: str) -> str:
         pid = os.getpid()
         if not separator or identity.partition(b" (")[0] != str(pid).encode("ascii") or len(fields) < 20:
             raise PayloadLedgerError("Missing local payload process identity")
+        machine_id, boot_id, pid_namespace = _host_identity()
         return local_executor_id(
-            machine_id=Path("/etc/machine-id").read_text(encoding="ascii").strip(),
-            boot_id=Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip(),
-            pid_namespace=Path("/proc/self/ns/pid").stat().st_ino,
-            pid=pid,
-            start_ticks=int(fields[19]),
-            nonce=nonce,
+            machine_id=machine_id, boot_id=boot_id, pid_namespace=pid_namespace, pid=pid, start_ticks=int(fields[19]), nonce=nonce
         )
     except (OSError, ValueError):
         raise PayloadLedgerError("Cannot establish local payload executor identity") from None
+
+
+def local_executor_lives(executor_id: str) -> bool:
+    """Whether the process behind a recorded executor ID runs where this process can see it.
+
+    False proves nothing. The executor can run in another container or on another host.
+    """
+    recorded = re.fullmatch(r"local-([0-9a-f]{32})-[0-9a-f]{64}", executor_id)
+    if recorded is None:
+        return False
+    try:
+        machine_id, boot_id, pid_namespace = _host_identity()
+        processes = [int(name) for name in os.listdir("/proc") if name.isdecimal()]
+    except OSError:
+        return False
+    for pid in processes:
+        try:
+            fields = Path(f"/proc/{pid}/stat").read_bytes().rpartition(b") ")[2].split()
+        except OSError:
+            # It ended since the listing, or this process may not see it.
+            continue
+        # A process that has ended stays listed as a zombie until its parent collects it.
+        if len(fields) < 20 or fields[0] in (b"Z", b"X") or int(fields[19]) < 1:
+            continue
+        if executor_id == local_executor_id(
+            machine_id=machine_id,
+            boot_id=boot_id,
+            pid_namespace=pid_namespace,
+            pid=pid,
+            start_ticks=int(fields[19]),
+            nonce=recorded[1],
+        ):
+            return True
+    return False
 
 
 class PayloadIssuer:

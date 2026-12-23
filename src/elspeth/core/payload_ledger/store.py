@@ -22,6 +22,7 @@ from elspeth.contracts.payload_identity import (
     PayloadHolderKind,
     PayloadLedgerError,
     PayloadRunMode,
+    PayloadUnderRemovalError,
     _validate_id,
 )
 from elspeth.contracts.payload_policy import ArbitrationLimits, ReopenPolicy
@@ -42,13 +43,14 @@ from elspeth.core.landscape.schema import run_start_admissions_table as permits
 from elspeth.core.landscape.schema import run_workers_table as workers
 from elspeth.core.landscape.schema import runs_table as runs
 from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
-from elspeth.core.payload_ledger import discrepancy, files, inline, liveness
+from elspeth.core.payload_ledger import discrepancy, files, inline, liveness, removals
 from elspeth.core.payload_ledger.admission import resolve_run_authority_on
 from elspeth.core.payload_ledger.arbitration import ArbitrationScope, PayloadContentionError, PayloadDeadlineError, _transaction, arbitrate
 from elspeth.core.payload_ledger.attempts import abort_on, claim_on, matches_attempt_on, seal_on
 from elspeth.core.payload_ledger.authority import member_current_on, require_authority_on
 from elspeth.core.payload_ledger.durability import durable_phase, durable_transaction
 from elspeth.core.payload_ledger.liveness import LockMode, NestedAcquisitionError
+from elspeth.core.payload_ledger.protection import PayloadFrozenError
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,6 +199,9 @@ class LedgerStore:
         ``deferred`` lets an executing RUN return a verified seal that its
         owner's transaction registers beside the publication. The caller must
         publish, hold or read through this writer for the seal to gain a claim.
+
+        Content that retention is removing is waited for, however long the
+        removal works. The time until ``deadline`` then starts again.
         """
         require_no_active_transaction(self.db.engine)
         if type(supplied) is not tuple or type(adopt) is not tuple or not 1 <= len(supplied) + len(adopt) <= self.max_members:
@@ -211,6 +216,16 @@ class LedgerStore:
             if key in contents and contents[key] != payload:
                 raise PayloadAttemptError("Conflicting payload supply declarations")
             contents[key] = payload
+        budget = max(0.0, deadline - monotonic())
+        while True:
+            try:
+                return self._acquire(contents, deadline=deadline, deferred=deferred)
+            except (PayloadUnderRemovalError, PayloadFrozenError):
+                # The refusal came before the claim, so nothing is held while waiting.
+                removals.wait_for_removal(self, tuple(contents), period=budget)
+            deadline = monotonic() + budget
+
+    def _acquire(self, contents: dict[str, bytes | None], *, deadline: float, deferred: bool) -> SealedAttempt:
         requests = tuple(ClaimRequest(key, content is not None) for key, content in contents.items())
         # Whatever staging cannot prove takes the protocol below, which also names every refusal.
         staged = inline.stage(self, contents, deadline=deadline, deferred=deferred)

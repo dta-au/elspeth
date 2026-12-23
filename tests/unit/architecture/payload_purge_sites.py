@@ -780,6 +780,7 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
     "core/payload_ledger/inline.py": (
         ("", "import", "elspeth.core.payload_ledger.store.LedgerStore"),
         ("_View.refuse_changed", "construct value", "store: LedgerStore"),
+        ("current_outside", "construct value", "store: LedgerStore"),
         ("_outside", "construct value", "store: LedgerStore"),
         ("_install", "filesystem", "os.mkdir(key[:2], 448, dir_fd=root_fd)"),
         ("_install", "filesystem", "os.open(temp_name, flags, 384, dir_fd=shard_fd)"),
@@ -1174,17 +1175,24 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("RunPayloadContext.inherit", "construct", "RunPayloadContext(copied, self._request_id)"),
         ("RunPayloadContext.inherit", "returns", "RunPayloadContext"),
     ),
+    # The wait of an acquisition for a removal. It reads the ledger and the folder's lock, and removes nothing.
+    "core/payload_ledger/removals.py": (
+        ("", "import", "elspeth.core.payload_ledger.store.LedgerStore"),
+        ("_authority_ended", "construct value", "store: LedgerStore"),
+        ("_look", "construct value", "store: LedgerStore"),
+        ("wait_for_removal", "construct value", "store: LedgerStore"),
+    ),
     "core/payload_ledger/store.py": (
         ("", "import", "elspeth.core.payload_ledger.attempts.claim_on"),
         ("", "import", "elspeth.core.payload_ledger.attempts.seal_on"),
         ("LedgerStore.acquire", "route", "self.acquire_many(supplied=(content,), adopt=(), deadline=deadline, deferred=deferred)"),
         ("LedgerStore.adopt", "route", "self.acquire_many(supplied=(), adopt=(sha256,), deadline=deadline, deferred=deferred)"),
         (
-            "LedgerStore.acquire_many",
+            "LedgerStore._acquire",
             "route",
             "files.repair_member(self.binding, pending, member, content=data, observation=observation, event_id=observation.event_id, policy=policy)",
         ),
-        ("LedgerStore.acquire_many", "route", "files.verify_member(self.binding, pending, member, content=data, policy=policy)"),
+        ("LedgerStore._acquire", "route", "files.verify_member(self.binding, pending, member, content=data, policy=policy)"),
         ("LedgerStore._claim.claim", "route", "claim_on(conn, self.binding, self.authority, attempt_id=uuid4().hex, members=requests)"),
         ("LedgerStore._seal.seal", "route", "seal_on(conn, self.binding, pending, verified=verified)"),
         ("LedgerStore.read_held", "store", "files.read_held(self.binding, member, policy=self.reopen_policy, max_bytes=max_bytes)"),
