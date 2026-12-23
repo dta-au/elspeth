@@ -34,6 +34,7 @@ from elspeth.core.canonical import canonical_json
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.database import Tier1Engine, _maybe_serialize_shared_connection
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
+from elspeth.core.landscape.scheduler.ended_leases import failing_worker_join, has_left_the_run
 from elspeth.core.landscape.scheduler.work_items import work_item_id
 from elspeth.core.landscape.schema import (
     pending_sink_bundle_clause,
@@ -43,6 +44,7 @@ from elspeth.core.landscape.schema import (
     sink_effects_table,
     token_outcomes_table,
     token_work_items_table,
+    undecided_failed_work_clause,
 )
 
 # Only exact canonical encodings written by a follower are admissible.
@@ -957,6 +959,24 @@ class SchedulerReadModel:
             if last.tzinfo is None:
                 last = last.replace(tzinfo=UTC)
             return max((last - read_landscape_decision_time(conn)).total_seconds(), 0.0)
+
+    def peers_that_left_failed_work(self, *, run_id: str, caller_owner: str) -> dict[str, bool]:
+        """Map each other worker behind a FAILED item that still owes work to whether it has left the run.
+
+        A run that no worker has joined answers without reading its items: the
+        rows a former leader failed are returned when a resume starts.
+        """
+        workers = run_workers_table.c
+        peer = run_workers_table.alias("peer")
+        query = (
+            select(workers.worker_id, workers.status)
+            .distinct()
+            .select_from(failing_worker_join())
+            .where(select(peer.c.worker_id).where(peer.c.run_id == run_id, peer.c.role == "follower").exists())
+            .where(token_work_items_table.c.run_id == run_id, undecided_failed_work_clause(), workers.worker_id != caller_owner)
+        )
+        with _maybe_serialize_shared_connection(self._engine), self._engine.connect() as conn:
+            return {row.worker_id: has_left_the_run(row.status) for row in conn.execute(query)}
 
     def peer_claim_deadlines(self, *, run_id: str, caller_owner: str) -> dict[str, datetime]:
         """Lease deadline of each producer claim a peer holds, by work item id.

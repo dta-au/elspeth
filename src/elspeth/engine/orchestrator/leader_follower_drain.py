@@ -38,6 +38,7 @@ from typing import TYPE_CHECKING, Protocol
 import structlog
 
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
+from elspeth.contracts.errors import OrchestrationInvariantError
 
 if TYPE_CHECKING:
     import threading
@@ -67,6 +68,10 @@ class PeerLeaseProcessor(Protocol):
     def peer_claim_deadlines(self) -> Mapping[str, datetime]: ...
 
     def seconds_until_open_write_rows_are_free(self) -> float | None: ...
+
+    def peers_that_left_failed_work(self) -> Mapping[str, bool]: ...
+
+    def requeue_rows_of_departed_workers(self) -> int: ...
 
 
 class LeaderFollowerDrain:
@@ -188,6 +193,37 @@ class LeaderFollowerDrain:
                 return False
             self._sleep(self._poll_interval)
         return True
+
+    def take_back_rows_of_departed_workers(self) -> bool:
+        """Return to READY the rows that a worker failed without an outcome before it left the run.
+
+        Return whether there were any; the caller then processes them. A worker
+        that failed a row this way ends, so a row whose worker is still
+        registered as active is left alone until that worker has left or
+        maintenance has evicted it. The rounds are bounded by the workers that
+        leave: a row that fails again in the leader ends the run with its error.
+        """
+        deadline: float | None = None
+        while peers := self._processor.peers_that_left_failed_work():
+            if self._shutdown_event is not None and self._shutdown_event.is_set():
+                raise self._make_shutdown_error()
+            if self._check_coordination_latch is not None:
+                self._check_coordination_latch()
+            if any(peers.values()):
+                # More work is owed than at the last check of a peer wait.
+                self._last_check = None
+                return self._processor.requeue_rows_of_departed_workers() > 0
+            self._processor.reap_expired_peer_leases()
+            wait_seconds = self._processor.peer_lease_wait_budget_seconds()
+            if deadline is None:
+                deadline = self._monotonic() + wait_seconds
+            elif self._monotonic() >= deadline:
+                raise OrchestrationInvariantError(
+                    f"Workers {', '.join(sorted(peers))} stopped on a row and did not leave the run for {wait_seconds:g} seconds. "
+                    "Stop these workers, then resume the run."
+                )
+            self._sleep(self._poll_interval)
+        return False
 
     def describe_stalled_peers(self) -> str:
         """Say what a wait that returned False had waited for."""

@@ -703,7 +703,14 @@ still holds a live lease, is a benign skip (rowcount 0).
 re-attach capacity with `elspeth join` (a *new* worker under a fresh identity —
 single-use identity means the dead row never returns).
 
-**Distinguish the two follower exits.** When a follower process itself exits,
+**A row that a follower gave up.** A follower that ends on an error in a row
+leaves the row's item `failed` with no outcome. At the end of its input the
+leader waits until that worker has left the run, returns the row to the queue
+(a `resume_requeue_failed` scheduler event) and processes it. The row may
+therefore be processed again, with one more model call. An error that the row
+raises in the leader as well ends the run.
+
+**Distinguish the follower exits.** When a follower process itself exits,
 read its exit code and the ledger:
 
 - **Finalize-departure** — the run reached a terminal state and the follower
@@ -713,6 +720,10 @@ read its exit code and the ledger:
   `RunWorkerEvictedError`, CLI **exit 3** (`cli.py:2572-2590`). The follower
   abandoned in-flight work without emitting (the lease-lost discipline). Its
   identity is spent; re-admit a fresh one if you want the capacity back.
+- **Another leader** — an `elspeth resume` took the run over while the follower
+  worked on a row: `RunTakenOverError`, CLI **exit 1**. The new leader
+  processes the row. Re-attach with `elspeth join` if you want the capacity
+  back.
 
 (For completeness: `FollowerSeatDeadError` is **exit 2** — no live leader
 seat while the run is still running, resume required; SIGINT is **exit 3**; a Tier-1

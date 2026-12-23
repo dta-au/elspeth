@@ -122,6 +122,55 @@ def scenario_a_departure_in_another_run(*, db: LandscapeDB | None = None) -> Non
     assert _leases(setup.db)[claim.token_id] == ("leased", member.worker_id, claim.attempt)
 
 
+def scenario_a_row_that_a_joined_worker_failed(state: str, *, db: LandscapeDB | None = None) -> None:
+    """The end of a run takes back a row without an outcome, once its worker is known to have left."""
+    setup, member, claim, _ = _claim(db=db)
+    scheduler, seat = setup.factory.scheduler, setup.coordination_token
+    if state == "decided":
+        setup.data_flow.record_token_outcome(
+            TokenRef(token_id=claim.token_id, run_id=setup.run_id),
+            TerminalOutcome.FAILURE,
+            TerminalPath.UNROUTED,
+            member_token=member,
+            work_item=claim,
+            error_hash="0123456789abcdef",
+        )
+    scheduler.mark_failed(member_token=member, work_item_id=claim.work_item_id, expected_lease_owner=member.worker_id)
+    if state in _LEFT or state == "decided":
+        _leave(setup, member, state if state in _LEFT else "departed")
+    left = {} if state == "decided" else {member.worker_id: state in _LEFT}
+    assert scheduler.reads.peers_that_left_failed_work(run_id=setup.run_id, caller_owner=seat.worker_id) == left
+    # A resume that starts now accepts the row in each of these states.
+    assert scheduler.leases.verify_resume_coverage(coordination_token=seat) is None
+    before = _leases(setup.db)
+    taken = scheduler.leases.requeue_undecided_failed_work(coordination_token=seat, of_departed_workers=True)
+    assert taken == (state in _LEFT)
+    after = {claim.token_id: ("ready", None, claim.attempt + 1)} if state in _LEFT else before
+    assert _leases(setup.db) == after
+    assert before == {claim.token_id: ("failed", None, claim.attempt)}
+    assert scheduler.reads.peers_that_left_failed_work(run_id=setup.run_id, caller_owner=seat.worker_id) == ({} if taken else left)
+
+
+@pytest.mark.parametrize("state", [*_LEFT, "living", "decided"])
+def test_a_row_that_a_joined_worker_failed_is_taken_back_only_when_it_has_left(state: str) -> None:
+    scenario_a_row_that_a_joined_worker_failed(state)
+
+
+def test_a_run_without_joined_workers_does_not_read_its_failed_rows() -> None:
+    steps = []
+    for count in (20, 200):
+        setup = make_recorder_with_run()
+        seed_waiting_items(setup, count=count, status=TokenWorkStatus.READY)
+        claim, scheduler, seat = claimer(setup, TokenWorkStatus.READY), setup.factory.scheduler, setup.coordination_token
+        for _ in range(count):
+            item = claim()
+            assert item is not None
+            scheduler.mark_failed(member_token=seat.membership, work_item_id=item.work_item_id, expected_lease_owner=seat.worker_id)
+        read = scheduler.reads.peers_that_left_failed_work
+        steps.append(sqlite_steps(setup.db.engine, lambda read=read, setup=setup: read(run_id=setup.run_id, caller_owner="another worker")))
+    assert steps[0] == steps[1], steps
+
+
 @pytest.mark.parametrize("ended", ["error", "kill"])
 def test_the_next_leader_takes_every_row_of_the_former_one(ended: str) -> None:
     scenario_the_next_leader_takes_every_row(ended)

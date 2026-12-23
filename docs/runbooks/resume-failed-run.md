@@ -229,16 +229,18 @@ The checkpoint was corrupted or source data changed. Options:
 ### A row raised an unexpected error
 
 The run stopped with a traceback from a transform (a plugin bug or an ELSPETH
-failure, on the leader or on an `elspeth join` follower), not with a routed
-row error. The row's work item is left `failed` with no outcome, and the run
-cannot be recorded as completed while it is: a finalization over it is
-refused with `FAILED scheduler work whose token has no terminal outcome`.
+failure), not with a routed row error. The row's work item is left `failed`
+with no outcome, and the run cannot be recorded as completed while it is.
+
+When this happens on an `elspeth join` follower, only that follower stops. At
+the end of its input the leader takes the row back and processes it, as soon as
+the follower has left the run. If the row fails there too, the run stops with
+that error, and the steps below apply.
 
 In ordinary streaming mode (`snapshot_for_resume: false`), resume can process
 the row again only if the run had finished reading its source before it
 stopped. For example, the error came after an aggregation or
-collector that holds rows until the end of the source, or on a follower while
-the leader finished reading. If the source was still being read, as in a
+collector that holds rows until the end of the source. If the source was still being read, as in a
 single-process run where a transform raised mid-stream, resume refuses with
 `source lifecycle is incomplete (…) — resume replays only persisted row
 payloads, so unread source rows may exist; start a fresh run`. That refusal

@@ -14,6 +14,7 @@ from tests.unit.core.landscape.test_leases_of_departed_workers import (
     holder_plan,
     scenario_a_departure_in_another_run,
     scenario_a_joined_workers_row,
+    scenario_a_row_that_a_joined_worker_failed,
     scenario_the_next_leader_takes_every_row,
 )
 
@@ -41,6 +42,11 @@ def test_the_next_leader_takes_every_row_of_the_former_one(db: LandscapeDB, ende
 @pytest.mark.parametrize("state", ["departed", "evicted", "living", "without a heartbeat", "without a registration"])
 def test_a_joined_workers_row_is_taken_back_only_when_its_lease_has_ended(db: LandscapeDB, state: str) -> None:
     scenario_a_joined_workers_row(state, db=db)
+
+
+@pytest.mark.parametrize("state", ["departed", "evicted", "living", "decided"])
+def test_a_row_that_a_joined_worker_failed_is_taken_back_only_when_it_has_left(db: LandscapeDB, state: str) -> None:
+    scenario_a_row_that_a_joined_worker_failed(state, db=db)
 
 
 def test_a_departure_in_another_run_ends_no_lease_here(db: LandscapeDB) -> None:

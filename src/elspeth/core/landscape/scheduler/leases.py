@@ -41,7 +41,7 @@ from elspeth.core.landscape.run_coordination_repository import (
     record_coordination_event,
     record_coordination_events,
 )
-from elspeth.core.landscape.scheduler.ended_leases import lease_ended_clause, read_departed_holders
+from elspeth.core.landscape.scheduler.ended_leases import failed_by_departed_worker_clause, lease_ended_clause, read_departed_holders
 from elspeth.core.landscape.scheduler.events import SchedulerEventRecord, SchedulerEventStore
 from elspeth.core.landscape.scheduler.fencing import (
     fenced_write,
@@ -947,16 +947,22 @@ class SchedulerLeaseRepository:
         )
         return len(changed_ids)
 
-    def requeue_undecided_failed_work(self, *, coordination_token: CoordinationToken) -> int:
-        """Return every FAILED item that still owes work to READY (resume only).
+    def requeue_undecided_failed_work(self, *, coordination_token: CoordinationToken, of_departed_workers: bool = False) -> int:
+        """Return the FAILED items that still owe work to READY.
 
         A claim that raises out of its traversal is marked FAILED by the
         drain's exception arm and the worker exits; nothing decides the row,
         or its fork or expansion committed and the children have no work items.
-        The live drain keeps that disposition. Resume is the operator's "cause
-        fixed, continue" step, so it re-drives these rows exactly as it
-        re-drives a hard-killed worker's expired lease: crash timing must not
-        change a row's outcome. The re-drive is at-least-once, the takeover
+        The drain that failed the item keeps that disposition. Two callers undo
+        it. Resume is the operator's "cause fixed, continue" step and returns
+        every such item when it starts. At the end of its input, the leader of
+        a run or a resume returns those that a worker left behind when it left
+        the run (``of_departed_workers``): that worker may have ended for a
+        reason of its own, such as a new leader, and a healthy run must not end
+        in an error for it. A row that fails again fails in the leader, which
+        then ends with the row's own error. Both re-drive these rows exactly as
+        a hard-killed worker's expired lease: crash timing must not change a
+        row's outcome. The re-drive is at-least-once, the takeover
         contract ADR-030 already states: an external effect the crashed
         attempt made may be replayed. A FAILED item whose token's outcome
         finished it (``failed_work_finished_clause``) is never touched.
@@ -974,6 +980,9 @@ class SchedulerLeaseRepository:
         """
         require_coordination_token(coordination_token, verb="requeue_undecided_failed_work")
         run_id = coordination_token.run_id
+        owed = undecided_failed_work_clause()
+        if of_departed_workers:
+            owed = and_(owed, failed_by_departed_worker_clause())
         with leader_payload_preparation(self._engine, coordination_token=coordination_token, verb="requeue_undecided_failed_work"):
             prepared = self._payloads.prepare_rotations(run_id=run_id)
         with fenced_write(self._engine, coordination_token=coordination_token, verb="requeue_undecided_failed_work") as conn:
@@ -981,7 +990,7 @@ class SchedulerLeaseRepository:
                 conn.execute(
                     select(token_work_items_table)
                     .where(token_work_items_table.c.run_id == run_id)
-                    .where(undecided_failed_work_clause())
+                    .where(owed)
                     .order_by(
                         token_work_items_table.c.ingest_sequence,
                         token_work_items_table.c.step_index,
@@ -999,7 +1008,7 @@ class SchedulerLeaseRepository:
             )
             if purged:
                 raise AuditIntegrityError(
-                    f"Resume cannot re-drive FAILED scheduler work for run {run_id!r}: token(s) {purged!r} still "
+                    f"FAILED scheduler work of run {run_id!r} cannot be processed again: token(s) {purged!r} still "
                     "owe work but their row payload was purged. A FAILED item keeps its payload until its "
                     "token's outcome finishes it."
                 )
@@ -1022,7 +1031,7 @@ class SchedulerLeaseRepository:
             )
             if lost:
                 raise AuditIntegrityError(
-                    f"Resume cannot re-drive FAILED scheduler work for run {run_id!r}: token(s) {lost!r} still "
+                    f"FAILED scheduler work of run {run_id!r} cannot be processed again: token(s) {lost!r} still "
                     "owe work but a group-loss record already names them."
                 )
             database_now = read_landscape_decision_time(conn)
@@ -1092,11 +1101,12 @@ class SchedulerLeaseRepository:
         products with no item of their own while their producer is still open
         work, and re-driving it reconciles the committed products
         (``_reconcile_*_replay``) and emits their items. A parent whose item
-        is PENDING_SINK, TERMINAL or FAILED has finished processing, so it
-        covers nothing. One level suffices: no product is processed before it
+        is PENDING_SINK, TERMINAL or decided FAILED has finished processing,
+        so it covers nothing. One level suffices: no product is processed before it
         holds an item of its own. Run
         under the resuming leader's seat after ``requeue_undecided_failed_work``
-        (a FAILED item left after it belongs to a decided token) and after the
+        (an undecided FAILED item left after it was failed by a joined worker
+        since then, and the end of the input returns it) and after the
         barrier-journal restore (which mints the work of committed barrier
         residuals), before anything is re-driven or written to a sink.
 
@@ -1127,13 +1137,16 @@ class SchedulerLeaseRepository:
             .where(token_work_items_table.c.run_id == tokens.c.run_id)
             .where(token_work_items_table.c.token_id == tokens.c.token_id)
             .where(
-                token_work_items_table.c.status.in_(
-                    (
-                        TokenWorkStatus.READY.value,
-                        TokenWorkStatus.LEASED.value,
-                        TokenWorkStatus.BLOCKED.value,
-                        TokenWorkStatus.PENDING_SINK.value,
-                    )
+                or_(
+                    token_work_items_table.c.status.in_(
+                        (
+                            TokenWorkStatus.READY.value,
+                            TokenWorkStatus.LEASED.value,
+                            TokenWorkStatus.BLOCKED.value,
+                            TokenWorkStatus.PENDING_SINK.value,
+                        )
+                    ),
+                    undecided_failed_work_clause(),
                 )
             )
             .exists()
@@ -1147,12 +1160,15 @@ class SchedulerLeaseRepository:
                 .where(token_work_items_table.c.run_id == token_parents_table.c.run_id)
                 .where(token_work_items_table.c.token_id == token_parents_table.c.parent_token_id)
                 .where(
-                    token_work_items_table.c.status.in_(
-                        (
-                            TokenWorkStatus.READY.value,
-                            TokenWorkStatus.LEASED.value,
-                            TokenWorkStatus.BLOCKED.value,
-                        )
+                    or_(
+                        token_work_items_table.c.status.in_(
+                            (
+                                TokenWorkStatus.READY.value,
+                                TokenWorkStatus.LEASED.value,
+                                TokenWorkStatus.BLOCKED.value,
+                            )
+                        ),
+                        undecided_failed_work_clause(),
                     )
                 )
                 .exists()

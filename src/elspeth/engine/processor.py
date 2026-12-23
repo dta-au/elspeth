@@ -4199,6 +4199,16 @@ class RowProcessor:
         """Lease deadlines of the producer claims peers hold, by work item id."""
         return self._scheduler.reads.peer_claim_deadlines(run_id=self._run_id, caller_owner=self._scheduler_lease_owner)
 
+    def peers_that_left_failed_work(self) -> Mapping[str, bool]:
+        """Other workers behind a failed row that still owes work, each with whether it has left the run."""
+        return self._scheduler.reads.peers_that_left_failed_work(run_id=self._run_id, caller_owner=self._scheduler_lease_owner)
+
+    def requeue_rows_of_departed_workers(self) -> int:
+        """Return to READY the rows that other workers failed without an outcome before they left the run."""
+        return self._scheduler.leases.requeue_undecided_failed_work(
+            coordination_token=self._require_coordination_token(), of_departed_workers=True
+        )
+
     def reap_expired_peer_leases(self) -> int:
         """Drive lease maintenance once so dead peers are actively reaped.
 

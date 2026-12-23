@@ -155,6 +155,14 @@ class SchedulerQuiescencePort(RunIdentityPort, Protocol):
         """Time left on another worker's last lease of a row of an unfinished output write, or None."""
         ...
 
+    def peers_that_left_failed_work(self) -> Mapping[str, bool]:
+        """Other workers behind a failed row that still owes work, each with whether it has left the run."""
+        ...
+
+    def requeue_rows_of_departed_workers(self) -> int:
+        """Return to READY the rows that other workers failed without an outcome before they left the run."""
+        ...
+
     def peer_claim_deadlines(self) -> Mapping[str, datetime]:
         """Lease deadlines of the producer claims peers hold, by work item id."""
         ...

@@ -6628,6 +6628,28 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         1,
         None,
     ),
+    # How long another worker's rows of an unfinished output write stay leased: one
+    # read-only SELECT and one clock read under the same lock. No connection leaves it.
+    WriterIdentity(
+        "src/elspeth/core/landscape/scheduler/read_model.py",
+        "SchedulerReadModel.seconds_until_open_write_rows_are_free",
+        "<non-session-write-connection>",
+        "write_connection",
+        "3e0febaaf0ad1fda",
+        1,
+        None,
+    ),
+    # The workers behind failed rows that still owe work: one read-only SELECT under
+    # the same lock. It exposes no connection.
+    WriterIdentity(
+        "src/elspeth/core/landscape/scheduler/read_model.py",
+        "SchedulerReadModel.peers_that_left_failed_work",
+        "<non-session-write-connection>",
+        "write_connection",
+        "d4acbbff914b783b",
+        1,
+        None,
+    ),
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/read_model.py",
         "SchedulerReadModel.can_relinquish_pending",
@@ -22131,7 +22153,7 @@ def test_live_connection_domain_classification_is_exact() -> None:
         None,
         connection_escape=True,
     )
-    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 66
+    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 68
     assert export_read_transaction in _REVIEWED_NON_SESSION_CONNECTIONS
     expected_session_reachable: tuple[WriterIdentity, ...] = (
         WriterIdentity(
