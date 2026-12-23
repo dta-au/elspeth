@@ -372,35 +372,41 @@ def _record_a_call(ctx: Any) -> None:
     )
 
 
-@pytest.mark.parametrize(
-    ("step", "raised"),
-    [("the_payloads_of_a_call_that_was_inserted", LandscapePostCommitError), ("the_result_of_a_row", PayloadLedgerError)],
-)
+@pytest.mark.parametrize("row", ["that_recorded_a_call", "without_a_call"])
 def test_a_lock_that_the_payload_ledger_gave_up_on_leaves_the_run_for_a_successor(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     held_lock: Callable[[], HeldWriteLock],
-    step: str,
-    raised: type[Exception],
+    row: str,
 ) -> None:
     """The ledger lives in the audit database and reports the wait as an error of its own.
 
-    Another connection really holds the write lock, and lets go once the
-    ledger has given up: from then on a failed end could be recorded.
+    Another connection really holds the write lock during every step of the
+    ledger from the row's transform on, and lets go once the ledger has given
+    up: from then on a failed end could be recorded.
+
+    In a run that is under way, the payloads of a call and of a row's result
+    are staged beside the database and registered afterwards by their owner's
+    transaction, so those steps pass while the lock is held. The step that
+    waits for the lock is the hold on the row that the output is about to
+    write. The ledger's error reaches the run's end as it is; the forms inside
+    a record error are judged in
+    ``tests/unit/core/landscape/test_store_unanswered.py``.
     """
     crashed = _crashed_with_one_pending_row(tmp_path)
     lock = held_lock()
     given_up: list[Exception] = []
+    supplied_under_the_lock: list[int] = []
     in_step = threading.Event()
     process = _PassthroughTransform.process
     acquire_many = LedgerStore.acquire_many
 
-    def process_then_store(self: _PassthroughTransform, row: PipelineRow, ctx: Any) -> TransformResult:
+    def process_then_store(self: _PassthroughTransform, pending: PipelineRow, ctx: Any) -> TransformResult:
         if not given_up:
             in_step.set()
-            if step == "the_payloads_of_a_call_that_was_inserted":
+            if row == "that_recorded_a_call":
                 _record_a_call(ctx)
-        return process(self, row, ctx)
+        return process(self, pending, ctx)
 
     def acquire_against_the_lock(self: LedgerStore, **arguments: Any) -> Any:
         if not in_step.is_set() or given_up:
@@ -408,7 +414,9 @@ def test_a_lock_that_the_payload_ledger_gave_up_on_leaves_the_run_for_a_successo
         lock.take()
         try:
             # Only this step gets a short time, so that the test need not wait for the real 30 seconds.
-            return acquire_many(self, **{**arguments, "deadline": monotonic() + 1})
+            passed = acquire_many(self, **{**arguments, "deadline": monotonic() + 1})
+            supplied_under_the_lock.append(len(arguments["supplied"]))
+            return passed
         except Exception as exc:
             given_up.append(exc)
             raise
@@ -419,10 +427,13 @@ def test_a_lock_that_the_payload_ledger_gave_up_on_leaves_the_run_for_a_successo
     monkeypatch.setattr(LedgerStore, "acquire_many", acquire_against_the_lock)
 
     with _successor(crashed) as first:
-        with pytest.raises(raised) as ended:
+        with pytest.raises(PayloadLedgerError) as ended:
             first.resume(store_unanswered=_LEAVE)
         assert first.sink.results == []
     assert [type(error) for error in given_up] in ([PayloadContentionError], [PayloadDeadlineError])
+    assert ended.value is given_up[0]
+    # A call brings its request and its response together; without a call no step brings two.
+    assert (2 in supplied_under_the_lock) is (row == "that_recorded_a_call")
     assert _status(crashed) is RunStatus.RUNNING, repr(ended.value)
     assert _seat_holder(crashed) is None
 
