@@ -200,9 +200,9 @@ class TestShutdownHandlerContext:
             assert event.is_set()
             assert signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
 
-    @pytest.mark.parametrize(("received", "cause"), [(signal.SIGTERM, StopCause.HOST), (signal.SIGINT, StopCause.USER)])
-    def test_the_signal_names_the_cause_of_the_stop(self, received: signal.Signals, cause: StopCause) -> None:
-        """SIGTERM is the host ending the process; SIGINT is the person at the terminal."""
+    @pytest.mark.parametrize("received", [signal.SIGTERM, signal.SIGINT])
+    def test_either_signal_names_the_host_as_the_cause_of_the_stop(self, received: signal.Signals) -> None:
+        """Both stop the process and not the run: a host that ends it, and the person at the terminal who pauses it."""
         from elspeth.engine.orchestrator.shutdown import shutdown_handler_context
 
         with shutdown_handler_context() as (event, named):
@@ -211,17 +211,6 @@ class TestShutdownHandlerContext:
             handler(received, None)
 
             assert event.is_set()
-            assert named() is cause
-
-    def test_the_first_signal_stays_the_cause(self) -> None:
-        from elspeth.engine.orchestrator.shutdown import shutdown_handler_context
-
-        with shutdown_handler_context() as (_event, named):
-            handler = signal.getsignal(signal.SIGTERM)
-            assert callable(handler)
-            handler(signal.SIGTERM, None)
-            handler(signal.SIGINT, None)
-
             assert named() is StopCause.HOST
 
 

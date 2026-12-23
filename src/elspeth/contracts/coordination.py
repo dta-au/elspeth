@@ -97,11 +97,13 @@ class StoreUnansweredPolicy(Enum):
 class StopCause(Enum):
     """Who asked a run to stop, for a caller that sets the run's stop signal for more than one reason.
 
-    ``USER``: somebody asked for this run to stop. A row in the middle of
-    its work is decided by that stop, as a stop always decided it.
+    ``USER``: somebody cancelled this run, and it is not meant to go on. A
+    row in the middle of its work is decided by that stop, as a stop always
+    decided it.
 
     ``HOST``: the process that runs the run is stopping, and the run is
-    meant to go on afterwards. The run ends in order and can be resumed;
+    meant to go on afterwards: a host that goes down, or a person who stops
+    the command at the terminal. The run ends in order and can be resumed;
     a row in the middle of its work is not decided and goes back to be
     taken up again.
 

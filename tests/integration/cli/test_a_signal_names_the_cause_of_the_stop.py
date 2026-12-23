@@ -1,10 +1,10 @@
 """What the command line does with a row in work when a signal stops the run.
 
 The commands run for real, down to the plugins, and the signal is a real one.
-It arrives while the second of three steps has the second of three rows.
-SIGTERM is what a host sends a process that it is about to end: the row goes
-back undecided and ``elspeth resume`` finishes it. SIGINT is the person at the
-terminal: the row is decided by that stop, as before.
+It arrives while one of three steps has one of three rows. SIGTERM is what a
+host sends a process that it is about to end. SIGINT is the person at the
+terminal, who pauses the run with Ctrl-C. After either the run is meant to go
+on: the row goes back undecided and ``elspeth resume`` finishes it.
 """
 
 from __future__ import annotations
@@ -55,7 +55,8 @@ class Pipeline:
         self.url = f"sqlite:///{root / 'audit.db'}"
         self.output = root / "output.jsonl"
         self.signal: signal.Signals | None = None
-        # The call of the row in work that the signal arrives in: its second call is its second step in a new run.
+        # The row that is in work when the signal arrives, and which of its calls: the second is its second step in a new run.
+        self.row_in_work = _ROW_IN_WORK
         self.signal_in_call = 2
         self.first_step_fails_the_row_when_driven_again = False
         self.calls: Counter[int] = Counter()
@@ -102,7 +103,7 @@ class Pipeline:
 
         def signal_and_process(plugin: PassThrough, row: Any, *args: Any) -> Any:
             self.calls[row["id"]] += 1
-            if self.signal is not None and row["id"] == _ROW_IN_WORK and self.calls[row["id"]] == self.signal_in_call:
+            if self.signal is not None and row["id"] == self.row_in_work and self.calls[row["id"]] == self.signal_in_call:
                 sent, self.signal = self.signal, None
                 # Without the run's own handler the signal would end the test process.
                 handler = signal.getsignal(sent)
@@ -148,8 +149,12 @@ def pipeline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pipeline:
     return Pipeline(tmp_path, monkeypatch)
 
 
-def test_the_hosts_signal_hands_the_row_in_work_back_and_resume_finishes_it(pipeline: Pipeline) -> None:
-    pipeline.signal = signal.SIGTERM
+_SIGNALS = [signal.SIGTERM, signal.SIGINT]
+
+
+@pytest.mark.parametrize("sent", _SIGNALS)
+def test_a_signal_hands_the_row_in_work_back_and_resume_finishes_it(pipeline: Pipeline, sent: signal.Signals) -> None:
+    pipeline.signal = sent
 
     stopped = pipeline.command("run", "--execute")
 
@@ -159,6 +164,8 @@ def test_the_hosts_signal_hands_the_row_in_work_back_and_resume_finishes_it(pipe
     assert "Pipeline interrupted after 2 rows." in stopped.stdout
     assert "Rows in work, waiting for resume: 1" in stopped.stdout
     assert "Rows not completed" not in stopped.stdout
+    # The screen says how to go on.
+    assert f"Resume with: elspeth resume {pipeline.run_id()} --execute" in stopped.stdout
 
     preview = pipeline.command("resume", pipeline.run_id())
 
@@ -174,13 +181,36 @@ def test_the_hosts_signal_hands_the_row_in_work_back_and_resume_finishes_it(pipe
     assert pipeline.calls == {1: 3, 2: 5, 3: 3}
 
 
-def test_the_hosts_signal_during_a_resume_hands_the_row_back_again(pipeline: Pipeline) -> None:
-    pipeline.signal = signal.SIGTERM
+@pytest.mark.parametrize("sent", _SIGNALS)
+@pytest.mark.parametrize("step", [1, 2, 3])
+@pytest.mark.parametrize("row", [1, 2, 3])
+def test_a_signal_in_any_step_of_any_row_fails_no_row_and_the_resumed_run_ends_as_an_unstopped_one(
+    pipeline: Pipeline, sent: signal.Signals, row: int, step: int
+) -> None:
+    pipeline.signal, pipeline.row_in_work, pipeline.signal_in_call = sent, row, step
+
+    stopped = pipeline.command("run", "--execute")
+
+    assert (stopped.exit_code, stopped.status, stopped.row_errors) == (3, RunStatus.INTERRUPTED, 0), stopped.stdout
+    assert "Rows not completed" not in stopped.stdout
+
+    finished = pipeline.command("resume", pipeline.run_id(), "--execute")
+
+    assert (finished.exit_code, finished.status) == (0, RunStatus.COMPLETED), finished.stdout
+    assert (sorted(finished.written), finished.row_errors, finished.outcomes) == ([1, 2, 3], 0, 3)
+    # A row whose last step had the signal was finished. Any other row in work goes through its steps again.
+    again = 0 if step == 3 else step
+    assert pipeline.calls == {each: 3 + (again if each == row else 0) for each in (1, 2, 3)}
+
+
+@pytest.mark.parametrize("sent", _SIGNALS)
+def test_a_signal_during_a_resume_hands_the_row_back_again(pipeline: Pipeline, sent: signal.Signals) -> None:
+    pipeline.signal = sent
     stopped = pipeline.command("run", "--execute")
     assert (stopped.exit_code, stopped.status, stopped.row_errors) == (3, RunStatus.INTERRUPTED, 0), stopped.stdout
 
     # The resume drives the row from its first step: its fourth call is its second step again.
-    pipeline.signal, pipeline.signal_in_call = signal.SIGTERM, 4
+    pipeline.signal, pipeline.signal_in_call = sent, 4
     stopped_again = pipeline.command("resume", pipeline.run_id(), "--execute")
 
     assert (stopped_again.exit_code, stopped_again.status) == (3, RunStatus.INTERRUPTED), stopped_again.stdout
@@ -215,39 +245,16 @@ def test_a_row_that_fails_when_resume_drives_it_again_is_listed_as_not_completed
     assert f"Source row index {_ROW_IN_WORK - 1} (" in finished.stdout
 
 
-def test_the_users_signal_still_decides_the_row_in_work(pipeline: Pipeline) -> None:
-    """The control: Ctrl-C at the same place fails the row, as it always did."""
-    pipeline.signal = signal.SIGINT
-
-    stopped = pipeline.command("run", "--execute")
-
-    assert (stopped.exit_code, stopped.status) == (3, RunStatus.INTERRUPTED), stopped.stdout
-    assert (stopped.written, stopped.row_errors, stopped.outcomes) == ([1], 1, 2)
-    assert "Rows in work, waiting for resume: 0" in stopped.stdout
-    assert "Rows not completed (showing 1 of 1 transform failure)" in stopped.stdout
-
-    preview = pipeline.command("resume", pipeline.run_id())
-
-    assert "Scheduler work items (to re-drive): 0" in preview.stdout
-    assert "Rows in work, waiting for resume: 0" in preview.stdout
-
-    finished = pipeline.command("resume", pipeline.run_id(), "--execute")
-
-    assert (finished.exit_code, finished.status) == (1, RunStatus.COMPLETED_WITH_FAILURES), finished.stdout
-    assert (sorted(finished.written), finished.row_errors, finished.outcomes) == ([1, 3], 1, 3)
-    assert pipeline.calls == {1: 3, 2: 2, 3: 3}
-
-
-@pytest.mark.parametrize(("sent", "waiting"), [(signal.SIGTERM, 1), (signal.SIGINT, 0)])
-def test_the_machine_reports_count_the_rows_that_wait_for_a_resume(pipeline: Pipeline, sent: signal.Signals, waiting: int) -> None:
+@pytest.mark.parametrize("sent", _SIGNALS)
+def test_the_machine_reports_count_the_rows_that_wait_for_a_resume(pipeline: Pipeline, sent: signal.Signals) -> None:
     pipeline.signal = sent
 
     stopped = pipeline.command("run", "--execute", "--format", "json")
 
     events = [json.loads(line) for line in stopped.stdout.splitlines() if line.startswith("{")]
     (interrupted,) = [event for event in events if event["event"] == "interrupted"]
-    assert (interrupted["rows_processed"], interrupted["rows_waiting_for_resume"]) == (2, waiting)
+    assert (interrupted["rows_processed"], interrupted["rows_waiting_for_resume"]) == (2, 1)
 
     preview = json.loads(pipeline.command("resume", pipeline.run_id(), "--format", "json").stdout)
 
-    assert (preview["scheduler_work_items"], preview["rows_waiting_for_resume"]) == (waiting, waiting)
+    assert (preview["scheduler_work_items"], preview["rows_waiting_for_resume"]) == (1, 1)

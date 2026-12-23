@@ -2145,7 +2145,7 @@ def _emit_interrupted(
     *,
     command: Literal["Pipeline", "Resume"],
 ) -> None:
-    """Report an interrupted run: the rows whose transform failed or was cancelled by the stop, and how many rows wait for a resume.
+    """Report an interrupted run: the rows whose transform failed, and how many rows in work wait for a resume.
 
     Never raises: exit code 3 must survive a report that cannot be read, so
     the output says that instead.

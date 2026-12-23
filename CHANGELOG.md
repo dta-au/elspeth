@@ -588,6 +588,15 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   several hosts mount. Preflight staging, operation-scoped writes and the
   adoption of a payload that another process registered keep the two-step
   registration.
+- Ctrl-C and a termination signal pause a run on the command line and fail no
+  row. `elspeth run` and `elspeth resume` end in order with exit code 3 and
+  the status `interrupted`, as before. The row that was in work used to fail
+  as cancelled; it is now kept undecided, and `elspeth resume` runs it through
+  its steps again, so a step that had already finished for that row is called
+  once more. The report counts these rows as `Rows in work, waiting for
+  resume` and prints the resume command. A second signal still ends the
+  process at once. A follower started with `elspeth join` leaves its row to
+  the run, as before. A cancel in the Web interface stays final.
 - LLM transforms record rejected attempts by call ID and reason on recovery
   and failure. Empty or malformed replies and invalid structured output can
   be retried. A length stop is retryable only for declared structured output.
