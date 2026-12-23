@@ -96,6 +96,14 @@ _SAGA_POLL_SECONDS = 1.0
 _ITEM_LEASE_DEADLINE = 360.0
 _MID_READ_MESSAGE = "This run was interrupted while reading its input; run it again."
 _BUILD_CHANGED_MESSAGE = "ELSPETH was updated while this run was in progress, and the run cannot continue on the new version; run it again."
+_PLUGINS_CHANGED_MESSAGE = (
+    "The plugins or rules that this server allows changed while this run was in progress, and the run cannot continue with the "
+    "old ones; run it again. What it has already written is kept."
+)
+_CREDENTIALS_CHANGED_MESSAGE = (
+    "The connections or credentials that this run was started with changed while it was in progress, and the run cannot "
+    "continue; run it again. What it has already written is kept."
+)
 
 
 @pytest.fixture
@@ -265,14 +273,17 @@ def _report_another_host() -> None:
     assert platform.release() == "6.1.0-another-host" and "6.1.0-another-host" in platform.platform()
 
 
-def _successor_process(session_url: str, landscape_url: str, data_dir: str, another_host: bool, pipe: Connection) -> None:
+def _successor_process(
+    session_url: str, landscape_url: str, data_dir: str, another_host: bool, other_settings: dict[str, object], pipe: Connection
+) -> None:
     if another_host:
         _report_another_host()
 
     async def run() -> None:
         stop = asyncio.Event()
         asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop.set)
-        app = create_app(settings=_settings(session_url, landscape_url, Path(data_dir)), process_watchdog_factory=OwnedTestProcessWatchdog)
+        settings = _settings(session_url, landscape_url, Path(data_dir)).model_copy(update=other_settings)
+        app = create_app(settings=settings, process_watchdog_factory=OwnedTestProcessWatchdog)
         async with app.router.lifespan_context(app):
             token = await _login(app)
             pipe.send(("serving", elspeth.__file__))
@@ -324,12 +335,21 @@ class _Harness:
         self.sessions.dispose()
         self.landscape.dispose()
 
-    def spawn(self, target, *, sealed: bool = False, build: Path | None = None, hold_prepared: bool = False, another_host: bool = False):
+    def spawn(
+        self,
+        target,
+        *,
+        sealed: bool = False,
+        build: Path | None = None,
+        hold_prepared: bool = False,
+        another_host: bool = False,
+        other_settings: dict[str, object] | None = None,
+    ):
         parent, child = multiprocessing.get_context("spawn").Pipe()
         args = (self.databases.session_runtime_url, self.databases.landscape_runtime_url, str(self.data_dir))
         process = multiprocessing.get_context("spawn").Process(
             target=target,
-            args=(*args, sealed, hold_prepared, child) if target is _owner_process else (*args, another_host, child),
+            args=(*args, sealed, hold_prepared, child) if target is _owner_process else (*args, another_host, other_settings or {}, child),
         )
         saved_path = list(sys.path)
         if build is not None:
@@ -509,9 +529,9 @@ def _start_in_flight(harness: _Harness, *, sealed: bool, hard: bool) -> tuple[st
     return session_id, run_id
 
 
-def _successor(harness: _Harness, *, changed: bool, another_host: bool = False):
+def _successor(harness: _Harness, *, changed: bool, another_host: bool = False, other_settings: dict[str, object] | None = None):
     build = harness.different_build() if changed else None
-    process, pipe = harness.spawn(_successor_process, build=build, another_host=another_host)
+    process, pipe = harness.spawn(_successor_process, build=build, another_host=another_host, other_settings=other_settings)
     loaded = harness.receive(pipe, "serving")
     if build is not None:
         assert loaded.startswith(str(build)), loaded
@@ -559,6 +579,34 @@ def test_hard_kill_after_upgrade_settles_and_frees_slot(
         assert harness.landscape_view(run_id)["abandoned"] == 0
     status, body = _request(harness, pipe, "get", run_id)
     assert status == 200 and body["settlement"] == settlement and body["error"] == message
+    status, _ = _request(harness, pipe, "execute", session_id)
+    assert status == 202
+
+
+@pytest.mark.parametrize(
+    ("other_settings", "message"),
+    [
+        pytest.param({"plugin_allowlist": ("transform:passthrough",)}, _PLUGINS_CHANGED_MESSAGE, id="plugins"),
+        pytest.param(
+            {"secret_key": "another-deployment-secret-key-with-more-than-32-bytes"}, _CREDENTIALS_CHANGED_MESSAGE, id="credentials"
+        ),
+    ],
+)
+def test_hard_kill_before_a_settings_change_settles_and_frees_slot(
+    harness: _Harness, other_settings: dict[str, object], message: str
+) -> None:
+    session_id, run_id = _start_in_flight(harness, sealed=True, hard=True)
+    _process, pipe = _successor(harness, changed=False, other_settings=other_settings)
+    row = harness.wait_for_saga(run_id, "terminal")
+    assert (row.status, row.cancellation_source, row.recovery_required_reason, row.error) == (
+        "cancelled",
+        "reconciler",
+        "compatibility_mismatch",
+        message,
+    )
+    assert harness.landscape_view(run_id)["status"] == "interrupted"
+    status, body = _request(harness, pipe, "get", run_id)
+    assert status == 200 and body["settlement"] == "stopped_by_system" and body["error"] == message
     status, _ = _request(harness, pipe, "execute", session_id)
     assert status == 202
 

@@ -35,7 +35,14 @@ from elspeth.web.execution.recovery import (
     _interruption_entry_point,
 )
 from elspeth.web.execution.service import ExecutionServiceImpl, WorkerRecoveryRefusalResult
-from elspeth.web.execution.settlement import BUILD_CHANGED_IMPLEMENTATION, MID_READ, stored_recovery_settlement
+from elspeth.web.execution.settlement import (
+    BUILD_CHANGED_IMPLEMENTATION,
+    MID_READ,
+    PROGRESS_UNUSABLE,
+    RATE_LIMITS_CHANGED,
+    RecoverySettlement,
+    stored_recovery_settlement,
+)
 from elspeth.web.execution_lease_cleanup import ExecutionAcquisitionObligation, ExecutionLeaseReleaseRegistry
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import run_events_table, runs_table, session_operation_fences_table, sessions_table
@@ -2093,6 +2100,57 @@ async def test_each_worker_refusal_arm_takes_the_refusal_decision(
         assert deferred == ["incomplete_source"]
     # The worker's own abandon (engine arm) keeps the run's outputs; the deferrals touch none.
     world.blobs.finalize_run_output_blobs.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cause", "settlement"),
+    [
+        (ResumeRefusalCause.RATE_LIMIT_POLICY_CHANGED, RATE_LIMITS_CHANGED),
+        (ResumeRefusalCause.CHECKPOINT_MISSING, PROGRESS_UNUSABLE),
+        (ResumeRefusalCause.CHECKPOINT_FORMAT_MISSING, PROGRESS_UNUSABLE),
+        (ResumeRefusalCause.GROUP_UNSATISFIABLE, PROGRESS_UNUSABLE),
+        (ResumeRefusalCause.UNCERTAIN_REMOTE_EFFECT, None),
+    ],
+)
+async def test_an_engine_refusal_ends_the_run_or_holds_it_for_its_user(
+    world_factory,
+    execution_fixture: ExecutionTestCustody,
+    tmp_path: Path,
+    cause: ResumeRefusalCause,
+    settlement: RecoverySettlement | None,
+) -> None:
+    """A run still running that the engine refuses is ended with its own message, in both stores.
+
+    An effect outside that may have happened is the exception: that run is held for its user.
+    """
+    from elspeth.core.checkpoint.recovery import NonResumableRunError
+    from elspeth.core.landscape.database import LandscapeDB
+    from tests.fixtures.landscape import leader_token_for, make_factory
+
+    world = await _admitted_world(world_factory)
+    run_id = str(world.run_id)
+    with LandscapeDB.from_url(world.landscape_url, create_tables=True) as db:
+        factory = make_factory(db)
+        factory.run_lifecycle.begin_run({}, "v1", run_id=run_id)
+        factory.run_coordination.release_seat(token=leader_token_for(db, run_id))
+    execution = _resume_worker(world, execution_fixture, tmp_path)
+
+    assert await _run_refused_resume(execution, world, NonResumableRunError(run_id, "refused", cause=cause)) is None
+
+    row = world.row()
+    landscape = recovery_module.observe_run(world.landscape_url, run_id, create_tables=False).status
+    if settlement is None:
+        assert (row.status, row.saga_state, row.error, landscape) == ("running", "recovery_required", None, RunStatus.RUNNING)
+    else:
+        assert (row.status, row.saga_state, row.error, row.cancellation_source, row.recovery_required_reason, landscape) == (
+            "cancelled",
+            "terminal",
+            settlement.message,
+            "reconciler",
+            settlement.reason.value,
+            RunStatus.INTERRUPTED,
+        )
 
 
 @pytest.mark.asyncio
