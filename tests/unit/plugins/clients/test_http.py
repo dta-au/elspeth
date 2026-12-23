@@ -1128,6 +1128,7 @@ def test_replay_checks_service_cause(cause, mock_execution, mock_telemetry_emit)
         ("GET", "api.example.com", "api.example.com"),
         ("POST", "api.example.com:443", "api.example.com:443"),
         ("POST", "api.example.com:443", "api.example.com"),
+        ("POST", "api.example.com:443", "api.example.com:8443"),
     ],
 )
 def test_ssrf_http_replay_uses_archived_pin_without_network_client(
@@ -1171,7 +1172,7 @@ def test_ssrf_http_replay_uses_archived_pin_without_network_client(
             telemetry_emit=mock_telemetry_emit,
             call_mode_session=_ReplaySession(),
         )
-        if retained_authority != authority:
+        if retained_authority == "api.example.com:8443":
             with pytest.raises(AuditIntegrityError, match="changed URL"):
                 client.request_ssrf_safe(method, safe_request, response_classifier=accept_http_response)
             assert mock_execution.record_call.call_count == 0
@@ -1179,7 +1180,7 @@ def test_ssrf_http_replay_uses_archived_pin_without_network_client(
         response, final_url, _call = client.request_ssrf_safe(method, safe_request, response_classifier=accept_http_response)
 
     assert response.content == b"ok"
-    assert final_url == safe_request.original_url
+    assert final_url == f"https://{retained_authority}/raw"
     assert mock_execution.record_call.call_args[1]["source_call_id"] == "source-call"
 
 

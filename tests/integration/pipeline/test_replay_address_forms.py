@@ -1,4 +1,4 @@
-"""An address replays and verifies in each spelling that its query can have."""
+"""A valid address replays and verifies in each spelling that it can have."""
 
 from __future__ import annotations
 
@@ -27,8 +27,13 @@ _FORMS = {
     "empty-pair": "https://found.example/p?a=1&&b=2",
     "semicolon": "https://found.example/p?a=1;b=2",
     "not-utf8": "https://found.example/p?a=%ff",
+    "non-ascii": "https://found.example/p?a=\u00e9",
     "empty-query": "https://found.example/p?",
+    "host-case": "https://FOUND.example/p",
+    "scheme-case": "HTTPS://found.example/p",
+    "default-port": "https://found.example:443/p",
     "no-path": "https://found.example",
+    "dot-path": "https://found.example/a/../p",
 }
 
 
@@ -60,6 +65,8 @@ def test_address_of_a_row(tmp_path: Path, server: respx.MockRouter, plugin: str,
 @_PLUGINS
 @pytest.mark.parametrize("url", _FORMS.values(), ids=_FORMS)
 def test_address_in_a_redirect(tmp_path: Path, server: respx.MockRouter, plugin: str, options: dict[str, Any], url: str) -> None:
+    if not url.isascii():
+        pytest.skip("A Location header is ASCII")
     server.get(url__regex=r".*/away$").respond(302, headers={"location": url})
     server.get(url__regex=r".*").respond(200, text="<p>text</p>", headers=_HTML)
     pipeline = _pipeline(tmp_path, plugin, options, "https://found.example/away")

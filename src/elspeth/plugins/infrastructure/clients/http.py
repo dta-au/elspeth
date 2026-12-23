@@ -219,6 +219,14 @@ def _replayed_redirect_target(response: httpx.Response, logical_url: str) -> str
         raise AuditIntegrityError("Invalid retained redirect destination") from exc
 
 
+def _is_same_address(recorded_url: str, url: str) -> bool:
+    """Whether a retained address is this one, whichever of both HTTPX has normalized."""
+    try:
+        return httpx.URL(recorded_url) == httpx.URL(url)
+    except httpx.InvalidURL as exc:
+        raise AuditIntegrityError("Invalid retained request address") from exc
+
+
 def _retained_limiter_refusal(evidence: ReplayCallEvidence) -> LimiterWaitExceeded:
     error = evidence.error_data
     if (
@@ -1613,7 +1621,7 @@ class AuditedHTTPClient(AuditedClientBase):
         # A failed chain has no final response. The parent retained the
         # initial redirect, with each completed hop archived independently.
         initial_response = redirect_count == 0 or failure is not None
-        if initial_response and logical_url != logical_request_url:
+        if initial_response and not _is_same_address(logical_url, logical_request_url):
             raise AuditIntegrityError(f"SSRF-safe HTTP replay call {evidence.source_call_id} changed URL")
         if not initial_response and (logical_url != last_hop_url or transport["request_url"] != last_hop_transport_url):
             raise AuditIntegrityError(f"SSRF-safe HTTP replay call {evidence.source_call_id} has inconsistent final redirect")
