@@ -64,6 +64,9 @@ def test_presence_follows_the_response_types_and_the_deciding_code(live: Registr
     # Envelope keys that the dispatcher decides by the tool's name.
     assert _presence_of(live, "get_expression_grammar", "web", "validation_guidance") == never
     assert _presence_of(live, "set_metadata", "web", "validation_guidance") == optional
+    for name in ("set_metadata", "create_blob"):
+        assert _presence_of(live, name, "result", "validation_delta") == always
+    assert _presence_of(live, "get_expression_grammar", "result", "validation_delta") == optional
     for name in ("set_metadata", "upsert_node"):
         expected = optional if should_augment_with_plugin_schemas(name) else never
         assert _presence_of(live, name, "web", "plugin_schemas") == expected

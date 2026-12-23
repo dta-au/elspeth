@@ -158,7 +158,7 @@ def _record_leaves(schema: type) -> dict[_Path, Presence]:
     return {(key,): Presence.ALWAYS if key in required else Presence.OPTIONAL for key in sorted(required | optional)}
 
 
-def _envelope_leaves(tool: ToolDeclaration, schema: type, *, wire: bool) -> dict[_Path, Presence]:
+def _envelope_leaves(tool: ToolDeclaration, schema: type, lifecycle: Lifecycle, *, wire: bool) -> dict[_Path, Presence]:
     """The top-level envelope keys. NEVER comes only from the code that decides the key by the tool's name.
 
     A key that no handler of a tool sets or fills, but that nothing forbids, keeps its PRESENT cell. Only a reviewed
@@ -167,6 +167,9 @@ def _envelope_leaves(tool: ToolDeclaration, schema: type, *, wire: bool) -> dict
     leaves = {path: presence for path, presence in _record_leaves(schema).items() if path != ("data",)}
     if tool.name not in _ALL_MUTATION_TOOL_NAMES:
         leaves[("validation_guidance",)] = Presence.NEVER
+    elif lifecycle is not Lifecycle.STAGE:
+        # The dispatcher gives every successful write the validation from before it. A staged write changed nothing yet.
+        leaves[("validation_delta",)] = Presence.ALWAYS
     if not should_augment_with_plugin_schemas(tool.name):
         leaves[("plugin_schemas",)] = Presence.NEVER
     if wire and schema is AdmittedDiscoveryPayload:
@@ -194,12 +197,12 @@ def _result_leaves(
     elif surface.admission is AdmissionMode.SCHEMA_RETURNING and data[("data",)] is Presence.NEVER:
         # This mode answers refused arguments with a result whose data names the error.
         data = {**data, ("data",): Presence.OPTIONAL}
-    result = {**_envelope_leaves(tool, ToolResultPayload, wire=False), **data}
+    result = {**_envelope_leaves(tool, ToolResultPayload, surface.lifecycle, wire=False), **data}
     projections: dict[str, dict[_Path, Presence]] = {"result": result}
     carried = [CarriedEnvelope("result", _nested(ToolResultPayload))]
     if path in (EntryPath.WEB, EntryPath.PLANNER):
         envelope = AdmittedDiscoveryPayload if tool.kind is ToolKind.DISCOVERY else ToolResultPayload
-        projections[path.value] = {**_envelope_leaves(tool, envelope, wire=True), **data}
+        projections[path.value] = {**_envelope_leaves(tool, envelope, surface.lifecycle, wire=True), **data}
         carried.append(CarriedEnvelope(path.value, _nested_on_wire(envelope)))
     elif path is EntryPath.MCP:
         # _dispatch_tool adds state. The SDK adds a text block and independent operation flag.
