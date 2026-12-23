@@ -37,6 +37,7 @@ from elspeth.contracts.errors import (
 from elspeth.contracts.events import PhaseCompleted, PipelinePhase
 from elspeth.contracts.types import NodeID
 from elspeth.core.config import RetrySettings
+from elspeth.core.landscape.held_locks import LockWaitStopped
 from elspeth.engine.admission import record_work_prevented, shutdown_requested, work_was_prevented
 from elspeth.engine.executors.replay_sink_effect import verify_virtual_sink_members
 from elspeth.engine.orchestrator.aggregation import flush_remaining_aggregation_buffers
@@ -44,7 +45,7 @@ from elspeth.engine.orchestrator.cleanup import cleanup_plugins
 from elspeth.engine.orchestrator.counter_classification import TERMINAL_PAIR_COUNTER_EFFECTS, apply_counter_increments
 from elspeth.engine.orchestrator.leader_follower_drain import LeaderFollowerDrain
 from elspeth.engine.orchestrator.outcomes import accumulate_row_outcomes, flush_coalesce_pending, flush_row_union_pending
-from elspeth.engine.orchestrator.run_state import LoopContext, LoopResult, _RunFailedWithPartialResultError
+from elspeth.engine.orchestrator.run_state import LoopContext, LoopResult, _RunFailedWithPartialResultError, interrupted_run
 from elspeth.engine.orchestrator.runtime_preflight import run_transform_runtime_preflights
 from elspeth.engine.orchestrator.types import (
     ExecutionCounters,
@@ -103,17 +104,7 @@ def make_peer_drain(
         # Peers still hold claims, or decided rows still await a
         # sink: the stop keeps this leader from finishing them.
         record_work_prevented(loop_ctx.processor.work_prevented)
-        _c = loop_ctx.counters
-        return GracefulShutdownError(
-            rows_processed=_c.rows_processed,
-            run_id=run_id,
-            rows_succeeded=_c.rows_succeeded,
-            rows_failed=_c.rows_failed,
-            rows_quarantined=_c.rows_quarantined,
-            rows_routed_success=_c.rows_routed_success,
-            rows_routed_failure=_c.rows_routed_failure,
-            routed_destinations=dict(_c.routed_destinations),
-        )
+        return interrupted_run(run_id, loop_ctx.counters)
 
     return LeaderFollowerDrain(
         processor=loop_ctx.processor,
@@ -417,6 +408,10 @@ class LeaderDrainCoordinator:
         except GracefulShutdownError as exc:
             cleanup_pending_exc = exc
             raise
+        except LockWaitStopped as exc:
+            interrupted = interrupted_run(run_id, loop_ctx.counters)
+            cleanup_pending_exc = interrupted
+            raise interrupted from exc
         except Exception as exc:
             outgoing_exc = _RunFailedWithPartialResultError(
                 original_error=exc,

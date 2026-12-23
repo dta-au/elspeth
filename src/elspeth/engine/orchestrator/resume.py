@@ -83,6 +83,7 @@ from elspeth.core.landscape.group_settlement import GroupSettlementReads
 # terminal" (the §H loser-after-winner contract), with the durable
 # immutable-success backstops retained beneath (the acquire_run_leadership
 # takeover CAS and the run_lifecycle conditional UPDATEs).
+from elspeth.core.landscape.held_locks import LockWaitStopped, RunLockWaits
 from elspeth.core.landscape.run_lifecycle_repository import _IMMUTABLE_SUCCESS_RUN_STATUSES
 from elspeth.core.landscape.run_start_admission import RunStartAdmissionState
 from elspeth.core.landscape.schema import SOURCE_COMPLETE_LIFECYCLE_STATES, rows_table, run_start_admissions_table, runs_table
@@ -117,6 +118,7 @@ from elspeth.engine.orchestrator.run_state import (
     LoopContext,
     ResumeState,
     _RunFailedWithPartialResultError,
+    interrupted_run,
 )
 from elspeth.engine.orchestrator.run_status import (
     assert_bound_groups_settled_from_audit,
@@ -1093,6 +1095,14 @@ class ResumeCoordinator:
         trace_stack = ExitStack()
         caller_authority = CallerAuthorityGuard(check_coordination_latch)
 
+        def check_combined_coordination_latch() -> None:
+            if _heartbeat is not None:
+                _heartbeat.check_and_raise()
+            caller_authority.check()
+
+        # The same wait policy as a fresh run.
+        lock_waits = RunLockWaits(self._db.engine, stop=shutdown_event, check_authority=check_combined_coordination_latch)
+        lock_waits.begin()
         try:
             if isinstance(payload_store, FilesystemPayloadStore):
                 active = factory.payload_store
@@ -1103,11 +1113,6 @@ class ResumeCoordinator:
             # Thread.start() can fail after the resume has acquired its seat.
             _heartbeat = RunHeartbeatThread(factory.run_coordination, member_token=coordination_token.membership)
             _heartbeat.start()
-
-            def check_combined_coordination_latch() -> None:
-                assert _heartbeat is not None
-                _heartbeat.check_and_raise()
-                caller_authority.check()
 
             check_combined_coordination_latch()
             # Interrupted counts are attempt-local. Take a bounded histogram
@@ -1218,7 +1223,7 @@ class ResumeCoordinator:
                     duration_seconds=0.0,
                 )
 
-            with shutdown_ctx as active_event:
+            with shutdown_ctx as active_event, lock_waits.stopped_by(active_event):
                 check_combined_coordination_latch()
                 # F1: bundle the journal-restore inputs (checkpoint scalars +
                 # batch remap) for the processor's construction-time restore
@@ -1296,7 +1301,9 @@ class ResumeCoordinator:
                 finalization=finalization,
                 duration_seconds=time.perf_counter() - resume_start_time,
             )
-        except BaseException as exc:
+        except BaseException as caught:
+            lock_waits.limit()
+            exc = interrupted_run(run_id) if isinstance(caught, LockWaitStopped) else caught
             with best_effort("Stop resume heartbeat during failure", run_id=run_id):
                 finalization.stop_heartbeat(_heartbeat)
             caller_authority.raise_on_loss(exc.original_error if isinstance(exc, _RunFailedWithPartialResultError) else exc)
@@ -1329,8 +1336,11 @@ class ResumeCoordinator:
                         )
             if isinstance(exc, _RunFailedWithPartialResultError):
                 raise_keeping_own_links(exc.original_error.with_traceback(exc.original_traceback))
+            if exc is not caught:
+                raise exc from caught
             raise
         finally:
+            lock_waits.end()
             try:
                 with best_effort("Stop resume heartbeat during cleanup", run_id=run_id):
                     finalization.stop_heartbeat(_heartbeat)
@@ -1588,6 +1598,10 @@ class ResumeCoordinator:
             except GracefulShutdownError as exc:
                 cleanup_pending_exc = exc
                 raise
+            except LockWaitStopped as exc:
+                stopped = interrupted_run(run_id, loop_ctx.counters)
+                cleanup_pending_exc = stopped
+                raise stopped from exc
             except Exception as exc:
                 outgoing_exc = _RunFailedWithPartialResultError(
                     original_error=exc,

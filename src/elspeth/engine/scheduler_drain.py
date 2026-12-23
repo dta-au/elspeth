@@ -490,6 +490,12 @@ class SchedulerDrainCoordinator:
             from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
 
             grace = DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
+            if not self._run_coordination.silence_proves_death(
+                member_token=coordination_token.membership, window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, grace_seconds=grace
+            ):
+                # Nobody's beats were answered, the leader's own included.
+                # The next pass sweeps, one grace period later at the latest.
+                return 0
             dead_members = self._run_coordination.dead_non_leader_workers(
                 run_id=self._run_id,
                 leader_worker_id=coordination_token.worker_id,

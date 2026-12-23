@@ -24,7 +24,7 @@ from elspeth.contracts.payload_identity import (
     PayloadRunMode,
     _validate_id,
 )
-from elspeth.contracts.payload_policy import ArbitrationLimits, ReopenPolicy
+from elspeth.contracts.payload_policy import ArbitrationLimits, OperationDeadline, ReopenPolicy, deadline_end
 from elspeth.contracts.payload_store import IntegrityError
 from elspeth.contracts.run_start import RunStartPermitBinding
 from elspeth.core.landscape.database import LandscapeDB
@@ -265,7 +265,7 @@ class LedgerStore:
                 observations = misses
 
     def _reopen(self, deadline: float) -> ReopenPolicy:
-        remaining = deadline - monotonic()
+        remaining = deadline_end(deadline) - monotonic()
         if remaining <= 0:
             raise PayloadDeadlineError("Payload acquisition budget exhausted before verification")
         return replace(self.reopen_policy, budget_seconds=min(remaining, self.reopen_policy.budget_seconds))
@@ -386,7 +386,7 @@ class LedgerStore:
         return content
 
     def _record_miss(self, sealed: SealedAttempt, observation: files.PayloadObservation) -> None:
-        deadline = monotonic() + self.limits.statement_timeout_ms / 1000
+        deadline = OperationDeadline(monotonic() + self.limits.statement_timeout_ms / 1000)
         opener = partial(_transaction, self.db, self.limits, deadline)
         with (
             defer_journal_delivery(self.db.engine),

@@ -16,6 +16,31 @@ def _seconds(value: float) -> None:
         raise PayloadLedgerError("expected a finite, nonnegative scheduling interval")
 
 
+class OperationDeadline(float):
+    """The monotonic time by which one ledger operation must end, apart from its waits for a held lock.
+
+    Every phase of the operation is given this same object. The time that one
+    of them waits while somebody else holds a lock is added to it, so the
+    budget still bounds everything else. Compare :func:`deadline_end`, not the
+    number itself, which is the end as first set.
+    """
+
+    def __init__(self, _end: float) -> None:
+        self._waited = 0.0
+
+    def extend(self, seconds: float) -> None:
+        self._waited += seconds
+
+    @property
+    def end(self) -> float:
+        return float(self) + self._waited
+
+
+def deadline_end(deadline: float) -> float:
+    """When ``deadline`` is reached now. A plain number is a fixed end."""
+    return deadline.end if isinstance(deadline, OperationDeadline) else deadline
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ArbitrationLimits:
     """Explicit scheduling inputs. No deployment policy is implied."""
@@ -129,8 +154,8 @@ class RunPayloadPolicy:
         ):
             raise PayloadLedgerError("Expected explicit positive payload runtime limits")
 
-    def deadline(self) -> float:
-        return monotonic() + self.operation_seconds
+    def deadline(self) -> OperationDeadline:
+        return OperationDeadline(monotonic() + self.operation_seconds)
 
     @classmethod
     def for_storage(cls, *, shared: bool) -> RunPayloadPolicy:

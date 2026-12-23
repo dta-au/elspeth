@@ -60,6 +60,7 @@ from elspeth.contracts.run_start import RunStartPermitBinding
 from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.ids import generate_id
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.landscape.held_locks import LockWaitStopped, RunLockWaits
 from elspeth.core.landscape.run_start_admission import RunStartAdmissionRepository, RunStartAdmissionState
 from elspeth.core.payload_ledger.admission import matches_admission_on
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
@@ -80,7 +81,7 @@ from elspeth.engine.orchestrator.export import (
 from elspeth.engine.orchestrator.heartbeat import RunHeartbeatThread
 from elspeth.engine.orchestrator.run_finalization import RunFinalization
 from elspeth.engine.orchestrator.run_mode_policy import AdmittedRun, admit_source_run, require_runtime_run_mode
-from elspeth.engine.orchestrator.run_state import _RunFailedWithPartialResultError
+from elspeth.engine.orchestrator.run_state import _RunFailedWithPartialResultError, interrupted_run
 from elspeth.engine.orchestrator.run_status import (
     assert_bound_groups_settled_from_audit,
     assert_terminal_counter_parity,
@@ -796,15 +797,21 @@ class RunLifecycleCoordinator:
         completed_result: RunResult | None = None
         run_start_time = time.perf_counter()
         run_span_stack = ExitStack()
+
+        def _check_combined_coordination_latch() -> None:
+            """Require both the engine seat and optional caller authority."""
+            if _heartbeat is not None:
+                _heartbeat.check_and_raise()
+            caller_authority.check()
+
+        # From here on the run waits for a lock that is held, until a stop. The
+        # end of a run that did not complete is written with ordinary limits.
+        lock_waits = RunLockWaits(self._db.engine, stop=shutdown_event, check_authority=_check_combined_coordination_latch)
+        lock_waits.begin()
         try:
             self._record_preflight_results(factory, preflight_results, coordination_token=coordination_token)
             _heartbeat = RunHeartbeatThread(factory.run_coordination, member_token=coordination_token.membership)
             _heartbeat.start()
-
-            def _check_combined_coordination_latch() -> None:
-                """Require both the engine seat and optional caller authority."""
-                _heartbeat.check_and_raise()
-                caller_authority.check()
 
             def begin_plugin_effects() -> RecorderFactory | None:
                 nonlocal factory, payload_store
@@ -829,7 +836,7 @@ class RunLifecycleCoordinator:
             # When shutdown_event is provided (testing), skip signal handler
             # installation and use the caller's event directly.
             shutdown_ctx = nullcontext(shutdown_event) if shutdown_event is not None else shutdown_handler_context()
-            with shutdown_ctx as active_event:
+            with shutdown_ctx as active_event, lock_waits.stopped_by(active_event):
                 result = execute_run(
                     factory,
                     run.run_id,
@@ -958,7 +965,9 @@ class RunLifecycleCoordinator:
 
             return result
 
-        except BaseException as exc:
+        except BaseException as caught:
+            lock_waits.limit()
+            exc = interrupted_run(run.run_id) if isinstance(caught, LockWaitStopped) else caught
             with best_effort("Stop fresh run heartbeat during failure", run_id=run.run_id):
                 finalization.stop_heartbeat(_heartbeat)
             caller_authority.raise_on_loss(exc.original_error if isinstance(exc, _RunFailedWithPartialResultError) else exc)
@@ -981,8 +990,11 @@ class RunLifecycleCoordinator:
                     self._ceremony.emit_partial_summary(run_id=run.run_id, result=completed_result, start_time=run_start_time)
             if isinstance(exc, _RunFailedWithPartialResultError):
                 raise_keeping_own_links(exc.original_error.with_traceback(exc.original_traceback))
+            if exc is not caught:
+                raise exc from caught
             raise
         finally:
+            lock_waits.end()
             try:
                 with best_effort("Stop fresh run heartbeat during cleanup", run_id=run.run_id):
                     finalization.stop_heartbeat(_heartbeat)

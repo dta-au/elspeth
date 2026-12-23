@@ -11,7 +11,7 @@ import logging
 import sqlite3
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
@@ -26,8 +26,9 @@ from sqlalchemy import Connection, create_engine, select
 from sqlalchemy.exc import DBAPIError, OperationalError
 
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
-from elspeth.contracts.payload_policy import RunPayloadPolicy
+from elspeth.contracts.payload_policy import OperationDeadline, RunPayloadPolicy
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.held_locks import LockWaitStopped, RunLockWaits
 from elspeth.core.landscape.refused_sessions import report_refused_sessions
 from elspeth.core.landscape.schema import (
     PayloadAttemptState,
@@ -45,7 +46,7 @@ from elspeth.core.retention import purge as retention_purge
 from tests.helpers.postgres_startup import startup_server
 from tests.unit.core.payload_ledger.test_store import _DATA, _KEY, _store
 
-PHASES = frozenset({"claim", "seal", "abort", "settle", "confirmation"})
+PHASES = frozenset({"claim", "seal", "abort", "settle", "check", "confirmation"})
 REASONS = frozenset({"lock", "deadlock", "serialization", "statement_timeout", "idle_timeout", "disconnect", "connect"})
 
 
@@ -298,6 +299,74 @@ class PhaseRetryCases:
         assert len(counts.retries.added) >= 1
         assert len(counts.waits.added) == len(counts.retries.added) + 1
         assert attempt_states(ledger_db) == []
+
+    def test_a_run_at_work_outlives_a_lock_that_is_held_longer_than_the_budget(
+        self, ledger_db: LandscapeDB, tmp_path: Path, counts: Counts
+    ) -> None:
+        store = _store(ledger_db, tmp_path)
+        deadline = OperationDeadline(monotonic() + 1.0)
+        release = Event()
+        with RunLockWaits(ledger_db.engine, stop=Event()).at_work(), hold_database(ledger_db, release), ThreadPoolExecutor(1) as pool:
+            pool.submit(lambda: (sleep(2.5), release.set()))
+            sealed = store.acquire(_DATA, deadline=deadline)
+        # The seal after the wait still had time of its own, and the wait was added to the budget once.
+        assert store.read_held(sealed, _KEY) == _DATA
+        assert attempt_states(ledger_db) == [PayloadAttemptState.SEALED]
+        assert deadline.end - float(deadline) == pytest.approx(2.5, abs=1.0)
+        assert counts.exhausted.added == []
+
+    def test_a_stop_ends_the_wait_for_a_held_lock(self, ledger_db: LandscapeDB, tmp_path: Path, counts: Counts) -> None:
+        store = _store(ledger_db, tmp_path)
+        stop = Event()
+        with RunLockWaits(ledger_db.engine, stop=stop).at_work():
+            with hold_database(ledger_db, Event()), ThreadPoolExecutor(1) as pool:
+                pool.submit(lambda: (sleep(1.5), stop.set()))
+                start = monotonic()
+                with pytest.raises(LockWaitStopped):
+                    store.acquire(_DATA, deadline=OperationDeadline(start + 0.5))
+                assert 1.5 <= monotonic() - start < 4
+            assert attempt_states(ledger_db) == []
+            # What is written after the stop has its ordinary limit.
+            with hold_database(ledger_db, Event()):
+                start = monotonic()
+                with pytest.raises((PayloadContentionError, PayloadDeadlineError)):
+                    store.acquire(_DATA, deadline=OperationDeadline(start + 0.5))
+                assert monotonic() - start < 4
+
+    def test_lost_authority_ends_the_wait_before_a_stop_does(self, ledger_db: LandscapeDB, tmp_path: Path, counts: Counts) -> None:
+        store = _store(ledger_db, tmp_path)
+        stop = Event()
+
+        def lost() -> None:
+            stop.set()
+            raise PayloadAttemptError("authority lost")
+
+        with (
+            RunLockWaits(ledger_db.engine, stop=stop, check_authority=lost).at_work(),
+            hold_database(ledger_db, Event()),
+            pytest.raises(PayloadAttemptError, match="authority lost"),
+        ):
+            store.acquire(_DATA, deadline=OperationDeadline(monotonic() + 20))
+        assert attempt_states(ledger_db) == []
+
+    @pytest.mark.parametrize("at_work", [True, False])
+    def test_every_other_reason_uses_the_budget_up(self, ledger_db: LandscapeDB, tmp_path: Path, counts: Counts, at_work: bool) -> None:
+        store = _store(ledger_db, tmp_path)
+        deadline = OperationDeadline(monotonic() + 1.0)
+
+        def always(conn: Connection, *args: Any, **kwargs: Any) -> Any:
+            raise OperationalError("SELECT 1", None, ConnectionResetError("reply lost"))
+
+        with (
+            RunLockWaits(ledger_db.engine, stop=None).at_work() if at_work else nullcontext(),
+            patch.object(arbitration, "transient_reason", return_value="disconnect"),
+            patch.object(module, "claim_on", side_effect=always),
+            pytest.raises(DBAPIError),
+        ):
+            store.acquire(_DATA, deadline=deadline)
+        assert deadline.end == float(deadline)
+        assert monotonic() >= deadline.end - 0.3
+        assert counts.exhausted.added == [{"phase": "claim", "reason": "disconnect"}]
 
     def test_a_claim_that_commits_late_is_still_sealed(self, ledger_db: LandscapeDB, tmp_path: Path, counts: Counts) -> None:
         store = _store(ledger_db, tmp_path)

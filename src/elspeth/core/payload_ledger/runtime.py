@@ -19,6 +19,7 @@ from threading import RLock
 from uuid import uuid4
 
 from sqlalchemy import Connection, select
+from sqlalchemy.exc import DBAPIError
 
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.payload_admission import PayloadAdmissionError, RunPayloadAdmission, SealedAttempt
@@ -58,7 +59,7 @@ from elspeth.core.payload_ledger.admission import (
     resolve_run_authority_on,
     run_header_publication_keys,
 )
-from elspeth.core.payload_ledger.arbitration import _transaction
+from elspeth.core.payload_ledger.arbitration import PayloadContentionError, PayloadDeadlineError, PhaseWaits, _transaction
 from elspeth.core.payload_ledger.attempts import require_holder_attempt_dispositions_on, require_seal_on, require_seals_on
 from elspeth.core.payload_ledger.authority import require_authority_on, reserve_holder_on, retire_staging_on
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
@@ -377,13 +378,26 @@ class RunPayloadStore:
 
     def _unheld(self, key: str) -> None:
         """Only an authoritative absence can become a miss on this port."""
-        with _transaction(self.db, self._policy.limits, self._policy.deadline()) as conn:
+
+        def require_present(conn: Connection) -> None:
             self._ledger._authorize(conn)
             state = conn.scalar(select(digests.c.state).where(digests.c.namespace == self.binding.namespace, digests.c.sha256 == key))
             absent = state is None or state == PayloadDigestState.DELETED
             if absent and not has_live_sources_on(conn, self.binding, (key,)):
                 raise PayloadNotFoundError(key)
+
+        self._check(self._policy.deadline(), require_present)
         raise PayloadAuthorityError("No verified payload hold for this RUN")
+
+    def _check[T](self, deadline: float, body: Callable[[Connection], T]) -> T:
+        """Take the locks of one decision that writes nothing, and take them again in a new transaction after a wait."""
+        waits = PhaseWaits(self.db, deadline, "check")
+        while True:
+            try:
+                with _transaction(self.db, self._policy.limits, deadline) as conn:
+                    return body(conn)
+            except (PayloadDeadlineError, PayloadContentionError, DBAPIError) as exc:
+                waits.absorb(exc)
 
     def _check_pin(self, pin: UsePin, deadline: float, *, key: str | None = None) -> None:
         if key is not None:
@@ -391,13 +405,19 @@ class RunPayloadStore:
             index = bisect_left(pin.members, key, key=lambda item: item.sha256)
             if index == len(pin.members) or pin.members[index].sha256 != key:
                 return
-            with _transaction(self.db, self._policy.limits, deadline) as conn:
-                require_source_pin_page_on(conn, self.binding, pin, owner_id=self.authority.reservation_id, page=(pin.members[index],))
+            page = (pin.members[index],)
+            self._check(
+                deadline,
+                lambda conn: require_source_pin_page_on(conn, self.binding, pin, owner_id=self.authority.reservation_id, page=page),
+            )
             return
-        with _transaction(self.db, self._policy.limits, deadline) as conn:
+
+        def require_pin(conn: Connection) -> None:
             lock_source_and_target_on(conn, self.binding, pin, target=self.authority.holder)
             self._ledger._authorize(conn)
             require_source_pin_on(conn, self.binding, pin, owner_id=self.authority.reservation_id)
+
+        self._check(deadline, require_pin)
 
     def require_inherited(self, ref: str, *, source_run_id: str, field_name: str) -> None:
         """Validate one exact inherited role and hold it under the current caller."""
@@ -407,7 +427,8 @@ class RunPayloadStore:
         _validate_id(field_name, 512)
         deadline = self._policy.deadline()
         pin = self._source_pin
-        with _transaction(self.db, self._policy.limits, deadline) as conn:
+
+        def inherited(conn: Connection) -> int:
             if pin is not None:
                 index = bisect_left(pin.members, ref, key=lambda item: item.sha256)
                 if pin.holder.holder_id != source_run_id or index == len(pin.members) or pin.members[index].sha256 != ref:
@@ -418,13 +439,12 @@ class RunPayloadStore:
                 require_source_pin_page_on(conn, self.binding, pin, owner_id=self.authority.reservation_id, page=(member,))
                 if not any(role.field_name == field_name for role in source_roles_on(conn, pin, (member,))):
                     raise PayloadAuthorityError("Missing inherited role from this source")
-                incarnation = member.incarnation
-            else:
-                self._active_only()
-                self._ledger._authorize(conn)
-                incarnation = inherited_incarnation_on(
-                    conn, self.binding, self.authority, ref=ref, source_run_id=source_run_id, field_name=field_name
-                )
+                return member.incarnation
+            self._active_only()
+            self._ledger._authorize(conn)
+            return inherited_incarnation_on(conn, self.binding, self.authority, ref=ref, source_run_id=source_run_id, field_name=field_name)
+
+        incarnation = self._check(deadline, inherited)
         with self._receipts.lock:
             if pin is not None and (field_name, ref) not in self._receipts.roles:
                 raise PayloadAuthorityError("Role is absent from staging")

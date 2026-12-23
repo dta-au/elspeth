@@ -624,8 +624,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   reason where a metrics exporter is installed. A purge batch keeps its
   10-second budget.
 - A SQLite run no longer ends with `database is locked` after a short stall
-  of the Landscape database. A write that finds the file's write lock held
-  asks for it again for up to the run liveness window (80 seconds), where
+  of the Landscape database. Outside a run at work, a write that finds the
+  file's write lock held asks for it again for up to the run liveness window (80 seconds), where
   it used to fail after one 5-second wait. Nothing of the write has run
   while it waits, and a writer whose authority ended during the wait is
   still refused by its fence. The first refusal is logged once as a warning
@@ -634,6 +634,16 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   what to check before a resume. The heartbeat of a run, best-effort
   coordination events and the web sign-in audit keep the single 5-second
   wait. These writes are unchanged on PostgreSQL.
+- A run that is at work waits for a lock in the Landscape database for as long
+  as another writer holds it. This applies to every write on SQLite and to
+  payload ledger steps on both databases. The wait is logged as a warning at
+  its start and every minute, and a stop request ends it: the run is then
+  interrupted. Every other cause of a delay keeps its limit, and so do
+  commands that have not started their run, web requests and purge.
+- A follower no longer leaves its run while a transaction holds the leader's
+  seat, and a leader no longer evicts a follower for beats that could not be
+  answered while the leader's own were not answered either. A follower that is
+  dead is then evicted one 80-second grace period later at the latest.
 - A run no longer ends because one heartbeat got no answer from the Landscape
   database. A held lock on an encrypted SQLite database, and on PostgreSQL the
   heartbeat's own 5-second statement limit, a lost connection, a server that

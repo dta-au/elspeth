@@ -341,10 +341,24 @@ Where a metrics exporter is installed, the counters
 `payload_ledger_phase_budget_exhausted_total` show such waits by step and
 reason before a run fails.
 
-On SQLite, every other write of a run to the Landscape database also waits
-when another connection holds the file's write lock: it asks for the lock
-again for up to the run liveness window (80 seconds). The first refusal is
-logged once as a warning:
+A lock that another writer holds does not use the budget up while the run is
+at work. The step waits for as long as the lock is held, and so does every
+other write of the run on SQLite, where the file has one write lock. The wait
+is logged as a warning at its start and once a minute:
+
+```text
+The run is waiting for the SQLite write lock of the Landscape database, which another writer holds (0 s so far). It goes on when the lock is released. A stop request ends the wait.
+```
+
+If the holder does not finish, find it as in step 1. To end the wait, stop
+the run: Ctrl-C, or the cancel action of the web service. Nothing of the
+waiting write has run, and the run is recorded as interrupted when the
+database can be written.
+
+Before a run is at work (a takeover, or the admission of a new run) and while
+the end of a stopped or failed run is written, a write on SQLite asks for the
+lock again for up to the run liveness window (80 seconds) only. The first
+refusal is logged once as a warning:
 
 ```text
 A Landscape write is waiting for the SQLite write lock. It asks again for up to 80 s.

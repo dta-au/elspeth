@@ -10,7 +10,7 @@ import re
 import sqlite3
 import threading
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from enum import Enum
 from pathlib import Path
 from time import monotonic
@@ -31,6 +31,7 @@ from elspeth.contracts.database_url import InvalidDatabaseURL, parse_database_ur
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.contracts.url import SQLITE_CONNECT_PARAMS, SQLiteArguments, _scrub_database_query, require_sqlite_filename
+from elspeth.core.landscape.held_locks import HeldLockWait
 from elspeth.core.landscape.journal import LandscapeJournal
 from elspeth.core.landscape.lease_deadlines import install_deadline_guard
 from elspeth.core.landscape.refused_sessions import report_refused_sessions
@@ -380,6 +381,11 @@ def sqlite_standing_wait(engine: Engine) -> Callable[[], int] | None:
     return lambda: _SQLITE_STANDING_BUSY_MS
 
 
+def _held_lock_request_ms() -> int:
+    """How long a run that already waits asks each time, so that it notices a stop request soon."""
+    return 500
+
+
 @contextmanager
 def begin_write(engine: Engine, *, sqlite_busy_timeout_ms: Callable[[], int] | None = None) -> Iterator[Connection]:
     """Drop-in replacement for ``engine.begin()`` that carries write intent.
@@ -390,10 +396,11 @@ def begin_write(engine: Engine, *, sqlite_busy_timeout_ms: Callable[[], int] | N
     ``SQLITE_BUSY_SNAPSHOT`` (the lock is held from transaction start, so the
     snapshot can never go stale under a concurrent writer).  Under contention
     the BEGIN itself polls for up to ``busy_timeout`` (5000 ms). A busy BEGIN
-    has run no statement of the caller's unit, so it is asked again, for up to
-    the run liveness window, before the ``OperationalError`` ("database is
-    locked") is raised. A fence verified after BEGIN still refuses a writer
-    that waited past its authority. A bounded SQLite writer can supply its own
+    has run no statement of the caller's unit, so it is asked again: by a run
+    that is at work for as long as the lock is held (``held_locks``), by
+    everybody else for up to the run liveness window, before the
+    ``OperationalError`` ("database is locked") is raised. A fence verified
+    after BEGIN still refuses a writer that waited past its authority. A bounded SQLite writer can supply its own
     lock budget after checkout and then gets one request. The driver timeout
     is restored after commit, rollback or a failed BEGIN.
 
@@ -408,6 +415,8 @@ def begin_write(engine: Engine, *, sqlite_busy_timeout_ms: Callable[[], int] | N
     """
     started = monotonic()
     told = False
+    held = HeldLockWait(engine, "the SQLite write lock of the Landscape database")
+    request_ms: Callable[[], int] | None = None
     while True:
         with _maybe_serialize_shared_connection(engine), engine.connect() as conn:
             conn.execution_options(**{WRITE_INTENT_OPTION: True})
@@ -417,10 +426,14 @@ def begin_write(engine: Engine, *, sqlite_busy_timeout_ms: Callable[[], int] | N
                 return
             refusals = _sqlite_begin_refusals(conn)
             try:
-                transaction = conn.begin()
+                with nullcontext() if request_ms is None else sqlite_busy_timeout(conn, request_ms):
+                    transaction = conn.begin()
             except refusals as exc:
                 if not _sqlite_write_lock_busy(exc):
                     raise
+                if held.goes_on():
+                    request_ms = _held_lock_request_ms
+                    continue
                 waited = monotonic() - started
                 if waited < DEFAULT_RUN_LIVENESS_WINDOW_SECONDS:
                     # Nothing of the caller's unit has run. Ask again on a

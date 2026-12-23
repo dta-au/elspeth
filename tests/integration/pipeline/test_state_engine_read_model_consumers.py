@@ -146,6 +146,9 @@ class _MaintenanceRunCoordination:
     def __init__(self, trace: list[object]) -> None:
         self._trace = trace
 
+    def silence_proves_death(self, *, member_token: object, window_seconds: float, grace_seconds: float) -> bool:
+        return True
+
     def dead_non_leader_workers(
         self,
         *,
@@ -326,8 +329,7 @@ def _function_node(contract: _ArchitectureContract) -> ast.FunctionDef:
                 "FollowerProcessor",
                 "_drain_loop",
                 (
-                    "seat = self._run_coordination.seat_holder(run_id=run_id)",
-                    "seat is None or not seat.seat_live",
+                    "if self._run_coordination.leader_gone(run_id=run_id):",
                     "raise _SeatDeadError(worker_id, run_id)",
                 ),
             ),

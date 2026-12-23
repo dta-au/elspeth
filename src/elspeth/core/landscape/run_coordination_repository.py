@@ -58,12 +58,14 @@ import hashlib
 import logging
 import os
 import socket
+import threading
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import Enum
-from typing import Literal, Never, TypeIs, get_args
+from time import monotonic
+from typing import Literal, NamedTuple, Never, TypeIs, get_args
 
 from sqlalchemy import ColumnElement, and_, case, insert, select, update
 from sqlalchemy.engine import Connection
@@ -1021,6 +1023,20 @@ def _log_unrecorded_refused_call(
     )
 
 
+def _no_wait() -> int:
+    """The shortest SQLite lock wait, in milliseconds."""
+    return 1
+
+
+class _OwnBeats(NamedTuple):
+    """When a worker of this process last had a beat answered, on the monotonic clock."""
+
+    answered: float
+    window_seconds: float
+    # The first answered beat after a gap longer than the window.
+    resumed: float | None
+
+
 class RunCoordinationRepository:
     """Persistence boundary for the run-coordination substrate (ADR-030)."""
 
@@ -1030,6 +1046,13 @@ class RunCoordinationRepository:
         # engines skip this SQLite-only syntax.
         verify_sqlite_tier1_pragmas(engine, owner="RunCoordinationRepository")
         self._engine = engine
+        # Written by the heartbeat thread, read by the leader's sweep.
+        self._own_beats: dict[str, _OwnBeats] = {}
+        self._own_beats_guard = threading.Lock()
+
+    @property
+    def engine(self) -> Tier1Engine:
+        return self._engine
 
     # ── seat lifecycle ───────────────────────────────────────────────────
 
@@ -1802,6 +1825,37 @@ class RunCoordinationRepository:
             seat_live=bool(seat.seat_live),
         )
 
+    def leader_gone(self, *, run_id: str) -> bool:
+        """Whether the run has no leader that could still be at work.
+
+        A lapsed deadline alone does not show that. The leader's own
+        transaction holds the seat until it commits, so neither its beats nor
+        its renewal can be read before then. A seat that somebody holds is
+        therefore not gone: ask again later. The seat is asked for without
+        waiting, and the deadline is read again under its lock.
+        """
+        holder = self.seat_holder(run_id=run_id)
+        if holder is None:
+            return True
+        if holder.seat_live:
+            return False
+        try:
+            with begin_write(self._engine, sqlite_busy_timeout_ms=_no_wait if self._engine.dialect.name == "sqlite" else None) as conn:
+                seat = conn.execute(
+                    select(run_coordination_table.c.leader_worker_id, run_coordination_table.c.leader_heartbeat_expires_at)
+                    .where(run_coordination_table.c.run_id == run_id)
+                    .with_for_update(nowait=True)
+                ).one_or_none()
+                if seat is None or seat.leader_worker_id is None:
+                    return True
+                return _utc(seat.leader_heartbeat_expires_at) < read_landscape_decision_time(conn)
+        except SQLiteBeginBusy:
+            return False
+        except OperationalError as exc:
+            if transient_reason(exc, self._engine) != "lock":
+                raise
+            return False
+
     def live_leader(self, *, run_id: str) -> LiveLeader | None:
         """The run's leader seat only while it is live; None when vacant or lapsed.
 
@@ -1978,6 +2032,7 @@ class RunCoordinationRepository:
             if reason is None:
                 raise
             raise HeartbeatUnansweredError(reason) from exc
+        self._note_answered_beat(member_token, window_seconds)
         return CoordinationSnapshot(
             leader_worker_id=seat.leader_worker_id,
             leader_epoch=int(seat.leader_epoch),
@@ -2292,6 +2347,35 @@ class RunCoordinationRepository:
         record_issued_deadline(
             conn, key=_worker_deadline_key(run_id=run_id, worker_id=worker_id), expires_at=expires, window_seconds=window_seconds
         )
+
+    def silence_proves_death(self, *, member_token: WorkerMembershipToken, window_seconds: float, grace_seconds: float) -> bool:
+        """Whether a peer whose beats stopped may be taken for dead.
+
+        One lock blocks everybody's beats: a long transaction of the leader,
+        or on SQLite of any writer. So when the leader's own beats, which this
+        object sends, went unanswered for longer than their window, the peers'
+        could not be answered either. They get one grace period from the
+        leader's first answered beat, in which a peer that lives beats again.
+        """
+        now = monotonic()
+        with self._own_beats_guard:
+            if member_token.worker_id not in self._own_beats:
+                # No beat was due yet. Count the leader's gaps from here.
+                self._own_beats[member_token.worker_id] = _OwnBeats(now, window_seconds, None)
+                return True
+            beats = self._own_beats[member_token.worker_id]
+            if now - beats.answered > beats.window_seconds:
+                return False
+            return beats.resumed is None or now - beats.resumed > grace_seconds
+
+    def _note_answered_beat(self, member_token: WorkerMembershipToken, window_seconds: float) -> None:
+        now = monotonic()
+        with self._own_beats_guard:
+            resumed = None
+            if member_token.worker_id in self._own_beats:
+                before = self._own_beats[member_token.worker_id]
+                resumed = now if now - before.answered > before.window_seconds else before.resumed
+            self._own_beats[member_token.worker_id] = _OwnBeats(now, window_seconds, resumed)
 
     def dead_non_leader_workers(
         self,
