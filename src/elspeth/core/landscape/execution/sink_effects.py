@@ -192,6 +192,9 @@ class SinkEffectRepository:
             coordination_token=coordination_token,
         )
 
+    def reopen_plan(self, effect_id: str, *, lease: SinkEffectLease, coordination_token: CoordinationToken) -> SinkEffect:
+        return self._lifecycle.reopen_plan(effect_id, lease=lease, coordination_token=coordination_token)
+
     def takeover_expired(
         self,
         effect_id: str,

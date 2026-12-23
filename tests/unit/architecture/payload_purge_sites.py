@@ -445,6 +445,7 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
     ),
     "core/landscape/execution/sink_effect_lifecycle.py": (
         ("SinkEffectLifecycle.complete_plan", "publish", "sink_effect_members_table.update()"),
+        ("SinkEffectLifecycle.reopen_plan", "publish", "sink_effect_members_table.update()"),
         ("SinkEffectLifecycle.begin_attempt", "publish", "sink_effect_members_table.update()"),
         ("SinkEffectLifecycle.complete_member_result", "publish", "sink_effect_members_table.update()"),
         ("SinkEffectLifecycle._insert_call", "publish", "calls_table.insert()"),

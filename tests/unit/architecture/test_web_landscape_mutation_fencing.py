@@ -334,6 +334,7 @@ _MUTATION_APIS: tuple[MutationApi, ...] = (
             "reserve",
             "claim_preparation",
             "complete_plan",
+            "reopen_plan",
             "acquire_lease",
             "heartbeat_lease",
             "takeover_expired",
@@ -371,7 +372,8 @@ _EXPECTED_API_CATEGORY_COUNTS = {
     "execution": 22,
     # QR (lane 5887): 23 -> 24, TokenSchedulerRepository.ingest_quarantine_row_with_pending_sink.
     "scheduler": 24,
-    "sink-effect": 11,
+    # reopen_plan: 11 -> 12, a first write whose target changed before the swap is planned again.
+    "sink-effect": 12,
     "checkpoint": 2,
     "audit-export": 3,
 }
@@ -11031,9 +11033,14 @@ _reserve_SINK_COORDINATOR_USES = {
     "_held_lease_remaining_seconds": ("self._effects.lease_validity_seconds()",),
     "_member_attempt_context": ("self._factory.execution",),
     "_execute_effect": (
+        "self._factory.data_flow.get_node_contracts()",
+        "self._plan_and_execute(sink)",
+        "self._plan_and_execute(sink)",
+    ),
+    "_plan_and_execute": (
         "self._effects",
         "self._execute_effect_under_lease(sink)",
-        "self._factory.data_flow.get_node_contracts()",
+        "self._needs_new_plan(sink)",
         "self._prepare(sink)",
     ),
     "_execute_effect_under_lease": (
@@ -11042,9 +11049,16 @@ _reserve_SINK_COORDINATOR_USES = {
         "cast(sink)",
         "self._commit(sink)",
         "self._effects.get_attempts()",
+        "self._effects.reopen_plan()",
         "self._is_member_effect_adapter(sink)",
         "self._is_restaging_adapter(sink)",
+        "self._needs_new_plan(sink)",
         "self._reconcile(sink)",
+    ),
+    "_needs_new_plan": (
+        "isinstance(sink)",
+        "self._effects.get_attempts()",
+        "sink.effect_needs_new_plan()",
     ),
     "_is_restaging_adapter": ("isinstance(sink)",),
     "_is_member_effect_adapter": ("isinstance(sink)",),
@@ -11105,7 +11119,6 @@ _reserve_SINK_COORDINATOR_USES = {
     ),
     "_reconcile": (
         "self._effects.begin_attempt()",
-        "self._effects.get_attempts()",
         "self._effects.get_attempts()",
         "self._effects.mark_response_lost()",
         "self._effects.record_attempt_result()",

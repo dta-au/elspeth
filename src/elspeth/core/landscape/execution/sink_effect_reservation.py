@@ -34,6 +34,7 @@ from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_transaction_time
 from elspeth.core.landscape.execution.result_payloads import SinkPayloads
+from elspeth.core.landscape.execution.sink_effect_identity import EMPTY_TARGET_JSON
 from elspeth.core.landscape.model_loaders import SinkEffectLoader
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
 from elspeth.core.landscape.schema import (
@@ -59,7 +60,6 @@ _LOWER_HEX_64: Final = re.compile(r"[0-9a-f]{64}\Z")
 # 999 bound-parameter ceiling with headroom for the fixed predicates
 # (same convention as node_states.py and data_flow/outcomes.py).
 _TOKEN_ID_CHUNK_SIZE = 500
-_EMPTY_TARGET_JSON: Final = "{}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -252,7 +252,7 @@ def _effect_row_values(
         "group_payload_hash": identity.group_payload_hash,
         "artifact_id": identity.artifact_id,
         "artifact_idempotency_key": identity.artifact_idempotency_key,
-        "target_json": _EMPTY_TARGET_JSON,
+        "target_json": EMPTY_TARGET_JSON,
         "inspection_mode": None,
         "inspection_attempt_id": None,
         "plan_json": None,
@@ -930,7 +930,7 @@ class SinkEffectReservation:
         )
         if any(observed != expected for observed, expected in immutable_fields):
             raise ValueError("sink effect identity winner is divergent")
-        if inserted and row.target_json != _EMPTY_TARGET_JSON:
+        if inserted and row.target_json != EMPTY_TARGET_JSON:
             raise ValueError("new sink effect did not preserve its empty target sentinel")
         return inserted, self._effect_loader.load(row)
 

@@ -78,6 +78,16 @@ one of three closed results:
 
 There is no safe speculative commit after `UNKNOWN`.
 
+One case is not a refusal. A local file output that replaces its file
+(`mode: write` without `collision_policy: fail_if_exists`) does so whatever the
+earlier file holds. When the earlier file was changed, removed or put back
+before the run's first write to it was swapped in, the coordinator records the
+reconciliation, returns the effect to `RESERVED`, inspects the file again,
+stores a new plan and replaces the file. All attempts stay on record: the
+earlier inspection, the reconciliation with the file it was planned for and the
+file it found, and the new inspection. A file that this run already swapped in
+is not written again.
+
 ## Diagnose
 
 1. Stop any automated retry loop around the affected run. Do not stop healthy
@@ -112,7 +122,7 @@ There is no safe speculative commit after `UNKNOWN`.
 | Commit outcome is `response-lost` | Reconcile the exact stored plan. Continue only from the closed result below. |
 | Reconcile says `NOT_APPLIED` | The coordinator may make the one planned commit and finalize its exact result. |
 | Reconcile says `APPLIED_WITH_EXACT_DESCRIPTOR` | Finalize from the exact descriptor; do not commit again. |
-| Reconcile says `UNKNOWN` | Keep the effect and its successor blocked. Escalate with the target evidence; do not commit or manually finalize. |
+| Reconcile says `UNKNOWN` | Keep the effect and its successor blocked. Escalate with the target evidence; do not commit or manually finalize. Each resume looks at the target again, so a target that could not be read for a time needs no repair once it can. |
 | `FINALIZED` | Reuse the durable finalization. Scheduler repair may close remaining pending-sink work without re-publication. |
 
 Lease takeover is a fencing operation, not permission to guess. The new owner
@@ -128,7 +138,8 @@ Local append and replacement recovery requires the supported filesystem
 semantics documented by the adapter. Preserve the target and any code-owned
 staging files until reconciliation completes. A divergent final file,
 unsupported filesystem, ambiguous rename result, or unverifiable tail is
-`UNKNOWN`; do not append or replace it again.
+`UNKNOWN`; do not append or replace it again. An earlier file that the run was
+about to replace is the exception described under "Mental model".
 
 Perform **staging cleanup** only after the owning effect is `FINALIZED`, or
 after code has proved that the candidate is unreferenced and outside the

@@ -1863,6 +1863,19 @@ class RestagingSinkEffectCapability:
         raise NotImplementedError
 
 
+class ReplanningSinkEffectCapability:
+    """Nominal opt-in for sinks whose first write replaces its target, whatever the target holds."""
+
+    def effect_needs_new_plan(self, plan: SinkEffectPlan, *, commit_started: bool) -> bool:
+        """Say whether ``plan`` was not published and its target changed since it was inspected.
+
+        ``commit_started`` tells whether a commit of this plan was ever begun.
+        Return False when the plan may have been published, or when the target
+        cannot be read.
+        """
+        raise NotImplementedError
+
+
 __all__ = [
     "DIVERSION_REASON_FIELD",
     "DIVERSION_TIMESTAMP_FIELD",
@@ -1878,6 +1891,7 @@ __all__ = [
     "AuditExportSnapshotChunkInput",
     "FreshMemberReconcileCapability",
     "MemberSinkEffectCapability",
+    "ReplanningSinkEffectCapability",
     "ResolvedSinkEffectMode",
     "RestagingSinkEffectCapability",
     "RestrictedAuditExportSnapshotReader",
