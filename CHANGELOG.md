@@ -668,6 +668,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   lease: the run stayed `running`, and the server stopped and could not start
   again. The comparison is now one read, and calls that are not settled yet
   are charged 100 at a time, with the lease renewed after each page.
+- A web run reads one LLM call from its audit record to charge that call,
+  instead of every call the run has made. The time for each charge no longer
+  grows with the length of the run.
 - `elspeth resume` writes each CSV, text and JSON Lines output in its configured
   mode and with its configured collision policy, so the files are those of an
   uninterrupted run.
