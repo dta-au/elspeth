@@ -10,16 +10,19 @@ import asyncio
 import sqlite3
 import threading
 import time
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager, suppress
 from pathlib import Path
 
 import pytest
 import structlog
 from sqlalchemy.exc import OperationalError, ProgrammingError
+from structlog.testing import capture_logs
 
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.session_operation import SessionOperationKind
+from elspeth.web import async_workers
+from elspeth.web.async_workers import run_lease_upkeep_in_worker, run_sync_in_worker
 from elspeth.web.coordination import lifecycle
 from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
 from elspeth.web.coordination.lifecycle import SessionOperationLease
@@ -251,3 +254,63 @@ async def test_seconds_left_is_measured_from_before_the_last_successful_renewal(
             await asyncio.sleep(0.05)
         assert lease._lease_extended_at is not None and lease._lease_extended_at > acquired
         lease.raise_if_lost()
+
+
+@asynccontextmanager
+async def _pool_full(run: Callable[..., Awaitable[object]], places: int) -> AsyncIterator[threading.Event]:
+    """Take every place of a real worker pool until the event is set."""
+    leave = threading.Event()
+    taken = [asyncio.create_task(run(leave.wait, 60)) for _ in range(places)]
+    try:
+        # A task takes its place, or finds none, at its first step.
+        await asyncio.sleep(0)
+        yield leave
+    finally:
+        leave.set()
+        assert await asyncio.gather(*taken) == [True] * places
+
+
+@pytest.mark.asyncio
+async def test_a_store_call_that_finds_no_free_worker_is_made_once_a_worker_is_free(tmp_path: Path) -> None:
+    loop = asyncio.get_running_loop()
+    refusals: list[str] = []
+    made: list[str] = []
+
+    async def store_call() -> str:
+        try:
+            await run_sync_in_worker(made.append, "once")
+        except TimeoutError as refusal:
+            refusals.append(type(refusal).__name__)
+            raise
+        return "stored"
+
+    async with _lease(tmp_path) as (lease, _path), _pool_full(run_sync_in_worker, async_workers.ADMISSION_CAPACITY) as leave:
+        waiting = asyncio.create_task(
+            _in_a_worker_thread(lambda: lease.until_answered(lambda: asyncio.run_coroutine_threadsafe(store_call(), loop).result(30)))
+        )
+        while not refusals:
+            await asyncio.sleep(0.05)
+        assert made == []
+        leave.set()
+        assert await waiting == "stored"
+        lease.raise_if_lost()
+    assert set(refusals) == {"AsyncWorkerAdmissionTimeoutError"}
+    assert made == ["once"]
+
+
+@pytest.mark.asyncio
+async def test_a_renewal_that_finds_no_free_worker_is_made_once_a_worker_is_free(tmp_path: Path) -> None:
+    async with _lease(tmp_path, lease_seconds=12) as (lease, _path):
+        acquired = lease._lease_extended_at
+        with capture_logs() as logs:
+            async with _pool_full(run_lease_upkeep_in_worker, async_workers.LEASE_UPKEEP_ADMISSION_CAPACITY) as leave:
+                while not (retried := [entry for entry in logs if entry["event"] == "session_operation.renewal_retrying"]):
+                    lease.raise_if_lost()
+                    await asyncio.sleep(0.05)
+                assert retried[0]["exc_class"] == "AsyncWorkerAdmissionTimeoutError"
+                assert lease._lease_extended_at == acquired
+                leave.set()
+                while lease._lease_extended_at == acquired:
+                    lease.raise_if_lost()
+                    await asyncio.sleep(0.05)
+        lease.guard_external_effect()

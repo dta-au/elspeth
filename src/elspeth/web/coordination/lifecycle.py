@@ -25,6 +25,7 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from elspeth.contracts import errors as contract_errors
 from elspeth.contracts.errors import ComposerOwnedSettlementFailure
 from elspeth.web.async_workers import (
+    WORKER_ADMISSION_REFUSED,
     _raise_lifecycle_originals,
     _retain_cancellation,
     outstanding_admissions,
@@ -141,12 +142,14 @@ _UNANSWERED_STATEMENT_PAUSE_SECONDS = 0.5
 
 # A sessions-store failure that says nothing about the lease: a held lock, a
 # server that went away, a dead connection found at checkout, a pool with no
-# connection to give. Any other database error is an answer.
-_UNANSWERED_STATEMENT_ERRORS: tuple[type[SQLAlchemyError], ...] = (
+# connection to give, or no free worker, when the statement was never started.
+# Any other database error is an answer.
+_UNANSWERED_STATEMENT_ERRORS: tuple[type[Exception], ...] = (
     OperationalError,
     InterfaceError,
     PoolTimeoutError,
     DisconnectionError,
+    WORKER_ADMISSION_REFUSED,
 )
 
 slog = structlog.get_logger()
