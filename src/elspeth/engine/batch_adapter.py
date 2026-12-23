@@ -45,6 +45,7 @@ from elspeth.contracts import ExceptionResult
 from elspeth.contracts import errors as contract_errors
 from elspeth.contracts.batch_runtime import BatchCompletionSink
 from elspeth.contracts.errors import BatchDeliveryTimeout, OrchestrationInvariantError
+from elspeth.contracts.limiter_wait import limiter_wait_renewal
 
 if TYPE_CHECKING:
     from elspeth.contracts import TransformResult
@@ -242,6 +243,7 @@ class SharedBatchAdapter(BatchCompletionSink):
         now = time.monotonic if waits is None else waits.monotonic
         deadline = now() + timeout
         expired = False
+        renew_claim = limiter_wait_renewal()
         while not event.is_set():
             if shutdown_event is not None and shutdown_event.is_set():
                 # Releasing the row's claim now can fence out an interrupted
@@ -255,6 +257,13 @@ class SharedBatchAdapter(BatchCompletionSink):
                     )
                 self._take_waiter(key, abandoned=not drain)
                 raise InterruptedError(f"Shutdown requested while waiting for token {token_id} (state {state_id})")
+
+            if renew_claim is not None and waits is not None and waits.waiting():
+                try:
+                    renew_claim()
+                except Exception:
+                    self._take_waiter(key, abandoned=True)
+                    raise
 
             remaining = deadline - now()
             if remaining <= 0:

@@ -31,7 +31,7 @@ import type {
   ExecutionSecretGuard,
 } from "@/types/index";
 import type { InterpretationEvent } from "@/types/interpretation";
-import { isLiveRunStatus, isTerminalRunStatus } from "@/types/index";
+import { damagedRunMessage, isLiveRunStatus, isTerminalRunStatus } from "@/types/index";
 import * as api from "@/api/client";
 import { currentAuthGeneration, isCurrentAuthGeneration } from "@/api/authSession";
 import { connectToRun, type WebSocketConnection } from "@/api/websocket";
@@ -587,6 +587,21 @@ function projectRunList(
   const activeRow = state.activeRunId !== null
     ? runs.find((run) => run.id === state.activeRunId)
     : undefined;
+  if (activeRow && damagedRunMessage(activeRow) !== null) {
+    // Nothing works on this run until its stored record is repaired, so its
+    // last progress is not live. The next poll attaches it again once it is.
+    wsConnectionSeq += 1;
+    wsConnection?.close();
+    wsConnection = null;
+    return {
+      ...history,
+      activeRunId: null,
+      activeRunSessionId: null,
+      progress: null,
+      wsDisconnected: false,
+      wsStreamEnded: false,
+    };
+  }
   if (activeRow?.status === "running" && state.progress?.status === "pending") {
     return { ...history, progress: { ...state.progress, status: "running" } };
   }
@@ -1446,7 +1461,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
    */
   attachLiveRunIfUnattached(sessionId: string, runs: Run[]) {
     const liveRun = runs.find(
-      (run) => isLiveRunStatus(run.status),
+      (run) => isLiveRunStatus(run.status) && damagedRunMessage(run) === null,
     );
     if (!liveRun) return;
     const { activeRunId, progress } = get();

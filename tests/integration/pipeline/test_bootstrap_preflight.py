@@ -156,6 +156,7 @@ def mock_config(tmp_path: Path) -> SimpleNamespace:
         row_unions=[],
         scopes=[],
         max_bound_region_depth=5,
+        max_expand_group_width=None,
         queues={},
         checkpoint=SimpleNamespace(enabled=True),
         rate_limit=SimpleNamespace(),

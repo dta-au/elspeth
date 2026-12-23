@@ -254,6 +254,7 @@ from elspeth.web.sessions.prompt_file_review import (
 from elspeth.web.sessions.protocol import (
     SESSION_TERMINAL_RUN_STATUS_VALUES,
     CompositionStateNotFoundError,
+    DamagedRunRecordError,
     IllegalRunTransitionError,
     RunAlreadyActiveError,
     RunNotFoundError,
@@ -1552,6 +1553,9 @@ class ExecutionServiceImpl:
         self._failed_submission_cleanup_started: set[ExecutionAcquisitionObligation] = set()
         self._shutdown_events: dict[str, threading.Event] = {}
         self._shutdown_events_lock = threading.Lock()
+        # Runs whose stored record recovery last found damaged, with the
+        # failure that showed it; replaced as a whole.
+        self._damaged_runs: Mapping[str, str] = {}
         self._lease_completion_futures: set[Future[None]] = set()
         # Advisory validate_state memo: collapses the POST /validate +
         # GET /audit-readiness pair for one composition version. Execution
@@ -2239,6 +2243,14 @@ class ExecutionServiceImpl:
         A wait past ``_LOOP_BRIDGE_SLOW_SECONDS`` is counted once and continues.
         """
         return _run_on_loop(coro, self._loop, self._telemetry.execution_loop_bridge_slow_total)
+
+    def set_damaged_runs(self, damaged_runs: Mapping[str, str]) -> None:
+        """Take over from recovery which runs have a damaged stored record now, each with the error type that showed it."""
+        self._damaged_runs = damaged_runs
+
+    def get_damaged_run_ids(self) -> frozenset[str]:
+        """Return the runs whose stored record this process last found damaged."""
+        return frozenset(self._damaged_runs)
 
     def get_live_run_ids(self) -> frozenset[str]:
         """Return run IDs still owned by an executor thread.
@@ -4017,7 +4029,13 @@ class ExecutionServiceImpl:
         accounting: RunAccounting | None = None,
         run_record: RunRecord | None = None,
     ) -> RunStatusResponse:
-        """Return current run status. AC #17: delegates to SessionService."""
+        """Return current run status. AC #17: delegates to SessionService.
+
+        Raises DamagedRunRecordError for a run recovery found damaged: its
+        stored status still says it is running, which nothing can vouch for.
+        """
+        if str(run_id) in self._damaged_runs:
+            raise DamagedRunRecordError(str(run_id), error_type=self._damaged_runs[str(run_id)])
         if run_record is not None:
             if run_record.id != run_id:
                 raise RuntimeError(f"Status snapshot run_id mismatch: expected {run_id}, got {run_record.id}")

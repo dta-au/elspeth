@@ -7,7 +7,7 @@ and transforms. Migrated from tests/conftest.py with no behavioral changes.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, cast
 
@@ -212,6 +212,9 @@ class _TestSinkBase(SinkEffectContract):
         required_input_kind: SinkEffectInputKind,
     ) -> None:
         del mode, required_input_kind
+
+    def _log_diversions(self, diversions: Sequence[RowDiversion]) -> None:
+        self._diversion_log.extend(diversions)
 
     def _reset_diversion_log(self) -> None:
         self._diversion_log = []

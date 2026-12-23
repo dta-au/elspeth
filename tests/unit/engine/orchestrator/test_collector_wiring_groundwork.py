@@ -19,11 +19,13 @@ from elspeth.config_loading import load_settings_from_yaml_string
 from elspeth.contracts.config import RuntimeRetryConfig
 from elspeth.contracts.enums import NodeType
 from elspeth.contracts.errors import OrchestrationInvariantError
+from elspeth.contracts.identity import TokenInfo
+from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.contracts.sink_effects import SinkEffectExecutionPurpose, SinkEffectInputKind
-from elspeth.contracts.types import CollectorName, NodeID
+from elspeth.contracts.types import CoalesceName, CollectorName, NodeID, RowUnionName
 from elspeth.core.config import CoalesceSettings, ElspethSettings, RowUnionSettings
 from elspeth.core.dag import ExecutionGraph
-from elspeth.engine.orchestrator import PipelineConfig
+from elspeth.engine.orchestrator import PipelineConfig, processor_factory
 from elspeth.engine.orchestrator.graph_wiring import assign_plugin_node_ids, build_dag_traversal_context
 from elspeth.engine.orchestrator.landscape_registration import resolve_node_audit_metadata
 from elspeth.engine.orchestrator.preflight import (
@@ -34,9 +36,11 @@ from elspeth.engine.orchestrator.preflight import (
     validate_pipeline_sink_effect_capabilities,
 )
 from elspeth.engine.orchestrator.processor_factory import build_row_processor
+from elspeth.engine.processor import CollectorRelease
 from elspeth.engine.scheduler_drain import ProcessorMode
 from elspeth.engine.spans import SpanFactory
 from elspeth.plugins.infrastructure.runtime_factory import instantiate_plugins_from_config
+from tests.fixtures.base_classes import create_observed_contract
 from tests.fixtures.landscape import make_recorder_with_run
 from tests.fixtures.stores import MockPayloadStore
 
@@ -149,6 +153,82 @@ sinks:
     on_write_failure: discard
 """
 
+# Every kind of closer and an aggregation: a last coalesce, a row union, and a last collector.
+_EVERY_CLOSER_YAML = """
+sources:
+  main:
+    plugin: csv
+    on_success: rows
+    options:
+      path: in.csv
+      on_validation_failure: discard
+      schema: {mode: observed}
+aggregations:
+  - name: buffer
+    plugin: batch_replicate
+    input: rows
+    on_success: buffered
+    on_error: discard
+    trigger: {count: 2}
+    options:
+      copies_field: copies
+      schema: {mode: observed}
+gates:
+  - name: kind
+    input: buffered
+    condition: "row['id'] > 1"
+    routes: {"true": plain, "false": document}
+  - name: plain_fork
+    input: plain
+    condition: "True"
+    routes: {"true": fork, "false": discard}
+    fork_to: [plain_a, plain_b]
+  - name: document_fork
+    input: document
+    condition: "True"
+    routes: {"true": fork, "false": discard}
+    fork_to: [document_a, document_b]
+transforms:
+  - name: explode
+    plugin: json_explode
+    input: united
+    on_success: pages
+    on_error: discard
+    options:
+      array_field: items
+      schema: {mode: observed}
+coalesce:
+  - name: merge_last
+    branches: {plain_a: plain_a, plain_b: plain_b}
+    policy: require_all
+    merge: nested
+    on_success: out
+row_unions:
+  - name: unite
+    branches: {document_a: document_a, document_b: document_b}
+    on_success: united
+collectors:
+  - name: page_stitcher
+    plugin: batch_stats
+    input: pages
+    on_success: out
+    options:
+      value_field: item
+      schema: {mode: observed}
+scopes:
+  - name: document_pages
+    opener: explode
+    closer: page_stitcher
+    policy: require_all
+sinks:
+  out:
+    plugin: json
+    options:
+      path: out.json
+      schema: {mode: observed}
+    on_write_failure: discard
+"""
+
 
 def _build(settings_yaml: str) -> tuple[ElspethSettings, Any, ExecutionGraph, PipelineConfig]:
     """Settings -> plugin bundle -> real graph -> PipelineConfig, the production shape."""
@@ -174,6 +254,8 @@ def _build(settings_yaml: str) -> tuple[ElspethSettings, Any, ExecutionGraph, Pi
         sinks=execution_sinks,
         aggregations=bundle.aggregations,
         gates=list(settings.gates),
+        coalesce_settings=list(settings.coalesce),
+        row_union_settings=list(settings.row_unions),
         collectors=bundle.collectors,
         scope_settings=list(settings.scopes),
         max_bound_region_depth=settings.max_bound_region_depth,
@@ -228,8 +310,8 @@ def _build_processor(graph: ExecutionGraph, config: PipelineConfig, settings: El
         source_id=graph.get_sources()[0],
         edge_map={},
         route_resolution_map=None,
-        config_gate_id_map={},
-        coalesce_id_map={},
+        config_gate_id_map=graph.get_config_gate_id_map(),
+        coalesce_id_map=graph.get_coalesce_id_map(),
         payload_store=MockPayloadStore(),
         span_factory=SpanFactory(),
         clock=None,
@@ -333,6 +415,59 @@ class TestFactoryWiring:
         assert processor.collector_executor is None
         # The cursor map still exists on a follower — arrival routing keys on it.
         assert processor._collector_node_ids == graph.get_collector_id_map()
+
+    @pytest.mark.parametrize("mode", list(ProcessorMode))
+    def test_every_mode_knows_the_sink_behind_a_last_closer(self, mode: ProcessorMode) -> None:
+        settings, _bundle, graph, config = _build(_EVERY_CLOSER_YAML)
+        processor = _build_processor(graph, config, settings if mode is ProcessorMode.LEADER else None, mode=mode)
+        assert processor._nav.resolve_coalesce_sink(CoalesceName("merge_last"), context="test") == "out"
+        assert processor._nav.resolve_collector_sink(CollectorName("page_stitcher"), context="test") == "out"
+
+    @pytest.mark.parametrize("mode", list(ProcessorMode))
+    def test_a_closer_followed_by_a_step_has_no_sink_of_its_own(self, mode: ProcessorMode) -> None:
+        settings, _bundle, graph, config = _build(_TWO_COLLECTOR_YAML)
+        processor = _build_processor(graph, config, settings if mode is ProcessorMode.LEADER else None, mode=mode)
+        assert processor._collector_on_success_map == {CollectorName("stitch_b"): "out"}
+
+    def test_a_follower_is_built_without_these_and_nothing_else(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Whatever a follower lacks, a row it claims must never need. Name a new entry here only with that proof."""
+        settings, _bundle, graph, config = _build(_EVERY_CLOSER_YAML)
+        built: list[dict[str, Any]] = []
+        monkeypatch.setattr(processor_factory, "RowProcessor", lambda **wiring: built.append(wiring))
+        _build_processor(graph, config, settings, mode=ProcessorMode.LEADER)
+        _build_processor(graph, config, None, mode=ProcessorMode.FOLLOWER)
+        leader, follower = built
+        assert {name for name in leader if leader[name] and not follower[name]} == {
+            # Closing a group and running a batch are the leader's work; the row is held for it.
+            "coalesce_executor",
+            "row_union_executor",
+            "collector_executor",
+            "aggregation_settings",
+            # Only the leader reads the source.
+            "source_plugin",
+            # The leader's authority. A follower has its own, `member_token`.
+            "coordination_token",
+            "run_coordination",
+        }
+
+    @pytest.mark.parametrize("complete", ["coalesce", "row_union", "collector"])
+    def test_a_follower_cannot_close_a_group(self, complete: str) -> None:
+        _settings, _bundle, graph, config = _build(_EVERY_CLOSER_YAML)
+        processor = _build_processor(graph, config, None, mode=ProcessorMode.FOLLOWER)
+        member = TokenInfo(row_id="r", token_id="member", row_data=PipelineRow({"id": 1}, create_observed_contract({"id": 1})))
+        with pytest.raises(OrchestrationInvariantError, match="require the coordination token"):
+            if complete == "coalesce":
+                processor._complete_coalesce_fire(coalesce_name=CoalesceName("merge_last"), consumed_tokens=(member,), scope_row_id="r")
+            elif complete == "row_union":
+                processor._complete_row_union_fire(row_union_name=RowUnionName("unite"), consumed_tokens=(member,), scope_row_id="r")
+            else:
+                processor._complete_collector_fire(
+                    collector_name=CollectorName("page_stitcher"),
+                    group_id="g",
+                    consumed_tokens=(member,),
+                    scope_row_id="r",
+                    release=CollectorRelease(items=(), sink_results=()),
+                )
 
     def test_collector_free_graph_accepts_only_collector_free_settings(self) -> None:
         plain_yaml = _ONE_COLLECTOR_YAML.split("collectors:")[0] + "sinks:" + _ONE_COLLECTOR_YAML.split("sinks:")[1]

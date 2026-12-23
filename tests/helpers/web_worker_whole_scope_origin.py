@@ -23,9 +23,10 @@ TURN = "src/elspeth/web/sessions/composer_turn.py"
 # middleware takes max_upload_bytes from settings. 0.8.21: the body registers
 # the earlier-release review refusal handler (a 409 through the HTTPException
 # boundary). External session engine setup now reports the database URL
-# rejection category. Worker construction, admission and return are unchanged.
+# rejection category. The audit integrity handler names a damaged run record
+# in its answer. Worker construction, admission and return are unchanged.
 GRAMMARS = {
-    "_create_app": "4c147a8464b5948663cb4a9853043ca25a9d90e6c1f9c62fa13a4cc5fab6e1b3",
+    "_create_app": "1b7f731a55db38a32862a7702e65fa62d27ab719d524a297e05d1983b80bea9d",
     "ComposerAsyncWorker._run_started_under_lease": "daf38d630a65beb59e65af3a81a44ee074492814371c532a285113ad897c2b68",
     "run_composer_turn": "3076e583c646de8005d6b1e20cd0df431c22384cd0ada0e9a96bf79b0aaae07a",
 }

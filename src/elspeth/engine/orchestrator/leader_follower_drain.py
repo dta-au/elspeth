@@ -1,29 +1,25 @@
-"""LeaderFollowerDrain: bounded peer-lease wait + follower pending-sink drain.
+"""LeaderFollowerDrain: the leader's peer wait and follower pending-sink drain.
 
-Extracted from ``Orchestrator._execute_run`` (archived issue elspeth-6630fb3e31). The
-fresh-run method used to inline two near-duplicate bespoke poll / latch / reap /
-timeout / sleep loops:
+Two poll loops of the leader at end of input:
 
-1. **Peer-lease wait** — before the unresolved-scheduler-work invariant fires,
-   wait (bounded) for peer followers to finish any in-flight LEASED items so a
-   just-claimed row (LEASED, ``pending_sink_name IS NULL``) doesn't trip the
-   invariant. In the single-worker case ``has_peer_active_leases()`` is False
-   immediately and the loop is skipped.
-2. **Follower pending-sink drain** — after the leader's own sink writes, re-drain
-   the PENDING_SINK rows produced by follower workers until both no peer holds an
-   in-flight lease and no undrained PENDING_SINK row remains.
+1. **Peer wait** (``wait_for_peer_leases``) — wait for peer followers to finish
+   their in-flight LEASED items, so a just-claimed row (LEASED,
+   ``pending_sink_name IS NULL``) does not trip the unresolved-work invariant.
+   In the single-worker case ``has_peer_active_leases()`` is False immediately
+   and the loop is skipped.
+2. **Follower pending-sink drain** (``drain_pending_sink_work``) — after the
+   leader's own sink writes, re-drain the PENDING_SINK rows produced by follower
+   workers until both no peer holds an in-flight lease and no undrained
+   PENDING_SINK row remains. The caller's ``drain_and_flush`` closure accumulates
+   results in pending_tokens and consumes each group after its sink write.
 
-Both are now ``wait_for_peer_leases()`` and ``drain_pending_sink_work()`` here.
-The caller's ``drain_and_flush`` closure accumulates results in pending_tokens
-and consumes each group after its sink write. This coordinator owns polling.
+Neither loop ends while a peer holds a claim: a long wait never fails a run.
+Every iteration runs lease maintenance, which takes a dead peer's rows back
+after its heartbeat ran out, and a hung peer's rows after the longest call that
+the transforms state (``engine/item_stall.py``).
 
-Behaviour-preserving. Invariants held exactly:
-  - per-iteration order: shutdown → latch → (drain) → reap → recheck → timeout → sleep;
-  - timeout BREAKS (never raises) in both loops;
-  - a productive drain iteration ``continue``\\ s without sleeping;
-  - the ``slog.warning`` payloads (run_id, still_leased_peers, waited_seconds,
-    has_scheduled_work) are unchanged. The event text is preserved; only the
-    emitting logger name moves from ``…orchestrator.core`` to this module.
+Per-iteration order: latch → shutdown → (drain) → reap → recheck → warn → sleep.
+A productive drain iteration ``continue``s without sleeping.
 """
 
 from __future__ import annotations
@@ -43,11 +39,12 @@ if TYPE_CHECKING:
 
 slog = structlog.get_logger(__name__)
 
+# How often the leader says that it still waits for other workers.
+PEER_WAIT_WARNING_SECONDS = 900.0
+
 
 class PeerLeaseProcessor(Protocol):
     """The narrow processor surface the drain coordinator polls (duck-typed)."""
-
-    def peer_lease_wait_budget_seconds(self) -> float: ...
 
     def has_peer_active_leases(self) -> bool: ...
 
@@ -59,7 +56,7 @@ class PeerLeaseProcessor(Protocol):
 
 
 class LeaderFollowerDrain:
-    """Bounded peer-lease wait and follower pending-sink drain for a fresh run.
+    """Peer wait and follower pending-sink drain at the end of a run.
 
     All wall-clock and processor seams are injected so the loops are unit-testable
     with a fake processor and fake ``monotonic`` / ``sleep``. ``make_shutdown_error``
@@ -93,20 +90,17 @@ class LeaderFollowerDrain:
         self._monotonic = monotonic if monotonic is not None else time.monotonic
         self._sleep = sleep if sleep is not None else time.sleep
         self._poll_interval = poll_interval
-        self._peer_wait_deadline: float | None = None
 
-    def wait_for_peer_leases(self) -> bool:
-        """Wait (bounded) for peer followers to finish in-flight LEASED items.
+    def wait_for_peer_leases(self) -> None:
+        """Wait until no peer holds an in-flight LEASED item.
 
-        Bounded by ``peer_lease_wait_budget_seconds()``. Each iteration honours
-        shutdown (SIGINT) and the coordination latch (epoch deposition), and
-        reaps a dead peer's expired lease to READY within the liveness window.
-        Return False on timeout. All rounds share the deadline set on the
-        first wait so each newly released continuation cannot renew the budget.
+        Each iteration honours shutdown (SIGINT) and the coordination latch
+        (epoch deposition), and reaps a dead or hung peer's lease to READY.
+        The wait has no limit of its own, because a peer may work on a valid
+        row for as long as its transforms state.
         """
-        peer_wait_seconds = self._processor.peer_lease_wait_budget_seconds()
-        if self._peer_wait_deadline is None:
-            self._peer_wait_deadline = self._monotonic() + peer_wait_seconds
+        started = self._monotonic()
+        next_warning = started + PEER_WAIT_WARNING_SECONDS
         while self._processor.has_peer_active_leases():
             # Authority first. A caller that lost its authority raises the
             # same signal as a user's stop, so the latch is asked before the
@@ -118,22 +112,26 @@ class LeaderFollowerDrain:
             # rather than spinning.
             if self._shutdown_event is not None and self._shutdown_event.is_set():
                 raise self._make_shutdown_error()
-            # Actively reap a dead peer's expired lease (recovers it to READY
-            # within the liveness window).
+            # Reap a dead peer's expired lease so it becomes READY within the
+            # liveness window rather than blocking for the full lease TTL.
             self._processor.reap_expired_peer_leases()
             if not self._processor.has_peer_active_leases():
                 break
-            if self._monotonic() >= self._peer_wait_deadline:
-                still_leased = self._processor.peer_active_lease_owners()
-                slog.warning(
-                    "Bounded peer-lease wait timed out; falling through to the unresolved-work invariant",
-                    run_id=self._run_id,
-                    still_leased_peers=list(still_leased),
-                    waited_seconds=peer_wait_seconds,
-                )
-                return False
+            next_warning = self._warn_while_waiting(started, next_warning)
             self._sleep(self._poll_interval)
-        return True
+
+    def _warn_while_waiting(self, started: float, next_warning: float) -> float:
+        """Say once per interval that the run still waits; return when to say it next."""
+        now = self._monotonic()
+        if now < next_warning:
+            return next_warning
+        slog.warning(
+            "The run waits for other workers that still process rows. Stop a worker only if it hangs; its rows then go to another one.",
+            run_id=self._run_id,
+            still_leased_peers=list(self._processor.peer_active_lease_owners()),
+            waited_seconds=now - started,
+        )
+        return now + PEER_WAIT_WARNING_SECONDS
 
     def drain_pending_sink_work(self, drain_and_flush: Callable[[], bool]) -> None:
         """Re-drain follower PENDING_SINK rows until both conditions are false.
@@ -141,12 +139,17 @@ class LeaderFollowerDrain:
         ``drain_and_flush`` drains, accumulates and flushes follower results.
         It returns True when it made progress (follower results were
         drained and flushed) so the loop re-checks immediately without sleeping.
-        Bounded by ``3 x DEFAULT_RUN_LIVENESS_WINDOW_SECONDS``; on timeout it warns
-        and returns, relying on complete_run's quiescence backstop (a residual
-        PENDING_SINK row fails the run loudly — the resumable exactly-once
-        fail-direction — never a silent lost row).
+        While a peer holds a claim the loop goes on without a limit. Work that
+        no peer holds and this drain cannot finish is bounded by
+        ``3 x DEFAULT_RUN_LIVENESS_WINDOW_SECONDS`` without progress: then it
+        warns and returns, relying on complete_run's quiescence backstop (a
+        residual PENDING_SINK row fails the run loudly — the resumable
+        exactly-once fail-direction — never a silent lost row).
         """
-        drain_deadline = self._monotonic() + (3.0 * DEFAULT_RUN_LIVENESS_WINDOW_SECONDS)
+        started = self._monotonic()
+        next_warning = started + PEER_WAIT_WARNING_SECONDS
+        unheld_work_seconds = 3.0 * DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
+        drain_deadline = started + unheld_work_seconds
         while self._processor.has_peer_active_leases() or self._processor.has_scheduled_work():
             # Authority first, as in wait_for_peer_leases.
             if self._check_coordination_latch is not None:
@@ -155,24 +158,27 @@ class LeaderFollowerDrain:
                 raise self._make_shutdown_error()
 
             if self._processor.has_scheduled_work() and drain_and_flush():
-                # Made progress this iteration; re-check immediately.
+                # Made progress this iteration; re-check immediately. The bound
+                # measures standstill, not the length of the work.
+                drain_deadline = self._monotonic() + unheld_work_seconds
                 continue
 
             # No drainable work this pass but a peer still holds a lease that
             # could yet produce a PENDING_SINK row.  Actively reap a dead peer,
-            # then wait briefly — bounded.
+            # then wait briefly.
             if not (self._processor.has_peer_active_leases() or self._processor.has_scheduled_work()):
                 break
             self._processor.reap_expired_peer_leases()
             if not (self._processor.has_peer_active_leases() or self._processor.has_scheduled_work()):
                 break
-            if self._monotonic() >= drain_deadline:
+            if self._processor.has_peer_active_leases():
+                next_warning = self._warn_while_waiting(started, next_warning)
+                drain_deadline = self._monotonic() + unheld_work_seconds
+            elif self._monotonic() >= drain_deadline:
                 slog.warning(
-                    "Bounded follower-drain wait timed out; relying on complete_run quiescence backstop",
+                    "Work that no worker holds stayed open; relying on complete_run quiescence backstop",
                     run_id=self._run_id,
-                    still_leased_peers=list(self._processor.peer_active_lease_owners()),
-                    has_scheduled_work=self._processor.has_scheduled_work(),
-                    waited_seconds=3.0 * DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
+                    waited_seconds=unheld_work_seconds,
                 )
                 break
             self._sleep(self._poll_interval)

@@ -36,7 +36,7 @@ from __future__ import annotations
 
 import inspect
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, cast
@@ -2524,6 +2524,11 @@ class BaseSink(ABC, SinkEffectContract):
                 f"re-raise the exception to crash the pipeline."
             )
         self._diversion_log.append(RowDiversion(row_index=row_index, reason=reason, row_data=row_data))
+
+    def _log_diversions(self, diversions: Sequence[RowDiversion]) -> None:
+        """Log rows refused before the sink saw them, each as if the sink refused it itself."""
+        for diversion in diversions:
+            self._divert_row(dict(diversion.row_data), row_index=diversion.row_index, reason=diversion.reason)
 
     def _reset_diversion_log(self) -> None:
         """Clear the diversion log. Called by SinkExecutor before each write()."""

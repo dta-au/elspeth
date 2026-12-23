@@ -36,7 +36,7 @@ from elspeth.web.execution.schemas import (
     RunStatusResponse,
 )
 from elspeth.web.execution.websocket_ticket import WebSocketTicketStore
-from elspeth.web.sessions.protocol import RunEventRecord, RunNotFoundError
+from elspeth.web.sessions.protocol import DamagedRunRecordError, RunEventRecord, RunNotFoundError
 from tests.fixtures.auth_sessions import make_session_binding, make_session_claims
 from tests.fixtures.identities import wire_test_pipeline_user_authority
 
@@ -702,6 +702,50 @@ class TestWebSocketTimeoutRecovery:
         assert websocket.close_code == 1011
         assert websocket.sent_json == []
         assert app.state.broadcaster.unsubscribe_calls == [(run_id, app.state.broadcaster.queue)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("phase", ["seed", "idle_recheck", "durable_poll"])
+    async def test_a_run_with_a_damaged_record_ends_the_stream_for_good(self, phase: str) -> None:
+        """1011 stops the page's reconnecting. The application's handler for the error cannot answer a socket."""
+        from elspeth.web.execution import routes
+        from elspeth.web.execution.run_progress_reader import RepositoryRunProgressReader
+
+        run_id = str(uuid4())
+        app = _create_ws_test_app()
+        if phase == "durable_poll":
+            app.state.run_progress_reader = RepositoryRunProgressReader(cast(Any, None))
+        websocket = FakeWebSocket(app)
+        damage = DamagedRunRecordError(run_id, error_type="AuditIntegrityError")
+        initial = routes._LoadedRunStatus(
+            response=RunStatusResponse(
+                run_id=run_id,
+                status="running",
+                started_at=datetime.now(tz=UTC),
+                finished_at=None,
+                error=None,
+                landscape_run_id=None,
+            ),
+            record=FakeRunRecord(),
+        )
+        with (
+            patch.object(RepositoryRunProgressReader, "read_after", return_value=()),
+            patch.object(
+                routes,
+                "_load_run_status_snapshot_with_accounting",
+                new=AsyncMock(
+                    spec=routes._load_run_status_snapshot_with_accounting,
+                    side_effect=[initial, damage] if phase == "idle_recheck" else [damage],
+                ),
+            ),
+            patch.object(routes.asyncio, "wait_for", new=AsyncMock(spec=routes.asyncio.wait_for, side_effect=TimeoutError())),
+            patch.object(routes.slog, "error") as logged,
+        ):
+            await _websocket_endpoint(app)(websocket, run_id, ticket=_issue_ws_ticket(app, run_id))
+        assert (websocket.close_code, websocket.close_reason) == (1011, "Run record failed integrity validation")
+        assert websocket.sent_json == []
+        logged.assert_called_once_with(
+            "websocket_run_status_integrity_error", run_id=run_id, phase=phase, exc_class="DamagedRunRecordError"
+        )
 
     @pytest.mark.asyncio
     async def test_run_row_vanishing_after_seed_is_integrity_failure_not_4004(self) -> None:

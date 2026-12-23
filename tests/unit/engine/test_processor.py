@@ -1329,6 +1329,8 @@ class TestDrainWorkQueueIterationGuard:
         def infinite_loop_producer(token, ctx, current_node_id, **kwargs):
             nonlocal produced
             produced += 1
+            if produced > 30:
+                pytest.fail("The drain went on far beyond its limit")
             new_token = make_token_info(row_id=token.row_id, token_id=f"loop-token-{produced}", data={"value": 1})
             _persist_token_for_scheduler(factory, new_token)
             return (None, [WorkItem(token=new_token, current_node_id=NodeID("source-0"))])

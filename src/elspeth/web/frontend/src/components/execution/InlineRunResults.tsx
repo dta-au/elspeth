@@ -17,6 +17,7 @@ import { RunOutputsPanel } from "@/components/inspector/RunOutputsPanel";
 import { NarrativeResults } from "@/components/composer/NarrativeResults";
 import { useNarrativeMode } from "@/hooks/useNarrativeMode";
 import {
+  damagedRunMessage,
   isTerminalRunStatus,
   isLiveRunStatus,
   type DiscardStageSummary,
@@ -62,7 +63,7 @@ function runSummaryParts(
   const succeeded =
     progress?.tokens_succeeded ?? accounting?.tokens.succeeded ?? null;
   const failed = progress?.tokens_failed ?? accounting?.tokens.failed ?? null;
-  const parts = [statusLabel(status)];
+  const parts = [run !== null && damagedRunMessage(run) !== null ? "Record damaged" : statusLabel(status)];
   if (rows !== null) parts.push(`${rows} ${rows === 1 ? "row" : "rows"}`);
   if (succeeded !== null) {
     parts.push(`${succeeded} succeeded`);
@@ -351,6 +352,7 @@ export function InlineRunResults({
     : null;
   const mostRecentRun = !activeRunId ? (visibleRuns[0] ?? null) : null;
   const displayRun = activeRun ?? mostRecentRun;
+  const damagedMessage = displayRun !== null ? damagedRunMessage(displayRun) : null;
   // Drawer contents: all terminal runs, including the one already displayed,
   // PLUS any live (pending/running) run this browser tab is NOT attached to.
   // An attached live run already exposes Cancel through ProgressView in the
@@ -510,6 +512,11 @@ export function InlineRunResults({
             {displayRun.error}
           </div>
         )}
+      {!isCollapsed && damagedMessage !== null && (
+        <div className="progress-cancelled-msg" role="alert" data-testid="run-damaged-message">
+          {damagedMessage}
+        </div>
+      )}
       {!isCollapsed && showProgress && <ProgressView />}
       {!isCollapsed && outputRunId && <NarrativeResultsBranch runId={outputRunId} />}
 

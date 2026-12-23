@@ -89,6 +89,13 @@ class SinkEffectRole(StrEnum):
     FAILSINK = "failsink"
 
 
+DIVERSION_REASON_FIELD = "__diversion_reason"
+DIVERTED_FROM_FIELD = "__diverted_from"
+DIVERSION_TIMESTAMP_FIELD = "__diversion_timestamp"
+# The three fields every row gets that an output refused and its fallback output took.
+FALLBACK_ROW_FIELDS = (DIVERSION_REASON_FIELD, DIVERTED_FROM_FIELD, DIVERSION_TIMESTAMP_FIELD)
+
+
 class SinkEffectState(StrEnum):
     RESERVED = "reserved"
     PREPARED = "prepared"
@@ -2004,7 +2011,24 @@ class RestagingSinkEffectCapability:
         raise NotImplementedError
 
 
+class ReplanningSinkEffectCapability:
+    """Nominal opt-in for sinks whose first write replaces its target, whatever the target holds."""
+
+    def effect_needs_new_plan(self, plan: SinkEffectPlan, *, commit_started: bool) -> bool:
+        """Say whether ``plan`` was not published and its target changed since it was inspected.
+
+        ``commit_started`` tells whether a commit of this plan was ever begun.
+        Return False when the plan may have been published, or when the target
+        cannot be read.
+        """
+        raise NotImplementedError
+
+
 __all__ = [
+    "DIVERSION_REASON_FIELD",
+    "DIVERSION_TIMESTAMP_FIELD",
+    "DIVERTED_FROM_FIELD",
+    "FALLBACK_ROW_FIELDS",
     "SINK_EFFECT_COMMIT_RESULT_SCHEMA",
     "SINK_EFFECT_PROTOCOL_VERSION",
     "SINK_EFFECT_RECONCILE_RESULT_SCHEMA_V1",
@@ -2015,6 +2039,7 @@ __all__ = [
     "AuditExportSnapshotChunkInput",
     "FreshMemberReconcileCapability",
     "MemberSinkEffectCapability",
+    "ReplanningSinkEffectCapability",
     "ResolvedSinkEffectMode",
     "RestagingSinkEffectCapability",
     "RestrictedAuditExportSnapshotReader",

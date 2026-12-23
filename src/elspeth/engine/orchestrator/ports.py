@@ -138,12 +138,8 @@ class SchedulerQuiescencePort(RunIdentityPort, Protocol):
         """Return whether any peer worker holds an unexpired LEASED item."""
         ...
 
-    def peer_lease_wait_budget_seconds(self) -> float:
-        """Return bounded wait budget for peer-held active item leases."""
-        ...
-
     def peer_active_lease_owners(self) -> tuple[str, ...]:
-        """Return distinct peer lease owners holding unexpired LEASED rows."""
+        """Return the distinct peers that still hold producer claims."""
         ...
 
     def reap_expired_peer_leases(self) -> int:
