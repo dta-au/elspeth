@@ -7,14 +7,16 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, cast, final
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, Connection, Engine, select, update
+from sqlalchemy import ColumnElement, Connection, Engine, Row, select, update
 
 from elspeth.contracts.advisory_locks import ELSPETH_SESSIONS_LOCK_CLASSID
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.coordination.contracts import CancellationSource, RecoveryRequiredReason, RunSagaState
 from elspeth.web.coordination.database_clock import database_now as sessions_database_now
+from elspeth.web.coordination.run_start_permit_authority import RepositoryRunStartPermitAuthority
 from elspeth.web.sessions.locking import locked_session_transaction, process_session_lock
 from elspeth.web.sessions.models import (
+    run_start_permits_table,
     runs_table,
     session_operation_fences_table,
     sessions_table,
@@ -114,17 +116,22 @@ class RepositoryGlobalRunRecoveryAuthority:
         if type(reason) not in {str, type(None)}:
             raise TypeError("reason must be an exact string or None")
 
-    def _session_allows_recovery(self, conn: Connection, *, session_id: str, database_now: datetime) -> bool:
+    @staticmethod
+    def _open_session_fence(conn: Connection, session_id: str) -> Row[Any] | None:
+        """Lock and read the session's own rows; ``None`` when the session is gone or archived."""
         session = conn.execute(
             select(sessions_table.c.archived_at).where(sessions_table.c.id == session_id).with_for_update()
         ).one_or_none()
         if session is None or session.archived_at is not None:
-            return False
+            return None
         fence = conn.execute(
             select(session_operation_fences_table).where(session_operation_fences_table.c.session_id == session_id).with_for_update()
         ).one_or_none()
         if fence is None:
             raise AuditIntegrityError("Active run has no durable session-operation fence")
+        return fence
+
+    def _fence_allows_recovery(self, conn: Connection, fence: Row[Any], *, database_now: datetime) -> bool:
         if fence.released_at is not None:
             return True
         if type(fence.lease_expires_at) is not datetime:
@@ -145,13 +152,24 @@ class RepositoryGlobalRunRecoveryAuthority:
             raise AuditIntegrityError("Web-instance membership has an invalid lease expiry")
         return _ensure_utc(owner.lease_expires_at) <= database_now
 
+    def _session_allows_recovery(self, conn: Connection, *, session_id: str, database_now: datetime) -> bool:
+        fence = self._open_session_fence(conn, session_id)
+        return fence is not None and self._fence_allows_recovery(conn, fence, database_now=database_now)
+
+    @staticmethod
+    def _damaged_candidate(candidate: Row[Any], failure: Exception) -> DamagedRunRecordError:
+        """Name the run of a candidate; a malformed run or session id names none and raises ``ValueError``."""
+        run_id, _session_id = str(UUID(candidate.id)), UUID(candidate.session_id)
+        return DamagedRunRecordError(run_id, error_type=type(failure).__name__)
+
     def list_recoverable_run_records(self) -> tuple[RunRecord | DamagedRunRecordError, ...]:
         """Discover candidates without cancelling or claiming them.
 
         A caller must acquire fresh EXECUTE authority before projecting anything.
         Every candidate is rechecked under the ordinary session lock. A run whose
-        own row cannot be read takes its place in the result as the error that
-        names it, so that one damaged row does not hide every other candidate.
+        own row, or whose session's fence, cannot be read takes its place in the
+        result as the error that names it, so that one damaged row does not hide
+        every other candidate.
         A row whose run or session id is itself malformed belongs to no run, and
         its ``ValueError`` ends the discovery.
         """
@@ -160,9 +178,15 @@ class RepositoryGlobalRunRecoveryAuthority:
         result: list[RunRecord | DamagedRunRecordError] = []
         for candidate in candidates:
             with locked_session_transaction(self._engine, candidate.session_id) as conn:
-                if not self._session_allows_recovery(conn, session_id=candidate.session_id, database_now=sessions_database_now(conn)):
+                database_now = sessions_database_now(conn)
+                try:
+                    fence = self._open_session_fence(conn, candidate.session_id)
+                except (AuditIntegrityError, ValueError) as failure:
+                    result.append(self._damaged_candidate(candidate, failure))
                     continue
-                run_id, _session_id = str(UUID(candidate.id)), UUID(candidate.session_id)
+                # Also reads the owner's membership row, which belongs to a server and not to this run.
+                if fence is None or not self._fence_allows_recovery(conn, fence, database_now=database_now):
+                    continue
                 try:
                     row = conn.execute(
                         select(runs_table).where(runs_table.c.id == candidate.id, _recoverable_run_predicate())
@@ -170,7 +194,7 @@ class RepositoryGlobalRunRecoveryAuthority:
                     if row is not None:
                         result.append(_run_record_from_row(row))
                 except (AuditIntegrityError, ValueError) as failure:
-                    result.append(DamagedRunRecordError(run_id, error_type=type(failure).__name__))
+                    result.append(self._damaged_candidate(candidate, failure))
         return tuple(result)
 
     def read_recoverable_run_record(self, run_id: UUID) -> RunRecord | None:
@@ -189,6 +213,15 @@ class RepositoryGlobalRunRecoveryAuthority:
                 return None if row is None else _run_record_from_row(row)
             except (AuditIntegrityError, ValueError) as failure:
                 raise DamagedRunRecordError(str(run_id), error_type=type(failure).__name__) from failure
+
+    def verify_recoverable_start_permit(self, run: RunRecord) -> None:
+        """Read the start permit of a run as its visit would, without a lease; a damaged one raises the error that names the run."""
+        with self._engine.connect() as conn:
+            try:
+                row = conn.execute(select(run_start_permits_table).where(run_start_permits_table.c.run_id == str(run.id))).one_or_none()
+                RepositoryRunStartPermitAuthority.verify_row(row, cancel_requested=run.cancel_requested_at is not None)
+            except (AuditIntegrityError, ValueError) as failure:
+                raise DamagedRunRecordError(str(run.id), error_type=type(failure).__name__) from failure
 
     def _cancel_candidate(
         self,

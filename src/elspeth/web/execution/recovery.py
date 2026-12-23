@@ -344,6 +344,15 @@ def _only_closing_steps_left(run: RunRecord) -> bool:
     return run.saga_state is RunSagaState.CANCEL_PENDING or _settled_by_recovery(run)
 
 
+def _visit_reads_interrupter(run: RunRecord, observation: RecoveryObservation) -> bool:
+    """Whether a visit depends on who interrupted this run: to settle a read cut short, or to close its own settlement."""
+    if observation.status != RunStatus.INTERRUPTED:
+        return False
+    if run.status in SESSION_TERMINAL_RUN_STATUS_VALUES:
+        return _settled_by_recovery(run)
+    return run.cancel_requested_at is None and should_settle_mid_read(observation)
+
+
 def repair_terminal_event(transaction: SessionOperationMutationTransaction, *, run: RunRecord, observation: RecoveryObservation) -> bool:
     """Ensure a run whose terminal status is durable has its one terminal event.
 
@@ -590,19 +599,23 @@ class RunRecoveryCoordinator:
                 passphrase=self._landscape_passphrase,
             )
             if observation.live_leader:
-                return False
+                # The records of a run at work are still being written. The leader of an ended run repairs nothing.
+                return run.status in SESSION_TERMINAL_RUN_STATUS_VALUES
             with _record_of(run_id):
                 _require_records_agree(run, observation)
-            if observation.status == RunStatus.INTERRUPTED:
+            if _visit_reads_interrupter(run, observation):
                 await run_sync_in_worker(self._interrupter_of, run)
+            if observation.status in {None, RunStatus.RUNNING} or run.saga_state is RunSagaState.ADMISSION_REFUSAL_PENDING:
+                # An ended run is closed whatever its permit says.
+                await self._sessions.verify_recoverable_start_permit(run)
         except DamagedRunRecordError:
             return True
         return False
 
     def _set_aside(self, damage: DamagedRunRecordError) -> None:
-        """Report a damaged run once in this process, for as long as its record stays damaged."""
+        """Report a damaged run once in this process for each cause, for as long as its record stays damaged."""
         self._found_damaged.add(damage.run_id)
-        if damage.run_id in self._damaged_runs:
+        if self._damaged_runs.get(damage.run_id) == damage.error_type:
             return
         slog.error(
             "run_recovery_record_damaged",
@@ -628,6 +641,24 @@ class RunRecoveryCoordinator:
         except SessionOperationFenceLost:
             return False
         return True
+
+    async def _rebind_for_recover_run(self, run: RunRecord, lease: SessionOperationLease) -> bool:
+        """Claim a run for ``recover_run``, which decides on the run's start permit.
+
+        The permit is read before the first write, so a damaged one leaves the
+        run as it was found. Only that read names damage: the transaction
+        around it checks the lease, which is not part of the run's record.
+        """
+
+        def verify(tx: SessionOperationMutationTransaction) -> None:
+            with _record_of(str(run.id)):
+                tx.runs.verify_start_permit_for_recovery(run_id=run.id)
+
+        try:
+            await run_sync_in_worker(self._sessions.session_operation_authority.mutate, lease.context, verify)
+        except SessionOperationFenceLost:
+            return False
+        return await self._rebind(run, lease)
 
     async def _reconcile_terminal(
         self,
@@ -871,10 +902,12 @@ class RunRecoveryCoordinator:
             else:
                 await self._reconcile_terminal(run, observation, lease)
             return False
-        if not await self._rebind(run, lease):
+        # A run without its execution input ends below as recovery-required and never reaches ``recover_run``.
+        input_missing = observation.status is None and await self._sessions.get_run_execution_input(run.id) is None
+        if not await (self._rebind(run, lease) if input_missing else self._rebind_for_recover_run(run, lease)):
             return False
         await self._reconcile_token_usage(run, observation, lease)
-        if observation.status is None and await self._sessions.get_run_execution_input(run.id) is None:
+        if input_missing:
             await run_sync_in_worker(
                 self._sessions.session_operation_authority.mutate,
                 lease.context,
@@ -1107,7 +1140,7 @@ class RunRecoveryCoordinator:
             if run.saga_state is RunSagaState.ADMISSION_REFUSAL_PENDING:
                 # Base's branch. Its only writer also writes status ``failed``,
                 # so it precedes the Sessions-terminal routing below.
-                if not await self._rebind(run, lease):
+                if not await self._rebind_for_recover_run(run, lease):
                     return
                 await self._reconcile_token_usage(run, observation, lease)
                 transferred = await self._execution.recover_run(run, lease, resume_existing=observation.status is not None)
@@ -1157,7 +1190,7 @@ class RunRecoveryCoordinator:
                     )
                     await asyncio.shield(task)
                 else:
-                    if not await self._rebind(run, lease):
+                    if not await self._rebind_for_recover_run(run, lease):
                         return
                     await self._reconcile_token_usage(run, observation, lease)
                     transferred = await self._execution.recover_run(run, lease, resume_existing=observation.status is not None)

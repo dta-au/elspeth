@@ -27,8 +27,10 @@ from elspeth.web.coordination.contracts import SessionOperationKind
 from elspeth.web.execution import recovery as recovery_module
 from elspeth.web.sessions.models import sessions_table
 from tests.helpers.damaged_run_records import (
+    DAMAGE_ERROR_TYPE,
     DAMAGED_RUN_DETAIL,
     ENDED_AS,
+    AdmittedAs,
     DamageKind,
     KeptOutBy,
     SeededRun,
@@ -43,16 +45,23 @@ from tests.helpers.damaged_run_records import (
     make_app,
     observed_recovery_passes,
     raising,
+    seed_admitted_run,
     seed_ended_run,
+    seed_run,
     serving,
     session_operation,
     session_status,
     signed_in_client,
     stale_landscape_epoch_still_stops_the_start,
     stored_rows,
+    wait_until_closed,
 )
+from tests.helpers.start_permits import store_issued_permit
 
 pytestmark = pytest.mark.integration
+
+# Every pass reads the session's fence before it can be kept out of the session.
+FOUND_BY_DISCOVERY = ("fence_missing", "fence_expiry")
 
 
 @pytest.fixture
@@ -76,7 +85,7 @@ def settings(tmp_path: Path) -> WebSettings:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("found", ["at start-up", "while serving"])
-@pytest.mark.parametrize("kind", ["run_row", "run_status", "leadership_event", "session_row"])
+@pytest.mark.parametrize("kind", DAMAGE_ERROR_TYPE)
 async def test_a_damaged_run_blocks_only_its_own_session(
     settings: WebSettings, kind: DamageKind, found: Literal["at start-up", "while serving"]
 ) -> None:
@@ -106,20 +115,21 @@ async def test_a_pass_that_cannot_look_keeps_the_run_damaged(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ENDED_AS)
+@pytest.mark.parametrize("kind", [kind for kind in DAMAGE_ERROR_TYPE if kind not in FOUND_BY_DISCOVERY])
 async def test_every_damage_is_found_again_without_a_lease(settings: WebSettings, kind: DamageKind) -> None:
     with observed_recovery_passes() as passes, capture_logs() as logs:
         app = make_app(settings)
-        async with serving(app, passes):
-            run = await seed_ended_run(app, await ensure_owner(app), ENDED_AS[kind])
+        async with serving(app, passes), AsyncExitStack() as stack:
+            run = await seed_run(app, stack, await ensure_owner(app), kind)
             repair = damage_record(settings, run.run_id, kind)
             passes.allow()
             await passes.wait_for_more(app, 1)
             passes.hold()
             assert passes.coordinator is not None
-            as_found = stored_rows(settings, run.run_id)
+            in_landscape = kind in ENDED_AS
+            as_found = stored_rows(settings, run.run_id, in_landscape=in_landscape)
             assert await passes.coordinator._still_damaged(run.run_id) is True
-            assert stored_rows(settings, run.run_id) == as_found
+            assert stored_rows(settings, run.run_id, in_landscape=in_landscape) == as_found
             repair()
             assert await passes.coordinator._still_damaged(run.run_id) is False
             assert len(damage_reports(logs)) == 1
@@ -176,6 +186,52 @@ async def test_a_repaired_run_taken_up_by_another_server_is_no_longer_damaged_he
                 assert (answer.status_code, answer.json()["status"]) == (200, "completed" if finished else "running")
                 assert app.state.execution_service.get_damaged_run_ids() == frozenset()
             assert len(damage_reports(logs)) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_ended_run_is_closed_whatever_its_permit_says(settings: WebSettings) -> None:
+    """Landscape has the outcome of an ended run, so recovery closes it without a decision on its permit."""
+    with observed_recovery_passes() as passes, capture_logs() as logs:
+        app = make_app(settings)
+        async with serving(app, passes):
+            run = await seed_ended_run(app, await ensure_owner(app), "completed")
+            with app.state.session_engine.begin() as connection:
+                store_issued_permit(connection, run.run_id)
+            damage_record(settings, run.run_id, "permit_hash")
+            passes.allow()
+            await passes.wait_for_more(app, 2)
+            assert await wait_until_closed(app, run.run_id) == "completed"
+            assert damage_reports(logs) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("admitted_as", "permit", "status"),
+    [
+        ("not_started", "pending", "completed"),
+        ("cancel_requested", "start_permitted", "cancelled"),
+        ("admission_refused", "refused", "failed"),
+    ],
+)
+async def test_a_sound_permit_lets_the_next_start_recover_the_run(
+    settings: WebSettings, admitted_as: AdmittedAs, permit: str, status: str
+) -> None:
+    """The server died with the permit in this state; a pending one is not damage."""
+    with observed_recovery_passes() as passes, capture_logs() as logs:
+        before = make_app(settings)
+        async with serving(before, passes), AsyncExitStack() as stack:
+            await ensure_owner(before)
+            run = await seed_admitted_run(before, await signed_in_client(before, stack), admitted_as)
+        store = make_url(settings.get_session_db_url()).database
+        assert store is not None
+        with sqlite3.connect(store) as connection:
+            stored = connection.execute("SELECT start_state FROM run_start_permits WHERE run_id = ?", (run.run_id,)).fetchone()
+        assert stored == (permit,)
+        passes.coordinator = None
+        app = make_app(settings)
+        async with serving(app, passes):
+            assert await wait_until_closed(app, run.run_id) == status
+            assert damage_reports(logs) == []
 
 
 async def _seed_before_the_start(settings: WebSettings, *ended_as: Any) -> list[SeededRun]:

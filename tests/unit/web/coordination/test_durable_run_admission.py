@@ -83,6 +83,54 @@ def test_pre_restore_assessment_records_refusal_preserving_issued_history(engine
         assert conn.execute(select(func.count()).select_from(run_events_table)).scalar_one() == 1
 
 
+def _permit_in_state(engine, state):
+    """An admitted run whose permit production code brought to ``state``."""
+    authority, context, run, _ = _admission(engine)
+    if state in {"issued", "cancelled after issue"}:
+        authority.mutate(context, lambda tx: tx.runs.issue_start_permit(run_id=run.id, policy=NO_QUOTA_POLICY))
+    if state in {"cancelled before issue", "cancelled after issue"}:
+        RepositoryRunCancellationAuthority(engine).request(run.id, session_id=run.session_id, user_id="alice", auth_provider_type="local")
+    if state == "refused":
+        with engine.begin() as conn:
+            conn.execute(update(identities_table).where(identities_table.c.identity_id == "alice").values(access_state="disabled"))
+        authority.mutate(context, lambda tx: tx.runs.assess_start_admission(run_id=run.id, policy=NO_QUOTA_POLICY))
+    return authority, context, run
+
+
+@pytest.mark.parametrize("state", ["pending", "issued", "cancelled before issue", "cancelled after issue", "refused"])
+def test_recovery_reads_every_permit_state_that_production_leaves(engine, state):
+    authority, context, run = _permit_in_state(engine, state)
+    with engine.connect() as conn:
+        before = conn.execute(select(run_start_permits_table)).one()
+    authority.mutate(context, lambda tx: tx.runs.verify_start_permit_for_recovery(run_id=run.id))
+    with engine.connect() as conn:
+        assert conn.execute(select(run_start_permits_table)).one() == before
+
+
+@pytest.mark.parametrize(
+    ("state", "damage", "message"),
+    [
+        ("pending", "no row", "has no start permit"),
+        ("pending", "cancelled run", "was not settled by cancellation authority"),
+        ("issued", "subject hash", "subject hash mismatch"),
+        ("refused", "decision hash", "evidence hash mismatch"),
+    ],
+)
+def test_recovery_refuses_a_permit_that_production_never_leaves(engine, state, damage, message):
+    authority, context, run = _permit_in_state(engine, state)
+    with engine.begin() as conn:
+        if damage == "no row":
+            conn.execute(run_start_permits_table.delete())
+        elif damage == "cancelled run":
+            conn.execute(update(runs_table).values(cancel_requested_at=datetime.now(UTC)))
+        elif damage == "subject hash":
+            conn.execute(update(run_start_permits_table).values(permit_subject_hash="0" * 64))
+        else:
+            conn.execute(update(run_start_permits_table).values(admission_decision_hash="0" * 64))
+    with pytest.raises(AuditIntegrityError, match=message):
+        authority.mutate(context, lambda tx: tx.runs.verify_start_permit_for_recovery(run_id=run.id))
+
+
 def _admission(engine):
     with engine.begin() as conn:
         ensure_test_identity(conn, identity_id="alice")

@@ -5583,14 +5583,14 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         connection_escape=False,
     ),
     # Discovery locks each candidate's session and reads its rows; the second
-    # look reads one run's row without a lock. Neither writes: claiming a run
-    # takes a fresh EXECUTE lease.
+    # look reads one run's row and its start permit without a lock. None of
+    # them writes: claiming a run takes a fresh EXECUTE lease.
     WriterIdentity(
         path="src/elspeth/web/coordination/run_recovery_authority.py",
         symbol="RepositoryGlobalRunRecoveryAuthority.list_recoverable_run_records",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="8fce44f0615f40ff",
+        fingerprint="84518f8bd1a1dab5",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -5601,6 +5601,16 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         table="<sessions-write-connection>",
         operation="write_connection",
         fingerprint="1755d9120a356216",
+        ordinal=1,
+        authority=None,
+        connection_escape=False,
+    ),
+    WriterIdentity(
+        path="src/elspeth/web/coordination/run_recovery_authority.py",
+        symbol="RepositoryGlobalRunRecoveryAuthority.verify_recoverable_start_permit",
+        table="<sessions-write-connection>",
+        operation="write_connection",
+        fingerprint="ff44a02955964c22",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -14446,6 +14456,10 @@ def test_global_run_recovery_writer_is_exact_contained_and_replaces_direct_servi
         (
             "RepositoryGlobalRunRecoveryAuthority.read_recoverable_run_record",
             "select(runs_table)\n                    .join(sessions_table, sessions_table.c.id == runs_table.c.session_id)",
+        ),
+        (
+            "RepositoryGlobalRunRecoveryAuthority.verify_recoverable_start_permit",
+            "select(run_start_permits_table).where(run_start_permits_table.c.run_id == str(run.id))",
         ),
     ],
 )

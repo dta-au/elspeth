@@ -8339,6 +8339,9 @@ class SessionServiceImpl:
             await self._run_sync(RepositoryGlobalRunRecoveryAuthority(self._engine).read_recoverable_run_record, run_id),
         )
 
+    async def verify_recoverable_start_permit(self, run: RunRecord) -> None:
+        await self._run_sync(RepositoryGlobalRunRecoveryAuthority(self._engine).verify_recoverable_start_permit, run)
+
     async def get_run_execution_input(self, run_id: UUID) -> RunExecutionInput | None:
         from elspeth.web.execution.envelope import RunExecutionInput
 

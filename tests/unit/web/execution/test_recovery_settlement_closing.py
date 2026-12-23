@@ -46,6 +46,7 @@ from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
 from tests.helpers.session_fences import seed_live_operation_context
+from tests.helpers.start_permits import store_issued_permit
 from tests.unit.web.blobs.test_service import _seed_active_run
 from tests.unit.web.blobs.test_service_fencing import _insert_session
 from tests.unit.web.execution.test_run_accounting_schemas import _fanout_accounting
@@ -104,6 +105,8 @@ def world_factory(tmp_path: Path) -> Iterator[Callable[..., Awaitable[_World]]]:
         session_id = _insert_session(engine)
         compose = seed_live_operation_context(engine, session_id, operation_kind=SessionOperationKind.COMPOSE)
         run_id = UUID(await _seed_active_run(engine, session_id, session_operation_context=compose, status=status, source=_SOURCE))
+        with engine.begin() as conn:
+            store_issued_permit(conn, str(run_id))
         if status == "running":
             # A started run's saga, as the worker leaves it.
             with engine.begin() as conn:
