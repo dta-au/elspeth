@@ -927,8 +927,6 @@ files:
   src/elspeth/web/composer/visible_tool_event.py:
     Mapping[str, Any]: 5
     dict[str, Any]: 3
-  src/elspeth/web/composer/yaml_generator.py:
-    dict[str, Any]: 20
   src/elspeth/web/composer/yaml_importer.py:
     Mapping[str, Any]: 3
     boundary: 5
@@ -1068,6 +1066,6 @@ totals:
   Mapping[str, object]: 321
   MutableMapping[str, Any]: 9
   boundary: 67
-  dict[str, Any]: 886
+  dict[str, Any]: 866
   dict[str, object]: 386
-  soft: 2333
+  soft: 2313

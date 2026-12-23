@@ -716,13 +716,6 @@ allowed_dict_patterns:
   # (elspeth-b0fe0ec050) and the web/execution preflight surface settles.
   - "src/elspeth/web/execution/preflight.py:_rewrite_component_path_options:component"
 
-  # YAML generator — strips web-specific metadata from plugin options dicts
-  # Options are dynamic (vary by plugin) so dict[str, Any] is the correct type
-  - "src/elspeth/web/composer/yaml_generator.py:_strip_web_metadata:options"
-  - "src/elspeth/web/composer/yaml_generator.py:_strip_web_metadata:return"
-  - "src/elspeth/web/composer/yaml_generator.py:_strip_profile_lowering_provenance:options"
-  - "src/elspeth/web/composer/yaml_generator.py:_strip_profile_lowering_provenance:return"
-
   # Redaction — shared traversal iterator (§4.2.5)
   # The value_provider closure receives the model's serialised root dict.
   # The schema (BaseModel) is the typed contract; the dict is the run-time
@@ -964,8 +957,6 @@ allowed_dict_patterns:
   # web source in the checker bugfix.
   - "src/elspeth/web/interpretation_state.py:refine_prompt_shield_warnings_for_availability:return (list)"
   - "src/elspeth/web/composer/audit.py:_public_llm_call_audit_payload:return"
-  - "src/elspeth/web/composer/yaml_generator.py:_has_blob_binding:options"
-  - "src/elspeth/web/composer/yaml_generator.py:_has_bind_source_mode:options"
   - "src/elspeth/web/composer/discovery_cache.py:make_cache_key:arguments"
   - "src/elspeth/web/catalog/service.py:CatalogServiceImpl._secret_requirements:schema"
   - "src/elspeth/web/catalog/schema_parse.py:required_secret_fields_from_json_schema:schema"
