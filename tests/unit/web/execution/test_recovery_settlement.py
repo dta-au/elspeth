@@ -6,6 +6,8 @@ import pytest
 
 from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.enums import RunStatus
+from elspeth.contracts.payload_identity import PayloadLedgerError
+from elspeth.core.payload_ledger.files import MissingPayloadError
 from elspeth.web.coordination.contracts import RecoveryRequiredReason
 from elspeth.web.execution.envelope import EnvelopeRecoveryReason
 from elspeth.web.execution.recovery import RecoveryObservation, should_settle_mid_read
@@ -24,6 +26,7 @@ from elspeth.web.execution.settlement import (
     RUNTIME_CHANGED,
     SECRET_CHANGED,
     SETTINGS_CHANGED,
+    WAITS_FOR_ITS_REPAIR,
     RecoverySettlement,
     RecoverySettlementKind,
     RecoveryWait,
@@ -277,3 +280,27 @@ def test_engine_refusal_causes_do_not_claim_an_update(cause: ResumeRefusalCause)
         "would now run; run it again."
     )
     assert selected.reason is RecoveryRequiredReason.COMPATIBILITY_MISMATCH
+
+
+def _all_below(error: type[Exception]) -> set[type[Exception]]:
+    return {error}.union(*(_all_below(below) for below in error.__subclasses__()))
+
+
+def test_only_a_busy_an_unanswering_and_an_unusable_payload_store_wait_for_their_repair() -> None:
+    """Every other refusal of the ledger, content that is gone and a refusal added later use up the run's continuations."""
+    waits = {error.__name__ for error in _all_below(PayloadLedgerError) if issubclass(error, WAITS_FOR_ITS_REPAIR)}
+    assert waits == {
+        "PayloadBindingError",
+        "PayloadCommitUnknown",
+        "PayloadContentionError",
+        "PayloadDeadlineError",
+        "PayloadFrozenError",
+        "PayloadIdentityCorruptError",
+        "PayloadProvisioningError",
+        "PayloadRegistrationRace",
+        "PayloadRootPopulatedError",
+        "PayloadRootUnreadableError",
+        "PayloadUnavailableError",
+        "PayloadUnderRemovalError",
+    }
+    assert not issubclass(MissingPayloadError, WAITS_FOR_ITS_REPAIR)

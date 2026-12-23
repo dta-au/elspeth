@@ -61,7 +61,6 @@ from elspeth.contracts.errors import (
     IncompleteSourceResumeError,
     RunMembershipLostError,
     RunWorkerEvictedError,
-    WriteLockHeldError,
 )
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json_loads, stable_hash
@@ -234,7 +233,7 @@ from elspeth.web.execution.secret_guard import (
     evaluate_execution_secret_guard,
 )
 from elspeth.web.execution.secret_sites import admit_frozen_secret_sites
-from elspeth.web.execution.settlement import select_recovery_settlement, stored_recovery_settlement
+from elspeth.web.execution.settlement import WAITS_FOR_ITS_REPAIR, select_recovery_settlement, stored_recovery_settlement
 from elspeth.web.execution.validation_memo import BlobReadLog, BlobReads, ValidationMemoKey, ValidationResultMemo
 from elspeth.web.execution_lease_cleanup import ExecutionAcquisitionObligation, ExecutionLeaseReleaseRegistry
 from elspeth.web.interpretation_state import (
@@ -6000,10 +5999,7 @@ class ExecutionServiceImpl:
                 # is damaged, waits for the repair: it does not use up its
                 # continuations. Only hand-overs that never moved the engine
                 # seat are counted, so this needs no look at how far this one came.
-                if (
-                    isinstance(exc, (AuditIntegrityError, PayloadLedgerError, WriteLockHeldError))
-                    and self._takeover_got_no_answer is not None
-                ):
+                if isinstance(exc, WAITS_FOR_ITS_REPAIR) and self._takeover_got_no_answer is not None:
                     # Before the lease is released, so before a pass can take the run again.
                     self._loop.call_soon_threadsafe(self._takeover_got_no_answer, run_id)
                 if exc_is_signal or exc is diagnosed_failure:

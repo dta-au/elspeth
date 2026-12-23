@@ -26,11 +26,14 @@ import structlog
 from sqlalchemy import select
 
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, mint_worker_id
+from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.payload_identity import PayloadBinding
 from elspeth.core import rate_limit
 from elspeth.core.checkpoint import CheckpointManager
 from elspeth.core.landscape import database as landscape_database
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.payload_ledger.activation import ActivationTarget
+from elspeth.core.payload_ledger.files import MissingPayloadError, MissKind, PayloadObservation
 from elspeth.web import app as app_module
 from elspeth.web.async_workers import AsyncWorkerAdmissionTimeoutError
 from elspeth.web.execution import recovery
@@ -415,7 +418,7 @@ async def test_a_completed_run_whose_last_event_finds_no_free_worker_is_shown_co
 class _SetupThatFails:
     """The rate-limit registry a worker opens in its setup, on a state directory that refuses it ``times`` times."""
 
-    def __init__(self, monkeypatch: pytest.MonkeyPatch, *, times: int | None) -> None:
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *, times: int | None, error: Exception | None = None) -> None:
         self.attempts = 0
         self.entered = threading.Event()
         self.go_on = threading.Event()
@@ -428,7 +431,7 @@ class _SetupThatFails:
             self.entered.set()
             assert self.go_on.wait(60)
             self.go_on.clear()
-            raise OSError(28, "No space left on device")
+            raise OSError(28, "No space left on device") if error is None else error
 
         monkeypatch.setattr(rate_limit, "RateLimitRegistry", open_registry)
 
@@ -440,6 +443,22 @@ class _SetupThatFails:
         self.go_on.set()
         await run.until(run.thread_has_left_the_run)
         await run.until(lambda: not _lease_is_held(run))
+
+
+def _content_that_is_gone() -> MissingPayloadError:
+    binding = PayloadBinding(store_id="store", namespace="parent", root_id="root", root=Path("payloads"))
+    return MissingPayloadError(
+        PayloadObservation(
+            binding=binding,
+            sha256="0" * 64,
+            incarnation=1,
+            byte_receipt="receipt",
+            attempt_id="attempt",
+            temp_id=None,
+            quarantine_ids=(),
+            kind=MissKind.MISSING,
+        )
+    )
 
 
 def _lease_is_held(run: _HeldRun) -> bool:
@@ -467,15 +486,17 @@ async def test_a_cancel_stored_for_a_run_whose_server_died_ends_it_before_any_se
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("payload_is_gone", [False, True])
 @_bounded
 async def test_a_continuation_whose_setup_always_fails_is_settled_once_after_the_limit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, payload_is_gone: bool
 ) -> None:
     """Setup takes no engine seat, so only the pass's own count can end this; both records then say the same."""
     async with _started_run_whose_input_is_read(tmp_path, monkeypatch) as run:
         requests = await _leave_the_run_to_driven_passes(run, monkeypatch)
-        setup = _SetupThatFails(monkeypatch, times=None)
         coordinator = _coordinator(run)
+        monkeypatch.setattr(run.app.state.execution_service, "_takeover_got_no_answer", coordinator.takeover_got_no_answer)
+        setup = _SetupThatFails(monkeypatch, times=None, error=_content_that_is_gone() if payload_is_gone else None)
 
         seen: list[tuple[str | None, str]] = []
         for _ in range(_PASSES):
@@ -610,7 +631,7 @@ async def test_a_cancel_of_a_run_that_no_worker_holds_is_carried_out_without_wai
         assert len(requests) == asked, "a cancel of an ended run asks for no pass"
 
 
-def _continuations_cut_off(run: _HeldRun, monkeypatch: pytest.MonkeyPatch, *, times: int | None) -> list[str]:
+def _continuations_cut_off(run: _HeldRun, monkeypatch: pytest.MonkeyPatch, *, times: int | None, error: Exception) -> list[str]:
     """Continuations that take the engine seat and end with no outcome recorded; after ``times`` of them the real one."""
     resumed: list[str] = []
     real_resume = service_module.Orchestrator.resume
@@ -630,28 +651,43 @@ def _continuations_cut_off(run: _HeldRun, monkeypatch: pytest.MonkeyPatch, *, ti
         )
         coordination.release_seat(token=token)
         resumed.append(run_id)
-        raise RuntimeError("cut off before any outcome was recorded")
+        raise error
 
     monkeypatch.setattr(service_module.Orchestrator, "resume", resume)
     return resumed
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("advances", [False, True], ids=["repeats the same work", "got one row further"])
+@pytest.mark.parametrize(
+    "each_time", ["repeats the same work", "meets damage in the engine", "takes its server down", "got one row further"]
+)
 @_bounded
 async def test_only_a_run_that_does_not_advance_ends_at_the_ceiling(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, advances: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, each_time: str
 ) -> None:
-    """Each of these continuations takes the seat, so the epoch reaches the ceiling either way."""
+    """Each of these continuations takes the seat, so the epoch reaches the ceiling either way.
+
+    The epoch is in the audit record: neither damage, which the pass's own
+    count leaves out, nor a new server, whose count is empty, starts it again.
+    """
+    advances = each_time == "got one row further"
+    error = (
+        AuditIntegrityError("damage")
+        if each_time == "meets damage in the engine"
+        else RuntimeError("cut off before any outcome was recorded")
+    )
     ceiling = 4
     monkeypatch.setattr(recovery, "RESUME_LEADER_EPOCH_CEILING", ceiling)
     async with _started_run_whose_input_is_read(tmp_path, monkeypatch) as run:
         requests = await _leave_the_run_to_driven_passes(run, monkeypatch)
         # The rows the first worker processed are the run's only advance: inside the last four leaderships, or before them.
         _date_the_first_leadership(run, seconds=-60 if advances else 60)
-        resumed = _continuations_cut_off(run, monkeypatch, times=ceiling - 1 if advances else None)
+        resumed = _continuations_cut_off(run, monkeypatch, times=ceiling - 1 if advances else None, error=error)
         coordinator = _coordinator(run)
         for _ in range(_PASSES):
+            if each_time == "takes its server down":
+                coordinator = _coordinator(run)
+            monkeypatch.setattr(run.app.state.execution_service, "_takeover_got_no_answer", coordinator.takeover_got_no_answer)
             await coordinator.recover()
             await run.until(run.thread_has_left_the_run)
             await run.until(lambda: not _lease_is_held(run))

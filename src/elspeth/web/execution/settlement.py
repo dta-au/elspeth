@@ -9,8 +9,42 @@ from types import MappingProxyType
 from typing import Literal
 
 from elspeth.contracts.checkpoint import ResumeRefusalCause
+from elspeth.contracts.errors import AuditIntegrityError, WriteLockHeldError
+from elspeth.contracts.payload_identity import PayloadUnderRemovalError
+from elspeth.core.payload_ledger.arbitration import PayloadContentionError, PayloadDeadlineError
+from elspeth.core.payload_ledger.binding import PayloadBindingError, PayloadIdentityCorruptError
+from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
+from elspeth.core.payload_ledger.files import PayloadUnavailableError
+from elspeth.core.payload_ledger.inline import PayloadRegistrationRace
+from elspeth.core.payload_ledger.protection import PayloadFrozenError
+from elspeth.core.payload_ledger.provisioning import PayloadProvisioningError, PayloadRootPopulatedError, PayloadRootUnreadableError
 from elspeth.web.coordination.contracts import RecoveryRequiredReason
 from elspeth.web.execution.envelope import EnvelopeRecoveryReason
+
+# What a continuation can meet that a person or a little time puts right. It
+# does not use up the run's continuations, however long it lasts. Content that
+# is truly gone (``MissingPayloadError``) is not here, and neither is any other
+# refusal of the payload ledger: those are counted, so that the run ends.
+WAITS_FOR_ITS_REPAIR: tuple[type[Exception], ...] = (
+    # The run's own record is damaged, or the audit store's write lock is held.
+    AuditIntegrityError,
+    WriteLockHeldError,
+    # The payload folder is away, cannot be used, or is not the one of this audit store.
+    PayloadBindingError,
+    PayloadIdentityCorruptError,
+    PayloadProvisioningError,
+    PayloadRootPopulatedError,
+    PayloadRootUnreadableError,
+    # The payload store is busy: a lock, or a removal that is under way.
+    PayloadContentionError,
+    PayloadDeadlineError,
+    PayloadFrozenError,
+    PayloadRegistrationRace,
+    PayloadUnderRemovalError,
+    # The payload store gave no answer.
+    PayloadCommitUnknown,
+    PayloadUnavailableError,
+)
 
 
 class RecoveryDeferralCause(StrEnum):
