@@ -15,7 +15,7 @@ import structlog
 from sqlalchemy.exc import OperationalError
 
 from elspeth.web import async_workers
-from elspeth.web.app import _periodic_orphan_cleanup
+from elspeth.web.app import _ORPHAN_CLEANUP_ESCALATE_AT_FAILURES, _periodic_orphan_cleanup
 from elspeth.web.application_finalizers import ApplicationFinalizerOwner
 from elspeth.web.coordination import membership_lifecycle
 from elspeth.web.coordination.membership_authority import RepositoryWebInstanceMembershipAuthority
@@ -119,18 +119,14 @@ async def test_sweep_retries_preacquire_refusal(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.timing_sensitive
-async def test_sweep_escalates_at_refusal_cap(tmp_path: Path) -> None:
+async def test_sweep_outlives_any_number_of_refusals(tmp_path: Path) -> None:
+    """Refusals are real: each waits its whole time for a worker. More of them than the one from which the log escalates."""
     sessions = _sessions(tmp_path)
     calls = 0
-    fifth_entered = asyncio.Event()
-    fifth_allowed = asyncio.Event()
 
     async def recover() -> None:
         nonlocal calls
         calls += 1
-        if calls == 5:
-            fifth_entered.set()
-            await fifth_allowed.wait()
         await sessions.list_recoverable_run_records()
 
     hold = _PoolHold()
@@ -138,14 +134,9 @@ async def test_sweep_escalates_at_refusal_cap(tmp_path: Path) -> None:
     try:
         await hold.hold()
         sweep = task = _sweep(sessions, recover)
-        assert await _eventually(lambda: fifth_entered.is_set() or sweep.done(), seconds=9)
-        assert calls == 5 and not sweep.done(), "four refusals must leave the sweep active"
-        fifth_allowed.set()
-        with pytest.raises(async_workers.AsyncWorkerAdmissionTimeoutError):
-            await asyncio.wait_for(sweep, timeout=3)
-        assert calls == 5
+        assert await _eventually(lambda: calls == _ORPHAN_CLEANUP_ESCALATE_AT_FAILURES + 2 or sweep.done(), seconds=20)
+        assert not sweep.done(), "a refused pass decides nothing and ends nobody"
     finally:
-        fifth_allowed.set()
         try:
             await hold.free()
         finally:
@@ -154,7 +145,7 @@ async def test_sweep_escalates_at_refusal_cap(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_archive_refusal_ends_sweep_on_fifth_attempt() -> None:
+async def test_archive_refusals_never_end_the_sweep_and_never_hold_up_recovery() -> None:
     attempts = 0
     recovered = 0
 
@@ -166,22 +157,19 @@ async def test_archive_refusal_ends_sweep_on_fifth_attempt() -> None:
     async def recover() -> None:
         nonlocal recovered
         recovered += 1
+        assert recovered == attempts
 
-    sessions = SimpleNamespace(reconcile_consumed_archives=reconcile_consumed_archives)
-    task = _sweep(sessions, recover)
+    task = _sweep(SimpleNamespace(reconcile_consumed_archives=reconcile_consumed_archives), recover)
     try:
-        with pytest.raises(async_workers.AsyncWorkerAdmissionTimeoutError):
-            await asyncio.wait_for(task, timeout=2)
-        assert attempts == 5
-        assert recovered == 4
+        assert await _eventually(lambda: recovered > 2 * _ORPHAN_CLEANUP_ESCALATE_AT_FAILURES or task.done(), seconds=5)
+        assert not task.done()
     finally:
-        if not task.done():
-            await _stop(task)
+        await _stop(task)
 
 
 @pytest.mark.asyncio
 @pytest.mark.timing_sensitive
-async def test_sweep_counts_only_all_refusal_exception_groups(tmp_path: Path) -> None:
+async def test_sweep_outlives_a_group_of_refusals_only(tmp_path: Path) -> None:
     sessions = _sessions(tmp_path)
     hold = _PoolHold()
     try:
@@ -195,27 +183,17 @@ async def test_sweep_counts_only_all_refusal_exception_groups(tmp_path: Path) ->
     finally:
         await hold.free()
     calls = 0
-    fifth_entered = asyncio.Event()
-    fifth_allowed = asyncio.Event()
 
     async def recover() -> None:
         nonlocal calls
         calls += 1
-        if calls == 5:
-            fifth_entered.set()
-            await fifth_allowed.wait()
         raise ExceptionGroup("admission refused", refusals)
 
     task = _sweep(sessions, recover)
     try:
-        assert await _eventually(lambda: fifth_entered.is_set() or task.done(), seconds=5)
-        assert calls == 5 and not task.done(), "four refusal groups must leave the sweep active"
-        fifth_allowed.set()
-        with pytest.raises(ExceptionGroup):
-            await asyncio.wait_for(task, timeout=2)
-        assert calls == 5
+        assert await _eventually(lambda: calls > _ORPHAN_CLEANUP_ESCALATE_AT_FAILURES or task.done(), seconds=5)
+        assert not task.done(), "a group of refusals decides nothing and ends nobody"
     finally:
-        fifth_allowed.set()
         await _stop(task)
 
 

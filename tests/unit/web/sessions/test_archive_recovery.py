@@ -181,7 +181,9 @@ async def test_half_present_authority_aborts_cleanup_without_touching_bytes(depl
     with sessions._engine.begin() as conn:
         conn.execute(delete(session_operation_fences_table).where(session_operation_fences_table.c.session_id == str(session_id)))
     with pytest.raises(AuditIntegrityError, match="half-present"):
-        await sessions.reconcile_consumed_archives()
+        sessions.session_operation_authority.archive_cleanup_is_consumed(session_id)
+    assert await sessions.reconcile_consumed_archives() == 0
+    assert sessions._archive_leftovers_kept == {session_id: "AuditIntegrityError"}
     assert next(canonical.glob(f"{blob_id}_*")).read_bytes() == b"x\n1\n"
     assert quarantine.archive_quarantine_paths(data_dir, identity).in_place.is_file()
 
@@ -204,7 +206,9 @@ async def test_consumed_scanner_rejects_unexpected_control_before_deleting_bytes
     (paths.operation_dir / "unexpected.control").write_bytes(b"preserve")
     monkeypatch.setattr(service_module, "purge_archive_quarantine", real_purge)
     with pytest.raises(quarantine.ArchiveQuarantineIntegrityError, match="invalid entry set"):
-        await sessions.reconcile_consumed_archives()
+        quarantine.list_archive_quarantine_manifests(data_dir, session_id)
+    assert await sessions.reconcile_consumed_archives() == 0
+    assert sessions._archive_leftovers_kept == {session_id: "ArchiveQuarantineIntegrityError"}
     assert next((data_dir / "blobs" / str(session_id)).glob(f"{blob_id}_*")).read_bytes() == b"x\n1\n"
     assert paths.manifest.is_file()
     assert paths.in_place.is_file()

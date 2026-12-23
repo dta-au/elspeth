@@ -174,9 +174,10 @@ from elspeth.web.sessions._persist_payload import (
     StatePayload,
 )
 from elspeth.web.sessions.archive_quarantine import (
+    ArchiveQuarantineError,
     ArchiveQuarantineIdentity,
+    archive_quarantine_entries,
     archive_quarantine_operation_ids,
-    archive_quarantine_session_ids,
     canonical_archive_present,
     list_archive_quarantine_manifests,
     prepare_archive_quarantine,
@@ -846,6 +847,10 @@ class SessionServiceImpl:
             raise ValueError("profile-aware session validation requires the authoritative catalog")
         self._engine = engine
         self._data_dir = data_dir
+        # What the last cleanup of deleted sessions' files could not clear, by
+        # session with the type of the failure, and how many entries it did not know.
+        self._archive_leftovers_kept: dict[UUID, str] = {}
+        self._archive_entries_unknown = 0
         self._telemetry = telemetry
         self._log = log
         self._plugin_snapshot_factory = plugin_snapshot_factory
@@ -2726,31 +2731,66 @@ class SessionServiceImpl:
         Startup and periodic callers use the same path. Custody drains late
         blob writers and serializes replica cleanup; the DB proof releases its
         transaction before any blocking filesystem work begins.
+
+        A session whose leftover is damaged or cannot be cleared keeps it, and
+        the others go on; it is reported once per cause and once when it is
+        settled. A folder that cannot be listed at all, and a sessions store
+        that fails, are nobody's leftover and end the pass.
         """
         if self._data_dir is None:
             return 0
         data_dir = self._data_dir
+        kept_before = self._archive_leftovers_kept
 
-        def _sync() -> int:
+        def _sync() -> tuple[int, dict[UUID, str], int]:
             retired = 0
-            for session_id in archive_quarantine_session_ids(data_dir):
-                with try_blob_custody_session_lock(self._engine, str(session_id)) as acquired:
-                    if not acquired:
-                        continue
-                    if not self._session_operation_authority.archive_cleanup_is_consumed(session_id):
-                        continue
-                    # Validate all obligations before deleting any one of them.
-                    list_archive_quarantine_manifests(data_dir, session_id)
-                    # A discovery snapshot may precede a peer's retirement.
-                    # Re-list under custody, never act on that stale snapshot.
-                    for identity in archive_quarantine_operation_ids(data_dir, session_id):
-                        canonical = data_dir / "blobs" / str(session_id)
-                        purge_archive_quarantine(data_dir, identity, canonical)
-                        retire_archive_quarantine(data_dir, identity)
-                        retired += 1
-            return retired
+            kept: dict[UUID, str] = {}
+            entries = archive_quarantine_entries(data_dir)
+            for session_id in entries.session_ids:
+                try:
+                    with try_blob_custody_session_lock(self._engine, str(session_id)) as acquired:
+                        if not acquired:
+                            # Not looked at, so what was known of it stands.
+                            if session_id in kept_before:
+                                kept[session_id] = kept_before[session_id]
+                            continue
+                        if not self._session_operation_authority.archive_cleanup_is_consumed(session_id):
+                            continue
+                        # Validate all obligations before deleting any one of them.
+                        list_archive_quarantine_manifests(data_dir, session_id)
+                        # A discovery snapshot may precede a peer's retirement.
+                        # Re-list under custody, never act on that stale snapshot.
+                        for identity in archive_quarantine_operation_ids(data_dir, session_id):
+                            canonical = data_dir / "blobs" / str(session_id)
+                            purge_archive_quarantine(data_dir, identity, canonical)
+                            retire_archive_quarantine(data_dir, identity)
+                            retired += 1
+                except (ArchiveQuarantineError, AuditIntegrityError, OSError) as failure:
+                    kept[session_id] = type(failure).__name__
+            return retired, kept, entries.unknown
 
-        return cast(int, await self._run_sync(_sync))
+        retired, kept, unknown = cast("tuple[int, dict[UUID, str], int]", await self._run_sync(_sync))
+        self._report_archive_leftovers(kept, unknown)
+        return retired
+
+    def _report_archive_leftovers(self, kept: dict[UUID, str], unknown: int) -> None:
+        """Say what changed since the last cleanup; never a path, a file's name or an error's text."""
+        before, self._archive_leftovers_kept = self._archive_leftovers_kept, kept
+        for session_id, error_type in kept.items():
+            if session_id not in before or before[session_id] != error_type:
+                self._log.error(
+                    "session_archive_leftover_kept",
+                    session_id=str(session_id),
+                    error_type=error_type,
+                    leftovers_kept=len(kept),
+                    operator_action="repair the file store or the deletion record of this session; each pass tries again",
+                )
+        for session_id in before:
+            if session_id not in kept:
+                self._log.info("session_archive_leftover_settled", session_id=str(session_id), leftovers_kept=len(kept))
+        unknown_before, self._archive_entries_unknown = self._archive_entries_unknown, unknown
+        if unknown != unknown_before:
+            self._log.warning("session_archive_folder_unknown_entries", entries=unknown)
 
     async def archive_session(self, session_id: UUID) -> None:
         """Archive through one exact DB fence and durable filesystem obligation."""

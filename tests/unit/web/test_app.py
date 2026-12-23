@@ -83,6 +83,7 @@ from elspeth.web.readiness import (
     ReadinessReport,
     readiness_report,
 )
+from elspeth.web.sessions.archive_quarantine import ArchiveQuarantineIntegrityError
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import identity_roles_table, runs_table
 from elspeth.web.sessions.protocol import (
@@ -3336,11 +3337,19 @@ class TestPeriodicOrphanCleanup:
     """Tests for _periodic_orphan_cleanup background task."""
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("store_error", [OSError(5, "private archive path", "/private/archive"), OSError(116, "private archive path")])
-    async def test_archive_store_that_does_not_answer_never_ends_the_task(self, monkeypatch, store_error: OSError) -> None:
-        """Runs are looked at in each pass, the cleanup is tried again, and one line marks each end of the wait."""
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            pytest.param(OSError(5, "private archive path", "/private/archive"), id="no_answer"),
+            pytest.param(OSError(116, "private archive path"), id="stale_handle"),
+            pytest.param(ArchiveQuarantineIntegrityError("data directory is missing"), id="folder_absent"),
+            pytest.param(AsyncWorkerAdmissionTimeoutError("private: no worker was free"), id="no_worker_free"),
+        ],
+    )
+    async def test_archive_cleanup_that_cannot_look_never_ends_the_task(self, monkeypatch, failure: Exception) -> None:
+        """Runs are looked at in each pass, the cleanup is tried again, and each failed pass says how many came before it."""
         sessions = _RecordingSessionService()
-        away = app_module._ORPHAN_CLEANUP_MAX_CONSECUTIVE_FAILURES * 2 + 1
+        away = 6
         attempts = 0
         both_waits_over = asyncio.Event()
 
@@ -3349,9 +3358,10 @@ class TestPeriodicOrphanCleanup:
             attempts += 1
             if attempts > 2 * (away + 1):
                 both_waits_over.set()
+                return 0
             # Two waits, each ended by one pass that reaches the store.
             if attempts % (away + 1) != 0:
-                raise store_error
+                raise failure
             return 0
 
         monkeypatch.setattr(sessions, "reconcile_consumed_archives", cleanup)
@@ -3372,43 +3382,12 @@ class TestPeriodicOrphanCleanup:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         assert len(sessions.cancel_all_orphaned_runs_calls) >= 2 * (away + 1)
-        assert [entry["event"] for entry in logs] == [
-            "periodic_archive_cleanup_waiting",
-            "periodic_archive_cleanup_resumed",
-            "periodic_archive_cleanup_waiting",
-            "periodic_archive_cleanup_resumed",
-            "periodic_archive_cleanup_waiting",
-        ]
+        one_wait = [("periodic_archive_cleanup_pending", count) for count in range(1, 5)]
+        one_wait += [("periodic_orphan_cleanup_escalating", 5), ("periodic_orphan_cleanup_escalating", 6)]
+        failed = [(entry["event"], entry["consecutive_failures"]) for entry in logs if "consecutive_failures" in entry]
+        assert failed == one_wait * 2
+        assert [entry["failed_passes"] for entry in logs if entry["event"] == "periodic_archive_cleanup_resumed"] == [away, away]
         assert "private" not in str(logs)
-
-    @pytest.mark.asyncio
-    async def test_archive_cleanup_refused_by_the_shared_pool_is_still_bounded(self, monkeypatch) -> None:
-        """Control: a refused admission is an ``OSError`` too, but no file store was asked."""
-        sessions = _RecordingSessionService()
-        calls = 0
-
-        async def refused() -> int:
-            nonlocal calls
-            calls += 1
-            raise AsyncWorkerAdmissionTimeoutError("no worker was free")
-
-        monkeypatch.setattr(sessions, "reconcile_consumed_archives", refused)
-        with capture_logs() as logs, pytest.raises(AsyncWorkerAdmissionTimeoutError):
-            await asyncio.wait_for(
-                _periodic_orphan_cleanup(
-                    sessions,
-                    _RecordingExecutionService(),
-                    build_sessions_telemetry(),
-                    session_engine=sqlite_engine(),
-                    interval_seconds=0,
-                    max_age_seconds=900,
-                ),
-                timeout=5,
-            )
-        assert calls == app_module._ORPHAN_CLEANUP_MAX_CONSECUTIVE_FAILURES
-        assert len(sessions.cancel_all_orphaned_runs_calls) == calls - 1
-        assert [entry["consecutive_failures"] for entry in logs] == list(range(1, calls))
-        assert {entry["event"] for entry in logs} == {"periodic_archive_cleanup_pending"}
 
     @pytest.mark.asyncio
     async def test_archive_startup_failure_precedes_inline_custody_and_membership(self, monkeypatch, tmp_path) -> None:
@@ -3735,75 +3714,49 @@ class TestPeriodicOrphanCleanup:
         ]
 
     @pytest.mark.asyncio
-    async def test_persistent_operational_error_escalates_after_bound(self) -> None:
-        """Contention absorption is bounded: after the consecutive-failure
-        bound the sweeper stops presuming transience and re-raises, so the
-        stored failure surfaces through the task-death route instead of being
-        logged every interval forever."""
+    async def test_a_session_store_without_an_answer_never_ends_the_task(self) -> None:
+        """Six passes without an answer, then one that gets through, twice: the count starts again, and an alert finds the fifth."""
+        away = 6
+        calls = 0
+        both_waits_over = asyncio.Event()
 
-        async def always_fail(**_: object) -> int:
-            raise busy_store()
-
-        session_service = _RecordingSessionService(cancel_side_effect=always_fail)
-        execution_service = _RecordingExecutionService()
-
-        with capture_logs() as cap_logs:
-            telemetry = build_sessions_telemetry()
-            task = asyncio.create_task(
-                _periodic_orphan_cleanup(
-                    session_service, execution_service, telemetry, session_engine=sqlite_engine(), interval_seconds=0, max_age_seconds=3600
-                )
-            )
-            with pytest.raises(OperationalError):
-                await asyncio.wait_for(task, timeout=5.0)
-
-        bound = app_module._ORPHAN_CLEANUP_MAX_CONSECUTIVE_FAILURES
-        assert len(session_service.cancel_all_orphaned_runs_calls) == bound
-
-        failure_events = [entry for entry in cap_logs if entry.get("event") == "periodic_orphan_cleanup_failed"]
-        escalation_events = [entry for entry in cap_logs if entry.get("event") == "periodic_orphan_cleanup_escalating"]
-        assert len(failure_events) == bound - 1
-        assert len(escalation_events) == 1
-        event = escalation_events[0]
-        assert event["exc_class"] == "OperationalError"
-        assert event["consecutive_failures"] == bound
-        # The redaction pattern holds on the escalation event too.
-        assert "db unavailable" not in str(event)
-        assert "SELECT * FROM runs" not in str(event)
-
-    @pytest.mark.asyncio
-    async def test_recovery_resets_the_escalation_counter(self) -> None:
-        """A successful sweep resets the consecutive-failure counter: only an
-        unbroken failure run escalates. Without the reset, the post-recovery
-        failure below would be failure number ``bound`` and kill the task, and
-        the second recovery would never be observed."""
-        bound = app_module._ORPHAN_CLEANUP_MAX_CONSECUTIVE_FAILURES
-        second_recovery = asyncio.Event()
-        call_count = {"n": 0}
-
-        async def fail_recover_fail_recover(**_: object) -> int:
-            call_count["n"] += 1
-            if call_count["n"] <= bound - 1 or call_count["n"] == bound + 1:
+        async def store(**_: object) -> int:
+            nonlocal calls
+            calls += 1
+            if calls > 2 * (away + 1):
+                both_waits_over.set()
+                return 0
+            if calls % (away + 1) != 0:
                 raise busy_store()
-            if call_count["n"] >= bound + 2:
-                second_recovery.set()
             return 0
 
-        session_service = _RecordingSessionService(cancel_side_effect=fail_recover_fail_recover)
-        execution_service = _RecordingExecutionService()
-
-        telemetry = build_sessions_telemetry()
-        task = asyncio.create_task(
-            _periodic_orphan_cleanup(
-                session_service, execution_service, telemetry, session_engine=sqlite_engine(), interval_seconds=0, max_age_seconds=3600
+        session_service = _RecordingSessionService(cancel_side_effect=store)
+        with capture_logs() as cap_logs:
+            task = asyncio.create_task(
+                _periodic_orphan_cleanup(
+                    session_service,
+                    _RecordingExecutionService(),
+                    build_sessions_telemetry(),
+                    session_engine=sqlite_engine(),
+                    interval_seconds=0,
+                    max_age_seconds=3600,
+                )
             )
-        )
-        try:
-            await asyncio.wait_for(second_recovery.wait(), timeout=5.0)
-        finally:
+            waiter = asyncio.create_task(both_waits_over.wait())
+            await asyncio.wait({task, waiter}, timeout=10, return_when=asyncio.FIRST_COMPLETED)
+            assert both_waits_over.is_set() and not task.done()
             task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+            await asyncio.gather(task, return_exceptions=True)
+
+        one_wait = [("periodic_orphan_cleanup_failed", count) for count in range(1, 5)]
+        one_wait += [("periodic_orphan_cleanup_escalating", 5), ("periodic_orphan_cleanup_escalating", 6)]
+        failed = [entry for entry in cap_logs if "consecutive_failures" in entry]
+        assert [(entry["event"], entry["consecutive_failures"]) for entry in failed] == one_wait * 2
+        assert {entry["exc_class"] for entry in failed} == {"OperationalError"}
+        assert [entry["failed_passes"] for entry in cap_logs if entry["event"] == "periodic_orphan_cleanup_resumed"] == [away, away]
+        # The redaction pattern holds on every one of them.
+        assert "db unavailable" not in str(cap_logs)
+        assert "SELECT * FROM runs" not in str(cap_logs)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

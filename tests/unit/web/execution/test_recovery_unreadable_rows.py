@@ -99,7 +99,7 @@ async def test_a_row_the_store_cannot_hand_out_sets_only_its_own_run_aside(
 ) -> None:
     """More passes than the periodic task has failures to spend: one alert, the other run is visited each time, the task lives."""
     stored.write(table, column, key, value)
-    passes = app_module._ORPHAN_CLEANUP_MAX_CONSECUTIVE_FAILURES + 2
+    passes = app_module._ORPHAN_CLEANUP_ESCALATE_AT_FAILURES + 2
     with capture_logs() as logs:
         returned, ended, ended_with = await _run_periodic_passes(
             monkeypatch, stored.coordinator, stored.sessions, stored.coordinator._execution, passes=passes
@@ -124,7 +124,7 @@ async def test_run_rows_without_a_valid_id_are_counted_once_and_hold_up_no_other
         raw.driver_connection.execute("PRAGMA foreign_keys = ON")
     finally:
         raw.close()
-    passes = app_module._ORPHAN_CLEANUP_MAX_CONSECUTIVE_FAILURES + 2
+    passes = app_module._ORPHAN_CLEANUP_ESCALATE_AT_FAILURES + 2
     with capture_logs() as logs:
         returned, ended, ended_with = await _run_periodic_passes(
             monkeypatch, stored.coordinator, stored.sessions, stored.coordinator._execution, passes=passes
@@ -188,7 +188,7 @@ async def test_a_full_store_met_by_a_write_leaves_the_run_and_the_pass_goes_on(s
 
     monkeypatch.setattr(stored.coordinator, "_recover_candidate", AsyncMock(spec=real_visit, side_effect=visit))
     with capture_logs() as logs:
-        for _pass in range(app_module._ORPHAN_CLEANUP_MAX_CONSECUTIVE_FAILURES + 2):
+        for _pass in range(app_module._ORPHAN_CLEANUP_ESCALATE_AT_FAILURES + 2):
             assert await stored.coordinator.recover() == frozenset()
         assert _reports(logs) == [("run_recovery_candidate_failed", str(stored.broken.id), "OperationalError")]
         full[0] = False

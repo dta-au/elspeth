@@ -66,7 +66,6 @@ from elspeth.plugins.transforms.llm.model_catalog import (
 )
 from elspeth.web.application_finalizers import ApplicationFinalizerOwner
 from elspeth.web.async_workers import (
-    WORKER_ADMISSION_REFUSED,
     AsyncWorkerAdmissionTimeoutError,
     configure_required_executor_recovery,
     required_generation_unavailable,
@@ -191,6 +190,7 @@ from elspeth.web.secrets.service import ScopedSecretResolver, WebSecretService
 from elspeth.web.secrets.user_store import RepositoryUserSecretAuthority, UserSecretStore
 from elspeth.web.secrets.wiring_policy import runtime_secret_wiring_policy
 from elspeth.web.session_operation_handlers import register_session_operation_exception_handlers
+from elspeth.web.sessions.archive_quarantine import ArchiveQuarantineError
 from elspeth.web.sessions.audit_story_service import AuditStoryIntegrityError, AuditStoryNotRecordedError
 from elspeth.web.sessions.composer_async_worker import ComposerAsyncWorker
 from elspeth.web.sessions.composer_operation_errors import project_composer_operation_error
@@ -467,14 +467,17 @@ async def _reconcile_pending_landscape_runs(
     )
 
 
-_ORPHAN_CLEANUP_MAX_CONSECUTIVE_FAILURES = 5
-"""Consecutive transient-failure bound for the periodic orphan sweeper.
+_ORPHAN_CLEANUP_ESCALATE_AT_FAILURES = 5
+"""From which failed pass in a row the periodic task reports ``periodic_orphan_cleanup_escalating``.
 
-One or two sweeps without an answer from the store are contention and retry cleanly;
-this many in a row means the fault is standing, so the sweeper stops
-presuming transience and re-raises — terminating the task so the stored
-failure surfaces at lifespan shutdown instead of being absorbed every
-interval forever."""
+Not a limit: a store that gives no answer ends nobody, and the next pass is the
+retry. The event tells an alert that the store has been away for several passes.
+"""
+
+
+def _failed_pass_event(first: str, failures_in_a_row: int) -> str:
+    """The event for one more failed pass: its own name at first, the one an alert looks for from then on."""
+    return first if failures_in_a_row < _ORPHAN_CLEANUP_ESCALATE_AT_FAILURES else "periodic_orphan_cleanup_escalating"
 
 
 # How long after an early recovery pass a run it could not decide is looked at
@@ -493,7 +496,7 @@ async def _early_recovery_passes_until(
     after that it waits for the periodic pass. The pass at start-up is
     followed by one more after the same time.
     A failure the periodic task would retry is logged and left to that task,
-    and does not count towards its limit; any other failure ends the task as
+    and is not counted as one of its failed passes; any other failure ends the task as
     it would in a periodic pass.
     """
     import structlog
@@ -545,7 +548,6 @@ async def _periodic_orphan_cleanup(
     slog = structlog.get_logger()
     consecutive_failures = 0
     archive_cleanup_failures = 0
-    archive_store_away = False
     while True:
         if recovery_coordinator is None or early_passes is None:
             await asyncio.sleep(interval_seconds)
@@ -555,38 +557,24 @@ async def _periodic_orphan_cleanup(
             )
         cancelled = 0
         live_run_ids: frozenset[str] = frozenset()
-        archive_cap_original: OSError | None = None
         try:
             try:
                 await session_service.reconcile_consumed_archives()
-            # A refused admission is an OSError, but no file was read: it is counted.
-            except WORKER_ADMISSION_REFUSED as cleanup_exc:
+            # The folder could not be listed, or no worker was free. The cleanup
+            # waits, however long that is, and the runs do not wait for it.
+            except (OSError, ArchiveQuarantineError) as cleanup_exc:
                 archive_cleanup_failures += 1
-                if archive_cleanup_failures >= _ORPHAN_CLEANUP_MAX_CONSECUTIVE_FAILURES:
-                    archive_cap_original = cleanup_exc
-                    raise
                 slog.error(
-                    "periodic_archive_cleanup_pending",
+                    _failed_pass_event("periodic_archive_cleanup_pending", archive_cleanup_failures),
                     exc_class=type(cleanup_exc).__name__,
-                    errno=cleanup_exc.errno,
+                    errno=cleanup_exc.errno if isinstance(cleanup_exc, OSError) else None,
                     consecutive_failures=archive_cleanup_failures,
+                    operator_action="restore the file store if it stays away; each pass tries the cleanup again",
                 )
-            # The file store failed. The cleanup waits for it, however long that
-            # is; the runs do not wait, and the whole wait is logged once.
-            except OSError as cleanup_exc:
-                if not archive_store_away:
-                    archive_store_away = True
-                    slog.warning(
-                        "periodic_archive_cleanup_waiting",
-                        exc_class=type(cleanup_exc).__name__,
-                        errno=cleanup_exc.errno,
-                        operator_action="restore the file store if it stays away; each pass tries the cleanup again",
-                    )
             else:
+                if archive_cleanup_failures:
+                    slog.info("periodic_archive_cleanup_resumed", failed_passes=archive_cleanup_failures)
                 archive_cleanup_failures = 0
-                if archive_store_away:
-                    archive_store_away = False
-                    slog.info("periodic_archive_cleanup_resumed")
             live_run_ids = execution_service.get_live_run_ids()
             if recovery_coordinator is not None:
                 await recovery_coordinator.recover()
@@ -608,20 +596,18 @@ async def _periodic_orphan_cleanup(
                     landscape_url,
                     create_tables=create_tables,
                 )
+            if consecutive_failures:
+                slog.info("periodic_orphan_cleanup_resumed", failed_passes=consecutive_failures)
             consecutive_failures = 0
         except Exception as cleanup_exc:
-            if cleanup_exc is archive_cap_original or not is_retryable_recovery_failure(cleanup_exc, session_engine):
+            if not is_retryable_recovery_failure(cleanup_exc, session_engine):
                 raise
             # A session store that gave no answer and refused shared-pool
-            # admissions are retried up to the same consecutive-failure bound.
-            # Other failures
-            # propagate, terminating the task so the fault surfaces at
-            # lifespan shutdown (the outer
-            # contextlib.suppress narrows to CancelledError only) —
+            # admissions decide nothing and end nobody: the next pass is the
+            # retry, for as long as it takes. Other failures propagate,
+            # terminating the task so the fault surfaces at lifespan shutdown
+            # (the outer contextlib.suppress narrows to CancelledError only) —
             # retrying those every interval can never fix them.
-            # The retry itself is bounded: past the consecutive-failure
-            # bound contention is no longer presumed transient and the
-            # exception re-raises through the same task-death route.
             #
             # exc_info deliberately omitted: SQLAlchemyError __cause__
             # chains routinely carry the DB connection URL, schema
@@ -631,15 +617,8 @@ async def _periodic_orphan_cleanup(
             # exc_class only; operators reading logs get enough
             # correlation to triage without the traceback text.
             consecutive_failures += 1
-            if consecutive_failures >= _ORPHAN_CLEANUP_MAX_CONSECUTIVE_FAILURES:
-                slog.error(
-                    "periodic_orphan_cleanup_escalating",
-                    exc_class=type(cleanup_exc).__name__,
-                    consecutive_failures=consecutive_failures,
-                )
-                raise
             slog.error(
-                "periodic_orphan_cleanup_failed",
+                _failed_pass_event("periodic_orphan_cleanup_failed", consecutive_failures),
                 exc_class=type(cleanup_exc).__name__,
                 consecutive_failures=consecutive_failures,
             )

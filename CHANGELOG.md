@@ -746,6 +746,14 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   for a moment, as it waits for a busy one. A row of one run that cannot be read
   sets only that run aside. A run row without a valid id is counted in the log
   (`run_recovery_rows_without_an_id`) and holds up no other run.
+- A web server no longer stops because the session database or the shared folder
+  gives no answer for several recovery passes. It logs each failed pass with the
+  count, from the fifth on as `periodic_orphan_cleanup_escalating`, and goes on
+  when the store is back.
+- Files that a deleted session left behind hold up nothing else. When one such
+  leftover is damaged or cannot be removed, the server starts and runs, cleans up
+  after the other sessions and logs that one (`session_archive_leftover_kept`).
+  Before, it stopped, and did not start again. Other sessions can be deleted too.
 - An interrupted run whose recorded release or latest checkpoint fails its
   checks is now reported once as a damaged run (`run_recovery_record_damaged`).
   Only its own session waits, and the run continues by itself when the record is

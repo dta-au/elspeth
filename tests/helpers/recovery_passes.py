@@ -41,7 +41,7 @@ class RecoveryPasses:
         """Wait for more passes than the sweep forgives failures in a row, on a server that stays up."""
         watchdog = app.state.process_watchdog
         assert isinstance(watchdog, OwnedTestProcessWatchdog)
-        until = self.done + app_module._ORPHAN_CLEANUP_MAX_CONSECUTIVE_FAILURES + 2
+        until = self.done + app_module._ORPHAN_CLEANUP_ESCALATE_AT_FAILURES + 2
         async with asyncio.timeout(60):
             while self.done < until:
                 assert RecoveryReason.REQUIRED_WORKER_LOST not in watchdog.reasons, "the sweep ended and took the server with it"

@@ -347,7 +347,7 @@ async def test_periodic_task_keeps_its_failure_budget_while_the_audit_store_give
         create_tables=False,
         audit_engine=create_engine(landscape_url),
     )
-    passes = app_module._ORPHAN_CLEANUP_MAX_CONSECUTIVE_FAILURES + 3
+    passes = app_module._ORPHAN_CLEANUP_ESCALATE_AT_FAILURES + 3
     try:
         with capture_logs() as logs:
             put_off, ended, ended_with = await _run_periodic_passes(monkeypatch, coordinator, sessions, execution, passes=passes)
@@ -384,7 +384,7 @@ async def test_store_that_answers_with_damage_fails_the_visit_and_ends_neither_t
         audit_engine=audit_engine,
     )
     try:
-        passes = app_module._ORPHAN_CLEANUP_MAX_CONSECUTIVE_FAILURES + 3
+        passes = app_module._ORPHAN_CLEANUP_ESCALATE_AT_FAILURES + 3
         with capture_logs() as logs:
             returned, ended, _ = await _run_periodic_passes(monkeypatch, coordinator, sessions, execution, passes=passes)
         assert (returned, ended) == ([frozenset()] * passes, False)
