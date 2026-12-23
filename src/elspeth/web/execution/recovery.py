@@ -22,7 +22,12 @@ from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, mint_worker_id
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.errors import AbandonRefusedError, AuditIntegrityError, WriteLockHeldError
-from elspeth.core.checkpoint.recovery import NonResumableRunError, check_source_lifecycle_resumable
+from elspeth.core.checkpoint.manager import CheckpointCorruptionError, CheckpointManager
+from elspeth.core.checkpoint.recovery import (
+    NonResumableRunError,
+    check_run_engine_version_resumable,
+    check_source_lifecycle_resumable,
+)
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.factory import RecorderFactory
@@ -89,7 +94,7 @@ def _record_of(run_id: str) -> Iterator[None]:
     """
     try:
         yield
-    except (AuditIntegrityError, ValueError) as failure:
+    except (AuditIntegrityError, CheckpointCorruptionError, ValueError) as failure:
         if isinstance(failure, LandscapeRecordError) and isinstance(failure.__cause__, SQLAlchemyError):
             raise
         raise DamagedRunRecordError(run_id, error_type=type(failure).__name__) from failure
@@ -202,10 +207,17 @@ def observe_run(landscape_url: str, run_id: str, *, create_tables: bool, passphr
                 # Found here, before any step that would take the seat.
                 repositories.run_coordination.require_seat(run_id=run_id)
             accounting = None if run.status == RunStatus.RUNNING else load_run_accounting_from_db(db, landscape_run_id=run_id)
+        # Reads the store's clock, so its failure is not the run's.
+        live_leader = needs_leadership and repositories.run_coordination.live_leader(run_id=run_id) is not None
+        if run.status == RunStatus.RUNNING and not live_leader:
+            # A resume and an ending both read these. Damage found here is
+            # reported once; met by either of them, it would fail every pass.
+            with _record_of(run_id):
+                check_run_engine_version_resumable(db, run_id)
+                CheckpointManager(db).get_latest_checkpoint(run_id)
         return RecoveryObservation(
             run.status,
-            # Reads the store's clock, so its failure is not the run's.
-            needs_leadership and repositories.run_coordination.live_leader(run_id=run_id) is not None,
+            live_leader,
             accounting,
             entries,
             sources_complete,
@@ -543,6 +555,8 @@ class RunRecoveryCoordinator:
         the run on the list: it leaves only when its record was read and found
         sound, or when nothing is left to recover.
         """
+        # Read before the list: a run that a worker leaves open from here on is not forgotten by this pass.
+        left_open = self._execution.get_left_open_runs()
         candidates = await self._sessions.list_recoverable_run_records()
         candidate_ids = {
             candidate.run_id if isinstance(candidate, DamagedRunRecordError) else str(candidate.id) for candidate in candidates
@@ -550,9 +564,9 @@ class RunRecoveryCoordinator:
         self._secret_away.clear()
         self._failed = {}
         self._undecided = set()
-        self._undecided |= await self._waiting_unseen(candidate_ids)
+        self._undecided |= await self._waiting_unseen((self._logged_secret_away | self._logged_failed.keys() | left_open) - candidate_ids)
         self._found_damaged = set()
-        self._execution.forget_left_open_runs(keep=candidate_ids | self._undecided)
+        self._execution.forget_left_open_runs(left_open - candidate_ids - self._undecided)
         for candidate in candidates:
             if isinstance(candidate, DamagedRunRecordError):
                 self._set_aside(candidate)
@@ -600,10 +614,10 @@ class RunRecoveryCoordinator:
                 operator_action="none at first, each recovery pass looks at this run again; a failure that stays needs a repair",
             )
 
-    async def _waiting_unseen(self, candidates: set[str]) -> set[str]:
-        """Runs logged as waiting or failed that are open or damaged and yet no candidate: another operation holds their session."""
+    async def _waiting_unseen(self, waiting: set[str]) -> set[str]:
+        """Those of these runs, which are no candidates, that are open or damaged: another operation holds their session."""
         unseen = set()
-        for run_id in (self._logged_secret_away | self._logged_failed.keys()) - candidates:
+        for run_id in waiting:
             try:
                 run = await self._sessions.read_recoverable_run_record(UUID(run_id))
             except DamagedRunRecordError:

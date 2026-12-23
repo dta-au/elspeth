@@ -2287,11 +2287,14 @@ class ExecutionServiceImpl:
         """Take over from recovery which runs have a damaged stored record now, each with the error type that showed it."""
         self._damaged_runs = damaged_runs
 
-    def forget_left_open_runs(self, *, keep: set[str]) -> None:
-        """Forget the logged failure of every run that recovery no longer has to look at."""
-        for run_id in tuple(self._left_open):
-            if run_id not in keep:
-                self._left_open.pop(run_id, None)
+    def get_left_open_runs(self) -> frozenset[str]:
+        """The runs that a worker of this server left open, with their failure in the log."""
+        return frozenset(self._left_open)
+
+    def forget_left_open_runs(self, run_ids: frozenset[str]) -> None:
+        """Forget the logged failure of runs that recovery no longer has to look at."""
+        for run_id in run_ids:
+            self._left_open.pop(run_id, None)
 
     def get_damaged_run_ids(self) -> frozenset[str]:
         """Return the runs whose stored record this process last found damaged."""
@@ -3711,7 +3714,7 @@ class ExecutionServiceImpl:
         return require_ready_payload_root(db, self._settings.get_payload_store_path())
 
     def _end_audit_record_left_running(
-        self, db: LandscapeDB, run_id: str, failure: BaseException, *, may_start_again: bool, logged: bool
+        self, db: LandscapeDB, run_id: str, failure: BaseException, *, may_start_again: bool, may_resume_again: bool, logged: bool
     ) -> bool:
         """End the audit record of a failed run that nobody leads, before the session records the failure.
 
@@ -3720,6 +3723,7 @@ class ExecutionServiceImpl:
         that record could not be ended and the run has not begun any effect, so
         it can start again; the caller then records no ending either.
         ``may_start_again`` stands while the audit store does not answer.
+        ``may_resume_again`` says that a resume failed before the engine had the run.
         ``logged`` says that this failure of the run is in the log already.
 
         Damage to the run's own record, met here or shown by ``failure``, and a
@@ -3738,6 +3742,9 @@ class ExecutionServiceImpl:
                 self._settings.get_landscape_url(), run_id, create_tables=False, passphrase=self._settings.landscape_passphrase
             ).admission_prepared
             if may_start_again and isinstance(failure, AuditIntegrityError):
+                raise failure
+            if may_resume_again and isinstance(failure, PayloadLedgerError):
+                # The store may be back by now, and nothing was done with the run.
                 raise failure
             abandon_leaderless_run(db, run_id, payload_binding=self.recovery_payload_binding(db, run_id), ending=RunStatus.FAILED)
         except (
@@ -3758,7 +3765,8 @@ class ExecutionServiceImpl:
                     run_deferred=left_open,
                     operator_action="none; the next recovery pass looks at this run again"
                     if left_open
-                    else "check the audit record of this run; its session records the failure",
+                    else "check the audit record of this run and repair it if it is damaged, then end it with `elspeth abandon <run>`; "
+                    "its session records the failure",
                 )
             return not left_open
         return True
@@ -5856,7 +5864,14 @@ class ExecutionServiceImpl:
             if durable_admission and landscape_db is not None and not exc_is_signal:
                 with _preserve_original_on_drain(exc, run_id=run_id, step="failure_audit_record"):
                     session_operation_lease.guard_external_effect()
-                    ended = self._end_audit_record_left_running(landscape_db, run_id, exc, may_start_again=prepared_start, logged=logged)
+                    ended = self._end_audit_record_left_running(
+                        landscape_db,
+                        run_id,
+                        exc,
+                        may_start_again=prepared_start,
+                        may_resume_again=resume_existing and not handed_to_engine,
+                        logged=logged,
+                    )
                 if not ended:
                     # Nothing is written for the run: the next pass looks at it again.
                     self._left_open[run_id] = class_chain

@@ -684,8 +684,7 @@ def test_stale_admission_refusal_leader_refuses_before_cleanup(request, tmp_path
             with pytest.raises(RunLeadershipLostError) as raised:
                 loop.run_until_complete(execution_service._settle_admission_refusal(UUID(run.run_id), _execute_lease()))
             assert raised.value.verb == "web_admission_refusal_reconciliation"
-            with pytest.raises(RunLeadershipLostError):
-                loop.run_until_complete(_execute_lease().close())
+            loop.run_until_complete(_execute_lease().close())
             assert _execute_lease().closed
             with db.engine.connect() as connection:
                 for table in metadata.tables.values():

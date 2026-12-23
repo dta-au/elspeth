@@ -27,9 +27,10 @@ from sqlalchemy.engine import make_url
 
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.run_start_admission import RunStartAdmissionRepository
+from elspeth.plugins.transforms.batch_replicate import BatchReplicate
 from elspeth.web.app import create_app
 from elspeth.web.auth.local import LocalAuthProvider
-from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata, SourceSpec
+from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.config import WebSettings
 from elspeth.web.coordination.contracts import SessionOperationKind
 from elspeth.web.coordination.lifecycle import SessionOperationLease
@@ -82,8 +83,29 @@ async def request(app: FastAPI, method: str, path: str) -> httpx.Response:
         return await client.request(method, path)
 
 
-async def admit_runs(app: FastAPI, data_dir: Path, count: int) -> list[RunRecord]:
-    """Admit ``count`` runs over the execute route, each in its own session with its own input file."""
+# Its one call comes when the input has been read to its end.
+_STEP = NodeSpec(
+    id="step",
+    node_type="aggregation",
+    plugin="batch_replicate",
+    input="rows",
+    on_success="primary",
+    on_error="discard",
+    options={"schema": {"mode": "observed"}, "include_copy_index": False},
+    condition=None,
+    routes=None,
+    fork_to=None,
+    branches=None,
+    policy=None,
+    merge=None,
+)
+
+
+async def admit_runs(app: FastAPI, data_dir: Path, count: int, *, with_step: bool = False) -> list[RunRecord]:
+    """Admit ``count`` runs over the execute route, each in its own session with its own input file.
+
+    ``with_step`` puts one ``batch_replicate`` step between the input and the output.
+    """
     provider = app.state.auth_provider
     assert isinstance(provider, LocalAuthProvider)
     provider.create_user(_USER, _PASSWORD, "Recovery User")
@@ -104,9 +126,12 @@ async def admit_runs(app: FastAPI, data_dir: Path, count: int) -> list[RunRecord
             schema = {"mode": "fixed", "fields": ["value: str"]}
             state = CompositionState(
                 source=SourceSpec(
-                    plugin="csv", on_success="primary", options={"path": str(source), "schema": schema}, on_validation_failure="discard"
+                    plugin="csv",
+                    on_success="rows" if with_step else "primary",
+                    options={"path": str(source), "schema": schema},
+                    on_validation_failure="discard",
                 ),
-                nodes=(),
+                nodes=(_STEP,) if with_step else (),
                 edges=(),
                 outputs=(
                     OutputSpec(name="primary", plugin="csv", options={"path": str(output), "schema": schema}, on_write_failure="discard"),
@@ -166,11 +191,19 @@ def lose_workers(monkeypatch: pytest.MonkeyPatch) -> Callable[[], None]:
 
 
 async def kill_before_the_first_effect(monkeypatch: pytest.MonkeyPatch, data_dir: Path, **settings: Any) -> RunRecord:
-    """The stores of a server that was killed when its run had an audit header and had not begun any effect.
+    """The stores of a server that was killed when its run had an audit header and had not begun any effect."""
+    return await _kill_at(RunStartAdmissionRepository, "mark_executing", monkeypatch, data_dir, with_step=False, **settings)
 
-    Both databases are copied while the worker is at that boundary. The server
-    then stops as usual, and the copies are put back with its leases run out.
-    """
+
+async def kill_during_the_step(monkeypatch: pytest.MonkeyPatch, data_dir: Path, **settings: Any) -> RunRecord:
+    """The stores of a server that was killed in its run's step, after the input was read to its end."""
+    return await _kill_at(BatchReplicate, "process", monkeypatch, data_dir, with_step=True, **settings)
+
+
+async def _kill_at(
+    owner: type, method: str, monkeypatch: pytest.MonkeyPatch, data_dir: Path, *, with_step: bool, **settings: Any
+) -> RunRecord:
+    """Copy both databases while the worker calls ``method``, stop the server as usual, and put the copies back with its leases run out."""
     copied = threading.Event()
     app = recovery_app(data_dir, **settings)
     session_url, landscape_url = str(app.state.session_engine.url), app.state.settings.get_landscape_url()
@@ -184,9 +217,9 @@ async def kill_before_the_first_effect(monkeypatch: pytest.MonkeyPatch, data_dir
         raise RuntimeError("the server is gone")
 
     with monkeypatch.context() as patched:
-        patched.setattr(RunStartAdmissionRepository, "mark_executing", copy_and_stop)
+        patched.setattr(owner, method, copy_and_stop)
         async with app.router.lifespan_context(app):
-            (run,) = await admit_runs(app, data_dir, 1)
+            (run,) = await admit_runs(app, data_dir, 1, with_step=with_step)
             await ended(app, run)
     assert copied.is_set()
     for store in stores:

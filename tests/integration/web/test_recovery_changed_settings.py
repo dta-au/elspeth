@@ -255,7 +255,7 @@ async def test_a_run_ended_only_in_the_audit_record_ends_with_a_message(tmp_path
     assert {key: shown[key] for key in ("status", "settlement", "error")} == {
         "status": "cancelled",
         "settlement": "stopped_by_system",
-        "error": "This run was interrupted and then ended, and it cannot continue; run it again. What it has already written is kept.",
+        "error": "This run was interrupted and then ended, and it cannot be continued here; run it again. What it has already written is kept.",
     }
 
 

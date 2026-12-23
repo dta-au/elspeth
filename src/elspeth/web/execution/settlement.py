@@ -144,7 +144,7 @@ PROGRESS_UNUSABLE = RecoverySettlement(
 ENDED_IN_AUDIT = RecoverySettlement(
     kind=RecoverySettlementKind.ENDED_IN_AUDIT,
     reason=RecoveryRequiredReason.UNKNOWN,
-    message="This run was interrupted and then ended, and it cannot continue; run it again. What it has already written is kept.",
+    message="This run was interrupted and then ended, and it cannot be continued here; run it again. What it has already written is kept.",
     abandon_running=False,
 )
 

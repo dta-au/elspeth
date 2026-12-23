@@ -97,7 +97,7 @@ _SAGA_POLL_SECONDS = 1.0
 _ITEM_LEASE_DEADLINE = 360.0
 _MID_READ_MESSAGE = "This run was interrupted while reading its input; run it again."
 _ENDED_IN_AUDIT_MESSAGE = (
-    "This run was interrupted and then ended, and it cannot continue; run it again. What it has already written is kept."
+    "This run was interrupted and then ended, and it cannot be continued here; run it again. What it has already written is kept."
 )
 _BUILD_CHANGED_MESSAGE = "ELSPETH was updated while this run was in progress, and the run cannot continue on the new version; run it again."
 _PLUGINS_CHANGED_MESSAGE = (

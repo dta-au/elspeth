@@ -84,7 +84,7 @@ from elspeth.web.execution.progress import ProgressBroadcaster
 from elspeth.web.execution.protocol import ExecutionService
 from elspeth.web.execution.routes import create_execution_router
 from elspeth.web.execution.schemas import ProgressData, RunEvent, ValidationReadiness, ValidationResult
-from elspeth.web.execution.service import ExecutionServiceImpl
+from elspeth.web.execution.service import ExecutionServiceImpl, run_lease_owned_in_thread
 from elspeth.web.required_executor import RequiredExecutorGenerationCustodian, RequiredGenerationUnavailable
 from elspeth.web.sessions.models import run_events_table
 from elspeth.web.sessions.protocol import (
@@ -2281,24 +2281,8 @@ def _is_exact_asyncio_thread_edge(
     definition = _unique_local_callable(function, callback.id, enclosing)
     if not isinstance(definition, ast.FunctionDef):
         return False
-    consumer = parent.get(call)
-    if not isinstance(consumer, ast.Await):
-        if not (
-            isinstance(consumer, ast.Call)
-            and isinstance(consumer.func, ast.Attribute)
-            and isinstance(consumer.func.value, ast.Name)
-            and consumer.func.attr == "create_task"
-            and consumer.args == [call]
-            and all(keyword.arg == "name" for keyword in consumer.keywords)
-        ):
-            return False
-        lease_bindings = _binding_nodes(function, _walk_function_body_without_nested_functions(function), name=consumer.func.value.id)
-        if not (
-            len(lease_bindings) == 1
-            and isinstance(lease_bindings[0], ast.arg)
-            and ast.unparse(lease_bindings[0].annotation or ast.Constant(None)) == "SessionOperationLease"
-        ):
-            return False
+    if not isinstance(parent.get(call), ast.Await):
+        return False
     scope: _FunctionNode | None = function
     while scope is not None:
         nodes = _walk_function_body_without_nested_functions(scope)
@@ -2311,6 +2295,41 @@ def _is_exact_asyncio_thread_edge(
             and isinstance(node.ctx, (ast.Store, ast.Del))
             for node in nodes
         ):
+            return False
+        scope = enclosing.get(id(scope))
+    return True
+
+
+def _is_exact_lease_owned_thread_edge(
+    call: ast.Call,
+    callback: ast.AST,
+    function: _FunctionNode,
+    enclosing: dict[int, _FunctionNode],
+    parent: dict[ast.AST, ast.AST],
+) -> bool:
+    """Admit ``await run_lease_owned_in_thread(<lease parameter>, <local def>, name=...)``: the def runs once, owned by the lease."""
+    if not (
+        isinstance(call.func, ast.Name)
+        and call.func.id == "run_lease_owned_in_thread"
+        and len(call.args) == 2
+        and call.args[1] is callback
+        and isinstance(call.args[0], ast.Name)
+        and isinstance(callback, ast.Name)
+        and [keyword.arg for keyword in call.keywords] == ["name"]
+        and isinstance(parent.get(call), ast.Await)
+        and isinstance(_unique_local_callable(function, callback.id, enclosing), ast.FunctionDef)
+    ):
+        return False
+    lease_bindings = _binding_nodes(function, _walk_function_body_without_nested_functions(function), name=call.args[0].id)
+    if not (
+        len(lease_bindings) == 1
+        and isinstance(lease_bindings[0], ast.arg)
+        and ast.unparse(lease_bindings[0].annotation or ast.Constant(None)) == "SessionOperationLease"
+    ):
+        return False
+    scope: _FunctionNode | None = function
+    while scope is not None:
+        if _binding_nodes(scope, _walk_function_body_without_nested_functions(scope), name="run_lease_owned_in_thread"):
             return False
         scope = enclosing.get(id(scope))
     return True
@@ -2710,7 +2729,12 @@ def _execution_reachability(owner: ast.ClassDef) -> _ExecutionReachability:
                     if isinstance(edge, ast.Attribute) and _is_exact_approval_binding_worker_edge(call, edge):
                         pending.append(members[edge.attr])
                         admitted.add(id(edge))
-            thread_edges = [edge for edge in call.args if _is_exact_asyncio_thread_edge(call, edge, function, enclosing, parent)]
+            thread_edges = [
+                edge
+                for edge in call.args
+                if _is_exact_asyncio_thread_edge(call, edge, function, enclosing, parent)
+                or _is_exact_lease_owned_thread_edge(call, edge, function, enclosing, parent)
+            ]
             for edge in thread_edges:
                 assert isinstance(edge, ast.Name)
                 definition = _unique_local_callable(function, edge.id, enclosing)
@@ -3740,10 +3764,22 @@ def _has_transferred_lease_context(
     if _binding_nodes(scope, _walk_function_body_without_nested_functions(scope), name=name) != (matching[0],):
         return False
     parents = {child: node for node in ast.walk(scope) for child in ast.iter_child_nodes(node)}
+
+    def owns_the_thread(node: ast.AST) -> bool:
+        """The lease is handed to the reviewed helper, which only creates and joins the task that runs the local def."""
+        handover = parents.get(node)
+        return (
+            isinstance(handover, ast.Call)
+            and len(handover.args) == 2
+            and handover.args[0] is node
+            and _is_exact_lease_owned_thread_edge(handover, handover.args[1], scope, enclosing, parents)
+        )
+
     if any(
         isinstance(node, ast.Name)
         and node.id == name
         and isinstance(node.ctx, ast.Load)
+        and not owns_the_thread(node)
         and not (
             isinstance(parents.get(node), ast.Attribute)
             and cast(ast.Attribute, parents[node]).value is node
@@ -4231,6 +4267,7 @@ def test_every_worker_run_blob_progress_output_and_terminal_effect_uses_same_con
     assert execution_service_module.run_sync_in_worker is run_sync_in_worker, "execution worker delegation provenance changed"
     assert execution_service_module.asyncio is asyncio, "execution thread/coroutine scheduler module provenance changed"
     assert execution_service_module.asyncio.to_thread is to_thread
+    assert execution_service_module.run_lease_owned_in_thread is run_lease_owned_in_thread, "lease-owned thread provenance changed"
     assert execution_service_module.asyncio.run_coroutine_threadsafe is run_coroutine_threadsafe
     assert execution_service_module.restore_execution_envelope is restore_execution_envelope, (
         "execution envelope consumer provenance changed"
@@ -5058,6 +5095,9 @@ def test_asyncio_thread_delegation_requires_exact_scheduler_and_callback(handoff
         "caller",
         "rebind",
         "unscheduled",
+        "helper_rebound",
+        "other_helper",
+        "lease_not_handed_in",
         "decorated",
         "coroutine_rebound",
         "duplicate_callback",
@@ -5072,13 +5112,21 @@ def test_asyncio_thread_delegation_requires_exact_scheduler_and_callback(handoff
 def test_admission_cleanup_scanner_controls(mutation: str) -> None:
     owner = _class_node(ExecutionServiceImpl)
     settlement = next(node for node in owner.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "_settle_admission_refusal")
-    thread_call = next(node for node in ast.walk(settlement) if isinstance(node, ast.Call) and _call_name(node) == "to_thread")
+    thread_call = next(
+        node for node in ast.walk(settlement) if isinstance(node, ast.Call) and _call_name(node) == "run_lease_owned_in_thread"
+    )
     if mutation == "callback":
-        thread_call.args = [ast.Name(id="unrelated_callback", ctx=ast.Load())]
+        thread_call.args[1] = ast.Name(id="unrelated_callback", ctx=ast.Load())
     elif mutation == "unscheduled":
-        for statement in settlement.body:
-            if isinstance(statement, ast.Assign) and isinstance(statement.value, ast.Call) and _call_name(statement.value) == "create_task":
-                statement.value = thread_call
+        for node in ast.walk(settlement):
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Await) and node.value.value is thread_call:
+                node.value = thread_call
+    elif mutation == "other_helper":
+        thread_call.func = ast.Name(id="run_owned_in_thread", ctx=ast.Load())
+    elif mutation == "lease_not_handed_in":
+        thread_call.args[0] = ast.Name(id="other_lease", ctx=ast.Load())
+    elif mutation == "helper_rebound":
+        settlement.body.insert(0, ast.parse("run_lease_owned_in_thread = self._runner").body[0])
     elif mutation == "decorated":
         callback = next(node for node in settlement.body if isinstance(node, ast.FunctionDef) and node.name == "reconcile_landscape")
         callback.decorator_list = [ast.parse("lambda fn: lambda: None", mode="eval").body]
@@ -5146,6 +5194,9 @@ def test_admission_cleanup_scanner_controls(mutation: str) -> None:
         "callback",
         "dead",
         "unscheduled",
+        "helper_rebound",
+        "other_helper",
+        "lease_not_handed_in",
         "decorated",
         "duplicate_callback",
         "rebind",

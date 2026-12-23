@@ -691,6 +691,13 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   other runs are recovered, and the log names the run and the error once
   (`run_recovery_candidate_failed`). A run whose payload folder is away waits
   for the folder, and a cancel that its user asked for takes effect then.
+- An interrupted run whose recorded release or latest checkpoint fails its
+  checks is now reported once as a damaged run (`run_recovery_record_damaged`).
+  Only its own session waits, and the run continues by itself when the record is
+  repaired. Before, every recovery pass tried it again and failed.
+- An interrupted run that could not be resumed because its payload folder was
+  away is resumed also when the folder is back before the failure is recorded.
+  Before, such a run could end as failed.
 - `elspeth resume` writes each CSV, text and JSON Lines output in its configured
   mode and with its configured collision policy, so the files are those of an
   uninterrupted run.

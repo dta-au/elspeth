@@ -155,7 +155,7 @@ def test_the_endings_of_changed_settings_and_unusable_progress_say_what_happened
         "continue; run it again. What it has already written is kept.",
         BINDING_CHANGED: "The connections or credentials that are available to this run are not the same as when it began, "
         "and the run cannot continue; run it again. What it has already written is kept.",
-        ENDED_IN_AUDIT: "This run was interrupted and then ended, and it cannot continue; run it again. What it has already "
+        ENDED_IN_AUDIT: "This run was interrupted and then ended, and it cannot be continued here; run it again. What it has already "
         "written is kept.",
         SETTINGS_CHANGED: "The settings of this server that are recorded with a run are not the ones that this run began "
         "with, and the run cannot continue; run it again. What it has already written is kept.",

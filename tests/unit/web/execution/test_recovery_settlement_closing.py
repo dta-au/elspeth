@@ -55,6 +55,7 @@ from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
+from tests.helpers.recovery_doubles import execution_service_double
 from tests.helpers.session_fences import seed_live_operation_context
 from tests.helpers.start_permits import store_issued_permit
 from tests.unit.web.blobs.test_service import _seed_active_run
@@ -128,7 +129,7 @@ def world_factory(tmp_path: Path) -> Iterator[Callable[..., Awaitable[_World]]]:
             side_effect=error_type("storage reconcile refused") if finalize_fails else None,
             return_value=BlobFinalizationResult(finalized=(), errors=()),
         )
-        execution = Mock(spec=ExecutionServiceImpl)
+        execution = execution_service_double()
         landscape_url = f"sqlite:///{tmp_path / 'l.db'}"
         coordinator = RunRecoveryCoordinator(sessions, execution, blobs, landscape_url=landscape_url, create_tables=True)
         lease = Mock(spec=SessionOperationLease)
@@ -1315,7 +1316,7 @@ async def test_owner_failure_racing_a_drift_refusal_keeps_its_own_outcome(
         assert (row.status, row.cancellation_source) == ("failed", None)
         return
 
-    execution = Mock(spec=ExecutionServiceImpl)
+    execution = execution_service_double()
     execution._session_service = world.sessions
     execution._blob_service = world.blobs
     execution._settings = Mock(spec=WebSettings)
@@ -1367,7 +1368,7 @@ async def test_engine_refusal_on_an_ended_run_defers_and_on_a_missing_run_declin
             factory.run_lifecycle.complete_run(landscape_status, coordination_token=owner)
             factory.run_coordination.release_seat(token=owner)
 
-    execution = Mock(spec=ExecutionServiceImpl)
+    execution = execution_service_double()
     execution._session_service = world.sessions
     execution._blob_service = world.blobs
     execution._settings = Mock(spec=WebSettings)
@@ -1450,7 +1451,7 @@ async def test_owner_failure_inside_the_abandon_window_stays_failed(
         return preflight
 
     monkeypatch.setattr(abandon_module, "inspect_leaderless_run", inspect_then_owner_fails)
-    execution = Mock(spec=ExecutionServiceImpl)
+    execution = execution_service_double()
     execution._session_service = world.sessions
     execution._blob_service = world.blobs
     execution._settings = Mock(spec=WebSettings)
@@ -1545,7 +1546,7 @@ async def test_engine_refusal_cancel_arm_finalizes_only_a_running_run(
     monkeypatch.setattr(
         service_module, "open_landscape_db", lambda _settings: LandscapeDB.from_url(world.landscape_url, create_tables=False)
     )
-    execution = Mock(spec=ExecutionServiceImpl)
+    execution = execution_service_double()
     execution._session_service = sessions
     execution._settings = Mock(spec=WebSettings)
     execution._settings.get_payload_store_path.return_value = tmp_path / "payloads"
@@ -1666,7 +1667,7 @@ async def test_pre_start_cancel_fails_closed_on_an_executing_admission(
     monkeypatch.setattr(
         service_module, "open_landscape_db", lambda _settings: LandscapeDB.from_url(world.landscape_url, create_tables=False)
     )
-    execution = Mock(spec=ExecutionServiceImpl)
+    execution = execution_service_double()
     execution._session_service = sessions
     execution._settings = Mock(spec=WebSettings)
 
@@ -1751,7 +1752,6 @@ async def test_only_a_pass_that_decides_a_waiting_run_ends_its_logged_wait(
     run = await world.sessions.get_run(world.run_id)
     damage = DamagedRunRecordError(str(world.run_id), error_type="AuditIntegrityError")
     world.coordinator._logged_secret_away = {str(world.run_id)}
-    world.execution.get_live_run_ids.return_value = frozenset()
     monkeypatch.setattr(
         world.sessions,
         "list_recoverable_run_records",
@@ -2385,7 +2385,7 @@ async def test_a_yielded_recovery_required_write_is_retaken_at_most_once() -> No
     """
     from elspeth.web.coordination.contracts import RecoveryRequiredReason
 
-    execution = Mock(spec=ExecutionServiceImpl)
+    execution = execution_service_double()
     run_id = uuid4()
     lease = Mock(spec=SessionOperationLease)
     calls: list[str] = []

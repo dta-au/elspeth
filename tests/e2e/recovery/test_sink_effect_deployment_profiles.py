@@ -433,7 +433,7 @@ async def _execute_web_leader(run_id: str, settings_path: str) -> None:
                 blob_service=None,
                 secret_service=None,
                 plugin_snapshot_factory=lambda _user_id: snapshot,
-                operator_profile_registry=MagicMock(spec=OperatorProfileRegistry),
+                operator_profile_registry=MagicMock(spec=OperatorProfileRegistry, configured_profiles=frozenset()),
                 web_plugin_policy=web_policy,
                 catalog=catalog,
                 execution_lease_release_registry=execution_fixture.registry(asyncio.get_running_loop()),

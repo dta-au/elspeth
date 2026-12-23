@@ -443,6 +443,7 @@ async def test_recovery_acquisition_reports_a_missing_fence_as_that_runs_failure
     [
         # Discriminators: a restore ahead of ``recover_run``'s checks changes ``order``.
         "admission-refused",
+        "refusal-error",
         "admitted-drift",
         "admitted-no-settlement",
         "restore-error",
@@ -465,7 +466,8 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
     Trained-operator mode. Governance off: an admission refusal (such as a
     disabled owner) is settled before any restore; an admitted run's envelope
     refusal selects the drift settlement, or, when it selects none, is recorded
-    as recovery-required; a restore error propagates. Governance on: the
+    as recovery-required; an error at the restore or at the settling of a
+    refusal is logged once for the run, and its lease closes without it. Governance on: the
     refusal at the first restore site selects the drift settlement with no
     admission. A run interrupted mid-read settles with no restore and no
     admission.
@@ -479,6 +481,7 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
     from elspeth.web.coordination.contracts import RecoveryRequiredReason, StartPermitState
     from elspeth.web.coordination.lifecycle import SessionOperationLease
     from elspeth.web.execution import recovery as recovery_module
+    from elspeth.web.execution import service as service_module
     from elspeth.web.execution.envelope import EnvelopeRecoveryReason, ExecutionEnvelopeRefused, RunExecutionInput
     from elspeth.web.execution.recovery import RunRecoveryCoordinator
     from elspeth.web.execution.settlement import BUILD_CHANGED_IMPLEMENTATION, MID_READ
@@ -527,7 +530,7 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
 
     async def assess(run_uuid, *, session_operation_context, approval=None):
         order.append("admission")
-        state = StartPermitState.REFUSED if route == "admission-refused" else StartPermitState.START_PERMITTED
+        state = StartPermitState.REFUSED if route in {"admission-refused", "refusal-error"} else StartPermitState.START_PERMITTED
         return RunStartPermitRecord(
             run_id=str(run_uuid),
             state=state,
@@ -556,7 +559,13 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
     # The refusal decision reads the same run record recovery selected.
     execution_sessions.get_run.return_value = run
     monkeypatch.setattr(execution, "_restore_admitted_run", AsyncMock(spec=execution._restore_admitted_run, side_effect=restore))
-    admission_refusal = AsyncMock(spec=execution._settle_admission_refusal)
+    # The real settling, on an audit store whose opening fails, or a double.
+    admission_refusal = AsyncMock(
+        spec=execution._settle_admission_refusal,
+        side_effect=execution._settle_admission_refusal if route == "refusal-error" else None,
+    )
+    if route == "refusal-error":
+        monkeypatch.setattr(service_module, "open_landscape_db", Mock(spec=service_module.open_landscape_db, side_effect=OSError("away")))
     monkeypatch.setattr(execution, "_settle_admission_refusal", admission_refusal)
     original_acquire = SessionOperationLease.acquire
     acquired = []
@@ -590,7 +599,9 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
         with capture_logs() as logs:
             await coordinator.recover()
         failed = [("run_recovery_candidate_failed", str(run.id), "OSError")]
-        assert [event for event in _recovery_events(logs) if event[0].endswith("failed")] == (failed if route == "restore-error" else [])
+        assert [event for event in _recovery_events(logs) if event[0].endswith("failed")] == (
+            failed if route in {"restore-error", "refusal-error"} else []
+        )
 
         assert len(acquired) == 1
         lease = acquired[0]
@@ -600,7 +611,7 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
         # dispatched worker. A drift settlement after an allowed assessment
         # therefore has no permit or charge of recovery's to release.
         execution_sessions.issue_run_start_permit.assert_not_awaited()
-        if route == "admission-refused":
+        if route in {"admission-refused", "refusal-error"}:
             assert order == ["admission"]
             admission_refusal.assert_awaited_once_with(run.id, lease)
         else:
@@ -632,6 +643,7 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
             settle.assert_not_awaited()
         expected_order = {
             "admission-refused": ["admission"],
+            "refusal-error": ["admission"],
             "admitted-drift": ["admission", "restore"],
             "admitted-no-settlement": ["admission", "restore"],
             "restore-error": ["admission", "restore"],
@@ -664,9 +676,13 @@ class _Candidates:
 class _LiveRuns:
     def __init__(self, live_ids=()):
         self._live = frozenset(live_ids)
+        self.left_open = frozenset()
 
-    def forget_left_open_runs(self, *, keep):
-        self.kept = keep
+    def get_left_open_runs(self):
+        return self.left_open
+
+    def forget_left_open_runs(self, run_ids):
+        self.left_open -= run_ids
 
     def get_live_run_ids(self):
         return self._live
@@ -788,6 +804,7 @@ async def test_a_failed_run_whose_session_is_held_keeps_its_logged_failure(monke
             raise read
         return read
 
+    coordinator._execution.left_open = frozenset({run_id})
     with capture_logs() as logs:
         await coordinator.recover()
         coordinator._sessions._runs = ()
@@ -795,10 +812,43 @@ async def test_a_failed_run_whose_session_is_held_keeps_its_logged_failure(monke
         await coordinator.recover()
         await coordinator.recover()
         assert _recovery_events(logs) == [("run_recovery_candidate_failed", run_id, "_UnknownFailure")]
-        assert coordinator._execution.kept == {run_id}
+        assert coordinator._execution.left_open == {run_id}
         await coordinator.recover()
     assert _recovery_events(logs)[1:] == [("run_recovery_candidate_no_longer_fails", run_id, "_UnknownFailure")]
-    assert coordinator._execution.kept == set()
+    assert coordinator._execution.left_open == set()
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_is_only_left_open_is_kept_while_its_session_is_held(monkeypatch):
+    """The next attempt of its worker holds the session, so the run is no candidate and no visit of it has failed."""
+    from types import SimpleNamespace
+
+    run_id = str(uuid4())
+    coordinator, _visited = _loop_coordinator(monkeypatch, [], {})
+    coordinator._execution.left_open = frozenset({run_id})
+    reads = iter([SimpleNamespace(status="running"), SimpleNamespace(status="completed")])
+
+    async def read_recoverable_run_record(_run_id):
+        return next(reads)
+
+    monkeypatch.setattr(coordinator._sessions, "read_recoverable_run_record", read_recoverable_run_record)
+    await coordinator.recover()
+    assert coordinator._execution.left_open == {run_id}
+    await coordinator.recover()
+    assert coordinator._execution.left_open == set()
+
+
+@pytest.mark.asyncio
+async def test_a_run_whose_worker_leaves_it_open_during_the_list_is_not_forgotten_by_that_pass(monkeypatch):
+    coordinator, _visited = _loop_coordinator(monkeypatch, [], {})
+
+    async def list_recoverable_run_records():
+        coordinator._execution.left_open = frozenset({"run-a"})
+        return ()
+
+    monkeypatch.setattr(coordinator._sessions, "list_recoverable_run_records", list_recoverable_run_records)
+    await coordinator.recover()
+    assert coordinator._execution.left_open == {"run-a"}
 
 
 @pytest.mark.asyncio
@@ -830,7 +880,8 @@ def test_the_logged_failure_of_a_run_that_recovery_is_done_with_is_forgotten():
 
     execution = Mock(spec=ExecutionServiceImpl)
     execution._left_open = {"run-a": ("RuntimeError",), "run-b": ("RuntimeError",)}
-    ExecutionServiceImpl.forget_left_open_runs(execution, keep={"run-b", "run-c"})
+    assert ExecutionServiceImpl.get_left_open_runs(execution) == {"run-a", "run-b"}
+    ExecutionServiceImpl.forget_left_open_runs(execution, frozenset({"run-a", "run-c"}))
     assert execution._left_open == {"run-b": ("RuntimeError",)}
 
 
