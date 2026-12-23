@@ -31,6 +31,7 @@ from elspeth.contracts.database_url import InvalidDatabaseURL, parse_database_ur
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.contracts.url import SQLITE_CONNECT_PARAMS, SQLiteArguments, _scrub_database_query, require_sqlite_filename
+from elspeth.core.landscape.connection_keepalive import keep_connections_alive
 from elspeth.core.landscape.held_locks import HeldLockWait
 from elspeth.core.landscape.journal import LandscapeJournal
 from elspeth.core.landscape.lease_deadlines import install_deadline_guard
@@ -1798,6 +1799,7 @@ class LandscapeDB:
             )
         install_transaction_ownership(self._engine)
         report_refused_sessions(self._engine)
+        keep_connections_alive(self._engine)
         if self._passphrase is not None or self.connection_string.startswith("sqlite"):
             LandscapeDB._configure_sqlite(self._engine)
         if self._journal is not None:
@@ -2838,6 +2840,7 @@ class LandscapeDB:
         try:
             install_transaction_ownership(engine)
             report_refused_sessions(engine)
+            keep_connections_alive(engine)
             # SQLite-specific configuration
             if passphrase is not None or parsed.get_backend_name() == "sqlite":
                 cls._configure_sqlite(engine, read_only=read_only)

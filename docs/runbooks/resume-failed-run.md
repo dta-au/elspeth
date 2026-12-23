@@ -353,7 +353,12 @@ The run is waiting for the SQLite write lock of the Landscape database, which an
 If the holder does not finish, find it as in step 1. To end the wait, stop
 the run: Ctrl-C, or the cancel action of the web service. Nothing of the
 waiting write has run, and the run is recorded as interrupted when the
-database can be written.
+database can be written. On PostgreSQL the lock of a holder whose machine has
+disappeared is released after about 60 seconds, because both ends probe a
+silent connection (30 seconds idle, then 3 probes 10 seconds apart; the
+`keepalives_*` values of the database URL win, but payload enrolment refuses
+a URL that carries them), or after up to about 15 minutes if an answer of the
+server was on its way to that machine.
 
 Before a run is at work (a takeover, or the admission of a new run) and while
 the end of a stopped or failed run is written, a write on SQLite asks for the
