@@ -1,0 +1,413 @@
+"""Web runs whose stored audit record is damaged, seen through a real app start and its recovery passes.
+
+Every scenario runs the production lifespan on real stores. A run is left as a
+dead web process leaves it: Landscape has ended it, the session store still
+says ``running``. The damage is one edited value, and the repair puts the
+stored value back.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import AsyncExitStack, contextmanager
+from dataclasses import dataclass, field
+from typing import Any, Literal
+from uuid import UUID
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import MetaData, Text, create_engine, select, update
+from structlog.testing import capture_logs
+
+from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.enums import NodeType, RunStatus, TerminalOutcome, TerminalPath
+from elspeth.core.landscape.database import LandscapeDB, SchemaCompatibilityError
+from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.landscape.schema import metadata as landscape_metadata
+from elspeth.core.landscape.schema import run_coordination_events_table
+from elspeth.core.landscape.schema import runs_table as landscape_runs_table
+from elspeth.web import app as app_module
+from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata, SourceSpec
+from elspeth.web.config import WebSettings
+from elspeth.web.coordination.contracts import SessionOperationKind
+from elspeth.web.execution.recovery import RunRecoveryCoordinator
+from elspeth.web.sessions.models import metadata as session_metadata
+from elspeth.web.sessions.models import runs_table as session_runs_table
+from elspeth.web.sessions.protocol import SESSION_TERMINAL_RUN_STATUS_VALUES, CompositionStateData
+from tests.fixtures.identities import grant_test_pipeline_user
+from tests.fixtures.landscape import leader_coordination_token, register_test_node
+from tests.fixtures.process_watchdog import OwnedTestProcessWatchdog
+
+USERNAME = "damaged-record-owner"
+PASSWORD = "damaged record test password"
+DAMAGED_RUN_DETAIL = (
+    "This run's record is damaged, so ELSPETH cannot continue or finish the run. An administrator has to repair the record."
+)
+_BOUND_SECONDS = 60.0
+
+type EndedAs = Literal["completed", "interrupted_mid_read"]
+type DamageKind = Literal["run_row", "run_status", "leadership_event"]
+
+# How Landscape ended the run each kind damages, the status its session shows
+# once the record is repaired, and the error its reader raises. A leadership
+# event is read only for a run that was interrupted while it read its source.
+ENDED_AS: Mapping[DamageKind, EndedAs] = {
+    "run_row": "completed",
+    "run_status": "completed",
+    "leadership_event": "interrupted_mid_read",
+}
+STATUS_AFTER_REPAIR: Mapping[DamageKind, str] = {"run_row": "completed", "run_status": "completed", "leadership_event": "cancelled"}
+DAMAGE_ERROR_TYPE: Mapping[DamageKind, str] = {
+    "run_row": "AuditIntegrityError",
+    "run_status": "ValueError",
+    "leadership_event": "AuditIntegrityError",
+}
+
+
+@dataclass(frozen=True)
+class SeededRun:
+    run_id: str
+    session_id: str
+
+
+@dataclass
+class RecoveryPasses:
+    """The recovery passes of one app: the start-up pass, then periodic ones held until ``allow``."""
+
+    finished: int = 0
+    coordinator: RunRecoveryCoordinator | None = None
+    _allowed: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def allow(self) -> None:
+        self._allowed.set()
+
+    def hold(self) -> None:
+        self._allowed.clear()
+
+    async def wait_for_more(self, app: Any, count: int) -> None:
+        """Return after ``count`` further passes; fail at once if the server starts to shut down."""
+        target = self.finished + count
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _BOUND_SECONDS
+        while self.finished < target and loop.time() < deadline:
+            assert_server_stays_up(app)
+            await asyncio.sleep(0.02)
+        assert_server_stays_up(app)
+        assert self.finished >= target, f"only {self.finished} of {target} recovery passes finished"
+
+
+@contextmanager
+def observed_recovery_passes() -> Iterator[RecoveryPasses]:
+    """Run the app's own periodic task every 50 ms instead of every 30 s or more."""
+    passes = RecoveryPasses()
+    real_recover = RunRecoveryCoordinator.recover
+    real_periodic = app_module._periodic_orphan_cleanup
+
+    async def recover(coordinator: RunRecoveryCoordinator) -> None:
+        if passes.coordinator is not None:
+            await passes._allowed.wait()
+        passes.coordinator = coordinator
+        try:
+            await real_recover(coordinator)
+        finally:
+            passes.finished += 1
+
+    async def periodic(*args: Any, **kwargs: Any) -> None:
+        await real_periodic(*args, **{**kwargs, "interval_seconds": 0.05})
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(RunRecoveryCoordinator, "recover", recover)
+        patch.setattr(app_module, "_periodic_orphan_cleanup", periodic)
+        yield passes
+
+
+def make_app(settings: WebSettings) -> Any:
+    return app_module.create_app(settings=settings, process_watchdog_factory=OwnedTestProcessWatchdog)
+
+
+def assert_server_stays_up(app: Any) -> None:
+    assert (app.state.instance_draining.is_set(), app.state.process_watchdog.reasons) == (False, []), "the server is shutting down"
+
+
+async def ensure_owner(app: Any) -> str:
+    """The one user who owns every seeded session."""
+    provider = app.state.auth_provider
+    provider.create_user(USERNAME, PASSWORD, "Damaged Record Owner")
+    principal = await provider.authenticate(await provider.login(USERNAME, PASSWORD))
+    with app.state.session_engine.begin() as connection:
+        grant_test_pipeline_user(connection, identity_id=principal.user_id)
+    return str(principal.user_id)
+
+
+@contextmanager
+def session_operation(app: Any, session_id: UUID, kind: SessionOperationKind) -> Iterator[Any]:
+    service = app.state.session_service
+    authority = service.session_operation_authority
+    context = authority.acquire(
+        session_id=session_id,
+        operation_kind=kind,
+        owner_instance_id=service.session_operation_owner_instance_id,
+        lease_seconds=service.session_operation_lease_seconds,
+    )
+    try:
+        yield context
+    finally:
+        authority.release(context)
+
+
+async def seed_ended_run(app: Any, owner_id: str, ended_as: EndedAs, *, session_status: str = "running") -> SeededRun:
+    """A run Landscape has ended and whose web process died before the session store heard of it."""
+    service = app.state.session_service
+    session = await service.create_session(owner_id, "Pipeline", "local")
+    with session_operation(app, session.id, SessionOperationKind.COMPOSE) as compose:
+        state = await service.save_composition_state(
+            session.id, CompositionStateData(is_valid=True), provenance="session_seed", session_operation_context=compose
+        )
+    with session_operation(app, session.id, SessionOperationKind.EXECUTE) as execute:
+        run = await service.create_run(session.id, state.id, session_operation_context=execute)
+        run_id = str(run.id)
+        await service.update_run_status(run.id, "running", landscape_run_id=run_id, session_operation_context=execute)
+        if session_status == "failed":
+            await service.update_run_status(run.id, "failed", error="The run failed.", session_operation_context=execute)
+    with LandscapeDB.from_url(app.state.settings.get_landscape_url(), create_tables=False) as db:
+        repositories = RecorderFactory(db)
+        repositories.run_lifecycle.begin_run(
+            config={},
+            canonical_version="v1",
+            run_id=run_id,
+            openrouter_catalog_sha256="0" * 64,
+            openrouter_catalog_source="bundled",
+        )
+        leader = leader_coordination_token(repositories, run_id)
+        source_id = register_test_node(repositories.data_flow, run_id, "source", node_type=NodeType.SOURCE)
+        if ended_as == "completed":
+            _, token = repositories.data_flow.create_row_with_token(
+                source_id, 0, {"value": 1}, source_row_index=0, ingest_sequence=0, coordination_token=leader
+            )
+            repositories.data_flow.record_token_outcome_leader(
+                TokenRef(token.token_id, run_id), TerminalOutcome.SUCCESS, TerminalPath.FILTER_DROPPED, coordination_token=leader
+            )
+            repositories.run_lifecycle.complete_run(RunStatus.COMPLETED, coordination_token=leader)
+        else:
+            repositories.run_lifecycle.record_run_source(
+                source_node_id=source_id,
+                source_name="source",
+                plugin_name="test_source",
+                config_hash="0" * 64,
+                lifecycle_state="loading",
+                coordination_token=leader,
+            )
+            repositories.run_lifecycle.complete_run(RunStatus.INTERRUPTED, coordination_token=leader)
+        repositories.run_coordination.release_seat(token=leader)
+    return SeededRun(run_id, str(session.id))
+
+
+def damage_record(settings: WebSettings, run_id: str, kind: DamageKind) -> Callable[[], None]:
+    """Edit one stored value of the run; the returned call puts the stored value back."""
+    runs, events = landscape_runs_table, run_coordination_events_table
+    url = settings.get_landscape_url()
+    engine = create_engine(url)
+    try:
+        with engine.begin() as connection:
+            if kind == "leadership_event":
+                seq = connection.execute(
+                    select(events.c.seq)
+                    .where(events.c.run_id == run_id, events.c.event_type == "leader_acquire")
+                    .order_by(events.c.seq.desc())
+                    .limit(1)
+                ).scalar_one()
+                table, row, column, broken = events, events.c.seq == seq, events.c.context_json, '{"entry_point": 5}'
+            elif kind == "run_status":
+                table, row, column, broken = runs, runs.c.run_id == run_id, runs.c.status, "finished-ish"
+            else:
+                table, row, column, broken = runs, runs.c.run_id == run_id, runs.c.completed_at, None
+            stored = connection.execute(select(column).where(row)).scalar_one()
+            connection.execute(update(table).where(row).values({column: broken}))
+    finally:
+        engine.dispose()
+
+    def repair() -> None:
+        repairing = create_engine(url)
+        try:
+            with repairing.begin() as connection:
+                assert connection.execute(update(table).where(row).values({column: stored})).rowcount == 1
+        finally:
+            repairing.dispose()
+
+    return repair
+
+
+def stored_rows(settings: WebSettings, run_id: str) -> dict[str, list[str]]:
+    """Every row of the run in both stores, as stored text."""
+    rows: dict[str, list[str]] = {}
+    stores: tuple[tuple[str, str, MetaData], ...] = (
+        ("landscape", settings.get_landscape_url(), landscape_metadata),
+        ("sessions", settings.get_session_db_url(), session_metadata),
+    )
+    for name, url, metadata in stores:
+        engine = create_engine(url)
+        try:
+            with engine.connect() as connection:
+                for table in metadata.sorted_tables:
+                    if table is session_runs_table:
+                        owned = table.c.id == run_id
+                    elif "run_id" in table.c:
+                        owned = table.c.run_id == run_id
+                    else:
+                        continue
+                    # Rendered in the database, so a value the result types refuse is compared too.
+                    columns = [column.cast(Text) for column in table.c]
+                    rows[f"{name}.{table.name}"] = sorted(repr(tuple(row)) for row in connection.execute(select(*columns).where(owned)))
+        finally:
+            engine.dispose()
+    assert rows["landscape.runs"] and rows["sessions.runs"] and rows["landscape.run_coordination_events"]
+    return rows
+
+
+def session_status(app: Any, run_id: str) -> str:
+    with app.state.session_engine.connect() as connection:
+        return str(connection.execute(select(session_runs_table.c.status).where(session_runs_table.c.id == run_id)).scalar_one())
+
+
+async def complete_a_run_in_another_session(app: Any, client: AsyncClient) -> None:
+    """The owner starts an ordinary CSV pipeline in a new session, through the routes, and it completes."""
+    created = await client.post("/api/sessions", json={"title": "another session"})
+    assert created.status_code == 201, created.text
+    session_id = created.json()["id"]
+    data_dir = app.state.settings.data_dir
+    source = data_dir / "blobs" / session_id / "input.csv"
+    source.parent.mkdir(parents=True)
+    source.write_text("id,name\n1,first\n2,second\n")
+    output = data_dir / "outputs" / session_id / "result.csv"
+    schema = {"mode": "fixed", "fields": ["id: int", "name: str"]}
+    state = CompositionState(
+        source=SourceSpec(
+            plugin="csv", on_success="primary", options={"path": str(source), "schema": schema}, on_validation_failure="discard"
+        ),
+        nodes=(),
+        edges=(),
+        outputs=(OutputSpec(name="primary", plugin="csv", options={"path": str(output), "schema": schema}, on_write_failure="discard"),),
+        metadata=PipelineMetadata(name="Another session", description="CSV passthrough"),
+        version=1,
+    ).to_dict()
+    with session_operation(app, UUID(session_id), SessionOperationKind.COMPOSE) as compose:
+        await app.state.session_service.save_composition_state(
+            UUID(session_id),
+            CompositionStateData(
+                sources=state["sources"],
+                nodes=state["nodes"],
+                edges=state["edges"],
+                outputs=state["outputs"],
+                metadata_=state["metadata"],
+                is_valid=True,
+                validation_errors=None,
+            ),
+            provenance="session_seed",
+            session_operation_context=compose,
+        )
+    started = await client.post(f"/api/sessions/{session_id}/execute")
+    assert started.status_code == 202, started.text
+    run_id = started.json()["run_id"]
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _BOUND_SECONDS
+    status = ""
+    while status not in SESSION_TERMINAL_RUN_STATUS_VALUES and loop.time() < deadline:
+        answer = await client.get(f"/api/runs/{run_id}")
+        assert answer.status_code == 200, answer.text
+        status = answer.json()["status"]
+        await asyncio.sleep(0.05)
+    assert status == "completed"
+    assert output.read_text().splitlines() == ["id,name", "1,first", "2,second"]
+
+
+async def signed_in_client(app: Any, stack: Any) -> AsyncClient:
+    token = await app.state.auth_provider.login(USERNAME, PASSWORD)
+    client = AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver", headers={"Authorization": f"Bearer {token}"})
+    entered: AsyncClient = await stack.enter_async_context(client)
+    return entered
+
+
+def damage_reports(logs: list[Any]) -> list[tuple[str, str]]:
+    return [(entry["run_id"], entry["error_type"]) for entry in logs if entry["event"] == "run_recovery_record_damaged"]
+
+
+async def damaged_run_beside_a_healthy_one(
+    settings: WebSettings, kind: DamageKind, *, found: Literal["at start-up", "while serving"]
+) -> None:
+    """One damaged run beside a healthy one of the same user: only its own session is held up, until it is repaired."""
+    with observed_recovery_passes() as passes, capture_logs() as logs:
+        if found == "at start-up":
+            before = make_app(settings)
+            async with before.router.lifespan_context(before):
+                owner_id = await ensure_owner(before)
+                damaged = await seed_ended_run(before, owner_id, ENDED_AS[kind])
+                healthy = await seed_ended_run(before, owner_id, "completed")
+            repair = damage_record(settings, damaged.run_id, kind)
+            as_found = stored_rows(settings, damaged.run_id)
+            passes.coordinator = None
+        app = make_app(settings)
+        async with app.router.lifespan_context(app), AsyncExitStack() as stack:
+            if found == "while serving":
+                owner_id = await ensure_owner(app)
+                damaged = await seed_ended_run(app, owner_id, ENDED_AS[kind])
+                healthy = await seed_ended_run(app, owner_id, "completed")
+                repair = damage_record(settings, damaged.run_id, kind)
+                as_found = stored_rows(settings, damaged.run_id)
+                passes.allow()
+                await passes.wait_for_more(app, 1)
+                passes.hold()
+            assert_server_stays_up(app)
+            assert session_status(app, healthy.run_id) == "completed"
+
+            # Three more passes find the same damage, change nothing and report nothing new.
+            passes.allow()
+            await passes.wait_for_more(app, 3)
+            passes.hold()
+            assert damage_reports(logs) == [(damaged.run_id, DAMAGE_ERROR_TYPE[kind])]
+            assert stored_rows(settings, damaged.run_id) == as_found
+
+            # The damaged run's own session says so; the owner's other sessions work as before.
+            client = await signed_in_client(app, stack)
+            refused = await client.get(f"/api/runs/{damaged.run_id}")
+            assert (refused.status_code, refused.json()["error_type"], refused.json()["detail"]) == (
+                500,
+                "audit_integrity_error",
+                DAMAGED_RUN_DETAIL,
+            )
+            (listed,) = (await client.get(f"/api/sessions/{damaged.session_id}/runs")).json()
+            assert listed["accounting_corruption"] == {"landscape_run_id": damaged.run_id, "violations": [DAMAGED_RUN_DETAIL]}
+            fine = await client.get(f"/api/runs/{healthy.run_id}")
+            assert (fine.status_code, fine.json()["status"]) == (200, "completed")
+            (listed,) = (await client.get(f"/api/sessions/{healthy.session_id}/runs")).json()
+            assert (listed["status"], listed["accounting_corruption"]) == ("completed", None)
+            await complete_a_run_in_another_session(app, client)
+            deleted = await client.delete(f"/api/sessions/{healthy.session_id}")
+            assert deleted.status_code == 204, deleted.text
+
+            # Repaired by hand, the run is recovered by the next ordinary pass of the same process.
+            repair()
+            passes.allow()
+            # A pass may already have read the record when it was repaired.
+            await passes.wait_for_more(app, 2)
+            assert session_status(app, damaged.run_id) == STATUS_AFTER_REPAIR[kind]
+            recovered = await client.get(f"/api/runs/{damaged.run_id}")
+            assert (recovered.status_code, recovered.json()["status"]) == (200, STATUS_AFTER_REPAIR[kind])
+            assert len(damage_reports(logs)) == 1
+
+
+async def stale_landscape_epoch_still_stops_the_start(settings: WebSettings) -> None:
+    """The store as a whole is not the one this build reads: no run is to blame, and the server does not start."""
+    app = make_app(settings)
+    engine = create_engine(settings.get_landscape_url())
+    try:
+        with engine.begin() as connection:
+            connection.exec_driver_sql("UPDATE elspeth_schema_identity SET schema_epoch = schema_epoch - 1 WHERE singleton_id = 1")
+            if engine.dialect.name == "sqlite":
+                epoch = connection.exec_driver_sql("PRAGMA user_version").scalar_one()
+                connection.exec_driver_sql(f"PRAGMA user_version = {int(epoch) - 1}")
+    finally:
+        engine.dispose()
+    with pytest.raises(SchemaCompatibilityError):
+        async with app.router.lifespan_context(app):
+            pytest.fail("the server started on a store of another epoch")

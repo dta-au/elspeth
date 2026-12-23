@@ -5,7 +5,7 @@ from typing import Annotated
 
 from elspeth.web.execution.schemas import RunAccounting, RunAccountingCorruption
 from elspeth.web.execution.settlement import stored_recovery_settlement
-from elspeth.web.sessions.protocol import RunNotFoundError
+from elspeth.web.sessions.protocol import DAMAGED_RUN_DETAIL, RunNotFoundError
 
 from ._helpers import (
     SESSION_TERMINAL_RUN_STATUS_VALUES,
@@ -88,6 +88,7 @@ def register_run_routes(router: APIRouter) -> None:
         # A state id missing from this session's map (absent, or another
         # session's) is Tier 1 corruption — crash, don't hide.
         state_versions = await service.get_state_version_numbers(session.id)
+        damaged_run_ids = request.app.state.execution_service.get_damaged_run_ids()
         responses: list[RunResponse] = []
         for run in runs:
             state_key = str(run.state_id)
@@ -105,6 +106,14 @@ def register_run_routes(router: APIRouter) -> None:
                 accounting = accounting_by_run_id[run.landscape_run_id]
             if run.landscape_run_id is not None and run.landscape_run_id in corruption_by_run_id:
                 accounting_corruption = corruption_by_run_id[run.landscape_run_id]
+            if str(run.id) in damaged_run_ids:
+                # Recovery found the run's stored record damaged. The session
+                # row still holds its last status, so the marker says which
+                # listed status is not to be believed.
+                accounting = None
+                accounting_corruption = RunAccountingCorruption(
+                    landscape_run_id=run.landscape_run_id or str(run.id), violations=[DAMAGED_RUN_DETAIL]
+                )
             if accounting_corruption is None:
                 # The status/accounting contract presumes trustworthy
                 # accounting; a corrupt run replaces it with the explicit

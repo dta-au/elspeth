@@ -162,6 +162,19 @@ class RepositoryGlobalRunRecoveryAuthority:
                     result.append(_run_record_from_row(row))
         return tuple(result)
 
+    def read_recoverable_run_record(self, run_id: UUID) -> RunRecord | None:
+        """Read one run as discovery would, whoever holds its session now; ``None`` once it is no candidate.
+
+        Takes no lock and no lease and writes nothing.
+        """
+        with self._engine.connect() as conn:
+            row = conn.execute(
+                select(runs_table)
+                .join(sessions_table, sessions_table.c.id == runs_table.c.session_id)
+                .where(runs_table.c.id == str(run_id), sessions_table.c.archived_at.is_(None), _recoverable_run_predicate())
+            ).one_or_none()
+            return None if row is None else _run_record_from_row(row)
+
     def _cancel_candidate(
         self,
         *,

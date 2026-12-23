@@ -5582,12 +5582,25 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         authority=None,
         connection_escape=False,
     ),
+    # Discovery locks each candidate's session and reads its rows; the second
+    # look reads one run's row without a lock. Neither writes: claiming a run
+    # takes a fresh EXECUTE lease.
     WriterIdentity(
         path="src/elspeth/web/coordination/run_recovery_authority.py",
         symbol="RepositoryGlobalRunRecoveryAuthority.list_recoverable_run_records",
         table="<sessions-write-connection>",
         operation="write_connection",
         fingerprint="1df9e28a3d44d4d9",
+        ordinal=1,
+        authority=None,
+        connection_escape=False,
+    ),
+    WriterIdentity(
+        path="src/elspeth/web/coordination/run_recovery_authority.py",
+        symbol="RepositoryGlobalRunRecoveryAuthority.read_recoverable_run_record",
+        table="<sessions-write-connection>",
+        operation="write_connection",
+        fingerprint="2b715323f83ab812",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -14411,6 +14424,37 @@ def test_global_run_recovery_writer_is_exact_contained_and_replaces_direct_servi
     assert len(acquisitions) == len(reviewed_acquisitions) == 3
     assert not any(site.connection_escape for site in acquisitions)
     assert inventory_drift(acquisitions, reviewed_acquisitions) == ([], [])
+
+
+@pytest.mark.parametrize(
+    ("symbol", "read"),
+    [
+        (
+            "RepositoryGlobalRunRecoveryAuthority.list_recoverable_run_records",
+            "select(runs_table).where(runs_table.c.id == candidate.id, _recoverable_run_predicate())",
+        ),
+        (
+            "RepositoryGlobalRunRecoveryAuthority.read_recoverable_run_record",
+            "select(runs_table)\n                .join(sessions_table, sessions_table.c.id == runs_table.c.session_id)",
+        ),
+    ],
+)
+def test_global_run_recovery_readers_refuse_an_injected_write(tmp_path: Path, symbol: str, read: str) -> None:
+    path = "src/elspeth/web/coordination/run_recovery_authority.py"
+    source = (_repo_root() / path).read_text(encoding="utf-8")
+    copied = tmp_path / path
+    copied.parent.mkdir(parents=True)
+    copied.write_text(source, encoding="utf-8")
+    reviewed = [site for site in _REVIEWED_READ_CONNECTIONS if site.path == path and site.symbol == symbol]
+    baseline = [site for site in scan_production_writers([copied], anchor=tmp_path) if site.symbol == symbol]
+    assert len(baseline) == len(reviewed) == 1
+    assert subtract_reviewed_read_identities(baseline, reviewed) == ([], [])
+    assert source.count(read) == 1
+    copied.write_text(source.replace(read, 'update(runs_table).values(status="failed")'), encoding="utf-8")
+    mutated = [site for site in scan_production_writers([copied], anchor=tmp_path) if site.symbol == symbol]
+    remaining, stale = subtract_reviewed_read_identities(mutated, reviewed)
+    assert stale == reviewed
+    assert any(site.table == "runs" and site.operation == "update" for site in remaining)
 
 
 def test_web_instance_membership_writer_is_exact_contained_and_operation_exact() -> None:

@@ -1820,6 +1820,26 @@ class RunNotFoundError(Exception):
     """The requested run ID has no durable run row."""
 
 
+#: What a user reads about a run whose stored record is damaged.
+DAMAGED_RUN_DETAIL = (
+    "This run's record is damaged, so ELSPETH cannot continue or finish the run. An administrator has to repair the record."
+)
+
+
+class DamagedRunRecordError(AuditIntegrityError):
+    """One run's own stored record cannot be read as its writers store it.
+
+    It names damage to that run alone, so a caller can refuse the run and keep
+    serving every other session. The stored record is not changed.
+    ``error_type`` is the class name of the failure that showed the damage.
+    """
+
+    def __init__(self, run_id: str, *, error_type: str) -> None:
+        self.run_id = run_id
+        self.error_type = error_type
+        super().__init__(f"The stored record of run {run_id} is damaged ({error_type})")
+
+
 class RunAlreadyActiveError(Exception):
     """Raised when attempting to create a run while one is already active.
 
@@ -3655,6 +3675,10 @@ class SessionServiceProtocol(Protocol):
     async def get_run_execution_input(self, run_id: UUID) -> RunExecutionInput | None: ...
 
     async def list_recoverable_run_records(self) -> tuple[RunRecord, ...]: ...
+
+    async def read_recoverable_run_record(self, run_id: UUID) -> RunRecord | None:
+        """Read one run as recovery's discovery would, whoever holds its session; ``None`` once it is no candidate."""
+        ...
 
     async def get_run(self, run_id: UUID) -> RunRecord: ...
 

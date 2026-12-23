@@ -39,7 +39,7 @@ from elspeth.web.execution.settlement import BUILD_CHANGED_IMPLEMENTATION, MID_R
 from elspeth.web.execution_lease_cleanup import ExecutionAcquisitionObligation, ExecutionLeaseReleaseRegistry
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import run_events_table, runs_table, session_operation_fences_table, sessions_table
-from elspeth.web.sessions.protocol import RunRecord, SessionOperationAuthority
+from elspeth.web.sessions.protocol import DamagedRunRecordError, RunRecord, SessionOperationAuthority
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
@@ -816,15 +816,24 @@ async def test_sessions_terminal_rows_take_base_route(
 
 
 @pytest.mark.asyncio
-async def test_sessions_landscape_contradiction_fails_closed_as_base(world_factory, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_sessions_landscape_contradiction_sets_the_run_aside_unchanged(world_factory, monkeypatch: pytest.MonkeyPatch) -> None:
     world = await world_factory(status="running", finalize_fails=False)
     world.set_row(status="failed", error="Run failed: sink unavailable", finished_at=datetime.now(UTC), landscape_run_id=str(world.run_id))
     _forbid(world, monkeypatch)
 
-    with pytest.raises(AuditIntegrityError, match="contradicts Landscape"):
-        await _recover_once(world, monkeypatch, RecoveryObservation(RunStatus.COMPLETED, False, _fanout_accounting()))
+    as_found = world.row()
+    set_aside = Mock(wraps=world.coordinator._set_aside)
+    monkeypatch.setattr(world.coordinator, "_set_aside", set_aside)
 
+    await _recover_once(world, monkeypatch, RecoveryObservation(RunStatus.COMPLETED, False, _fanout_accounting()))
+
+    ((damage,), _) = set_aside.call_args
+    assert set_aside.call_count == 1
+    assert (type(damage), damage.run_id, damage.error_type) == (DamagedRunRecordError, str(world.run_id), "AuditIntegrityError")
+    assert type(damage.__cause__) is AuditIntegrityError and "contradicts Landscape" in str(damage.__cause__)
+    world.execution.set_damaged_runs.assert_called_once_with({str(world.run_id): "AuditIntegrityError"})
     row = world.row()
+    assert row == as_found
     assert (row.status, row.saga_state) == ("failed", "running")
     world.blobs.finalize_run_output_blobs.assert_not_awaited()
 

@@ -223,6 +223,9 @@ class _ExecutionServiceStub:
             self._locks[session_id] = asyncio.Lock()
         return self._locks[session_id]
 
+    def get_damaged_run_ids(self) -> frozenset[str]:
+        return frozenset()
+
 
 def _async_return(value: Any):
     async def _return_value(*_args: Any, **_kwargs: Any) -> Any:
