@@ -10540,13 +10540,13 @@ class TestComposeLoopForcedRepair:
         authority = await self.service._require_sessions_service().get_authoritative_pipeline_proposal(
             session_id=UUID(self.session_id), proposal_id=result.pipeline_commit_intent.proposal_id
         )
-        proposal = authority.proposal.to_dict()
-        assert proposal["draft_hash"] == result.pipeline_commit_intent.draft_hash
-        assert proposal["pipeline"]["source"]["blob_id"] == event_blob_id
-        assert {node["id"] for node in proposal["pipeline"]["nodes"]} == {"gate_signup", "gate_upgrade"}
-        assert {output["sink_name"] for output in proposal["pipeline"]["outputs"]} == {"signups", "upgrades", "other"}
-        assert all(node["node_type"] == "gate" for node in proposal["pipeline"]["nodes"])
-        assert "from_json" not in json.dumps(proposal["pipeline"])
+        assert authority.proposal.draft_hash == result.pipeline_commit_intent.draft_hash
+        pipeline = deep_thaw(authority.proposal.pipeline)
+        assert pipeline["source"]["blob_id"] == event_blob_id
+        assert {node["id"] for node in pipeline["nodes"]} == {"gate_signup", "gate_upgrade"}
+        assert {output["sink_name"] for output in pipeline["outputs"]} == {"signups", "upgrades", "other"}
+        assert all(node["node_type"] == "gate" for node in pipeline["nodes"])
+        assert "from_json" not in json.dumps(pipeline)
         assert result.runtime_preflight is not None and result.runtime_preflight.is_valid is True
         assert await self.service._require_sessions_service().get_current_state(UUID(self.session_id)) is None
 

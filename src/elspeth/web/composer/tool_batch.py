@@ -126,7 +126,6 @@ from elspeth.web.composer.graph_recovery import qualify_editable_checkpoint
 from elspeth.web.composer.no_tool_policy import is_pending_interpretation_handoff
 from elspeth.web.composer.pipeline_custody import (
     finalize_pipeline_custody,
-    inline_custody_audit_projection,
     prepare_pipeline_custody,
 )
 from elspeth.web.composer.pipeline_planner import PipelinePlanResult
@@ -725,22 +724,12 @@ def _replace_llm_tool_call_arguments(
 class _SetPipelineFinalization:
     """Pure candidate-finalization outcome before custody or publication.
 
-    Deliberately NOT ``frozen=True``. ``arguments`` is a plain mutable
-    ``dict`` — the caller's own tool arguments on the no-op paths, or the
-    canonicalized rewrite — which the dispatch loop rebinds as
-    ``dict[str, Any]`` and then hands to custody preparation, redaction, and
-    the JSON re-serialization of the LLM tool call. ``frozen=True`` would
-    claim a deep immutability this field cannot honour, and deep-freezing it
-    to earn the claim would put a ``MappingProxyType`` on a ``json.dumps``
-    path. The struct is constructed and immediately destructured at its two
-    call sites; nothing hashes it, ``replace``s it, or uses it as a key, so
-    the frozen marker was never load-bearing.
+    ``reviewed`` is the draft with its canonical review rows. It is None where
+    the authored arguments stand as they were sent.
     """
 
-    arguments: Mapping[str, Any]
     context: ToolContext
     candidate: SetPipelineCandidate
-    # The rewritten draft as it may be dispatched. None where the authored arguments stand.
     reviewed: ReviewedPipelineArguments | None = None
     coverage_refused: bool = False
 
@@ -826,7 +815,7 @@ def _preserve_candidate_review_requirements(
 
 
 async def _finalize_complete_set_pipeline_candidate(
-    arguments: Mapping[str, Any],
+    arguments: ReceivedToolArguments,
     state: CompositionState,
     context: ToolContext,
     *,
@@ -840,9 +829,10 @@ async def _finalize_complete_set_pipeline_candidate(
     uses server-canonical review rows, so it is a preparation of the same
     call and not another admission.
     """
-    candidate = await run_sync_in_worker(build_set_pipeline_candidate, arguments, state, context, admission=admission)
+    authored = arguments.to_wire()
+    candidate = await run_sync_in_worker(build_set_pipeline_candidate, authored, state, context, admission=admission)
     if not candidate.result.success:
-        return _SetPipelineFinalization(arguments, context, candidate)
+        return _SetPipelineFinalization(context, candidate)
 
     # Coverage is checked before acceptability here, unlike the planner: an
     # incomplete freeform candidate can still be committed, so a new gap must
@@ -851,22 +841,21 @@ async def _finalize_complete_set_pipeline_candidate(
     refusal = await run_sync_in_worker(required_control_refusal, state, candidate.result.updated_state, plugin_snapshot, policy_catalog)
     if refusal is not None:
         return _SetPipelineFinalization(
-            arguments,
             context,
             SetPipelineCandidate(result=refusal.tool_result(state), prepared_inline_blob=None),
             coverage_refused=True,
         )
     if not candidate.acceptable:
-        return _SetPipelineFinalization(arguments, context, candidate)
+        return _SetPipelineFinalization(context, candidate)
 
-    canonical_arguments = _preserve_candidate_review_requirements(arguments, candidate.result.updated_state)
-    if canonical_arguments is arguments:
-        return _SetPipelineFinalization(arguments, context, candidate)
+    canonical_arguments = _preserve_candidate_review_requirements(authored, candidate.result.updated_state)
+    if canonical_arguments is authored:
+        return _SetPipelineFinalization(context, candidate)
 
-    audit_arguments = inline_custody_audit_projection(canonical_arguments)
+    audit_arguments = CustodySafeArguments.of_call("set_pipeline", canonical_arguments)
     internal_context = replace(
         context,
-        tool_arguments_hash=composer_authority_hash(audit_arguments),
+        tool_arguments_hash=composer_authority_hash(audit_arguments.to_wire()),
         _interpretation_requirements_are_internal=True,
     )
     canonical_candidate = await run_sync_in_worker(
@@ -878,7 +867,6 @@ async def _finalize_complete_set_pipeline_candidate(
     if not canonical_candidate.acceptable:
         raise AuditIntegrityError("Review finalization produced an unacceptable set_pipeline candidate")
     return _SetPipelineFinalization(
-        canonical_arguments,
         internal_context,
         canonical_candidate,
         ReviewedPipelineArguments.of_accepted_candidate(canonical_arguments, candidate),
@@ -1947,14 +1935,13 @@ async def run_tool_batch(
                     tool_arguments_hash=audit.binding_arguments_hash,
                 )
                 finalization = await _finalize_complete_set_pipeline_candidate(
-                    arguments,
+                    ReceivedToolArguments(arguments),
                     state,
                     candidate_context,
                     plugin_snapshot=ctx.plugin_snapshot,
                     policy_catalog=ctx.policy_catalog,
                     admission=capture,
                 )
-                arguments = cast(dict[str, Any], finalization.arguments)
                 candidate_context = finalization.context
                 candidate = finalization.candidate
                 if finalization.coverage_refused:
@@ -1972,6 +1959,8 @@ async def run_tool_batch(
                         runtime_preflight=last_runtime_preflight,
                     )
                 if finalization.reviewed is not None:
+                    reviewed_arguments = finalization.reviewed
+                    arguments = reviewed_arguments.to_wire()
                     audit_arguments = CustodySafeArguments.of_call(tool_name, arguments)
                     audit = rebind_dispatch_arguments(audit, audit_arguments)
                     decoded_args_by_call_id[tool_call.id] = audit_arguments
@@ -1989,7 +1978,6 @@ async def run_tool_batch(
                         arguments=transcript_arguments,
                         dialect=ctx.tool_contract_dialect,
                     )
-                    reviewed_arguments = finalization.reviewed
                 if (
                     candidate.acceptable
                     and candidate.prepared_inline_blob is None
@@ -2082,17 +2070,18 @@ async def run_tool_batch(
                             tool_arguments_hash=audit.binding_arguments_hash,
                         )
                         finalization = await _finalize_complete_set_pipeline_candidate(
-                            arguments,
+                            ReceivedToolArguments(arguments),
                             state,
                             candidate_context,
                             plugin_snapshot=ctx.plugin_snapshot,
                             policy_catalog=ctx.policy_catalog,
                             admission=capture,
                         )
-                        arguments = cast(dict[str, Any], finalization.arguments)
                         candidate_context = finalization.context
                         candidate = finalization.candidate
                         if finalization.reviewed is not None:
+                            reviewed_arguments = finalization.reviewed
+                            arguments = reviewed_arguments.to_wire()
                             audit_arguments = CustodySafeArguments.of_call(tool_name, arguments)
                             audit = rebind_dispatch_arguments(audit, audit_arguments)
                             decoded_args_by_call_id[tool_call.id] = audit_arguments
@@ -2112,7 +2101,6 @@ async def run_tool_batch(
                                 else audit_arguments,
                                 dialect=ctx.tool_contract_dialect,
                             )
-                            reviewed_arguments = finalization.reviewed
                         candidate_result = candidate.result
                         if candidate.acceptable:
                             review_error = server_staged_review_preservation_error(state, candidate_result.updated_state)
@@ -2156,7 +2144,7 @@ async def run_tool_batch(
                             if session_id is None or ctx.custody.session_engine is None:
                                 raise AuditIntegrityError("Inline proposal custody requires session context")
                             custody = prepare_pipeline_custody(
-                                arguments,
+                                ReceivedToolArguments(arguments) if reviewed_arguments is None else reviewed_arguments,
                                 candidate.prepared_inline_blob,
                                 session_id=session_id,
                                 max_storage_per_session=ctx.custody.max_blob_storage_per_session_bytes,
@@ -2166,7 +2154,7 @@ async def run_tool_batch(
                             # From this point forward every authority-bearing
                             # and externally visible copy uses source.blob_id.
                             # This draft is stored for approval, never dispatched here.
-                            arguments = cast(dict[str, Any], deep_thaw(custody.arguments))
+                            arguments = custody.arguments.to_wire()
                             reviewed_arguments = None
                             # Only the generic JSON binding remains to be computed.
                             # Custody already bound the ordered authority projection.
@@ -2178,7 +2166,7 @@ async def run_tool_batch(
                                 authority_arguments_canonical=custody.authority_arguments_canonical,
                                 authority_arguments_hash=custody.arguments_digest.value,
                             )
-                            decoded_args_by_call_id[tool_call.id] = CustodySafeArguments.of_custody(custody)
+                            decoded_args_by_call_id[tool_call.id] = custody.arguments
                             # Authority retains the exact review draft. Only its
                             # redacted projection belongs in provider history.
                             redacted_arguments = RedactedToolArguments.of_call(

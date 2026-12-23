@@ -27,14 +27,15 @@ from elspeth.core.canonical import stable_hash
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.blobs.service import BlobServiceImpl, content_hash
 from elspeth.web.composer import pipeline_custody
+from elspeth.web.composer.call_arguments import CustodySafeArguments
 from elspeth.web.composer.pipeline_custody import (
     PipelineCustodyPreparation,
     finalize_pipeline_custody,
     finalize_pipeline_custody_sync,
-    inline_custody_audit_projection,
     prepare_pipeline_custody,
     verify_finalized_pipeline_custody,
 )
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.tools.blobs import _PreparedBlobCreate
 from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
 from elspeth.web.coordination.lifecycle import SessionOperationLease
@@ -139,7 +140,9 @@ async def test_finalize_reports_fence_loss_after_sqlite_lease_recovery(tmp_path:
         session_id = str(session.id)
         ceiling = 500 * 1024 * 1024
         prepared = _prepared(tmp_path, session_id=session_id, created_from_message_id=str(message.id))
-        custody = prepare_pipeline_custody(_arguments(), prepared, session_id=session_id, max_storage_per_session=ceiling)
+        custody = prepare_pipeline_custody(
+            ReceivedToolArguments(_arguments()), prepared, session_id=session_id, max_storage_per_session=ceiling
+        )
         real_reserve = BlobServiceImpl.reserve_inline_custody
         recovered = False
 
@@ -210,7 +213,9 @@ async def _sqlite_custody(
         session_operation_context=context,
     )
     prepared = _prepared(tmp_path, session_id=str(session_id), created_from_message_id=str(message.id))
-    return prepare_pipeline_custody(_arguments(), prepared, session_id=str(session_id), max_storage_per_session=_SQLITE_CEILING)
+    return prepare_pipeline_custody(
+        ReceivedToolArguments(_arguments()), prepared, session_id=str(session_id), max_storage_per_session=_SQLITE_CEILING
+    )
 
 
 @pytest.mark.asyncio
@@ -425,14 +430,16 @@ def test_prepare_pipeline_custody_is_pure_and_hashes_only_safe_arguments(tmp_pat
     arguments = _arguments()
     session_id = prepared.storage_path.parent.name
 
-    custody = prepare_pipeline_custody(arguments, prepared, session_id=session_id, max_storage_per_session=500 * 1024 * 1024)
+    custody = prepare_pipeline_custody(
+        ReceivedToolArguments(arguments), prepared, session_id=session_id, max_storage_per_session=500 * 1024 * 1024
+    )
 
-    source = custody.arguments["source"]
+    source = custody.arguments.value["source"]
     assert isinstance(source, Mapping)
     assert "inline_blob" not in source
     assert source["blob_id"] == str(custody.blob_id)
     assert custody.max_storage_per_session == 500 * 1024 * 1024, "the plan-time ceiling must be stamped on the preparation"
-    assert custody.request.creating_arguments_hash == stable_hash(custody.arguments)
+    assert custody.request.creating_arguments_hash == stable_hash(custody.arguments.value)
     assert custody.request.content == prepared.content_bytes
     assert not prepared.storage_path.parent.exists()
     assert "private-inline-value" not in repr(prepared)
@@ -452,7 +459,7 @@ def test_audit_projection_recursively_removes_inline_content_from_malformed_and_
         }
     }
 
-    projected = inline_custody_audit_projection(arguments)
+    projected = CustodySafeArguments.of_call("set_pipeline", arguments).to_wire()
 
     assert secret not in repr(projected)
     assert projected["source"]["inline_blob"] == "[redacted inline content held for custody]"
@@ -469,7 +476,7 @@ def test_finalize_refuses_ceiling_divergent_from_plan_time(tmp_path: Path) -> No
     prepared = _prepared(tmp_path)
     arguments = _arguments()
     custody = prepare_pipeline_custody(
-        arguments,
+        ReceivedToolArguments(arguments),
         prepared,
         session_id=prepared.storage_path.parent.name,
         max_storage_per_session=500 * 1024 * 1024,
@@ -530,7 +537,7 @@ async def test_cancelled_planner_leaves_blocked_custody_to_settle_exactly_once(t
     session_id = str(session.id)
     prepared = _prepared(tmp_path, session_id=session_id, created_from_message_id=str(message.id))
     custody = prepare_pipeline_custody(
-        _arguments(),
+        ReceivedToolArguments(_arguments()),
         prepared,
         session_id=session_id,
         max_storage_per_session=500 * 1024 * 1024,
@@ -621,7 +628,7 @@ def test_preparation_rejects_non_positive_or_inexact_ceiling(tmp_path: Path) -> 
     for bad_ceiling in (0, -1, True, 10.5):
         with pytest.raises(AuditIntegrityError, match="positive exact integer"):
             prepare_pipeline_custody(
-                _arguments(),
+                ReceivedToolArguments(_arguments()),
                 prepared,
                 session_id=prepared.storage_path.parent.name,
                 max_storage_per_session=bad_ceiling,  # type: ignore[arg-type]
@@ -642,7 +649,7 @@ def test_audit_projection_replaces_every_inline_blob_value_wholesale(inline_valu
         "sources": {"named": {"inline_blob": inline_value}},
     }
 
-    projected = inline_custody_audit_projection(arguments)
+    projected = CustodySafeArguments.of_call("set_pipeline", arguments).to_wire()
 
     marker = "[redacted inline content held for custody]"
     assert projected["source"]["inline_blob"] == marker
@@ -664,7 +671,10 @@ def test_prepare_pipeline_custody_rejects_manual_or_residual_blob_authority(tmp_
 
     with pytest.raises(AuditIntegrityError):
         prepare_pipeline_custody(
-            arguments, prepared, session_id=prepared.storage_path.parent.name, max_storage_per_session=500 * 1024 * 1024
+            ReceivedToolArguments(arguments),
+            prepared,
+            session_id=prepared.storage_path.parent.name,
+            max_storage_per_session=500 * 1024 * 1024,
         )
 
     assert not prepared.storage_path.parent.exists()
@@ -691,7 +701,10 @@ def test_prepare_pipeline_custody_rejects_candidate_argument_seam_mismatch_witho
 
     with pytest.raises(AuditIntegrityError) as exc_info:
         prepare_pipeline_custody(
-            arguments, prepared, session_id=prepared.storage_path.parent.name, max_storage_per_session=500 * 1024 * 1024
+            ReceivedToolArguments(arguments),
+            prepared,
+            session_id=prepared.storage_path.parent.name,
+            max_storage_per_session=500 * 1024 * 1024,
         )
 
     assert "different private content" not in str(exc_info.value)
@@ -715,7 +728,7 @@ def _settled(tmp_path: Path) -> tuple[PipelineCustodyPreparation, BlobRecord]:
     prepared = _prepared(tmp_path, content=_CUSTODY_CONTENT)
     session_id = prepared.storage_path.parent.name
     custody = prepare_pipeline_custody(
-        _arguments(),
+        ReceivedToolArguments(_arguments()),
         prepared,
         session_id=session_id,
         max_storage_per_session=500 * 1024 * 1024,

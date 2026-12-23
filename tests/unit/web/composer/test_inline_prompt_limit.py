@@ -18,14 +18,15 @@ from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.core.blobs_inline import BLOB_INLINE_PER_REF_BYTE_CAP
 from elspeth.web.blobs.service import BlobServiceImpl
+from elspeth.web.composer.call_arguments import CustodySafeArguments
 from elspeth.web.composer.inline_prompt_limit import inline_prompt_counts, new_long_inline_prompt
 from elspeth.web.composer.pipeline_custody import (
     finalize_pipeline_custody,
-    inline_custody_audit_projection,
     inline_custody_manifest_redaction_input,
     prepare_pipeline_custody,
 )
 from elspeth.web.composer.pipeline_planner import PlannerCustodyConfig
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.state import SourceSpec
 from elspeth.web.composer.tool_batch import _finalize_complete_set_pipeline_candidate
@@ -593,7 +594,7 @@ def test_multiple_prompt_members_settle_and_bind(tmp_path: Path) -> None:
     contents = {"prompt_template": "first prompt " * 60, "system_prompt": "second prompt " * 60}
     for field, content in contents.items():
         args["nodes"][0]["options"][field] = {"inline_blob": {"filename": f"{field}.txt", "mime_type": "text/plain", "content": content}}
-    audit_projection = inline_custody_audit_projection(args)
+    audit_projection = CustodySafeArguments.of_call("set_pipeline", args).to_wire()
     manifest_shell = inline_custody_manifest_redaction_input(audit_projection)
     assert all(content not in repr(audit_projection) and content not in repr(manifest_shell) for content in contents.values())
     assert all(
@@ -615,13 +616,13 @@ def test_multiple_prompt_members_settle_and_bind(tmp_path: Path) -> None:
     assert candidate.acceptable, candidate.result.validation.errors
     assert len(candidate.prepared_prompt_blobs) == 2
     preparation = prepare_pipeline_custody(
-        args,
+        ReceivedToolArguments(args),
         None,
         session_id=session_id,
         max_storage_per_session=1_000_000,
         prompt_blobs=candidate.prepared_prompt_blobs,
     )
-    assert "inline_blob" not in str(preparation.arguments)
+    assert "inline_blob" not in str(preparation.arguments.value)
     assert len(preparation.additional_requests) == 1
 
     async def settle() -> None:
@@ -642,7 +643,7 @@ def test_multiple_prompt_members_settle_and_bind(tmp_path: Path) -> None:
         rows = conn.execute(select(blobs_table.c.filename, blobs_table.c.creation_modality)).all()
     assert {row.filename for row in rows} == {"prompt_template.txt", "system_prompt.txt"}
     assert {row.creation_modality for row in rows} == {"llm_generated"}
-    safe = build_set_pipeline_candidate(preparation.arguments, _empty_state(), context)
+    safe = build_set_pipeline_candidate(preparation.arguments.to_wire(), _empty_state(), context)
     assert safe.acceptable, safe.result.validation.errors
     for field, content in contents.items():
         marker = safe.result.updated_state.nodes[0].options[field]
@@ -668,7 +669,7 @@ async def test_approval_candidate_finalization_refuses_long_prompt(tmp_path: Pat
     args["nodes"][0]["options"]["prompt_template"] = "word " * 101
     context = _trained_context(data_dir=tmp_path)
     finalized = await _finalize_complete_set_pipeline_candidate(
-        args,
+        ReceivedToolArguments(args),
         _empty_state(),
         context,
         plugin_snapshot=context.plugin_snapshot,
@@ -743,7 +744,7 @@ async def test_planner_candidate_with_prompt_member_gets_file_and_full_review_sn
             runtime_preflight=None,
         ),
     )
-    safe_pipeline = proposal.proposal.to_dict()["pipeline"]
+    safe_pipeline = deep_thaw(proposal.proposal.pipeline)
     assert "inline_blob" not in str(safe_pipeline)
     marker = safe_pipeline["nodes"][0]["options"]["prompt_template"]
     assert marker["mode"] == "inline_content"
@@ -787,7 +788,7 @@ async def test_planner_changed_call_resends_same_prompt_file_with_new_identity(t
                 runtime_preflight=None,
             ),
         )
-        ids.append(proposal.proposal.to_dict()["pipeline"]["nodes"][0]["options"]["prompt_template"]["blob_ref"])
+        ids.append(deep_thaw(proposal.proposal.pipeline)["nodes"][0]["options"]["prompt_template"]["blob_ref"])
     assert ids[0] != ids[1]
     assert ids[0] == ids[2]
     with engine.begin() as connection:

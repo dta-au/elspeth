@@ -1574,7 +1574,7 @@ def test_state_aware_canonicalization_uses_trusted_existing_source_and_node_ids(
         "outputs": [],
     }
 
-    canonical = canonicalize_authored_node_review_requirements(pipeline, current_state=current)
+    canonical = canonicalize_authored_node_review_requirements(ReceivedToolArguments(pipeline), current_state=current)
 
     source = canonical["sources"]["orders"]["options"][INTERPRETATION_REQUIREMENTS_KEY][0]
     node = canonical["nodes"][0]["options"][INTERPRETATION_REQUIREMENTS_KEY][0]
@@ -6712,10 +6712,10 @@ async def test_real_inline_custody_returns_only_blob_id_and_ready_row(
         ),
     )
 
-    public = proposal.proposal.to_dict()
+    public = deep_thaw(proposal.proposal.pipeline)
     assert "inline_blob" not in canonical_json(public)
     assert raw_content not in canonical_json(public)
-    blob_id = public["pipeline"]["source"]["blob_id"]
+    blob_id = public["source"]["blob_id"]
     with engine.begin() as conn:
         row = conn.execute(select(blobs_table).where(blobs_table.c.id == blob_id)).mappings().one()
         assert conn.execute(select(func.count()).select_from(composition_proposals_table)).scalar_one() == 0
@@ -6760,7 +6760,7 @@ async def test_inline_custody_provenance_uses_terminal_audited_model_returned_or
         ),
     )
 
-    blob_id = proposal.proposal.to_dict()["pipeline"]["source"]["blob_id"]
+    blob_id = deep_thaw(proposal.proposal.pipeline)["source"]["blob_id"]
     with engine.begin() as conn:
         row = conn.execute(select(blobs_table).where(blobs_table.c.id == blob_id)).mappings().one()
 
@@ -7787,10 +7787,10 @@ async def test_blob_content_discovery_buffers_admitted_result_and_redacts_persis
         originating_message=origin,
         custody_config=custody,
     )
-    blob_id = proposal.proposal.to_dict()["pipeline"]["source"]["blob_id"]
+    blob_id = deep_thaw(proposal.proposal.pipeline)["source"]["blob_id"]
     second = _ScriptedCompletion(
         _response_with_call_id("read-content", "get_blob_content", {"blob_id": blob_id}),
-        _response_with_call_id("reuse-source", "emit_pipeline_proposal", {"pipeline": proposal.proposal.to_dict()["pipeline"]}),
+        _response_with_call_id("reuse-source", "emit_pipeline_proposal", {"pipeline": deep_thaw(proposal.proposal.pipeline)}),
     )
     recorder = BufferingRecorder()
     await _plan(
@@ -8240,7 +8240,7 @@ async def test_escape_hatch_provider_identity_reaches_inline_custody(
         },
     )
 
-    blob_id = proposal.proposal.to_dict()["pipeline"]["source"]["blob_id"]
+    blob_id = deep_thaw(proposal.proposal.pipeline)["source"]["blob_id"]
     with engine.begin() as conn:
         row = conn.execute(select(blobs_table).where(blobs_table.c.id == blob_id)).mappings().one()
 

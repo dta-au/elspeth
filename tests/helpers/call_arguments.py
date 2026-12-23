@@ -6,8 +6,13 @@ from collections.abc import Mapping
 from typing import Any
 
 from elspeth.web.composer import received_arguments
-from elspeth.web.composer.call_arguments import _SEAL, RedactedToolArguments
+from elspeth.web.composer.call_arguments import _SEAL, CustodySafeArguments, RedactedToolArguments
 from elspeth.web.composer.received_arguments import ReviewedPipelineArguments
+
+
+def stand_in_custody_safe(value: Mapping[str, Any]) -> CustodySafeArguments:
+    """Hold ``value`` as if its inline content had been taken out."""
+    return CustodySafeArguments(_SEAL, value)
 
 
 def stand_in_redacted(value: Mapping[str, Any]) -> RedactedToolArguments:

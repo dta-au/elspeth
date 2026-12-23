@@ -23,7 +23,7 @@ from pydantic import JsonValue
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
-from elspeth.web.composer.pipeline_custody import PipelineCustodyPreparation, inline_custody_audit_projection
+from elspeth.web.composer.inline_content import holds_inline_content, mark_inline_content
 from elspeth.web.composer.redaction import redact_tool_call_arguments
 from elspeth.web.composer.tool_offer import TOOL_NOT_OFFERED_CODE
 
@@ -69,13 +69,18 @@ class CustodySafeArguments(_HeldArguments):
         """Take the inline content out of a call. Only ``set_pipeline`` can carry it."""
         if tool_name != "set_pipeline":
             return cls(_SEAL, arguments)
-        # The projection rewrites exact dicts and lists, so a frozen value is made plain first.
-        return cls(_SEAL, inline_custody_audit_projection(deep_thaw(arguments)))
+        plain: dict[str, Any] = deep_thaw(arguments)
+        mark_inline_content(plain)
+        return cls(_SEAL, plain)
 
     @classmethod
-    def of_custody(cls, preparation: PipelineCustodyPreparation) -> CustodySafeArguments:
-        """Take the draft in which custody replaced inline content with file ids."""
-        return cls(_SEAL, preparation.arguments)
+    def of_rewritten(cls, arguments: Mapping[str, Any]) -> CustodySafeArguments:
+        """Take the plain draft in which custody replaced inline content with file ids."""
+        if type(arguments) is not dict:
+            raise AuditIntegrityError("Pipeline custody rewrite must be a plain JSON object")
+        if holds_inline_content(arguments):
+            raise AuditIntegrityError("Pipeline custody rewrite left an inline_blob member in proposal arguments")
+        return cls(_SEAL, arguments)
 
     @classmethod
     def of_stored_proposal(cls, authority: AuthoritativePipelineProposal) -> CustodySafeArguments:
@@ -95,7 +100,9 @@ class RedactedToolArguments(_HeldArguments):
 
     def with_inline_content_marked(self) -> RedactedToolArguments:
         """Put the custody marker back where the manifest needed a valid shell."""
-        return RedactedToolArguments(_SEAL, inline_custody_audit_projection(self.to_wire()))
+        plain = self.to_wire()
+        mark_inline_content(plain)
+        return RedactedToolArguments(_SEAL, plain)
 
     def text(self, *path: str) -> str | None:
         """Return the text at ``path``, or ``None`` when it is absent, empty or redacted."""

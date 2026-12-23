@@ -67,6 +67,7 @@ from elspeth.contracts.composer_planner_audit import (
 )
 from elspeth.contracts.composer_progress import ComposerProgressSink, ProviderSizeReason
 from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
+from elspeth.contracts.composer_state import CompositionStatePayload
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json as _primitive_canonical_json
@@ -213,7 +214,7 @@ from elspeth.web.composer.provider_quota import (
 )
 from elspeth.web.composer.provider_retry import retry_delay_seconds
 from elspeth.web.composer.reasoning import ReasoningEffort, apply_reasoning_kwargs
-from elspeth.web.composer.received_arguments import ReceivedToolArguments
+from elspeth.web.composer.received_arguments import ReceivedToolArguments, ReviewedPipelineArguments
 from elspeth.web.composer.recovery_controls import parse_recovery_tool_call, recovery_context_message, recovery_tool_definitions
 from elspeth.web.composer.redaction import SetPipelineArgumentsModel, safe_arg_error_class
 from elspeth.web.composer.required_controls import RequiredControlRefusal
@@ -3064,7 +3065,7 @@ def _attach_planner_evidence(
 
 async def _build_valid_pipeline_plan(
     *,
-    pipeline: Mapping[str, Any],
+    pipeline: ReceivedToolArguments,
     candidate_finalizer: PipelineCandidateFinalizer,
     current_state: CompositionState,
     base: ProposalBase,
@@ -3087,14 +3088,15 @@ async def _build_valid_pipeline_plan(
     # Validate the exact provider-authored payload before adding server-owned
     # interpretation identity/status. Otherwise a forged canonical-looking row
     # would be indistinguishable from the trusted canonicalizer's output.
+    authored = pipeline.to_wire()
     candidate_context = replace(
         terminal_context,
-        tool_arguments_hash=stable_hash({"pipeline": project_composer_authority_payload(pipeline)}),
+        tool_arguments_hash=stable_hash({"pipeline": project_composer_authority_payload(authored)}),
     )
     try:
         candidate = await run_sync(
             build_set_pipeline_candidate,
-            pipeline,
+            authored,
             current_state,
             candidate_context,
         )
@@ -3118,15 +3120,18 @@ async def _build_valid_pipeline_plan(
 
     # Seal and hash the canonical server-owned representation only after the
     # raw authoring boundary accepted the compact review shells.
-    pipeline = canonicalize_authored_node_review_requirements(pipeline, current_state=current_state)
+    reviewed = ReviewedPipelineArguments.of_accepted_candidate(
+        canonicalize_authored_node_review_requirements(pipeline, current_state=current_state), candidate
+    )
+    canonical = reviewed.to_wire()
     candidate_context = replace(
         terminal_context,
-        tool_arguments_hash=stable_hash({"pipeline": project_composer_authority_payload(pipeline)}),
+        tool_arguments_hash=stable_hash({"pipeline": project_composer_authority_payload(canonical)}),
         _interpretation_requirements_are_internal=True,
     )
     candidate = await run_sync(
         build_set_pipeline_candidate,
-        pipeline,
+        canonical,
         current_state,
         candidate_context,
     )
@@ -3136,7 +3141,7 @@ async def _build_valid_pipeline_plan(
     if review_error is not None:
         raise _PipelineCandidateRejected(_failure_result(current_state, review_error, error_code="server_owned_review_protected"))
 
-    safe_pipeline: Mapping[str, Any] = pipeline
+    safe_pipeline: ReviewedPipelineArguments | CustodySafeArguments = reviewed
     # The candidate state that corresponds to ``safe_pipeline``. Custody
     # rewriting below replaces BOTH together — carrying the pre-custody state
     # alongside a custody-rewritten pipeline would hand the staging announce a
@@ -3149,14 +3154,14 @@ async def _build_valid_pipeline_plan(
         if terminal_origin is None:
             raise AuditIntegrityError("Inline pipeline custody requires the exact planner terminal origin")
         preparation = prepare_pipeline_custody(
-            pipeline,
+            reviewed,
             candidate.prepared_inline_blob,
             session_id=originating_message.session_id,
             max_storage_per_session=custody_config.max_storage_per_session,
             prompt_blobs=candidate.prepared_prompt_blobs,
         )
         custody_effect_arguments = EffectArgumentsDigest.emit_pipeline_proposal(
-            envelope_hash=stable_hash({"pipeline": project_composer_authority_payload(preparation.arguments)})
+            envelope_hash=stable_hash({"pipeline": project_composer_authority_payload(preparation.arguments.value)})
         )
         await _await_custody_settlement(
             finalize_pipeline_custody(
@@ -3170,7 +3175,7 @@ async def _build_valid_pipeline_plan(
                 session_operation_authority=custody_config.session_operation_authority,
             )
         )
-        safe_pipeline = cast(dict[str, Any], deep_thaw(preparation.arguments))
+        safe_pipeline = preparation.arguments
         safe_context = replace(
             terminal_context,
             tool_arguments_hash=custody_effect_arguments.value,
@@ -3178,7 +3183,7 @@ async def _build_valid_pipeline_plan(
         )
         safe_candidate = await run_sync(
             build_set_pipeline_candidate,
-            safe_pipeline,
+            safe_pipeline.to_wire(),
             current_state,
             safe_context,
         )
@@ -3189,7 +3194,7 @@ async def _build_valid_pipeline_plan(
 
     return PipelinePlanResult(
         proposal=PipelineProposal.create(
-            pipeline=safe_pipeline,
+            pipeline=safe_pipeline.to_wire(),
             base=base,
             repair_count=repair_count,
             skill_hash=skill_hash,
@@ -3548,7 +3553,7 @@ async def plan_pipeline(
     *,
     intent: str,
     current_state: CompositionState,
-    provider_current_state: Mapping[str, Any],
+    provider_current_state: CompositionStatePayload,
     schemas_loaded: frozenset[tuple[str, str]],
     mark_schema_loaded: Callable[[str, str], None] | None,
     conversation_context: PlannerConversationContext | None = None,
@@ -3719,7 +3724,7 @@ async def _plan_pipeline_inner(
     trail: _PlannerAttemptTrail,
     intent: str,
     current_state: CompositionState,
-    provider_current_state: Mapping[str, Any],
+    provider_current_state: CompositionStatePayload,
     schemas_loaded: frozenset[tuple[str, str]],
     mark_schema_loaded: Callable[[str, str], None] | None,
     conversation_context: PlannerConversationContext | None,
@@ -5078,7 +5083,7 @@ async def _plan_pipeline_inner(
             # Only fingerprinted feedback kinds can repeat; schema feedback
             # carries no rejection identity to compare.
             repeated_terminal_fingerprint = False
-            pipeline: dict[str, Any] | None = None
+            pipeline: ReceivedToolArguments | None = None
             if reply.terminal_canonicalization_error is not None:
                 terminal_feedback = ArgumentErrorResponse(_canonicalization_refusal(call.name, reply.terminal_canonicalization_error))
             elif set(call.arguments.value) != {"pipeline"}:
@@ -5117,13 +5122,13 @@ async def _plan_pipeline_inner(
                                 validated,
                             )
                             recorder.admit_private_candidate(candidate_evidence_id, terminal_admission)
-                            pipeline = payload.pipeline
+                            pipeline = ReceivedToolArguments(payload.pipeline)
                         else:
                             terminal_feedback = validated
             if terminal_feedback is None:
                 assert pipeline is not None
-                authored_source = pipeline["source"] if "source" in pipeline else None
-                authored_sources = pipeline["sources"] if "sources" in pipeline else None
+                authored_source = pipeline.value["source"] if "source" in pipeline.value else None
+                authored_sources = pipeline.value["sources"] if "sources" in pipeline.value else None
                 if authored_source is None and authored_sources is None:
                     # Fingerprinted like every other candidate rejection: a
                     # sourceless candidate re-emitted unchanged must still draw

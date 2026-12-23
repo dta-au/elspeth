@@ -478,7 +478,7 @@ def _canonicalize_authored_source_block(
     invariant="every shape guard on pipeline returns the offending node or block unchanged; never raises on pipeline",
 )
 def canonicalize_authored_node_review_requirements(
-    pipeline: Mapping[str, Any],
+    pipeline: ReceivedToolArguments,
     *,
     current_state: CompositionState | None = None,
 ) -> dict[str, JsonValue]:
@@ -509,10 +509,11 @@ def canonicalize_authored_node_review_requirements(
     its unaffected nodes are never mutated. Idempotent: a row that already
     carries ``id`` and ``status`` is left untouched.
     """
+    authored = pipeline.to_wire()
     current_nodes = {node.id: node for node in current_state.nodes} if current_state is not None else {}
-    nodes = pipeline["nodes"] if "nodes" in pipeline else None
+    nodes = authored["nodes"] if "nodes" in authored else None
     if not isinstance(nodes, (list, tuple)):
-        return cast(dict[str, JsonValue], dict(pipeline))
+        return cast(dict[str, JsonValue], authored)
     new_nodes: list[Any] = []
     nodes_changed = False
     for node in nodes:
@@ -544,7 +545,7 @@ def canonicalize_authored_node_review_requirements(
         new_node["options"] = canonical_options
         new_nodes.append(new_node)
         nodes_changed = True
-    normalized = dict(pipeline)
+    normalized = dict(authored)
     if nodes_changed:
         normalized["nodes"] = new_nodes
 
@@ -2478,7 +2479,7 @@ def _execute_set_pipeline(
     preparation = None
     if candidate.prepared_prompt_blobs:
         preparation = prepare_pipeline_custody(
-            custody_args,
+            ReceivedToolArguments(custody_args),
             None,
             session_id=session_id,
             max_storage_per_session=max_storage,
@@ -2531,7 +2532,7 @@ def _execute_set_pipeline(
             error_code="blob_quota_exceeded",
             rejected_component=None,
         )
-    safe_candidate = build_set_pipeline_candidate(preparation.arguments, state, context)
+    safe_candidate = build_set_pipeline_candidate(preparation.arguments.value, state, context)
     if (
         (candidate.acceptable and not safe_candidate.acceptable)
         or safe_candidate.prepared_inline_blob is not None

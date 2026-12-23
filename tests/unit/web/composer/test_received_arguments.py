@@ -156,7 +156,7 @@ def test_the_checks_before_admission_get_exact_json(monkeypatch: pytest.MonkeyPa
     assert all(value == _draft() and _exact_json(value) for value in seen.values())
 
 
-def test_only_the_two_reviewing_steps_make_reviewed_arguments() -> None:
+def test_only_the_reviewing_steps_make_reviewed_arguments() -> None:
     """The type states that a check has run, so the places that can say so are a closed set."""
     makers: set[tuple[str, str]] = set()
     seals: set[str] = set()
@@ -174,6 +174,7 @@ def test_only_the_two_reviewing_steps_make_reviewed_arguments() -> None:
                 seals.add(relative)
     assert makers == {
         ("web/composer/tool_batch.py", "ReviewedPipelineArguments.of_accepted_candidate"),
+        ("web/composer/pipeline_planner.py", "ReviewedPipelineArguments.of_accepted_candidate"),
         ("web/composer/pipeline_commit.py", "ReviewedPipelineArguments.of_stored_proposal"),
     }
     assert seals == set()

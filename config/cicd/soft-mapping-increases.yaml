@@ -953,6 +953,15 @@ reasons:
       The step that takes inline content out of what the model sent, also when that is
       malformed. What it returns is typed.
   - file: src/elspeth/web/composer/call_arguments.py
+    context: CustodySafeArguments.of_call
+    position: annassign:plain
+    form: dict[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Not typed yet. The plain copy of a set_pipeline draft in which this step puts the
+      marker. What it returns is typed.
+  - file: src/elspeth/web/composer/call_arguments.py
     context: RedactedToolArguments.of_call
     position: param:arguments
     form: Mapping[str, Any]
@@ -1033,3 +1042,21 @@ reasons:
     reason: >-
       A plain copy for the schema check and the argument model, which decide whether the
       object is admitted.
+  - file: src/elspeth/web/composer/call_arguments.py
+    context: CustodySafeArguments.of_rewritten
+    position: param:arguments
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      The step that takes a draft whose inline files were replaced by their file
+      bindings, and refuses it if any inline content is left. What it returns is typed.
+  - file: src/elspeth/web/composer/pipeline_custody.py
+    context: _DraftInlineContent.parse
+    position: param:inline_blob
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      The step that reads the four fields of an inline file the model wrote, or refuses
+      it. What it returns is typed.

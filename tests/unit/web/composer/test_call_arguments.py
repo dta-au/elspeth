@@ -13,6 +13,7 @@ import json
 from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import pytest
@@ -80,11 +81,11 @@ def test_the_seal_and_the_special_constructors_stay_where_they_belong() -> None:
             if isinstance(node, ast.ImportFrom) and node.module == "elspeth.web.composer.call_arguments":
                 if any(alias.name in ("_SEAL", "_HeldArguments", "*") for alias in node.names):
                     seal_users.add(path.name)
-            elif isinstance(node, ast.Attribute) and node.attr in ("of_custody", "of_stored_proposal", "of_checked_record", "_SEAL"):
+            elif isinstance(node, ast.Attribute) and node.attr in ("of_rewritten", "of_stored_proposal", "of_checked_record", "_SEAL"):
                 calls[(path.name, ast.unparse(node))] += 1
     assert seal_users == set()
     assert calls == {
-        ("tool_batch.py", "CustodySafeArguments.of_custody"): 1,
+        ("pipeline_custody.py", "CustodySafeArguments.of_rewritten"): 1,
         ("pipeline_commit.py", "CustodySafeArguments.of_stored_proposal"): 1,
         ("pipeline_commit.py", "ReviewedPipelineArguments.of_stored_proposal"): 1,
         ("audit_storage.py", "RecordedArguments.of_checked_record"): 3,
@@ -99,6 +100,29 @@ def test_custody_safe_arguments_hold_no_inline_content(frozen: bool) -> None:
     assert safe.to_wire()["source"]["inline_blob"] == _MARKER
     assert list(safe.to_wire()["source"]) == list(_PIPELINE["source"])
     assert "INLINE_CANARY" not in repr(safe)
+
+
+def test_inline_content_is_marked_at_every_depth() -> None:
+    held = {"filename": "p.txt", "mime_type": "text/plain", "content": "INLINE_CANARY"}
+    draft = {"nodes": [{"options": {"queries": [{"template": {"inline_blob": held}}], "prompt_template": {"inline_blob": held}}}]}
+    safe = CustodySafeArguments.of_call("set_pipeline", draft).to_wire()
+    assert safe == {
+        "nodes": [{"options": {"queries": [{"template": {"inline_blob": _MARKER}}], "prompt_template": {"inline_blob": _MARKER}}}]
+    }
+    assert draft["nodes"][0]["options"]["prompt_template"] == {"inline_blob": held}
+
+
+def test_a_rewritten_draft_with_inline_content_is_not_custody_safe() -> None:
+    draft: dict[str, Any] = {
+        "source": {"blob_id": "b", "inline_blob": None},
+        "nodes": [{"options": {"prompt_template": {"mode": "inline_content"}}}],
+    }
+    assert CustodySafeArguments.of_rewritten(draft).to_wire() == draft
+    draft["nodes"][0]["options"]["prompt_template"] = {"inline_blob": {}}
+    with pytest.raises(AuditIntegrityError, match="left an inline_blob"):
+        CustodySafeArguments.of_rewritten(draft)
+    with pytest.raises(AuditIntegrityError, match="plain JSON object"):
+        CustodySafeArguments.of_rewritten(MappingProxyType(draft))
 
 
 def test_held_arguments_do_not_follow_later_changes() -> None:
