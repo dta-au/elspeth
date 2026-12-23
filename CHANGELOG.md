@@ -795,6 +795,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   a row does not have takes the column's default.
 - The MCP outcome analysis counts a token as non-terminal only while it has no completed outcome.
   `non_terminal_tokens` counted one for every hold of an aggregation, also for rows that had finished.
+- On SQLite stores, the Web API now gives the times of run outputs, run diagnostics, the audit story and Composer
+  preferences with their zone (UTC). They came without one, so a browser outside UTC showed the time of an output, or
+  the start of a run in the audit story, wrong by its own offset.
+- When a run starts again before its first step, the start event carries the stored start time in UTC. On SQLite stores
+  the Datadog exporter placed that event wrong by the machine's offset from UTC.
 
 ### Dependencies
 

@@ -9,18 +9,20 @@ can enumerate and re-fetch every sink output the run produced.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 from pydantic import ValidationError
-from sqlalchemy import text
+from sqlalchemy import text, update
 
 from elspeth.contracts import NodeType
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
+from elspeth.core.landscape.schema import artifacts_table
 from elspeth.web.execution.outputs import (
     load_run_outputs_for_settings,
     path_or_uri_to_filesystem_path,
@@ -131,6 +133,19 @@ def test_load_run_outputs_returns_all_artifacts_without_preview_cap(tmp_path: Pa
         assert response.run_id == run_id
         assert response.landscape_run_id == run_id
         assert len(response.artifacts) == 25
+
+
+def test_artifact_time_read_from_sqlite_names_utc(tmp_path: Path) -> None:
+    """The output panel shows this time in the browser's zone, so the answer must name the stored zone."""
+    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'audit.db'}") as db:
+        _seed_run_with_artifacts(db, "web-run-1", [("art-1", str(tmp_path / "out.csv"), "a" * 64, 1, "sink")])
+        stored = datetime(2026, 5, 15, 13, 0, tzinfo=UTC)
+        with db.write_connection() as conn:
+            conn.execute(update(artifacts_table).values(created_at=stored))
+        (artifact,) = load_run_outputs_from_db(db, run_id="web-run-1", landscape_run_id="web-run-1").artifacts
+
+    assert artifact.created_at == stored
+    assert artifact.model_dump(mode="json")["created_at"] == "2026-05-15T13:00:00Z"
 
 
 def test_load_run_outputs_records_exists_now_filesystem_check(tmp_path: Path) -> None:

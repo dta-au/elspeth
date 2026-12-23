@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import event, select, text
@@ -94,6 +94,7 @@ def engine():
             "alice-tutorial-progress-counter",
             "alice-show-advanced",
             "alice-flag-derivation",
+            "alice-utc",
         ):
             ensure_test_identity(conn, identity_id=identity_id)
     yield eng
@@ -152,7 +153,24 @@ def test_get_for_user_with_row_returns_real_updated_at(service):
     assert prefs.updated_at is not None
     with service._engine.connect() as conn:
         stored = conn.execute(select(user_preferences_table.c.updated_at).where(user_preferences_table.c.user_id == user)).scalar_one()
-    assert prefs.updated_at == stored
+    assert stored.tzinfo is None
+    assert prefs.updated_at == stored.replace(tzinfo=UTC)
+
+
+def test_every_stored_time_is_answered_in_utc(service):
+    """SQLite returns the stored UTC times without a zone; the answer must name it."""
+    stamp = datetime(2026, 5, 15, 13, 0, tzinfo=UTC)
+    first = UpdateComposerPreferencesRequest(
+        freeform_intro_dismissed_at=stamp, tutorial_completed_at=stamp, tutorial_completed_via="complete"
+    )
+    asyncio.run(service.update_composer_preferences("alice-utc", first))
+    transition = asyncio.run(service.update_composer_preferences("alice-utc", UpdateComposerPreferencesRequest(show_advanced=True)))
+    read = asyncio.run(service.get_composer_preferences("alice-utc"))
+
+    for prefs in (transition.prior.value, transition.current, read):
+        assert prefs.freeform_intro_dismissed_at == stamp
+        assert prefs.tutorial_completed_at == stamp
+        assert prefs.updated_at.utcoffset() == timedelta(0)
 
 
 def test_update_persists_and_round_trips(service):
@@ -183,7 +201,7 @@ def test_patch_sets_tutorial_completed_at(service):
     assert result.current.tutorial_completed_at == stamp
 
     prefs = asyncio.run(service.get_composer_preferences("alice-tutorial-set"))
-    assert prefs.tutorial_completed_at == stamp.replace(tzinfo=None) or prefs.tutorial_completed_at == stamp
+    assert prefs.tutorial_completed_at == stamp
 
 
 def test_patch_can_set_tutorial_completion_in_one_call(service):
@@ -217,7 +235,7 @@ def test_partial_update_preserves_tutorial_completed_at(service):
     )
 
     prefs = asyncio.run(service.get_composer_preferences("alice-tutorial-preserve"))
-    assert prefs.tutorial_completed_at == stamp.replace(tzinfo=None) or prefs.tutorial_completed_at == stamp
+    assert prefs.tutorial_completed_at == stamp
 
 
 def test_explicit_null_clears_tutorial_completed_at(service):
@@ -255,7 +273,7 @@ def test_absent_tutorial_field_preserves_but_explicit_null_clears(service):
     assert "tutorial_completed_at" not in absent_payload.model_fields_set
     asyncio.run(service.update_composer_preferences(user, absent_payload))
     after_absent = asyncio.run(service.get_composer_preferences(user))
-    assert after_absent.tutorial_completed_at == stamp.replace(tzinfo=None) or after_absent.tutorial_completed_at == stamp
+    assert after_absent.tutorial_completed_at == stamp
 
     null_payload = UpdateComposerPreferencesRequest(tutorial_completed_at=None)
     assert "tutorial_completed_at" in null_payload.model_fields_set
@@ -537,19 +555,7 @@ def test_partial_update_only_touches_provided_fields(service):
     )
     prefs = asyncio.run(service.get_composer_preferences("alice-partial"))
     assert prefs.show_advanced is True  # not reset by the partial update
-    # Panel S2: assert UTC-equality rather than codifying tzinfo-stripping
-    # as expected behaviour. SQLite (in SQLAlchemy's DateTime(timezone=True)
-    # binding for the pysqlite dialect) currently returns naive datetimes;
-    # we reattach UTC for the comparison so a future driver that preserves
-    # tzinfo keeps the test passing rather than failing on a "wrong" answer.
-    # The earlier .replace(tzinfo=None)-on-both-sides assertion was a
-    # locked-in buggy expectation per
-    # feedback_locked_in_buggy_expectations.md.
-    assert prefs.freeform_intro_dismissed_at is not None
-    got = prefs.freeform_intro_dismissed_at
-    if got.tzinfo is None:
-        got = got.replace(tzinfo=UTC)
-    assert got == stamp
+    assert prefs.freeform_intro_dismissed_at == stamp
 
 
 def test_empty_patch_on_no_row_does_not_insert(service, engine):
