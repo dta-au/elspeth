@@ -883,7 +883,10 @@ _EXPECTED_DML_COUNT = 270
 # run: e006f5b064d47181 -> 35a174e55735acd0 and 87268f6f28666f67 -> a7e41074dc7134cd. Same
 # leader fence. Measured by the gate's scanner against the base tree: two moved, 263 remain,
 # write set unchanged.
-_EXPECTED_DML_INVENTORY_SHA256 = "6cc3c9deb1f4e7521a05ec365663d2242f49d2e5447d39402c2dd8e23ea9b256"
+# The three inserts of node_states also write claim_first_attempt: begin_node_state,
+# _insert_completed_on and record_failed_source_quarantine_state_on. Measured by the gate's
+# scanner on the merged tree: 270 before and after, write set unchanged.
+_EXPECTED_DML_INVENTORY_SHA256 = "2b869faf5de9135785f1788f1fd6bcd0332bba275689cef8241dc04b8c314099"
 _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
     {
         ("aggregation_result_members", "insert"),
