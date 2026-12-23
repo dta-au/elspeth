@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, Literal, Never, cast, final
 from uuid import UUID
 
 import structlog
-from sqlalchemy.exc import DBAPIError, OperationalError, SQLAlchemyError
+from sqlalchemy.exc import DBAPIError, DisconnectionError, InterfaceError, OperationalError, SQLAlchemyError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from elspeth.contracts import errors as contract_errors
@@ -126,16 +126,28 @@ _SLOW_RENEWAL_LOG_SECONDS = 2.0
 # end). Logging only; touched only on the event loop; bounded oldest-first.
 _RENEWAL_FINISHED_AT: dict[tuple[str, str, int], float] = {}
 _RENEWAL_FINISHED_RETAINED = 1_024
-# A plain-branch renewal that raises ``OperationalError`` (transient database
-# contention) is retried only while a retry taking as long as the failed
-# attempt would finish before the lease expires, and only this many times in a
-# row: the same bound as the membership heartbeat and the orphan sweeper. Every
-# other renewal error loses the lease at once.
-_RENEWAL_MAX_CONSECUTIVE_TRANSIENT_FAILURES = 5
+# After a renewal that got no answer from the database, the next attempt comes
+# this soon (or after the ordinary interval, when that is shorter), until the
+# lease's own end. Any other renewal error loses the lease at once.
+_RENEWAL_RETRY_PAUSE_SECONDS = 1.0
 # SQLite stamps lease expiry with CURRENT_TIMESTAMP, which has whole-second
 # resolution, so its expiry can fall up to a second before the monotonic
-# reading plus the lease length. The retry window reserves that second.
-_RENEWAL_RETRY_CLOCK_SLACK_SECONDS = 1.0
+# reading plus the lease length. The lease's own end reserves that second.
+_LEASE_END_CLOCK_SLACK_SECONDS = 1.0
+# The pause between two tries of a running pipeline's unanswered statement. Each
+# try already waits out the store's own limit (5 s for a held SQLite file); the
+# pause only keeps a store that refuses at once from being asked in a tight loop.
+_UNANSWERED_STATEMENT_PAUSE_SECONDS = 0.5
+
+# A sessions-store failure that says nothing about the lease: a held lock, a
+# server that went away, a dead connection found at checkout, a pool with no
+# connection to give. Any other database error is an answer.
+_UNANSWERED_STATEMENT_ERRORS: tuple[type[SQLAlchemyError], ...] = (
+    OperationalError,
+    InterfaceError,
+    PoolTimeoutError,
+    DisconnectionError,
+)
 
 slog = structlog.get_logger()
 type ArchiveLifecycleCallback = Callable[[], Awaitable[None]]
@@ -143,6 +155,14 @@ type ArchiveLifecycleCallback = Callable[[], Awaitable[None]]
 
 async def _noop_archive_lifecycle_callback() -> None:
     return
+
+
+def leaves_the_lease_unproved(error: BaseException) -> bool:
+    """Whether a failed sessions-store statement got no answer, so it proves neither that a lease is held nor that it is lost.
+
+    Every ``OperationalError`` counts, a full disk or a missing table included: whoever tries one again bounds it by the lease's length.
+    """
+    return isinstance(error, _UNANSWERED_STATEMENT_ERRORS) or (isinstance(error, DBAPIError) and error.connection_invalidated)
 
 
 def _has_required_lifecycle_failure(error: BaseException) -> bool:
@@ -559,8 +579,8 @@ class SessionOperationLease:
     ) -> None:
         # ``lease_extended_at`` is the monotonic time read before the SQL that
         # last set this lease's expiry, or ``None`` when that time is unknown
-        # (an adopted lease); renewal tolerates no transient failure until it
-        # knows when the lease expires. No statement may precede the guards:
+        # (an adopted lease); nothing is tried again until the lease's end is
+        # known. Every renewal that succeeds moves it. No statement may precede the guards:
         # the required-work reserve contract pins them first.
         if required_work is not None:
             if type(required_work) is not RequiredWorkCoordinator:
@@ -969,6 +989,21 @@ class SessionOperationLease:
         """First renewal failure, retained without low-level retry laundering."""
         return self._renewal_error
 
+    def seconds_left(self) -> float | None:
+        """How long this lease still lasts by this process's clock; not above zero once it has ended.
+
+        Measured from the reading taken before the SQL that last set the
+        expiry, less the slack for the database clock's resolution. ``None``
+        when no such reading exists yet (an adopted lease before its first
+        renewal). This is the one bound for trying an unanswered statement
+        again; the database stays the authority on whether the lease is held.
+        Any thread may ask.
+        """
+        extended_at = self._lease_extended_at
+        if extended_at is None:
+            return None
+        return extended_at + self._lease_seconds - _LEASE_END_CLOCK_SLACK_SECONDS - time.monotonic()
+
     @property
     def closed(self) -> bool:
         return self._closed
@@ -1004,6 +1039,62 @@ class SessionOperationLease:
             if type(validated) is not SessionOperationContext or validated != self._context:
                 raise RuntimeError("fork child authority guard changed immutable context")
         self.raise_if_lost()
+
+    def guard_running_pipeline(self) -> None:
+        """``guard_external_effect`` for the threads of a running pipeline: it waits out an unanswered store.
+
+        Starting, cancelling and recovering a run use ``guard_external_effect``
+        itself, which never waits.
+        """
+        self.until_answered(self.guard_external_effect)
+
+    def until_answered[T](self, statement: Callable[[], T]) -> T:
+        """Return ``statement``'s result, trying it again while it gets no answer and this lease lasts.
+
+        A sessions store that gives no answer does not say the lease is lost.
+        At the lease's own end it has expired, and that owned loss is raised,
+        never the store's error. A proved loss, a refusal and any other error
+        are raised at once, and so is the error of a lease whose end is not
+        known yet. A loss the renewal recorded meanwhile is the answer. When a
+        whole lease length passes and the renewal still succeeds, the store
+        does answer, only not to this statement: its error is raised.
+
+        It sleeps, so it belongs to the pipeline's worker thread and its plugin
+        threads, and it refuses to run on an event loop. ``statement`` must
+        raise the store's own error only when a second try cannot repeat an
+        effect that counts.
+        """
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            raise contract_errors.FrameworkBugError("An unanswered session store must not be waited out on an event loop")
+        refused_until: float | None = None
+        while True:
+            try:
+                return statement()
+            except Exception as error:
+                if not leaves_the_lease_unproved(error):
+                    raise
+                self.raise_if_lost()
+                left = self.seconds_left()
+                if left is None:
+                    raise
+                if left <= 0.0:
+                    raise SessionOperationFenceLost(FenceLossReason.LEASE_EXPIRED) from error
+                if refused_until is None:
+                    refused_until = time.monotonic() + self._lease_seconds
+                    slog.warning(
+                        "session_operation_statement_unanswered",
+                        session_id=self._context.fence.session_id,
+                        exc_class=type(error).__name__,
+                        lease_seconds_left=round(left, 3),
+                        operator_action="none while the lease lasts; check the session store if this repeats",
+                    )
+                elif time.monotonic() >= refused_until:
+                    raise
+                time.sleep(min(_UNANSWERED_STATEMENT_PAUSE_SECONDS, left))
 
     async def wait_until_lost(self, *, cancellation_observations: list[asyncio.CancelledError] | None = None) -> BaseException:
         """Wait until renewal proves or reports that authority is no longer safe."""
@@ -1053,13 +1144,12 @@ class SessionOperationLease:
                 raise contract_errors.AuditIntegrityError("EXECUTE renewal lacks actual Task ownership")
             obligation.bind_actual_renewal_task(self, actual_task)
             self._renewal_task = actual_task
-        renewed_at = self._lease_extended_at
-        transient_failures = 0
+        unanswered_attempts = 0
         while not self._stop_renewal.is_set():
             with suppress(TimeoutError):
                 await asyncio.wait_for(
                     self._stop_renewal.wait(),
-                    timeout=self._renew_interval_seconds,
+                    timeout=self._seconds_to_next_renewal(unanswered_attempts),
                 )
             if self._stop_renewal.is_set():
                 return
@@ -1111,60 +1201,53 @@ class SessionOperationLease:
                 self._record_renewal_error(renewal_error)
                 return
             except Exception as renewal_error:
-                transient_failures += 1
-                failed_at = time.monotonic()
-                # An adopted lease has no reading of when its expiry was last
-                # set, so it retries nothing until its first renewal succeeds.
-                if renewed_at is None or not self._retries_transient_renewal_failure(
-                    renewal_error,
-                    renewed_at=renewed_at,
-                    attempt_started_at=attempt_started_at,
-                    failed_at=failed_at,
-                    consecutive_failures=transient_failures,
-                ):
-                    self._record_renewal_error(renewal_error)
+                unanswered_attempts += 1
+                loss = self._loss_after_failed_renewal(renewal_error)
+                if loss is not None:
+                    self._record_renewal_error(loss)
                     return
                 try:
-                    self._log_renewal_retry(
-                        renewal_error, consecutive_failures=transient_failures, seconds_since_renewal=failed_at - renewed_at
-                    )
+                    self._log_renewal_retry(renewal_error, consecutive_failures=unanswered_attempts)
                 except Exception:
                     # The loss is recorded before a logging fault ends renewal.
                     self._record_renewal_error(renewal_error)
                     raise
             else:
-                renewed_at = attempt_started_at
-                transient_failures = 0
+                self._lease_extended_at = attempt_started_at
+                unanswered_attempts = 0
 
-    def _retries_transient_renewal_failure(
-        self,
-        error: Exception,
-        *,
-        renewed_at: float,
-        attempt_started_at: float,
-        failed_at: float,
-        consecutive_failures: int,
-    ) -> bool:
-        """True when a plain-branch renewal may try again after ``error``.
+    def _seconds_to_next_renewal(self, unanswered_attempts: int) -> float:
+        """The wait before the next renewal: the interval, or a short pause after one that got no answer.
 
-        Only ``OperationalError`` models transient contention. The retry
-        starts one interval after ``failed_at`` and is allowed only when a
-        retry taking as long as the failed attempt would finish, with one
-        second of slack for the database clock's resolution, before the lease
-        expires, measured from the reading taken before the SQL that last
-        extended it. The retry's own duration is not bounded here, and the
-        database refuses a late renewal and every fenced write. A
-        required-work renewal is never retried: its failed ticket stays with
-        the coordinator.
+        The pause never runs past the lease's end, so the last attempt starts
+        while the lease can still be extended.
         """
-        if not isinstance(error, OperationalError) or self._required_work is not None:
-            return False
-        if consecutive_failures >= _RENEWAL_MAX_CONSECUTIVE_TRANSIENT_FAILURES:
-            return False
-        retry_finishes_at = failed_at + self._renew_interval_seconds + (failed_at - attempt_started_at)
-        return retry_finishes_at - renewed_at + _RENEWAL_RETRY_CLOCK_SLACK_SECONDS < self._lease_seconds
+        left = self.seconds_left()
+        if unanswered_attempts == 0 or left is None:
+            return self._renew_interval_seconds
+        return max(0.0, min(self._renew_interval_seconds, _RENEWAL_RETRY_PAUSE_SECONDS, left))
 
-    def _log_renewal_retry(self, error: Exception, *, consecutive_failures: int, seconds_since_renewal: float) -> None:
+    def _loss_after_failed_renewal(self, error: Exception) -> BaseException | None:
+        """The loss a failed renewal means, or ``None`` when the renewal is tried again.
+
+        A renewal that got no answer is tried again until the lease's own end;
+        then the lease has expired, and that is the loss, with the last error
+        as its cause. The attempt's own duration is not bounded here: the
+        database refuses a late renewal and every fenced write. An error that
+        is an answer is the loss itself. So is any error while the lease's end
+        is unknown, and any error of a required-work renewal, whose failed
+        ticket stays with the coordinator.
+        """
+        left = self.seconds_left()
+        if left is None or self._required_work is not None or not leaves_the_lease_unproved(error):
+            return error
+        if left > 0.0:
+            return None
+        expired = SessionOperationFenceLost(FenceLossReason.LEASE_EXPIRED)
+        expired.__cause__ = error
+        return expired
+
+    def _log_renewal_retry(self, error: Exception, *, consecutive_failures: int) -> None:
         # exc_info is deliberately omitted: SQLAlchemy cause chains carry the
         # database URL.
         slog.warning(
@@ -1175,7 +1258,7 @@ class SessionOperationLease:
             operation_kind=self._context.operation_kind.value,
             exc_class=type(error).__name__,
             consecutive_failures=consecutive_failures,
-            seconds_since_renewal=round(seconds_since_renewal, 3),
+            lease_seconds_left=None if (left := self.seconds_left()) is None else round(left, 3),
         )
 
     async def _run_required_renewal_attempt(

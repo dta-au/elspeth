@@ -36,7 +36,7 @@ from elspeth.contracts.errors import GracefulShutdownError
 from elspeth.core.payload_ledger.activation import ActivationTarget
 from elspeth.web.app import create_app
 from elspeth.web.async_workers import run_lease_upkeep_in_worker
-from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata, SourceSpec
+from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.config import WebSettings
 from elspeth.web.coordination.upkeep_engine import lease_upkeep_authority
 from elspeth.web.enroll import enroll
@@ -324,6 +324,7 @@ async def _run_with_a_held_write(
     give_up_seconds: float | None = None,
     deployment: ActivationTarget | None = None,
     snapshot_for_resume: bool = False,
+    through_a_transform: bool = False,
 ) -> AsyncIterator[_HeldRun]:
     """Start a run whose first write of the ``hold`` kind is held until ``release`` is set.
 
@@ -335,6 +336,7 @@ async def _run_with_a_held_write(
     ordinary call that runs slowly is not counted beside the held one.
     The run's lease keeps its ordinary length for the same reason; a test that
     needs it short shortens it on the held run (``_HeldRun.shorten_lease``).
+    ``through_a_transform`` puts one ``passthrough`` step between input and output.
     """
     for name in ("blobs", "outputs", "runs"):
         (tmp_path / name).mkdir()
@@ -352,6 +354,7 @@ async def _run_with_a_held_write(
         composer_boot_probe_enabled=False,
         composer_rate_limit_per_minute=10,
         shareable_link_signing_key=b"\x00" * 32,
+        plugin_allowlist=("transform:passthrough",) if through_a_transform else (),
     )
     scenario_failures: list[BaseException] = []
     async with _preserve_first_failure(scenario_failures), AsyncExitStack() as app_lifetime:
@@ -381,11 +384,29 @@ async def _run_with_a_held_write(
         state = CompositionState(
             source=SourceSpec(
                 plugin="csv",
-                on_success="primary",
+                on_success="rows" if through_a_transform else "primary",
                 options=source_options,
                 on_validation_failure="discard",
             ),
-            nodes=(),
+            nodes=(
+                NodeSpec(
+                    id="copy",
+                    node_type="transform",
+                    plugin="passthrough",
+                    input="rows",
+                    on_success="primary",
+                    on_error="discard",
+                    options={"schema": _SCHEMA},
+                    condition=None,
+                    routes=None,
+                    fork_to=None,
+                    branches=None,
+                    policy=None,
+                    merge=None,
+                ),
+            )
+            if through_a_transform
+            else (),
             edges=(),
             outputs=(
                 OutputSpec(name="primary", plugin="csv", options={"path": str(output_file), "schema": _SCHEMA}, on_write_failure="discard"),

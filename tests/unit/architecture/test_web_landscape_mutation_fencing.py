@@ -11769,7 +11769,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/web/coordination/lifecycle.py",
             "SessionOperationLease",
-            "3b879168cad5ac6c6edf6fc2d310933a8ce6e8e27bcd6cf97bee7cc8f9c79e4e",
+            "46eac91403eef890e735f993b7c2f890955bd619e8dae3f25aa11a7cea4e0b25",
         ),
         (
             "src/elspeth/web/coordination/lifecycle.py",
@@ -11857,8 +11857,8 @@ def _reserve_sink_effect_disjoint_receipts(units):
             for name, value in (
                 ("payload_store", "payload_store"),
                 (route, route),
-                ("pre_effect_guard", "session_operation_lease.guard_external_effect"),
-                ("check_coordination_latch", "session_operation_lease.guard_external_effect"),
+                ("pre_effect_guard", "session_operation_lease.guard_running_pipeline"),
+                ("check_coordination_latch", "session_operation_lease.guard_running_pipeline"),
             )
         ):
             return ["sink-effect Web store or latch dispatch changed"], {}
@@ -12912,7 +12912,7 @@ def _reserve_supported_boundary(units):
     receivers.setdefault("elspeth.core.landscape.execution.result_payloads.SinkPayloads", set()).update({"acquire", "publish_on"})
     receivers.setdefault("elspeth.engine.orchestrator.export_renewal.ExportRenewal", set()).add("reserve")
     receivers.setdefault("elspeth.web.coordination.lifecycle.SessionOperationLease", set()).update(
-        {"guard_external_effect", "raise_if_lost"}
+        {"guard_external_effect", "guard_running_pipeline", "until_answered", "raise_if_lost"}
     )
     installation = [unit for unit in units if unit.path == "src/elspeth/web/operator_telemetry_installation.py"]
     if len(installation) != 1:

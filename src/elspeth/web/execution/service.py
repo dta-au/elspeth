@@ -258,6 +258,7 @@ from elspeth.web.sessions.protocol import (
     CompositionStateNotFoundError,
     IllegalRunTransitionError,
     RunAlreadyActiveError,
+    RunEventRecord,
     RunNotFoundError,
     RunRecord,
     SessionNotFoundError,
@@ -5253,8 +5254,8 @@ class ExecutionServiceImpl:
                         payload_policy=payload_policy,
                         settings=settings,
                         shutdown_event=shutdown_event,
-                        pre_effect_guard=session_operation_lease.guard_external_effect,
-                        check_coordination_latch=session_operation_lease.guard_external_effect,
+                        pre_effect_guard=session_operation_lease.guard_running_pipeline,
+                        check_coordination_latch=session_operation_lease.guard_running_pipeline,
                     )
                 else:
                     handed_to_engine = True
@@ -5284,8 +5285,8 @@ class ExecutionServiceImpl:
                             admission_decision=admission_decision,
                         ),
                         run_prompt_inputs=_run_prompt_input_evidence(prompt_snapshots),
-                        check_coordination_latch=session_operation_lease.guard_external_effect,
-                        pre_effect_guard=session_operation_lease.guard_external_effect,
+                        check_coordination_latch=session_operation_lease.guard_running_pipeline,
+                        pre_effect_guard=session_operation_lease.guard_running_pipeline,
                         run_start_permit=run_start_permit,
                     )
 
@@ -6117,11 +6118,18 @@ class ExecutionServiceImpl:
         *,
         clock: RunProviderAttemptClock | None = None,
     ) -> str:
-        """Persist an admitted pending attempt before the provider can spend."""
-        session_operation_lease.guard_external_effect()
-        attempt = self._session_service.begin_run_provider_attempt_sync(
-            session_operation_context=session_operation_lease.context,
-            run_id=run_uuid,
+        """Persist an admitted pending attempt before the provider can spend.
+
+        An unanswered store is asked again while the lease lasts. The store's
+        own error means no attempt was written; an attempt whose commit is
+        unknown is an ``AuditIntegrityError`` and is never written twice.
+        """
+        session_operation_lease.guard_running_pipeline()
+        attempt = session_operation_lease.until_answered(
+            lambda: self._session_service.begin_run_provider_attempt_sync(
+                session_operation_context=session_operation_lease.context,
+                run_id=run_uuid,
+            )
         )
         if clock is not None:
             clock.bind(attempt)
@@ -6137,17 +6145,23 @@ class ExecutionServiceImpl:
         landscape_db: LandscapeDB,
         landscape_run_id: str,
     ) -> None:
-        """Settle one pending attempt using its committed Landscape outcome."""
-        session_operation_lease.guard_external_effect()
+        """Settle one pending attempt using its committed Landscape outcome.
+
+        An unanswered store is asked again while the lease lasts; a settlement
+        whose commit is unknown is an ``AuditIntegrityError`` and is not.
+        """
+        session_operation_lease.guard_running_pipeline()
         entries = tuple(
             entry for entry in _run_token_usage_entries(landscape_db, landscape_run_id=landscape_run_id) if entry.call_id == call_id
         )
         if len(entries) != 1:
             raise AuditIntegrityError(f"Run {run_uuid} provider outcome must identify exactly one durable LLM call")
-        self._session_service.settle_run_provider_attempt_sync(
-            session_operation_context=session_operation_lease.context,
-            attempt_id=attempt_id,
-            entry=entries[0],
+        session_operation_lease.until_answered(
+            lambda: self._session_service.settle_run_provider_attempt_sync(
+                session_operation_context=session_operation_lease.context,
+                attempt_id=attempt_id,
+                entry=entries[0],
+            )
         )
 
     def _record_run_token_usage(
@@ -6321,6 +6335,7 @@ class ExecutionServiceImpl:
             run_id,
             run_event,
             session_operation_lease=session_operation_lease,
+            waits_out_the_store=True,
         )
         if broadcast_result.dropped_count > 0:
             assert broadcast_result.drop_reason is not None, "BroadcastResult with drops must carry a drop_reason"
@@ -6335,12 +6350,39 @@ class ExecutionServiceImpl:
         run_event: RunEvent,
         *,
         session_operation_lease: SessionOperationLease,
+        waits_out_the_store: bool = False,
     ) -> BroadcastResult:
-        session_operation_context = session_operation_lease.context
+        """Record one run event, then show it.
+
+        ``waits_out_the_store`` is for a progress event: a session store that
+        does not answer is asked again while the lease lasts, because the rows
+        go on whatever it says. A commit whose reply was lost can then leave the
+        same progress twice, each with its own sequence. A terminal event is
+        written once.
+        """
         # A live event must have durable replay identity before it is exposed.
         # Database/IO failures cannot turn an unrecorded event into success.
-        session_operation_lease.guard_external_effect()
-        record = self._call_async(
+        if waits_out_the_store:
+            session_operation_lease.guard_running_pipeline()
+            record = session_operation_lease.until_answered(
+                lambda: self._append_run_event(run_id, run_event, session_operation_lease=session_operation_lease)
+            )
+            session_operation_lease.guard_running_pipeline()
+        else:
+            session_operation_lease.guard_external_effect()
+            record = self._append_run_event(run_id, run_event, session_operation_lease=session_operation_lease)
+            session_operation_lease.guard_external_effect()
+        return self._broadcaster.broadcast(run_id, run_event.with_event_sequence(record.sequence))
+
+    def _append_run_event(
+        self,
+        run_id: str,
+        run_event: RunEvent,
+        *,
+        session_operation_lease: SessionOperationLease,
+    ) -> RunEventRecord:
+        session_operation_context = session_operation_lease.context
+        return self._call_async(
             self._session_service.append_run_event(
                 run_id=UUID(run_id),
                 timestamp=run_event.timestamp,
@@ -6349,9 +6391,6 @@ class ExecutionServiceImpl:
                 session_operation_context=session_operation_context,
             )
         )
-        run_event = run_event.with_event_sequence(record.sequence)
-        session_operation_lease.guard_external_effect()
-        return self._broadcaster.broadcast(run_id, run_event)
 
     # Exceptions that can escape finalize_run_output_blobs itself
     # (not per-blob errors, which are captured in the result).

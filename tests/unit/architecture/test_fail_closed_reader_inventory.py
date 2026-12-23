@@ -305,6 +305,10 @@ _REVIEWED_CALLBACKS: dict[tuple[str, str], str] = {
         "elspeth.web.composer.pipeline_planner._build_valid_pipeline_plan",
     ): "Candidate construction key, type or value failures reject the candidate with a chained planner error.",
     (
+        "src/elspeth/web/coordination/lifecycle.py",
+        "elspeth.web.coordination.lifecycle.SessionOperationLease.until_answered",
+    ): "A statement that got no answer is tried again within one lease length; every other error is raised unchanged.",
+    (
         "src/elspeth/web/doctor.py",
         "elspeth.web.doctor._inspect_via_engine",
     ): "Schema inspection failures yield a failed diagnostic check and no schema state.",

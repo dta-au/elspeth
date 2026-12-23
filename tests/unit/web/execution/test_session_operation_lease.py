@@ -51,7 +51,8 @@ import structlog
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import Engine, event, func, select
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError, ProgrammingError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from starlette.requests import Request
 
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
@@ -1378,6 +1379,7 @@ async def _assert_renewal_error_escalates(
     lease_seconds: int,
     renew_interval_seconds: float,
     lease_seconds_per_attempt: float = 0.0,
+    expires: bool = False,
 ) -> int:
     """Inject ``error`` and return how many renewal attempts ran before the lease was lost.
 
@@ -1387,7 +1389,8 @@ async def _assert_renewal_error_escalates(
     injection is not counted), so on the lifecycle's clock each failed attempt
     takes that long. Lease headroom then runs out on a fixed attempt whatever
     the host load, while the database lease never actually lapses and the
-    release still succeeds.
+    release still succeeds. ``expires`` says the loss is the lease's own end,
+    not the injected error itself.
     """
     service, session_service, executor = _execution_service(asyncio.get_running_loop(), execution_fixture=execution_fixture)
     session_id = session_service.get_current_state.return_value.session_id
@@ -1409,10 +1412,15 @@ async def _assert_renewal_error_escalates(
         # The lease's own loss signal, not the run's shutdown event: the run
         # watcher can also set that event in this harness.
         lost = await asyncio.wait_for(lease.wait_until_lost(), timeout=5)
-    assert lost is error
-    with pytest.raises(type(error)) as raised:
+    if expires:
+        # The lease ran to its own end: the loss is the owned one, and names the last error as its cause.
+        assert type(lost) is SessionOperationFenceLost and lost.reason is FenceLossReason.LEASE_EXPIRED
+        assert lost.__cause__ is error
+    else:
+        assert lost is error
+    with pytest.raises(type(lost)) as raised:
         lease.raise_if_lost()
-    assert raised.value is error
+    assert raised.value is lost
     assert await asyncio.wait_for(run_sync_in_worker(worker_shutdown_event.wait, 5), timeout=6), "a lost lease must cancel the run"
     attempts = authority.renew_failures_injected - failures_before
     attempts_at_loss = authority.renew_attempts
@@ -1423,20 +1431,18 @@ async def _assert_renewal_error_escalates(
     await _finish_execute_run(lease, authority, executor)
     registry = service.execution_lease_release_registry
     assert registry._recovery_requested, "a lost EXECUTE lease must request process recovery"
-    assert any(original is error for original in registry._failures)
-    with pytest.raises(type(error)) as cleanup_failure:
+    assert any(original is lost for original in registry._failures)
+    with pytest.raises(type(lost)) as cleanup_failure:
         await asyncio.wait_for(execution_fixture.shutdown_service(service), timeout=2)
-    assert cleanup_failure.value is error
-    execution_fixture.witness_cleanup_original(error)
+    assert cleanup_failure.value is lost
+    execution_fixture.witness_cleanup_original(lost)
     return attempts
 
 
 @pytest.mark.asyncio
-async def test_execute_renewal_escalates_transient_errors_that_outlast_the_lease(execution_fixture: ExecutionTestCustody) -> None:
-    # Each failed attempt takes 8 s of a 30 s lease. The third fails at 24 s;
-    # a retry as slow would finish at 32 s, past the lease, so it escalates two
-    # short of the cap. (Timing the retry's start
-    # alone would allow a fourth attempt; no window at all would reach the cap.)
+async def test_execute_renewal_keeps_trying_until_the_lease_itself_has_ended(execution_fixture: ExecutionTestCustody) -> None:
+    # Each failed attempt takes 8 s of a 30 s lease. The third fails at 24 s,
+    # inside the lease, so a fourth is made; it fails at 32 s, and the lease has ended.
     attempts = await _assert_renewal_error_escalates(
         execution_fixture,
         error=_transient_renewal_error(),
@@ -1444,16 +1450,17 @@ async def test_execute_renewal_escalates_transient_errors_that_outlast_the_lease
         lease_seconds=30,
         renew_interval_seconds=0.01,
         lease_seconds_per_attempt=8.0,
+        expires=True,
     )
-    assert attempts == 3
+    assert attempts == 4
 
 
 @pytest.mark.asyncio
 async def test_execute_renewal_reserves_one_second_of_clock_slack(execution_fixture: ExecutionTestCustody) -> None:
-    # Each failed attempt takes 9.7 s of a 30 s lease. After the second, a
-    # retry as slow would finish at 29.1 s: inside the lease, but not inside
-    # it less the 1 s slack for the database clock's resolution, so the second
-    # failure escalates (without the slack a third attempt would run).
+    # Each failed attempt takes 9.7 s of a 30 s lease. The third fails at
+    # 29.1 s: inside the lease, but not inside it less the 1 s slack for the
+    # database clock's resolution, so the lease counts as ended (without the
+    # slack a fourth attempt would run).
     attempts = await _assert_renewal_error_escalates(
         execution_fixture,
         error=_transient_renewal_error(),
@@ -1461,17 +1468,17 @@ async def test_execute_renewal_reserves_one_second_of_clock_slack(execution_fixt
         lease_seconds=30,
         renew_interval_seconds=0.01,
         lease_seconds_per_attempt=9.7,
+        expires=True,
     )
-    assert attempts == 2
+    assert attempts == 3
 
 
 @pytest.mark.asyncio
-async def test_execute_renewal_escalates_a_slow_transient_error_it_could_not_retry_in_time(
+async def test_execute_renewal_tries_again_after_one_slow_unanswered_attempt(
     execution_fixture: ExecutionTestCustody,
 ) -> None:
-    # One failed attempt takes 15 s of a 30 s lease. A retry would start
-    # inside the lease, but one as slow would finish at 30 s, at the lease's
-    # end, so the first failure escalates.
+    # One failed attempt takes 15 s of a 30 s lease. The lease still lasts, so
+    # a second attempt is made; it fails at 30 s, past the lease's end.
     attempts = await _assert_renewal_error_escalates(
         execution_fixture,
         error=_transient_renewal_error(),
@@ -1479,19 +1486,63 @@ async def test_execute_renewal_escalates_a_slow_transient_error_it_could_not_ret
         lease_seconds=30,
         renew_interval_seconds=0.01,
         lease_seconds_per_attempt=15.0,
+        expires=True,
     )
-    assert attempts == 1
+    assert attempts == 2
 
 
 @pytest.mark.asyncio
-async def test_execute_renewal_escalates_at_the_consecutive_transient_cap(execution_fixture: ExecutionTestCustody) -> None:
-    # A 30 s lease leaves room for many 0.01 s intervals; the cap of 5
-    # consecutive transient failures (the membership and orphan-sweeper bound)
-    # ends it.
+async def test_execute_renewal_is_bounded_by_the_lease_and_not_by_a_number_of_attempts(execution_fixture: ExecutionTestCustody) -> None:
+    # A store that refuses quickly is asked again for as long as the lease
+    # lasts: at 3 s an attempt, the tenth fails at 30 s.
     attempts = await _assert_renewal_error_escalates(
-        execution_fixture, error=_transient_renewal_error(), one_shot=False, lease_seconds=30, renew_interval_seconds=0.01
+        execution_fixture,
+        error=_transient_renewal_error(),
+        one_shot=False,
+        lease_seconds=30,
+        renew_interval_seconds=0.01,
+        lease_seconds_per_attempt=3.0,
+        expires=True,
     )
-    assert attempts == 5
+    assert attempts == 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        InterfaceError("UPDATE session_operation_fences", {}, Exception("connection already closed")),
+        PoolTimeoutError("QueuePool limit reached"),
+        DBAPIError("UPDATE session_operation_fences", {}, Exception("terminating connection"), connection_invalidated=True),
+    ],
+    ids=["dead connection", "no connection to give", "cut connection"],
+)
+async def test_execute_renewal_survives_every_kind_of_unanswered_statement(
+    execution_fixture: ExecutionTestCustody, error: Exception
+) -> None:
+    service, session_service, executor = _execution_service(asyncio.get_running_loop(), execution_fixture=execution_fixture)
+    session_id = session_service.get_current_state.return_value.session_id
+    lease, authority = await _canonical_execute_lease(service, execution_fixture, session_id=session_id, renew_interval_seconds=0.01)
+    worker_shutdown_event = await _submit_canonical_execute(service, session_service, executor, lease)
+    attempts_before = authority.renew_attempts
+    authority.renew_errors_once.append(error)
+    assert await _eventually(lambda: authority.renew_attempts >= attempts_before + 3), "renewal stopped after one unanswered statement"
+    assert not worker_shutdown_event.is_set()
+    lease.raise_if_lost()
+    await _finish_execute_run(lease, authority, executor)
+    await asyncio.wait_for(execution_fixture.shutdown_service(service), timeout=2)
+
+
+@pytest.mark.asyncio
+async def test_execute_renewal_loses_the_lease_on_a_database_error_that_is_an_answer(execution_fixture: ExecutionTestCustody) -> None:
+    attempts = await _assert_renewal_error_escalates(
+        execution_fixture,
+        error=ProgrammingError("UPDATE session_operation_fences", {}, Exception("no such table")),
+        one_shot=True,
+        lease_seconds=30,
+        renew_interval_seconds=0.01,
+    )
+    assert attempts == 1
 
 
 @pytest.mark.asyncio
@@ -3679,6 +3730,7 @@ def _caller_lease_escapes(member: _FunctionNode) -> bool:
         "self._settle_run_llm_call": 1,
     }
     keyword_consumers = {
+        "self._append_run_event",
         "self._broadcast_progress_event",
         "self._finalize_output_blobs",
         "self._persist_and_broadcast_run_event",

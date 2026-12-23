@@ -1122,8 +1122,7 @@ def _renew_contract():
                     assign(s("_renewal_task"), n("actual_task")),
                 ],
             ),
-            assign(n("renewed_at"), s("_lease_extended_at")),
-            assign(n("transient_failures"), c(0)),
+            assign(n("unanswered_attempts"), c(0)),
             while_(
                 neg(call(a(s("_stop_renewal"), "is_set"))),
                 [
@@ -1135,7 +1134,7 @@ def _renew_contract():
                                     call(
                                         a(n("asyncio"), "wait_for"),
                                         call(a(s("_stop_renewal"), "wait")),
-                                        timeout=s("_renew_interval_seconds"),
+                                        timeout=call(s("_seconds_to_next_renewal"), n("unanswered_attempts")),
                                     )
                                 )
                             )
@@ -1266,23 +1265,11 @@ def _renew_contract():
                                 n("Exception"),
                                 "renewal_error",
                                 [
-                                    aug(n("transient_failures")),
-                                    assign(n("failed_at"), call(a(n("time"), "monotonic"))),
+                                    aug(n("unanswered_attempts")),
+                                    assign(n("loss"), call(s("_loss_after_failed_renewal"), n("renewal_error"))),
                                     iff(
-                                        either(
-                                            cmp(n("renewed_at"), ast.Is, c(None)),
-                                            neg(
-                                                call(
-                                                    s("_retries_transient_renewal_failure"),
-                                                    n("renewal_error"),
-                                                    renewed_at=n("renewed_at"),
-                                                    attempt_started_at=n("attempt_started_at"),
-                                                    failed_at=n("failed_at"),
-                                                    consecutive_failures=n("transient_failures"),
-                                                )
-                                            ),
-                                        ),
-                                        [expr(call(s("_record_renewal_error"), n("renewal_error"))), ret()],
+                                        cmp(n("loss"), ast.IsNot, c(None)),
+                                        [expr(call(s("_record_renewal_error"), n("loss"))), ret()],
                                     ),
                                     try_(
                                         [
@@ -1290,10 +1277,7 @@ def _renew_contract():
                                                 call(
                                                     s("_log_renewal_retry"),
                                                     n("renewal_error"),
-                                                    consecutive_failures=n("transient_failures"),
-                                                    seconds_since_renewal=ast.BinOp(
-                                                        left=n("failed_at"), op=ast.Sub(), right=n("renewed_at")
-                                                    ),
+                                                    consecutive_failures=n("unanswered_attempts"),
                                                 )
                                             ),
                                         ],
@@ -1311,7 +1295,7 @@ def _renew_contract():
                                 ],
                             ),
                         ],
-                        [assign(n("renewed_at"), n("attempt_started_at")), assign(n("transient_failures"), c(0))],
+                        [assign(s("_lease_extended_at"), n("attempt_started_at")), assign(n("unanswered_attempts"), c(0))],
                     ),
                 ],
             ),
@@ -1674,6 +1658,7 @@ def _owned_method_definition_failures(unit, cls, method, slots):
         ("ProviderCallCustody", "_join"): "R",
         ("ProviderCallCustody", "join_title_update"): "R",
         ("SessionOperationLease", "create_task"): "T",
+        ("SessionOperationLease", "until_answered"): "T",
     }.get((cls.name, method.name))
     supported_parameters = (
         not method.type_params
