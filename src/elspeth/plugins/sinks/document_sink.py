@@ -29,6 +29,7 @@ from elspeth.contracts.diversion import SinkWriteResult
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.plugin_semantics import InputSemanticRequirements
+from elspeth.contracts.sink import SinkWriteTarget
 from elspeth.contracts.sink_effects import (
     SINK_EFFECT_PROTOCOL_VERSION,
     ResolvedSinkEffectMode,
@@ -45,7 +46,11 @@ from elspeth.contracts.sink_effects import (
 )
 from elspeth.plugins.infrastructure.base import BaseSink
 from elspeth.plugins.infrastructure.config_base import LocalFileSinkConfig, OutputCollisionPolicy
-from elspeth.plugins.infrastructure.output_paths import resolve_output_collision_path, validate_output_collision_policy_mode
+from elspeth.plugins.infrastructure.output_paths import (
+    local_write_target,
+    resolve_output_collision_path,
+    validate_output_collision_policy_mode,
+)
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.sinks._diversion_attribution import DiversionAttribution, build_diversion_attribution
 from elspeth.plugins.sinks._local_file_effects import (
@@ -100,7 +105,7 @@ class DocumentSink(BaseSink):
     name = "document"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:aa86d1beef9b9759"
+    source_file_hash: str | None = "sha256:49feaffd6f7a86a5"
     config_model = DocumentSinkConfig
     supports_resume = False
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
@@ -177,6 +182,9 @@ class DocumentSink(BaseSink):
         self._encoding = cfg.encoding
         self._mode = cfg.mode
         self._collision_policy: OutputCollisionPolicy | None = cfg.collision_policy
+        self._write_target = local_write_target(
+            self._requested_path, mode=cfg.mode, collision_policy=cfg.collision_policy, file_format="document"
+        )
         self._schema_config = cfg.schema_config
         self._schema_class: type[PluginSchema] = create_schema_from_config(
             self._schema_config,
@@ -185,6 +193,9 @@ class DocumentSink(BaseSink):
         )
         self.input_schema = self._schema_class
         self.declared_required_fields = self._schema_config.get_effective_required_fields() | {self._field}
+
+    def write_target(self) -> SinkWriteTarget:
+        return self._write_target
 
     def inspect_effect(
         self,

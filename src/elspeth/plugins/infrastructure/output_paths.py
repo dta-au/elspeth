@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
+from elspeth.contracts.sink import SinkWriteTarget
 from elspeth.plugins.infrastructure.config_base import APPEND_OUTPUT_COLLISION_POLICIES, OutputCollisionPolicy
 
 
@@ -31,6 +33,27 @@ def validate_output_collision_policy_mode(
         return
 
     raise ValueError(f"{plugin_name} mode must be 'write' or 'append', got {mode!r}.")
+
+
+def local_write_target(
+    path: Path,
+    *,
+    mode: str,
+    collision_policy: OutputCollisionPolicy | None,
+    file_format: str,
+) -> SinkWriteTarget:
+    """Declare the configured local file, identified as the write effect resolves it."""
+    on_existing: Literal["exclusive", "append", "separate"] = "exclusive"
+    if mode == "append":
+        on_existing = "append"
+    elif collision_policy == "auto_increment":
+        on_existing = "separate"
+    return SinkWriteTarget(
+        location=f"file:{path.resolve(strict=False)}",
+        display=str(path),
+        on_existing=on_existing,
+        file_format=file_format,
+    )
 
 
 def resolve_output_collision_path(

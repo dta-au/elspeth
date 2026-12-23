@@ -26,6 +26,7 @@ from elspeth.contracts.diversion import SinkWriteResult
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.header_modes import HeaderMode, parse_header_mode
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
+from elspeth.contracts.sink import SinkWriteTarget
 from elspeth.contracts.sink_effects import (
     SINK_EFFECT_PROTOCOL_VERSION,
     ResolvedSinkEffectMode,
@@ -72,6 +73,7 @@ from elspeth.plugins.sinks._remote_object_effects import (
     remote_stage_missing,
     require_commit_authority,
     restage_remote_object,
+    target_template_identity,
     validate_remote_plan,
 )
 
@@ -733,7 +735,7 @@ class AWSS3Sink(BaseSink, RestagingSinkEffectCapability):
     name = "aws_s3"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:4dffa76534114735"
+    source_file_hash: str | None = "sha256:887af0646cf7315a"
     config_model = AWSS3SinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.HTTP
@@ -810,6 +812,7 @@ class AWSS3Sink(BaseSink, RestagingSinkEffectCapability):
         cfg = AWSS3SinkConfig.from_dict(config, plugin_name=self.name)
         self._bucket = cfg.bucket
         self._key_template = _compile_key_template(cfg.key)
+        self._key_template_source = cfg.key
         self._format = cfg.format
         self._overwrite = cfg.overwrite
         self._csv_options = cfg.csv_options
@@ -962,6 +965,13 @@ class AWSS3Sink(BaseSink, RestagingSinkEffectCapability):
                 return RemoteObjectObservation(False, None, None, None)
             raise RemoteObjectPreconditionError("S3 object inspection failed before effect dispatch") from None
         return self._observation_from_head(response)
+
+    def write_target(self) -> SinkWriteTarget:
+        return SinkWriteTarget(
+            location=f"s3:{self._endpoint_url or ''}:{self._bucket}/{target_template_identity(self._key_template_source)}",
+            display=f"s3://{self._bucket}/{self._key_template_source}",
+            on_existing="exclusive",
+        )
 
     def inspect_effect(
         self,

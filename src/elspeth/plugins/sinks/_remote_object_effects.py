@@ -26,6 +26,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectPlan,
     SinkEffectReconcileResult,
 )
+from elspeth.plugins.infrastructure.templates import create_sandboxed_environment
 from elspeth.plugins.sinks._diversion_attribution import DiversionAttribution, parse_diversion_attribution
 
 _EVIDENCE_SCHEMA: Final = "remote-object-effect-plan-v2"
@@ -44,6 +45,15 @@ def _unlink_owned_stage(path: Path) -> None:
     flight — rather than being reduced to a log line.
     """
     path.unlink(missing_ok=True)
+
+
+def target_template_identity(template_source: str) -> str:
+    """Identity of a target template inside one run.
+
+    Every sink of a run renders its template from the same run id and
+    timestamp, so equal parsed templates name one object. Nothing is rendered.
+    """
+    return repr(create_sandboxed_environment().parse(template_source))
 
 
 class RemoteObjectEffectError(RuntimeError):

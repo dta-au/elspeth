@@ -30,6 +30,7 @@ from elspeth.contracts.diversion import SinkWriteResult
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.header_modes import HeaderMode, parse_header_mode
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
+from elspeth.contracts.sink import SinkWriteTarget
 from elspeth.contracts.sink_effects import (
     SINK_EFFECT_PROTOCOL_VERSION,
     ResolvedSinkEffectMode,
@@ -76,6 +77,7 @@ from elspeth.plugins.sinks._remote_object_effects import (
     remote_stage_missing,
     require_commit_authority,
     restage_remote_object,
+    target_template_identity,
     validate_remote_plan,
 )
 
@@ -375,7 +377,7 @@ class AzureBlobSink(BaseSink, RestagingSinkEffectCapability):
     name = "azure_blob"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:56cd5259c07ad10f"
+    source_file_hash: str | None = "sha256:4023ef44c05bf3dc"
     config_model = AzureBlobSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.HTTP
@@ -628,6 +630,16 @@ class AzureBlobSink(BaseSink, RestagingSinkEffectCapability):
         except _azure_provider_exception_types():
             raise RemoteObjectPreconditionError("Azure blob inspection failed before effect dispatch") from None
         return self._observation_from_properties(properties)
+
+    def write_target(self) -> SinkWriteTarget | None:
+        endpoint = self._auth_config.storage_endpoint()
+        if endpoint is None:
+            return None
+        return SinkWriteTarget(
+            location=f"azure:{endpoint}/{self._container}/{target_template_identity(self._blob_path_template)}",
+            display=f"{self._container}/{self._blob_path_template}",
+            on_existing="exclusive",
+        )
 
     def inspect_effect(
         self,

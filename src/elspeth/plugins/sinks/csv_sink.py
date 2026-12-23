@@ -23,6 +23,7 @@ from elspeth.contracts.errors import SinkEffectCapabilityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
+from elspeth.contracts.sink import SinkWriteTarget
 from elspeth.contracts.sink_effects import (
     SINK_EFFECT_PROTOCOL_VERSION,
     AuditExportFormat,
@@ -53,6 +54,7 @@ from elspeth.plugins.infrastructure.display_headers import (
     set_resume_field_resolution,
 )
 from elspeth.plugins.infrastructure.output_paths import (
+    local_write_target,
     resolve_output_collision_path,
     validate_output_collision_policy_mode,
 )
@@ -218,7 +220,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
     name = "csv"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:38d72b2c1b309592"
+    source_file_hash: str | None = "sha256:6d9f440d9b280a34"
     config_model = CSVSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -439,6 +441,9 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
         self._include_disposition_reason = cfg.include_disposition_reason
         self._neutralize_formulas = cfg.neutralize_formulas
         self._collision_policy = cfg.collision_policy
+        self._write_target = local_write_target(
+            self._requested_path, mode=cfg.mode, collision_policy=cfg.collision_policy, file_format="csv"
+        )
         if self._mode != "append" and not plugin_preflight_mode_enabled():
             self._path = resolve_output_collision_path(self._requested_path, self._collision_policy)
 
@@ -471,6 +476,9 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
 
         # Required-field enforcement (centralized in SinkExecutor)
         self.declared_required_fields = self._schema_config.get_effective_required_fields()
+
+    def write_target(self) -> SinkWriteTarget:
+        return self._write_target
 
     def inspect_effect(
         self,

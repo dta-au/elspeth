@@ -241,6 +241,22 @@ class AzureAuthConfig(BaseModel):
             )
             return BlobServiceClient(account_url, credential=sp_credential)
 
+    def storage_endpoint(self) -> str | None:
+        """Host and path of the storage account, without scheme or credential.
+
+        None when a connection string names no account; the client then refuses it.
+        """
+        if not self._is_set(self.connection_string):
+            return cast(str, self.account_url).split("://", 1)[1].rstrip("/").lower()
+        pairs = (part.partition("=") for part in cast(str, self.connection_string).split(";"))
+        settings = {key.strip().upper(): value.strip() for key, _separator, value in pairs}
+        if "BLOBENDPOINT" in settings:
+            return settings["BLOBENDPOINT"].split("://", 1)[-1].rstrip("/").lower()
+        if "ACCOUNTNAME" not in settings:
+            return None
+        suffix = settings["ENDPOINTSUFFIX"] if "ENDPOINTSUFFIX" in settings else "core.windows.net"
+        return f"{settings['ACCOUNTNAME']}.blob.{suffix}".lower()
+
     def close_blob_service_client(self, service_client: BlobServiceClient) -> None:
         """Close a client from ``create_blob_service_client`` and the credential it created.
 

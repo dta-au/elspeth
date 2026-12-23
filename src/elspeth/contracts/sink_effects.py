@@ -28,6 +28,7 @@ from elspeth.contracts.url import SENSITIVE_PARAMS
 
 if TYPE_CHECKING:
     from elspeth.contracts.audit import Artifact, ArtifactPublicationEvidenceKind, SinkEffect
+    from elspeth.contracts.sink import SinkWriteTarget
 
 SINK_EFFECT_PROTOCOL_VERSION: Final = "sink-effect-v1"
 _SINK_EFFECT_EVIDENCE_MAX_BYTES: Final = 64 * 1024
@@ -1780,6 +1781,10 @@ class SinkEffectContract:
     def declared_display_headers(self) -> dict[str, str]:
         """Most sinks render only the keys a row supplies."""
         return {}
+
+    def write_target(self) -> SinkWriteTarget | None:
+        """The file or object this sink writes; None when no other sink can overwrite its rows."""
+        return None
 
 
 class SinkEffectAuditContextCapability:

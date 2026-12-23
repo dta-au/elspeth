@@ -1037,6 +1037,15 @@ For local file sinks (`csv`, `json`, `text`), `options.collision_policy` can mak
 | `auto_increment` | `mode: write` | Pick a free sibling path such as `results-1.json` |
 | `append_or_create` | `mode: append` | Append to an existing output or create it if missing |
 
+**One path for two outputs.** Two outputs of one run may name the same local
+file only if each uses `append_or_create` (all rows in one file) or
+`auto_increment` (one numbered file each). Appending also needs one file format
+for all of them. Any other choice would lose rows or fail during the run, so
+ELSPETH refuses the settings before the run starts. Relative paths, `..` and symbolic links are resolved
+for the comparison. Two `aws_s3` or `azure_blob` outputs always need different
+objects. One output can still receive rows from several steps and serve as the
+`on_write_failure` destination of others.
+
 ### Available Sink Plugins
 
 | Plugin | Purpose |

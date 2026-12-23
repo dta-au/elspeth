@@ -21,6 +21,7 @@ from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.header_modes import HeaderMode
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import SchemaConfig
+from elspeth.contracts.sink import SinkWriteTarget
 from elspeth.contracts.sink_effects import (
     SINK_EFFECT_PROTOCOL_VERSION,
     AuditExportFormat,
@@ -51,6 +52,7 @@ from elspeth.plugins.infrastructure.display_headers import (
     set_resume_field_resolution,
 )
 from elspeth.plugins.infrastructure.output_paths import (
+    local_write_target,
     resolve_output_collision_path,
     validate_output_collision_policy_mode,
 )
@@ -136,7 +138,7 @@ class JSONSink(BaseSink):
     name = "json"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:5a31a0126e1e0415"
+    source_file_hash: str | None = "sha256:c7c59418b3be8350"
     config_model = JSONSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -376,6 +378,7 @@ class JSONSink(BaseSink):
         if fmt is None:
             fmt = "jsonl" if self._path.suffix == ".jsonl" else "json"
         self._format = fmt
+        self._write_target = local_write_target(self._requested_path, mode=cfg.mode, collision_policy=cfg.collision_policy, file_format=fmt)
 
         # Set resume capability based on format
         # JSONL can append; JSON array rewrites entirely and cannot resume
@@ -398,6 +401,9 @@ class JSONSink(BaseSink):
 
         # Required-field enforcement (centralized in SinkExecutor)
         self.declared_required_fields = self._schema_config.get_effective_required_fields()
+
+    def write_target(self) -> SinkWriteTarget:
+        return self._write_target
 
     def inspect_effect(
         self,

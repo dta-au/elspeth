@@ -13,7 +13,7 @@ import hashlib
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 
 from elspeth.contracts import RouteDestination, RoutingMode, error_edge_label
 from elspeth.contracts.enums import NodeType, OutputMode
@@ -60,6 +60,7 @@ from elspeth.core.expression_types import SchemaFieldType
 if TYPE_CHECKING:
     from elspeth.contracts import BatchTransformProtocol, SinkProtocol, SourceProtocol, TransformProtocol
     from elspeth.contracts.schema_contract import OutputFieldDeclaration
+    from elspeth.contracts.sink import SinkWriteTarget
     from elspeth.core.config import (
         AggregationSettings,
         CoalesceSettings,
@@ -130,6 +131,42 @@ class _RowUnionBranchSpec:
     row_union_node_id: NodeID
     input_connection: str
     uses_transform_chain: bool
+
+
+_APPENDABLE_FILE_FORMATS: Final = frozenset({"csv", "jsonl", "text"})
+
+
+def _refuse_shared_write_targets(sinks: Mapping[str, SinkProtocol]) -> None:
+    """Refuse outputs of one run that would overwrite or block each other's file.
+
+    The settings do not fix the write order: an output that receives the rows
+    another one refused is written after it. So an output that needs the target
+    alone, or appends behind another format, makes the group invalid in any order.
+    """
+    writers: dict[str, list[tuple[str, SinkWriteTarget]]] = defaultdict(list)
+    for name, sink in sinks.items():
+        target = sink.write_target()
+        if target is not None:
+            writers[target.location].append((name, target))
+    for group in writers.values():
+        targets = [target for _name, target in group]
+        formats = {target.file_format for target in targets}
+        behaviours = {target.on_existing for target in targets}
+        if len(group) == 1 or ("exclusive" not in behaviours and (len(formats) == 1 or "append" not in behaviours)):
+            continue
+        names = ", ".join(f"'{name}'" for name, _target in group)
+        spellings = " = ".join(dict.fromkeys(target.display for target in targets))
+        ways = ["Give each output its own path"]
+        if len(formats) == 1 and formats <= _APPENDABLE_FILE_FORMATS:
+            ways.append("or set mode: append with collision_policy: append_or_create on all of them to collect their rows in one file")
+        if None not in formats:
+            ways.append("or set mode: write with collision_policy: auto_increment on all of them to get one numbered file each")
+        raise GraphValidationError(
+            f"Outputs {names} write to the same target: {spellings}. With these settings one of them would replace the "
+            f"rows of another or fail because of them. {', '.join(ways)}.",
+            component_id=group[-1][0],
+            component_type="sink",
+        )
 
 
 def _validate_output_schema_contract(transform: Any) -> None:
@@ -488,6 +525,7 @@ def build_execution_graph(
             declared_read_fields=sink.declared_read_fields,
         )
 
+    _refuse_shared_write_targets(sinks)
     graph.set_sink_id_map(sink_ids)
 
     # Build declared scheduling queues. V1 queue semantics are pass-through

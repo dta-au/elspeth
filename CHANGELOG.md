@@ -27,6 +27,10 @@ or an image.
 
 ### Upgrade notes
 
+- **Give each output its own path.** Settings in which two outputs write to one
+  file or object are refused before the run starts. Local outputs may share a
+  path if each uses `append_or_create` or `auto_increment`; appending needs one
+  format. The message names the outputs, the path and the choices.
 - **Expect the Composer MCP server to keep running past a damaged session.**
   The server used to refuse every call after one session's stored data
   proved damaged. It now refuses that session alone, with the code
@@ -539,6 +543,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- Two outputs of one run with the same path no longer replace each other's rows. Such settings are refused before the
+  run starts, in the CLI and in the Web Composer.
 - The Composer MCP server has about a second less to do when it exits, so a slow or busy machine no longer reaches the
   2 second exit limit in normal use. The limit itself stays, and a server that passes it is still ended.
 - The Composer MCP server now has 30 seconds to start instead of 2. One that does not complete its start in that time is
