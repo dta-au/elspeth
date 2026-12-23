@@ -660,6 +660,14 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- A web run with thousands of LLM calls now ends when its work is done. At
+  the end of a run, at the start of a resume and in the recovery after a
+  restart, the server compares the run's calls with the token ledger. It
+  checked each settled call with statements of its own in one transaction. At
+  6,000 calls and one millisecond to the database that outlasted the run's
+  lease: the run stayed `running`, and the server stopped and could not start
+  again. The comparison is now one read, and calls that are not settled yet
+  are charged 100 at a time, with the lease renewed after each page.
 - `elspeth resume` writes each CSV, text and JSON Lines output in its configured
   mode and with its configured collision policy, so the files are those of an
   uninterrupted run.

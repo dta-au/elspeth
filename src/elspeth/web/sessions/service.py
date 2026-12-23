@@ -123,6 +123,7 @@ from elspeth.web.coordination.contracts import (
 from elspeth.web.coordination.database_clock import database_now
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.coordination.quota_authority import (
+    RUN_TOKEN_USAGE_PAGE,
     ProviderAttempt,
     QuotaExceeded,
     TokenUsageEntry,
@@ -132,6 +133,7 @@ from elspeth.web.coordination.quota_authority import (
     llm_call_usage_entries,
     record_token_usage_on_connection,
     settle_provider_attempt_on_connection,
+    unsettled_run_usage_on_connection,
 )
 from elspeth.web.coordination.repository import (
     PostgresSessionOperationRepository,
@@ -7988,6 +7990,40 @@ class SessionServiceImpl:
             await self._run_sync(self._quota_exceeded_recorder, self._quota_exceeded_outcome(session, decision, operation=operation))
         return decision
 
+    def _require_run_usage_authority(self, conn: Connection, context: SessionOperationContext, run_id: UUID) -> None:
+        """Prove the live EXECUTE fence and that the run belongs to its session, in this transaction."""
+        sid = context.fence.session_id
+        self._require_session_operation_context_on_connection(
+            conn, context, session_id=sid, expected_kind=SessionOperationKind.EXECUTE, now=database_now(conn)
+        )
+        if conn.execute(select(runs_table.c.session_id).where(runs_table.c.id == str(run_id))).scalar_one_or_none() != sid:
+            raise AuditIntegrityError("Run token usage names a run outside the operation's session")
+
+    async def unsettled_run_token_usage(
+        self,
+        *,
+        session_operation_context: SessionOperationContext,
+        run_id: UUID,
+        entries: tuple[TokenUsageEntry, ...],
+    ) -> tuple[TokenUsageEntry, ...]:
+        """Check a run's complete LLM call list against the ledger; return the calls still to be charged.
+
+        One short transaction that writes nothing. The caller charges the
+        result with ``record_token_usage``, ``RUN_TOKEN_USAGE_PAGE`` calls at a time.
+        """
+        if type(session_operation_context) is not SessionOperationContext:
+            raise TypeError("session_operation_context must be an exact SessionOperationContext")
+        if session_operation_context.operation_kind is not SessionOperationKind.EXECUTE:
+            raise ValueError("source='run' token usage requires execute authority")
+        sid = session_operation_context.fence.session_id
+
+        def _sync() -> tuple[TokenUsageEntry, ...]:
+            with self._session_process_locked_begin(sid) as conn, self._session_write_lock(conn, sid):
+                self._require_run_usage_authority(conn, session_operation_context, run_id)
+                return unsettled_run_usage_on_connection(conn, session_id=sid, run_id=str(run_id), entries=entries)
+
+        return cast("tuple[TokenUsageEntry, ...]", await self._run_sync(_sync))
+
     async def record_token_usage(
         self,
         *,
@@ -8001,6 +8037,12 @@ class SessionServiceImpl:
         Auto-title spends under COMPOSE authority; a run's LLM calls are charged
         under the run's EXECUTE authority. Composer cohorts are charged inside
         their own audit transaction and never come through here.
+
+        A run's calls come in pages of at most ``RUN_TOKEN_USAGE_PAGE``. After
+        each page the lease is renewed here, once the page has given the
+        session lock back: the background renewal waits on that same lock and
+        must not have to win it between two pages. A lease that is really lost
+        raises ``SessionOperationFenceLost`` and ends the caller's loop.
         """
         if type(session_operation_context) is not SessionOperationContext:
             raise TypeError("session_operation_context must be an exact SessionOperationContext")
@@ -8009,23 +8051,23 @@ class SessionServiceImpl:
             raise ValueError(f"source={source!r} token usage requires {expected_kind.value} authority")
         if not entries:
             return ()
+        if source == "run" and len(entries) > RUN_TOKEN_USAGE_PAGE:
+            raise ValueError(f"Run token usage is charged at most {RUN_TOKEN_USAGE_PAGE} calls at a time")
         sid = session_operation_context.fence.session_id
 
         def _sync() -> tuple[str, ...]:
             with self._session_process_locked_begin(sid) as conn, self._session_write_lock(conn, sid):
-                self._require_session_operation_context_on_connection(
-                    conn,
-                    session_operation_context,
-                    session_id=sid,
-                    expected_kind=expected_kind,
-                    now=database_now(conn),
-                )
-                if (
-                    run_id is not None
-                    and conn.execute(select(runs_table.c.session_id).where(runs_table.c.id == str(run_id))).scalar_one_or_none() != sid
-                ):
-                    raise AuditIntegrityError("Run token usage names a run outside the operation's session")
-                return record_token_usage_on_connection(
+                if run_id is None:
+                    self._require_session_operation_context_on_connection(
+                        conn,
+                        session_operation_context,
+                        session_id=sid,
+                        expected_kind=expected_kind,
+                        now=database_now(conn),
+                    )
+                else:
+                    self._require_run_usage_authority(conn, session_operation_context, run_id)
+                recorded = record_token_usage_on_connection(
                     conn,
                     session_id=sid,
                     source=source,
@@ -8033,6 +8075,9 @@ class SessionServiceImpl:
                     entries=entries,
                     recorded_at=database_now(conn),
                 )
+            if source == "run":
+                self._session_operation_authority.renew(session_operation_context, lease_seconds=self._session_operation_lease_seconds)
+            return recorded
 
         return cast("tuple[str, ...]", await self._run_sync(_sync))
 

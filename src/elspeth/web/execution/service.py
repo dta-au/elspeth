@@ -29,6 +29,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import Enum
 from functools import partial
+from itertools import batched
 from pathlib import Path, PurePath
 from types import CoroutineType, MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, TypeVar, cast
@@ -139,7 +140,7 @@ from elspeth.web.coordination.approval_authority import (
 )
 from elspeth.web.coordination.contracts import RecoveryRequiredReason, SessionOperationFenceLost
 from elspeth.web.coordination.lifecycle import SessionOperationLease
-from elspeth.web.coordination.quota_authority import TokenUsageEntry
+from elspeth.web.coordination.quota_authority import RUN_TOKEN_USAGE_PAGE, TokenUsageEntry
 from elspeth.web.deployment_contract import resolve_deployment_state_mode
 from elspeth.web.execution._semantic_helpers import semantic_affected_component_id
 from elspeth.web.execution._validation_materialization import (
@@ -6076,21 +6077,35 @@ class ExecutionServiceImpl:
         landscape_db: LandscapeDB | None,
         landscape_run_id: str,
     ) -> None:
-        """Charge the run's LLM calls to the run owner's token ledger under the run's EXECUTE authority (R14)."""
+        """Charge the run's LLM calls to the run owner's token ledger under the run's EXECUTE authority (R14).
+
+        One bridged call finds the calls that are not settled yet, and one more
+        charges each page of them, so the wait of a single bridged call and the
+        time the session lock is held do not grow with the size of the run.
+        """
         if landscape_db is None:
             return
         entries = _run_token_usage_entries(landscape_db, landscape_run_id=landscape_run_id)
         if not entries:
             return
         session_operation_lease.guard_external_effect()
-        self._call_async(
-            self._session_service.record_token_usage(
+        unsettled = self._call_async(
+            self._session_service.unsettled_run_token_usage(
                 session_operation_context=session_operation_lease.context,
-                source="run",
                 run_id=run_uuid,
                 entries=entries,
             )
         )
+        for page in batched(unsettled, RUN_TOKEN_USAGE_PAGE, strict=False):
+            session_operation_lease.guard_external_effect()
+            self._call_async(
+                self._session_service.record_token_usage(
+                    session_operation_context=session_operation_lease.context,
+                    source="run",
+                    run_id=run_uuid,
+                    entries=page,
+                )
+            )
 
     def _persist_failed_run_status(
         self,
