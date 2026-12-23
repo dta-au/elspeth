@@ -66,6 +66,7 @@ from elspeth.web.composer.service import _REPLY_STAGE_INSTRUCTION, ComposerServi
 from elspeth.web.composer.state import CompositionState, PipelineMetadata, ValidationSummary
 from elspeth.web.composer.tools import ToolResult
 from elspeth.web.composer.turn_effects import TurnEvidence
+from tests.helpers.tool_calls import admit_stand_in
 from tests.unit.web.composer._helpers import _clean_advisor_checkpoint, _composer_service_with_session
 from tests.unit.web.composer.test_compose_loop_llm_audit import (
     _empty_state,
@@ -146,7 +147,8 @@ async def _compose(
     state = _empty_state()
     results = iter(range(2, 100))
 
-    def _execute(tool_name: str, arguments: dict[str, Any], current: CompositionState, *_args: Any, **_kwargs: Any) -> ToolResult:
+    def _execute(tool_name: str, arguments: dict[str, Any], current: CompositionState, *_args: Any, **kwargs: Any) -> ToolResult:
+        admit_stand_in(kwargs["admission"])
         version = next(results)
         updated = replace(current, metadata=PipelineMetadata(name=f"v{version}"), version=version)
         return ToolResult(

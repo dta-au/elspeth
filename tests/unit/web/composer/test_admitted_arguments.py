@@ -5,6 +5,7 @@ from types import MappingProxyType
 from typing import Any
 
 import pytest
+from pydantic import BaseModel
 
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.core.canonical import canonical_json
@@ -61,7 +62,7 @@ def test_nested_option_arrays_and_maps_are_frozen_but_each_export_is_detached() 
     editable = exported["patch"]
     assert isinstance(editable, dict) and isinstance(editable["steps"], list)
     editable["steps"].clear()
-    assert projection.to_dict() == {"values": {"node_id": "step", "patch": patch}, "supplied_paths": []}
+    assert projection.to_dict() == {"values": {"node_id": "step", "patch": patch}, "supplied_paths": [["node_id"], ["patch"]]}
 
 
 def test_model_defaults_and_wire_padding_share_one_admission(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -70,7 +71,10 @@ def test_model_defaults_and_wire_padding_share_one_admission(monkeypatch: pytest
     assert strict.wire_conformant
     default = _project("list_models", {})
     assert default == {"values": {"provider": None, "limit": 50}, "supplied_paths": []}
-    assert default == _project("list_models", strict.semantic) == _project("list_models", {"limit": 50.0})
+    assert default == _project("list_models", strict.semantic)
+    assert _project("list_models", {"limit": 50.0}) == _project("list_models", {"limit": 50})
+    # A default that was sent is a different spelling from one that was not.
+    assert default != _project("list_models", {"limit": 50})
     assert default != _project("list_models", {"limit": 1})
     assert default != _project("list_models", {"provider": ""})
     with pytest.raises(ToolArgumentError):
@@ -93,7 +97,7 @@ def test_patch_is_private_and_detached_before_the_handler_runs() -> None:
     before = canonical_json(projected.to_dict())
     supplied["patch"].clear()
     copy = projected.to_dict()
-    assert copy["supplied_paths"] == [["patch", "description"]]
+    assert copy["supplied_paths"] == [["patch"], ["patch", "description"]]
     assert copy["values"]["patch"]["description"] == "private draft"
     copy.clear()
     result = bound.run(_empty_state(), _context())
@@ -121,8 +125,7 @@ def test_splice_uses_validated_node_name_and_nested_failure_choice() -> None:
     assert implicit["values"]["node"]["id"] == "step"
     explicit = _project("splice_transform", {**args, "node": {**node, "id": "step", "on_error": None}})
     assert explicit["values"] == implicit["values"]
-    assert explicit["supplied_paths"] == [["node", "on_error"]]
-    assert not implicit["supplied_paths"]
+    assert [path for path in explicit["supplied_paths"] if path not in implicit["supplied_paths"]] == [["node", "on_error"]]
 
 
 def test_merge_patch_keeps_null_as_data_and_ordinary_options_are_unordered() -> None:
@@ -145,15 +148,12 @@ def test_omitted_route_is_distinct_from_explicit_null(tool: str, args: dict[str,
     omitted = _project(tool, args)
     explicit = _project(tool, {**args, field: None})
     assert omitted["values"] == explicit["values"]
-    assert omitted["supplied_paths"] == []
-    assert explicit["supplied_paths"] == [[field]]
+    assert [path for path in explicit["supplied_paths"] if path not in omitted["supplied_paths"]] == [[field]]
 
 
-def test_upsert_meaningful_presence_depends_on_edit_kind() -> None:
+def test_upsert_presence_is_part_of_the_operation() -> None:
     args = {"node_type": "transform", "id": "step", "input": "rows"}
-    full = _project("upsert_node", args)
-    assert full == _project("upsert_node", {**args, "routing_only": False})
-    assert full != _project("upsert_node", {**args, "options": {}})
+    assert _project("upsert_node", args) != _project("upsert_node", {**args, "options": {}})
     routing = {**args, "routing_only": True}
     assert _project("upsert_node", routing) != _project("upsert_node", {**routing, "on_success": None})
     assert _project("upsert_node", routing) != _project("upsert_node", {**routing, "description": None})
@@ -181,3 +181,30 @@ def test_selector_aliases_share_identity_without_rewriting_the_received_model() 
     assert upper.arguments is not None and upper.arguments.model_dump() == {"blob_id": selector.upper()}
     assert upper.admitted_arguments == _bind("get_blob_metadata", {"blob_id": selector}).admitted_arguments
     assert upper.admitted_arguments != _bind("get_blob_metadata", {"blob_id": f" {selector}"}).admitted_arguments
+
+
+def test_every_supplied_model_field_is_named_whatever_the_tool() -> None:
+    """The presence record is generic, so a handler that starts reading presence needs no entry of its own."""
+
+    def supplied(value: object, model: object, prefix: tuple[object, ...] = ()) -> set[tuple[object, ...]]:
+        paths: set[tuple[object, ...]] = set()
+        if isinstance(model, BaseModel):
+            assert isinstance(value, dict)
+            fields = dict(model)
+            for name in value:
+                paths |= {(*prefix, name)} | supplied(value[name], fields[name], (*prefix, name))
+        elif isinstance(model, (list, tuple)) and isinstance(value, (list, tuple)):
+            for index, item in enumerate(value):
+                paths |= supplied(item, model[index], (*prefix, index))
+        elif isinstance(model, dict) and isinstance(value, dict):
+            for key, item in value.items():
+                paths |= supplied(item, model[key], (*prefix, key))
+        return paths
+
+    nested = 0
+    for fixture in FIXTURES:
+        model = _DECLARATIONS_BY_NAME[fixture.tool_name].binding.model.model_validate(fixture.valid_arguments)
+        expected = supplied(fixture.valid_arguments, model)
+        assert set(project_admitted_arguments(model).supplied_paths) == expected, fixture.tool_name
+        nested += any(len(path) > 1 for path in expected)
+    assert nested

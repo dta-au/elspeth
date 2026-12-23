@@ -553,6 +553,7 @@ def _write(
         pending_outcome=_pending_success(),
         effect_mode="write",
         join_group_id_by_token={t.token_id: None for t in tokens},
+        error_hash_by_token={t.token_id: None for t in tokens},
     )
 
 

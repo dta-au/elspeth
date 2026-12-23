@@ -23,7 +23,6 @@ from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec, ValidationSummary
 from elspeth.web.composer.tools import secrets
 from elspeth.web.composer.tools._common import ToolContext, ToolResult, normalize_tool_result_validation
-from elspeth.web.composer.tools._dispatch import execute_discovery_tool_with_context, execute_tool
 from elspeth.web.composer.tools.binding import BoundToolCall, ReceivedToolArguments, ToolArgumentBinding
 from elspeth.web.composer.tools.declarations import ToolEffects
 from elspeth.web.composer.tools.generation import explain_validation_code, validation_guidance_items
@@ -31,6 +30,7 @@ from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId
 from elspeth.web.secrets.wiring_policy import SecretWiringPolicy, SecretWiringRule
 from tests.helpers.composer_tool_calls import call_declared_tool
+from tests.helpers.tool_calls import execute_discovery_tool_with_context, execute_tool
 from tests.unit.web.composer.test_tools import _restricted_policy_pair
 from tests.unit.web.composer.test_wire_ref_review_reconciliation import _llm_state_with_model_review, _secret_wire
 from tests.unit.web.composer.tool_parity import ArgumentErrorFields

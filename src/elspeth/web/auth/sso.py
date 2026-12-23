@@ -16,6 +16,12 @@ code in the URL FRAGMENT — which browsers do not send to servers — and
 is minted inside ``complete``, after the code is consumed, so it never exists
 before someone has proven they hold the code.
 
+A sign-in completes in the browser that started it. The callback runs only for
+the browser holding the transaction cookie, and it gives that browser a second
+secret in a cookie of its own. The stored code hash is keyed with that secret,
+so ``complete`` needs both: the code from the page and the secret from the
+cookie jar.
+
 WHAT IS TRUSTED, AND WHAT IS NOT
 --------------------------------
 Nothing from the IdP is trusted before verification: not the ID token's
@@ -39,9 +45,10 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import ClassVar, Final, Literal, NamedTuple, Protocol, TypedDict, cast, final
 from urllib.parse import quote, urlencode
@@ -200,7 +207,10 @@ class SsoIdentityRebound(SsoLoginError):
 
 
 class SsoHandoffInvalid(SsoLoginError):
-    """Unknown, already used, or expired handoff code."""
+    """The handoff does not complete a sign-in: unknown, used, expired, or not this browser's.
+
+    One refusal for all of them. Which one it was is not told to the caller.
+    """
 
     category: ClassVar[str] = "sso_handoff_invalid"
 
@@ -479,6 +489,27 @@ def cookie_attributes(value: str | None) -> CookieAttributes:
     return attributes
 
 
+def sent_cookies(cookie_headers: Iterable[str]) -> dict[str, str]:
+    """The cookies of a request, each under exactly the name the browser holds it.
+
+    What a browser guarantees for ``__Host-`` it guarantees for that exact
+    name, so only the one separating space is taken off a name here. A browser holds one cookie of such a name; a name sent twice is dropped.
+    """
+    cookies: dict[str, str] = {}
+    repeated: set[str] = set()
+    for header in cookie_headers:
+        for pair in header.split(";"):
+            name, separator, value = pair.removeprefix(" ").partition("=")
+            if not separator:
+                continue
+            if name in cookies:
+                repeated.add(name)
+            # ``set_cookie`` quotes a value that holds ``=``, such as base64 padding.
+            quoted = len(value) >= 2 and value[0] == value[-1] == '"'
+            cookies[name] = value[1:-1] if quoted else value
+    return {name: value for name, value in cookies.items() if name not in repeated}
+
+
 # ── the handoff ──────────────────────────────────────────────────────────
 #
 # The callback cannot hand the browser a session token: it answers a
@@ -487,9 +518,14 @@ def cookie_attributes(value: str | None) -> CookieAttributes:
 # the URL fragment instead — browsers never send fragments to servers — and
 # ``complete`` trades that code for the token over POST.
 #
-# The code is therefore a bearer credential for exactly one exchange, and is
-# treated like one: 32 random bytes, only its SHA-256 stored, single use
-# enforced by the database rather than by a read-then-write in Python.
+# The code is therefore a credential for exactly one exchange, and is treated
+# like one: 32 random bytes, only a keyed hash stored, single use enforced by
+# the database rather than by a read-then-write in Python.
+#
+# The key of that hash is the BROWSER BINDING: 32 more random bytes, minted
+# per sign-in at the callback and held only in an HttpOnly cookie of the
+# browser the callback answered. Nothing about it is stored, so no schema
+# carries it and every replica can check it.
 
 HANDOFF_TTL_SECONDS: Final = 900
 
@@ -504,15 +540,102 @@ def new_handoff_code() -> str:
     return secrets.token_urlsafe(32)
 
 
-def handoff_code_hash(code: str) -> str:
-    """Hash a handoff code for storage.
+def new_browser_binding() -> str:
+    """Mint the secret that ties one sign-in to the browser completing it.
+
+    The time in front says how old the sign-in is, for ``surplus_handoff_cookies``.
+    """
+    return f"{int(time.time())}.{secrets.token_urlsafe(32)}"
+
+
+# Exactly what ``new_browser_binding`` produces. The value is read back off the
+# wire, and a key of any other shape was not minted here.
+_BROWSER_BINDING: Final = re.compile(r"([0-9]{10})\.[A-Za-z0-9_-]{43}")
+
+
+def handoff_code_hash(code: str, *, browser_binding: str) -> str:
+    """Hash a handoff code for storage, keyed with the browser's binding.
 
     Only the hash is ever stored. A database read — a backup, a replica, an
-    accidental log of a row — must not yield anything that can be redeemed,
-    and the code's own entropy means a hash is enough: there is no dictionary
-    to attack, so no salt or stretching is required.
+    accidental log of a row — must not yield anything that can be redeemed.
+    Both inputs carry 256 bits of entropy, so a single HMAC is enough: there
+    is no dictionary to attack, so no salt or stretching is required.
     """
-    return hashlib.sha256(code.encode("ascii")).hexdigest()
+    return hmac.new(browser_binding.encode("ascii"), code.encode("ascii"), hashlib.sha256).hexdigest()
+
+
+_HANDOFF_COOKIE_PREFIX: Final = "__Host-elspeth_sso_handoff_"
+_HANDOFF_COOKIE_LABEL: Final = b"elspeth-sso-handoff-cookie-v1|"
+_HANDOFF_COOKIE_NAME: Final = re.compile(_HANDOFF_COOKIE_PREFIX + "[0-9a-f]{32}")
+
+UNFINISHED_SIGN_INS_KEPT: Final = 4
+"""How many earlier sign-ins a browser keeps ready to complete."""
+SIGN_IN_UNDER_WAY_SECONDS: Final = 60
+"""The page completes as soon as it has loaded; a younger sign-in is left alone."""
+
+
+def handoff_cookie_name(code: str) -> str:
+    """The name of the cookie holding the binding for ``code``.
+
+    One name per sign-in, not one per browser: two tabs can both stand between
+    callback and complete, and under a shared name the later callback would
+    replace the binding the earlier tab still needs.
+
+    A labelled digest rather than the code: cookie names travel in every
+    request to this origin, and the code must not.
+    """
+    return _HANDOFF_COOKIE_PREFIX + hashlib.sha256(_HANDOFF_COOKIE_LABEL + code.encode("utf-8")).hexdigest()[:32]
+
+
+def handoff_cookie_attributes(code: str, browser_binding: str | None) -> CookieAttributes:
+    """The Set-Cookie attributes for a sign-in's binding; ``None`` clears it."""
+    return _binding_cookie(handoff_cookie_name(code), browser_binding)
+
+
+def removed_handoff_cookie(name: str) -> CookieAttributes:
+    """The Set-Cookie attributes that remove the binding cookie called ``name``."""
+    return _binding_cookie(name, None)
+
+
+def surplus_handoff_cookies(cookies: Mapping[str, str], *, now: int) -> tuple[str, ...]:
+    """The names of the unfinished sign-ins a browser no longer needs to hold.
+
+    A sign-in that is abandoned leaves its cookie until it expires, and every
+    request carries it. The oldest go first, beyond ``UNFINISHED_SIGN_INS_KEPT``.
+    Age is the time in the cookie's own value, not its place in the header:
+    a browser is not bound to an order. A value that was not minted here
+    counts as the oldest. A sign-in young enough to be under way in another
+    tab stays, however many there are.
+    """
+    minted_at: dict[str, int] = {}
+    for name, value in cookies.items():
+        if _HANDOFF_COOKIE_NAME.fullmatch(name) is not None:
+            minted = _BROWSER_BINDING.fullmatch(value)
+            minted_at[name] = 0 if minted is None else int(minted[1])
+    newest_first = sorted(minted_at, key=lambda name: minted_at[name], reverse=True)
+    return tuple(name for name in newest_first[UNFINISHED_SIGN_INS_KEPT:] if now - minted_at[name] > SIGN_IN_UNDER_WAY_SECONDS)
+
+
+def _binding_cookie(name: str, browser_binding: str | None) -> CookieAttributes:
+    """One place for the attributes, so that removing cannot drift from setting.
+
+    ``Path=/`` is wider than the one route that reads it because the
+    ``__Host-`` prefix requires it, and the prefix is worth more: it is what
+    keeps any other host from setting or replacing this cookie.
+    """
+    return {
+        "key": name,
+        "value": "" if browser_binding is None else browser_binding,
+        "path": "/",
+        # Unconditional, for the reason given in ``cookie_attributes``.
+        "secure": True,
+        "httponly": True,
+        # Lax: withheld from every POST that another site sends, like Strict,
+        # and ``complete`` is a POST. Unlike Strict it is sent when the IdP
+        # returns the browser, so the callback can see what is unfinished.
+        "samesite": "lax",
+        "max_age": 0 if browser_binding is None else HANDOFF_TTL_SECONDS,
+    }
 
 
 class ConsumedHandoff(NamedTuple):
@@ -1203,6 +1326,19 @@ def failure_location(public_base_url: str, category: str) -> str:
     return _spa_location(public_base_url, {"error": category})
 
 
+@dataclass(frozen=True, slots=True)
+class CompletedCallback:
+    """What a successful callback gives the browser: where to go, and what to hold.
+
+    The two halves travel apart on purpose: the code in the fragment, for the
+    page; the binding in a cookie, which the page cannot read. Neither belongs
+    in a traceback, so neither is in ``repr``.
+    """
+
+    location: str = field(repr=False)
+    binding_cookie: CookieAttributes = field(repr=False)
+
+
 async def login_callback(
     query: CallbackQuery,
     cookie_value: str | None,
@@ -1217,8 +1353,8 @@ async def login_callback(
     request_id: str,
     transport: httpx.AsyncBaseTransport | None = None,
     now: int | None = None,
-) -> str:
-    """The whole callback, from cookie to redirect location.
+) -> CompletedCallback:
+    """The whole callback, from transaction cookie to redirect location and binding cookie.
 
     Injected rather than imported: the identity upsert and the audit write
     live in ``web.sessions`` and the Landscape, which ``web.auth`` does not
@@ -1305,15 +1441,25 @@ async def login_callback(
     # first login is exactly how a pending row comes to exist. The refusal
     # for a pending or disabled identity belongs to ``complete``, where the
     # token would otherwise be minted, and it is recorded there.
-    def finish_login() -> str:
+    def finish_login() -> CompletedCallback:
         # One worker submission keeps persistence and its required audit in
         # order even if the caller disconnects after the worker has started.
         identity = upsert_identity(claims)
         record_login(identity)
 
+        # The binding goes to the browser this callback answers, which is the
+        # one that started the walk: step 1 opened its transaction cookie.
         handoff = new_handoff_code()
-        handoffs.issue(code_hash=handoff_code_hash(handoff), identity_id=identity.identity_id, request_id=request_id)
-        return handoff_location(client.public_base_url, handoff)
+        browser_binding = new_browser_binding()
+        handoffs.issue(
+            code_hash=handoff_code_hash(handoff, browser_binding=browser_binding),
+            identity_id=identity.identity_id,
+            request_id=request_id,
+        )
+        return CompletedCallback(
+            location=handoff_location(client.public_base_url, handoff),
+            binding_cookie=handoff_cookie_attributes(handoff, browser_binding),
+        )
 
     try:
         return await run_sync_in_worker(finish_login)
@@ -1345,12 +1491,20 @@ class IssuedSession:
 def complete_login(
     code: str,
     *,
+    browser_binding: str | None,
     handoffs: HandoffStore,
     read_identity: Callable[[str], AdmittedIdentity | None],
     issuer: SessionTokenIssuer,
     record_token_issued: Callable[[AdmittedIdentity, str, str], None],
 ) -> IssuedSession:
     """Trade a handoff code for a session token, or refuse.
+
+    ``browser_binding`` is the value of this sign-in's binding cookie, or
+    ``None`` when the browser sent none. It is required: a sign-in completes
+    in the browser that started it. It is not compared here but hashed with
+    the code, so a value that belongs to another sign-in names no stored row
+    and ends in the same refusal as an unknown code. That refusal spends
+    nothing, so the starting browser can still complete.
 
     CONSUME FIRST, READ SECOND. The code is claimed by one conditional
     UPDATE before anything else is looked at. Two things follow from that
@@ -1374,9 +1528,11 @@ def complete_login(
     row failed to write is a token nobody gets: the handoff is spent, the
     caller sees the failure, and the person logs in again.
     """
-    if not code or len(code) > _MAX_HANDOFF_CODE_LENGTH or not code.isprintable():
+    if not code or len(code) > _MAX_HANDOFF_CODE_LENGTH or not code.isascii() or not code.isprintable():
         raise SsoHandoffInvalid
-    consumed = handoffs.consume(code_hash=handoff_code_hash(code))
+    if browser_binding is None or _BROWSER_BINDING.fullmatch(browser_binding) is None:
+        raise SsoHandoffInvalid
+    consumed = handoffs.consume(code_hash=handoff_code_hash(code, browser_binding=browser_binding))
     if consumed is None:
         raise SsoHandoffInvalid
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 from elspeth.contracts import CallType
 from elspeth.contracts.sink_effects import SinkEffectAttemptAction, SinkEffectAttemptRequest
 from elspeth.web.audit_readiness.service import load_sink_effect_diagnostic
@@ -38,6 +40,10 @@ def test_web_diagnostic_exposes_no_publication_and_response_loss_without_raw_bod
         assert diagnostic.member_progress == {"prepared": 1}
         assert diagnostic.response_lost_attempts == 1
         assert diagnostic.operator_guidance.startswith("Do not retry publication speculatively")
+        assert diagnostic.lease_expires_at is not None
+        (recorded,) = diagnostic.attempts
+        assert recorded.completed_at is not None
+        assert {value.utcoffset() for value in (diagnostic.lease_expires_at, recorded.started_at, recorded.completed_at)} == {timedelta(0)}
         payload = diagnostic.model_dump(mode="json")
         assert "target_json" not in payload
         assert "plan_json" not in payload

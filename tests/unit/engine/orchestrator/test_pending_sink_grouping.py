@@ -5,17 +5,17 @@ Bug: elspeth-1569caa900 — The grouping logic uses sort+groupby to separate
 tokens by PendingOutcome. If pending_sort_key produces wrong grouping,
 QUARANTINED tokens could be written with COMPLETED outcome metadata.
 
-These tests verify:
-1. Tokens with different PendingOutcome values are grouped separately
-2. Tokens with None pending_outcome are grouped separately from those with outcomes
-3. Sort stability — tokens with same outcome stay in original order
-4. OrchestrationInvariantError when sink_name is not in config.sinks
+These tests drive the real coordinator and verify:
+1. Tokens with a different outcome or path are written separately
+2. The error reference does not split a write and travels per token
+3. Tokens with None pending_outcome are written separately from those with outcomes
+4. Sort stability — tokens of one write stay in intake order
+5. OrchestrationInvariantError when sink_name is not in config.sinks
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from itertools import groupby
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -55,21 +55,8 @@ def _recorder_factory_fake() -> _RecorderFactoryFake:
 
 
 # =============================================================================
-# Helpers — replicate the sort key from sink_flush.py for isolated testing
+# Helpers — drive the real write_pending_to_sinks and record each write() call
 # =============================================================================
-
-
-def _pending_sort_key(pair: tuple[TokenInfo, PendingOutcome | None]) -> tuple[bool, str, str, str]:
-    """Replica of the pending_sort_key closure from write_pending_to_sinks.
-
-    This must stay in sync with the production code. If the production sort key
-    changes, these tests should break, signalling a need to update.
-    """
-    pending = pair[1]
-    if pending is None:
-        return (True, "", "", "")
-    outcome_value = pending.outcome.value if pending.outcome is not None else ""
-    return (False, outcome_value, pending.path.value, pending.error_hash or "")
 
 
 def _completed_pending() -> PendingOutcome:
@@ -88,293 +75,203 @@ def _quarantined_pending(*, error_hash: str) -> PendingOutcome:
     )
 
 
-def _pending_pair(pending: PendingOutcome) -> tuple[TerminalOutcome | None, TerminalPath]:
-    return pending.outcome, pending.path
+def _on_error_pending(*, error_hash: str) -> PendingOutcome:
+    return PendingOutcome(
+        outcome=TerminalOutcome.FAILURE,
+        path=TerminalPath.ON_ERROR_ROUTED,
+        error_hash=error_hash,
+    )
 
 
-def _group_pairs(
-    pairs: list[tuple[TokenInfo, PendingOutcome | None]],
-) -> list[tuple[PendingOutcome | None, list[TokenInfo]]]:
-    """Sort and group pairs using the production sort key, return grouped results."""
-    sorted_pairs = sorted(pairs, key=_pending_sort_key)
-    result = []
-    for pending_outcome, group in groupby(sorted_pairs, key=lambda x: x[1]):
-        group_tokens = [token for token, _ in group]
-        result.append((pending_outcome, group_tokens))
-    return result
+@dataclass(frozen=True)
+class _Write:
+    """What one SinkExecutor.write() call received from the coordinator."""
+
+    pair: tuple[TerminalOutcome | None, TerminalPath] | None
+    token_ids: list[str]
+    error_hash_by_token: dict[str, str | None]
+    join_group_id_by_token: dict[str, str | None]
 
 
-# =============================================================================
-# Sort key correctness
-# =============================================================================
+def _writes_for(pairs: list[tuple[TokenInfo, PendingOutcome | None]]) -> list[_Write]:
+    """Run the production coordinator over one sink's queue and return its write() calls in order."""
+    from elspeth.engine.executors.sink import DiversionCounts
+
+    coordinator = SinkFlushCoordinator(span_factory=SpanFactory(), checkpoints=object())
+    config = _PipelineConfigFake(sinks={"output": _SinkFake()}, sink_effect_modes={"output": "write"})
+    pending_tokens = {"output": list(pairs)}
+    with patch("elspeth.engine.executors.sink.SinkExecutor", autospec=True) as sink_executor_cls:
+        sink_executor_cls.return_value.write.return_value = (None, DiversionCounts())
+        coordinator.write_pending_to_sinks(
+            factory=_recorder_factory_fake(),
+            run_id="test-run",
+            config=config,
+            ctx=SimpleNamespace(shutdown_event=None),
+            counters=ExecutionCounters(),
+            pending_tokens=pending_tokens,
+            sink_id_map={"output": "node-1"},
+            edge_map={},
+            sink_step=5,
+        )
+        calls = sink_executor_cls.return_value.write.call_args_list
+    assert pending_tokens == {"output": []}
+    writes = []
+    for call in calls:
+        pending = call.kwargs["pending_outcome"]
+        writes.append(
+            _Write(
+                pair=None if pending is None else (pending.outcome, pending.path),
+                token_ids=[token.token_id for token in call.kwargs["tokens"]],
+                error_hash_by_token=dict(call.kwargs["error_hash_by_token"]),
+                join_group_id_by_token=dict(call.kwargs["join_group_id_by_token"]),
+            )
+        )
+    return writes
 
 
-class TestPendingSortKey:
-    """Tests for the pending_sort_key closure in isolation."""
-
-    def test_none_outcome_sorts_after_completed(self) -> None:
-        """None pending_outcome sorts after non-None (True > False in tuple ordering)."""
-        tok_none = make_token_info(token_id="tok-none")
-        tok_completed = make_token_info(token_id="tok-completed")
-
-        pair_none = (tok_none, None)
-        pair_completed = (tok_completed, _completed_pending())
-
-        # None maps to (True, "", "") which sorts after (False, ..., ...)
-        assert _pending_sort_key(pair_none) > _pending_sort_key(pair_completed)
-
-    def test_none_outcome_sorts_after_quarantined(self) -> None:
-        """None pending_outcome sorts after QUARANTINED (True > False in tuple ordering)."""
-        tok_none = make_token_info(token_id="tok-none")
-        tok_quarantined = make_token_info(token_id="tok-q")
-
-        pair_none = (tok_none, None)
-        pair_quarantined = (tok_quarantined, _quarantined_pending(error_hash="abc123" * 10 + "abcd"))
-
-        assert _pending_sort_key(pair_none) > _pending_sort_key(pair_quarantined)
-
-    def test_completed_and_quarantined_sort_separately(self) -> None:
-        """COMPLETED and QUARANTINED must produce different sort keys."""
-        tok_c = make_token_info(token_id="tok-c")
-        tok_q = make_token_info(token_id="tok-q")
-
-        key_completed = _pending_sort_key((tok_c, _completed_pending()))
-        key_quarantined = _pending_sort_key((tok_q, _quarantined_pending(error_hash="a" * 64)))
-
-        assert key_completed != key_quarantined
-
-    def test_routed_and_completed_sort_separately(self) -> None:
-        """ROUTED and COMPLETED must produce different sort keys."""
-        tok_r = make_token_info(token_id="tok-r")
-        tok_c = make_token_info(token_id="tok-c")
-
-        key_routed = _pending_sort_key((tok_r, _routed_pending()))
-        key_completed = _pending_sort_key((tok_c, _completed_pending()))
-
-        assert key_routed != key_completed
-
-    def test_coalesced_tokens_of_different_merges_share_a_callback_group(self) -> None:
-        """Every sink-bound token has a durable handoff, so no handoff flag splits a batch:
-        two coalesced tokens differing only in merge identity share one group (and one
-        terminalization callback); the join_group_id travels per token, not in the key."""
-        tok_a = make_token_info(token_id="tok-a")
-        tok_b = make_token_info(token_id="tok-b")
-
-        pending_a = PendingOutcome(outcome=TerminalOutcome.SUCCESS, path=TerminalPath.COALESCED, join_group_id="join-1")
-        pending_b = PendingOutcome(outcome=TerminalOutcome.SUCCESS, path=TerminalPath.COALESCED, join_group_id="join-2")
-
-        assert _pending_sort_key((tok_a, pending_a)) == _pending_sort_key((tok_b, pending_b))
-
-    def test_same_outcome_same_error_hash_produces_equal_keys(self) -> None:
-        """Two QUARANTINED tokens with the same error_hash should have equal sort keys."""
-        tok1 = make_token_info(token_id="tok-1")
-        tok2 = make_token_info(token_id="tok-2")
-        error_hash = "b" * 64
-
-        key1 = _pending_sort_key((tok1, _quarantined_pending(error_hash=error_hash)))
-        key2 = _pending_sort_key((tok2, _quarantined_pending(error_hash=error_hash)))
-
-        assert key1 == key2
-
-    def test_quarantined_different_error_hashes_sort_separately(self) -> None:
-        """QUARANTINED tokens with different error_hashes must have different sort keys."""
-        tok1 = make_token_info(token_id="tok-1")
-        tok2 = make_token_info(token_id="tok-2")
-
-        key1 = _pending_sort_key((tok1, _quarantined_pending(error_hash="a" * 64)))
-        key2 = _pending_sort_key((tok2, _quarantined_pending(error_hash="b" * 64)))
-
-        assert key1 != key2
+_QUARANTINED = (TerminalOutcome.FAILURE, TerminalPath.QUARANTINED_AT_SOURCE)
+_ON_ERROR = (TerminalOutcome.FAILURE, TerminalPath.ON_ERROR_ROUTED)
+_COMPLETED = (TerminalOutcome.SUCCESS, TerminalPath.DEFAULT_FLOW)
+_ROUTED = (TerminalOutcome.SUCCESS, TerminalPath.GATE_ROUTED)
 
 
 # =============================================================================
-# Groupby correctness — the critical bug surface
+# One write per (outcome, path); the error reference travels per token
 # =============================================================================
 
 
-class TestPendingGrouping:
-    """Tests for sort+groupby producing correct groups."""
+class TestErrorReferenceDoesNotSplitAWrite:
+    """Rows for one output are written together whatever their error messages are."""
 
-    def test_quarantined_and_completed_in_separate_groups(self) -> None:
-        """QUARANTINED tokens must never appear in the same group as COMPLETED tokens.
-
-        This is the core invariant from bug elspeth-1569caa900.
-        """
-        tok_c1 = make_token_info(token_id="tok-c1")
-        tok_c2 = make_token_info(token_id="tok-c2")
-        tok_q1 = make_token_info(token_id="tok-q1")
-        tok_q2 = make_token_info(token_id="tok-q2")
-
+    def test_distinct_error_references_share_one_write_and_each_row_keeps_its_own(self) -> None:
+        count = 300
+        hashes = [f"{index:016x}" for index in range(count)]
+        # Reverse the references against intake order so that sorting by
+        # reference (the previous grouping) would also reverse the rows.
         pairs: list[tuple[TokenInfo, PendingOutcome | None]] = [
-            (tok_c1, _completed_pending()),
-            (tok_q1, _quarantined_pending(error_hash="e" * 64)),
-            (tok_c2, _completed_pending()),
-            (tok_q2, _quarantined_pending(error_hash="e" * 64)),
+            (make_token_info(token_id=f"tok-{index}"), _quarantined_pending(error_hash=hashes[count - 1 - index])) for index in range(count)
         ]
 
-        groups = _group_pairs(pairs)
+        writes = _writes_for(pairs)
 
-        # Must produce exactly 2 groups
-        assert len(groups) == 2
+        assert len(writes) == 1
+        assert writes[0].pair == _QUARANTINED
+        assert writes[0].token_ids == [f"tok-{index}" for index in range(count)]
+        assert writes[0].error_hash_by_token == {f"tok-{index}": hashes[count - 1 - index] for index in range(count)}
+        assert len(set(writes[0].error_hash_by_token.values())) == count
 
-        # Extract outcome/path pairs and token IDs per group
-        for pending_outcome, tokens in groups:
-            token_ids = {t.token_id for t in tokens}
-            if pending_outcome is not None and _pending_pair(pending_outcome) == (
-                TerminalOutcome.SUCCESS,
-                TerminalPath.DEFAULT_FLOW,
-            ):
-                assert token_ids == {"tok-c1", "tok-c2"}
-            elif pending_outcome is not None and _pending_pair(pending_outcome) == (
-                TerminalOutcome.FAILURE,
-                TerminalPath.QUARANTINED_AT_SOURCE,
-            ):
-                assert token_ids == {"tok-q1", "tok-q2"}
-            else:
-                pytest.fail(f"Unexpected group outcome: {pending_outcome}")
-
-    def test_none_outcome_grouped_separately(self) -> None:
-        """Tokens with None pending_outcome form their own group."""
-        tok_none1 = make_token_info(token_id="tok-n1")
-        tok_none2 = make_token_info(token_id="tok-n2")
-        tok_completed = make_token_info(token_id="tok-c1")
-
+    def test_rows_sharing_a_reference_keep_it(self) -> None:
         pairs: list[tuple[TokenInfo, PendingOutcome | None]] = [
-            (tok_completed, _completed_pending()),
-            (tok_none1, None),
-            (tok_none2, None),
+            (make_token_info(token_id="tok-1"), _quarantined_pending(error_hash="a" * 16)),
+            (make_token_info(token_id="tok-2"), _quarantined_pending(error_hash="b" * 16)),
+            (make_token_info(token_id="tok-3"), _quarantined_pending(error_hash="a" * 16)),
         ]
 
-        groups = _group_pairs(pairs)
+        writes = _writes_for(pairs)
 
-        assert len(groups) == 2
+        assert len(writes) == 1
+        assert writes[0].token_ids == ["tok-1", "tok-2", "tok-3"]
+        assert writes[0].error_hash_by_token == {"tok-1": "a" * 16, "tok-2": "b" * 16, "tok-3": "a" * 16}
 
-        none_groups = [(po, toks) for po, toks in groups if po is None]
-        assert len(none_groups) == 1
-        assert len(none_groups[0][1]) == 2
-
-        completed_groups = [(po, toks) for po, toks in groups if po is not None]
-        assert len(completed_groups) == 1
-        assert len(completed_groups[0][1]) == 1
-
-    def test_three_distinct_outcomes_produce_three_groups(self) -> None:
-        """COMPLETED, ROUTED, and QUARANTINED tokens each get their own group."""
-        tok_c = make_token_info(token_id="tok-c")
-        tok_r = make_token_info(token_id="tok-r")
-        tok_q = make_token_info(token_id="tok-q")
-
+    def test_rows_without_an_error_carry_no_reference(self) -> None:
         pairs: list[tuple[TokenInfo, PendingOutcome | None]] = [
-            (tok_r, _routed_pending()),
-            (tok_c, _completed_pending()),
-            (tok_q, _quarantined_pending(error_hash="f" * 64)),
+            (make_token_info(token_id="tok-1"), _completed_pending()),
+            (make_token_info(token_id="tok-2"), _completed_pending()),
         ]
 
-        groups = _group_pairs(pairs)
+        writes = _writes_for(pairs)
 
-        assert len(groups) == 3
-        pending_pairs = {_pending_pair(g[0]) if g[0] is not None else None for g in groups}
-        assert pending_pairs == {
-            (TerminalOutcome.SUCCESS, TerminalPath.DEFAULT_FLOW),
-            (TerminalOutcome.SUCCESS, TerminalPath.GATE_ROUTED),
-            (TerminalOutcome.FAILURE, TerminalPath.QUARANTINED_AT_SOURCE),
-        }
+        assert len(writes) == 1
+        assert writes[0].error_hash_by_token == {"tok-1": None, "tok-2": None}
 
-    def test_sort_stability_preserves_insertion_order(self) -> None:
-        """Tokens with the same PendingOutcome must stay in their original order."""
-        tokens = [make_token_info(token_id=f"tok-{i}") for i in range(5)]
-        outcome = _completed_pending()
-
-        pairs: list[tuple[TokenInfo, PendingOutcome | None]] = [(tok, outcome) for tok in tokens]
-
-        groups = _group_pairs(pairs)
-
-        assert len(groups) == 1
-        group_tokens = groups[0][1]
-        assert [t.token_id for t in group_tokens] == [f"tok-{i}" for i in range(5)]
-
-    def test_interleaved_outcomes_regroup_correctly(self) -> None:
-        """Interleaved COMPLETED and QUARANTINED tokens are regrouped correctly.
-
-        This is the adversarial case: if tokens arrive in alternating order
-        (C, Q, C, Q, C), the sort+groupby must still produce two clean groups.
-        """
-        error_hash = "d" * 64
+    def test_two_failure_routes_into_one_output_make_two_writes(self) -> None:
+        """Source rejects and transform on_error rows differ in path, so they stay separate writes."""
         pairs: list[tuple[TokenInfo, PendingOutcome | None]] = []
-        for i in range(5):
-            if i % 2 == 0:
-                pairs.append((make_token_info(token_id=f"tok-c{i}"), _completed_pending()))
+        for index in range(6):
+            pending = _quarantined_pending(error_hash=f"{index:016x}") if index % 2 == 0 else _on_error_pending(error_hash=f"{index:016x}")
+            pairs.append((make_token_info(token_id=f"tok-{index}"), pending))
+
+        writes = _writes_for(pairs)
+
+        assert [write.pair for write in writes] == [_ON_ERROR, _QUARANTINED]
+        assert writes[0].token_ids == ["tok-1", "tok-3", "tok-5"]
+        assert writes[1].token_ids == ["tok-0", "tok-2", "tok-4"]
+        for write in writes:
+            assert write.error_hash_by_token == {token_id: f"{int(token_id[4:]):016x}" for token_id in write.token_ids}
+
+
+class TestOutcomeAndPathSplitAWrite:
+    """QUARANTINED tokens are never written with COMPLETED metadata (elspeth-1569caa900)."""
+
+    def test_interleaved_completed_and_quarantined_are_separate_writes(self) -> None:
+        pairs: list[tuple[TokenInfo, PendingOutcome | None]] = []
+        for index in range(5):
+            if index % 2 == 0:
+                pairs.append((make_token_info(token_id=f"tok-c{index}"), _completed_pending()))
             else:
-                pairs.append((make_token_info(token_id=f"tok-q{i}"), _quarantined_pending(error_hash=error_hash)))
+                pairs.append((make_token_info(token_id=f"tok-q{index}"), _quarantined_pending(error_hash=f"{index:016x}")))
 
-        groups = _group_pairs(pairs)
+        writes = _writes_for(pairs)
 
-        assert len(groups) == 2
+        assert [write.pair for write in writes] == [_QUARANTINED, _COMPLETED]
+        assert writes[0].token_ids == ["tok-q1", "tok-q3"]
+        assert writes[1].token_ids == ["tok-c0", "tok-c2", "tok-c4"]
 
-        for pending_outcome, tokens in groups:
-            assert pending_outcome is not None
-            if _pending_pair(pending_outcome) == (TerminalOutcome.SUCCESS, TerminalPath.DEFAULT_FLOW):
-                assert len(tokens) == 3
-                assert all(t.token_id.startswith("tok-c") for t in tokens)
-            elif _pending_pair(pending_outcome) == (TerminalOutcome.FAILURE, TerminalPath.QUARANTINED_AT_SOURCE):
-                assert len(tokens) == 2
-                assert all(t.token_id.startswith("tok-q") for t in tokens)
-            else:
-                pytest.fail(f"Unexpected pending pair: {_pending_pair(pending_outcome)!r}")
-
-    def test_empty_pairs_produces_no_groups(self) -> None:
-        """An empty list of pairs should produce no groups."""
-        groups = _group_pairs([])
-        assert groups == []
-
-    def test_single_token_produces_single_group(self) -> None:
-        """A single token produces exactly one group."""
-        tok = make_token_info(token_id="tok-solo")
+    def test_three_distinct_pairs_make_three_writes(self) -> None:
         pairs: list[tuple[TokenInfo, PendingOutcome | None]] = [
-            (tok, _completed_pending()),
+            (make_token_info(token_id="tok-r"), _routed_pending()),
+            (make_token_info(token_id="tok-c"), _completed_pending()),
+            (make_token_info(token_id="tok-q"), _quarantined_pending(error_hash="f" * 16)),
         ]
 
-        groups = _group_pairs(pairs)
+        writes = _writes_for(pairs)
 
-        assert len(groups) == 1
-        assert groups[0][1] == [tok]
+        assert {write.pair for write in writes} == {_COMPLETED, _ROUTED, _QUARANTINED}
+        assert len(writes) == 3
 
-    def test_quarantined_tokens_with_different_error_hashes_group_by_hash(self) -> None:
-        """QUARANTINED tokens with different error_hashes form separate groups.
-
-        The groupby uses the PendingOutcome object identity via __eq__, so
-        tokens with different error_hashes must land in different groups
-        (each gets a different PendingOutcome passed to sink_executor.write).
-        """
-        tok_q1 = make_token_info(token_id="tok-q1")
-        tok_q2 = make_token_info(token_id="tok-q2")
-        tok_q3 = make_token_info(token_id="tok-q3")
-
-        hash_a = "a" * 64
-        hash_b = "b" * 64
-
+    def test_missing_pending_outcome_is_a_separate_last_write(self) -> None:
+        """A token without a pending outcome never borrows a neighbour's; SinkExecutor.write refuses it."""
         pairs: list[tuple[TokenInfo, PendingOutcome | None]] = [
-            (tok_q1, _quarantined_pending(error_hash=hash_a)),
-            (tok_q2, _quarantined_pending(error_hash=hash_b)),
-            (tok_q3, _quarantined_pending(error_hash=hash_a)),
+            (make_token_info(token_id="tok-n1"), None),
+            (make_token_info(token_id="tok-c"), _completed_pending()),
+            (make_token_info(token_id="tok-n2"), None),
         ]
 
-        groups = _group_pairs(pairs)
+        writes = _writes_for(pairs)
 
-        # Two distinct error hashes = two groups (both QUARANTINED)
-        quarantine_groups = [
-            (po, toks)
-            for po, toks in groups
-            if po is not None and _pending_pair(po) == (TerminalOutcome.FAILURE, TerminalPath.QUARANTINED_AT_SOURCE)
+        assert [write.pair for write in writes] == [_COMPLETED, None]
+        assert writes[1].token_ids == ["tok-n1", "tok-n2"]
+
+    def test_intake_order_is_kept_within_a_write(self) -> None:
+        pairs: list[tuple[TokenInfo, PendingOutcome | None]] = [
+            (make_token_info(token_id=f"tok-{index}"), _completed_pending()) for index in range(5)
         ]
-        assert len(quarantine_groups) == 2
 
-        hash_to_tokens: dict[str, list[str]] = {}
-        for po, toks in quarantine_groups:
-            assert po is not None and po.error_hash is not None
-            hash_to_tokens[po.error_hash] = [t.token_id for t in toks]
+        writes = _writes_for(pairs)
 
-        assert hash_to_tokens[hash_a] == ["tok-q1", "tok-q3"]
-        assert hash_to_tokens[hash_b] == ["tok-q2"]
+        assert len(writes) == 1
+        assert writes[0].token_ids == [f"tok-{index}" for index in range(5)]
+
+    def test_coalesced_tokens_of_different_merges_share_a_write(self) -> None:
+        """The join_group_id travels per token, not in the grouping key."""
+        pairs: list[tuple[TokenInfo, PendingOutcome | None]] = [
+            (
+                make_token_info(token_id="tok-a"),
+                PendingOutcome(outcome=TerminalOutcome.SUCCESS, path=TerminalPath.COALESCED, join_group_id="join-1"),
+            ),
+            (
+                make_token_info(token_id="tok-b"),
+                PendingOutcome(outcome=TerminalOutcome.SUCCESS, path=TerminalPath.COALESCED, join_group_id="join-2"),
+            ),
+        ]
+
+        writes = _writes_for(pairs)
+
+        assert len(writes) == 1
+        assert writes[0].join_group_id_by_token == {"tok-a": "join-1", "tok-b": "join-2"}
+
+    def test_empty_queue_makes_no_write(self) -> None:
+        assert _writes_for([]) == []
 
 
 # =============================================================================

@@ -1,8 +1,10 @@
 """Session tool declarations shared by Composer and its MCP transport."""
 
-from typing import TypedDict
+from collections.abc import Mapping
+from types import MappingProxyType
+from typing import Final, TypedDict
 
-from pydantic import JsonValue
+from pydantic import BaseModel, ConfigDict, JsonValue
 
 
 class _SessionToolDefinition(TypedDict):
@@ -86,3 +88,31 @@ SESSION_TOOL_DEFS: tuple[_SessionToolDefinition, ...] = (
 )
 
 SESSION_TOOL_NAMES: frozenset[str] = frozenset(d["name"] for d in SESSION_TOOL_DEFS)
+
+
+class _SessionToolArguments(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class NoSessionArguments(_SessionToolArguments):
+    pass
+
+
+class NewSessionArguments(_SessionToolArguments):
+    name: str = "Untitled Pipeline"
+
+
+class SessionSelectorArguments(_SessionToolArguments):
+    session_id: str
+
+
+SESSION_TOOL_MODELS: Final[Mapping[str, type[_SessionToolArguments]]] = MappingProxyType(
+    {
+        "new_session": NewSessionArguments,
+        "save_session": SessionSelectorArguments,
+        "load_session": SessionSelectorArguments,
+        "list_sessions": NoSessionArguments,
+        "delete_session": SessionSelectorArguments,
+        "generate_yaml": NoSessionArguments,
+    }
+)

@@ -21,6 +21,7 @@ from elspeth.web.composer.planner_authoring_aids import _SOURCE_CUSTODY_RULES
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.composer.tools.wire_projection import _WIRE_TOOL_DEFS, decode_wire_arguments
+from tests.unit.web.composer.test_admitted_arguments import _bind
 from tests.unit.web.composer.test_blob_list_completeness_signal import (
     _ID_KEY,
     _INFORMATION_KEY,
@@ -73,7 +74,9 @@ def _read(
     assert result.success and not result.affected_nodes
     admitted = admit_discovery_result(tool, result)
     call = planner._ParsedToolCall(call_id="page", name=tool, arguments=arguments, raw_arguments=json.dumps(raw))
-    assert planner._resolved_discovery_information_keys(call, admitted) == ((_INFORMATION_KEY[tool],) if complete else ())
+    projection = _bind(tool, arguments).admitted_arguments
+    assert projection is not None
+    assert planner._resolved_discovery_information_keys(tool, projection, admitted) == ((_INFORMATION_KEY[tool],) if complete else ())
     freeform = serialize_admitted_discovery_result(admitted)
     planned = planner._serialize_provider_discovery_result(call=call, result=admitted)
     visible = [project_wire_result(json.loads(wire), frozenset({tool}), tool, ToolResultVariant.COMPLETED) for wire in (freeform, planned)]

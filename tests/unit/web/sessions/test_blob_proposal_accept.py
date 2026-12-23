@@ -13,7 +13,7 @@ import structlog
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretBytes
-from sqlalchemy import select, update
+from sqlalchemy import and_, select, update
 
 from elspeth.contracts.composer_effect_receipts import ProposalAcceptance, UserRequest
 from elspeth.contracts.errors import AuditIntegrityError
@@ -32,7 +32,8 @@ from elspeth.web.middleware.rate_limit import ComposerRateLimiter
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
 from elspeth.web.sessions.engine import create_session_engine
-from elspeth.web.sessions.models import composition_proposals_table, proposal_blob_effect_receipts_table
+from elspeth.web.sessions.models import composition_proposals_table, proposal_blob_effect_receipts_table, proposal_events_table
+from elspeth.web.sessions.proposal_decoder import _tool_proposal_created_payload
 from elspeth.web.sessions.protocol import (
     CompositionProposalRecord,
     CompositionStateData,
@@ -600,6 +601,19 @@ def test_retry_after_blob_effect_before_proposal_settlement_does_not_reexecute(
                 .where(composition_proposals_table.c.id == str(proposal.id))
                 .values(arguments_json=changed)
             )
+            # Keep the creation event's own binding consistent, so only the receipt's can refuse.
+            created = and_(
+                proposal_events_table.c.proposal_id == str(proposal.id), proposal_events_table.c.event_type == "proposal.created"
+            )
+            payload = conn.execute(select(proposal_events_table.c.payload).where(created)).scalar_one()
+            rebound = _tool_proposal_created_payload(
+                tool_call_id=payload["tool_call_id"],
+                tool_name=tool_name,
+                base_state_id=state_record.id,
+                arguments=changed,
+                admission=payload["admission"],
+            )
+            conn.execute(update(proposal_events_table).where(created).values(payload=rebound))
         elif tampered_receipt_field is not None:
             conn.execute(
                 update(proposal_blob_effect_receipts_table)

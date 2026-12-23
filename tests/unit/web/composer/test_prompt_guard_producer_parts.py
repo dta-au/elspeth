@@ -24,6 +24,7 @@ from elspeth.web.composer.prompt_guard import PromptGuardMount, prompt_guard_use
 from elspeth.web.composer.prompt_guard_clients import AzurePromptGuardClient
 from elspeth.web.composer.prompts import build_context_string, build_messages, build_run_diagnostics_messages
 from elspeth.web.composer.state import CompositionState, NodeSpec, PipelineMetadata
+from elspeth.web.composer.tool_offer import ToolOffer
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.execution.diagnostics import llm_safe_diagnostics_snapshot
 from elspeth.web.execution.schemas import RunDiagnosticsResponse
@@ -962,7 +963,7 @@ async def test_actual_planner_assistant_argument_producer_keeps_complete_large_g
     require_schema_valid_arguments("set_pipeline", pipeline)
     response = _response(("emit_pipeline_proposal", {"pipeline": pipeline}))
     message, calls = _parse_response_tool_calls(
-        response, max_tool_calls=1, dialect=ToolContractDialect.NONE, sent_tool_names=frozenset({"emit_pipeline_proposal"})
+        response, max_tool_calls=1, dialect=ToolContractDialect.NONE, offer=ToolOffer(("emit_pipeline_proposal",))
     )
     produced = _assistant_tool_calls_message(message, calls)
     original = calls[0].raw_arguments
