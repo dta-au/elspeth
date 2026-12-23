@@ -826,6 +826,21 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   the Datadog exporter placed that event wrong by the machine's offset from UTC.
 - `PATCH /api/composer-preferences` stores a time that a client sends with an offset as the right instant on SQLite too.
   A time without a zone is refused.
+- Replay and verify go on past a row that failed before it sent a request, for example because its host name did not
+  resolve. This holds for `web_scrape` (also for a later page of a paginated row), `blob_fetch` and `azure_ai_search`,
+  and for Azure rows without a managed identity token. Replay gives the row its recorded failure without a lookup.
+  Verify looks the name up as it does for any other row, and reports a mismatch at the end of the run, after all rows,
+  if the row could now send its request or fails for another reason. A row with neither a request nor such a failure
+  on record still stops the run, and so does a row whose recorded pages do not agree with its recorded calls. For
+  these Azure failures the recorded reason has `error_type: RetrievalNotSentError` and a fixed code in `cause`, such
+  as `blocked_range` or `token_unavailable`; the text stays in `error`.
+- Replay repeats the failure of a `web_scrape` or `blob_fetch` row that failed while it followed a redirect: the target
+  was refused or did not resolve, the connection failed, or there were too many redirects. The recorded call error has
+  the kind of refusal in `url_refusal`, and the recorded call keeps every redirect. Verify follows the redirect again; it
+  stops the run if the refused target is allowed now or a target does not resolve now.
+- Replay and verify stop a `web_scrape` row that reached `pagination.max_elapsed_seconds` at the page where the source
+  run stopped it, and never by their own clock. The recorded reason of a pagination limit names it in `cause`:
+  `elapsed_time`, `body_size` or `output_size`.
 
 ### Dependencies
 

@@ -124,6 +124,21 @@ _REVIEWED = {
         "state.error_json",
         "read_node_error(state.error_json)",
     ),
+    "plugins/transforms/web_scrape_errors.py:_recorded_page_time_limit": (
+        "state.error_json",
+        "state.error_json",
+        f"{_RECORDED}.read_node_error(state.error_json)",
+    ),
+    "plugins/transforms/web_scrape_errors.py:repeat_url_refusal": (
+        "state.error_json",
+        "state.error_json",
+        f"{_RECORDED}.read_node_error(state.error_json)",
+    ),
+    "plugins/infrastructure/clients/retrieval/base.py:RetrievalNotSentError.from_source_row": (
+        "state.error_json",
+        "state.error_json",
+        f"{_RECORDED}.read_node_error(state.error_json)",
+    ),
     # Export and lineage validate the stored text without replacing it. CLI and MCP serialize the full dataclass.
     "core/landscape/exporter.py:LandscapeExporter._iter_records": (
         "transform_error.error_details_json",
