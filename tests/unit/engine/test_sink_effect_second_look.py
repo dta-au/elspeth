@@ -220,6 +220,49 @@ def test_an_unwritten_target_that_contradicted_once_stays_refused(setup: Recorde
     assert output.writes() == 0
 
 
+_BOB_IS_THERE = "name\nann\nbob\n"
+
+
+@pytest.mark.parametrize(
+    ("cut", "found", "bobs"),
+    [
+        (_CUT_BEFORE_THE_COMMIT, _BOB_IS_THERE, 1),
+        (SinkEffectExecutionSeam.BEFORE_EFFECT, _BOB_IS_THERE, 1),
+        (SinkEffectExecutionSeam.AFTER_EFFECT_BEFORE_RETURN, _BOB_IS_THERE, 1),
+        (_CUT_BEFORE_THE_COMMIT, "name\nother\n", 0),
+        (_CUT_BEFORE_THE_COMMIT, None, 0),
+    ],
+    ids=["planned-has_its_row", "begun-has_its_row", "swapped_in-has_its_row", "planned-other_rows", "planned-gone"],
+)
+def test_a_later_write_of_a_replacing_output_is_never_planned_again(
+    setup: RecorderSetup, tmp_path: Path, cut: object, found: str | None, bobs: int
+) -> None:
+    """Its plan holds the rows of the write before it, so another target is no longer the file of this run.
+
+    Only the first write may look at a changed target again. A new plan of a
+    later one would add its row to whatever the target holds by now.
+    """
+    target, output = tmp_path / "out.csv", _csv(tmp_path, "write")
+    first = _request(setup, output.sink.name, output.row, replacing_target=True)
+    assert _execute(setup, output, first).effect.state is SinkEffectState.FINALIZED
+    later = _request(setup, output.sink.name, {"name": "bob"}, replacing_target=True, after=first)
+    with pytest.raises(SinkEffectInjectedFault):
+        _execute(setup, output, later, cut=cut)
+    written, unfinished = setup.factory.execution.sink_effects.get_effects_for_run(setup.run_id)
+    assert unfinished.predecessor_effect_id == written.effect_id
+
+    target.unlink()
+    if found is not None:
+        # The new file has the same bytes as the staged one or others, but it is not the file that this run wrote.
+        target.write_text(found, encoding="utf-8")
+    for _ in range(2):
+        with pytest.raises(SinkEffectUnknownError):
+            _execute(setup, output, later)
+        held = target.read_text(encoding="utf-8") if target.exists() else None
+        assert held == found
+        assert (held or "").split().count("bob") == bobs
+
+
 def test_an_empty_ledger_after_a_lost_one_does_not_write_the_rows_again(tmp_path: Path) -> None:
     """Command line: the rows are in the table, the ledger that says so is lost, and later an empty one stands in its place."""
     root = tmp_path / "run"
