@@ -664,6 +664,10 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   type, such as `trigger: {batch_size: 5}`, or whose gate has an empty `on_error`. Before, the import was saved, but the
   Composer's reply was lost as soon as it read the pipeline. The value is shown as you wrote it, the pipeline stays
   invalid until it is corrected, and the message names the wrong trigger key and the keys that are allowed.
+- The YAML import refuses a whole number beyond ±9007199254740991, such as a long ID, and text that is not valid Unicode, and
+  it names the field. Before, such a pipeline was saved, but it could not be opened, and the Composer could not answer until
+  you went back to an earlier version or imported another file. Put a long ID in quotes where the option takes text.
+  A pipeline of this kind that is already saved is not changed: go back to an earlier version or import a corrected file.
 - `elspeth resume` writes each CSV, text and JSON Lines output in its configured
   mode and with its configured collision policy, so the files are those of an
   uninterrupted run.
