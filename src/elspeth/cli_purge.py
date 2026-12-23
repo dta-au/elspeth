@@ -49,7 +49,8 @@ def report_preview(preview: PurgeProjection) -> None:
     )
     typer.echo(
         f"Expired staging {'yes' if preview.expired_staging else 'no'}, "
-        f"invalidated attempts {'yes' if preview.invalidated_attempts else 'no'}."
+        f"invalidated attempts {'yes' if preview.invalidated_attempts else 'no'}, "
+        f"expired source pins {preview.expired_source_pins}."
     )
     typer.echo("No changes made. Eligibility does not predict physical removals.")
 

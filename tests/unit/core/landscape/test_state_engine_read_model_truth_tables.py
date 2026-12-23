@@ -302,8 +302,9 @@ def test_scheduler_barrier_list_truth_table(query: Any, expected: tuple[str, ...
     (
         pytest.param("leased", True, id="RM-05-peer-continuation-may-be-relinquished"),
         pytest.param("ready", False, id="RM-05-ready-remains-local"),
-        pytest.param("failed", False, id="RM-05-failed-remains-loud"),
+        pytest.param("failed", True, id="RM-05-peer-failure-stays-in-the-journal"),
         pytest.param("self", False, id="RM-05-no-peer-authority"),
+        pytest.param("self-failed", False, id="RM-05-own-failure-remains-loud"),
         pytest.param("pending_sink", True, id="RM-05-peer-sink-handoff"),
     ),
 )
@@ -314,14 +315,14 @@ def test_rm05_relinquishment_discriminator(state: str, expected: bool) -> None:
     run = factory.run_lifecycle.get_run(RUN_ID)
     assert run is not None
     peer = factory.run_coordination.admit_follower(run_id=RUN_ID, worker_id=PEER_A, config_hash=run.config_hash, window_seconds=80)
-    member = leader_coordination_token(factory, RUN_ID).membership if state == "self" else peer
+    member = leader_coordination_token(factory, RUN_ID).membership if state.startswith("self") else peer
     scheduler = factory.scheduler
     item_id = _enqueue(factory, RUN_ID, "pending", 0)
     if state != "ready":
         claim = scheduler.claim_ready(member_token=member, lease_owner=member.worker_id, lease_seconds=300)
         assert claim is not None and claim.work_item_id == item_id
-        if state == "failed":
-            scheduler.mark_failed(member_token=member, work_item_id=item_id, expected_lease_owner=PEER_A)
+        if state.endswith("failed"):
+            scheduler.mark_failed(member_token=member, work_item_id=item_id, expected_lease_owner=member.worker_id)
         elif state == "pending_sink":
             scheduler.mark_pending_sink(
                 member_token=member,

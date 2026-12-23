@@ -1,19 +1,21 @@
-"""A row whose claim died mid-row is re-driven by resume, never silently lost.
+"""A row whose claim died mid-row is processed again, never silently lost.
 
-RULINGS 2026-09-26 Q2 (q2-systems information gap, measured) and the lane-owner
-decision on E1's needs_ruling (option A2). When a claim raises out of its
-traversal, the drain's exception arm marks the work item FAILED and the worker
-exits; nothing records an outcome for that token. Measured before E1:
-``Orchestrator.resume`` returned ``status=completed`` and the token had no
-``token_outcomes`` row. E1 made ``complete_run`` refuse a success stamp over
-such an item; that alone left the run with no exit (resume and abandon both
-refused, measured).
+When a claim raises out of its traversal, the drain's exception arm marks the
+work item FAILED and the worker exits; nothing records an outcome for that
+token. ``complete_run`` refuses a success stamp over such an item.
 
-Resume now returns each FAILED item whose token has no completed outcome to
-READY through a recorded ``resume_requeue_failed`` scheduler event and
-re-drives it at the collision-free claim base: the row reaches its outcome
-once the cause is fixed, and a resume whose cause is not fixed fails loudly
-again with nothing stamped COMPLETED.
+Who returns the row to READY depends on who failed it and who is left. The
+leader takes back a row that another worker failed: at the end of its input,
+once that worker has left the run
+(``test_continuations_failed_by_another_worker.py``). A row that the leader
+failed itself ends the run with the row's own error. A run that has ended is
+the case tested here: the follower dies in a row and the leader dies too, so
+the resume takes the row back when it starts.
+
+Both record a ``resume_requeue_failed`` scheduler event and process the row
+again at the collision-free claim base. The row reaches its outcome once the
+cause is gone, and a resume whose cause is not fixed fails loudly again with
+nothing stamped COMPLETED.
 """
 
 from __future__ import annotations

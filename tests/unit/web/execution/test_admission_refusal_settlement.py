@@ -54,10 +54,8 @@ def test_running_landscape_is_failed_before_cleanup_ack(request, cleanup_fails):
                 with pytest.raises(RuntimeError, match="cleanup remains pending"):
                     loop.run_until_complete(execution_service._settle_admission_refusal(UUID(run.run_id), _execute_lease()))
                 sessions.session_operation_authority.mutate.assert_not_called()
-                # The lease owns its child failure too: explicitly verify that
-                # close surfaces it while still releasing lifecycle resources.
-                with pytest.raises(RuntimeError, match="cleanup remains pending"):
-                    loop.run_until_complete(_execute_lease().close())
+                # The failure is this run's alone, so the lease closes without it.
+                loop.run_until_complete(_execute_lease().close())
                 assert _execute_lease().closed
             else:
                 loop.run_until_complete(execution_service._settle_admission_refusal(UUID(run.run_id), _execute_lease()))
@@ -248,10 +246,8 @@ def test_refused_start_of_a_run_that_ends_on_its_own_keeps_the_runs_outcome(requ
                 with pytest.raises(AuditIntegrityError, match="Admission refusal conflicts with a successful Landscape result"):
                     loop.run_until_complete(execution_service._settle_admission_refusal(UUID(run.run_id), _execute_lease()))
                 sessions.session_operation_authority.mutate.assert_not_called()
-                # The lease owns its child failure: close surfaces it while
-                # still releasing lifecycle resources.
-                with pytest.raises(AuditIntegrityError, match="Admission refusal conflicts with a successful Landscape result"):
-                    loop.run_until_complete(_execute_lease().close())
+                # The failure is this run's alone, so the lease closes without it.
+                loop.run_until_complete(_execute_lease().close())
                 assert _execute_lease().closed
         assert len(owner_rows) == 1, "the owner's completion never ran"
         with db.engine.connect() as conn:

@@ -845,7 +845,21 @@ CASES: tuple[RepairCase, ...] = (
         "aggregation_trigger_invalid",
         _statistics_graph(trigger={"count": 0}),
         _statistics_graph(trigger={"count": 5}),
-        "set trigger.count only to a positive integer",
+        "trigger.count is a positive integer",
+    ),
+    _case(
+        "aggregation_trigger_invalid",
+        _statistics_graph(trigger={"condition": "row['amount'] > 5"}),
+        _statistics_graph(trigger={"condition": "row['batch_count'] >= 5"}),
+        "trigger.condition is a Boolean expression over row['batch_count'] and row['batch_age_seconds']",
+        name="condition",
+    ),
+    _case(
+        "aggregation_trigger_invalid",
+        _statistics_graph(trigger={"timeout_seconds": 0}),
+        _statistics_graph(trigger={"timeout_seconds": 60}),
+        "trigger.timeout_seconds is a positive number",
+        name="timeout",
     ),
     _case(
         "batch_transform_misplaced",

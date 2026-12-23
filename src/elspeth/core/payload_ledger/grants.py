@@ -30,7 +30,6 @@ from elspeth.contracts.payload_identity import (
     PayloadBinding,
     PayloadHolderKind,
     PayloadPinError,
-    PinMember,
     ShareGrant,
     UsePin,
     _check_digest,
@@ -47,7 +46,6 @@ from elspeth.core.landscape.schema import payload_associations_table as associat
 from elspeth.core.landscape.schema import payload_grants_table as grants
 from elspeth.core.landscape.schema import payload_holders_table as holders
 from elspeth.core.landscape.schema import payload_imports_table as imports
-from elspeth.core.landscape.schema import payload_pin_members_table as pin_members
 from elspeth.core.landscape.schema import payload_pins_table as pin_rows
 from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
 from elspeth.core.payload_ledger import discrepancy, files, liveness, pins
@@ -119,30 +117,6 @@ def _grant_on(conn: Connection, grant_id: str, *, generation: int | None = None)
     return ShareGrant(
         row.namespace, HolderKey(PayloadHolderKind(row.kind), grant_id, row.generation), row.scope, row.grant_hash, _utc(row.expires_at)
     )
-
-
-def _load_pin_on(conn: Connection, binding: PayloadBinding, pin_id: str) -> UsePin:
-    p, m = pin_rows.c, pin_members.c
-    head = conn.execute(
-        select(pin_rows).where(p.pin_id == pin_id, p.namespace == binding.namespace, p.kind == PayloadHolderKind.SHARE)
-    ).one_or_none()
-    if head is None:
-        raise PayloadPinError("Expected the original share pin")
-    query = select(m.sha256, m.incarnation, m.attempt_id).where(m.pin_id == pin_id, m.namespace == binding.namespace).order_by(m.sha256)
-    with conn.execute(query.execution_options(yield_per=_PAGE)) as rows:
-        members = tuple(PinMember(*row) for row in rows)
-    pin = UsePin(
-        pin_id,
-        binding.namespace,
-        HolderKey(PayloadHolderKind.SHARE, head.holder_id, head.generation),
-        head.owner_id,
-        _utc(head.issued_at),
-        _utc(head.expires_at),
-        members,
-    )
-    if len(members) != head.member_count or pin.manifest_hash != head.manifest_hash:
-        raise PayloadPinError("Share pin manifest differs from its decision")
-    return pin
 
 
 def _require_read_seal_on(conn: Connection, binding: PayloadBinding, sealed: SealedAttempt) -> None:
@@ -433,7 +407,7 @@ class ShareGrants:
             recheck_payload_binding(conn, self.binding)
             if _grant_on(conn, grant.holder.holder_id, generation=grant.holder.generation) != grant:
                 raise PayloadPinError("Share grant does not match the import")
-            pin = _load_pin_on(conn, self.binding, import_id)
+            pin = pins.load_pin_on(conn, self.binding, import_id)
             if pin.holder != grant.holder:
                 raise PayloadPinError("Import is outside this share")
             rows = conn.execute(select(imports).where(or_(i.import_id == import_id, i.destination_id == destination_id)).limit(2)).all()
@@ -520,7 +494,7 @@ class ShareGrants:
             ).all()
         for pin_id in pin_ids:
             with self._transaction() as conn:
-                pin = _load_pin_on(conn, self.binding, pin_id)
+                pin = pins.load_pin_on(conn, self.binding, pin_id)
             self._release(pin, expired=True)
         for grant_id, generation in grant_ids:
             with self._transaction() as conn:

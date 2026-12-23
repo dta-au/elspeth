@@ -123,7 +123,7 @@ async def planted_app(tmp_path: Path) -> AsyncIterator[_PlantedApp]:
     for identity_id in ("alice", "bob"):
         app.state.auth_provider.create_user(identity_id, "password123", display_name=identity_id)
     async with (
-        LifespanManager(app, startup_timeout=15, shutdown_timeout=30) as manager,
+        LifespanManager(app, startup_timeout=60, shutdown_timeout=30) as manager,
         AsyncClient(transport=ASGITransport(app=manager.app), base_url="http://test") as client,
     ):
         yield _PlantedApp(client, app, settings)

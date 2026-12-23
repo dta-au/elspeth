@@ -52,7 +52,9 @@ from tests.helpers.state_engine import StateEngineImage, capture_state_engine_im
 if TYPE_CHECKING:
     from scripts.state_engine_profile_reporter import RuntimeProfileReporter
 
-_PROCESS_TIMEOUT_SECONDS = 15.0
+# How long a child may take to its mark. A resume takes about 10 s of processor time; on a busy machine that is more
+# than 15 s. The limit only ends a child that stands.
+_PROCESS_TIMEOUT_SECONDS = 60.0
 _LEASE_SECONDS = 0.2
 _ROWS = [{"id": 1, "value": 10}]
 _VISIBLE_PUBLICATION_SEAM = "after_visible_publication"
@@ -292,11 +294,11 @@ def _build_pipeline(
     )
 
 
-def _install_short_sink_lease() -> None:
+def _install_short_sink_lease(seconds: float = _LEASE_SECONDS) -> None:
     original_init = SinkEffectCoordinator.__init__
 
     def short_init(self: SinkEffectCoordinator, *args: object, **kwargs: object) -> None:
-        kwargs.setdefault("lease_ttl", timedelta(seconds=_LEASE_SECONDS))
+        kwargs.setdefault("lease_ttl", timedelta(seconds=seconds))
         kwargs.setdefault("poll_interval", 0.02)
         original_init(self, *args, **kwargs)
 

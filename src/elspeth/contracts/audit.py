@@ -13,7 +13,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Self, TypedDict
 
 from pydantic import JsonValue
 
@@ -292,6 +292,40 @@ class TokenParent:
 
 
 @dataclass(frozen=True, slots=True)
+class NodeAttempt:
+    """One attempt of a token at a node, with the attempt at which its claim began there.
+
+    A retry inside a claim keeps ``claim_first``. A claim that takes the token
+    up again, after a stop, a lost lease or the end of its worker, begins above
+    every attempt the token has recorded. So the attempts at a node that share
+    the highest ``claim_first`` are those of the last claim, and the earlier
+    ones were superseded.
+    """
+
+    number: int
+    claim_first: int
+
+    def __post_init__(self) -> None:
+        """Validate int fields - Tier 1 crash on invalid types."""
+        require_int(self.number, "attempt", min_value=0)
+        require_int(self.claim_first, "claim_first_attempt", min_value=0)
+        if self.claim_first > self.number:
+            raise ValueError(f"claim_first_attempt {self.claim_first} is above attempt {self.number}")
+
+    @classmethod
+    def begins_claim(cls, number: int) -> Self:
+        """The first attempt of a claim at a node."""
+        return cls(number=number, claim_first=number)
+
+    def raised_by(self, offset: int) -> Self:
+        """The same attempt, counted from ``offset``."""
+        return type(self)(number=self.number + offset, claim_first=self.claim_first + offset)
+
+
+FIRST_NODE_ATTEMPT: Final = NodeAttempt.begins_claim(0)
+
+
+@dataclass(frozen=True, slots=True)
 class NodeStateOpen:
     """A node state currently being processed.
 
@@ -306,6 +340,7 @@ class NodeStateOpen:
     node_id: str
     step_index: int
     attempt: int
+    claim_first_attempt: int
     status: Literal[NodeStateStatus.OPEN]
     input_hash: str
     started_at: datetime
@@ -314,7 +349,7 @@ class NodeStateOpen:
     def __post_init__(self) -> None:
         """Validate int fields - Tier 1 crash on invalid types."""
         require_int(self.step_index, "step_index", min_value=0)
-        require_int(self.attempt, "attempt", min_value=0)
+        NodeAttempt(number=self.attempt, claim_first=self.claim_first_attempt)
 
 
 @dataclass(frozen=True, slots=True)
@@ -335,6 +370,7 @@ class NodeStatePending:
     node_id: str
     step_index: int
     attempt: int
+    claim_first_attempt: int
     status: Literal[NodeStateStatus.PENDING]
     input_hash: str
     started_at: datetime
@@ -346,7 +382,7 @@ class NodeStatePending:
     def __post_init__(self) -> None:
         """Validate int fields - Tier 1 crash on invalid types."""
         require_int(self.step_index, "step_index", min_value=0)
-        require_int(self.attempt, "attempt", min_value=0)
+        NodeAttempt(number=self.attempt, claim_first=self.claim_first_attempt)
 
 
 @dataclass(frozen=True, slots=True)
@@ -364,6 +400,7 @@ class NodeStateCompleted:
     node_id: str
     step_index: int
     attempt: int
+    claim_first_attempt: int
     status: Literal[NodeStateStatus.COMPLETED]
     input_hash: str
     started_at: datetime
@@ -377,7 +414,7 @@ class NodeStateCompleted:
     def __post_init__(self) -> None:
         """Validate int fields - Tier 1 crash on invalid types."""
         require_int(self.step_index, "step_index", min_value=0)
-        require_int(self.attempt, "attempt", min_value=0)
+        NodeAttempt(number=self.attempt, claim_first=self.claim_first_attempt)
 
 
 @dataclass(frozen=True, slots=True)
@@ -395,6 +432,7 @@ class NodeStateFailed:
     node_id: str
     step_index: int
     attempt: int
+    claim_first_attempt: int
     status: Literal[NodeStateStatus.FAILED]
     input_hash: str
     started_at: datetime
@@ -408,7 +446,7 @@ class NodeStateFailed:
     def __post_init__(self) -> None:
         """Validate int fields - Tier 1 crash on invalid types."""
         require_int(self.step_index, "step_index", min_value=0)
-        require_int(self.attempt, "attempt", min_value=0)
+        NodeAttempt(number=self.attempt, claim_first=self.claim_first_attempt)
 
 
 # Discriminated union type

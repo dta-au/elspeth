@@ -18,7 +18,7 @@ cannot show their transcript or continue in this release; the pipeline, its
 YAML export and its runs stay readable. Composer reads saved graphs only in the
 current snapshot format, and this release does not migrate stored graphs.
 Payload purge requires explicit enrollment. The session epoch moves to 84
-and the Landscape epoch moves to 54. Preserve both old stores with the
+and the Landscape epoch moves to 55. Preserve both old stores with the
 application that recorded them and provision new stores. Earlier releases
 refuse stores created by 0.8.21. Resuming a run
 across a release is not supported; finish or abandon interrupted runs before
@@ -27,6 +27,11 @@ or an image.
 
 ### Upgrade notes
 
+- **Finish or cancel running runs before you change the allowed plugins, their
+  credentials or the rate limits.** A run that is interrupted across such a
+  change ends, also when it does not use the changed plugin or credential. Run
+  it again. A credential that is only missing ends no run: the run waits and
+  continues once the credential is back, or until its user cancels it.
 - **Check the settings of the Landscape PostgreSQL server.** A run now
   starts only if the server stores each commit durably. PostgreSQL needs
   `fsync` and `full_page_writes` on, any `synchronous_commit` level except
@@ -193,7 +198,7 @@ or an image.
   formatting. It keeps destinations even for links inside code.
   Pages exceeding the tree or conversion limits produce a row error. Request
   a smaller page, or choose text output for a Markdown conversion limit.
-- **Sessions epoch 84 and Landscape epoch 54.** Sessions epoch 84 records
+- **Sessions epoch 84 and Landscape epoch 55.** Sessions epoch 84 records
   the operation that every completed web Composer tool call was admitted as.
   Private tool records use `composer.private-tool-evidence.v2` and describe
   that operation in `admission`. Stored tool records, pipeline dispatch
@@ -245,14 +250,19 @@ or an image.
   messages API, capture a fresh response with tool rows included. A listed
   result may contain rendered hints. Its stored hash identifies the original
   result in Sessions.
-- **Preserve the old Landscape store and provision a new epoch-54 Landscape store.**
+- **Preserve the old Landscape store and provision a new epoch-55 Landscape store.**
+  Epoch 55 has these changes:
+  - A run that is being prepared keeps its hold on stored payloads for as long as it makes progress.
+  - Each attempt of a row at a node records the attempt at which that piece of work began. The audit export carries it
+    as `claim_first_attempt` in each `node_state` record. A retry keeps the number; when the row is taken up again at
+    the node, it is the number of the new attempt.
+
   Epoch 54 links pending sink work to the decision that routed the row.
   Recovery checks the original decision and the recorded error before
   releasing the row. Epoch 53 added the payload ledger. Preserve that
   ledger and its payload directory with the database that owns them.
   ELSPETH refuses epoch-51 Landscape stores, including those from 0.8.20,
-  and epoch-52, epoch-53 and epoch-54 stores from earlier 0.8.21 builds,
-  because the output write chains changed within epoch 54. Adding
+  and epoch-52, epoch-53 and epoch-54 stores from earlier 0.8.21 builds. Adding
   indexes cannot supply the run policy, call timing, payload records,
   journal offsets or original routing evidence.
   Preserve and replace earlier development stores missing either the group
@@ -687,14 +697,70 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 - A message in a fork of a conversation with a refused plugin option no longer ends with an error; a fork that failed this way can continue.
   The tool rows of a conversation can be listed after such a refusal and in a draft with more than 64 findings.
+- A run interrupted by the loss of its server continues when the next server
+  has the same installation on another host. The kernel release and the name of
+  the host no longer count as a change of the runtime. Another Python version,
+  machine type or C library still does.
+- An interrupted run no longer stays "running" and blocks its session when the
+  next server allows other plugins, has other credentials or rate limits, finds
+  a changed secret, or cannot use the saved progress. The run ends with a
+  message that says what changed, and what it has written is kept. Run it again.
+  The same now holds for a run that was interrupted before its first step, also
+  when the telemetry settings that are recorded with a run have changed.
+  When such a run fails while it starts again, its audit record ends too, and a
+  run that was ended only in its audit record is shown with a message.
+- An interrupted run continues by itself when a credential or the fingerprint
+  key was missing on the next server and is back. Until then the run waits, the
+  server log says so once, and its user can cancel it.
+- Resuming a run needs fewer database statements for each row that waits for its
+  output: it looks for expired leases by time, no longer before every row.
+- A pipeline with a step behind an inner join runs also when the inner branches
+  have no step of their own. It passed validation, but its run did not start.
+- A run that stopped after an aggregation's result was saved and before its rows
+  went on can be resumed when the aggregation is behind a coalesce. The resume
+  failed because the rows still named the coalesce that they had left.
+- An LLM call that waits for the rate limiter is no longer sent after its
+  worker stopped waiting for the row, for example because another worker took
+  the row over. The run also ends without waiting for the limiter then.
+- A gate after a coalesce can send merged rows on to a step. Such a pipeline
+  passed validation, but its run failed at the first merged row; only routes to
+  an output worked.
+- When the Composer corrected a refused aggregation trigger, it could drop the early flush that you had asked for. The
+  correction text now says to keep what you asked for and names the two values that a trigger condition can use.
+- The Composer can open and repair an imported pipeline whose aggregation trigger does not fit or whose gate has an empty
+  `on_error`. Before, its reply was lost as soon as it read the pipeline.
+- The YAML import refuses a whole number beyond ±9007199254740991 and text that is not valid Unicode, and names the field;
+  before, the pipeline was saved but could not be opened. Put a long ID in quotes.
 - A web run with thousands of LLM calls could finish its work and stay
   `running`; the server then stopped and could not start again (measured at
   6,000 calls, one millisecond from the database). Such a run now ends, and can
   be resumed or recovered. Charging a call no longer gets slower as the run
   gets longer.
+- An error while the server recovers one run no longer ends the server or stops
+  its start. The run stays as it is and each recovery pass tries it again, the
+  other runs are recovered, and the log names the run and the error once
+  (`run_recovery_candidate_failed`). A run whose payload folder is away waits
+  for the folder, and a cancel that its user asked for takes effect then.
+- An interrupted run whose recorded release or latest checkpoint fails its
+  checks is now reported once as a damaged run (`run_recovery_record_damaged`).
+  Only its own session waits, and the run continues by itself when the record is
+  repaired. Before, every recovery pass tried it again and failed.
+- An interrupted run that could not be resumed because its payload folder was
+  away is resumed also when the folder is back before the failure is recorded.
+  Before, such a run could end as failed.
 - `elspeth resume` writes each CSV, text and JSON Lines output in its configured
   mode and with its configured collision policy, so the files are those of an
   uninterrupted run.
+- `elspeth resume` right after a run or a resume ended, by an error, a stop or a kill, takes back every row that the
+  ended process held. It could end with "Cannot complete run" while those rows were still reserved for up to five
+  minutes.
+- When a worker that joined with `elspeth join` stops on an error in a row, the run goes on. Once that worker has left,
+  the first worker processes the row again. The run ends with the error only if the row fails there too. Before, the
+  run failed and had to be resumed.
+- A follower whose run was taken over by `elspeth resume` says so in one sentence.
+- A run that waits for an output write which another worker began now says so once, with the longest time it can take.
+- Resuming a run with thousands of rows that wait for an output, and retrying a large output write, no longer takes
+  time that grows with the square of the rows.
 - An output that receives rows directly and as the `on_write_failure` output of
   another now holds all of them in one file, in every mode. A CSV output adds
   the columns of the diverted rows at the right.
@@ -706,13 +772,25 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   A row rejected by its source that does not fit the schema of its output goes
   to the `on_write_failure` output of that output, or is discarded. Such rows no
   longer end the run.
+- A row rejected by its source counts as failed and quarantined also when its
+  output refuses it, and the `on_write_failure` output takes it or it is
+  discarded. A run with rows of the first kind ends `completed_with_failures`
+  with exit code 1; it used to end `completed` with exit code 0. A run in which
+  every row was rejected and then discarded ends the same way; it used to end
+  `failed` with exit code 2. A discarded row stays in the count of discarded
+  rows as well. The web run status and the MCP diagnosis count these rows alike.
 - A run that was cut while it recorded discarded rows can be resumed.
+- A CSV output with `include_disposition_reason` is written also when the process
+  died between a gate's decision and the hand-over of the row, also when the
+  resumed run takes the row another way. Every resume of such a run used to
+  refuse.
 - `__diversion_timestamp` in a diverted row is the start of the run in UTC. With
   a SQLite audit database it was off by the machine's own offset from UTC.
 - A resumed run replaces the earlier file of a `mode: write` output also when
   that file was changed, removed or put back after the run was cut. It no longer
   refuses, and it no longer reports rows as written when an earlier file with
-  the same content was removed.
+  the same content was removed. This also holds when the output had refused
+  rows that the source rejected before that write.
 - An output that could not be reached no longer blocks a run for good. A
   database, Dataverse, local file or audit bundle output that gives no answer
   when ELSPETH checks what it already holds ends the command with exit code 1
@@ -732,6 +810,24 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - A payload that a run stored and never recorded, as a retried call leaves
   one, is registered when the run ends, so retention removes it with the
   run's other payloads.
+- Replay and verify take over the stored payloads of a source run of any size. No time limit ends that step as a whole.
+  When it stands still, `purge` may release its hold on the source run after 5 minutes and that of the new run after 10
+  minutes. A step that goes on after such a release ends, and the message gives the reason and the command to repeat.
+- `purge` also releases the hold on a source run that a replay or verify left behind when its process was ended.
+  `purge --dry-run` names how many such holds are due.
+- Replay and verify accept a run in which a row was taken up again after an interruption, for example a run that was
+  killed and resumed. They repeat the attempts that decided the row, and leave out those that the interruption cut
+  off. Each start of a run asks its model services for a short reply before the first row; the reply to the last start
+  is the one that is repeated. Earlier releases ended with exit code 4 on such a run and said that the row had no request.
+  Known limit: replay and verify can still end with exit code 4 if an interrupted row took another route when the run was
+  resumed and went there from one batch, collector or join directly to the next.
+- When a repeated row needs an attempt that the recorded run does not have, the error of replay and verify names that
+  attempt and the recorded ones. It said that the state of the row was missing or ambiguous.
+- Before a replay or verify starts, its stored payloads are checked in pages of 100 and no longer one by one.
+- The start of a run checks its payloads and prepares their records before it takes the write lock of the audit database,
+  so other writers wait for less time.
+- On PostgreSQL, other runs go on writing payloads while a replay or verify records the payloads that it takes over.
+  They wait only for the final check of that record.
 - When a payload write meets another writer, the one-second limit on checking
   the payload file again starts at the first repeat, so the time of the first
   check does not count against it.
@@ -1040,6 +1136,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - Replay and verify stop a `web_scrape` row that reached `pagination.max_elapsed_seconds` at the page where the source
   run stopped it, and never by their own clock. The recorded reason of a pagination limit names it in `cause`:
   `elapsed_time`, `body_size` or `output_size`.
+- A continued run finishes a row that takes another route than it took before the interruption and reaches, behind a
+  batch, a step it had already begun. Such a run ended with a database integrity error, and in the Web it stayed
+  failed. From then on each later claim of a row whose work was interrupted numbers its transform and gate attempts
+  above every attempt recorded for the row, so the highest attempt at such a step is the one that stands. A row that
+  was never interrupted keeps its numbers and costs no further read.
 
 ### Dependencies
 

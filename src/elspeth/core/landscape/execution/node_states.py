@@ -34,7 +34,7 @@ from elspeth.contracts import (
     RowUnionFailureReason,
 )
 from elspeth.contracts.advisory_locks import ELSPETH_ROUTING_GROUP_LOCK_CLASSID
-from elspeth.contracts.audit import validate_node_state_completion_fields
+from elspeth.contracts.audit import FIRST_NODE_ATTEMPT, NodeAttempt, validate_node_state_completion_fields
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.engine import CoalesceParentCompletion
 from elspeth.contracts.errors import AuditIntegrityError, ExecutionError, TransformErrorReason
@@ -219,7 +219,7 @@ class NodeStateRepository:
         *,
         member_token: WorkerMembershipToken,
         state_id: str | None = None,
-        attempt: int = 0,
+        attempt: NodeAttempt = FIRST_NODE_ATTEMPT,
         quarantined: bool = False,
         resume_checkpoint_id: str | None = None,
     ) -> NodeStateOpen:
@@ -232,7 +232,7 @@ class NodeStateRepository:
             step_index: Position in token's execution path
             input_data: Input data for hashing
             state_id: Optional state ID (generated if not provided)
-            attempt: Attempt number (0 for first attempt)
+            attempt: The attempt and where its claim began (default: the token's first attempt)
             quarantined: If True, input_data is Tier-3 external data that may
                 contain non-canonical values (NaN, Infinity). Uses repr_hash fallback.
             resume_checkpoint_id: Checkpoint ID this node_state was re-driven from
@@ -258,7 +258,8 @@ class NodeStateRepository:
             token_id=token_id,
             node_id=node_id,
             step_index=step_index,
-            attempt=attempt,
+            attempt=attempt.number,
+            claim_first_attempt=attempt.claim_first,
             status=NodeStateStatus.OPEN,
             input_hash=input_hash,
             context_before_json=None,
@@ -275,6 +276,7 @@ class NodeStateRepository:
                     run_id=member_token.run_id,
                     step_index=state.step_index,
                     attempt=state.attempt,
+                    claim_first_attempt=state.claim_first_attempt,
                     status=state.status,
                     input_hash=state.input_hash,
                     started_at=state.started_at,
@@ -381,7 +383,7 @@ class NodeStateRepository:
         *,
         coordination_token: CoordinationToken,
         state_id: str | None = None,
-        attempt: int = 0,
+        attempt: NodeAttempt = FIRST_NODE_ATTEMPT,
         quarantined: bool = False,
         success_reason: TransformSuccessReason | None = None,
         context_after: NodeStateContext | None = None,
@@ -442,7 +444,7 @@ class NodeStateRepository:
         *,
         coordination_token: CoordinationToken,
         state_id: str | None = None,
-        attempt: int = 0,
+        attempt: NodeAttempt = FIRST_NODE_ATTEMPT,
         quarantined: bool = False,
         success_reason: TransformSuccessReason | None = None,
         context_after: NodeStateContext | None = None,
@@ -483,7 +485,7 @@ class NodeStateRepository:
         *,
         coordination_token: CoordinationToken,
         state_id: str,
-        attempt: int,
+        attempt: NodeAttempt,
         metadata: SerializedCompletionMetadata,
         publication: FetchPublication | None,
     ) -> NodeStateCompleted:
@@ -497,7 +499,8 @@ class NodeStateRepository:
                     node_id=node_id,
                     run_id=coordination_token.run_id,
                     step_index=step_index,
-                    attempt=attempt,
+                    attempt=attempt.number,
+                    claim_first_attempt=attempt.claim_first,
                     status=NodeStateStatus.COMPLETED.value,
                     input_hash=input_hash,
                     output_hash=output_hash,
@@ -557,6 +560,7 @@ class NodeStateRepository:
                     run_id=coordination_token.run_id,
                     step_index=0,
                     attempt=0,
+                    claim_first_attempt=0,
                     status=NodeStateStatus.FAILED.value,
                     input_hash=input_hash,
                     output_hash=None,
@@ -621,6 +625,7 @@ class NodeStateRepository:
             "node_id": source_node_id,
             "step_index": 0,
             "attempt": 0,
+            "claim_first_attempt": 0,
             "status": NodeStateStatus.COMPLETED.value,
             "input_hash": expected_hash,
             "output_hash": expected_hash,
@@ -682,6 +687,7 @@ class NodeStateRepository:
             "node_id": source_node_id,
             "step_index": 0,
             "attempt": 0,
+            "claim_first_attempt": 0,
             "status": NodeStateStatus.FAILED.value,
             "input_hash": expected_hash,
             "output_hash": None,
@@ -735,6 +741,7 @@ class NodeStateRepository:
                     "run_id": run_id,
                     "step_index": 0,
                     "attempt": 0,
+                    "claim_first_attempt": 0,
                     "status": NodeStateStatus.COMPLETED.value,
                     "input_hash": source_hash,
                     "output_hash": source_hash,
@@ -779,6 +786,7 @@ class NodeStateRepository:
                 node_id=node_id,
                 step_index=step_index,
                 attempt=0,
+                claim_first_attempt=0,
                 status=NodeStateStatus.OPEN,
                 input_hash=input_hash,
                 context_before_json=None,
@@ -793,6 +801,7 @@ class NodeStateRepository:
                     "run_id": coordination_token.run_id,
                     "step_index": state.step_index,
                     "attempt": state.attempt,
+                    "claim_first_attempt": state.claim_first_attempt,
                     "status": state.status,
                     "input_hash": state.input_hash,
                     "started_at": state.started_at,

@@ -3,9 +3,9 @@
 Lane-owner decision on E1's needs_ruling (RULINGS 2026-09-26, option A2). The
 scenarios in ``tests/integration/engine/test_resume_requeue_failed_work.py``
 run here unchanged against a real PostgreSQL Landscape: the retention rule is
-a correlated ``EXISTS`` inside ``mark_failed``'s UPDATE, the requeue is a
+a correlated lookup inside ``mark_failed``'s UPDATE, the requeue is a
 leader-fenced ``SELECT ... FOR UPDATE`` + rotating ``UPDATE ... RETURNING``
-whose predicate is another correlated ``NOT EXISTS``, and the new
+whose predicate negates the same lookup, and the new
 ``resume_requeue_failed`` event must pass the ``event_type`` CHECK.
 """
 

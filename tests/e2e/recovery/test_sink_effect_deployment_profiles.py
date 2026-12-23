@@ -88,6 +88,9 @@ _PROFILE_RUN_LIVENESS_SECONDS = 5.0
 # window under load is refused ``no live leader``.
 _PROFILE_RUN_HEARTBEAT_SECONDS = _PROFILE_RUN_LIVENESS_SECONDS * (DEFAULT_RUN_HEARTBEAT_SECONDS / DEFAULT_RUN_LIVENESS_WINDOW_SECONDS)
 _PROFILE_SCHEDULER_LEASE_SECONDS = 2
+# As long as the seat: a resume waits for the dead leader's seat anyway, and a busy machine can keep the thread that
+# renews this lease waiting for more than a second.
+_PROFILE_SINK_LEASE_SECONDS = _PROFILE_RUN_LIVENESS_SECONDS
 
 if TYPE_CHECKING:
     from scripts.state_engine_profile_reporter import RuntimeProfileReporter
@@ -281,7 +284,7 @@ def _run_same_host_leader_to_sink_seam(
     from elspeth.core.dag import ExecutionGraph
     from elspeth.engine.orchestrator.preflight import assemble_and_validate_pipeline_config
 
-    _install_short_sink_lease()
+    _install_short_sink_lease(_PROFILE_SINK_LEASE_SECONDS)
     _install_profile_run_liveness()
     _install_short_scheduler_lease()
     _install_profile_leader_hooks(db, pause, seam_value)
@@ -433,7 +436,7 @@ async def _execute_web_leader(run_id: str, settings_path: str) -> None:
                 blob_service=None,
                 secret_service=None,
                 plugin_snapshot_factory=lambda _user_id: snapshot,
-                operator_profile_registry=MagicMock(spec=OperatorProfileRegistry),
+                operator_profile_registry=MagicMock(spec=OperatorProfileRegistry, configured_profiles=frozenset()),
                 web_plugin_policy=web_policy,
                 catalog=catalog,
                 execution_lease_release_registry=execution_fixture.registry(asyncio.get_running_loop()),
@@ -515,7 +518,7 @@ def _run_web_leader_to_sink_seam(
     settings_path: str,
     seam_value: str,
 ) -> None:
-    _install_short_sink_lease()
+    _install_short_sink_lease(_PROFILE_SINK_LEASE_SECONDS)
     _install_profile_run_liveness()
     _install_short_scheduler_lease()
     _install_profile_leader_hooks(db, pause, seam_value)
@@ -531,7 +534,7 @@ def _resume_profile_via_cli(
     from elspeth.cli import app
     from elspeth.plugins.sources.json_source import JSONSource
 
-    _install_short_sink_lease()
+    _install_short_sink_lease(_PROFILE_SINK_LEASE_SECONDS)
     _install_profile_run_liveness()
     _install_short_scheduler_lease()
     arguments = [

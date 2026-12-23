@@ -18,7 +18,7 @@ from elspeth.contracts import (
     TerminalOutcome,
     TerminalPath,
 )
-from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.audit import NodeAttempt, TokenRef
 from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.enums import FrameKind
 from elspeth.contracts.errors import AuditIntegrityError, CoalesceFailureReason, RowUnionFailureReason
@@ -430,7 +430,7 @@ class TestGetNodeStatesForToken:
             0,
             {"name": "test"},
             state_id="state-retry",
-            attempt=1,
+            attempt=NodeAttempt(number=1, claim_first=0),
             member_token=leader_coordination_token(factory, "run-1").membership,
         )
 
@@ -1823,7 +1823,7 @@ class TestRoutingEventsOrderedByExecution:
             0,
             {"x": 1},
             state_id="bbb-state-retry",
-            attempt=1,
+            attempt=NodeAttempt(number=1, claim_first=0),
             member_token=leader_coordination_token(factory, "run-1").membership,
         )
         # step=1, attempt=0 → state_id="aaa..." (sorts FIRST lexicographically)
@@ -1924,7 +1924,7 @@ class TestCallsOrderedByExecution:
             0,
             {"x": 1},
             state_id="bbb-state-retry",
-            attempt=1,
+            attempt=NodeAttempt(number=1, claim_first=0),
             member_token=leader_coordination_token(factory, "run-1").membership,
         )
         factory.execution.begin_node_state(

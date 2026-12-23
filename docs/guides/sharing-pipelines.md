@@ -84,7 +84,7 @@ available in this release.
 
 Since 0.8.1, shareable-review state is part of the broader web session
 database contract. The 0.8.21 candidate expects `SESSION_SCHEMA_EPOCH=84`
-and `SQLITE_SCHEMA_EPOCH=54`. Confirm both against the deployed service's
+and `SQLITE_SCHEMA_EPOCH=55`. Confirm both against the deployed service's
 live schema constants before a fresh installation.
 
 Sessions epoch 84 records the operation that every completed web Composer
@@ -99,7 +99,7 @@ those stores and their compatible applications. Provision a new epoch-84
 Sessions store.
 There is no migration. Preserve epoch-51, epoch-52 and epoch-53 Landscape stores with
 their original payload stores and compatible applications. Use a separate
-epoch-54 Landscape target and a new, empty payload directory for the candidate.
+epoch-55 Landscape target and a new, empty payload directory for the candidate.
 Old share links stop working at upgrade and library entries do not carry
 over. Export pipelines you need before upgrading and issue new links from
 the new deployment.

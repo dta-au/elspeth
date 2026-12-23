@@ -77,7 +77,7 @@ from elspeth.web.composer.batch_dependencies import Resource, has_unavailable_pr
 from elspeth.web.composer.bounded_json import (
     JsonBoundaryError,
     _validate_decoded_json,
-    bounded_json_loads,
+    bounded_tool_arguments,
 )
 from elspeth.web.composer.composer_preflight import ComposerPreflight
 from elspeth.web.composer.discovery_cache import (
@@ -1078,7 +1078,7 @@ async def run_tool_batch(
             if candidate_call.function.name != "request_advisor_hint":
                 continue
             try:
-                candidate_arguments = bounded_json_loads(candidate_call.function.arguments, label="advisor batch admission")
+                candidate_arguments = bounded_tool_arguments(candidate_call.function.arguments, label="advisor batch admission")
             except (json.JSONDecodeError, JsonBoundaryError, TypeError, ValueError):
                 continue
             if (
@@ -1343,7 +1343,7 @@ async def run_tool_batch(
             continue
 
         try:
-            decoded_arguments = bounded_json_loads(tool_call.function.arguments, label=f"{tool_name} arguments")
+            decoded_arguments = bounded_tool_arguments(tool_call.function.arguments, label=f"{tool_name} arguments")
         except (json.JSONDecodeError, JsonBoundaryError, TypeError, ValueError) as exc:
             # Track budget class even when args are unparseable.
             if is_discovery_tool(tool_name):
@@ -1436,9 +1436,8 @@ async def run_tool_batch(
         )
         recorder.record_private_tool_authoring(private_authorings_by_call[tool_call.id])
 
-        # Exact-type: bounded_json_loads is called with no object_hook /
-        # object_pairs_hook, so json.loads builds a plain dict, and its own
-        # _validate_decoded_json has already held every node to exactly
+        # Exact-type: bounded_tool_arguments builds every object as a plain
+        # dict, and its _validate_decoded_json has already held every node to exactly
         # dict/list/str/bool/int/float/None. A Mapping that is not a dict
         # cannot reach this line.
         if type(decoded_arguments) is not dict:

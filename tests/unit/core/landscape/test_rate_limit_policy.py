@@ -6,11 +6,13 @@ from pathlib import Path
 import pytest
 from sqlalchemy import select
 
+from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.config.runtime import RuntimeRateLimitConfig
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json, stable_hash
 from elspeth.contracts.rate_limit import RateLimitPolicy
 from elspeth.contracts.run_start import RunStartPermitBinding
+from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.config import RateLimitSettings, ServiceRateLimit
 from elspeth.core.landscape.schema import runs_table
 from elspeth.core.payload_ledger.permit import stage_for_permit
@@ -86,7 +88,7 @@ def test_configured_policy_records_sources_before_bucket_allocation(tmp_path: Pa
             openrouter_catalog_source="bundled",
             rate_limit_policy=policy,
         )
-        with pytest.raises(AuditIntegrityError, match="changed rate limit policy"):
+        with pytest.raises(NonResumableRunError) as refused:
             lifecycle.begin_run(
                 {},
                 "v1",
@@ -97,6 +99,7 @@ def test_configured_policy_records_sources_before_bucket_allocation(tmp_path: Pa
                 openrouter_catalog_source="bundled",
                 rate_limit_policy=_registry(RateLimitSettings()).policy(),
             )
+        assert refused.value.cause is ResumeRefusalCause.RATE_LIMIT_POLICY_CHANGED
         with db.read_only_connection() as conn:
             stored = conn.execute(select(runs_table.c.rate_limit_policy_json)).scalar_one()
         assert stored == run.rate_limit_policy_json == policy.to_json()

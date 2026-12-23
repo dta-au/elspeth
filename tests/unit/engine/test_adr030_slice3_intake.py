@@ -33,6 +33,7 @@ import pytest
 from sqlalchemy import select, update
 
 from elspeth.contracts import TokenInfo, TransformResult
+from elspeth.contracts.audit import FIRST_NODE_ATTEMPT
 from elspeth.contracts.coordination import mint_worker_id
 from elspeth.contracts.enums import FrameKind, TerminalOutcome, TerminalPath, TriggerType
 from elspeth.contracts.errors import OrchestrationInvariantError, RunLeadershipLostError, RunMembershipLostError
@@ -634,7 +635,7 @@ class TestGroupLossHandOff:
             member_token=bootstrap._require_member_token(),
             step_index=2,
             input_data={},
-            attempt=0,
+            attempt=FIRST_NODE_ATTEMPT,
             resume_checkpoint_id=None,
         )
         losing_token = TokenInfo(

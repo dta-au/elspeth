@@ -213,9 +213,23 @@ process crashes. FAILED/INTERRUPTED reconciliation preserves the Landscape
 status through fresh Landscape authority and holds its row lock through web
 and output finalization to exclude concurrent CLI takeover.
 
-Unsafe or ambiguous external effects, incomplete source ingestion, and failed
-identity or compatibility checks require explicit `recovery_required`
-disposition; they do not silently replay work or invent a terminal result.
+A run that the next server cannot continue is ended with a message for its
+user, and its session can run again. This is so for incomplete source
+ingestion, saved progress that cannot be used, and a change of the ELSPETH
+version, the Python version, the machine type, the C library, the allowed
+plugins, the bound credentials, a used secret, the rate limits or the server
+settings that are recorded with a run. What the run has written stays. The
+kernel and the name of the host are not compared. A run is held as
+`recovery_required` until its user cancels it when ending it could be wrong: an
+external effect that may have happened, a kept input that is away,
+a changed principal, or a damaged admission record. A run also waits while a
+credential, the fingerprint key or the local package of a configured profile is
+missing, but each recovery pass looks at it again and continues it once that is
+back; each server logs `run_recovery_deferred` with the cause
+`secret_unavailable` once for the run. A credential
+with another value, or a profile that is gone from the settings, is a change
+and ends the run. Another value of a plugin key that belongs to no profile and
+that the run does not use changes nothing for the run.
 Cancellation before a baseline verifies the envelope's digest and identity but
 does not invoke plugins or require current secret, runtime or policy state.
 Retained input objects are content-addressed and fsynced; they currently

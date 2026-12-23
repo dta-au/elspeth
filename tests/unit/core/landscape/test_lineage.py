@@ -291,6 +291,7 @@ class TestExplainByTokenId:
             node_id="node-1",
             step_index=1,
             attempt=0,
+            claim_first_attempt=0,
             status=NodeStateStatus.FAILED,
             input_hash="input",
             started_at=token.created_at,

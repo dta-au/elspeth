@@ -1328,7 +1328,7 @@ def _advisor_control_flow_fields(node: NodeSpec) -> list[tuple[str, str, str]]:
     if node.merge is not None:
         fields.append(("merge", "coalesce merge", node.merge))
     if node.trigger is not None:
-        fields.append(("trigger", "aggregation trigger", json.dumps(dict(node.trigger), separators=(",", ":"))))
+        fields.append(("trigger", "aggregation trigger", json.dumps(_advisor_option_value(node.trigger), separators=(",", ":"))))
     if node.output_mode is not None:
         fields.append(("output_mode", "aggregation output_mode", node.output_mode))
     if node.expected_output_count is not None:
@@ -1356,7 +1356,10 @@ def _render_node_control_flow(node: NodeSpec) -> str:
 def _render_node_control_flow_parts(node: NodeSpec) -> tuple[PromptGuardContentPart, ...]:
     parts: list[PromptGuardContentPart] = []
     for label, _evidence_label, value in _advisor_control_flow_fields(node):
-        value = _redact_sensitive_content(value)
+        # The trigger's values are redacted one by one, like the options. Redacting its
+        # finished JSON would also replace a bare number and leave invalid JSON.
+        if label != "trigger":
+            value = _redact_sensitive_content(value)
         if label in {"routes", "fork_to", "branches", "trigger"}:
             parts.extend((PromptGuardContentPart(f" {label}="), *json_content_parts(value, separators=(",", ":"))))
         else:

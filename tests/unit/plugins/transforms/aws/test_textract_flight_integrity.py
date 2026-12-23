@@ -34,6 +34,7 @@ def _replay_outcome(raw: str, *, led: bool, monkeypatch: pytest.MonkeyPatch) -> 
         node_id="node-1",
         step_index=1,
         attempt=0,
+        claim_first_attempt=0,
         status=NodeStateStatus.COMPLETED,
         input_hash="input",
         output_hash="output",

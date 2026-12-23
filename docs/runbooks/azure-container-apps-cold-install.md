@@ -31,9 +31,10 @@ reconnect, renewable Composer request leases with saved progress and current
 inflight accounting, and shared budgets for auth, writes and Composer/execution
 work. An interrupted provider request is not automatically resumed. Automatic
 run handoff covers durable admission, permit-bound PREPARED initialization and
-eligible checkpoint resume, using fresh web and Landscape authority. Unsafe
-effects, incomplete sources and identity/compatibility failures remain
-`recovery_required`; see the [handoff contract](../reference/deployment-platforms.md#durable-run-handoff).
+eligible checkpoint resume, using fresh web and Landscape authority. A run that
+the next server cannot continue ends with a message for its user; unsafe
+effects, unavailable inputs and identity failures remain `recovery_required`.
+See the [handoff contract](../reference/deployment-platforms.md#durable-run-handoff).
 Integrated verification is recorded in the
 [ACA plan](https://github.com/dta-au/elspeth/blob/58b25d524d9c5a2550b0f895ea8f70e1dea9ea51/docs/plans/2026-09-10-aca-pivot-and-replica-residuals.md#final-verification).
 Evidence remains limited to
@@ -90,7 +91,7 @@ A successful install has:
   `/api/health` and `/api/ready`;
 - both databases (`elspeth_sessions`, `elspeth_landscape`) on one Flexible
   Server behind a private endpoint, one schema-owner role and one runtime role,
-  session epoch 84 and Landscape epoch 54 initialized;
+  session epoch 84 and Landscape epoch 55 initialized;
 - one NFS 4.1 Azure Files share mounted at `/mnt/elspeth` on the app and every
   Job with `data`, `data/blobs` and `payloads` owned `1654:1654`. SMB Azure
   Files is not supported for this target; **Azure Files carries no database**

@@ -270,8 +270,11 @@ async def test_no_recorder_owned_provider_failure_private_checkpoint_is_atomic(t
         engine.dispose()
 
 
+_MALFORMED_ARGUMENTS = {"malformed": '{"pipeline":', "same-name": '{"pipeline": {}, "pipeline": {}}'}
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("refusal", ["length", "duplicate", "malformed"])
+@pytest.mark.parametrize("refusal", ["length", "duplicate", "malformed", "same-name"])
 async def test_received_arguments_survive_pre_admission_refusal(tmp_path, tool_context, refusal):
     authored = {"pipeline": _pipeline(tmp_path)}
     if refusal == "length":
@@ -282,7 +285,7 @@ async def test_received_arguments_survive_pre_admission_refusal(tmp_path, tool_c
         if refusal == "duplicate":
             first.choices[0].message.tool_calls[1].id = "call-1"
         else:
-            first.choices[0].message.tool_calls[0].function.arguments = '{"pipeline":'
+            first.choices[0].message.tool_calls[0].function.arguments = _MALFORMED_ARGUMENTS[refusal]
     recorder = BufferingRecorder()
     completion = _ScriptedCompletion(first, _response(("emit_pipeline_proposal", authored)))
     if refusal == "length":
@@ -305,14 +308,14 @@ async def test_received_arguments_survive_pre_admission_refusal(tmp_path, tool_c
     assert len(received) == (1 if refusal == "length" else 2)
     assert len({item.evidence_id for item in received}) == len(received)
     assert all(json.loads(item.result_canonical)["disposition"] == "received_not_admitted" for item in received)
-    if refusal == "malformed":
+    if refusal in _MALFORMED_ARGUMENTS:
         assert received[0].arguments_canonical is None
     else:
         assert json.loads(received[0].arguments_canonical) == authored
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("refusal", ["duplicate", "malformed"])
+@pytest.mark.parametrize("refusal", ["duplicate", "malformed", "same-name"])
 async def test_received_arguments_survive_response_rerequest_exhaustion(tmp_path, tool_context, refusal):
     authored = {"pipeline": _pipeline(tmp_path)}
     bad_reply = _response(("emit_pipeline_proposal", authored), ("list_sources", {}))
@@ -320,7 +323,7 @@ async def test_received_arguments_survive_response_rerequest_exhaustion(tmp_path
     if refusal == "duplicate":
         calls[1].id = calls[0].id
     else:
-        calls[0].function.arguments = '{"pipeline":'
+        calls[0].function.arguments = _MALFORMED_ARGUMENTS[refusal]
     request_count = 1 + _RESPONSE_REREQUEST_BUDGET
     completion = _ScriptedCompletion(*([bad_reply] * (request_count + 1)))
     recorder = BufferingRecorder()
@@ -334,7 +337,7 @@ async def test_received_arguments_survive_response_rerequest_exhaustion(tmp_path
     assert len(received) == 2
     assert len({item.evidence_id for item in received}) == 2
     assert all(json.loads(item.result_canonical)["disposition"] == "received_not_admitted" for item in received)
-    if refusal == "malformed":
+    if refusal in _MALFORMED_ARGUMENTS:
         assert received[0].arguments_canonical is None
     else:
         assert json.loads(received[0].arguments_canonical) == authored

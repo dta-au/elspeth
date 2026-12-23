@@ -216,6 +216,13 @@ def derive_terminal_status_from_audit(
     # Collector failures are group verdicts, not token outcomes. The durable
     # marker also covers a failed group with no arrived members.
     counters.collector_groups_failed = factory.run_status_projection.count_failed_collector_groups(run_id)
+    # The stored outcome of a row that its output refused does not say that its
+    # source had rejected it. The live count keeps such a row as failed and
+    # quarantined (``reconcile_sink_write_diversions``), and so does this one.
+    # The outcome of a discarded row is a failure, which the loop below counts.
+    refused = factory.run_status_projection.count_refused_rejected_rows(run_id)
+    counters.rows_failed += refused.on_fallback
+    counters.rows_quarantined += refused.on_fallback + refused.discarded
     for outcome_record in outcomes:
         if not outcome_record.completed:
             if outcome_record.path is TerminalPath.ABANDONED:

@@ -3081,6 +3081,7 @@ class TestTokenRunIdConsistency:
                     node_id="source-0",
                     step_index=0,
                     attempt=1,
+                    claim_first_attempt=0,
                     status="open",
                     input_hash=fake_sha256("fake-hash"),
                     started_at=now(),

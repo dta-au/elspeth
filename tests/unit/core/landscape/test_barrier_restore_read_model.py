@@ -6,7 +6,7 @@ from functools import partial
 from sqlalchemy import insert, select
 
 from elspeth.contracts import NodeStateStatus, NodeType
-from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.audit import FIRST_NODE_ATTEMPT, NodeAttempt, TokenRef
 from elspeth.contracts.enums import CollectorGroupFailureReason, FrameKind, TerminalPath
 from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.scheduler import GroupLossSpec
@@ -69,10 +69,15 @@ def test_barrier_restore_read_model_reports_max_node_state_attempts() -> None:
     )
     token = setup.factory.data_flow.create_token(row_id=row.row_id, token_id="token-attempt", coordination_token=setup.coordination_token)
     setup.factory.execution.begin_node_state(
-        token.token_id, node_id, 1, {"id": 1}, attempt=0, member_token=setup.coordination_token.membership
+        token.token_id, node_id, 1, {"id": 1}, attempt=FIRST_NODE_ATTEMPT, member_token=setup.coordination_token.membership
     )
     setup.factory.execution.begin_node_state(
-        token.token_id, node_id, 2, {"id": 1}, attempt=3, member_token=setup.coordination_token.membership
+        token.token_id,
+        node_id,
+        2,
+        {"id": 1},
+        attempt=NodeAttempt(number=3, claim_first=0),
+        member_token=setup.coordination_token.membership,
     )
 
     assert setup.factory.barrier_restore.get_max_node_state_attempts(setup.run_id, [token.token_id]) == {token.token_id: 3}
@@ -91,10 +96,22 @@ def test_barrier_restore_read_model_reports_open_coalesce_hold_state_ids() -> No
     )
     token = setup.factory.data_flow.create_token(row_id=row.row_id, token_id="token-held", coordination_token=setup.coordination_token)
     setup.factory.execution.begin_node_state(
-        token.token_id, node_id, 1, {"id": 1}, state_id="state-low", attempt=0, member_token=setup.coordination_token.membership
+        token.token_id,
+        node_id,
+        1,
+        {"id": 1},
+        state_id="state-low",
+        attempt=FIRST_NODE_ATTEMPT,
+        member_token=setup.coordination_token.membership,
     )
     setup.factory.execution.begin_node_state(
-        token.token_id, node_id, 1, {"id": 1}, state_id="state-high", attempt=2, member_token=setup.coordination_token.membership
+        token.token_id,
+        node_id,
+        1,
+        {"id": 1},
+        state_id="state-high",
+        attempt=NodeAttempt(number=2, claim_first=0),
+        member_token=setup.coordination_token.membership,
     )
 
     assert setup.factory.barrier_restore.get_open_node_state_ids(
