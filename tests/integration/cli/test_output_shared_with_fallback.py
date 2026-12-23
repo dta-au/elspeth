@@ -23,6 +23,7 @@ from elspeth.cli import app
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.schema import runs_table, sink_effect_members_table, sink_effects_table
 from tests.fixtures.delivered_rows import assert_delivered_rows_are_in_the_files_once
+from tests.fixtures.diversion_time import assert_a_diverted_row_carries_the_true_start_time
 
 runner = CliRunner()
 
@@ -202,3 +203,8 @@ payload_store:
     held |= {name: [row["name"] for row in _rows(tmp_path / f"{name}.csv", "csv")] for name in ("out", "out2")}
     assert (held["out"], held["out2"]) == (["plain0"], ["plain1"])
     assert_delivered_rows_are_in_the_files_once(tmp_path / "audit.db", row_names=[name for _dest, name in rows], held=held)
+
+
+def test_a_diverted_row_carries_the_true_start_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """SQLite returns a time without its zone; it is UTC, not the time of the machine."""
+    assert_a_diverted_row_carries_the_true_start_time(tmp_path, f"sqlite:///{tmp_path / 'audit.db'}", monkeypatch)

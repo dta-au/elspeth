@@ -553,6 +553,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   that lacks a field the latter requires, is discarded and counted as failed.
   It no longer ends the run.
 - A run that was cut while it recorded discarded rows can be resumed.
+- `__diversion_timestamp` in a diverted row is the start of the run in UTC. With
+  a SQLite audit database it was off by the machine's own offset from UTC.
 - The Composer MCP server has about a second less to do when it exits, so a slow or busy machine no longer reaches the
   2 second exit limit in normal use. The limit itself stays, and a server that passes it is still ended.
 - The Composer MCP server now has 30 seconds to start instead of 2. One that does not complete its start in that time is

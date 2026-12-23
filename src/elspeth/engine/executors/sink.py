@@ -7,7 +7,6 @@ import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC
 from functools import reduce
 from types import MappingProxyType
 from typing import TYPE_CHECKING, NamedTuple, cast
@@ -1310,7 +1309,7 @@ class SinkExecutor:
             if source_run is None:
                 raise AuditIntegrityError("linked failsink source run ancestry is missing")
             run = source_run
-        stable_timestamp = run.started_at.astimezone(UTC).isoformat()
+        stable_timestamp = SinkEffectCoordinator._utc(run.started_at).isoformat()
         fallback_rows: list[_FallbackRow] = []
         for token, index, primary_state in primary_divert_states:
             diversion = diversion_by_index[index]
