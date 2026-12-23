@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from mcp.types import CallToolRequest, CallToolRequestParams, CallToolResult, TextContent
 from pydantic import TypeAdapter, ValidationError
 
 from elspeth.composer_mcp.server import SESSION_TOOL_RESPONSES, SessionCheckoutMismatchResponse, create_server
@@ -15,7 +16,7 @@ from elspeth.composer_mcp.session import SessionManager
 from elspeth.composer_mcp.session_tools import SESSION_TOOL_NAMES
 from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.web.composer.state import CompositionState, OutputSpec
-from tests.unit.composer_mcp.test_server import _call_handler, _empty_state, _mock_catalog, _valid_state_with_no_edge_contracts
+from tests.unit.composer_mcp.test_server import _empty_state, _mock_catalog, _valid_state_with_no_edge_contracts
 
 
 def _admits(shape: type, answer: object) -> bool:
@@ -48,8 +49,12 @@ def test_every_session_tool_answers_in_its_declared_shape(tmp_path: Path) -> Non
     seen: list[tuple[str, type, dict[str, Any]]] = []
 
     async def call(tool: str, arguments: dict[str, object]) -> dict[str, Any]:
-        response = await _call_handler(server.request_handlers, tool, arguments)  # type: ignore[misc]
-        (block,) = response.root.content
+        request = CallToolRequest(method="tools/call", params=CallToolRequestParams(name=tool, arguments=arguments))
+        response = await server.request_handlers[CallToolRequest](request)
+        result = response.root
+        assert isinstance(result, CallToolResult)
+        (block,) = result.content
+        assert isinstance(block, TextContent)
         answer: dict[str, Any] = json.loads(block.text)
         seen.append((tool, _shape_of(tool, answer), answer))
         return answer
