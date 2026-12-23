@@ -62,7 +62,7 @@ from elspeth.core.landscape.schema import (
     runs_table,
     token_work_items_table,
 )
-from elspeth.core.payload_ledger import arbitration, files, inline, protection
+from elspeth.core.payload_ledger import arbitration, closure, files, inline, protection
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown, PayloadDurabilityError
 from elspeth.core.payload_ledger.member import for_claim
 from elspeth.core.payload_ledger.runtime import RunPayloadPublication, RunPayloadStore
@@ -1563,7 +1563,9 @@ class InlineCases:
 
         def purge() -> None:
             earlier.retire_staging()
-            removed.append(_execute(ledger_db, binding).physical_removals)
+            # The holder stands for an expired run, whose content purge takes whatever runs are live.
+            with patch.object(closure, "oldest_live_start_on", return_value=None):
+                removed.append(_execute(ledger_db, binding).physical_removals)
 
         def purge_first(*args: Any) -> None:
             if not removed:

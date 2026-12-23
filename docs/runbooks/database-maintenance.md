@@ -256,9 +256,15 @@ asks a waiting run to stop after its wait; a second one ends it at once.
 Content of a start that was given up before its run began, and of a closed
 share, has no retention period and is normally removed by the next purge. It
 stays while a run or other holder is live that started before the content was
-given up (or less than five minutes after it), because that run may have stored the same content and
-not recorded it yet. Purge skips it, goes on with everything else and does
-not report it as a failure. The first purge after that run has ended removes it.
+given up (or less than five minutes after it), because that run may have
+stored the same content and not recorded it yet. Purge skips it and does not
+report it as a failure. Expired content that is linked to it, as the output
+and the input of one source load are, waits with it; other expired content is
+removed. The first purge after that run has ended removes both.
+
+Do not run a purge while a run is suspended (its process stopped, or its host
+asleep). After about five minutes without a heartbeat such a run no longer
+counts as live.
 
 Compare retirements with physical removals, already absent files and logical
 completions. Advisory waits (120 ms for writers, 300 ms for purge) can lead

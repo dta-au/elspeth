@@ -19,7 +19,7 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import payload_digests_table as digests
 from elspeth.core.landscape.schema import payload_permits_table as permits
 from elspeth.core.landscape.schema import rows_table as rows
-from elspeth.core.payload_ledger import files, removals
+from elspeth.core.payload_ledger import closure, files, removals
 from elspeth.core.payload_ledger.attempts import matches_attempt_on
 from elspeth.core.payload_ledger.liveness import AdvisoryFallback
 from elspeth.core.payload_ledger.protection import PayloadProtectionError, has_live_sources_on
@@ -58,6 +58,8 @@ class DedupCases:
             LandscapeDB.from_url(url, create_tables=False) as purger,
             ThreadPoolExecutor(max_workers=1) as worker,
             patch.object(fcntl, "flock", side_effect=OSError(errno.ENOTSUP, "unavailable")),
+            # The consumer started after the content was given up. Without the allowance for the clocks purge need not wait for it.
+            patch.object(closure, "CLOCK_MARGIN_SECONDS", 0),
         ):
             if claim_first:
                 verify = files.verify_member

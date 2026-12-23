@@ -14,6 +14,7 @@ from elspeth.contracts.payload_identity import PayloadBinding, PayloadLedgerErro
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import payload_retirements_table as retirements
 from elspeth.core.landscape.schema import payload_work_table as work
+from elspeth.core.payload_ledger import closure
 from elspeth.core.payload_ledger.closure import DueCursor, WorkCursor, begin_closure_on
 from elspeth.core.payload_ledger.discovery import PurgeCursor, discover_on, dry_run_on, preview_purge
 from elspeth.core.payload_ledger.pins import close_grant_on, release_pin_on
@@ -71,6 +72,8 @@ class DiscoveryCases:
             assert owners(conn) == before
 
         monkeypatch.setattr(semantics, "require_complete_on", interleave)
+        # The writer started after the content was given up. Without the allowance for the clocks purge need not wait for it.
+        monkeypatch.setattr(closure, "CLOCK_MARGIN_SECONDS", 0)
         if reconcile:
             candidates = tuple(sorted((shared, control)))
             result = _reconcile(ledger_db, binding, candidates)
