@@ -16,7 +16,7 @@ from typing import Literal, cast
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from elspeth.contracts.auth import AuthProviderType
@@ -328,8 +328,10 @@ def create_auth_router() -> APIRouter:
         request: Request,
         response: Response,
         _rate_limit: None = Depends(check_auth_rate_limit),
-    ) -> TokenResponse | JSONResponse:
+    ) -> TokenResponse:
         """Authenticate with username/password (local auth only).
+
+        A refused sign-in gets one answer. The audit row says why.
 
         login() is synchronous (bcrypt is intentionally slow ~200ms),
         so it is offloaded to a thread to avoid blocking the event loop.
@@ -346,7 +348,6 @@ def create_auth_router() -> APIRouter:
         try:
             token = await provider.login(body.username, body.password)
         except AuthenticationError as exc:
-            category = classify_authentication_failure(exc)
             recorder = _auth_audit_recorder(request)
             recorder.record_login_failure(
                 request,
@@ -357,11 +358,9 @@ def create_auth_router() -> APIRouter:
                 # approval, or one that has been disabled — and recording
                 # those as invalid_credentials would hide an approval queue
                 # inside the trail that is supposed to surface brute force.
-                failure_category=category,
+                failure_category=classify_authentication_failure(exc),
             )
-            # The page tells "wrong password" from "right password, account
-            # not admitted" by the category; ``detail`` is only for reading.
-            return JSONResponse(status_code=401, content={"detail": exc.detail, "error_type": category})
+            raise HTTPException(status_code=401, detail="Invalid credentials") from exc
 
         recorder = _auth_audit_recorder(request)
         recorder.record_login_success_and_token_issued(

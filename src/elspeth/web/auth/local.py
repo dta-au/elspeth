@@ -840,15 +840,22 @@ class LocalAuthProvider:
         quarantined by deleting the never-audited account. No unaudited token
         issuance survives silently.
 
-        Open registration is the only path that writes an intent. Nothing
-        else in the table is this sweep's to act on.
+        Open registration is the only path that writes an intent. A row with
+        any other path is damaged. It stops its own account, at sign-in, and
+        nobody else's: the sweep reports it and leaves the account alone.
         """
+        damaged = conn.execute(
+            "SELECT intent_id, user_id FROM token_audit_intents WHERE issuance_path != 'register' ORDER BY created_at, intent_id"
+        ).fetchall()
+        for intent_id, user_id in damaged:
+            _slog.error("token_audit_intent_damaged", intent_id=intent_id, user_id=user_id)
         cutoff = now - _TOKEN_AUDIT_INTENT_GRACE_SECONDS
         stale = conn.execute(
             """
             SELECT user_id
             FROM token_audit_intents
-            WHERE issuance_path = 'register' AND created_at <= ?
+            WHERE created_at <= ?
+                AND user_id NOT IN (SELECT user_id FROM token_audit_intents WHERE issuance_path != 'register')
             ORDER BY created_at, intent_id
             """,
             (cutoff,),
@@ -1032,6 +1039,9 @@ class LocalAuthProvider:
                 "SELECT password_hash, email_verified, credential_generation FROM users WHERE user_id = ?",
                 (username,),
             ).fetchone()
+            damaged_intent = conn.execute(
+                "SELECT 1 FROM token_audit_intents WHERE user_id = ? AND issuance_path != 'register'", (username,)
+            ).fetchone()
 
         if row is None:
             # Constant-time: hash against dummy to prevent timing oracle
@@ -1040,6 +1050,9 @@ class LocalAuthProvider:
 
         if not bcrypt.checkpw(password_bytes, row[0].encode()):
             raise AuthenticationError("Invalid credentials")
+
+        if damaged_intent is not None:
+            raise AuditIntegrityError("Stored token audit intent of this account has an unknown issuance path")
 
         if not row[1]:
             raise AuthenticationError("Email verification required")

@@ -788,14 +788,36 @@ class TestASignInCompletesInTheBrowserThatStartedIt:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "value",
-        ["", "x", "y" * 43, "y" * 42, "y" * 44, "y" * 42 + ".", "y" * 4000],
-        ids=["empty", "short", "well-formed-but-not-this-one", "one-short", "one-long", "outside-the-alphabet", "oversized"],
+        [
+            "",
+            "x",
+            "1700000000." + "y" * 43,
+            "1700000000." + "y" * 42,
+            "1700000000." + "y" * 44,
+            "1700000000." + "y" * 42 + "!",
+            "1700000000." + "y" * 43 + "\u00e9",
+            "170000000." + "y" * 43,
+            "y" * 43,
+            "1700000000." + "y" * 4000,
+        ],
+        ids=[
+            "empty",
+            "short",
+            "well-formed-but-not-this-one",
+            "one-short",
+            "one-long",
+            "outside-the-alphabet",
+            "something-after-it",
+            "short-time",
+            "no-time",
+            "oversized",
+        ],
     )
     async def test_a_binding_other_than_the_one_set_is_refused(self, idp: FakeIdP, value: str) -> None:
         recorder = _RecordingRecorder()
         async with _client(_app(sso=_runtime(idp, _Substrate(_engine())), recorder=recorder)) as browser:
             handoff = await _handed_off(browser, idp, subject="ada")
-            headers = {"cookie": f"{handoff_cookie_name(handoff)}={value}"}
+            headers = [(b"cookie", f"{handoff_cookie_name(handoff)}={value}".encode("latin-1"))]
             browser.cookies.clear()
             response = await browser.post("/api/auth/sso/complete", json={"code": handoff}, headers=headers)
         assert response.status_code == 401, response.text
@@ -925,6 +947,8 @@ class TestACookieCountsOnlyUnderItsExactName:
             # A browser returns the value as it was set, in quotes when it holds "=".
             for value in (started.cookie_value, f'"{started.cookie_value}"'):
                 assert list(await callback(self._header(COOKIE_NAME, value))) == ["code"]
+            split = [(b"cookie", b"theme=dark"), *self._header(COOKIE_NAME, started.cookie_value, after=b"")]
+            assert list(await callback(split)) == ["code"]
 
     @pytest.mark.asyncio
     async def test_a_name_sent_twice_does_not_count_and_split_headers_do(self, idp: FakeIdP) -> None:
@@ -971,14 +995,31 @@ class TestUnfinishedSignInsAreBounded:
             ([300, 890, 500, 700, 600, 400], [1, 3]),
             ([5, 10, 15, 20, 25, 30, 35, 40], []),
             ([5, 10, 15, 20, 25, 300, 200], [5, 6]),
+            ([5, 10, 15, 20, 50, 70], [5]),
         ],
-        ids=["none", "four", "six-in-any-order", "eight-that-can-be-under-way", "both"],
+        ids=["none", "four", "six-in-any-order", "eight-that-can-be-under-way", "both", "either-side-of-a-minute"],
     )
     async def test_the_oldest_go_and_a_young_one_stays(self, idp: FakeIdP, ages: list[int], removed: list[int]) -> None:
         now = int(time.time())
         held = {self._name(index): f"{now - age}.{'k' * 43}" for index, age in enumerate(ages)}
         gone, _ = await self._removed(idp, held)
         assert sorted(gone) == [self._name(index) for index in removed]
+
+    @pytest.mark.asyncio
+    async def test_a_refused_callback_removes_none(self, idp: FakeIdP) -> None:
+        """Only a sign-in that takes a place makes room for itself."""
+        now = int(time.time())
+        held = {self._name(index): f"{now - 100 - index}.{'k' * 43}" for index in range(6)}
+        async with _client(_app(sso=_runtime(idp, _Substrate(_engine())))) as browser:
+            started = await _start(browser)
+            code = idp.authorize(nonce=started.nonce, subject="ada")
+            sent = "; ".join(f"{name}={value}" for name, value in {**held, COOKIE_NAME: started.cookie_value}.items())
+            browser.cookies.clear()
+            response = await browser.get(
+                "/api/auth/sso/callback", params={"code": code, "state": "not-" + started.state}, headers={"cookie": sent}
+            )
+        assert list(_fragment_params(response.headers["location"])) == ["error"]
+        assert [header.partition("=")[0] for header in _cookies_set(response)] == [COOKIE_NAME]
 
     @pytest.mark.asyncio
     async def test_a_value_not_minted_here_goes_first_and_another_cookie_never(self, idp: FakeIdP) -> None:

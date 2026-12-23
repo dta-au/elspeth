@@ -81,7 +81,7 @@ async def test_an_account_that_waits_for_approval_is_verified_and_stays_so(tmp_p
         assert account.email_verified is True
 
         refused = await _sign_in(client)
-        assert (refused.status_code, refused.json()["error_type"]) == (401, "access_pending")
+        assert refused.status_code == 401
         assert _events(tmp_path) == [("login", "access_pending")]
 
         engine = create_session_engine(f"sqlite:///{tmp_path / 'identity-substrate.db'}")
@@ -124,15 +124,31 @@ async def test_an_expired_link_verifies_nothing_and_registering_again_sends_a_ne
         assert (await _sign_in(client)).status_code == 200
 
 
-async def test_only_the_right_password_learns_the_state_of_an_account(tmp_path: Path) -> None:
+async def test_a_refused_sign_in_gets_one_answer_and_the_audit_row_says_why(tmp_path: Path) -> None:
     app = _deployment(tmp_path)
     async with _client_for(app) as client:
         token = await _emailed_token(client, tmp_path)
-        assert (await _sign_in(client)).json() == {"detail": "Email verification required", "error_type": "email_unverified"}
+        unverified = await _sign_in(client)
         assert (await _open_link(client, token)).status_code == 200
-        assert (await _sign_in(client)).json()["error_type"] == "access_pending"
+        pending = await _sign_in(client)
+
+        engine = create_session_engine(f"sqlite:///{tmp_path / 'identity-substrate.db'}")
+        try:
+            with engine.begin() as conn:
+                conn.execute(update(identities_table).values(access_state="disabled"))
+        finally:
+            engine.dispose()
+        disabled = await _sign_in(client)
 
         wrong_password = await _sign_in(client, password="pw-wrong-placeholder")
         nobody = await _sign_in(client, username="nobody")
-        assert wrong_password.status_code == nobody.status_code == 401
-        assert wrong_password.json() == nobody.json() == {"detail": "Invalid credentials", "error_type": "invalid_credentials"}
+    for refused in (unverified, pending, disabled, wrong_password, nobody):
+        assert (refused.status_code, refused.json()) == (401, {"detail": "Invalid credentials"})
+        assert set(refused.headers) == set(nobody.headers)
+    assert _events(tmp_path) == [
+        ("login", "email_unverified"),
+        ("login", "access_pending"),
+        ("login", "identity_disabled"),
+        ("login", "invalid_credentials"),
+        ("login", "invalid_credentials"),
+    ]

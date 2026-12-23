@@ -8,7 +8,7 @@ import { resetStore } from "../../test/store-helpers";
 
 // The guard is mounted in every case, so that the notice is read where the user
 // reads it. A check of the stored sign-in can run while the server is still
-// being asked to end the session, and such a check once hid the notice.
+// being asked to end the session, and the notice outlasts it.
 vi.mock("../../api/client", () => ({
   fetchAuthConfig: vi.fn(),
   login: vi.fn(),

@@ -18,6 +18,7 @@ from typing import Any
 
 import jwt as pyjwt
 import pytest
+import structlog
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.async_workers import run_sync_in_worker
@@ -160,7 +161,7 @@ def _insert_crashed_intent(
                 (intent_id, user_id, issuance_path, token_hash, claimed_at, created_at)
             VALUES (?, ?, ?, NULL, NULL, ?)
             """,
-            (f"crashed-{user_id}", user_id, issuance_path, created_at),
+            (f"crashed-{user_id}-{issuance_path}", user_id, issuance_path, created_at),
         )
 
 
@@ -895,15 +896,57 @@ print(oct(stat.S_IMODE(path.stat().st_mode)))
         with pytest.raises(AuthenticationError, match="Invalid credentials"):
             restarted._login_sync("alice", "password123")
 
-    def test_startup_leaves_an_account_whose_intent_registration_did_not_write(self, provider) -> None:
-        """The sweep quarantines open registrations only; no other account is touched."""
-        provider.create_user("alice", "password123", display_name="Alice", email="alice@example.com")
-        _insert_crashed_intent(provider, user_id="alice", issuance_path="email_verification", created_at=1_000)
+    def test_a_link_claimed_by_another_connection_first_is_already_used(self, provider) -> None:
+        """The claim reads and writes under one write reservation, so the second caller sees the first."""
+        provider.create_user("alice", "password123", display_name="Alice", email="alice@example.com", email_verified=False)
+        token = provider.create_email_verification_token("alice")
+
+        with ThreadPoolExecutor(max_workers=1) as pool, closing(sqlite3.connect(provider._db_path)) as other:
+            other.execute("BEGIN IMMEDIATE")
+            other.execute("UPDATE email_verification_tokens SET used_at = 1")
+            second = pool.submit(provider.verify_email, token)
+            # Long enough for a caller that does not wait for the reservation to read too early.
+            time.sleep(0.3)
+            other.commit()
+            with pytest.raises(AuthenticationError, match="already used"):
+                second.result()
+
+    def test_a_damaged_audit_intent_stops_its_own_account_only(self, provider) -> None:
+        for name in ("alice", "bob", "carol"):
+            provider.create_user(name, f"{name}-password", display_name=name.title())
+        _insert_crashed_intent(provider, user_id="alice", issuance_path="register", created_at=1_000)
+        _insert_crashed_intent(provider, user_id="bob", issuance_path="unknown", created_at=2_000)
+
+        with structlog.testing.capture_logs() as logs:
+            restarted = build_local_auth_provider(provider._db_path)
+
+        with closing(sqlite3.connect(provider._db_path)) as conn:
+            ((intent_id, user_id),) = conn.execute("SELECT intent_id, user_id FROM token_audit_intents").fetchall()
+        assert user_id == "bob"
+        assert [entry for entry in logs if entry["log_level"] == "error"] == [
+            {"event": "token_audit_intent_damaged", "log_level": "error", "intent_id": intent_id, "user_id": "bob"}
+        ]
+        # The stale registration is swept as ever, and other people come and go.
+        assert restarted.read_user("alice") is None
+        assert restarted._login_sync("carol", "carol-password")
+        assert restarted.register_open_user_with_audit("dave", "dave-password", "Dave", None, record_token_issued=lambda _token: None)
+        assert restarted._login_sync("dave", "dave-password")
+        # The account behind the damage is kept, and refused to its own holder only as damage.
+        with pytest.raises(AuditIntegrityError, match="unknown issuance path"):
+            restarted._login_sync("bob", "bob-password")
+        with pytest.raises(AuthenticationError, match="Invalid credentials"):
+            restarted._login_sync("bob", "wrong-password")
+        assert restarted.read_user("bob") is not None
+
+    def test_a_damaged_audit_intent_keeps_its_account_beside_a_stale_registration(self, provider) -> None:
+        provider.create_user("bob", "bob-password", display_name="Bob")
+        _insert_crashed_intent(provider, user_id="bob", issuance_path="register", created_at=1_000)
+        _insert_crashed_intent(provider, user_id="bob", issuance_path="unknown", created_at=2_000)
 
         restarted = build_local_auth_provider(provider._db_path)
 
-        assert restarted.read_user("alice").email_verified is True
-        assert len(restarted._login_sync("alice", "password123").split(".")) == 3
+        assert restarted.read_user("bob") is not None
+        assert sorted(_audit_intents(restarted)) == [("bob", "register"), ("bob", "unknown")]
 
     def test_fresh_audit_intents_survive_restart_within_grace(self, provider) -> None:
         """In-flight deliveries are protected from concurrent startup sweeps."""

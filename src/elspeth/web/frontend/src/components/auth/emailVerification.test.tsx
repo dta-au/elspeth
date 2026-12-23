@@ -108,7 +108,8 @@ describe("an emailed link verifies an address", () => {
 
     expect(await screen.findByText("Signed in as bob")).toBeInTheDocument();
     await waitFor(() => expect(useEmailVerificationStore.getState().outcome).toBe(outcome));
-    expect(verifications()).toHaveLength(1);
+    // The link is sent for its own sake, not as the person signed in here.
+    expect(verifications().map((entry) => entry.token)).toEqual([null]);
     expect(window.location.search).toBe("");
     expect(localStorage.getItem("auth_token")).toBe("tok-bob");
     expect(useAuthStore.getState().token).toBe("tok-bob");
@@ -141,29 +142,19 @@ describe("an emailed link verifies an address", () => {
     expect(verifications()).toEqual([]);
   });
 
+  it("leaves the rest of the address as it is", async () => {
+    window.history.replaceState(null, "", `${LINK}#/sessions/s-1`);
+    renderPage();
+    await screen.findByText(/The email address is verified\./);
+    expect(window.location.search).toBe("");
+    expect(window.location.hash).toBe("#/sessions/s-1");
+  });
+
   it("does nothing without a link", async () => {
     window.history.replaceState(null, "", "/");
     renderPage();
     await screen.findByLabelText("Username");
     expect(verifications()).toEqual([]);
     expect(screen.queryByRole("alert")).toBeNull();
-  });
-});
-
-describe("a sign-in refused although the password was right", () => {
-  it.each([
-    ["access_pending", "Your account is awaiting approval by an administrator."],
-    ["identity_disabled", "This account has been disabled. Contact an administrator."],
-    ["email_unverified", "Verify your email address first"],
-    ["invalid_credentials", "Invalid username or password."],
-  ])("says so for %s", async (error_type, message) => {
-    window.history.replaceState(null, "", "/");
-    loginAnswer = () => json(401, { detail: "for reading only", error_type });
-    renderPage();
-    await screen.findByLabelText("Username");
-    await signIn();
-    expect(await screen.findByRole("alert")).toHaveTextContent(message);
-    expect(screen.getByLabelText("Username")).toHaveValue("alice");
-    expect(localStorage.getItem("auth_token")).toBeNull();
   });
 });
