@@ -243,6 +243,7 @@ def _released_by_the_pass_of(service: SessionServiceImpl, **given: Any) -> int:
         "owner_instance_id": service.session_operation_owner_instance_id,
         "held": frozenset(),
         "live_run_ids": frozenset(),
+        "row_is_left": lambda _session_id, _error: False,
     }
     request.update(given)
     named = request["held"]
@@ -268,7 +269,10 @@ def _what_an_acquisition_meets(service: SessionServiceImpl, session_id: UUID, ki
             lease_seconds=service.session_operation_lease_seconds,
         )
     except SessionOperationConflictError as conflict:
-        return "refused: the run is being recovered" if conflict.run_is_being_recovered else "refused: active"
+        if conflict.session_of_ended_run_lease is None:
+            return "refused: active"
+        assert conflict.session_of_ended_run_lease == str(session_id)
+        return "refused: the run is being recovered"
     service.session_operation_authority.release(context)
     return "served"
 

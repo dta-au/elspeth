@@ -10625,7 +10625,7 @@ def _reserve_exception_registration_effect(units, app_uses):
             for statement in registrar.body[1:]
         )
         or hashlib.sha256(stable_ast_dump(registrar).encode("utf-8")).hexdigest()
-        != "bcf5036577e6e6a04e8126f56c08d18f601660dfcb217ae9f3ec56d8a7737bb9"
+        != "4fdd913edb12f7f556ddb7d968627f29b0e64000b02c2b21f52817d4fef5b61b"
     ):
         return ["application exception registration has unreviewed source-visible effects"], None
     imports = [
@@ -11786,7 +11786,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/web/coordination/repository.py",
             "_SessionOperationAuthorityRepository",
-            "357c5f9dcc3421728d672af918cb1417ede26724e841316dc4267cc1a0ded6e2",
+            "08b64cc0020d5fe763e544362e2a213c407b0958b505d697ae5dded1479a7c4b",
         ),
         (
             "src/elspeth/web/coordination/repository.py",

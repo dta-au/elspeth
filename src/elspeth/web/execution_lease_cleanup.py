@@ -26,7 +26,7 @@ from elspeth.web.required_executor import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Mapping
 
     from elspeth.web.coordination.lifecycle import SessionOperationLease
     from elspeth.web.coordination.repository import OperationIdentity, _SessionOperationAuthorityRepository
@@ -777,6 +777,8 @@ class ExecutionLeaseReleaseRegistry:
         self._sealed = False
         self._pending: dict[int, ExecutionAcquisitionObligation] = {}
         self._failures: list[BaseException] = []
+        # Sessions whose ended run lease the last recovery pass had to leave, with the class of the store's answer.
+        self._ended_run_leases_left: dict[str, str] = {}
         self._recovery_requested = False
         self._given_up_unreported = 0
         self._given_up_reported_at: float | None = None
@@ -1028,6 +1030,23 @@ class ExecutionLeaseReleaseRegistry:
             self._given_up_reported_at = now
             unreported, self._given_up_unreported = self._given_up_unreported, 0
             return unreported
+
+    def ended_run_leases_left(self, left: Mapping[str, str]) -> dict[str, str]:
+        """Take the sessions whose ended run lease the recovery pass just had to leave, each with the class of the store's answer.
+
+        They replace those of the pass before, so a session whose row has
+        been repaired is forgotten. Returns the ones that are new, or left
+        for another cause than before: those are worth a log line.
+        """
+        with self._lock:
+            new = dict(left.items() - self._ended_run_leases_left.items())
+            self._ended_run_leases_left = dict(left)
+        return new
+
+    def ended_run_lease_was_left(self, session_id: str) -> bool:
+        """Whether this server's last recovery pass had to leave the session's ended run lease. Any thread may ask."""
+        with self._lock:
+            return session_id in self._ended_run_leases_left
 
     def open_operations(self) -> frozenset[OperationIdentity]:
         """The identity of every lease this process still has an open obligation for."""

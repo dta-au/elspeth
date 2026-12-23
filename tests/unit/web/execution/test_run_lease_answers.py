@@ -14,21 +14,21 @@ import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import FrameType
+from types import FrameType, SimpleNamespace
 from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import Connection, event, insert, select
+from sqlalchemy import Connection, event, insert, select, update
 from sqlalchemy.exc import OperationalError, ProgrammingError
 from structlog.testing import capture_logs
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web import async_workers
-from elspeth.web.coordination.lifecycle import release_ended_run_leases
+from elspeth.web.coordination.lifecycle import _LEASE_END_CLOCK_SLACK_SECONDS, release_ended_run_leases
 from elspeth.web.coordination.repository import SessionOperationConflictError, _SessionOperationAuthorityRepository
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.execution.service import close_execute_lease_before_transfer
@@ -40,6 +40,8 @@ from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
 from tests.helpers.session_fences import seed_session_operation_fence
 from tests.unit.web.conftest import _make_session
+from tests.unit.web.coordination import test_ended_run_leases as ended_run_leases
+from tests.unit.web.execution import test_recovery_coordinator as recovery_coordinator
 from tests.unit.web.execution.test_session_operation_lease import _execution_service
 
 execution_fixture = execution_custody.execution_fixture
@@ -86,6 +88,10 @@ class _Store:
         # While set, no statement of any kind gets an answer, a plain read included.
         self.answers_nobody = False
         self.tries = {"acquire": 0, "release": 0}
+        # This process's clock at the moment each statement of a kind is sent.
+        self.sent_at: dict[str, list[float]] = {"acquire": [], "release": []}
+        # How long a statement that commits and loses its answer takes to say so.
+        self.lost_answer_takes = 0.0
         # What a refused statement is refused with.
         self.refusal: Callable[[], Exception] = _no_answer
         self.planted: list[Exception] = []
@@ -99,6 +105,7 @@ class _Store:
                     yield connection
                 return
             self.tries[verb] += 1
+            self.sent_at[verb].append(time.monotonic())
             if self.refused[verb] > 0:
                 self.refused[verb] -= 1
                 raise self._plant()
@@ -106,6 +113,7 @@ class _Store:
                 yield connection
             if self.answer_lost[verb] > 0:
                 self.answer_lost[verb] -= 1
+                time.sleep(self.lost_answer_takes)
                 raise self._plant()
 
         self.authority._locked_transaction = transaction
@@ -240,6 +248,56 @@ async def test_a_start_that_committed_and_lost_its_answer_keeps_that_lease(store
         await lease.close()
         assert str(lease.disposition) == "released"
         assert not registry.has_pending_physical_owners()
+
+
+@pytest.mark.asyncio
+async def test_a_start_that_finds_its_own_row_extends_it_to_the_deadline_the_server_counts_with(
+    store: _Store, execution_fixture: ExecutionTestCustody
+) -> None:
+    """The second try counts the lease from its own time. The row must last at least as long, or another server could take a lease this one still believes in."""
+    lease_seconds = 30
+    async with _registry(execution_fixture) as registry:
+        store.answer_lost["acquire"] = 1
+        # The first try's row is older than the second try by more than the slack for the store's clock.
+        store.lost_answer_takes = 2.5
+        lease = await _start(execution_fixture, registry, store, lease_seconds=lease_seconds)
+        assert store.tries["acquire"] == 2
+        counted_from = _entry(registry, store.session_id).lease_extended_at
+        assert counted_from is not None and counted_from >= store.sent_at["acquire"][0] + store.lost_answer_takes
+        servers_end = counted_from + lease_seconds - _LEASE_END_CLOCK_SLACK_SECONDS
+        servers_end_by_the_wall_clock = datetime.now(UTC) + timedelta(seconds=servers_end - time.monotonic())
+        stored = store.fence()["lease_expires_at"]
+        stores_end = stored if stored.tzinfo is not None else stored.replace(tzinfo=UTC)
+        assert stores_end >= servers_end_by_the_wall_clock - timedelta(milliseconds=50), (
+            f"the row ends {(servers_end_by_the_wall_clock - stores_end).total_seconds():.2f} s before the server's own count of the lease"
+        )
+        await lease.close()
+        assert str(lease.disposition) == "released"
+
+
+@pytest.mark.asyncio
+async def test_a_start_counts_its_lease_from_before_its_statement_is_sent(store: _Store, execution_fixture: ExecutionTestCustody) -> None:
+    """The store stamps the deadline while the statement runs. A count from after the answer would outlast the row by the statement's length."""
+    lease_seconds = 30
+    async with _registry(execution_fixture) as registry:
+        lease = await _start(execution_fixture, registry, store, lease_seconds=lease_seconds)
+        (sent_at,) = store.sent_at["acquire"]
+        counted_from = _entry(registry, store.session_id).lease_extended_at
+        assert counted_from is not None and counted_from <= sent_at
+        # The lease counts with that reading, and so does the bound of its release.
+        assert lease.seconds_left() <= lease_seconds - _LEASE_END_CLOCK_SLACK_SECONDS - (time.monotonic() - sent_at)
+        assert _entry(registry, store.session_id).release_ends_at() == counted_from + lease_seconds - _LEASE_END_CLOCK_SLACK_SECONDS
+
+        # A try that is sent again reads the clock again, before that statement.
+        await lease.close()
+    async with _registry(execution_fixture) as registry:
+        store.sent_at["acquire"].clear()
+        store.refused["acquire"] = 1
+        again = await _start(execution_fixture, registry, store, lease_seconds=lease_seconds)
+        refused_at, served_at = store.sent_at["acquire"]
+        counted_from = _entry(registry, store.session_id).lease_extended_at
+        assert counted_from is not None and refused_at < counted_from <= served_at
+        await again.close()
 
 
 @pytest.mark.asyncio
@@ -727,6 +785,123 @@ async def test_a_store_that_gives_the_pass_no_answer_ends_it_with_that_error_and
         assert store.fence()["released_at"] is None
         assert registry._failures == [] and not _recovery_requested(registry)
         assert await _pass_releases(registry, store) == 1
+
+
+def _ended_run_lease_in_a_session_of_its_own(store: _Store) -> str:
+    session_id = ended_run_leases._session(store.engine)
+    ended_run_leases._hold(store.engine, session_id, owner=_OWNER)
+    return session_id
+
+
+def _is_released(store: _Store, session_id: str) -> bool:
+    with store.engine.connect() as connection:
+        return bool(
+            connection.exec_driver_sql(
+                "SELECT released_at IS NOT NULL FROM session_operation_fences WHERE session_id = ?", (session_id,)
+            ).scalar_one()
+        )
+
+
+def _left_lines(logs: list[Any]) -> list[tuple[str, str, str]]:
+    lines = [entry for entry in logs if entry["event"] == "session_operation.ended_run_lease_left"]
+    assert all(entry["operator_action"] for entry in lines)
+    return [(entry["log_level"], entry["session_id"], entry["error_type"]) for entry in lines]
+
+
+@pytest.mark.asyncio
+async def test_the_pass_leaves_a_row_the_store_answers_with_an_error_releases_the_others_and_says_so_once(
+    store: _Store, execution_fixture: ExecutionTestCustody
+) -> None:
+    """A damaged record holds its own session only: the pass leaves it, names it once, and is no failure of the server."""
+    async with _registry(execution_fixture) as registry:
+        damaged, other, third = (_ended_run_lease_in_a_session_of_its_own(store) for _ in range(3))
+        ended_run_leases.damage_the_deadline(store.engine, damaged)
+        with capture_logs() as logs:
+            try:
+                released = await _pass_releases(registry, store)
+            except ValueError as error:
+                pytest.fail(
+                    f"one damaged row ended the pass: {error!r}; released beside it: {[_is_released(store, other), _is_released(store, third)]}"
+                )
+            assert released == 2
+            # The damage is still there at the next pass.
+            assert await _pass_releases(registry, store) == 0
+        assert _left_lines(logs) == [("error", damaged, "ValueError")]
+        assert [_is_released(store, session_id) for session_id in (damaged, other, third)] == [False, True, True]
+        assert registry.ended_run_lease_was_left(damaged) and not registry.ended_run_lease_was_left(other)
+        assert registry._failures == [] and not _recovery_requested(registry)
+
+        # A pass that gets no answer for that row ends as every pass without an answer; what is known of the row stays.
+        actual = store.authority._locked_transaction
+
+        @contextmanager
+        def no_answer_for_the_damaged_one(session_id: str) -> Iterator[Connection]:
+            if session_id == damaged:
+                raise _no_answer()
+            with actual(session_id) as connection:
+                yield connection
+
+        store.authority._locked_transaction = no_answer_for_the_damaged_one
+        try:
+            with capture_logs() as logs, pytest.raises(OperationalError):
+                await _pass_releases(registry, store)
+        finally:
+            store.authority._locked_transaction = actual
+        assert _left_lines(logs) == []
+        assert registry.ended_run_lease_was_left(damaged)
+
+        # The record is repaired by hand: the next pass releases it and forgets the session.
+        with store.engine.begin() as connection:
+            connection.execute(
+                update(session_operation_fences_table)
+                .where(session_operation_fences_table.c.session_id == damaged)
+                .values(lease_expires_at=datetime.now(UTC) - timedelta(hours=1))
+            )
+        with capture_logs() as logs:
+            assert await _pass_releases(registry, store) == 1
+        assert _left_lines(logs) == []
+        assert _is_released(store, damaged) and not registry.ended_run_lease_was_left(damaged)
+        assert registry._failures == [] and not _recovery_requested(registry)
+
+
+@pytest.mark.asyncio
+async def test_a_whole_recovery_pass_goes_on_to_its_candidates_past_a_row_the_store_answers_with_an_error(
+    store: _Store, execution_fixture: ExecutionTestCustody, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The step is the head of the pass: what it leaves must not keep the pass from the runs that wait for it."""
+    from elspeth.web.execution.recovery import RunRecoveryCoordinator
+
+    async with _registry(execution_fixture) as registry:
+        damaged, other = (_ended_run_lease_in_a_session_of_its_own(store) for _ in range(2))
+        ended_run_leases.damage_the_deadline(store.engine, damaged)
+
+        class Sessions(recovery_coordinator._Candidates):
+            session_operation_authority = store.authority
+            session_operation_owner_instance_id = _OWNER
+
+        class Execution(recovery_coordinator._LiveRuns):
+            async def release_ended_run_leases(self, authority: Any, *, owner_instance_id: str) -> int:
+                return await release_ended_run_leases(
+                    registry, authority, owner_instance_id=owner_instance_id, live_run_ids=self.get_live_run_ids()
+                )
+
+        waiting = SimpleNamespace(id=uuid4())
+        coordinator = RunRecoveryCoordinator(Sessions([waiting]), Execution(), None, landscape_url="sqlite://", create_tables=False)
+        recovered: list[UUID] = []
+
+        async def recover_candidate(candidate: Any, *, early: bool) -> None:
+            recovered.append(candidate.id)
+
+        monkeypatch.setattr(coordinator, "_recover_candidate", recover_candidate)
+        for _ in range(2):
+            try:
+                undecided = await coordinator.recover()
+            except ValueError as error:
+                pytest.fail(f"one damaged row ended the whole pass before its candidates: {error!r}")
+            assert undecided == frozenset()
+        assert recovered == [waiting.id, waiting.id]
+        assert [_is_released(store, damaged), _is_released(store, other)] == [False, True]
+        assert registry._failures == [] and not _recovery_requested(registry)
 
 
 @pytest.mark.asyncio

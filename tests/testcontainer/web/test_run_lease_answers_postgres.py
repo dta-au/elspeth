@@ -14,20 +14,23 @@ import json
 import threading
 import time
 from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
 from psycopg import sql
-from sqlalchemy import Engine, create_engine, make_url, select, text
+from sqlalchemy import Engine, create_engine, make_url, select, text, update
 from sqlalchemy.exc import DBAPIError, OperationalError
 from starlette.requests import Request
+from structlog.testing import capture_logs
 from tests.fixtures.identities import ensure_test_identity
 from tests.fixtures.process_watchdog import OwnedTestProcessWatchdog
 from tests.helpers.composer_pg_http import pg_http_settings
 from tests.helpers.tcp_relay import TcpRelay
 from tests.testcontainer.web.test_external_deployment_postgres import _DatabasePair, _identifier
+from tests.testcontainer.web.test_global_run_recovery_postgres import _create_running_run
 from tests.testcontainer.web.test_lease_repeat_postgres import _end_the_backend_that_waits
 from tests.testcontainer.web.test_lease_upkeep_pool_postgres import _build_app, _prepare
 
@@ -355,6 +358,197 @@ def test_a_close_that_releases_nothing_holds_that_session_only_until_the_next_re
     assert seen["next_start"] == "released"
     assert seen["stop_ended"], f"the application's shutdown did not finish within {_STOP_SECONDS} s"
     assert seen["stop_error"] is None
+
+
+_PINNED_INSTANCE_ID = "web-lease-answers"
+
+
+def _leaves(error: BaseException) -> list[BaseException]:
+    if isinstance(error, BaseExceptionGroup):
+        return [leaf for inner in error.exceptions for leaf in _leaves(inner)]
+    return [error]
+
+
+@pytest.mark.timeout(400, method="thread")
+def test_a_release_the_store_still_refuses_when_the_recovery_pass_comes_holds_that_session_only(
+    databases: _DatabasePair, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The store answers the release of one session's ended run lease with a constraint error, and goes on doing so.
+
+    That is this one session's damage. The server's own recovery pass leaves
+    the row and says so once; it releases the other ended run leases, comes to
+    the run that waits for it, and the server stays up. The session's user is
+    told that the record is damaged, every other session is served, and a
+    server that starts again under the same instance id comes up.
+    """
+    _prepare(databases, tmp_path, monkeypatch)
+    owner = create_session_engine(databases.session_owner_url)
+    seen: dict[str, Any] = {}
+
+    def application() -> Any:
+        settings = pg_http_settings(databases.session_runtime_url, databases.landscape_runtime_url, tmp_path)
+        return create_app(
+            settings=settings.model_copy(update={"instance_id": _PINNED_INSTANCE_ID}), process_watchdog_factory=OwnedTestProcessWatchdog
+        )
+
+    def ran_out(session_id: UUID) -> None:
+        with owner.begin() as writer:
+            writer.execute(
+                update(session_operation_fences_table)
+                .where(session_operation_fences_table.c.session_id == str(session_id))
+                .values(lease_expires_at=datetime.now(UTC) - timedelta(hours=1))
+            )
+
+    def released(session_id: UUID) -> bool:
+        return _lease_row(owner, session_id)["released_at"] is not None
+
+    async def stop(lifespan: Any, name: str) -> None:
+        stopping = asyncio.create_task(lifespan.__aexit__(None, None, None))
+        await asyncio.wait({stopping}, timeout=_STOP_SECONDS)
+        seen[f"{name}: stop ended"] = stopping.done()
+        if stopping.done():
+            seen[f"{name}: stop error"] = stopping.exception()
+
+    async def scenario() -> None:
+        app = application()
+        lifespan = app.router.lifespan_context(app)
+        await lifespan.__aenter__()
+        try:
+            sessions = app.state.session_service
+            registry = app.state.execution_lease_release_registry
+            authority = sessions.session_operation_authority
+            server = sessions.session_operation_owner_instance_id
+            with app.state.session_engine.begin() as conn:
+                ensure_test_identity(conn, identity_id="alice")
+
+            def new_session() -> UUID:
+                session = authority.create_session_with_initial_fence(
+                    user_id="alice",
+                    title="Lease answers",
+                    auth_provider_type="local",
+                    owner_instance_id=server,
+                    lease_seconds=_LEASE_SECONDS,
+                )
+                return UUID(str(session.id))
+
+            async def start(session_id: UUID) -> SessionOperationLease:
+                obligation = registry.admit(authority, session_id=session_id, owner_instance_id=server, lease_seconds=_LEASE_SECONDS)
+                return await SessionOperationLease.acquire(
+                    authority,
+                    session_id=session_id,
+                    operation_kind=SessionOperationKind.EXECUTE,
+                    owner_instance_id=server,
+                    lease_seconds=_LEASE_SECONDS,
+                    execution_obligation=obligation,
+                )
+
+            def ended_run_lease(session_id: UUID) -> None:
+                """An unreleased run lease of this server that ran out, and that nothing in this process holds."""
+                context = authority.acquire(
+                    session_id=session_id,
+                    operation_kind=SessionOperationKind.EXECUTE,
+                    owner_instance_id=server,
+                    lease_seconds=_LEASE_SECONDS,
+                )
+                assert context.fence.session_id == str(session_id)
+                ran_out(session_id)
+
+            refused, others, untouched = new_session(), [new_session() for _ in range(3)], new_session()
+            for session_id in (refused, *others):
+                await asyncio.to_thread(ended_run_lease, session_id)
+            # A run that waits for a recovery pass, behind an ended lease of its own.
+            waiting, _context = await _create_running_run(sessions, owner)
+            await asyncio.to_thread(ran_out, waiting.session_id)
+            waiting_left = _lease_row(owner, waiting.session_id)
+            await asyncio.to_thread(_refuse_the_release_of, owner, refused)
+            seen["told before the pass"] = await _what_a_start_is_told(app, start, refused)
+
+            with capture_logs() as logs:
+                loop = asyncio.get_running_loop()
+                asked_at = asked_again_at = loop.time()
+                app.state.execution_service._early_recovery_passes.request(str(uuid4()))
+                while loop.time() - asked_at < 60:
+                    if app.state.instance_draining.is_set():
+                        break
+                    if (
+                        all(released(one) for one in others)
+                        and _lease_row(owner, waiting.session_id)["operation_epoch"] > (waiting_left["operation_epoch"])
+                    ):
+                        break
+                    await asyncio.sleep(0.2)
+                    if loop.time() - asked_again_at >= 3:
+                        asked_again_at = loop.time()
+                        app.state.execution_service._early_recovery_passes.request(str(uuid4()))
+                # Further passes meet the same refusal.
+                for _ in range(2):
+                    app.state.execution_service._early_recovery_passes.request(str(uuid4()))
+                    await asyncio.sleep(1.5)
+            seen["asked to stop by its own pass"] = app.state.instance_draining.is_set()
+            seen["others released"] = [released(one) for one in others]
+            seen["refused one released"] = released(refused)
+            seen["the waiting run"] = (await sessions.get_run(waiting.id)).status
+            seen["said of the row left"] = [
+                (entry["log_level"], entry["session_id"], entry["error_type"])
+                for entry in logs
+                if entry["event"] == "session_operation.ended_run_lease_left"
+            ]
+            seen["refused session"] = str(refused)
+            waiting_now = _lease_row(owner, waiting.session_id)
+            seen["the waiting run's lease"] = {
+                "epochs": (waiting_left["operation_epoch"], waiting_now["operation_epoch"]),
+                "same operation": waiting_left["operation_id"] == waiting_now["operation_id"],
+                "released": waiting_now["released_at"] is not None,
+                "owner": waiting_now["owner_instance_id"] == server,
+                "kind": waiting_now["operation_kind"],
+            }
+            print("MEASURED", {key: seen[key] for key in ("the waiting run", "the waiting run's lease")})
+            if not seen["asked to stop by its own pass"]:
+                seen["told after the pass"] = await _what_a_start_is_told(app, start, refused)
+                seen["a start in another session"] = await _what_a_start_is_told(app, start, untouched)
+                seen["a start where a row was released"] = await _what_a_start_is_told(app, start, others[0])
+        finally:
+            await stop(lifespan, "first")
+
+        # The server starts again under its instance id while the store still refuses that release.
+        again = application()
+        again_lifespan = again.router.lifespan_context(again)
+        try:
+            await again_lifespan.__aenter__()
+        except BaseException as error:
+            seen["the next start"] = sorted({type(leaf).__name__ for leaf in _leaves(error)})
+            return
+        seen["the next start"] = "came up"
+        await stop(again_lifespan, "again")
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        _refuse_no_release(owner)
+        owner.dispose()
+
+    assert seen["told before the pass"] == (409, "The last run in this session was interrupted and is being recovered. Try again shortly.")
+    assert not seen["asked to stop by its own pass"], "the pass stopped the server over one row the store refuses"
+    assert seen["others released"] == [True, True, True], "the rows beside the refused one were not released"
+    assert not seen["refused one released"]
+    # The pass came to the run that waited behind an ended lease: after the step had released that lease, the pass
+    # took the session's run lease for the run as a new operation and gave it back.
+    assert seen["the waiting run's lease"] == {
+        "epochs": (waiting_epoch := seen["the waiting run's lease"]["epochs"][0], waiting_epoch + 1),
+        "same operation": False,
+        "released": True,
+        "owner": True,
+        "kind": "execute",
+    }, "the pass did not come to the run that waited for it"
+    assert seen["said of the row left"] == [("error", seen["refused session"], "IntegrityError")]
+    assert seen["told after the pass"] == (
+        409,
+        "This session's record is damaged. A new session works; an administrator has to look at the record.",
+    )
+    assert seen["a start in another session"] == "served"
+    assert seen["a start where a row was released"] == "served"
+    assert seen["first: stop ended"] and seen["first: stop error"] is None
+    assert seen["the next start"] == "came up", "the server does not start again under its instance id while that one row is refused"
+    assert seen["again: stop ended"] and seen["again: stop error"] is None
 
 
 def _lease_row(owner: Engine, session_id: UUID) -> dict[str, Any]:

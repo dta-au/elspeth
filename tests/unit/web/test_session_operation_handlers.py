@@ -10,6 +10,9 @@ from structlog.testing import capture_logs
 from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
 from elspeth.web.session_operation_handlers import register_session_operation_exception_handlers
 from elspeth.web.sessions.composer_operation_errors import project_composer_operation_error
+from tests.helpers import execution_custody
+
+execution_fixture = execution_custody.execution_fixture
 
 
 def _fence_loss_app(reason: FenceLossReason) -> FastAPI:
@@ -141,26 +144,56 @@ async def test_a_tier_one_failure_in_the_log_backend_still_escapes(monkeypatch: 
 
 
 @pytest.mark.asyncio
-async def test_a_conflict_over_a_run_lease_that_ran_out_says_that_the_run_is_being_recovered() -> None:
-    """The store names the row in the way; the answer follows it on every route and on every server."""
+async def test_a_conflict_over_a_run_lease_that_ran_out_says_what_this_server_knows_of_that_row(execution_fixture) -> None:
+    """The store names the session whose ended run lease is in the way; the answer follows it on every route.
+
+    The run is being recovered, unless this server's last recovery pass had
+    to leave that row: then the record is damaged, and saying "try again
+    shortly" would not be true.
+    """
+    import asyncio
+
     from elspeth.web.coordination.repository import SessionOperationConflictError
 
+    damaged, other = str(uuid4()), str(uuid4())
     app = FastAPI()
     register_session_operation_exception_handlers(app)
 
     @app.post("/sessions/{session_id}/runs")
     async def start(session_id: str) -> None:
-        raise SessionOperationConflictError(run_is_being_recovered=True)
+        raise SessionOperationConflictError(session_of_ended_run_lease=session_id)
+
+    @app.post("/runs/{run_id}/cancel")
+    async def cancel(run_id: str) -> None:
+        # A route that does not name the session: the store's own word for it is what counts.
+        raise SessionOperationConflictError(session_of_ended_run_lease=damaged)
 
     @app.post("/sessions/{session_id}/messages")
     async def turn(session_id: str) -> None:
         raise SessionOperationConflictError
 
+    async def told(path: str) -> tuple[int, str]:
+        response = await client.post(path)
+        return response.status_code, response.json()["detail"]
+
+    being_recovered = (409, "The last run in this session was interrupted and is being recovered. Try again shortly.")
+    record_damaged = (409, "This session's record is damaged. A new session works; an administrator has to look at the record.")
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.post(f"/sessions/{uuid4()}/runs")
-        assert (response.status_code, response.json()) == (
-            409,
-            {"detail": "The last run in this session was interrupted and is being recovered. Try again shortly."},
-        )
-        response = await client.post(f"/sessions/{uuid4()}/messages")
-        assert (response.status_code, response.json()) == (409, {"detail": "Session operation is already active"})
+        # The lifespan gives every application its registry.
+        registry = execution_fixture.registry(asyncio.get_running_loop())
+        app.state.execution_lease_release_registry = registry
+        assert await told(f"/sessions/{damaged}/runs") == being_recovered
+        assert await told(f"/sessions/{damaged}/messages") == (409, "Session operation is already active")
+
+        # A recovery pass had to leave the row: worth one log line, and no second one while the cause stays.
+        assert registry.ended_run_leases_left({damaged: "IntegrityError"}) == {damaged: "IntegrityError"}
+        assert registry.ended_run_leases_left({damaged: "IntegrityError"}) == {}
+        assert registry.ended_run_leases_left({damaged: "ValueError"}) == {damaged: "ValueError"}
+        assert await told(f"/sessions/{damaged}/runs") == record_damaged
+        assert await told(f"/runs/{uuid4()}/cancel") == record_damaged
+        assert await told(f"/sessions/{other}/runs") == being_recovered
+        assert await told(f"/sessions/{damaged}/messages") == (409, "Session operation is already active")
+
+        # A later pass did not meet the damage any more: the session is forgotten.
+        assert registry.ended_run_leases_left({}) == {}
+        assert await told(f"/sessions/{damaged}/runs") == being_recovered
