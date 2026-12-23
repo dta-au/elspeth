@@ -6,7 +6,8 @@ import asyncio
 import contextlib
 import json
 import threading
-from collections.abc import Coroutine
+import time
+from collections.abc import Callable, Coroutine
 from concurrent.futures import Future
 from datetime import UTC, datetime
 from functools import partial
@@ -37,6 +38,8 @@ from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.core.config import LandscapeExportSettings, load_bounded_pipeline_yaml
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.composer.advisor_decision import AdvisorBlockCause, AdvisorSignoffGateFact
+from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
+from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.execution.envelope import RunExecutionInput, validate_run_execution_input
 from elspeth.web.execution.errors import CompletionGateIntegrityError, ExecutionReadinessError, PipelineValidationError
@@ -3497,6 +3500,16 @@ class TestSessionLockCleanup:
         assert session_b in service._session_locks
 
 
+def _store_fault_a_second_poll_may_not_mend() -> SQLAlchemyError:
+    # PostgreSQL wording: SQLite reports a missing column as an OperationalError.
+    return ProgrammingError("SELECT runs", {}, Exception("column runs.cancel_requested_at does not exist"))
+
+
+def _unflagged_driver_fault() -> SQLAlchemyError:
+    # A DBAPI error that SQLAlchemy did not flag as a disconnect.
+    return DBAPIError("SELECT runs", {}, Exception("unclassified driver error"), connection_invalidated=False)
+
+
 class TestLossWatcherPollResilience:
     """The execution loss watcher must survive transient session-DB errors.
 
@@ -3658,41 +3671,305 @@ class TestLossWatcherPollResilience:
             ),
         ],
     )
-    def test_non_transient_poll_error_is_logged_and_raised_without_cancelling(
+    def test_a_poll_error_that_a_second_poll_may_not_mend_is_logged_and_polled_again(
         self,
         service: ExecutionServiceImpl,
         mock_session_service: MagicMock,
         real_loop: asyncio.AbstractEventLoop,
+        monkeypatch: pytest.MonkeyPatch,
         non_transient_error: SQLAlchemyError,
         exc_class: str,
     ) -> None:
+        """A fault of the session store is not this run's: the watcher goes on, and a later stored cancel still arrives."""
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_POLL_SECONDS", 0.001)
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_MAX_BACKOFF_SECONDS", 0.004)
         run_id = uuid4()
         shutdown_event = threading.Event()
         polls: list[UUID] = []
 
         async def get_run(requested: UUID) -> SimpleNamespace:
             polls.append(requested)
-            if len(polls) == 1:
+            assert not shutdown_event.is_set(), "a poll failure must not stop the run"
+            if len(polls) <= 3:
                 raise non_transient_error
-            # Reached only if the watcher swallowed the error and polled again:
-            # the watcher then returns normally and pytest.raises goes red
-            # promptly instead of spinning until the hang guard.
             return _run_record_stub(id=run_id, status="running", cancel_requested_at=datetime.now(UTC))
 
         mock_session_service.get_run.side_effect = get_run
 
-        with patch("elspeth.web.execution.service.slog") as mock_slog, pytest.raises(SQLAlchemyError) as raised:
+        with patch("elspeth.web.execution.service.slog") as mock_slog:
             self._watch(service, real_loop, shutdown_event, run_id)
 
-        assert raised.value is non_transient_error
-        assert polls == [run_id]
-        assert not shutdown_event.is_set()
+        assert shutdown_event.is_set(), "the stored cancel after the store's fault must still reach the worker"
+        assert polls == [run_id] * 4
         mock_slog.warning.assert_not_called()
-        mock_slog.error.assert_called_once()
-        event_name, *_ = mock_slog.error.call_args.args
-        assert event_name == "execution_loss_watcher_poll_failed"
+        # One line for the streak, not one for each poll of it, and one when the store answers again.
         # Class names only: SQLAlchemy messages carry SQL and connection detail.
-        assert mock_slog.error.call_args.kwargs == {"run_id": str(run_id), "exc_class": exc_class}
+        assert [(call.args, call.kwargs) for call in mock_slog.error.call_args_list] == [
+            (("execution_loss_watcher_poll_failed",), {"run_id": str(run_id), "exc_class": exc_class, "consecutive_failures": 1})
+        ]
+        assert [(call.args, call.kwargs) for call in mock_slog.info.call_args_list] == [
+            (("execution_loss_watcher_poll_answers_again",), {"run_id": str(run_id), "failed_polls": 3})
+        ]
+
+    @pytest.mark.parametrize("fault", [_store_fault_a_second_poll_may_not_mend, _unflagged_driver_fault], ids=["programming", "dbapi"])
+    def test_a_stored_cancel_arrives_with_the_first_poll_after_the_store_answers_again(
+        self,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+        real_loop: asyncio.AbstractEventLoop,
+        monkeypatch: pytest.MonkeyPatch,
+        fault: Callable[[], SQLAlchemyError],
+    ) -> None:
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_POLL_SECONDS", 0.01)
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_MAX_BACKOFF_SECONDS", 0.08)
+        run_id = uuid4()
+        shutdown_event = threading.Event()
+        failed: list[float] = []
+        answered: list[float] = []
+        answers_at: list[float] = []
+
+        async def get_run(_requested: UUID) -> SimpleNamespace:
+            now = time.monotonic()
+            if not failed or now - failed[0] < 0.4:
+                failed.append(now)
+                raise fault()
+            if not answers_at:
+                answers_at.append(now)
+            answered.append(now)
+            # The cancel was stored while the store's fault lasted.
+            return _run_record_stub(id=run_id, status="running", cancel_requested_at=datetime.now(UTC))
+
+        mock_session_service.get_run.side_effect = get_run
+
+        with patch("elspeth.web.execution.service.slog"):
+            self._watch(service, real_loop, shutdown_event, run_id)
+        returned_at = time.monotonic()
+
+        assert shutdown_event.is_set()
+        assert len(failed) >= 5, "the fault must have lasted past the cap of the interval"
+        assert len(answered) == 1, "the first poll that is answered carries the cancel"
+        # The store answered again at some time after the last failed poll: the
+        # next poll, one interval later at most, is the one that carries the cancel.
+        assert answers_at[0] - failed[-1] <= 0.08 + 2.0
+        assert returned_at - answers_at[0] <= 2.0
+
+    @pytest.mark.parametrize("fault", [_store_fault_a_second_poll_may_not_mend, _unflagged_driver_fault], ids=["programming", "dbapi"])
+    @pytest.mark.parametrize("lost", ["after the store answers again", "while the fault lasts"])
+    def test_the_leases_loss_arrives_within_one_interval_around_a_fault_of_the_store(
+        self,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+        real_loop: asyncio.AbstractEventLoop,
+        monkeypatch: pytest.MonkeyPatch,
+        fault: Callable[[], SQLAlchemyError],
+        lost: str,
+    ) -> None:
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_POLL_SECONDS", 0.01)
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_MAX_BACKOFF_SECONDS", 30.0)
+        run_id = uuid4()
+        shutdown_event = threading.Event()
+        lease_lost = asyncio.Event()
+        lost_at: list[float] = []
+
+        async def wait_until_lost(
+            _lease: SessionOperationLease, *, cancellation_observations: list[asyncio.CancelledError] | None = None
+        ) -> BaseException:
+            await lease_lost.wait()
+            return SessionOperationFenceLost(FenceLossReason.LEASE_EXPIRED)
+
+        monkeypatch.setattr(SessionOperationLease, "wait_until_lost", wait_until_lost)
+
+        def lose_the_lease() -> None:
+            lost_at.append(time.monotonic())
+            lease_lost.set()
+
+        polls: list[str] = []
+
+        async def get_run(_requested: UUID) -> SimpleNamespace:
+            assert not shutdown_event.is_set(), "a poll failure must not stop the run"
+            if len(polls) < 6:
+                polls.append("failed")
+                if len(polls) == 6 and lost == "while the fault lasts":
+                    # Six failures in a row: the next poll is 0.64 s away.
+                    asyncio.get_running_loop().call_later(0.05, lose_the_lease)
+                raise fault()
+            polls.append("answered")
+            if polls.count("answered") == 1:
+                asyncio.get_running_loop().call_later(0.05, lose_the_lease)
+            return _run_record_stub(id=run_id, status="running", cancel_requested_at=None)
+
+        mock_session_service.get_run.side_effect = get_run
+
+        with patch("elspeth.web.execution.service.slog"):
+            self._watch(service, real_loop, shutdown_event, run_id)
+        returned_at = time.monotonic()
+
+        assert shutdown_event.is_set(), "the lease's loss must reach the worker"
+        assert polls[:6] == ["failed"] * 6
+        if lost == "while the fault lasts":
+            assert polls == ["failed"] * 6, "the loss is seen in the middle of the long interval, before the next poll"
+        else:
+            assert polls[6] == "answered"
+        # Seen in the wait itself, not at the end of an interval: a loaded host gets 2 s.
+        assert returned_at - lost_at[0] <= 2.0
+
+    def test_a_lasting_fault_is_reported_at_its_first_poll_then_once_an_interval_and_once_when_it_ends(
+        self,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+        real_loop: asyncio.AbstractEventLoop,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_POLL_SECONDS", 0.001)
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_MAX_BACKOFF_SECONDS", 0.004)
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_FAULT_REPORT_SECONDS", 0.1)
+        run_id = uuid4()
+        shutdown_event = threading.Event()
+        failed: list[float] = []
+
+        async def get_run(_requested: UUID) -> SimpleNamespace:
+            now = time.monotonic()
+            if not failed or now - failed[0] < 0.35:
+                failed.append(now)
+                raise _store_fault_a_second_poll_may_not_mend()
+            return _run_record_stub(id=run_id, status="running", cancel_requested_at=datetime.now(UTC))
+
+        mock_session_service.get_run.side_effect = get_run
+
+        with patch("elspeth.web.execution.service.slog") as mock_slog:
+            self._watch(service, real_loop, shutdown_event, run_id)
+
+        assert shutdown_event.is_set()
+        assert len(failed) >= 20
+        reports = mock_slog.error.call_args_list
+        assert {call.args for call in reports} == {("execution_loss_watcher_poll_failed",)}
+        assert reports[0].kwargs == {"run_id": str(run_id), "exc_class": "ProgrammingError", "consecutive_failures": 1}
+        # 0.35 s of failed polls, a report interval of 0.1 s: the first line and three more at most.
+        assert 2 <= len(reports) <= 4, [call.kwargs for call in reports]
+        assert [(call.args, call.kwargs) for call in mock_slog.info.call_args_list] == [
+            (("execution_loss_watcher_poll_answers_again",), {"run_id": str(run_id), "failed_polls": len(failed)})
+        ]
+        mock_slog.warning.assert_not_called()
+        # Neither the statement nor the driver's text, which can name the database's address.
+        logged = repr([call.kwargs for call in (*reports, *mock_slog.info.call_args_list)])
+        assert "SELECT" not in logged and "does not exist" not in logged
+
+    def test_a_fault_that_comes_back_after_an_answer_is_reported_as_a_new_one(
+        self,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+        real_loop: asyncio.AbstractEventLoop,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """An answered poll ends a fault for the log: one line says so, and the next fault is reported at its first poll."""
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_POLL_SECONDS", 0.001)
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_MAX_BACKOFF_SECONDS", 0.004)
+        # Far longer than the test: only an answered poll can make room for a second report.
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_FAULT_REPORT_SECONDS", 600.0)
+        run_id = uuid4()
+        shutdown_event = threading.Event()
+        polls = iter(["fault", "fault", "answer", "answer", "answer", "fault", "fault", "cancel"])
+
+        async def get_run(_requested: UUID) -> SimpleNamespace:
+            poll = next(polls)
+            if poll == "fault":
+                raise _store_fault_a_second_poll_may_not_mend()
+            return _run_record_stub(id=run_id, status="running", cancel_requested_at=datetime.now(UTC) if poll == "cancel" else None)
+
+        mock_session_service.get_run.side_effect = get_run
+
+        with patch("elspeth.web.execution.service.slog") as mock_slog:
+            self._watch(service, real_loop, shutdown_event, run_id)
+
+        assert shutdown_event.is_set()
+        assert next(polls, None) is None
+        first_of_a_fault = {"run_id": str(run_id), "exc_class": "ProgrammingError", "consecutive_failures": 1}
+        assert [(call.args, call.kwargs) for call in mock_slog.error.call_args_list] == [
+            (("execution_loss_watcher_poll_failed",), first_of_a_fault),
+            (("execution_loss_watcher_poll_failed",), first_of_a_fault),
+        ]
+        answered = {"run_id": str(run_id), "failed_polls": 2}
+        assert [(call.args, call.kwargs) for call in mock_slog.info.call_args_list] == [
+            (("execution_loss_watcher_poll_answers_again",), answered),
+            (("execution_loss_watcher_poll_answers_again",), answered),
+        ]
+
+    def test_a_close_ends_a_watcher_between_two_failing_polls_at_once(
+        self,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+        real_loop: asyncio.AbstractEventLoop,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A stopping server waits for no watcher's long interval: the close is seen within one healthy interval."""
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_POLL_SECONDS", 0.01)
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_MAX_BACKOFF_SECONDS", 60.0)
+        run_id = uuid4()
+        shutdown_event = threading.Event()
+        close_requested = asyncio.Event()
+        asked_at: list[float] = []
+        polls: list[float] = []
+
+        def ask_to_close() -> None:
+            asked_at.append(time.monotonic())
+            close_requested.set()
+
+        async def get_run(_requested: UUID) -> SimpleNamespace:
+            polls.append(time.monotonic())
+            if len(polls) == 9:
+                # Nine failures in a row: the next poll is 5.12 s away.
+                asyncio.get_running_loop().call_later(0.05, ask_to_close)
+            raise _store_fault_a_second_poll_may_not_mend()
+
+        mock_session_service.get_run.side_effect = get_run
+
+        with patch("elspeth.web.execution.service.slog"):
+            real_loop.run_until_complete(
+                asyncio.wait_for(
+                    service._signal_shutdown_on_operation_loss(
+                        _execute_lease(), shutdown_event, run_id=run_id, close_requested=close_requested
+                    ),
+                    timeout=60,
+                )
+            )
+        returned_at = time.monotonic()
+
+        assert len(polls) == 9
+        assert not shutdown_event.is_set(), "a close is no stop of the run"
+        assert returned_at - asked_at[0] <= 2.0, "the watcher waited out its long interval before it saw the close"
+
+    def test_a_close_that_comes_while_the_watcher_waits_is_followed_by_no_further_poll(
+        self,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+        real_loop: asyncio.AbstractEventLoop,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        run_id = uuid4()
+        shutdown_event = threading.Event()
+        close_requested = asyncio.Event()
+        polls: list[UUID] = []
+        real_wait_for = asyncio.wait_for
+
+        async def wait_during_which_the_close_comes(awaitable: Any, timeout: float | None) -> Any:
+            try:
+                return await real_wait_for(awaitable, timeout)
+            finally:
+                close_requested.set()
+
+        async def get_run(requested: UUID) -> SimpleNamespace:
+            polls.append(requested)
+            return _run_record_stub(id=run_id, status="running", cancel_requested_at=None)
+
+        mock_session_service.get_run.side_effect = get_run
+        monkeypatch.setattr(asyncio, "wait_for", wait_during_which_the_close_comes)
+
+        real_loop.run_until_complete(
+            service._signal_shutdown_on_operation_loss(_execute_lease(), shutdown_event, run_id=run_id, close_requested=close_requested)
+        )
+
+        assert polls == [], "the interval was over when the close had come: the watcher must not read the store once more"
+        assert not shutdown_event.is_set()
 
     def test_done_callback_logs_a_failed_loss_watcher_instead_of_discarding_it(
         self,

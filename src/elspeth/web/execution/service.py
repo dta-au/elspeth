@@ -318,6 +318,9 @@ _MAX_AUTHORITATIVE_PROOF_TEXT_CHARS = 1000
 _LOSS_WATCHER_POLL_SECONDS = 0.25
 _LOSS_WATCHER_MAX_BACKOFF_SECONDS = 5.0
 _LOSS_WATCHER_ESCALATE_AFTER_FAILURES = 5
+# A fault of the session store that lasts is reported at its first poll and
+# then no more often than this.
+_LOSS_WATCHER_FAULT_REPORT_SECONDS = 60.0
 # Poll failures classified by what the fault is, not by one class. Transient
 # means a later identical poll can succeed with no change to code or schema:
 # - ``OperationalError``: lock contention, a dropped connection, failover.
@@ -327,12 +330,14 @@ _LOSS_WATCHER_ESCALATE_AFTER_FAILURES = 5
 #   session engine is a bounded ``QueuePool`` (``postgres_engine_kwargs``), so
 #   contention raises this, and it is not an ``OperationalError``.
 # - ``DisconnectionError``: the pool detected a dead connection at checkout.
-# The watcher also retries any other ``DBAPIError`` whose
-# ``connection_invalidated`` flag SQLAlchemy's disconnect detection set. All
-# other database faults (``ProgrammingError``, ``IntegrityError``, an unflagged
-# ``DBAPIError``, ``PendingRollbackError``) are logged and re-raised. ``get_run``
-# opens a fresh ``engine.begin()`` per poll, so no failed transaction carries
-# over between polls and a ``PendingRollbackError`` there would be a code defect.
+# So is any other ``DBAPIError`` whose ``connection_invalidated`` flag
+# SQLAlchemy's disconnect detection set. Every other database fault
+# (``ProgrammingError``, ``IntegrityError``, an unflagged ``DBAPIError``,
+# ``PendingRollbackError``) is polled again as well, with the same intervals:
+# it is the store's fault and not the run's, and the watcher only looks. The
+# classes differ in how they are reported, since a second poll may not mend
+# the second kind. ``get_run`` opens a fresh ``engine.begin()`` per poll, so no
+# failed transaction carries over between polls.
 _LOSS_WATCHER_TRANSIENT_DB_ERRORS: tuple[type[SQLAlchemyError], ...] = (
     OperationalError,
     InterfaceError,
@@ -382,16 +387,27 @@ def _execution_pipeline_started(lease: SessionOperationLease) -> bool:
     return pipeline.running() or (pipeline.done() and not pipeline.cancelled())
 
 
-def _log_loss_watcher_poll_failed(exc: SQLAlchemyError, *, run_id: UUID) -> None:
-    """Log a non-transient loss-watcher poll failure before it propagates.
+def _log_loss_watcher_poll_failed(exc: SQLAlchemyError, *, run_id: UUID, consecutive_failures: int) -> None:
+    """Log a loss-watcher poll failure that a second poll may not mend.
 
-    Logged at once because the run may continue for a long time before
-    ``_on_pipeline_done`` observes the dead task. Class names only.
+    The caller reports the first one of a streak and then one a minute at
+    most. Class names only: the error's text carries the statement and can
+    name the database's address.
     """
     slog.error(
         "execution_loss_watcher_poll_failed",
         run_id=str(run_id),
         exc_class=type(exc).__name__,
+        consecutive_failures=consecutive_failures,
+    )
+
+
+def _log_loss_watcher_poll_answers_again(*, run_id: UUID, failed_polls: int) -> None:
+    """Log once that the watcher's read is answered again after a reported fault."""
+    slog.info(
+        "execution_loss_watcher_poll_answers_again",
+        run_id=str(run_id),
+        failed_polls=failed_polls,
     )
 
 
@@ -3994,8 +4010,15 @@ class ExecutionServiceImpl:
         run_id: UUID,
         close_requested: asyncio.Event | None = None,
     ) -> None:
-        """Bridge durable cancellation and loss of the exact web owner."""
+        """Bridge durable cancellation and loss of the exact web owner.
+
+        This watcher only looks. No fault of the session store ends it or
+        stops its run: the read is tried again, and the run's own statements
+        decide what that fault means for the run.
+        """
         consecutive_poll_failures = 0
+        waited = 0.0
+        fault_reported_at: float | None = None
         while True:
             if close_requested is not None and close_requested.is_set():
                 return
@@ -4005,11 +4028,18 @@ class ExecutionServiceImpl:
                 _LOSS_WATCHER_POLL_SECONDS * (2 ** min(consecutive_poll_failures, 16)),
                 _LOSS_WATCHER_MAX_BACKOFF_SECONDS,
             )
+            # A long interval is waited in steps of the healthy one: a close
+            # ends this watcher within one step, whatever its polls met.
+            step = min(_LOSS_WATCHER_POLL_SECONDS, poll_seconds - waited)
             try:
-                await asyncio.wait_for(session_operation_lease.wait_until_lost(), timeout=poll_seconds)
+                await asyncio.wait_for(session_operation_lease.wait_until_lost(), timeout=step)
             except TimeoutError:
                 if close_requested is not None and close_requested.is_set():
                     return
+                waited += step
+                if waited < poll_seconds:
+                    continue
+                waited = 0.0
                 try:
                     run = await self._session_service.get_run(run_id)
                 except WORKER_ADMISSION_REFUSED as exc:
@@ -4028,19 +4058,25 @@ class ExecutionServiceImpl:
                     consecutive_poll_failures += 1
                     _log_loss_watcher_poll_retry(exc, run_id=run_id, consecutive_failures=consecutive_poll_failures)
                     continue
-                except DBAPIError as exc:
-                    # Any other DBAPI error is transient only when SQLAlchemy's
-                    # disconnect detection invalidated the connection.
-                    if not exc.connection_invalidated:
-                        _log_loss_watcher_poll_failed(exc, run_id=run_id)
-                        raise
-                    consecutive_poll_failures += 1
-                    _log_loss_watcher_poll_retry(exc, run_id=run_id, consecutive_failures=consecutive_poll_failures)
-                    continue
                 except SQLAlchemyError as exc:
-                    # Non-transient database fault: retrying cannot fix it.
-                    _log_loss_watcher_poll_failed(exc, run_id=run_id)
-                    raise
+                    # Any other fault of the session store. It is the store's
+                    # and not this run's, so it neither ends this watcher nor
+                    # stops the run. The lease's loss is still seen in every
+                    # step, and a stored cancel with the first read that is
+                    # answered again.
+                    consecutive_poll_failures += 1
+                    if isinstance(exc, DBAPIError) and exc.connection_invalidated:
+                        # SQLAlchemy's disconnect detection flagged it: transient.
+                        _log_loss_watcher_poll_retry(exc, run_id=run_id, consecutive_failures=consecutive_poll_failures)
+                        continue
+                    reported_now = time.monotonic()
+                    if fault_reported_at is None or reported_now - fault_reported_at >= _LOSS_WATCHER_FAULT_REPORT_SECONDS:
+                        fault_reported_at = reported_now
+                        _log_loss_watcher_poll_failed(exc, run_id=run_id, consecutive_failures=consecutive_poll_failures)
+                    continue
+                if fault_reported_at is not None:
+                    fault_reported_at = None
+                    _log_loss_watcher_poll_answers_again(run_id=run_id, failed_polls=consecutive_poll_failures)
                 consecutive_poll_failures = 0
                 if run.cancel_requested_at is None:
                     continue
