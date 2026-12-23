@@ -539,6 +539,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- The LLM gateway guide's derived image installs an adapter with a pinned `uv`
+  that the finished image does not keep.
 - The JSON source's Composer hint names `snapshot_for_resume` as what lets a
   failed run resume unread rows, for JSON and JSONL alike.
 - The Composer MCP server has about a second less to do when it exits, so a slow or busy machine no longer reaches the
