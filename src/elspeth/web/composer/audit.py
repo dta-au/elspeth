@@ -76,7 +76,7 @@ from elspeth.contracts.composer_planner_audit import ComposerPlannerAttempt, Com
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.literal_values import literal_values
 from elspeth.web.composer.authority_hashing import canonical_json_and_hash, project_composer_authority_payload
-from elspeth.web.composer.call_arguments import CustodySafeArguments, DispatchArguments, UndecodedCallText
+from elspeth.web.composer.call_arguments import CustodySafeArguments, DispatchArguments, UndecodedCallText, sent_field_count
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.tool_admission import AdmissionCapture
 from elspeth.web.composer.visible_tool_event import VisibleToolEvent
@@ -750,7 +750,7 @@ class DispatchAudit:
     ``strict_sent`` and ``wire_conformant`` are the wire facts the caller
     knew before dispatch (see :class:`ComposerToolInvocation`); every
     finalizer copies them onto the invocation. ``None`` means unknown or not
-    applicable.
+    applicable. ``sent_field_count`` is copied by :func:`finish_arg_error` only.
     """
 
     tool_call_id: str
@@ -766,6 +766,7 @@ class DispatchAudit:
     strict_sent: bool | None = None
     wire_conformant: bool | None = None
     admission: AdmissionCapture | None = None
+    sent_field_count: int | None = None
 
     @property
     def operation(self) -> AdmittedOperation | None:
@@ -826,6 +827,7 @@ def begin_dispatch(
         admission=admission,
         strict_sent=strict_sent,
         wire_conformant=wire_conformant,
+        sent_field_count=sent_field_count(arguments),
     )
 
 
@@ -882,6 +884,7 @@ def begin_dispatch_or_arg_error(
                 actor=actor,
                 strict_sent=strict_sent,
                 wire_conformant=wire_conformant,
+                sent_field_count=sent_field_count(arguments),
             ),
             exc,
         )
@@ -1099,6 +1102,7 @@ def finish_arg_error(
         strict_sent=audit.strict_sent,
         wire_conformant=audit.wire_conformant,
         error_category=error_category,
+        sent_field_count=audit.sent_field_count,
     )
 
 

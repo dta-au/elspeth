@@ -32,6 +32,7 @@ from elspeth.web.composer.call_arguments import (
     RefusedCallArguments,
     StoredCallArguments,
     TurnCallArguments,
+    sent_field_count,
 )
 from elspeth.web.composer.discovery_cache import serialize_tool_result
 from elspeth.web.composer.graph_recovery import qualify_editable_checkpoint
@@ -316,7 +317,7 @@ async def persist_turn_audit(
         if tool_outcome.error_category is ToolArgumentErrorCategory.TOOL_NOT_OFFERED:
             persisted_arguments = RefusedCallArguments()
         elif is_arg_error:
-            persisted_arguments = arg_error_arguments(error_class=tool_outcome.error_class, field_count=len(decoded_args))
+            persisted_arguments = arg_error_arguments(error_class=tool_outcome.error_class, field_count=sent_field_count(turn_arguments))
         elif tc.function.name in MANIFEST:
             try:
                 persisted_arguments = RedactedToolArguments.of_call(

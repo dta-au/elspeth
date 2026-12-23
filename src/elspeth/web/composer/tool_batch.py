@@ -659,6 +659,26 @@ class _BatchAssistant:
         return active
 
 
+def _undispatched_field_count(tool_name: str, text: str, sent_dialect: ToolContractDialect | None) -> int | None:
+    """Count the fields of a call that is refused before its arguments are decoded.
+
+    ``sent_dialect`` is ``None`` for a tool that was not in the sent list and
+    so has no wire wrapper.
+    """
+    try:
+        decoded = bounded_json_loads(text, label="composer tool-call arguments")
+    except (TypeError, ValueError):
+        return None
+    if type(decoded) is not dict:
+        return None
+    if sent_dialect is not None:
+        try:
+            return len(decode_wire_arguments(tool_name, sent_dialect, decoded).semantic)
+        except ToolArgumentError:
+            return len(decoded)
+    return len(decoded)
+
+
 def _replace_llm_tool_call_arguments(
     llm_messages: list[ComposerMessage],
     *,
@@ -1313,10 +1333,14 @@ async def run_tool_batch(
                 category=category,
             )
             payload = argument_refusal_body(code=rejection.code, error=detail)
+            sent_fields = _undispatched_field_count(
+                tool_name, tool_call.function.arguments, ctx.tool_contract_dialect if tool_was_sent else None
+            )
+            decoded_args_by_call_id[tool_call.id] = InvalidCallArguments(error_class=type(rejection).__name__, sent_field_count=sent_fields)
             audit = begin_dispatch(
                 tool_call.id,
                 tool_name,
-                UndecodedCallText(tool_call.function.arguments),
+                UndecodedCallText(tool_call.function.arguments, sent_field_count=sent_fields),
                 version_before=state.version,
                 actor=actor,
                 strict_sent=call_wire_facts.strict_sent,
@@ -1530,7 +1554,9 @@ async def run_tool_batch(
                     turn_has_discovery = True
                 else:
                     turn_has_mutation = True
-                refused_envelope = InvalidCallArguments(error_class=type(envelope_rejection).__name__)
+                refused_envelope = InvalidCallArguments(
+                    error_class=type(envelope_rejection).__name__, sent_field_count=len(decoded_arguments)
+                )
                 decoded_args_by_call_id[tool_call.id] = refused_envelope
                 active = _replace_llm_tool_call_arguments(
                     llm_messages,

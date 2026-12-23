@@ -175,11 +175,15 @@ class InvalidCallArguments:
     """Refused arguments: the class of the refusal and, where it is recorded, a number of fields.
 
     Keyword-only, because the census of recorded error classes finds its
-    producers by the name ``error_class``.
+    producers by the name ``error_class``. ``sent_field_count`` counts the
+    fields of the refused object. It is not written, because this form also
+    stands in the transcript and in the audit row, where two equal refusals
+    must stay equal.
     """
 
     error_class: str | None
     field_count: int | None = None
+    sent_field_count: int | None = None
 
     def to_wire(self) -> InvalidArgumentsWire:
         wire: InvalidArgumentsWire = {
@@ -198,10 +202,12 @@ class UndecodedCallText:
 
     It can be valid JSON: a refusal of the whole batch comes before decoding.
     The recorded text is bounded, so that a very long reply cannot make a
-    very large audit row.
+    very large audit row. ``sent_field_count`` counts the fields of the
+    object it holds, where the refusing step looked; it is not written.
     """
 
     text: str = field(repr=False)
+    sent_field_count: int | None = None
 
     def to_wire(self) -> UndecodedTextWire:
         return {"_unparseable_arguments": self.text[:_UNDECODED_TEXT_LIMIT], "_truncated": len(self.text) > _UNDECODED_TEXT_LIMIT}
@@ -254,3 +260,21 @@ type TranscriptArguments = TurnCallArguments | RedactedToolArguments
 
 type StoredCallArguments = RedactedToolArguments | RefusedCallArguments | InvalidCallArguments | UnknownToolArguments
 """What is stored with a chat message or a tool invocation."""
+
+
+def sent_field_count(arguments: DispatchArguments | RawCallText) -> int | None:
+    """Count the tool's own top-level fields that the model sent.
+
+    The wire wrapper is not counted, except where the wrapper itself was
+    refused: then the object counts as it was sent. ``None`` means that no
+    object was decoded.
+    """
+    match arguments:
+        case CustodySafeArguments():
+            return len(arguments.value)
+        case RefusedWireArguments():
+            return arguments.field_count
+        case InvalidCallArguments() | UndecodedCallText():
+            return arguments.sent_field_count
+        case RefusedCallArguments() | NonObjectCallArguments() | RawCallText():
+            return None

@@ -18,12 +18,13 @@ from typing import Any
 import pytest
 
 import elspeth
-from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
+from elspeth.contracts.composer_audit import ComposerToolInvocation, ToolArgumentErrorCategory
 from elspeth.contracts.composer_messages import AssistantMessage, ComposerMessage, ToolCallRecord
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_freeze
 from elspeth.web.composer._compose_loop_carriers import _AdmittedAssistantMessage, _AdmittedToolCall, _AdmittedToolFunction, _ToolOutcome
-from elspeth.web.composer.audit import begin_dispatch_or_arg_error
+from elspeth.web.composer.audit import begin_dispatch, begin_dispatch_or_arg_error, finish_arg_error
+from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.call_arguments import (
     CustodySafeArguments,
     DispatchArguments,
@@ -38,7 +39,7 @@ from elspeth.web.composer.call_arguments import (
     UndecodedCallText,
 )
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
-from elspeth.web.composer.tool_batch import _BatchAssistant, _replace_llm_tool_call_arguments
+from elspeth.web.composer.tool_batch import _BatchAssistant, _replace_llm_tool_call_arguments, _undispatched_field_count
 from elspeth.web.composer.tools.wire_projection import ToolContractDialect
 from elspeth.web.composer.turn_audit import persist_turn_audit
 
@@ -258,13 +259,90 @@ def test_stored_text_of_a_call_with_kept_arguments(
 
 
 @pytest.mark.parametrize(
-    ("raw", "error_class", "todays_count"),
-    [("{", "JSONDecodeError", 2), ("[1]", "ToolArgumentError", 1), ('{"a": 1}', "ToolArgumentError", 2)],
+    ("raw", "error_class"),
+    [("{", "JSONDecodeError"), ("[1]", "ToolArgumentError"), ('{"a": 1}', "ToolArgumentError")],
 )
-def test_field_count_without_kept_arguments_counts_our_own_record(raw: str, error_class: str, todays_count: int) -> None:
-    """An open fault, not a contract: the number is that of our record's fields, not of the model's."""
+def test_a_call_without_kept_arguments_stores_no_field_count(raw: str, error_class: str) -> None:
     stored = _stored_arguments("set_metadata", raw, {}, error_class, ToolArgumentErrorCategory.SCHEMA_BOUND, crash=False)
-    assert json.loads(stored)["field_count"] == todays_count
+    assert json.loads(stored) == {"_redaction_status": "invalid_tool_arguments", "error_class": error_class}
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "arguments", "expected"),
+    [
+        ("set_metadata", CustodySafeArguments.of_call("set_metadata", {"patch": {"name": "a", "description": "b"}}), 1),
+        ("list_sources", CustodySafeArguments.of_call("list_sources", {}), 0),
+        ("set_pipeline", CustodySafeArguments.of_call("set_pipeline", _PIPELINE), len(_PIPELINE)),
+        # A model can send the keys of our own form; they are its fields then.
+        ("set_metadata", CustodySafeArguments.of_call("set_metadata", {"_redaction_status": "invalid_tool_arguments"}), 1),
+        ("set_pipeline", InvalidCallArguments(error_class="ToolArgumentError", sent_field_count=3), 3),
+        ("set_pipeline", InvalidCallArguments(error_class="ToolArgumentError", sent_field_count=0), 0),
+        ("set_metadata", InvalidCallArguments(error_class="JsonBoundaryError"), None),
+    ],
+)
+def test_both_stored_forms_count_what_the_model_sent(tool_name: str, arguments: TurnCallArguments, expected: int | None) -> None:
+    invocation = _arg_error_invocation(tool_name, arguments)
+    _content, envelope = redacted_tool_invocation_content_and_envelope(invocation)
+    in_audit = json.loads(envelope["invocation"]["arguments_canonical"])
+    in_turn = json.loads(
+        _stored_arguments(tool_name, "{}", {"call": arguments}, "ToolArgumentError", ToolArgumentErrorCategory.SCHEMA_BOUND, crash=False)
+    )
+    assert in_audit == in_turn
+    assert ("field_count" in in_turn, in_turn.get("field_count")) == (expected is not None, expected)
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [
+        (UndecodedCallText("{bad"), None),
+        (UndecodedCallText('{"a": 1}', sent_field_count=1), 1),
+        (NonObjectCallArguments([]), None),
+        (RefusedWireArguments(2), 2),
+    ],
+)
+def test_the_audit_row_of_a_call_without_arguments_counts_what_was_sent(arguments: DispatchArguments, expected: int | None) -> None:
+    _content, envelope = redacted_tool_invocation_content_and_envelope(_arg_error_invocation("set_metadata", arguments))
+    stored = json.loads(envelope["invocation"]["arguments_canonical"])
+    assert ("field_count" in stored, stored.get("field_count")) == (expected is not None, expected)
+    assert "sent_field_count" not in envelope["invocation"]
+
+
+def test_the_count_does_not_change_the_recorded_form() -> None:
+    """The transcript replays this form, and its hash tells whether two refusals are the same."""
+    plain = begin_dispatch("call", "set_pipeline", InvalidCallArguments(error_class="ToolArgumentError"), version_before=0, actor="test")
+    counted = begin_dispatch(
+        "call", "set_pipeline", InvalidCallArguments(error_class="ToolArgumentError", sent_field_count=4), version_before=0, actor="test"
+    )
+    assert (counted.arguments_canonical, counted.retry_hash) == (plain.arguments_canonical, plain.retry_hash)
+    assert (plain.sent_field_count, counted.sent_field_count) == (None, 4)
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "text", "dialect", "expected"),
+    [
+        ("set_metadata", '{"patch": {"name": "a"}}', ToolContractDialect.OPENAI_STRICT, 1),
+        ("set_pipeline", '{"pipeline": {"source": {}, "nodes": [], "edges": []}}', ToolContractDialect.OPENAI_STRICT, 3),
+        ("set_pipeline", '{"pipeline": {}, "extra": 1}', ToolContractDialect.OPENAI_STRICT, 2),
+        ("list_sources", '{"_elspeth_no_arguments": true}', ToolContractDialect.OPENAI_STRICT, 0),
+        ("set_pipeline", '{"source": {}, "nodes": []}', None, 2),
+        ("set_metadata", "[1, 2]", ToolContractDialect.OPENAI_STRICT, None),
+        ("set_metadata", "{", None, None),
+    ],
+)
+def test_a_call_refused_with_its_batch_is_counted_without_its_wrapper(
+    tool_name: str, text: str, dialect: ToolContractDialect | None, expected: int | None
+) -> None:
+    assert _undispatched_field_count(tool_name, text, dialect) == expected
+
+
+def _arg_error_invocation(tool_name: str, arguments: DispatchArguments) -> ComposerToolInvocation:
+    return finish_arg_error(
+        begin_dispatch("call", tool_name, arguments, version_before=0, actor="test"),
+        error_class="ToolArgumentError",
+        error_category=ToolArgumentErrorCategory.SCHEMA_BOUND,
+        error_message="message",
+        error_payload={"error": "message"},
+    )
 
 
 def test_stored_pipeline_keeps_the_custody_marker() -> None:

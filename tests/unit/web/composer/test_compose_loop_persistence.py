@@ -2508,11 +2508,10 @@ async def test_current_loop_non_object_arg_error_matches_durable_projection_and_
     )
 
     # S0: the non-object gate records the ToolArgumentError it builds (was
-    # the hand label "TypeError").
+    # the hand label "TypeError"). A list has no fields to count.
     expected_arguments = {
         "_redaction_status": "invalid_tool_arguments",
         "error_class": "ToolArgumentError",
-        "field_count": 1,
     }
     expected_canonical = canonical_json(expected_arguments)
     assert len(result.persisted_assistant_tool_calls) == 1

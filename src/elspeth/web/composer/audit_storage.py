@@ -308,7 +308,7 @@ def _redacted_arguments(
     if invocation.error_category is ToolArgumentErrorCategory.TOOL_NOT_OFFERED:
         return RefusedCallArguments()
     if invocation.status == ComposerToolStatus.ARG_ERROR:
-        return arg_error_arguments(error_class=invocation.error_class, field_count=len(recorded.value))
+        return arg_error_arguments(error_class=invocation.error_class, field_count=invocation.sent_field_count)
     if invocation.tool_name not in MANIFEST:
         return unknown_tool_arguments_redaction(telemetry=telemetry)
     arguments = recorded.to_wire()

@@ -33,6 +33,7 @@ from elspeth.contracts.composer_messages import AssistantMessage, ComposerMessag
 from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence
 from elspeth.web.composer._compose_loop_carriers import _AdmittedLLMCompletion
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointOwner
+from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.call_arguments import CustodySafeArguments, InvalidCallArguments, TranscriptArguments
 from elspeth.web.composer.protocol import ComposerPluginCrashError, ToolArgumentError
 from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
@@ -267,6 +268,28 @@ class TestWireFactParity:
         # A name the request did not offer is refused as an argument error too.
         expected_status = ComposerToolStatus.SUCCESS if call_id == "call_success" else ComposerToolStatus.ARG_ERROR
         assert invocation.status is expected_status
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("tool_name", "raw", "expected"),
+        [
+            ("set_pipeline", json.dumps({"x": 1, "y": 2, "z": 3}), 3),
+            ("set_pipeline", json.dumps({"pipeline": {"not_a_field": 1, "nodes": []}}), 2),
+            ("list_sources", json.dumps({}), 0),
+            ("set_metadata", json.dumps([1]), None),
+            ("set_metadata", "{not json", None),
+        ],
+        ids=["refused-wrapper", "refused-inside-wrapper", "empty-object", "non-object", "undecodable"],
+    )
+    async def test_invocation_and_p4_row_count_the_fields_the_model_sent(self, tool_name: str, raw: str, expected: int | None) -> None:
+        service, session_id, result = await _Turn(_STRICT, ("call_refused", tool_name, raw)).run()
+
+        _content, envelope = redacted_tool_invocation_content_and_envelope(_invocation(result, "call_refused"))
+        entry = _persisted_assistant_entries(service, session_id)["call_refused"]
+        for stored in (envelope["invocation"]["arguments_canonical"], entry["function"]["arguments"]):
+            arguments = json.loads(stored)
+            assert arguments["_redaction_status"] == "invalid_tool_arguments"
+            assert ("field_count" in arguments, arguments.get("field_count")) == (expected is not None, expected)
 
     @pytest.mark.asyncio
     async def test_envelope_rejection_keeps_todays_record(self) -> None:

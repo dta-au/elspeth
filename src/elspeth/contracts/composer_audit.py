@@ -425,6 +425,12 @@ class ComposerToolInvocation:
         separates the staged call from the executed one. Omitted from
         :meth:`to_dict` when absent.
 
+    ``sent_field_count``
+        On ``ARG_ERROR``: how many of the tool's own top-level fields the
+        model sent, or ``None`` when no object was decoded. The recorded
+        arguments of a refused call can be a placeholder, so they cannot be
+        counted instead. Never part of :meth:`to_dict`.
+
     Immutability and the cross-field check
     --------------------------------------
     Public fields are scalars, ``StrEnum``, or ``datetime``; the optional
@@ -464,9 +470,15 @@ class ComposerToolInvocation:
     private_failure: PrivateFailureFacts | None = field(default=None, repr=False)
     admission: AdmittedOperation | None = None
     staged_proposal_id: str | None = None
+    sent_field_count: int | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         require_staged_proposal(self.staged_proposal_id, self.status)
+        if self.sent_field_count is not None:
+            if type(self.sent_field_count) is not int or self.sent_field_count < 0:
+                raise TypeError("ComposerToolInvocation.sent_field_count must be a count or None")
+            if self.status is not ComposerToolStatus.ARG_ERROR:
+                raise ValueError(f"ComposerToolInvocation with status {self.status.value} must not carry a sent_field_count")
         if self.admission is not None:
             if type(self.admission) is not AdmittedOperation:
                 raise TypeError("invocation admission must be an owned operation")
@@ -512,6 +524,7 @@ class ComposerToolInvocation:
         """
         raw = asdict(self)
         del raw["private_authoring"]
+        del raw["sent_field_count"]
         del raw["private_failure"]
         del raw["admission"]
         raw["status"] = self.status.value

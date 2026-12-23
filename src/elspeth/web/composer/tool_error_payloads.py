@@ -31,8 +31,12 @@ class UnknownToolResponseProjection(TypedDict):
     data: UnknownToolErrorData
 
 
-def arg_error_arguments(*, error_class: str | None, field_count: int) -> InvalidCallArguments:
-    """Return the value-free arguments of an ARG_ERROR invocation."""
+def arg_error_arguments(*, error_class: str | None, field_count: int | None) -> InvalidCallArguments:
+    """Return the value-free arguments of an ARG_ERROR invocation.
+
+    ``field_count`` is the number of the tool's own fields that the model
+    sent; ``None``, where no object was decoded, leaves the key out.
+    """
     return InvalidCallArguments(error_class=safe_arg_error_class(error_class), field_count=field_count)
 
 
