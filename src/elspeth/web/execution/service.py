@@ -6085,9 +6085,10 @@ class ExecutionServiceImpl:
     ) -> None:
         """Charge the run's LLM calls to the run owner's token ledger under the run's EXECUTE authority (R14).
 
-        One bridged call finds the calls that are not settled yet, and one more
-        charges each page of them, so the wait of a single bridged call and the
-        time the session lock is held do not grow with the size of the run.
+        One bridged call finds the calls that are not settled yet: one read of
+        the run's ledger rows, whose time grows slowly and evenly with the
+        number of calls. One more bridged call charges each page, so the time a
+        page waits and holds the session lock does not grow with the run.
         """
         if landscape_db is None:
             return

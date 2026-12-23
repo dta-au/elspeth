@@ -18,6 +18,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from time import monotonic, sleep
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, cast, final
 from uuid import UUID
 
@@ -121,7 +122,7 @@ from elspeth.web.coordination.contracts import (
     SessionOperationKind,
 )
 from elspeth.web.coordination.database_clock import database_now
-from elspeth.web.coordination.lifecycle import SessionOperationLease
+from elspeth.web.coordination.lifecycle import _RENEWAL_MAX_CONSECUTIVE_TRANSIENT_FAILURES, SessionOperationLease
 from elspeth.web.coordination.quota_authority import (
     RUN_TOKEN_USAGE_PAGE,
     ProviderAttempt,
@@ -505,6 +506,11 @@ _SESSION_WRITE_LOCK_HELD: ContextVar[frozenset[tuple[int, str]]] = ContextVar(
     "_SESSION_WRITE_LOCK_HELD",
     default=frozenset(),
 )
+
+# Pause before the lease renewal after a charged page of a run's calls is tried
+# again. Shorter than the background renewal's interval, because the caller waits.
+_USAGE_PAGE_RENEWAL_PAUSE_SECONDS = 1.0
+
 _PIPELINE_METER = metrics.get_meter(__name__)
 _PIPELINE_PLANNER_COUNTER = _PIPELINE_METER.create_counter("composer.pipeline_proposal.created_total")
 _PIPELINE_CUSTODY_COUNTER = _PIPELINE_METER.create_counter("composer.pipeline_proposal.custody_total")
@@ -8041,8 +8047,10 @@ class SessionServiceImpl:
         A run's calls come in pages of at most ``RUN_TOKEN_USAGE_PAGE``. After
         each page the lease is renewed here, once the page has given the
         session lock back: the background renewal waits on that same lock and
-        must not have to win it between two pages. A lease that is really lost
-        raises ``SessionOperationFenceLost`` and ends the caller's loop.
+        must not have to win it between two pages. A passing database error in
+        that renewal is tried again while the lease can still hold. A lease that
+        is really lost raises ``SessionOperationFenceLost`` and ends the
+        caller's loop.
         """
         if type(session_operation_context) is not SessionOperationContext:
             raise TypeError("session_operation_context must be an exact SessionOperationContext")
@@ -8056,6 +8064,7 @@ class SessionServiceImpl:
         sid = session_operation_context.fence.session_id
 
         def _sync() -> tuple[str, ...]:
+            started_at = monotonic()
             with self._session_process_locked_begin(sid) as conn, self._session_write_lock(conn, sid):
                 if run_id is None:
                     self._require_session_operation_context_on_connection(
@@ -8076,10 +8085,45 @@ class SessionServiceImpl:
                     recorded_at=database_now(conn),
                 )
             if source == "run":
-                self._session_operation_authority.renew(session_operation_context, lease_seconds=self._session_operation_lease_seconds)
+                self._renew_after_usage_page(session_operation_context, started_at=started_at)
             return recorded
 
         return cast("tuple[str, ...]", await self._run_sync(_sync))
+
+    def _renew_after_usage_page(self, context: SessionOperationContext, *, started_at: float) -> None:
+        """Renew a run's lease after one charged page, as patiently as its background renewal.
+
+        The page is committed, so an ``OperationalError`` here says nothing
+        against the run: the renewal is tried again, as often in a row as the
+        background renewal allows and only while a lease that was live at
+        ``started_at`` can still be. The database decides each attempt; an
+        expired or taken lease raises ``SessionOperationFenceLost`` at once.
+        """
+        failures = 0
+        while True:
+            try:
+                self._session_operation_authority.renew(context, lease_seconds=self._session_operation_lease_seconds)
+                return
+            except OperationalError as error:
+                failures += 1
+                elapsed = monotonic() - started_at
+                if (
+                    failures >= _RENEWAL_MAX_CONSECUTIVE_TRANSIENT_FAILURES
+                    or elapsed + _USAGE_PAGE_RENEWAL_PAUSE_SECONDS >= self._session_operation_lease_seconds
+                ):
+                    raise
+                # exc_info is omitted: SQLAlchemy cause chains carry the database URL.
+                self._log.warning(
+                    "session_operation.renewal_retrying",
+                    session_id=context.fence.session_id,
+                    operation_id=context.fence.operation_id,
+                    operation_epoch=context.fence.operation_epoch,
+                    operation_kind=context.operation_kind.value,
+                    exc_class=type(error).__name__,
+                    consecutive_failures=failures,
+                    seconds_since_page_start=round(elapsed, 3),
+                )
+            sleep(_USAGE_PAGE_RENEWAL_PAUSE_SECONDS)
 
     async def begin_provider_attempt(
         self,

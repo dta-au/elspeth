@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager, suppress
+from copy import copy
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -20,7 +21,8 @@ from uuid import UUID
 
 import pytest
 import structlog
-from sqlalchemy import Engine, event, func, select, update
+from sqlalchemy import Engine, event, func, insert, select, update
+from sqlalchemy.exc import OperationalError
 
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.errors import AuditIntegrityError
@@ -149,12 +151,8 @@ async def _acquire(sessions: SessionServiceImpl, session_id: UUID, kind: Session
     )
 
 
-@asynccontextmanager
-async def _open_run(tmp_path: Path) -> AsyncIterator[_Run]:
-    engine, sessions = _start_server(tmp_path)
-    with engine.begin() as connection:
-        ensure_test_identity(connection, identity_id="alice")
-        grant_test_pipeline_user(connection, identity_id="alice")
+async def _start_run(sessions: SessionServiceImpl) -> tuple[SessionOperationLease, UUID]:
+    """A run in a session of its own, under a live EXECUTE lease."""
     session = await sessions.create_session(user_id="alice", title="run close", auth_provider_type="local")
     async with await _acquire(sessions, session.id, SessionOperationKind.COMPOSE) as compose:
         state = await sessions.save_composition_state(
@@ -162,8 +160,18 @@ async def _open_run(tmp_path: Path) -> AsyncIterator[_Run]:
         )
     lease = await _acquire(sessions, session.id, SessionOperationKind.EXECUTE)
     run = await sessions.create_run(session.id, state.id, session_operation_context=lease.context)
+    return lease, run.id
+
+
+@asynccontextmanager
+async def _open_run(tmp_path: Path) -> AsyncIterator[_Run]:
+    engine, sessions = _start_server(tmp_path)
+    with engine.begin() as connection:
+        ensure_test_identity(connection, identity_id="alice")
+        grant_test_pipeline_user(connection, identity_id="alice")
+    lease, run_id = await _start_run(sessions)
     try:
-        yield _Run(engine, sessions, lease, run.id, tmp_path / "blobs")
+        yield _Run(engine, sessions, lease, run_id, tmp_path / "blobs")
     finally:
         with suppress(SessionOperationFenceLost):  # Some tests take the lease away on purpose.
             await lease.close()
@@ -359,3 +367,143 @@ async def test_a_recorded_call_that_the_run_does_not_have_is_refused(tmp_path: P
         with pytest.raises(AuditIntegrityError, match=message):
             await run.bring_up_to_date(driver, listed)
         assert run.charged() == [0, 1, 2]
+
+
+@pytest.mark.asyncio
+async def test_the_calls_of_another_run_in_the_session_are_not_read(tmp_path: Path, driver: str) -> None:
+    async with _open_run(tmp_path) as run:
+        entries = await run_sync_in_worker(run.calls, 5, settled=True)
+        with run.engine.begin() as connection:
+            row = connection.execute(select(token_usage_ledger_table).limit(1)).mappings().one()
+            connection.execute(
+                insert(token_usage_ledger_table).values({**row, "entry_id": "an-earlier-run", "run_id": "earlier", "prompt_tokens": 1000})
+            )
+        await run.bring_up_to_date(driver, entries)
+        assert run.charged() == [0, 1, 2, 3, 4, 1000]
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_is_listed_twice_is_refused(tmp_path: Path, driver: str) -> None:
+    async with _open_run(tmp_path) as run:
+        entries = await run_sync_in_worker(run.calls, 3, settled=False)
+        with pytest.raises(AuditIntegrityError, match="repeats a call_id"):
+            await run.bring_up_to_date(driver, (*entries, entries[0]))
+        assert run.charged() == []
+
+
+@pytest.mark.asyncio
+async def test_a_charged_call_whose_attempt_is_still_pending_is_refused(tmp_path: Path, driver: str) -> None:
+    async with _open_run(tmp_path) as run:
+        entries = await run_sync_in_worker(run.calls, 3, settled=True)
+        with run.engine.begin() as connection:
+            connection.execute(
+                update(quota_provider_attempts_table)
+                .where(quota_provider_attempts_table.c.attempt_id == entries[1].call_id)
+                .values(settled_at=None, ledger_entry_id=None)
+            )
+        with pytest.raises(AuditIntegrityError, match="settlement contradicts"):
+            await run.bring_up_to_date(driver, entries)
+        assert run.pending() == 1
+
+
+async def _check(run: _Run, lease: SessionOperationLease, run_id: UUID, entries: tuple[TokenUsageEntry, ...]) -> None:
+    await run.sessions.unsettled_run_token_usage(session_operation_context=lease.context, run_id=run_id, entries=entries)
+
+
+async def _charge(run: _Run, lease: SessionOperationLease, run_id: UUID, entries: tuple[TokenUsageEntry, ...]) -> None:
+    await run.sessions.record_token_usage(session_operation_context=lease.context, source="run", run_id=run_id, entries=entries)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("step", [_check, _charge])
+async def test_a_run_of_another_session_is_refused(tmp_path: Path, step: Callable[..., Coroutine[Any, Any, None]]) -> None:
+    async with _open_run(tmp_path) as run:
+        entries = await run_sync_in_worker(run.calls, 3, settled=False)
+        other_lease, other_run_id = await _start_run(run.sessions)
+        async with other_lease:
+            with pytest.raises(AuditIntegrityError, match="outside the operation's session"):
+                await step(run, run.lease, other_run_id, entries)
+        assert run.charged() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("step", [_check, _charge])
+async def test_a_server_that_lost_the_run_is_refused(tmp_path: Path, step: Callable[..., Coroutine[Any, Any, None]]) -> None:
+    async with _open_run(tmp_path) as stopped:
+        entries = await run_sync_in_worker(stopped.calls, 3, settled=False)
+        async with _next_server(tmp_path, stopped):
+            with pytest.raises(SessionOperationFenceLost):
+                await step(stopped, stopped.lease, stopped.run_id, entries)
+        assert stopped.charged() == []
+
+
+def _fail_renewals(run: _Run, monkeypatch: pytest.MonkeyPatch, *, failing: int, seconds: float = 0.0) -> list[int]:
+    """Let the first ``failing`` page renewals meet a passing database error, each after ``seconds``."""
+    authority = copy(run.sessions.session_operation_authority)  # The background renewal keeps the original.
+    real_renew = authority.renew
+    attempts: list[int] = []
+    elapsed = 0.0
+
+    def renew(context, *, lease_seconds):
+        nonlocal elapsed
+        attempts.append(len(attempts) + 1)
+        if len(attempts) <= failing:
+            elapsed += seconds
+            raise OperationalError("UPDATE", {}, Exception("database is locked"))
+        return real_renew(context, lease_seconds=lease_seconds)
+
+    monkeypatch.setattr(authority, "renew", renew)
+    monkeypatch.setattr(run.sessions, "_session_operation_authority", authority)
+    monkeypatch.setattr(sessions_module, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(sessions_module, "sleep", lambda _seconds: None)
+    return attempts
+
+
+@pytest.mark.asyncio
+async def test_a_passing_database_error_in_a_page_renewal_does_not_end_the_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, driver: str
+) -> None:
+    """The page is charged and the lease is healthy, so nothing is wrong with the run."""
+    async with _open_run(tmp_path) as run:
+        entries = await run_sync_in_worker(run.calls, 150, settled=False)
+        attempts = _fail_renewals(run, monkeypatch, failing=4)
+        await run.bring_up_to_date(driver, entries)
+        assert len(attempts) == 6  # Four errors and a success after the first page, one success after the second.
+        await run_sync_in_worker(run.lease.guard_external_effect)
+        assert run.charged() == list(range(150))
+        assert run.pending() == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("seconds", "tried"), [(0.0, 5), (16.0, 2)])
+async def test_a_page_renewal_that_keeps_failing_ends_the_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, driver: str, seconds: float, tried: int
+) -> None:
+    """Five errors in a row are the limit, and no attempt starts when the 30 s lease can no longer hold."""
+    async with _open_run(tmp_path) as run:
+        entries = await run_sync_in_worker(run.calls, 150, settled=False)
+        attempts = _fail_renewals(run, monkeypatch, failing=100, seconds=seconds)
+        with pytest.raises(OperationalError, match="database is locked"):
+            await run.bring_up_to_date(driver, entries)
+        assert len(attempts) == tried
+        assert len(run.charged()) == 100
+
+
+@pytest.mark.asyncio
+async def test_a_lease_that_ends_during_a_passing_error_is_not_renewed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, driver: str
+) -> None:
+    async with _open_run(tmp_path) as run:
+        entries = await run_sync_in_worker(run.calls, 150, settled=False)
+        attempts = _fail_renewals(run, monkeypatch, failing=1)
+
+        def expire(_seconds: float) -> None:
+            with run.engine.begin() as connection:
+                connection.execute(update(session_operation_fences_table).values(lease_expires_at=STARTED))
+
+        monkeypatch.setattr(sessions_module, "sleep", expire)
+        with pytest.raises(SessionOperationFenceLost) as lost:
+            await run.bring_up_to_date(driver, entries)
+        assert lost.value.reason is FenceLossReason.LEASE_EXPIRED
+        assert len(attempts) == 2
+        assert len(run.charged()) == 100

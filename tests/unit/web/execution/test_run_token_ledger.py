@@ -15,6 +15,7 @@ from sqlalchemy import event
 from elspeth.contracts import CallStatus, CallType, NodeType
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.schema import SchemaConfig
+from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import calls_table
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.coordination.quota_authority import TokenUsageEntry
@@ -177,6 +178,51 @@ def test_every_terminal_run_path_charges_the_run_token_ledger() -> None:
     assert (charges("_run_pipeline"), charges("_persist_failed_run_status")) == (3, 1)
 
 
+def _call_owner(db: LandscapeDB, run_id: str, parent: str) -> dict[str, str]:
+    """Begin a run that has one node state or one operation; return the column that names it as a call's parent."""
+    factory = make_factory(db)
+    factory.run_lifecycle.begin_run(config={}, canonical_version="v1", run_id=run_id)
+    coordination = leader_coordination_token(factory, run_id)
+    schema = SchemaConfig.from_dict({"mode": "observed"})
+    source = factory.data_flow.register_node(
+        coordination_token=coordination,
+        plugin_name="llm",
+        node_type=NodeType.SOURCE,
+        plugin_version="1.0",
+        config={"model": "openai/run-model"},
+        schema_config=schema,
+    )
+    if parent == "operation":
+        operation = factory.execution.begin_operation(coordination_token=coordination, node_id=source.node_id, operation_type="source_load")
+        return {"operation_id": operation.operation_id}
+    _row, token = factory.data_flow.create_row_with_token(
+        coordination_token=coordination,
+        source_node_id=source.node_id,
+        row_index=0,
+        source_row_index=0,
+        ingest_sequence=0,
+        data={"text": "x"},
+    )
+    transform = factory.data_flow.register_node(
+        coordination_token=coordination,
+        plugin_name="llm",
+        node_type=NodeType.TRANSFORM,
+        plugin_version="1.0",
+        config={"model": "openai/run-model"},
+        schema_config=schema,
+    )
+    state = factory.execution.record_completed_node_state(
+        token_id=token.token_id,
+        node_id=transform.node_id,
+        coordination_token=coordination,
+        step_index=1,
+        input_data={"text": "x"},
+        output_data={"label": 1},
+        duration_ms=1.0,
+    )
+    return {"state_id": state.state_id}
+
+
 @pytest.mark.parametrize("parent", ["node state", "operation"])
 def test_settling_one_call_reads_that_call_and_not_the_earlier_ones(parent: str) -> None:
     """The database's own work for one settlement is the same after 5 and after 500 earlier calls.
@@ -187,51 +233,8 @@ def test_settling_one_call_reads_that_call_and_not_the_earlier_ones(parent: str)
     steps: dict[int, int] = {}
     for earlier in (5, 500):
         db = make_landscape_db()
-        factory = make_factory(db)
         run_id = "run-one-settlement"
-        factory.run_lifecycle.begin_run(config={}, canonical_version="v1", run_id=run_id)
-        coordination = leader_coordination_token(factory, run_id)
-        schema = SchemaConfig.from_dict({"mode": "observed"})
-        source = factory.data_flow.register_node(
-            coordination_token=coordination,
-            plugin_name="llm",
-            node_type=NodeType.SOURCE,
-            plugin_version="1.0",
-            config={"model": "openai/run-model"},
-            schema_config=schema,
-        )
-        if parent == "operation":
-            operation = factory.execution.begin_operation(
-                coordination_token=coordination, node_id=source.node_id, operation_type="source_load"
-            )
-            owner = {"operation_id": operation.operation_id}
-        else:
-            _row, token = factory.data_flow.create_row_with_token(
-                coordination_token=coordination,
-                source_node_id=source.node_id,
-                row_index=0,
-                source_row_index=0,
-                ingest_sequence=0,
-                data={"text": "x"},
-            )
-            transform = factory.data_flow.register_node(
-                coordination_token=coordination,
-                plugin_name="llm",
-                node_type=NodeType.TRANSFORM,
-                plugin_version="1.0",
-                config={"model": "openai/run-model"},
-                schema_config=schema,
-            )
-            state = factory.execution.record_completed_node_state(
-                token_id=token.token_id,
-                node_id=transform.node_id,
-                coordination_token=coordination,
-                step_index=1,
-                input_data={"text": "x"},
-                output_data={"label": 1},
-                duration_ms=1.0,
-            )
-            owner = {"state_id": state.state_id}
+        owner = _call_owner(db, run_id, parent)
         with db.write_connection() as conn:
             conn.execute(
                 calls_table.insert(),
@@ -292,5 +295,40 @@ def test_settling_a_call_that_the_run_did_not_record_is_refused() -> None:
             "no-such-call",
             landscape_db=db,
             landscape_run_id="run-without-calls",
+        )
+    sessions.settle_run_provider_attempt_sync.assert_not_called()
+
+
+@pytest.mark.parametrize("parent", ["node state", "operation"])
+def test_settling_a_call_of_another_run_is_refused(parent: str) -> None:
+    db = make_landscape_db()
+    _call_owner(db, "this-run", parent)
+    owner = _call_owner(db, "the-other-run", parent)
+    with db.write_connection() as conn:
+        conn.execute(
+            calls_table.insert().values(
+                call_id="call-of-the-other-run",
+                **owner,
+                call_index=0,
+                call_type=CallType.LLM.value,
+                status=CallStatus.SUCCESS.value,
+                request_hash=fake_sha256("request"),
+                created_at=T0,
+                prompt_tokens=1,
+                completion_tokens=1,
+            )
+        )
+    sessions = create_autospec(SessionServiceImpl, instance=True)
+    service = create_autospec(ExecutionServiceImpl, instance=True)
+    service._session_service = sessions
+    with pytest.raises(AuditIntegrityError, match="exactly one durable LLM call"):
+        ExecutionServiceImpl._settle_run_llm_call(
+            service,
+            uuid4(),
+            create_autospec(SessionOperationLease, instance=True),
+            "the-attempt",
+            "call-of-the-other-run",
+            landscape_db=db,
+            landscape_run_id="this-run",
         )
     sessions.settle_run_provider_attempt_sync.assert_not_called()
