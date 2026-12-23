@@ -140,8 +140,9 @@ decision whose unchanged row, run-scoped configuration, MOVE edge,
 Boolean result and retained routing-reason payload agree. It never re-evaluates
 the predicate or guesses from the sink name or scheduler cursor. Missing,
 contradictory or ambiguous selecting decisions stop preparation. If a process
-died after the gate had decided and before the row was handed over, the resumed
-run asks the gate again, and the decision of the last attempt counts. String-valued routes and configured names that
+died after a gate had decided and before the row was handed over, the resumed
+run asks its gates again and may take the row another way; the decision of the
+attempt that handed the row over counts. String-valued routes and configured names that
 cannot safely be disclosed are unsupported. Full evidence remains bound even
 though the displayed explanation omits the predicate and row values.
 

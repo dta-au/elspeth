@@ -76,14 +76,22 @@ from elspeth.cli import app
 app(args)
 """
 
-# The step before the gates sends the row straight on. The child dies inside that step, or when it hands the row over.
-_CHILD_THAT_SENDS_THE_ROW_STRAIGHT_ON = """
+# The step before the gates gives the answer in ``way``. The child dies inside that step, or when it hands the row over.
+_CHILD_WITH_AN_ANSWER = """
 import os
 import sys
 
-place, args = sys.argv[1], sys.argv[2:]
+place, way, args = sys.argv[1], sys.argv[2], sys.argv[3:]
+from elspeth.contracts import PipelineRow
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.plugins.transforms.value_transform import ValueTransform
+
+answer = ValueTransform.process
+
+
+def _answer(self, row, ctx):
+    return answer(self, PipelineRow({**row.to_dict(), "way": way}, row.contract), ctx)
+
 
 
 def _die(self, *args, **named):
@@ -93,6 +101,7 @@ def _die(self, *args, **named):
 if place == "in_the_step":
     ValueTransform.process = _die
 else:
+    ValueTransform.process = _answer
     TokenSchedulerRepository.mark_pending_sink = _die
 from elspeth.cli import app
 
@@ -248,6 +257,16 @@ def _die(root: Path, *how: str, args: tuple[str, ...], script: str = _CHILD) -> 
     return run_id
 
 
+def _answer(monkeypatch: pytest.MonkeyPatch, way: str) -> None:
+    """Let the step before the gates answer ``way`` in this process."""
+    answer = ValueTransform.process
+
+    def _answer_with(self: ValueTransform, row: PipelineRow, ctx: Any) -> Any:
+        return answer(self, PipelineRow({**row.to_dict(), "way": way}, row.contract), ctx)
+
+    monkeypatch.setattr(ValueTransform, "process", _answer_with)
+
+
 def _attempts_at_the_gate(root: Path) -> list[int]:
     """Return the attempts with a decision for the row that has most of them, in the order they were begun."""
     db = LandscapeDB.from_url(f"sqlite:///{root / 'audit.db'}", create_tables=False)
@@ -309,20 +328,15 @@ def test_a_row_that_reaches_the_gate_again_behind_a_batch_is_kept_with_its_reaso
     """
     root = tmp_path / "run"
     settings = str(_settings_with_a_way_through_a_batch(root))
-    script = _CHILD_THAT_SENDS_THE_ROW_STRAIGHT_ON
-    run_id = _die(root, "in_the_step", args=("run", "--settings", settings, "--execute"), script=script)
+    script = _CHILD_WITH_AN_ANSWER
+    run_id = _die(root, "in_the_step", "straight", args=("run", "--settings", settings, "--execute"), script=script)
     assert _attempts_at_the_gate(root) == []
-    assert _die(root, "at_the_hand_over", args=("resume", run_id, "--settings", settings, "--execute"), script=script) == run_id
+    assert _die(root, "at_the_hand_over", "straight", args=("resume", run_id, "--settings", settings, "--execute"), script=script) == run_id
     lost = _attempts_at_the_gate(root)
     # The lost decision does not have the first number: a later claim that began at 0 again would stand below it.
     assert len(lost) == 1 and lost[0] > 0, lost
 
-    answer = ValueTransform.process
-
-    def _answer_the_other_way(self: ValueTransform, row: PipelineRow, ctx: Any) -> Any:
-        return answer(self, PipelineRow({**row.to_dict(), "way": "through the batch"}, row.contract), ctx)
-
-    monkeypatch.setattr(ValueTransform, "process", _answer_the_other_way)
+    _answer(monkeypatch, "through the batch")
     resumed = runner.invoke(app, ["resume", run_id, "--settings", settings, "--execute"])
 
     attempts = _attempts_at_the_gate(root)
@@ -336,3 +350,179 @@ def test_a_row_that_reaches_the_gate_again_behind_a_batch_is_kept_with_its_reaso
     row = json.loads(kept[0]["row_json"])
     assert row["answer"] == "through the batch" and row["score_rank"] == 1, row
     assert_delivered_rows_are_in_the_files_once(root / "audit.db", row_names=("first",), held={"kept": [row["name"]]})
+
+
+def _settings_with_two_gates_to_one_output(root: Path, *, after_the_step: str, both_routes: bool) -> Path:
+    """One row and two gates in a row that both send to ``kept``; the step between them fails on the answer ``fail``."""
+    root.mkdir()
+    (root / "in.csv").write_text("name,way\nfirst,none\n", encoding="utf-8")
+    second_check = f"""
+  - name: second_check
+    input: checked
+    condition: "row['answer'] == 'accept'"
+    routes: {{"true": {"kept" if both_routes else "out"}, "false": kept}}
+"""
+    out = f"""
+  out:
+    plugin: csv
+    on_write_failure: discard
+    options: {{path: {root / "out.csv"}, schema: {{mode: observed}}}}
+"""
+    settings = root / "settings.yaml"
+    settings.write_text(
+        f"""
+sources:
+  rows:
+    plugin: csv
+    on_success: read
+    options:
+      path: {root / "in.csv"}
+      schema: {{mode: observed}}
+      on_validation_failure: discard
+      snapshot_for_resume: true
+transforms:
+  - name: answer
+    plugin: value_transform
+    input: read
+    on_success: answered
+    on_error: discard
+    options:
+      schema: {{mode: observed}}
+      operations: [{{target: answer, expression: "row['way']"}}]
+  - name: step
+    plugin: value_transform
+    input: passed
+    on_success: {after_the_step}
+    on_error: kept
+    options:
+      schema: {{mode: observed}}
+      operations: [{{target: share, expression: "1 // (0 if row['answer'] == 'fail' else 1)"}}]
+gates:
+  - name: first_check
+    input: answered
+    condition: "row['answer'] != 'stop'"
+    routes: {{"true": passed, "false": kept}}
+{second_check if after_the_step == "checked" else ""}
+sinks:
+{out if after_the_step == "checked" and not both_routes else ""}
+  kept:
+    plugin: csv
+    on_write_failure: discard
+    options:
+      path: {root / "kept.csv"}
+      schema: {{mode: observed}}
+      require_all_rows: true
+      include_audit_context: true
+      include_disposition_reason: true
+landscape:
+  url: sqlite:///{root / "audit.db"}
+payload_store:
+  base_path: {root / "payloads"}
+""",
+        encoding="utf-8",
+    )
+    return settings
+
+
+def _decisions(root: Path) -> list[tuple[str, int]]:
+    """Return the gate and attempt of each recorded decision in the order they were made."""
+    db = LandscapeDB.from_url(f"sqlite:///{root / 'audit.db'}", create_tables=False)
+    try:
+        with db.connection() as conn:
+            made = conn.execute(
+                select(nodes_table.c.plugin_name, node_states_table.c.attempt)
+                .select_from(routing_events_table)
+                .join(node_states_table, node_states_table.c.state_id == routing_events_table.c.state_id)
+                .join(nodes_table, nodes_table.c.node_id == node_states_table.c.node_id)
+                .where(nodes_table.c.node_type == "gate")
+                .order_by(node_states_table.c.started_at, node_states_table.c.step_index)
+            ).all()
+        return [(name.removeprefix("config_gate:"), attempt) for name, attempt in made]
+    finally:
+        db.close()
+
+
+def _kept(root: Path) -> list[tuple[str, str, str]]:
+    """Return kind, reason and row of each kept record; no file is no record."""
+    if not (root / "kept.csv").exists():
+        return []
+    with (root / "kept.csv").open(encoding="utf-8", newline="") as stream:
+        return [(record["disposition_kind"], record["disposition_reason"], record["row_json"]) for record in csv.DictReader(stream)]
+
+
+_FIRST_GATE = "Gate first_check selected false and routed this row to kept."
+_SECOND_GATE = "Gate second_check selected false and routed this row to kept."
+
+
+@pytest.mark.parametrize(
+    ("lost", "last", "both_routes", "decisions", "kind", "reason"),
+    [
+        (
+            "stop",
+            "refuse",
+            False,
+            [("first_check", 0), ("first_check", 1), ("second_check", 1)],
+            "gate_route",
+            _SECOND_GATE,
+        ),
+        ("refuse", "stop", False, [("first_check", 0), ("second_check", 0), ("first_check", 1)], "gate_route", _FIRST_GATE),
+        (
+            "accept",
+            "refuse",
+            True,
+            [("first_check", 0), ("second_check", 0), ("first_check", 1), ("second_check", 1)],
+            "gate_route",
+            _SECOND_GATE,
+        ),
+        ("stop", "fail", False, [("first_check", 0), ("first_check", 1)], "error", None),
+    ],
+    ids=["stopped_then_passed_on", "passed_on_then_stopped", "both_routes_to_one_output", "stopped_then_failed"],
+)
+def test_a_row_that_takes_another_way_after_a_kill_is_kept_as_without_the_kill(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    lost: str,
+    last: str,
+    both_routes: bool,
+    decisions: list[tuple[str, int]],
+    kind: str,
+    reason: str | None,
+) -> None:
+    root, straight = tmp_path / "run", tmp_path / "straight"
+    settings = str(_settings_with_two_gates_to_one_output(root, after_the_step="checked", both_routes=both_routes))
+    run_id = _die(root, "at_the_hand_over", lost, args=("run", "--settings", settings, "--execute"), script=_CHILD_WITH_AN_ANSWER)
+
+    _answer(monkeypatch, last)
+    resumed = runner.invoke(app, ["resume", run_id, "--settings", settings, "--execute"])
+    uninterrupted = _settings_with_two_gates_to_one_output(straight, after_the_step="checked", both_routes=both_routes)
+    expected = runner.invoke(app, ["run", "--settings", str(uninterrupted), "--execute"])
+
+    # The lost decision stands beside those of the claim that handed the row over.
+    assert _decisions(root) == decisions, resumed.output
+    assert resumed.exit_code == expected.exit_code, (resumed.output, expected.output)
+    kept = _kept(root)
+    assert kept == _kept(straight)
+    assert [record[0] for record in kept] == [kind]
+    if reason is not None:
+        assert [record[1] for record in kept] == [reason]
+    # A row that failed is kept too, but its recorded end is the failure and not a delivery.
+    failed = kind == "error"
+    held = {"kept": [] if failed else ["first"]}
+    assert_delivered_rows_are_in_the_files_once(root / "audit.db", row_names=("first",), held=held, undelivered=int(failed))
+
+
+def test_a_row_that_reaches_the_output_without_a_gate_ends_as_without_the_kill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The output states a gate's or a failure's reason only; an earlier, lost gate decision does not stand in for one."""
+    root, straight = tmp_path / "run", tmp_path / "straight"
+    settings = str(_settings_with_two_gates_to_one_output(root, after_the_step="kept", both_routes=False))
+    run_id = _die(root, "at_the_hand_over", "stop", args=("run", "--settings", settings, "--execute"), script=_CHILD_WITH_AN_ANSWER)
+
+    _answer(monkeypatch, "refuse")
+    resumed = runner.invoke(app, ["resume", run_id, "--settings", settings, "--execute"])
+    uninterrupted = _settings_with_two_gates_to_one_output(straight, after_the_step="kept", both_routes=False)
+    expected = runner.invoke(app, ["run", "--settings", str(uninterrupted), "--execute"])
+
+    refusal = "Readable CSV disposition retention requires a durable failure or Boolean gate route"
+    assert _decisions(root) == [("first_check", 0), ("first_check", 1)], resumed.output
+    assert refusal in expected.output and refusal in resumed.output, (expected.output, resumed.output)
+    assert (resumed.exit_code == 0, _kept(root)) == (expected.exit_code == 0, _kept(straight)) == (False, [])
