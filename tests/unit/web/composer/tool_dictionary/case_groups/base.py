@@ -12,6 +12,8 @@ PLANNER = ("planner.none", "planner.openai_strict")
 STRICT = ("web.openai_strict", "planner.openai_strict")
 # The paths where a model reads the tool's own schema. Null is there a value like any other.
 PLAIN = (*DIRECT, "web.none", "mcp")
+# The same call while the user approves each edit first. The draft stays as it is.
+STAGED = ("staged.none", "staged.openai_strict")
 # Every path that calls a write. The discovery executor and the planner refuse one.
 CALLS = (*DIRECT, *WEB, "mcp")
 COMMON = (*PYTHON, *WEB, "mcp")

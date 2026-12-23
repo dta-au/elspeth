@@ -47,6 +47,7 @@ def test_reference_cases_are_closed_and_unique() -> None:
             "null-name",
             "null-description",
             "field-left-out",
+            "name-left-out",
             "root-repair",
             "approval-accept",
             "approval-reject",

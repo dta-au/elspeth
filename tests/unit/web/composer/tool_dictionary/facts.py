@@ -172,8 +172,8 @@ def _envelope_leaves(tool: ToolDeclaration, schema: type, lifecycle: Lifecycle, 
     if tool.name not in _ALL_MUTATION_TOOL_NAMES:
         leaves[("validation_guidance",)] = Presence.NEVER
     else:
-        # The dispatcher gives every successful write the validation from before it. A staged write changed nothing yet,
-        # and both of its answers leave the earlier validation out.
+        # The dispatcher gives every successful write the validation from before it, and a refused one none. A staged
+        # write changed nothing yet, and both of its successful answers leave the earlier validation out.
         leaves[("validation_delta",)] = Presence.NEVER if lifecycle is Lifecycle.STAGE else Presence.ALWAYS
     if not should_augment_with_plugin_schemas(tool.name):
         leaves[("plugin_schemas",)] = Presence.NEVER

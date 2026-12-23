@@ -8,7 +8,7 @@ from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
 from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tool_dictionary.records import ObservationRef
-from tests.unit.web.composer.tool_dictionary.approval_cases import assert_approval_meaning, run_approval_case
+from tests.unit.web.composer.tool_dictionary.approval_cases import assert_approval_meaning, run_approval_case, run_staged_case
 from tests.unit.web.composer.tool_dictionary.case_groups import INPUTS, VARIANTS
 from tests.unit.web.composer.tool_dictionary.discovery_cases import assert_discovery_meaning, discovery_observation, run_discovery_case
 from tests.unit.web.composer.tool_dictionary.mcp_cases import (
@@ -85,5 +85,7 @@ async def observe_case(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, ca
                 assert assert_mcp_meaning(call) is difference
             first = calls[0].observation()
             variants.append(VariantObservation(first.ref, first.surface, tuple(call.observation().steps[0] for call in calls)))
+    if any(name.startswith("staged.") for name in expected):
+        variants.extend(await run_staged_case(snapshot, scratch("staged"), case_id))
     assert tuple(variant.ref for variant in variants) == tuple(ObservationRef(tool, case_id, name) for name in expected)
     return tuple(variants)

@@ -1,6 +1,6 @@
 """Edits of single parts of the draft."""
 
-from tests.unit.web.composer.tool_dictionary.case_groups.base import CALLS, COMMON, PLAIN, WEB, CaseGroup
+from tests.unit.web.composer.tool_dictionary.case_groups.base import CALLS, COMMON, PLAIN, STAGED, WEB, CaseGroup
 
 GROUP = CaseGroup(
     tools=(
@@ -36,24 +36,26 @@ GROUP = CaseGroup(
         ("set_metadata", "null-name"): '{"patch":{"name":null}}',
         ("set_metadata", "null-description"): '{"patch":{"description":null}}',
         ("set_metadata", "field-left-out"): '{"patch":{"name":"Dispatch"}}',
+        ("set_metadata", "name-left-out"): '{"patch":{"description":"Late orders"}}',
     },
     variants={
-        ("set_metadata", "rename"): COMMON,
-        ("set_metadata", "extra"): COMMON,
-        ("set_metadata", "repeat"): CALLS,
-        ("set_metadata", "describe"): CALLS,
-        ("set_metadata", "clear"): CALLS,
-        ("set_metadata", "empty"): CALLS,
-        ("set_metadata", "array"): CALLS,
-        ("set_metadata", "no-patch"): CALLS,
-        ("set_metadata", "patch-text"): CALLS,
-        ("set_metadata", "patch-extra"): CALLS,
-        ("set_metadata", "number-name"): CALLS,
-        ("set_metadata", "number-description"): CALLS,
-        ("set_metadata", "blank-name"): CALLS,
-        ("set_metadata", "null-name"): PLAIN,
-        ("set_metadata", "null-description"): PLAIN,
-        ("set_metadata", "field-left-out"): ("web.openai_strict",),
+        ("set_metadata", "rename"): (*COMMON, *STAGED),
+        ("set_metadata", "extra"): (*COMMON, *STAGED),
+        ("set_metadata", "repeat"): (*CALLS, *STAGED),
+        ("set_metadata", "describe"): (*CALLS, *STAGED),
+        ("set_metadata", "clear"): (*CALLS, *STAGED),
+        ("set_metadata", "empty"): (*CALLS, *STAGED),
+        ("set_metadata", "array"): (*CALLS, *STAGED),
+        ("set_metadata", "no-patch"): (*CALLS, *STAGED),
+        ("set_metadata", "patch-text"): (*CALLS, *STAGED),
+        ("set_metadata", "patch-extra"): (*CALLS, *STAGED),
+        ("set_metadata", "number-name"): (*CALLS, *STAGED),
+        ("set_metadata", "number-description"): (*CALLS, *STAGED),
+        ("set_metadata", "blank-name"): (*CALLS, *STAGED),
+        ("set_metadata", "null-name"): (*PLAIN, "staged.none"),
+        ("set_metadata", "null-description"): (*PLAIN, "staged.none"),
+        ("set_metadata", "field-left-out"): ("web.openai_strict", "staged.openai_strict"),
+        ("set_metadata", "name-left-out"): ("web.openai_strict", "staged.openai_strict"),
         ("set_metadata", "root-repair"): WEB,
         ("set_metadata", "approval-accept"): WEB,
         ("set_metadata", "approval-reject"): WEB,

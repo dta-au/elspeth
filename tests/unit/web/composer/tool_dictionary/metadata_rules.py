@@ -105,6 +105,15 @@ def _proposal(step: Step, value: Any) -> None:
     assert value["summary"].strip() and all(part in value["message"] for part in _WAITS)
 
 
+def _refused_while_waiting(step: Step) -> bool:
+    """One proposal waits at a time. A further change is refused whole until the user has decided."""
+    if not step.executed or step.succeeded:
+        return False
+    codes = [entry["error_code"] for entry in step.actual["members"]["validation"]["errors"]]
+    assert codes == ["approval_proposal_pending"], codes
+    return True
+
+
 def stages_an_edit(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
     """While approval is needed an edit leaves the draft alone. A change waits as one proposal, equal content makes none."""
     if cell.kind is not RequirementKind.EFFECTS or not _staged(run):
@@ -115,6 +124,9 @@ def stages_an_edit(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
         waiting = step.resources["pending_proposals"]
         for name in ("blob_writes", "review_writes"):
             assert step.resources[name] is None or step.resources[name][0] == step.resources[name][1], name
+        if _refused_while_waiting(step):
+            assert waiting == [1, 1]
+            continue
         changes = step.executed and bool(_changed(step))
         assert waiting is not None and waiting[1] == waiting[0] + (1 if changes else 0)
         if not step.executed:
@@ -154,7 +166,7 @@ def _new_version_and_nothing_else(run: Run, step: Step) -> Mapping[str, Any]:
         "version": step.before["version"] + (0 if staged else 1),
         "affected_nodes": [],
         "applied_component": LEFT_OUT,
-        "post_call_hints": [NO_CHANGE_HINT_TEXT] if staged and not _changed(step) else LEFT_OUT,
+        "post_call_hints": [NO_CHANGE_HINT_TEXT] if staged and step.succeeded and not _changed(step) else LEFT_OUT,
         "validation_delta": LEFT_OUT if staged else NO_DIFFERENCE,
     }
 
@@ -163,6 +175,21 @@ def metadata_never_fills(run: Run, cell: ProofCell, ground: Ground) -> Shown:
     """No edit of the metadata touches a step or a plugin. Only a staged edit with equal content carries a hint."""
     keys = ("affected_nodes", "applied_component", "validation_guidance")
     return never_filled(*keys, *(() if _staged(run) else ("post_call_hints",)))(run, cell, ground)
+
+
+def staged_receipt_says_unchanged(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
+    """While approval is needed only equal content keeps the receipt. Its list is then always empty, and a message is always there."""
+    if (
+        not _staged(run)
+        or cell.kind is not RequirementKind.RESULT
+        or cell.subject[1:] not in (("data", "changed_fields"), ("data", "message"))
+    ):
+        return None
+    data = [step.product(cell.subject[0])["data"] for step in run.steps if step.succeeded]
+    for item in data:
+        assert item["message"].strip() and ("changed_fields" not in item or item["changed_fields"] == [])
+    wanted = (cell.scenario is Scenario.PRESENT) is (cell.subject[-1] == "changed_fields")
+    return Facet.SHOWN if wanted and any("changed_fields" in item for item in data) else None
 
 
 def no_runtime_check_outside_the_web(run: Run, cell: ProofCell, ground: Ground) -> Shown:
@@ -174,12 +201,15 @@ def no_runtime_check_outside_the_web(run: Run, cell: ProofCell, ground: Ground) 
 
 def repeated_edit(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
     """The same edit twice runs twice: no cache answers for a write, and no information is credited for it."""
-    if cell.scenario is not Scenario.IDENTITY or len(run.steps) != 2 or not all(step.succeeded for step in run.steps):
+    if cell.scenario is not Scenario.IDENTITY or len(run.steps) != 2 or not run.steps[0].succeeded or not run.steps[1].executed:
         return None
     first, second = run.steps
     assert cell.subject == ("no-cache", "no-credit") and first.received == second.received
-    assert second.before == first.after and second.after["version"] == first.before["version"] + 2
-    assert first.actual["members"]["data"] != second.actual["members"]["data"]
+    if _staged(run):
+        assert _waits(first) and _refused_while_waiting(second) and second.after == first.before
+    else:
+        assert second.succeeded and second.before == first.after and second.after["version"] == first.before["version"] + 2
+        assert first.actual["members"]["data"] != second.actual["members"]["data"]
     for step in run.steps:
         assert step.resources["information"] is None
         row = step.receipt("settled")
@@ -326,6 +356,7 @@ METADATA_RULES: Mapping[str, ClaimRule] = MappingProxyType(
         "metadata_receipt": ClaimRule(RequirementKind.RESULT, result_rule(_receipt)),
         "metadata_decides": ClaimRule(RequirementKind.RESULT, decided(_new_version_and_nothing_else)),
         "metadata_never_fills": ClaimRule(RequirementKind.RESULT, metadata_never_fills),
+        "staged_receipt_says_unchanged": ClaimRule(RequirementKind.RESULT, staged_receipt_says_unchanged),
         "no_runtime_check_outside_the_web": ClaimRule(RequirementKind.RESULT, no_runtime_check_outside_the_web),
         "repeated_edit": ClaimRule(RequirementKind.IDENTITY, repeated_edit),
         "omitted_field_stays": ClaimRule(RequirementKind.WIDENING, omitted_field_stays),

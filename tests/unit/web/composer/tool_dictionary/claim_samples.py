@@ -56,12 +56,12 @@ def assess_sample(live: RegistrarSnapshot, runs: tuple[Run, ...], entry: EntryDo
     return assess_tool(live, sample_record(live, entry), entry, _SHARED, runs)
 
 
-def altered(runs: tuple[Run, ...], case: str, variant: str, change: Callable[[dict[str, Any]], None]) -> tuple[Run, ...]:
-    """Change one approved run and leave everything else as it is."""
+def altered(runs: tuple[Run, ...], case: str, variant: str, change: Callable[[dict[str, Any]], None], *, call: int = 0) -> tuple[Run, ...]:
+    """Change one call of an approved run and leave everything else as it is."""
     found = []
     for run in runs:
         if (run.ref.case_id, run.ref.variant_id) == (case, variant):
-            first = deepcopy(run.steps[0])
+            first = deepcopy(run.steps[call])
             step = {
                 "call_id": first.call_id,
                 "received": first.received,
@@ -74,7 +74,7 @@ def altered(runs: tuple[Run, ...], case: str, variant: str, change: Callable[[di
                 "evidence": first.evidence,
             }
             change(step)
-            run = replace(run, steps=(Step(**step), *run.steps[1:]))
+            run = replace(run, steps=(*run.steps[:call], Step(**step), *run.steps[call + 1 :]))
         found.append(run)
     assert found != list(runs)
     return tuple(found)

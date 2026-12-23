@@ -61,11 +61,14 @@ async def test_web_marker_cases_run_only_where_the_wire_has_a_marker(live: Regis
 
 
 @pytest.mark.asyncio
-async def test_a_strict_call_that_leaves_a_field_out_runs_and_is_recorded_as_not_conformant(live: RegistrarSnapshot) -> None:
+@pytest.mark.parametrize(("case", "same"), (("field-left-out", "rename"), ("name-left-out", "describe")))
+async def test_a_strict_call_that_leaves_a_field_out_runs_and_is_recorded_as_not_conformant(
+    live: RegistrarSnapshot, case: str, same: str
+) -> None:
     """The tool's own schema decides whether a call runs. The check of the wire form is evidence."""
     tool = ToolId("set_metadata")
-    (left_out,) = await run_web_case(live, tool, "field-left-out")
-    _, named = await run_web_case(live, tool, "rename")
+    (left_out,) = await run_web_case(live, tool, case)
+    _, named = await run_web_case(live, tool, same)
     for run in (left_out, named):
         assert_web_meaning(run)
     (step,), (whole,) = left_out.steps, named.steps

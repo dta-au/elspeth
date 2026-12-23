@@ -164,7 +164,8 @@ def admitted_unchanged(run: Run, cell: ProofCell, ground: Ground) -> Facet | Non
     for step in run.steps:
         if step.executed and step.admitted is None:
             # The turn's cache answered. The tool received nothing.
-            assert _cache_hit(step)
+            # The cache answered, or the server refused the call before it looked at the arguments.
+            assert _cache_hit(step) or not step.succeeded
         elif step.executed:
             assert step.admitted == semantic(run, step.received, ground.facts)
             shown = Facet.SHOWN
@@ -459,7 +460,8 @@ def recorded(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
         if step.executed:
             assert json.loads(received["canonical"]) == semantic(run, step.received, ground.facts)
             assert row["status"] == ("success" if step.succeeded else "failed")
-            assert json.loads(row["result_canonical"])["data"] == step.actual["members"]["data"]
+            result, members = json.loads(row["result_canonical"]), step.actual["members"]
+            assert ("data" in result) is ("data" in members) and ("data" not in result or result["data"] == members["data"])
         else:
             assert row["status"] == "arg_error" and row["version_after"] is None
             assert row["error_category"] == step.actual["category"]
