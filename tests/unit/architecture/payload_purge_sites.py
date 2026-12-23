@@ -776,6 +776,7 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("_install", "filesystem", "os.mkdir(key[:2], 448, dir_fd=root_fd)"),
         ("_install", "filesystem", "os.replace(temp_name, key, src_dir_fd=shard_fd, dst_dir_fd=shard_fd)"),
         ("verify_member", "route", "_install(root_fd, binding, member, content, policy)"),
+        ("install_again", "route", "_install(root_fd, binding, member, content, policy)"),
         ("repair_member", "route", "_install(root_fd, binding, member, content, policy)"),
     ),
     # An executing RUN's first install of a new file, before any ledger row names it.
@@ -1197,6 +1198,11 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("", "import", "elspeth.core.payload_ledger.attempts.seal_on"),
         ("LedgerStore.acquire", "route", "self.acquire_many(supplied=(content,), adopt=(), deadline=deadline, deferred=deferred)"),
         ("LedgerStore.adopt", "route", "self.acquire_many(supplied=(), adopt=(sha256,), deadline=deadline, deferred=deferred)"),
+        (
+            "LedgerStore._acquire",
+            "route",
+            "files.install_again(self.binding, pending, member, content=data, observation=observation, policy=policy)",
+        ),
         (
             "LedgerStore._acquire",
             "route",

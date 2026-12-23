@@ -1275,7 +1275,9 @@ _EXPECTED_PRODUCTION_CALLER_SHA256 = "2e7150bfa7386ff8e27d650fe760842c88ab438b4d
 # write_publication_on -> _write_on, cleanup_orphan_temp -> _insert_event_on), none departed or moved.
 # Returning reserved payloads adds eight payload helper edges (closure: _save and
 # _unassign_seed, issuance: _return_member) and replaces three.
-_EXPECTED_SUBORDINATE_EDGE_COUNT = 258
+# A late file is recorded as an event without a quarantine:
+# discrepancy.observe_on -> _insert_event_on. One arrival.
+_EXPECTED_SUBORDINATE_EDGE_COUNT = 259
 # Export retry repair: 154 edges remain; _reserve_export -> _lock_stream moves
 # 30cdda6842ae896d -> 79fef0a1995bd81d because create excludes existing winners.
 # Measured by the gate's scanner against 49c184508: one moved, no arrivals/departures.
@@ -1313,7 +1315,7 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 258
 # publication.write_publications_on passes a page to _write_on. Measured by the gate's
 # scanner against the merge before this step: four moved, one of them with its caller
 # renamed, no arrivals or departures.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "81ddac048627065925228aee570819d333d328f248534d441a9fafd3663568da"
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "6647f0e41b28e57acf950489bdfe5e7923497839e2e0b2cdaeeff187f8f7b696"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.

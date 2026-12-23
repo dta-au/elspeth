@@ -163,7 +163,26 @@ class GrantCases:
         with pytest.raises(PayloadLedgerError):
             _issue(parent_service)
 
-    def test_open_visibility_report_is_not_proof_of_a_missing_snapshot(self, service: ShareGrants) -> None:
+    def test_a_snapshot_that_is_not_shown_yet_is_refused_now_and_read_later(self, service: ShareGrants) -> None:
+        shared = replace(
+            service,
+            policy=replace(service.policy, reopen_policy=ReopenPolicy(shared=True, max_reopens=1, retry_seconds=0, budget_seconds=1)),
+        )
+        grant = _issue(shared)
+        path = service.binding.root / grant.grant_hash[:2] / grant.grant_hash
+        hidden = path.with_name("not-shown-yet")
+        with shared.hold(grant, owner_id="viewer") as held:
+            path.rename(hidden)
+            with pytest.raises(files.PayloadUnavailableError, match=r"has not shown this file yet.* Try again") as refused:
+                held.retrieve(held.snapshot_sha256)
+            assert refused.value.observation is not None
+            with service.db.connection() as conn:
+                assert discrepancy.matches_observation_on(conn, service.binding, refused.value.observation)
+                assert conn.execute(select(quarantine)).all() == []
+            hidden.rename(path)
+            assert held.retrieve(held.snapshot_sha256) == _SNAPSHOT
+
+    def test_a_visibility_report_does_not_refuse_a_later_read(self, service: ShareGrants) -> None:
         grant = _issue(service)
         with service.hold(grant, owner_id="viewer") as held:
             with service._transaction() as conn:
@@ -180,8 +199,7 @@ class GrantCases:
                     kind=files.MissKind.VISIBILITY,
                 )
                 discrepancy.observe_on(conn, service.binding, seal, observed)
-            with pytest.raises(PayloadAttemptError):
-                held.retrieve(held.snapshot_sha256)
+            assert held.retrieve(held.snapshot_sha256) == _SNAPSHOT
 
     def test_remint_reads_under_fresh_pin_and_never_extends_or_reuses_grant(self, service: ShareGrants) -> None:
         grant = _issue(service)

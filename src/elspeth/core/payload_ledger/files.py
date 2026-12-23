@@ -61,6 +61,9 @@ class MissingPayloadError(IntegrityError):
         super().__init__("Receipted payload absent from the local store")
 
 
+NOT_SHOWN_YET = "The storage has not shown this file yet, although the audit record says that it exists. Try again in a few minutes."
+
+
 class PayloadUnavailableError(PayloadLedgerError):
     """A visibility observation or an operational failure without absence evidence."""
 
@@ -281,7 +284,7 @@ def _read_receipted(
         )
         if exc.kind is MissKind.MISSING:
             raise MissingPayloadError(observation) from exc
-        raise PayloadUnavailableError("Receipted payload is not visible", observation) from exc
+        raise PayloadUnavailableError(NOT_SHOWN_YET, observation) from exc
 
 
 def read_held(binding: PayloadBinding, member: VerifiedMember, *, policy: ReopenPolicy, max_bytes: int | None = None) -> bytes | None:
@@ -381,6 +384,52 @@ class VerifiedRepair:
     temp_id: str
 
 
+def _check_reinstall(
+    binding: PayloadBinding,
+    pending: PendingAttempt,
+    member: AcquiredMember,
+    content: bytes,
+    observation: PayloadObservation,
+    kind: MissKind,
+) -> str:
+    """Match a fresh acquisition with bytes at hand to the recorded miss, and return the receipt that both name."""
+    _check_acquisition(pending, member, content)
+    if (
+        not isinstance(observation, PayloadObservation)
+        or observation.kind is not kind
+        or observation.binding != binding
+        or observation.sha256 != member.sha256
+        or observation.incarnation != member.incarnation
+        or member.byte_receipt is None
+        or observation.byte_receipt != member.byte_receipt
+        or observation.attempt_id == pending.attempt_id
+        or member.temp_id is None
+        or observation.temp_id == member.temp_id
+    ):
+        raise PayloadAttemptError("Payload reinstall requires a fresh acquisition for the exact recorded miss")
+    return member.byte_receipt
+
+
+def install_again(
+    binding: PayloadBinding,
+    pending: PendingAttempt,
+    member: AcquiredMember,
+    *,
+    content: bytes,
+    observation: PayloadObservation,
+    policy: ReopenPolicy,
+) -> VerifiedMember:
+    """Store bytes at hand for a payload that storage has not shown yet.
+
+    Nothing was contradicted, so there is no quarantine to link and no repair
+    to record. The current receipt stays.
+    """
+    receipt = _check_reinstall(binding, pending, member, content, observation, MissKind.VISIBILITY)
+    with _bound_root(binding, policy) as root_fd:
+        _install(root_fd, binding, member, content, policy)
+    return VerifiedMember.for_attempt(pending, member, byte_receipt=receipt)
+
+
 def repair_member(
     binding: PayloadBinding,
     pending: PendingAttempt,
@@ -396,23 +445,15 @@ def repair_member(
     The caller records and later links the repair evidence. Repair preserves
     the current receipt and never clears a quarantine.
     """
-    _check_acquisition(pending, member, content)
+    receipt = _check_reinstall(binding, pending, member, content, observation, MissKind.MISSING)
     if (
-        not isinstance(observation, PayloadObservation)
-        or type(event_id) is not str
+        type(event_id) is not str
         or event_id != observation.event_id
-        or observation.binding != binding
-        or observation.sha256 != member.sha256
-        or observation.incarnation != member.incarnation
-        or member.byte_receipt is None
-        or observation.byte_receipt != member.byte_receipt
-        or observation.attempt_id == pending.attempt_id
         or member.temp_id is None
-        or observation.temp_id == member.temp_id
         or member.quarantine_ids != tuple(sorted((*observation.quarantine_ids, event_id)))
     ):
         raise PayloadAttemptError("Payload repair requires a fresh acquisition for the exact recorded discrepancy")
     with _bound_root(binding, policy) as root_fd:
         _install(root_fd, binding, member, content, policy)
-    verified = VerifiedMember.for_attempt(pending, member, byte_receipt=member.byte_receipt)
+    verified = VerifiedMember.for_attempt(pending, member, byte_receipt=receipt)
     return VerifiedRepair(verified, event_id, member.temp_id)

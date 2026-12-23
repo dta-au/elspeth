@@ -95,7 +95,7 @@ _OPERATIONS: dict[str, tuple[str, ...]] = {
     "discrepancy._link_on": ("discrepancy._insert_event_on",),
     "discrepancy._original_on": ("discrepancy._insert_event_on",),
     "discrepancy.clear_quarantine_on": ("discrepancy._link_on",),
-    "discrepancy.observe_on": ("discrepancy._original_on",),
+    "discrepancy.observe_on": ("discrepancy._original_on", "discrepancy._insert_event_on"),
     "discrepancy.record_discrepancy_on": ("discrepancy._original_on",),
     "discrepancy.record_repair_on": ("discrepancy._link_on",),
     "inline._record_on": ("inline._register_on", "publication.write_publications_on"),
