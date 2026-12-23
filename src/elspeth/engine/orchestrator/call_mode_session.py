@@ -26,6 +26,7 @@ from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, V
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.contracts.json_parser import parse_json_strict
+from elspeth.contracts.payload_dependencies import PublishedRef
 from elspeth.contracts.row_data import CallDataResult, CallDataState
 from elspeth.contracts.token_usage import UNKNOWN_TOKEN_USAGE, TokenUsage
 from elspeth.core.canonical import canonical_json, stable_hash
@@ -33,7 +34,6 @@ from elspeth.core.landscape.execution.operation_payloads import hold_operation_i
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.replay_payload_store import (
     SOURCE_PAGE,
-    PublishedRef,
     published_call_refs,
     require_call_payload,
     require_published_ref,

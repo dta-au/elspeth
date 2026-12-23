@@ -34,6 +34,7 @@ from elspeth.contracts.errors import (
 )
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import canonical_json_loads
+from elspeth.contracts.payload_dependencies import PublishedRef
 from elspeth.contracts.payload_store import IntegrityError, PayloadNotFoundError
 from elspeth.contracts.row_data import RowDataState
 from elspeth.contracts.schema_contract import SchemaContract
@@ -48,7 +49,7 @@ from elspeth.core.landscape.schema import SOURCE_COMPLETE_LIFECYCLE_STATES
 from elspeth.core.operations import track_operation
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.quarantine_storable import storable_quarantine_row
-from elspeth.core.replay_payload_store import SOURCE_PAGE, PublishedRef, require_published_ref, source_page
+from elspeth.core.replay_payload_store import SOURCE_PAGE, require_published_ref, source_page
 from elspeth.engine.orchestrator.quarantine_router import _bound_quarantine_error
 from elspeth.engine.orchestrator.schema_reconstruction import reconstruct_schema_from_json
 from elspeth.engine.orchestrator.source_read_verification import source_load_input_data, source_read_verification_policy

@@ -22,7 +22,7 @@ from elspeth.contracts.enums import CallStatus, CallType, RunMode
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
-from elspeth.contracts.payload_dependencies import DependencyKind, DependencyManifest
+from elspeth.contracts.payload_dependencies import DependencyKind, DependencyManifest, PublishedRef
 from elspeth.contracts.payload_identity import HolderKey, PayloadHolderKind, PayloadRunMode
 from elspeth.contracts.payload_store import IntegrityError, PayloadNotFoundError, PayloadStore
 from elspeth.contracts.pdf_render import PDF_RENDER_FORMAT, PDF_RENDER_RETIRED_FORMATS
@@ -122,15 +122,6 @@ def _source_fields(
                     raise AuditIntegrityError(f"Unexpected calls publication phase for {row.owner_key}")
             named[row.field_name] = row.sha256
     return {owner_key: frozenset(named.items()) for owner_key, named in fields.items()}
-
-
-@dataclass(frozen=True, slots=True)
-class PublishedRef:
-    """A reference in the source run's records, which its owner must have published under this field."""
-
-    owner_key: str
-    field_name: str
-    ref: str | None
 
 
 type SourceFields = Mapping[str, frozenset[tuple[str, str]]]
