@@ -1,6 +1,6 @@
 """A resume right after a run or a resume ended takes over every row the former leader held.
 
-The former leader ended with an error, was killed, or only stood still. Its
+The former leader ended with an error, was stopped or killed, or only stood still. Its
 leases have time left in every case. The rows of a joined worker that is alive
 stay with it.
 """
@@ -26,10 +26,11 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 
 from elspeth.cli import app
 from elspeth.contracts import PipelineRow
+from elspeth.contracts.audit import SinkEffect
 from elspeth.contracts.coordination import WorkerMembershipToken, mint_worker_id
 from elspeth.contracts.errors import GracefulShutdownError, RunMembershipLostError
 from elspeth.contracts.plugin_context import PluginContext
@@ -37,7 +38,7 @@ from elspeth.contracts.rate_limit import RateLimitPolicy
 from elspeth.contracts.sink_effects import SinkEffectExecutionPurpose
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
-from elspeth.core.landscape.schema import run_workers_table, runs_table, token_work_items_table
+from elspeth.core.landscape.schema import run_workers_table, runs_table, scheduler_events_table, token_work_items_table
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
@@ -539,6 +540,77 @@ def test_rows_of_a_finished_write_are_not_waited_for(tmp_path: Path) -> None:
     ) as (db, run_id, _, _):
         assert len(_held(db)) == _CSV_ROWS
         assert _seconds_until_free(db, run_id, "another worker") is None
+
+
+def _command_with_a_held_write(args: list[str], stop_in_the_wait: bool, log: str) -> None:
+    """Run the command line. ``run`` ends with an error in its first write, whose lease lasts for 60 seconds.
+
+    A resume can be told to send itself SIGTERM when it finds that lease.
+    """
+    for number, stream in ((1, "stdout"), (2, "stderr")):
+        os.dup2(os.open(f"{log}.{stream}", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), number)
+    init, remaining = SinkEffectCoordinator.__init__, SinkEffectCoordinator._held_lease_remaining_seconds
+
+    def lease_of_a_minute(self: SinkEffectCoordinator, *args: Any, **kwargs: Any) -> None:
+        init(self, *args, **{**kwargs, "lease_ttl": timedelta(seconds=60)})
+
+    def fail(_self: SinkEffectCoordinator, seam: SinkEffectExecutionSeam) -> None:
+        if seam is SinkEffectExecutionSeam.BEFORE_EFFECT:
+            raise OSError("no space left on device")
+
+    def stop(self: SinkEffectCoordinator, effect: SinkEffect) -> float | None:
+        seconds = remaining(self, effect)
+        if seconds is not None:
+            os.kill(os.getpid(), signal.SIGTERM)
+        return seconds
+
+    patch = pytest.MonkeyPatch()
+    patch.setattr(SinkEffectCoordinator, "__init__", lease_of_a_minute)
+    if args[0] == "run":
+        patch.setattr(SinkEffectCoordinator, "_fault", fail)
+    if stop_in_the_wait:
+        patch.setattr(SinkEffectCoordinator, "_held_lease_remaining_seconds", stop)
+    app(args)
+
+
+@pytest.mark.slow
+@pytest.mark.timing_sensitive
+@pytest.mark.timeout(300)
+def test_a_resume_right_after_a_resume_that_was_stopped_in_its_wait_takes_every_row(tmp_path: Path) -> None:
+    """The first resume has taken all rows and waits for the lease of an open write when it is stopped."""
+    whole, cut = tmp_path / "whole", tmp_path / "cut"
+    _csv_pipeline(whole)
+    assert _exit_code(whole, "run") == 0
+    _csv_pipeline(cut)
+
+    def go(name: str, *command: str, stop_in_the_wait: bool = False) -> int | None:
+        args = [*command, "--settings", str(cut / "settings.yaml"), "--execute", "--format", "json"]
+        child = multiprocessing.get_context("spawn").Process(
+            target=_command_with_a_held_write, args=(args, stop_in_the_wait, str(cut / name))
+        )
+        child.start()
+        child.join()
+        return child.exitcode
+
+    assert go("run", "run") == 4
+    db = LandscapeDB.from_url(f"sqlite:///{cut / 'audit.db'}", create_tables=False)
+    try:
+        with db.connection() as conn:
+            run_id = conn.execute(select(runs_table.c.run_id)).scalar_one()
+        assert go("stopped", "resume", run_id, stop_in_the_wait=True) == 3
+        said = re.findall(r"The run waits for at most (\d+) s for an output write", (cut / "stopped.stderr").read_text())
+        assert [0 < int(seconds) <= 62 for seconds in said] == [True]
+        assert len(_held(db)) == _CSV_ROWS
+        assert go("resumed", "resume", run_id) == 0
+        events = scheduler_events_table.c
+        with db.connection() as conn:
+            assert conn.execute(select(runs_table.c.status)).scalar_one() == "completed"
+            taken_back = select(func.count()).where(events.run_id == run_id, events.event_type == "recover_expired_lease")
+            assert conn.execute(taken_back).scalar_one() == _CSV_ROWS
+    finally:
+        db.close()
+    for name in ("out.csv", "aux.csv"):
+        assert (cut / name).read_bytes() == (whole / name).read_bytes()
 
 
 @pytest.mark.usefixtures("short_waits")
