@@ -374,9 +374,15 @@ class PhaseRetryCases:
     def test_the_error_at_the_budget_says_what_is_known_of_the_ledger(
         self, ledger_db: LandscapeDB, tmp_path: Path, counts: Counts, step: str, error: Any, known: str, left: int
     ) -> None:
+        """The clock is the test's own: only the pauses between two attempts use the budget, however slow the machine is."""
         store = _store(ledger_db, tmp_path)
-        store = replace(store, limits=replace(store.limits, completion_timeout_ms=600, confirmation_timeout_ms=600))
+        store = replace(store, limits=replace(store.limits, completion_timeout_ms=5_000, confirmation_timeout_ms=5_000))
         payloads = (b"first payload", b"second payload", b"third payload")
+        clock = [monotonic()]
+
+        def pause(seconds: float) -> None:
+            clock[0] += seconds
+
         name, original = {
             "claim": ("claim_on", module.claim_on),
             "seal": ("seal_on", module.seal_on),
@@ -388,8 +394,14 @@ class PhaseRetryCases:
             original(conn, *args, **kwargs)
             raise PayloadContentionError("injected lock wait")
 
-        with patch.object(module, name, side_effect=always_waits), pytest.raises(error) as failure:
-            store.acquire_many(supplied=payloads, adopt=(), deadline=monotonic() + 0.6)
+        with (
+            patch.object(arbitration, "monotonic", lambda: clock[0]),
+            patch.object(arbitration, "sleep", pause),
+            patch.object(module, "monotonic", lambda: clock[0]),
+            patch.object(module, name, side_effect=always_waits),
+            pytest.raises(error) as failure,
+        ):
+            store.acquire_many(supplied=payloads, adopt=(), deadline=clock[0] + 5)
         # A read that ran out is the cause of the error that reports the unknown outcome.
         carrier = failure.value.__cause__ if step == "confirmation" else failure.value
         assert carrier is not None
