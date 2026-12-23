@@ -1804,6 +1804,16 @@ class RunCoordinationRepository:
             seat_live=bool(seat.seat_live),
         )
 
+    def require_seat(self, *, run_id: str) -> None:
+        """Refuse a run without its coordination seat; every run is written with one.
+
+        Says nothing about the seat's holder and reads no clock.
+        """
+        with _maybe_serialize_shared_connection(self._engine), self._engine.connect() as conn:
+            seat = conn.execute(select(run_coordination_table.c.run_id).where(run_coordination_table.c.run_id == run_id)).one_or_none()
+        if seat is None:
+            raise AuditIntegrityError("Landscape run has no coordination seat")
+
     def live_leader(self, *, run_id: str) -> LiveLeader | None:
         """The run's leader seat only while it is live; None when vacant or lapsed.
 

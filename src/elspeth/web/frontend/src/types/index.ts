@@ -863,6 +863,15 @@ export interface Run {
   discard_summary?: DiscardSummary | null;
 }
 
+/** The server's message for an unfinished run whose stored record is damaged,
+ * else null. Its last stored status still says pending or running; no surface
+ * may present that as live, because nothing works on the run until its record
+ * is repaired. */
+export function damagedRunMessage(run: Run): string | null {
+  if (!isLiveRunStatus(run.status) || !run.accounting_corruption) return null;
+  return run.accounting_corruption.violations.join(" ");
+}
+
 /**
  * A progress event from the WebSocket.
  *

@@ -377,6 +377,8 @@ from elspeth.web.sessions.protocol import (
     CompositionStateProvenance,
     CompositionStateRecord,
     CompositionValidationError,
+    DamagedRunRecordError,
+    DamagedRunRow,
     GlobalRunRecoveryAuthority,
     InterpretationEventAlreadyResolvedError,
     InterpretationEventNotFoundError,
@@ -8339,13 +8341,22 @@ class SessionServiceImpl:
             ),
         )
 
-    async def list_recoverable_run_records(self) -> tuple[RunRecord, ...]:
+    async def list_recoverable_run_records(self) -> tuple[RunRecord | DamagedRunRecordError, ...]:
         return cast(
-            "tuple[RunRecord, ...]",
+            "tuple[RunRecord | DamagedRunRecordError, ...]",
             await self._run_sync(
                 RepositoryGlobalRunRecoveryAuthority(self._engine).list_recoverable_run_records,
             ),
         )
+
+    async def read_recoverable_run_record(self, run_id: UUID) -> RunRecord | None:
+        return cast(
+            "RunRecord | None",
+            await self._run_sync(RepositoryGlobalRunRecoveryAuthority(self._engine).read_recoverable_run_record, run_id),
+        )
+
+    async def verify_recoverable_start_permit(self, run: RunRecord) -> None:
+        await self._run_sync(RepositoryGlobalRunRecoveryAuthority(self._engine).verify_recoverable_start_permit, run)
 
     async def get_run_execution_input(self, run_id: UUID) -> RunExecutionInput | None:
         from elspeth.web.execution.envelope import RunExecutionInput
@@ -8395,8 +8406,8 @@ class SessionServiceImpl:
             raise RunNotFoundError(f"Run not found: {run_id}")
         return run
 
-    async def list_runs_for_session(self, session_id: UUID) -> list[RunRecord]:
-        """List all runs for a session, newest first."""
+    async def list_runs_for_session(self, session_id: UUID) -> list[RunRecord | DamagedRunRow]:
+        """List all runs for a session, newest first; one damaged row does not hide the others."""
         sid = str(session_id)
 
         def _sync() -> Any:
@@ -8406,7 +8417,7 @@ class SessionServiceImpl:
                 ).fetchall()
 
         rows = await self._run_sync(_sync)
-        return [self._row_to_run_record(row) for row in rows]
+        return [self._row_to_listed_run(row) for row in rows]
 
     async def append_run_event(
         self,
@@ -9580,6 +9591,19 @@ class SessionServiceImpl:
             if row.recovery_required_reason is not None
             else None,
         )
+
+    def _row_to_listed_run(self, row: Row[Any]) -> RunRecord | DamagedRunRow:
+        """Convert a row for a list. A malformed run or state id names nothing to list and still raises."""
+        try:
+            return self._row_to_run_record(row)
+        except (AuditIntegrityError, ValueError):
+            return DamagedRunRow(
+                id=UUID(row.id),
+                state_id=UUID(row.state_id),
+                status=row.status,
+                started_at=restore_utc(row.started_at),
+                landscape_run_id=row.landscape_run_id,
+            )
 
     def _row_to_run_event_record(self, row: Any) -> RunEventRecord:
         """Convert a SQLAlchemy row to a RunEventRecord."""
